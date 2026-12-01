@@ -87,7 +87,6 @@ enum Strings {
     static let back = String(localized: "Back")
     static let threadComing = String(localized: "The conversation shows here soon.")
     static let newThreadComing = String(localized: "Starting a thread from the phone comes soon.")
-    static let panelComing = String(localized: "Plugin panels show here soon.")
 
     static func cantReach(_ host: String) -> String { String(localized: "Can't reach \(host)") }
     static func unpairBody(_ host: String) -> String {

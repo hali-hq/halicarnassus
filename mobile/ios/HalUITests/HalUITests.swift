@@ -160,8 +160,11 @@ final class HalUITests: XCTestCase {
         let confirm = app.buttons["settings.confirmUnpair"].firstMatch
         XCTAssertTrue(confirm.waitForExistence(timeout: 5), "no confirmation")
         confirm.tap()
+        // Unpairing the last Mac goes back to pairing, and Settings goes
+        // with it: only close Settings when it stays.
+        if app.textFields["pair.link"].waitForExistence(timeout: 2) { return }
         let done = app.buttons["settings.done"]
-        if done.waitForExistence(timeout: 2) { done.tap() }
+        if done.exists { done.tap() }
     }
 
     private func project(_ name: String) -> XCUIElement {

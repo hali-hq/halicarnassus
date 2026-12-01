@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UIKit
 
 /// What a `Machine` tells the `Hub` that owns it. On the main actor.
 @MainActor
@@ -10,6 +11,16 @@ protocol MachineOwner: AnyObject {
     func pathsChanged(_ machine: Machine, paths: MacPaths)
     /// The user asked to forget this Mac.
     func unpair(_ machine: Machine)
+    /// A plugin view's tap opened this conversation: show it.
+    func openThread(_ machine: Machine, threadId: String)
+    /// A plugin view's tap (or a link in one) opened this web page: in its
+    /// panel, else the browser.
+    func openUrl(_ machine: Machine, _ open: OpenUrl)
+}
+
+extension MachineOwner {
+    func openThread(_ machine: Machine, threadId: String) {}
+    func openUrl(_ machine: Machine, _ open: OpenUrl) {}
 }
 
 /// A paired Mac, as the screens see it: no token.
@@ -58,6 +69,8 @@ final class Machine: Identifiable {
     private(set) var pairingWith: PairingInfo?
     /// Goes up with every plugin catalog the Mac sends (`projectPanels` reads it).
     private(set) var catalogVersion = 0
+    /// The Mac has sent its catalog (or connected without one, being older).
+    private(set) var catalogLoaded = false
 
     /// Which Machine this is: a Mac paired again gets a new one with the same `hostId`.
     @ObservationIgnored let instanceId: Int
@@ -75,6 +88,9 @@ final class Machine: Identifiable {
 
     /// Each project's phone panels from the current catalog, as asked for.
     @ObservationIgnored private var panelCache: [String: [PanelInfo]] = [:]
+    @ObservationIgnored private var appPanelCache: [PanelInfo]?
+    /// Its mounted plugin views, their scenes and icons.
+    @ObservationIgnored let plugins: PluginStore
 
     @ObservationIgnored private static var instances = 0
 
@@ -95,6 +111,7 @@ final class Machine: Identifiable {
         client = HalClient(
             platform: platform, deviceName: deviceName, notificationsOnly: false, anyHost: anyHost)
         transport = SocketTransport(client: client)
+        plugins = PluginStore(client: client, instanceId: instanceId)
         // Conflated: a wake while a take is under way makes one more take.
         let (wakes, wake) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
         platform.attach(self, client: client, transport: transport, wake: wake)
@@ -122,33 +139,73 @@ final class Machine: Identifiable {
         if let state = changes.connection {
             // Older Macs send no catalog: connected, what's known is all there is.
             if state.isConnected && !connection.isConnected { catalogChanged() }
+            if state.isConnected { catalogLoaded = true }
             connection = state
         }
         if let projects = changes.projects { self.projects = projects }
-        if changes.catalog != nil { catalogChanged() }
+        if changes.catalog != nil {
+            catalogChanged()
+            catalogLoaded = true
+        }
         if !changes.threads.isEmpty || !changes.removedThreads.isEmpty {
             var next = threads
             for id in changes.removedThreads { next[id] = nil }
             for thread in changes.threads { next[thread.id] = thread }
             threads = next
         }
+        plugins.apply(changes)
+        if let text = changes.copyText {
+            UIPasteboard.general.string = text
+            Haptics.confirm()
+        }
+        if let thread = changes.openThread { owner?.openThread(self, threadId: thread) }
+        if let open = changes.openUrl { owner?.openUrl(self, open) }
     }
 
     private func catalogChanged() {
         panelCache.removeAll()
+        appPanelCache = nil
         catalogVersion += 1
     }
 
-    /// The phone panels `project`'s hub offers as tabs (the core picks them
-    /// from the Mac's catalog). Cheap to call from a view's body: it's asked
-    /// of the core once per catalog.
-    func projectPanels(_ project: String) -> [PanelInfo] {
+    /// Every phone panel beside `project`'s threads and in its hub (the core
+    /// picks them from the Mac's catalog). Cheap to call from a view's body:
+    /// it's asked of the core once per catalog.
+    private func panels(_ project: String) -> [PanelInfo] {
         _ = catalogVersion
         if let cached = panelCache[project] { return cached }
         guard !disposed, !project.isEmpty else { return [] }
-        let panels = client.panelsFor(project: project).filter { $0.scope == .project }
+        let panels = client.panelsFor(project: project)
         panelCache[project] = panels
         return panels
+    }
+
+    /// The phone panels `project`'s hub offers as tabs.
+    func projectPanels(_ project: String) -> [PanelInfo] { panels(project).filter { $0.scope == .project } }
+
+    /// The panels beside a conversation in `project`: the conversation's own.
+    func threadPanels(_ project: String) -> [PanelInfo] { panels(project).filter { $0.scope == .thread } }
+
+    /// The app-wide panels, for the drawer, in the Mac's order.
+    func appPanels() -> [PanelInfo] {
+        _ = catalogVersion
+        if let cached = appPanelCache { return cached }
+        guard !disposed else { return [] }
+        let panels = client.appPanels()
+        appPanelCache = panels
+        return panels
+    }
+
+    /// The app's colors for plugin views' theme tokens.
+    func setTheme(dark: Bool) {
+        guard !disposed else { return }
+        client.setTheme(tokens: pluginThemeTokens(dark: dark), dark: dark)
+    }
+
+    /// A web link tapped in a plugin view: its Mac plugin's panel, else the browser.
+    func openLink(_ url: URL) {
+        guard !disposed else { return }
+        owner?.openUrl(self, OpenUrl(url: url.absoluteString, panel: client.linkPanel(url: url.absoluteString)))
     }
 
     // What the Hub fans out to every Mac
@@ -232,6 +289,7 @@ final class Machine: Identifiable {
     func dispose() {
         guard !disposed else { return }
         disposed = true
+        plugins.dispose()
         client.forget()
         platform.detach()
         changesTask?.cancel()

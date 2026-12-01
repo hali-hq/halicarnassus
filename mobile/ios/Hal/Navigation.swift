@@ -61,7 +61,24 @@ struct RootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(HalColors.appBg)
         .tint(HalColors.accent)
+        #if DEBUG
+            // Its own view: a second presentation on PairedNav (beside Add
+            // Mac's sheet) can keep that sheet from showing.
+            .modifier(DebugPanelCover(hub: hub))
+        #endif
+        // Plugin views come in the app's colors, light or dark.
+        // iOS flips the appearance while it snapshots a backgrounded app:
+        // only an active app's counts.
+        .onChange(of: colorScheme, initial: true) { _, scheme in
+            if scenePhase == .active { hub.setAppearance(dark: scheme == .dark) }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { hub.setAppearance(dark: colorScheme == .dark) }
+        }
     }
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
 }
 
 /// Where the conversation sliding over the hub is: on screen, or slid away
@@ -73,32 +90,60 @@ struct RootView: View {
 final class PaneState {
     /// Slid away: the hub shows.
     private(set) var out = true
-    /// How far a drag has moved it from where it rests, in points.
-    fileprivate(set) var drag: CGFloat = 0
     /// The screen's width (where it rests when out).
     fileprivate(set) var width: CGFloat = 400
+    /// The conversation's panels pane is open beside it (T-ex6p).
+    private(set) var panelsOpen = false
 
     func show() {
-        withAnimation(slide) {
-            out = false
-            drag = 0
-        }
+        withAnimation(slide) { out = false }
     }
 
     func slideAway() {
         withAnimation(slide) {
             out = true
-            drag = 0
+            panelsOpen = false
         }
     }
 
     /// Out with no animation (nothing to slide: the foreground went).
     func reset() {
         out = true
-        drag = 0
+        panelsOpen = false
     }
 
-    var offset: CGFloat { (out ? width : 0) + drag }
+    func setPanels(_ open: Bool) {
+        guard open != panelsOpen else { return }
+        withAnimation(slide) { panelsOpen = open }
+    }
+
+    var offset: CGFloat { out ? width : 0 }
+    /// Wide enough for the panels to sit beside the conversation.
+    var docksPanels: Bool { width >= wideMinWidth }
+    /// The panels pane's width: the drawer's, beside a 52 point strip of
+    /// the conversation; docked, 44% of the screen within 300 to 420.
+    var panelsWidth: CGFloat {
+        docksPanels ? min(max(width * 0.44, 300), 420) : min(max(width - 52, 0), 440)
+    }
+}
+
+/// Whether the open conversation has panels, whether they show, and how to
+/// show or hide them: for the conversation's top bar button.
+struct PanelsToggle {
+    var available = false
+    var open = false
+    var toggle: () -> Void = {}
+}
+
+private struct PanelsToggleKey: EnvironmentKey {
+    static let defaultValue = PanelsToggle()
+}
+
+extension EnvironmentValues {
+    var panelsToggle: PanelsToggle {
+        get { self[PanelsToggleKey.self] }
+        set { self[PanelsToggleKey.self] = newValue }
+    }
 }
 
 private let slide = Animation.spring(response: 0.32, dampingFraction: 0.9)
@@ -117,6 +162,12 @@ struct PairedNav: View {
 
     @State private var openProject: OpenProject?
     @State private var foreground: Foreground?
+    /// The foreground's project, found when it opened: the body doesn't read
+    /// the Mac's threads, which change all through a turn.
+    @State private var foregroundProject: String?
+    /// An app-wide panel (or a link's) full screen, in the hub's place.
+    @State private var appPanel: OpenAppPanel?
+
     @State private var showProjects = false
     @State private var sheet: Sheet?
     @State private var pane = PaneState()
@@ -130,25 +181,38 @@ struct PairedNav: View {
         let fgMachine = foreground.flatMap { hub.machine($0.hostId) }
         GeometryReader { geometry in
             ZStack(alignment: .leading) {
-                hubLayer
-                    .accessibilityHidden(showProjects || (!pane.out && fgMachine != nil))
-                if let foreground, let fgMachine {
-                    ForegroundScreen(
-                        machine: fgMachine, foreground: foreground, onBack: pane.slideAway,
-                        onStarted: { threadId in
+                if let open = appPanel, let machine = hub.machine(open.hostId) {
+                    AppPanelScreen(
+                        machine: machine, open: open, showMacName: hub.machines.count > 1,
+                        onOpenDrawer: { showProjects = true }, onClose: { appPanel = nil }
+                    )
+                    .id("\(machine.instanceId):\(open.show):\(open.link ?? "")")
+                    .simultaneousGesture(openDrawerSwipe)
+                    .accessibilityHidden(showProjects)
+                } else {
+                    hubLayer
+                        .accessibilityHidden(showProjects || (!pane.out && fgMachine != nil))
+                    if let foreground, let fgMachine {
+                        ForegroundLayer(
+                            machine: fgMachine, foreground: foreground, project: foregroundProject, pane: pane
+                        ) { threadId in
                             self.foreground = .thread(hostId: fgMachine.hostId, threadId: threadId)
                         }
-                    )
-                    // A Mac paired again, or another thread: a new screen.
-                    .id("\(fgMachine.instanceId):\(String(describing: foreground))")
-                    .modifier(SlidingForeground(pane: pane))
-                    .accessibilityHidden(showProjects || pane.out)
+                        // A Mac paired again, or another thread: a new screen.
+                        .id("\(fgMachine.instanceId):\(String(describing: foreground))")
+                        .modifier(
+                            SlidingForeground(
+                                pane: pane, canOpenPanels: hasThreadPanels(fgMachine, foreground)))
+                        .accessibilityHidden(showProjects || pane.out)
+                    }
                 }
                 ProjectsOverlay(visible: showProjects, width: geometry.size.width) {
                     MachinesDrawer(
                         hub: hub,
-                        currentProject: openProject,
+                        currentProject: appPanel == nil ? openProject : nil,
+                        currentPanel: appPanel,
                         onOpenProject: showProject,
+                        onOpenPanel: showPanel,
                         onOpenThread: { hostId, threadId, project in
                             showThread(hostId: hostId, threadId: threadId, project: project)
                         },
@@ -177,6 +241,24 @@ struct PairedNav: View {
             }
         }
         .onAppear(perform: restore)
+        // A plugin view's tap opened a conversation or a link's panel.
+        .onChange(of: hub.openRequest) { _, request in
+            guard let request else { return }
+            hub.openRequest = nil
+            switch request {
+            case .thread(let hostId, let threadId):
+                let machine = hub.machine(hostId)
+                let project = resolveProjectForThread(machine?.threads[threadId], machine?.projects ?? [])
+                showThread(hostId: hostId, threadId: threadId, project: project)
+            case .link(let hostId, let link, let url):
+                openLink(hostId: hostId, link: link, url: url)
+            }
+        }
+        // Only the panels on screen keep their views mounted on the Mac.
+        .onChange(of: panelScopes, initial: true) { _, scopes in
+            PanelHosts.shared.retain { _, key in scopes.contains(key) || key.contains(":debug:") }
+        }
+
         // Paired another Mac: back to the drawer, showing it.
         .onChange(of: hub.pairedSeq) { _, seq in
             if sheet == .addMac && seq > pairedSeqAtAdd {
@@ -194,6 +276,10 @@ struct PairedNav: View {
             if let foreground, !paired.contains(foreground.hostId) {
                 self.foreground = nil
                 pane.reset()
+            }
+            if let open = appPanel, !paired.contains(open.hostId) {
+                appPanel = nil
+                showProjects = true
             }
             tabPrefs.retainHosts(paired)
         }
@@ -227,7 +313,8 @@ struct PairedNav: View {
                     showThread(hostId: machine.hostId, threadId: thread, project: open.path)
                 },
                 onNewThread: {
-                    openForeground(.newThread(hostId: machine.hostId, project: open.path, draftId: UUID()))
+                    openForeground(
+                        .newThread(hostId: machine.hostId, project: open.path, draftId: UUID()), project: open.path)
                 },
                 onProjectGone: {
                     tabPrefs.setLastProject(hostId: open.hostId, project: nil)
@@ -254,9 +341,56 @@ struct PairedNav: View {
             }
     }
 
+    /// The panel hosts the screens show now (`PanelHosts` keys), so the
+    /// others' views are unmounted.
+    private var panelScopes: Set<String> {
+        var keys = Set<String>()
+        if let open = openProject, let machine = hub.machine(open.hostId) {
+            keys.insert("\(machine.instanceId):project:\(open.path)")
+        }
+        if case .thread(let hostId, _) = foreground, let machine = hub.machine(hostId), let project = foregroundProject {
+            keys.insert("\(machine.instanceId):thread-pane:\(project)")
+        }
+        if let open = appPanel, let machine = hub.machine(open.hostId) {
+            keys.insert("\(machine.instanceId):app:\(open.show):\(open.project ?? ""):\(open.link ?? "")")
+        }
+        return keys
+    }
+
+    private func hasThreadPanels(_ machine: Machine, _ foreground: Foreground) -> Bool {
+        guard case .thread = foreground, let project = foregroundProject else { return false }
+        return !machine.threadPanels(project).isEmpty
+    }
+
+    /// A web link's panel, with the project on screen when it serves it,
+    /// else the first it serves (Android's `linkPanelProject`); none: the browser.
+    private func openLink(hostId: String, link: LinkPanel, url: String) {
+        guard let machine = hub.machine(hostId) else { return }
+        let here = openProject?.hostId == hostId ? openProject?.path : nil
+        let project = linkPanelProject(link.panel, here: here, projects: machine.projects.map(\.path))
+        if link.panel.scope == .project && project == nil {
+            if let web = URL(string: url), ["http", "https"].contains(web.scheme?.lowercased()) {
+                UIApplication.shared.open(web)
+            }
+            return
+        }
+        showPanel(
+            OpenAppPanel(
+                hostId: hostId, show: link.panel.show, title: link.panel.title, props: link.props, project: project,
+                link: url))
+    }
+
+    /// Picked in the drawer: an app-wide panel, full screen.
+    private func showPanel(_ open: OpenAppPanel) {
+        showProjects = false
+        hub.select(open.hostId)
+        appPanel = open
+    }
+
     // Picked in the drawer: another project's hub, full screen.
     private func showProject(_ project: OpenProject) {
         showProjects = false
+        appPanel = nil
         hub.select(project.hostId)
         guard openProject != project else { return }
         setProject(project)
@@ -273,11 +407,15 @@ struct PairedNav: View {
     private func showThread(hostId: String, threadId: String, project: String?) {
         hub.select(hostId)
         if let project { setProject(OpenProject(hostId: hostId, path: project)) }
-        openForeground(.thread(hostId: hostId, threadId: threadId))
+        let machine = hub.machine(hostId)
+        let resolved = project ?? resolveProjectForThread(machine?.threads[threadId], machine?.projects ?? [])
+        openForeground(.thread(hostId: hostId, threadId: threadId), project: resolved)
     }
 
-    private func openForeground(_ next: Foreground) {
+    private func openForeground(_ next: Foreground, project: String?) {
         showProjects = false
+        appPanel = nil
+        foregroundProject = project
         if foreground != next {
             // A new screen comes in from the right edge.
             pane.reset()
@@ -285,6 +423,103 @@ struct PairedNav: View {
         }
         // After the new screen is laid out at the edge, so it slides in.
         Task { @MainActor in pane.show() }
+    }
+}
+
+/// The open conversation (with its panels pane, when its project has
+/// conversation panels) or new thread.
+private struct ForegroundLayer: View {
+    let machine: Machine
+    let foreground: Foreground
+    /// Its project, as found when it opened.
+    let project: String?
+    let pane: PaneState
+    let onStarted: (String) -> Void
+
+    var body: some View {
+        let screen = ForegroundScreen(
+            machine: machine, foreground: foreground, onBack: pane.slideAway, onStarted: onStarted)
+        if case .thread(_, let threadId) = foreground, let project,
+            case let panels = machine.threadPanels(project), !panels.isEmpty
+        {
+            let host = PanelHosts.shared.host(machine, scope: "thread-pane:\(project)", project: project)
+            let name = machine.projects.first { $0.path == project }?.name ?? ""
+            ThreadPanelsLayout(pane: pane) {
+                screen.environment(
+                    \.panelsToggle,
+                    PanelsToggle(available: true, open: pane.panelsOpen) { pane.setPanels(!pane.panelsOpen) })
+            } panels: {
+                PanelsPane(
+                    machine: machine, host: host, projectName: name, thread: threadId, panels: panels,
+                    onClose: { pane.setPanels(false) })
+            }
+        } else {
+            screen
+        }
+    }
+}
+
+/// The conversation and its panels: docked beside it on a wide screen,
+/// else sliding in from the right over it, a scrim over the strip left of
+/// the conversation. A tap on the scrim, or a swipe right on the pane,
+/// closes them.
+private struct ThreadPanelsLayout<Screen: View, Panels: View>: View {
+    let pane: PaneState
+    @ViewBuilder let screen: () -> Screen
+    @ViewBuilder let panels: () -> Panels
+    @GestureState private var dragged: CGFloat = 0
+
+    var body: some View {
+        let width = pane.panelsWidth
+        if pane.docksPanels {
+            HStack(spacing: 0) {
+                screen()
+                if pane.panelsOpen {
+                    Rectangle().fill(HalColors.border).frame(width: 1)
+                    panels()
+                        .frame(width: width)
+                        .transition(.move(edge: .trailing))
+                }
+            }
+        } else {
+            ZStack(alignment: .trailing) {
+                screen()
+                    .accessibilityHidden(pane.panelsOpen)
+                if pane.panelsOpen {
+                    Color.black.opacity(0.45)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture { pane.setPanels(false) }
+                        .accessibilityElement()
+                        .accessibilityLabel(PluginStrings.closePanels)
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { pane.setPanels(false) }
+                        .accessibilityIdentifier("panels.scrim")
+                        .transition(.opacity)
+                    panels()
+                        .frame(width: width)
+                        .compositingGroup()
+                        .shadow(color: .black.opacity(0.3), radius: 16)
+                        .offset(x: max(0, dragged))
+                        .simultaneousGesture(closeSwipe)
+                        .transition(.move(edge: .trailing))
+                        .accessibilityAddTraits(.isModal)
+                }
+            }
+        }
+    }
+
+    /// A swipe right on the pane closes it; vertical drags are its own.
+    private var closeSwipe: some Gesture {
+        DragGesture(minimumDistance: 16)
+            .updating($dragged) { drag, state, _ in
+                if drag.translation.width > abs(drag.translation.height) * 1.2 { state = drag.translation.width }
+            }
+            .onEnded { drag in
+                let dx = drag.translation.width
+                guard dx > abs(drag.translation.height) * 1.2 else { return }
+                if dx > 72 || drag.predictedEndTranslation.width > 200 { pane.setPanels(false) }
+            }
     }
 }
 
@@ -307,38 +542,68 @@ private struct ForegroundScreen: View {
 }
 
 /// Puts the foreground where `pane` says, and lets a drag right from
-/// anywhere on it slide it away. Only this redraws while it moves.
+/// anywhere on it slide it away, and a drag left open its panels (when it
+/// has some). Only this redraws while it moves. The drag's direction is
+/// decided on its first move and kept in gesture state, so a drag the
+/// system cancels leaves nothing behind.
 private struct SlidingForeground: ViewModifier {
     let pane: PaneState
-    /// The drag's direction, decided on its first move: nil until then,
-    /// true when it's this pane's (rightwards, more across than down).
-    @State private var horizontal: Bool?
+    let canOpenPanels: Bool
+
+    private enum Direction { case right, left, other }
+    private struct Drag: Equatable {
+        var direction: Direction?
+        var dx: CGFloat = 0
+    }
+
+    @GestureState(resetTransaction: Transaction(animation: slide)) private var drag = Drag()
+    /// The direction its first move decided, for `onEnded` (gesture state
+    /// is reset by then). Cleared when the drag ends or is cancelled.
+    @State private var decided: Direction?
 
     func body(content: Content) -> some View {
+        let follow = drag.direction == .right && !pane.panelsOpen ? max(0, drag.dx) : 0
         content
             .background(HalColors.appBg)
             .compositingGroup()
-            .shadow(color: .black.opacity(pane.out && pane.drag == 0 ? 0 : 0.25), radius: 10)
-            .offset(x: pane.offset)
-            .allowsHitTesting(!pane.out || pane.drag != 0)
+            .shadow(color: .black.opacity(pane.out && follow == 0 ? 0 : 0.25), radius: 10)
+            .offset(x: pane.offset + follow)
+            .allowsHitTesting(!pane.out)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 12, coordinateSpace: .global)
-                    .onChanged { drag in
+                    .updating($drag) { value, state, _ in
                         guard !pane.out else { return }
-                        let dx = drag.translation.width
-                        let dy = drag.translation.height
-                        if horizontal == nil { horizontal = dx > 0 && abs(dx) > abs(dy) * 1.2 }
-                        guard horizontal == true else { return }
-                        pane.drag = max(0, dx)
+                        if state.direction == nil { state.direction = Self.direction(value.translation) }
+                        state.dx = value.translation.width
                     }
-                    .onEnded { drag in
-                        defer { horizontal = nil }
-                        guard horizontal == true, !pane.out else { return }
-                        let far =
-                            drag.predictedEndTranslation.width > pane.width / 2
-                            || drag.translation.width > pane.width / 2
-                        if far { pane.slideAway() } else { withAnimation(slide) { pane.drag = 0 } }
+                    .onChanged { value in
+                        if decided == nil { decided = Self.direction(value.translation) }
+                    }
+                    .onEnded { value in
+                        let first = decided
+                        decided = nil
+                        guard !pane.out, !pane.panelsOpen || pane.docksPanels else { return }
+                        let dx = value.translation.width
+                        let predicted = value.predictedEndTranslation.width
+                        switch first {
+                        case .right where !pane.panelsOpen:
+                            if predicted > pane.width / 2 || dx > pane.width / 2 { pane.slideAway() }
+                        case .right:
+                            if dx > 72 || predicted > 200 { pane.setPanels(false) }
+                        case .left where canOpenPanels && !pane.panelsOpen:
+                            if dx < -72 || predicted < -200 { pane.setPanels(true) }
+                        default:
+                            break
+                        }
                     })
+            // Cancelled by the system: no onEnded, but the gesture state resets.
+            .onChange(of: drag.direction == nil) { _, ended in if ended { decided = nil } }
+    }
+
+    /// Mostly across, and which way.
+    private static func direction(_ t: CGSize) -> Direction {
+        guard abs(t.width) > abs(t.height) * 1.2 else { return .other }
+        return t.width > 0 ? .right : .left
     }
 }
 
@@ -383,33 +648,45 @@ private struct ProjectsOverlay<Content: View>: View {
 
 /// Follows a swipe left on the drawer, and closes it when the swipe goes
 /// far enough. Only this redraws while it moves, not the drawer. Vertical
-/// drags are the drawer's list's: the swipe is decided on its first move.
+/// drags are the drawer's list's: the swipe is decided on its first move,
+/// in gesture state, so a cancelled drag leaves nothing behind.
 private struct DrawerSwipe: ViewModifier {
     let onDismiss: () -> Void
-    @GestureState private var dragged: CGFloat = 0
-    /// nil until the drag's first move; true when it's mostly across.
-    @State private var horizontal: Bool?
+
+    private struct Drag: Equatable {
+        /// nil until the drag's first move; true when it's mostly across.
+        var horizontal: Bool?
+        var dx: CGFloat = 0
+    }
+
+    @GestureState private var drag = Drag()
+    /// Whether its first move was across, for `onEnded`; cleared at the end
+    /// or when the system cancels it (the gesture state resets).
+    @State private var decided: Bool?
 
     func body(content: Content) -> some View {
         content
-            .offset(x: min(0, dragged))
+            .offset(x: drag.horizontal == true ? min(0, drag.dx) : 0)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 16)
-                    .updating($dragged) { drag, state, _ in
-                        if horizontal == true { state = drag.translation.width }
+                    .updating($drag) { value, state, _ in
+                        if state.horizontal == nil {
+                            state.horizontal = abs(value.translation.width) > abs(value.translation.height) * 1.2
+                        }
+                        state.dx = value.translation.width
                     }
-                    .onChanged { drag in
-                        if horizontal == nil {
-                            horizontal = abs(drag.translation.width) > abs(drag.translation.height) * 1.2
+                    .onChanged { value in
+                        if decided == nil {
+                            decided = abs(value.translation.width) > abs(value.translation.height) * 1.2
                         }
                     }
-                    .onEnded { drag in
-                        defer { horizontal = nil }
-                        guard horizontal == true else { return }
-                        if drag.translation.width < -72 || drag.predictedEndTranslation.width < -200 {
-                            onDismiss()
-                        }
+                    .onEnded { value in
+                        let across = decided == true
+                        decided = nil
+                        guard across else { return }
+                        if value.translation.width < -72 || value.predictedEndTranslation.width < -200 { onDismiss() }
                     })
+            .onChange(of: drag.horizontal == nil) { _, ended in if ended { decided = nil } }
     }
 }
 

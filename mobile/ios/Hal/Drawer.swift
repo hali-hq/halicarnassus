@@ -7,7 +7,10 @@ import SwiftUI
 struct MachinesDrawer: View {
     let hub: Hub
     let currentProject: OpenProject?
+    /// The app-wide panel open full screen, if any.
+    let currentPanel: OpenAppPanel?
     let onOpenProject: (OpenProject) -> Void
+    let onOpenPanel: (OpenAppPanel) -> Void
     /// A thread waiting on the user, opened over its project's hub.
     let onOpenThread: (_ hostId: String, _ threadId: String, _ project: String) -> Void
     let onAddMac: () -> Void
@@ -26,7 +29,10 @@ struct MachinesDrawer: View {
                 MachineProjectsBody(
                     machine: machine,
                     currentProject: currentProject?.hostId == machine.hostId ? currentProject?.path : nil,
+                    currentPanel: currentPanel?.hostId == machine.hostId && currentPanel?.link == nil
+                        ? currentPanel?.show : nil,
                     onOpenProject: { onOpenProject(OpenProject(hostId: machine.hostId, path: $0)) },
+                    onOpenPanel: { onOpenPanel(OpenAppPanel(hostId: machine.hostId, show: $0.show, title: $0.title)) },
                     onOpenThread: { onOpenThread(machine.hostId, $0, $1) }
                 )
                 .id(machine.instanceId)
@@ -202,16 +208,21 @@ private struct DropdownMacRow: View {
 private struct MachineProjectsBody: View {
     let machine: Machine
     let currentProject: String?
+    let currentPanel: String?
     let onOpenProject: (String) -> Void
+    let onOpenPanel: (PanelInfo) -> Void
     let onOpenThread: (_ threadId: String, _ project: String) -> Void
 
     var body: some View {
         let projects = machine.projects
         let threads = machine.threads
         let connected = machine.connection.isConnected
+        let appPanels = machine.appPanels()
         VStack(spacing: 0) {
             ConnectionBanner(machine: machine)
             if projects.isEmpty {
+                // App-wide panels stay in reach with no projects.
+                panelsSection(appPanels)
                 if connected {
                     EmptyState(title: Strings.projectsEmpty)
                 } else {
@@ -233,6 +244,7 @@ private struct MachineProjectsBody: View {
                             }
                             Divider().overlay(HalColors.border).padding(.horizontal, 12).padding(.vertical, 6)
                         }
+                        panelsSection(appPanels)
                         DrawerHeading(text: Strings.drawerProjects.uppercased())
                         ForEach(projects, id: \.path) { project in
                             DrawerProjectRow(
@@ -245,6 +257,60 @@ private struct MachineProjectsBody: View {
                 }
             }
         }
+    }
+}
+
+extension MachineProjectsBody {
+    /// The Mac's app-wide panels (T-2o14), above its projects; nothing at
+    /// all while it has none.
+    @ViewBuilder fileprivate func panelsSection(_ panels: [PanelInfo]) -> some View {
+        if !panels.isEmpty {
+            VStack(alignment: .leading, spacing: 2) {
+                DrawerHeading(text: Strings.drawerPanels.uppercased())
+                ForEach(panels, id: \.show) { panel in
+                    DrawerPanelRow(machine: machine, panel: panel, selected: panel.show == currentPanel) {
+                        Haptics.click()
+                        onOpenPanel(panel)
+                    }
+                }
+                Divider().overlay(HalColors.border).padding(.horizontal, 12).padding(.vertical, 6)
+            }
+        }
+    }
+}
+
+/// An app-wide panel in the drawer: its icon in a tile, its title.
+private struct DrawerPanelRow: View {
+    let machine: Machine
+    let panel: PanelInfo
+    let selected: Bool
+    let onOpen: () -> Void
+
+    var body: some View {
+        Button(action: onOpen) {
+            HStack(spacing: 12) {
+                PanelIcon(machine: machine, panel: panel, tint: selected ? HalColors.accent : HalColors.textMuted)
+                    .frame(width: 32, height: 32)
+                    .background(
+                        selected ? HalColors.accentSoft : HalColors.surfaceHover,
+                        in: RoundedRectangle(cornerRadius: HalRadii.item))
+                Text(panel.title)
+                    .font(.subheadline.weight(selected ? .semibold : .medium))
+                    .foregroundStyle(HalColors.text)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 44)
+            .background(selected ? HalColors.selection : .clear, in: RoundedRectangle(cornerRadius: HalRadii.control))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 1)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityIdentifier("drawer.panel")
     }
 }
 

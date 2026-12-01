@@ -123,8 +123,15 @@ impl Tracker {
         (self.issues.iter())
             .filter(|i| self.show_done || i.status != "done")
             .filter(|i| filter.is_empty() || i.title.to_lowercase().contains(&filter))
-            .map(Issue::key)
+            .map(|i| self.row_key(i))
             .collect()
+    }
+
+    /// A row's key: a row's content never changes under its key, so it
+    /// changes when the issue does, or is opened or closed (its highlight).
+    fn row_key(&self, issue: &Issue) -> String {
+        let open = self.open.as_deref() == Some(issue.id.as_str());
+        format!("{}{}", issue.key(), if open { "*" } else { "" })
     }
 
     fn add(&mut self, title: &str) {
@@ -332,7 +339,7 @@ impl Tracker {
     pub fn rows(&self, keys: &[String]) -> Vec<ListRow> {
         keys.iter()
             .filter_map(|key| {
-                let issue = self.issues.iter().find(|i| i.key() == *key)?;
+                let issue = self.issues.iter().find(|i| self.row_key(i) == *key)?;
                 let mut t = Tree::default();
                 let title = t.text(&issue.title, vec![Style::Truncate, Style::Grow(1.0)]);
                 let status = t.text(&issue.status, vec![muted()]);

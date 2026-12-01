@@ -23,6 +23,16 @@ func splitTabs(_ order: [String], slots: Int = tabBarSlots) -> (bar: [String], o
         ? (order, []) : (Array(order.prefix(slots - 1)), Array(order.dropFirst(slots - 1)))
 }
 
+/// `order` with the tab at `index` moved `by` places (kept within the ends).
+func moveTab(_ order: [String], _ index: Int, by: Int) -> [String] {
+    guard order.indices.contains(index) else { return order }
+    let to = min(max(index + by, 0), order.count - 1)
+    guard to != index else { return order }
+    var next = order
+    next.insert(next.remove(at: index), at: to)
+    return next
+}
+
 /// The Project Hub's remembered choices, across restarts (Android's
 /// `ProjectTabPrefs`, same keys): each project's tab order (per Mac), the
 /// Threads tab's sort, the project last opened on each Mac, and which

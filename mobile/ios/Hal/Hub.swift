@@ -30,6 +30,15 @@ final class Hub: MachineOwner {
     private(set) var pairedSeq = 0
     /// Whether the phone's network has a Tailscale address.
     private(set) var tailscaleOn = false
+    /// A plugin view asked to open something (a conversation, a web page's
+    /// panel): the navigation takes it and clears it.
+    var openRequest: OpenRequest?
+
+    enum OpenRequest: Equatable {
+        case thread(hostId: String, threadId: String)
+        /// A web page with a phone panel: the navigation picks its project.
+        case link(hostId: String, panel: LinkPanel, url: String)
+    }
 
     @ObservationIgnored private var registry = MachineRegistry<Machine> { $0.hostId }
     @ObservationIgnored private let store: CredentialStore
@@ -48,6 +57,8 @@ final class Hub: MachineOwner {
     /// Keeps the app running until then (iOS suspends it soon otherwise).
     @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private let deviceName = UIDevice.current.name
+    /// The appearance plugin views are drawn in (nil until the screen says).
+    @ObservationIgnored private var dark: Bool?
 
     init(store: CredentialStore = .standard()) {
         self.store = store
@@ -134,6 +145,7 @@ final class Hub: MachineOwner {
 
     private func newMachine(_ saved: Pairing?) -> Machine {
         let machine = Machine(owner: self, deviceName: deviceName, saved: saved)
+        if let dark { machine.setTheme(dark: dark) }
         if let (onLan, onTailnet) = network {
             machine.networkChanged(onLan: onLan, onTailnet: onTailnet)
         }
@@ -164,6 +176,29 @@ final class Hub: MachineOwner {
         publish()
         let store = store
         storeQueue.async { store.setActive(hostId) }
+    }
+
+    /// The screen's appearance: plugin views come again in its colors.
+    func setAppearance(dark: Bool) {
+        guard self.dark != dark else { return }
+        self.dark = dark
+        for machine in everyMachine { machine.setTheme(dark: dark) }
+    }
+
+    func openThread(_ machine: Machine, threadId: String) {
+        guard registry[machine.hostId] === machine else { return }
+        openRequest = .thread(hostId: machine.hostId, threadId: threadId)
+    }
+
+    func openUrl(_ machine: Machine, _ open: OpenUrl) {
+        guard registry[machine.hostId] === machine else { return }
+        guard let link = open.panel else {
+            if let url = URL(string: open.url), ["http", "https"].contains(url.scheme?.lowercased()) {
+                UIApplication.shared.open(url)
+            }
+            return
+        }
+        openRequest = .link(hostId: machine.hostId, panel: link, url: open.url)
     }
 
     // Pairing

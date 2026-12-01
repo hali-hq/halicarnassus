@@ -24,25 +24,30 @@ struct ProjectHubScreen: View {
     let onProjectGone: () -> Void
 
     @State private var pickedTab: String?
+    @State private var showCustomize = false
+    @State private var showCommands = false
 
     var body: some View {
         let projects = machine.projects
         let info = projects.first { $0.path == project }
         let name = info?.name ?? (project.trimmingTrailingSlashes as NSString).lastPathComponent
         let panels = machine.projectPanels(project)
+        let defaultOrder = [threadsTab] + panels.map(\.show)
         let order = resolveTabOrder(
-            saved: tabPrefs.order(hostId: machine.hostId, project: project),
-            available: [threadsTab] + panels.map(\.show))
+            saved: tabPrefs.order(hostId: machine.hostId, project: project), available: defaultOrder)
         let tabs = splitTabs(order)
         let selected = (pickedTab ?? carriedTab).flatMap { order.contains($0) ? $0 : nil } ?? threadsTab
         let selectedPanel = panels.first { $0.show == selected }
         let barVisible = !panels.isEmpty
+        let panelView = selectedPanel.flatMap { projectPanelHost(machine, project).live[$0.show] }
+        let commands = panelView?.commands ?? []
         NavigationStack {
             VStack(spacing: 0) {
                 ConnectionBanner(machine: machine)
                 ZStack(alignment: .bottom) {
                     if let selectedPanel {
-                        ProjectPanelView(machine: machine, project: project, panel: selectedPanel)
+                        ProjectPanelView(
+                            machine: machine, project: project, panel: selectedPanel, bottomPadding: barVisible ? 84 : 0)
                     } else if let info {
                         ThreadsTab(
                             machine: machine, project: info, tabPrefs: tabPrefs,
@@ -60,11 +65,17 @@ struct ProjectHubScreen: View {
                         }
                         if barVisible {
                             FloatingTabBar(
-                                machine: machine, project: info, tabs: tabs, panels: panels, selected: selected
-                            ) { tab in
-                                pickedTab = tab
-                                onTabPicked(tab)
-                            }
+                                machine: machine, project: info, tabs: tabs, panels: panels, selected: selected,
+                                onSelect: { tab in
+                                    Haptics.click()
+                                    pickedTab = tab
+                                    onTabPicked(tab)
+                                },
+                                onCustomize: {
+                                    Haptics.longPress()
+                                    showCustomize = true
+                                }
+                            )
                             .frame(maxWidth: .infinity)
                         }
                     }
@@ -105,9 +116,40 @@ struct ProjectHubScreen: View {
                     .buttonStyle(.plain)
                     .accessibilityHint(Strings.switchProject)
                 }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if selectedPanel != nil && !commands.isEmpty {
+                        PanelCommandsButton {
+                            Haptics.click()
+                            showCommands = true
+                        }
+                    }
+                    if barVisible {
+                        Button {
+                            Haptics.click()
+                            showCustomize = true
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                        }
+                        .accessibilityLabel(PluginStrings.customizeTabs)
+                        .accessibilityIdentifier("hub.customize")
+                    }
+                }
             }
             .toolbarBackground(HalColors.appBg, for: .navigationBar)
         }
+        .sheet(isPresented: $showCustomize) {
+            CustomizeTabsSheet(
+                machine: machine, order: order, defaultOrder: defaultOrder, panels: panels
+            ) { tabPrefs.setOrder(hostId: machine.hostId, project: project, order: $0, default: defaultOrder) }
+        }
+        .sheet(isPresented: $showCommands) {
+            if let selectedPanel, let panelView {
+                PanelCommandsSheet(title: selectedPanel.title, commands: commands) {
+                    machine.plugins.runCommand(panelView.handle, $0.name)
+                }
+            }
+        }
+        .onChange(of: commands.isEmpty) { _, empty in if empty { showCommands = false } }
         .onChange(of: projects.map(\.path)) { _, paths in
             if !paths.isEmpty && !paths.contains(project) { onProjectGone() }
         }
@@ -397,17 +439,21 @@ private struct FloatingTabBar: View {
     let panels: [PanelInfo]
     let selected: String
     let onSelect: (String) -> Void
+    /// A long press on any tab: Customize tabs.
+    let onCustomize: () -> Void
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(tabs.bar, id: \.self) { tab in
-                Button {
-                    onSelect(tab)
-                } label: {
-                    slot(title: title(tab), selected: tab == selected) { icon(tab) }
-                }
-                .buttonStyle(.plain)
+                // A tap picks it; a long press opens Customize and doesn't pick it.
+                slot(title: title(tab), selected: tab == selected) { icon(tab, selected: tab == selected) }
+                    .onTapGesture { onSelect(tab) }
+                    .onLongPressGesture(minimumDuration: 0.5, perform: onCustomize)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { onSelect(tab) }
                 .accessibilityAddTraits(tab == selected ? .isSelected : [])
+                .accessibilityAction(named: PluginStrings.customizeTabs, onCustomize)
                 .accessibilityIdentifier("hub.tab")
             }
             if !tabs.overflow.isEmpty {
@@ -419,9 +465,13 @@ private struct FloatingTabBar: View {
                             Label {
                                 Text(title(tab))
                             } icon: {
-                                icon(tab)
+                                icon(tab, selected: false)
                             }
                         }
+                    }
+                    Divider()
+                    Button(action: onCustomize) {
+                        Label(PluginStrings.customizeTabs, systemImage: "slider.horizontal.3")
                     }
                 } label: {
                     slot(title: Strings.tabMore, selected: tabs.overflow.contains(selected)) {
@@ -441,11 +491,13 @@ private struct FloatingTabBar: View {
         tab == threadsTab ? Strings.tabThreads : panels.first { $0.show == tab }?.title ?? tab
     }
 
-    @ViewBuilder private func icon(_ tab: String) -> some View {
+    @ViewBuilder private func icon(_ tab: String, selected: Bool) -> some View {
         if tab == threadsTab {
             Image(systemName: "bubble.left.and.bubble.right")
         } else {
-            PanelIcon(machine: machine, panel: panels.first { $0.show == tab })
+            PanelIcon(
+                machine: machine, panel: panels.first { $0.show == tab }, size: 19,
+                tint: selected ? HalColors.accent : HalColors.textMuted)
         }
     }
 

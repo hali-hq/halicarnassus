@@ -903,6 +903,10 @@ fn serve(stream: TcpStream, world: &Shared, conn: u64) -> Result<(), String> {
     if misbehave == Some(Misbehave::Redirect) {
         return redirect(stream, conn);
     }
+    #[expect(
+        clippy::result_large_err,
+        reason = "tungstenite's handshake Callback fixes the error type"
+    )]
     let agree_to_deflate =
         |_: &tungstenite::handshake::server::Request,
          mut response: tungstenite::handshake::server::Response| {
@@ -1507,7 +1511,8 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
         },
         Request::Icon { name } => ok(Response::Icon { scene: views::icon(&name) }),
         Request::ViewInput { view, input, text, cursor: _, seq, reset, event } => {
-            match w.views.input(conn, view, &input, &text, seq, reset, event) {
+            let edit = views::Edit { input: &input, text: &text, seq, reset, event };
+            match w.views.input(conn, view, edit) {
                 Ok(frames) => {
                     w.send_to_conn(conn, frames);
                     ok(Response::Done)

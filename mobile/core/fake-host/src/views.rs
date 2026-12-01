@@ -100,6 +100,15 @@ pub struct Views {
     withheld: bool,
 }
 
+/// What a `Request::ViewInput` says of one of a view's text inputs.
+pub struct Edit<'a> {
+    pub input: &'a str,
+    pub text: &'a str,
+    pub seq: u64,
+    pub reset: u64,
+    pub event: InputEvent,
+}
+
 /// What an action did: frames to send now, and whether to clear "Copied"
 /// in two seconds.
 pub struct Acted {
@@ -320,16 +329,8 @@ impl Views {
     }
 
     /// `Request::ViewInput` on the tracker's inputs.
-    pub fn input(
-        &mut self,
-        conn: u64,
-        view: u64,
-        input: &str,
-        text: &str,
-        seq: u64,
-        reset: u64,
-        input_event: InputEvent,
-    ) -> Result<Vec<String>, String> {
+    pub fn input(&mut self, conn: u64, view: u64, edit: Edit<'_>) -> Result<Vec<String>, String> {
+        let Edit { input, text, seq, reset, event: input_event } = edit;
         let v = self.views.get_mut(&(conn, view)).ok_or("No such view")?;
         let t = v.tracker.as_mut().ok_or("That input isn't in the view")?;
         eprintln!("conn {conn}: view {view} input {input} {input_event:?} #{seq}: {text:?}");
@@ -1462,14 +1463,52 @@ mod tests {
         assert!(!rows[0].contains("nope"));
         assert!(views.action(1, 1, "open:F-2").is_ok());
         // The filter narrows the list; a submit adds an issue and clears.
-        let filtered =
-            views.input(1, 1, "filter", "signup", 1, 0, InputEvent::Changed).unwrap().concat();
-        assert!(filtered.contains(r#""items":["F-2@1"]"#), "{filtered}");
-        views.input(1, 1, "filter", "", 2, 0, InputEvent::Changed).unwrap();
-        let added =
-            views.input(1, 1, "new", "Write docs", 1, 0, InputEvent::Submit).unwrap().concat();
+        let filtered = views
+            .input(
+                1,
+                1,
+                Edit {
+                    input: "filter",
+                    text: "signup",
+                    seq: 1,
+                    reset: 0,
+                    event: InputEvent::Changed,
+                },
+            )
+            .unwrap()
+            .concat();
+        assert!(filtered.contains(r#""items":["F-2@1*"]"#), "{filtered}");
+        views
+            .input(
+                1,
+                1,
+                Edit { input: "filter", text: "", seq: 2, reset: 0, event: InputEvent::Changed },
+            )
+            .unwrap();
+        let added = views
+            .input(
+                1,
+                1,
+                Edit {
+                    input: "new",
+                    text: "Write docs",
+                    seq: 1,
+                    reset: 0,
+                    event: InputEvent::Submit,
+                },
+            )
+            .unwrap()
+            .concat();
         assert!(added.contains("Write docs") && added.contains(r#""reset":1"#), "{added}");
-        assert!(views.input(1, 1, "nope", "x", 1, 0, InputEvent::Changed).is_err());
+        assert!(
+            views
+                .input(
+                    1,
+                    1,
+                    Edit { input: "nope", text: "x", seq: 1, reset: 0, event: InputEvent::Changed }
+                )
+                .is_err()
+        );
         // The picker opens as an overlay that closes from outside.
         let picker = views.action(1, 1, "picker").unwrap().frames.concat();
         assert!(picker.contains("overlay") && picker.contains("picker:close"));

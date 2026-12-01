@@ -5,7 +5,11 @@
 # second from the drawer and switch between them, open a project's hub and
 # unfold a subthread, slide a thread over it and drag it away, start again
 # (reconnecting with the tokens kept in the Keychain, the fold kept), and
-# unpair each Mac. The Swift side's unit tests run too (HalTests).
+# unpair each Mac. Against a third, plugin views (PluginViewsUITests): a
+# project panel tab and Customize tabs, an interactive panel's input, list,
+# split, menu, refused capability and commands, a conversation's panels
+# pane, an app panel from the drawer and its chart full screen, and nested
+# slots. The Swift side's unit tests run too (HalTests).
 #
 #   mobile/ios/smoke-test.sh                  # light appearance
 #   mobile/ios/smoke-test.sh --shots <dir>    # also light and dark screenshots of each step
@@ -25,7 +29,9 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 CORE=$HERE/../core
 OUT=${OUT:-/tmp/hal-ios-smoke}
-DEVICE_NAME=hal-ios-smoke
+# HAL_IOS_DEVICE: another scratch device, for runs side by side. Never a
+# device you use: the tests reset the app's pairings and its appearance.
+DEVICE_NAME=${HAL_IOS_DEVICE:-hal-ios-smoke}
 DERIVED=$HERE/build/DerivedData
 SHOTS=""
 case "${1:-}" in
@@ -151,18 +157,22 @@ xcrun simctl bootstatus "$udid" > /dev/null
 
 # Run the tests against two fresh fake hosts, in the appearance $1.
 run_tests() {
-  local appearance=$1 first second
+  local appearance=$1 first second third
   xcrun simctl ui "$udid" appearance "$appearance"
   start_host fake-host "Fake Mac"
   first=$link
   # Enough projects for the drawer to scroll.
   start_host fake-host-2 "Studio Mac" --extra-projects 14
   second=$link
-  echo "== two Macs ($appearance)"
+  # Plugin views, paired on their own (a pairing code is used once).
+  start_host fake-host-3 "Plugin Mac"
+  third=$link
+  echo "== two Macs, and plugin views ($appearance)"
   local only=(-only-testing:HalUITests)
   [ "$appearance" = light ] && only+=(-only-testing:HalTests)
   local result="$OUT/tests-$appearance.xcresult"
   if ! TEST_RUNNER_HAL_PAIR_LINK="$first" TEST_RUNNER_HAL_PAIR_LINK_2="$second" \
+    TEST_RUNNER_HAL_PAIR_LINK_3="$third" \
     TEST_RUNNER_HAL_SHOT_DIR="$SHOTS" TEST_RUNNER_HAL_SHOT_TAG="$appearance" \
     xcodebuild -project "$HERE/Hal.xcodeproj" -scheme Hal -derivedDataPath "$DERIVED" \
       -destination "id=$udid" -resultBundlePath "$result" "${only[@]}" \

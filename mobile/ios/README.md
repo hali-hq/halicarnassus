@@ -6,9 +6,11 @@ connection, encryption, state, path choice and markdown. The Swift side only
 adds what iOS has to do itself (TCP sockets, timers, the Keychain, network
 changes) and the screens.
 
-So far (stages 1 and 2 of T-rbdz): pairing by pasting the pairing code,
-several Macs, the drawer and each project's hub with its threads. The
-conversation itself (stage 3) and plugin panels (stage 4) are placeholders.
+So far (stages 1, 2 and 4 of T-rbdz): pairing by pasting the pairing code,
+several Macs, the drawer and each project's hub with its threads, and plugin
+views: a project's panels in its hub's tabs, a conversation's beside it,
+app-wide ones from the drawer, and code blocks a Mac plugin draws. The
+conversation itself (stage 3) is a placeholder.
 
 - `Hal/`: the app.
   - `SocketTransport.swift`: the core's sockets on `NWConnection`: reads in
@@ -28,8 +30,26 @@ conversation itself (stage 3) and plugin panels (stage 4) are placeholders.
   - `Drawer.swift`, `ProjectHubScreen.swift`, `ThreadRows.swift`,
     `ProjectTabPrefs.swift`: the drawer, a project's hub (its threads,
     subthreads folded, the folds kept per Mac) and what it remembers.
-  - `ThreadScreen.swift`, `ProjectPanelView.swift`: placeholders that stages 3
-    and 4 replace.
+  - Plugin views (Android's `PluginView.kt` and its neighbours), drawn from
+    the core's trees and scenes:
+    - `PluginStore.swift`: a Mac's mounted views (one object each, so a new
+      tree redraws only the screens showing it), scenes and icons.
+    - `UiTreeModel.swift`: a tree as SwiftUI draws it; a new tree reuses the
+      node objects of every subtree that didn't change, so only what changed
+      redraws.
+    - `PluginView.swift`, `UiFlexLayout.swift` (the flex box, as a SwiftUI
+      `Layout`), `PluginInteractive.swift` (inputs, menus, lazy lists,
+      splits, terminals, files, ⋮ commands, refused capabilities),
+      `PluginSlot.swift` (panels in panels), `PluginMarkdown.swift`.
+    - `VectorScene.swift`, `VectorViewer.swift`: scenes on a `Canvas`, and
+      full screen with pinch zoom that redraws the vectors, not a bitmap.
+    - `Panels.swift`, `ProjectPanelView.swift`: mounting panels and their
+      states, the conversation's panels pane, app panels, the hub's tab and
+      Customize tabs. `FenceCard.swift`: code blocks a plugin draws.
+    - `ThemeTokens.swift`: the token table plugins' colors resolve against.
+    - `DebugPanel.swift`: debug builds launched with
+      `-hal-debug-panel panel:fake/kitchen-sink` show a panel on its own.
+  - `ThreadScreen.swift`: placeholders that stage 3 replaces.
   - `PairView.swift`, `SettingsView.swift`, `Common.swift`, `Theme.swift`: the
     other screens and shared pieces.
 - `HalTests/`: unit tests (the credential store, a disposed connection
@@ -133,7 +153,8 @@ mobile/ios/smoke-test.sh --shots <dir>    # also screenshots of each step, light
 ```
 
 It builds the core, the fake host and the app, then uses a Simulator device
-of its own, `hal-ios-smoke` (made the first time on the newest iOS runtime),
+of its own, `hal-ios-smoke` (made the first time on the newest iOS runtime;
+`HAL_IOS_DEVICE` names another, for runs side by side),
 booted headless. It starts two fake hosts on free ports ("Fake Mac" and
 "Studio Mac") and runs the unit tests (Bonjour discovery among them: it
 advertises a service through the Mac's mDNS) and the UI tests: a bad code is
@@ -142,6 +163,11 @@ second Mac pairs from the drawer and the two switch, a project's hub folds its
 subthread and unfolds it, a thread slides over the hub and is dragged away,
 after a restart the app reconnects to both with the tokens it kept and the
 fold is kept, and unpairing each Mac in Settings ends on the pairing screen.
+A third fake host ("Plugin Mac") takes the plugin views' UI test: a project
+panel tab and Customize tabs, the tracker panel's input sent and cleared by
+the Mac, its lazy list, split, menu, refused capability and ⋮ commands, a
+conversation's panels pane, Token usage from the drawer with its chart full
+screen, and the kitchen sink's nested slots.
 It also checks the screen for a store that can't be read (`-hal-unreadable`,
 debug builds). It shuts the device down and stops the fake hosts when it's
 done.
