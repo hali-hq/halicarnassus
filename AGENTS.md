@@ -151,8 +151,8 @@ The user usually has several threads working on this repo at once.
   `cargo fmt` on a base without `rustfmt.toml`.
 - **Handing work to worker threads** (`hal thread new --worktree`):
   - Commit the issues first. A worktree only sees committed `.tasks/` files.
-  - Have every worker's branch reviewed by an agent that didn't write it. Send the must and
-    should findings back to the worker, and merge only once a review comes back clean.
+  - Have every worker's branch reviewed by an agent that didn't write it, as "Coordinating
+    workers and reviewers" below describes, and merge only once the review signs off.
   - Workers report by `hal thread send <coordinator> --queue`. That fails while the coordinator
     waits on a question to the user, so ask questions between reports, and check a quiet
     worker's thread file before assuming it's still busy.
@@ -169,6 +169,46 @@ The user usually has several threads working on this repo at once.
     stop if it does: don't chain the merge after it). Any `CONFLICT` line in its output means
     it conflicts. Land the branch with `git merge --squash`, not by applying its diff. After merging branches that touched the
     same crate, run that workspace's tests again: tests can disagree when git merges cleanly.
+
+### Coordinating workers and reviewers
+
+For work bigger than one thread, a coordinating thread plans, delegates, triages findings and
+merges. It doesn't write the code or review it itself. Three roles do the work, each its own
+thread:
+
+| Role | `--model`, `--effort` | Job |
+|---|---|---|
+| Builder | `hal.claude:claude-opus-5-5`, `medium` | Writes all the code, UI included |
+| Code reviewer | `hal.claude:claude-opus-5-5`, `high` | Correctness, quality, performance (`rust-review` for Rust); signs off |
+| Visual reviewer | `hal.antigravity:gemini-4-neon`, `high` | Runs the change and judges how it looks; signs off on screens |
+
+- **Stages and briefs.** Split the feature into stage issues linked with `blocked-by`, and commit
+  them first. Give each builder a brief in `/tmp` that stands on its own: what's merged, what
+  to read, the scope, the files it must not touch, how to test and how to report.
+- **Parallel stages** own separate files. Where they meet, one leaves a single hook (a view or
+  function in its own file) for the other to fill. Each builder and reviewer gets its own test
+  resources: data dir, simulator or emulator device, ports.
+- **Reviews.** When a builder reports, start the code reviewer and, for anything visible, the
+  visual reviewer, in parallel, on the builder's worktree. Reviewers don't edit the branch.
+  Findings are ranked must fix, should fix and nit, each with a concrete failure. Visual
+  findings name the screen and element, include a screenshot and say what it should be (a
+  value, a theme token, the Mac or Android screen to match), so the builder can act on them
+  without seeing the screen.
+- **The visual reviewer checks** light and dark, the smallest screen and the largest text size,
+  overflow and empty states, the platform's idioms, accessibility (labels, 44 pt touch
+  targets), and parity with the Mac app and the other phone app.
+- **Fix loop.** Send the findings back to the builder, nits included while the code is fresh.
+  Re-reviews go to the same reviewer and cover only the new commits. Merge only once each
+  reviewer has signed off on the exact commit you merge.
+- **Show the user the screenshots while the reviews run,** so seeing them doesn't hold up the
+  merge.
+- **New screens** (not ports of an existing one) can start with a short design note from the
+  visual reviewer, so its review checks the build against something agreed. A design pass
+  works the same way: the visual reviewer audits and writes findings, the builder fixes them,
+  the visual reviewer checks the result.
+- **Merge order can change.** If a later stage is ready first, merge it, then have the other
+  builder merge `main` at a named commit and do the wiring between them. The reviewer who
+  knows the landed stage reviews that merge.
 
 ## Performance
 
