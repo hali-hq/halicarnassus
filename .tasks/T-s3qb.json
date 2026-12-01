@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796149480,
+  "description": "Logic now duplicated in Kotlin (Android) and Swift (iOS stage 3, T-1fxf) that belongs in `mobile/core`:\n\n- Tool grouping in the transcript (findToolGroups, buildTranscriptRows, groupImages: about 170 lines). Could ride on TranscriptPatch as group rows.\n- The draft key format (DraftStore).\n- pickModel / pickEffort (a models helper).\n- ClientError's message: Swift's errorDescription is `String(reflecting:)`, so the app unpacks messages itself. A `message` accessor on the UniFFI error would serve both apps.\n\nSee also T-bavn (hub thread rows).",
+  "id": "T-s3qb",
+  "labels": [
+    "mobile"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Mobile core: transcript tool groups, draft keys, model picks and error messages for both apps",
+  "updated": 1796149480
+}
