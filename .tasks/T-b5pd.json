@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-m88d"
+  ],
+  "comments": [],
+  "created": 1796141492,
+  "description": "Once the iOS stages are in (T-ngqq … T-m88d), a design pass by a Gemini 4 Neon thread that can run the app on the Simulator and see it: make it feel like an iOS app (navigation, sheets, typography, Dynamic Type, dark mode, spacing) while matching the Android app's and the Mac's look. Functional porting stays with the stage workers; this is the look.",
+  "id": "T-b5pd",
+  "labels": [
+    "mobile",
+    "ios"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "iOS: design pass on the Simulator (Neon)",
+  "updated": 1796141492
+}

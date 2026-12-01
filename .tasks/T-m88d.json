@@ -1,0 +1,19 @@
+{
+  "blocked-by": [
+    "T-ngqq",
+    "T-1fxf"
+  ],
+  "comments": [],
+  "created": 1796141481,
+  "description": "Last stage of T-rbdz. Port `SettingsScreen.kt`, `AppearanceSheet.kt`, `Theme.kt`, `ThemeTokens.kt` (and `HalRadii`, per `docs/design/phone-plugin-views-ui.md`), `AppIcon.kt` (the alternate icons), and notifications while the app runs (`HalNotifications.kt`'s finished / needs input / failed, as local notifications; background delivery needs APNs, a separate issue). QR pairing with the camera (VisionKit's `DataScannerViewController`), next to the paste field: the Simulator has no camera, so it's untested until someone runs it on a device; hide it where the scanner isn't available.",
+  "id": "T-m88d",
+  "labels": [
+    "mobile",
+    "ios"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "iOS 5/5: settings, appearance and theme, app icon, notifications, QR pairing",
+  "updated": 1796141492
+}

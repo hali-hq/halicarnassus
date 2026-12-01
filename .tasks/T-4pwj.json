@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-ngqq"
+  ],
+  "comments": [],
+  "created": 1796141472,
+  "description": "Second stage of T-rbdz, on the stage 1 skeleton (T-ngqq). Port from the Android app, same behaviour:\n\n- `Network.kt`: which networks the phone is on (`NWPathMonitor`) and Bonjour discovery of paired Macs (`NWBrowser`; `NSLocalNetworkUsageDescription` and `NSBonjourServices` in Info.plist), fed to the core, which picks the path.\n- `Machine.kt`, `Hub.kt`: per-Mac state and the several-Macs hub (T-wydk).\n- `Drawer.kt`, `Navigation.kt`, `ProjectHubScreen.kt`, `ThreadRows.kt`, `ProjectTabPrefs.kt`: the Discord-style drawer, the project hub with its threads (subthreads folded, persisted) and the navigation between them, including dragging the conversation away (T-7rtj).\n- The thread screen itself is a placeholder here; it's stage 3.\n\nExtend `mobile/ios/smoke-test.sh` to cover what's added.",
+  "id": "T-4pwj",
+  "labels": [
+    "mobile",
+    "ios"
+  ],
+  "priority": 2,
+  "size": "l",
+  "status": "todo",
+  "title": "iOS 2/5: network paths, several Macs, drawer, project hub and thread lists",
+  "updated": 1796141472
+}

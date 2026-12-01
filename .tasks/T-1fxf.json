@@ -1,0 +1,19 @@
+{
+  "blocked-by": [
+    "T-ngqq",
+    "T-4pwj"
+  ],
+  "comments": [],
+  "created": 1796141475,
+  "description": "Third stage of T-rbdz. Port from the Android app, same behaviour: `ThreadScreen.kt`, `Transcript.kt`, `Markdown.kt` (on the core's markdown model), `ToolGroups.kt`, `ComposerMeta.kt` (model and context usage, switcher: T-nzce), `NewThreadScreen.kt` (T-91v8), `Attachments.kt`, `Gallery.kt`, `DraftStore.kt`, approvals and questions, queued and steering messages (T-ohlb), stop.\n\nExtend `mobile/ios/smoke-test.sh` to cover what's added.",
+  "id": "T-1fxf",
+  "labels": [
+    "mobile",
+    "ios"
+  ],
+  "priority": 2,
+  "size": "l",
+  "status": "todo",
+  "title": "iOS 3/5: thread screen: live transcript, markdown, composer, approvals, new thread",
+  "updated": 1796141492
+}

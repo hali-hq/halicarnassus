@@ -1,0 +1,19 @@
+{
+  "blocked-by": [
+    "T-ngqq",
+    "T-4pwj"
+  ],
+  "comments": [],
+  "created": 1796141478,
+  "description": "Fourth stage of T-rbdz: plugin views on iOS, drawn from the core's `UiTree`/`UiNode`/`UiScene`. Port `PluginView.kt`, `PluginInteractive.kt`, `UiFlexLayout.kt` (a SwiftUI `Layout`), `VectorSceneCanvas.kt`, `VectorViewer.kt`, `PluginSlot.kt`, `PanelsPane.kt`, `AppPanelScreen.kt`, `FenceCard.kt`. Follow `docs/design/phone-plugin-views-ui.md`, \"Notes for SwiftUI\" sections. Panels by scope (T-2o14), nested slots (T-dh55), interactive panels and permission prompts (T-egkd). This also does T-f3mp's iOS half (code-block renderers in conversations), once stage 3's transcript is in.\n\nExtend `mobile/ios/smoke-test.sh` to cover what's added.",
+  "id": "T-5owc",
+  "labels": [
+    "mobile",
+    "ios"
+  ],
+  "priority": 2,
+  "size": "l",
+  "status": "todo",
+  "title": "iOS 4/5: plugin views: flex layout, vector scenes, interactive panels, code-block renderers",
+  "updated": 1796141492
+}

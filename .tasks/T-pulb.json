@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1796141484,
+  "description": "iOS suspends an app's sockets in the background, so the Android approach (a background connection) doesn't work. Notifications need APNs: a relay the Mac can reach that holds the APNs key, and a paid Apple Developer account. The Simulator can receive real APNs pushes on Apple silicon, and `xcrun simctl push` fakes them, so it can be built without an iPhone. Undecided: whether to do it, and where the relay runs.",
+  "id": "T-pulb",
+  "labels": [
+    "mobile",
+    "ios"
+  ],
+  "priority": 4,
+  "size": "l",
+  "status": "backlog",
+  "title": "iOS background notifications: APNs and a relay",
+  "updated": 1796141484
+}
