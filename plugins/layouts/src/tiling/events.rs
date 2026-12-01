@@ -249,7 +249,8 @@ impl Tiling {
                 }
                 false
             }
-            // A click on a pane's header, off its buttons and title.
+            // A click on a pane's header, tab strip, or empty-pane body, off
+            // its buttons and title.
             ("tile-focus-pane", Some(id)) => {
                 let changed = self.focus_pane(id);
                 self.give_keyboard(id);

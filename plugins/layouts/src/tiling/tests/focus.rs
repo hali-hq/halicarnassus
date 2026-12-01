@@ -132,6 +132,7 @@ fn header_nodes(t: &Tiling, pane: u32, top: bool) -> Vec<hal_sdk::Node> {
         active: OnceCell::new(),
         live: OnceCell::new(),
         threads: OnceCell::new(),
+        now: OnceCell::new(),
         open: Vec::new(),
         panes: 3,
         focused: 3,
@@ -267,6 +268,7 @@ fn focusing_a_pane_keeps_header_and_body_element_ids_stable() {
             active: OnceCell::new(),
             live: OnceCell::new(),
             threads: OnceCell::new(),
+            now: OnceCell::new(),
             open: Vec::new(),
             panes: 3,
             focused,
@@ -296,4 +298,75 @@ fn focusing_a_pane_keeps_header_and_body_element_ids_stable() {
     // shift it.
     let header = header_nodes(&t, 10, false);
     assert!(header.iter().any(|n| n.id.as_deref() == Some("header-view")));
+}
+
+#[test]
+fn empty_pane_body_focuses_its_pane_with_the_arrow_cursor() {
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.insert(3, Pane::new(11, ""), Axis::Horizontal, false, &mut next);
+    let cx = Ctx {
+        catalog: Vec::new(),
+        recent: OnceCell::from(Vec::new()),
+        active: OnceCell::from(None),
+        live: OnceCell::from(Vec::new()),
+        threads: OnceCell::from(Vec::new()),
+        now: OnceCell::from(0),
+        open: Vec::new(),
+        panes: 3,
+        focused: 3,
+        ghost: None,
+        widths: Vec::new(),
+        glow: None,
+        bare: false,
+        numbered: Vec::new(),
+        workspace: 0,
+        dragging: None,
+    };
+    let nodes = t.empty_pane(t.root.pane(11).unwrap(), &cx).into_nodes();
+    let root = nodes.last().unwrap();
+    let click = root.on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.as_str());
+    assert_eq!(click, Some("tile-focus-pane:11"));
+    let cursor = root.style.iter().rev().find_map(|s| match s {
+        Style::Cursor(c) => Some(*c),
+        _ => None,
+    });
+    assert_eq!(cursor, Some(CursorStyle::Arrow));
+}
+
+#[test]
+fn tab_strip_empty_space_focuses_its_pane_with_the_arrow_cursor() {
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    let mut p = Pane::new(10, "panel:hal.tasks/tasks");
+    p.add_tab("panel:hal.files/files");
+    t.root.insert(3, p, Axis::Horizontal, false, &mut next);
+    let cx = Ctx {
+        catalog: Vec::new(),
+        recent: OnceCell::new(),
+        active: OnceCell::new(),
+        live: OnceCell::new(),
+        threads: OnceCell::new(),
+        now: OnceCell::new(),
+        open: Vec::new(),
+        panes: 3,
+        focused: 3,
+        ghost: None,
+        widths: Vec::new(),
+        glow: None,
+        bare: false,
+        numbered: Vec::new(),
+        workspace: 0,
+        dragging: None,
+    };
+    let nodes = t.tab_strip(t.root.pane(10).unwrap(), true, false, &cx).into_nodes();
+    let root = nodes.last().unwrap();
+    assert_eq!(root.id.as_deref(), Some("tabs"));
+    let click = root.on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.as_str());
+    assert_eq!(click, Some("tile-focus-pane:10"));
+    let cursor = root.style.iter().rev().find_map(|s| match s {
+        Style::Cursor(c) => Some(*c),
+        _ => None,
+    });
+    assert_eq!(cursor, Some(CursorStyle::Arrow));
 }

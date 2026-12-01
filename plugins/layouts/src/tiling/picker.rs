@@ -175,7 +175,7 @@ impl Tiling {
         let catalog = self.pickable(with_files(cx.catalog.clone(), query));
         let rows = picker_items(&catalog, query, &cx.ranking());
         let searching = !query.trim().is_empty();
-        let now = host::now();
+        let now = cx.now();
         let mut list = div()
             .id(picker_list_id(id))
             .flex_col()

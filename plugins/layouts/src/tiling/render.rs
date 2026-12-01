@@ -16,6 +16,8 @@ pub(super) struct Ctx {
     /// Every thread (`host::threads`), for when each was last active; also
     /// fetched when a picker is drawn.
     pub(super) threads: OnceCell<Vec<ThreadSummary>>,
+    /// Current time (`host::now`), also fetched when a picker is drawn.
+    pub(super) now: OnceCell<u64>,
     /// What the panes show, in every workspace (see
     /// [`Tiling::open_references`]).
     pub(super) open: Vec<String>,
@@ -65,8 +67,12 @@ impl Ctx {
 
     /// What a picker ranks by.
     pub(super) fn ranking(&self) -> Ranking<'_> {
-        let live = self.live.get_or_init(|| util::live_threads(self.threads(), host::now()));
+        let live = self.live.get_or_init(|| util::live_threads(self.threads(), self.now()));
         Ranking { recent: self.recent(), active: self.active(), live, open: &self.open }
+    }
+
+    pub(super) fn now(&self) -> u64 {
+        *self.now.get_or_init(host::now)
     }
 
     pub(super) fn threads(&self) -> &[ThreadSummary] {
@@ -141,6 +147,7 @@ impl Tiling {
             active: OnceCell::new(),
             live: OnceCell::new(),
             threads: OnceCell::new(),
+            now: OnceCell::new(),
             open: self.open_references(),
             panes: self.pane_count(),
             focused: self.command_pane(),
@@ -355,7 +362,6 @@ impl Tiling {
         let id = pane.id;
         let height = TAB_STRIP_H;
         let mut strip = div()
-            .id("tabs")
             .h(height)
             .flex_none()
             .flex_row()
@@ -452,7 +458,7 @@ impl Tiling {
                     .when(menu == Some((id, ix)), |d| d.child(self.tab_menu(id, &shown))),
             );
         }
-        strip
+        let strip = strip
             .when_some(self.incoming_tab(pane), |d, show| d.child(ghost_tab(&cx.title(show))))
             .child(
                 div()
@@ -486,25 +492,49 @@ impl Tiling {
                             d.child(Self::confirm_card(pane, cx))
                         }),
                 )
-            })
+            });
+        // A click on the empty space of the strip focuses the pane (around
+        // `strip`, not on it, so `window_drag` still sees the press first).
+        div()
+            .id("tabs")
+            .flex_none()
+            .on_click(action("tile-focus-pane", id))
+            .cursor(CursorStyle::Arrow)
+            .child(strip)
     }
 
     /// A pane that shows nothing yet: the picker, in place, as tall as the
     /// pane.
     pub(super) fn empty_pane(&self, pane: &Pane, cx: &Ctx) -> El {
-        div().flex_1().min_h_0().flex_col().items_center().pt(28.).pb(12.).px(16.).child(
-            div()
-                .w_full()
-                .max_w(680.)
-                .flex_1()
-                .min_h_0()
-                .flex_col()
-                .gap(8.)
-                .child(
-                    text("What should this pane show?").text_sm().medium().text_color("text-muted"),
-                )
-                .child(self.picker(pane, cx, true)),
-        )
+        // An empty pane mounts no child view, so the host can't tell when the
+        // user clicks in it: clicking anywhere off a picker row focuses the
+        // pane (and its filter field), while keeping the arrow cursor.
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex_col()
+            .items_center()
+            .pt(28.)
+            .pb(12.)
+            .px(16.)
+            .on_click(action("tile-focus-pane", pane.id))
+            .cursor(CursorStyle::Arrow)
+            .child(
+                div()
+                    .w_full()
+                    .max_w(680.)
+                    .flex_1()
+                    .min_h_0()
+                    .flex_col()
+                    .gap(8.)
+                    .child(
+                        text("What should this pane show?")
+                            .text_sm()
+                            .medium()
+                            .text_color("text-muted"),
+                    )
+                    .child(self.picker(pane, cx, true)),
+            )
     }
 
     pub(super) fn header(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
