@@ -173,7 +173,7 @@ The user usually has several threads working on this repo at once.
 ### Coordinating workers and reviewers
 
 For work bigger than one thread, a coordinating thread plans, delegates, triages findings and
-merges. It doesn't write the code or review it itself. Three roles do the work, each its own
+merges. It doesn't write the code or review it itself. These roles do the work, each its own
 thread:
 
 | Role | `--model`, `--effort` | Job |
@@ -181,7 +181,14 @@ thread:
 | Builder | `hal.claude:claude-opus-5-5`, `medium` | Writes all the code, UI included |
 | Code reviewer | `hal.claude:claude-opus-5-5`, `high` | Correctness, quality, performance (`rust-review` for Rust); signs off |
 | Visual reviewer | `hal.antigravity:gemini-4-neon`, `high` | Runs the change and judges how it looks; signs off on screens |
+| Design challenger | `hal.codex:gpt-6.2-astra`, `high` | Attacks an architectural design before it's built; only when the user agrees |
 
+- **Architectural decisions get a challenge offer.** Before building a new subsystem, a change
+  to a contract (the WIT, the remote protocol, persisted formats) or anything else that's
+  costly to undo, write the design down and offer the user an adversarial review of it by the
+  design challenger. Don't start one unasked: propose it, say what it would look at, and let
+  the user decide. Its brief asks it to find what breaks, what's missing and what a simpler
+  design would be; the findings go back into the design before the builder starts.
 - **Stages and briefs.** Split the feature into stage issues linked with `blocked-by`, and commit
   them first. Give each builder a brief in `/tmp` that stands on its own: what's merged, what
   to read, the scope, the files it must not touch, how to test and how to report.
