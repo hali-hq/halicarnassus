@@ -1,0 +1,12 @@
+{
+  "comments": [],
+  "created": 1796096551,
+  "description": "A model id without a provider prefix is read as Claude's in many places: `agent::plugins::qualify_model` (saved threads in src/thread.rs, global and project settings in src/settings.rs and src/app_state.rs, `new-thread-defaults` in host_api, the phone's model list in src/remote/mod.rs) and the SDK's `models::saved_model_id` (schedules, local hand-over). The user calls this a code smell (2026-11-30): only the new-thread model check (T-c0tj) dropped it so far.\n\nWanted: migrate saved bare ids to `hal.claude:…` once (threads, settings, project settings, plugin kv such as schedules), then delete `qualify_model`, `saved_model_id` and the Bedrock special case in `provider_of`. Claude's plugin already declares the id prefixes it takes (`model_prefixes`), Bedrock's included.",
+  "id": "T-d089",
+  "labels": [],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Stop reading bare model ids as Claude's",
+  "updated": 1796096551
+}
