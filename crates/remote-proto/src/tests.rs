@@ -450,6 +450,9 @@ fn plain_summary() -> ThreadSummary {
         branch: None,
         status: ThreadStatus::Idle,
         needs_input: false,
+        pending_question: false,
+        bg_agents: 0,
+        bg_commands: 0,
         unseen: false,
         updated_at: 1,
         parent: None,
@@ -474,6 +477,23 @@ fn summaries_from_an_older_mac_have_no_model_details_or_context() {
     assert_eq!(summary, plain_summary());
     // And a summary with none of them reads as the old one did.
     assert_eq!(round_trip(&plain_summary()), old);
+}
+
+#[test]
+fn summaries_carry_pending_question_and_background_counts() {
+    let summary = ThreadSummary {
+        needs_input: true,
+        pending_question: true,
+        bg_agents: 2,
+        bg_commands: 1,
+        ..plain_summary()
+    };
+    let wire = round_trip(&summary);
+    assert_eq!(wire["pending_question"], true);
+    assert_eq!(wire["bg_agents"], 2);
+    assert_eq!(wire["bg_commands"], 1);
+    let back: ThreadSummary = serde_json::from_value(wire).unwrap();
+    assert_eq!(back, summary);
 }
 
 #[test]

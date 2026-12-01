@@ -18,6 +18,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -31,8 +32,13 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Schedule
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.SmartToy
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -54,14 +60,20 @@ import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -340,41 +352,133 @@ fun ConnectionBanner(machine: Machine, modifier: Modifier = Modifier) {
 private const val TAILSCALE_PACKAGE = "com.tailscale.ipn"
 
 /**
- * A thread's state at a glance, matching desktop `plugins/sidebar`:
- * amber dot when waiting on input, pulsing sand dot while working,
- * green dot when finished unseen.
+ * Static dotted circle matching desktop's `circle-dashed` icon for active turns.
+ */
+@Composable
+fun DottedCircleIcon(
+    color: Color,
+    size: Dp,
+    modifier: Modifier = Modifier,
+    contentDescription: String? = null,
+) {
+    val semanticsMod = if (contentDescription != null) {
+        modifier.semantics { this.contentDescription = contentDescription }
+    } else {
+        modifier
+    }
+    Canvas(semanticsMod.size(size)) {
+        val stroke = (this.size.minDimension * 0.14f).coerceAtLeast(1.3.dp.toPx())
+        val inset = stroke / 2f
+        val arcSize = Size(this.size.width - stroke, this.size.height - stroke)
+        val segments = 7
+        val step = 360f / segments
+        val sweep = step * 0.48f
+        for (i in 0 until segments) {
+            drawArc(
+                color = color,
+                startAngle = -90f + i * step,
+                sweepAngle = sweep,
+                useCenter = false,
+                topLeft = Offset(inset, inset),
+                size = arcSize,
+                style = Stroke(width = stroke, cap = StrokeCap.Round),
+            )
+        }
+    }
+}
+
+/**
+ * Quiet orthogonal chips for idle threads with running background subagents or
+ * shell commands, matching desktop `plugins/sidebar`.
+ */
+@Composable
+fun BackgroundStatusChips(thread: ThreadInfo, modifier: Modifier = Modifier) {
+    if (thread.running || (thread.bgAgents <= 0 && thread.bgCommands <= 0)) return
+    val colors = HalTheme.colors
+    val purple = colors.series.getOrElse(2) { colors.info }
+    Row(
+        modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (thread.bgAgents > 0) {
+            val cd = pluralStringResource(R.plurals.cd_bg_agents, thread.bgAgents, thread.bgAgents)
+            Row(
+                Modifier
+                    .clearAndSetSemantics { contentDescription = cd }
+                    .clip(HalTheme.shapes.badge)
+                    .background(purple.copy(alpha = 0.14f))
+                    .border(1.dp, colors.borderStrong, HalTheme.shapes.badge)
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Icon(Icons.Outlined.SmartToy, contentDescription = null, tint = purple, modifier = Modifier.size(11.dp))
+                Text(
+                    thread.bgAgents.toString(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = purple,
+                    maxLines = 1,
+                )
+            }
+        }
+        if (thread.bgCommands > 0) {
+            val cd = pluralStringResource(R.plurals.cd_bg_commands, thread.bgCommands, thread.bgCommands)
+            Row(
+                Modifier
+                    .clearAndSetSemantics { contentDescription = cd }
+                    .clip(HalTheme.shapes.badge)
+                    .background(colors.surfaceRaised)
+                    .border(1.dp, colors.borderStrong, HalTheme.shapes.badge)
+                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
+                Icon(Icons.Outlined.Terminal, contentDescription = null, tint = colors.textMuted, modifier = Modifier.size(11.dp))
+                Text(
+                    thread.bgCommands.toString(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.textMuted,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * A thread's turn state at a glance, matching desktop `plugins/sidebar`:
+ * amber question/shield when waiting on input, static blue dotted circle while
+ * working, green circled check when finished unseen.
  */
 @Composable
 fun ThreadStatusIcon(thread: ThreadInfo, modifier: Modifier = Modifier, size: Dp = 22.dp) {
     val colors = HalTheme.colors
-    val dotSize = if (size <= 16.dp) 8.dp else 9.dp
+    val iconSize = if (size <= 16.dp) 14.dp else 16.dp
     Box(modifier.size(size), contentAlignment = Alignment.Center) {
         when {
             thread.needsInput -> {
-                val cd = stringResource(R.string.cd_needs_input)
-                Box(
-                    Modifier
-                        .semantics { contentDescription = cd }
-                        .size(dotSize)
-                        .clip(HalTheme.shapes.pill)
-                        .background(colors.warning),
+                val cd = stringResource(
+                    if (thread.pendingQuestion) R.string.cd_waiting_answer else R.string.cd_waiting_permission,
+                )
+                Icon(
+                    imageVector = if (thread.pendingQuestion) Icons.AutoMirrored.Outlined.HelpOutline else Icons.Outlined.Shield,
+                    contentDescription = cd,
+                    tint = colors.warning,
+                    modifier = Modifier.size(iconSize),
                 )
             }
-            thread.running -> PulsingDot(
-                color = colors.accent,
-                size = dotSize,
+            thread.running -> DottedCircleIcon(
+                color = colors.info,
+                size = iconSize,
                 contentDescription = stringResource(R.string.cd_working),
             )
-            thread.unseen -> {
-                val cd = stringResource(R.string.cd_unseen)
-                Box(
-                    Modifier
-                        .semantics { contentDescription = cd }
-                        .size(dotSize)
-                        .clip(HalTheme.shapes.pill)
-                        .background(colors.success),
-                )
-            }
+            thread.unseen -> Icon(
+                imageVector = Icons.Outlined.CheckCircle,
+                contentDescription = stringResource(R.string.cd_unseen),
+                tint = colors.success,
+                modifier = Modifier.size(iconSize),
+            )
         }
     }
 }

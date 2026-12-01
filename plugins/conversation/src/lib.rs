@@ -2772,6 +2772,11 @@ impl Conversation {
         // room for the drawer's button.
         let tiny = titled && width > 0. && width < TINY_HEADER_BELOW;
         let summaries = width <= 0. || width >= SUMMARIES_BELOW;
+        let (bg_agents, bg_commands) = if running || info.needs_input || summaries {
+            (0, 0)
+        } else {
+            count_background_tasks(&host::thread_tasks(&info.id))
+        };
         let row = row
             .on_right_click(session)
             .when(titled, |d| {
@@ -2785,21 +2790,11 @@ impl Conversation {
                         .child(title),
                 )
             })
-            .when(info.needs_input, |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .size(7.)
-                        .rounded_full()
-                        .bg("warning")
-                        .tooltip("Waiting for you"),
-                )
-            })
-            .when(running && !info.needs_input, |d| d.child(spinner()))
-            // Idle, with work still going in the background: still working.
-            .when(!running && !info.needs_input && in_background(&info.id), |d| {
-                d.child(div().flex_none().tooltip("Working in the background").child(spinner()))
-            });
+            .when(info.needs_input, |d| d.child(thread_input_mark(info.pending_question)))
+            .when(running && !info.needs_input, |d| d.child(thread_working_mark()))
+            // Narrow header (drawer summaries hidden): quiet background chips.
+            .when(bg_agents > 0, |d| d.child(background_agent_chip(bg_agents)))
+            .when(bg_commands > 0, |d| d.child(background_command_chip(bg_commands)));
         // No room for the drawer's button: it's a right-click away, and
         // hangs from the end of the row.
         if tiny {
@@ -3242,12 +3237,6 @@ fn place_line(thread: &str, width: f32) -> El {
                 }),
         ),
     )
-}
-
-/// Whether `thread` has work running in the background (commands,
-/// monitors, subagents).
-fn in_background(thread: &str) -> bool {
-    host::thread_tasks(thread).iter().any(|t| t.background && t.status == "running")
 }
 
 fn thread_project_name(thread_id: &str, cwd: &str) -> String {

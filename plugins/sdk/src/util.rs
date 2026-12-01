@@ -430,6 +430,7 @@ mod tests {
             status,
             updated_at: now - age,
             needs_input,
+            pending_question: false,
             plugin_source: None,
             parent: None,
         };

@@ -632,6 +632,7 @@ mod tests {
             status: ThreadStatus::Idle,
             updated_at: 0,
             needs_input: false,
+            pending_question: false,
             plugin_source: None,
             parent: None,
         }];

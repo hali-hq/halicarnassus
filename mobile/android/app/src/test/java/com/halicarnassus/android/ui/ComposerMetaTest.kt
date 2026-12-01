@@ -53,7 +53,8 @@ class ComposerMetaTest {
 
     private fun thread(model: String?, modelId: String?) = ThreadInfo(
         id = "t", title = null, project = "/p", cwd = "/p", branch = null, running = false,
-        needsInput = false, unseen = false, updatedAt = 0, parent = null, model = model,
+        needsInput = false, pendingQuestion = false, bgAgents = 0, bgCommands = 0, unseen = false,
+        updatedAt = 0, parent = null, model = model,
         modelId = modelId, modelName = null, effort = null, effortLevels = emptyList(),
         mode = null, context = null, outbox = emptyList(),
     )

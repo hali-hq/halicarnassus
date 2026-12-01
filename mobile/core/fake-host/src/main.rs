@@ -370,6 +370,9 @@ impl World {
                 branch: branch.map(str::to_owned),
                 status: ThreadStatus::Idle,
                 needs_input: false,
+                pending_question: false,
+                bg_agents: 0,
+                bg_commands: 0,
                 unseen: false,
                 updated_at: now(),
                 parent: parent.map(str::to_owned),
@@ -647,6 +650,7 @@ impl World {
         let t = self.thread_mut(thread);
         t.status = ThreadStatus::Running;
         t.needs_input = true;
+        t.pending_question = false;
     }
 
     fn seed_question(&mut self, thread: &str) {
@@ -696,6 +700,7 @@ impl World {
         let t = self.thread_mut(thread);
         t.status = ThreadStatus::Running;
         t.needs_input = true;
+        t.pending_question = true;
     }
 
     // -----------------------------------------------------------------------
@@ -1236,6 +1241,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 let t = w.thread_mut(&thread);
                 t.status = ThreadStatus::Idle;
                 t.needs_input = false;
+                t.pending_question = false;
                 w.tell_thread(&thread);
                 w.push_and_tell(&thread, ItemKind::Notice { text: "Stopped".into(), error: false });
                 ok(Response::Done)
@@ -1274,7 +1280,9 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 truncated: false,
             });
             w.tell_items(&thread, &[ix]);
-            w.thread_mut(&thread).needs_input = false;
+            let t = w.thread_mut(&thread);
+            t.needs_input = false;
+            t.pending_question = false;
             w.tell_thread(&thread);
             w.withdraw_notify(&thread);
             drop(w);
@@ -1305,7 +1313,9 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 truncated: false,
             });
             w.tell_items(&thread, &[ix]);
-            w.thread_mut(&thread).needs_input = false;
+            let t = w.thread_mut(&thread);
+            t.needs_input = false;
+            t.pending_question = false;
             w.tell_thread(&thread);
             w.withdraw_notify(&thread);
             drop(w);

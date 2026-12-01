@@ -2426,6 +2426,7 @@ fn thread_summary(t: &Thread) -> t::ThreadSummary {
         status: status(&t.status),
         updated_at: t.updated_at,
         needs_input: t.has_pending_permission(),
+        pending_question: t.pending_question(),
         plugin_source: t.plugin_source.clone(),
         parent: t.parent.as_ref().map(to_wit_parent),
     }
@@ -2541,6 +2542,7 @@ fn thread_info(t: &Thread, model: Option<String>) -> t::ThreadInfo {
             message_parts: c.message_parts.clone(),
         }),
         needs_input: t.has_pending_permission(),
+        pending_question: t.pending_question(),
         plugin_source: t.plugin_source.clone(),
         session_id: t.session_id.clone(),
         outbox: t

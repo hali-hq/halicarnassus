@@ -758,44 +758,74 @@ fn same_status(a: Option<&t::EntryStatus>, b: Option<&t::EntryStatus>) -> bool {
     }
 }
 
-/// A thread's status in lists: waiting for you beats working, which beats
-/// work in the background (still working, as far as you're concerned), which
-/// beats a finished turn you haven't looked at.
+/// A thread's status in lists: waiting for you beats active work, which beats
+/// a finished turn you haven't looked at, which beats idle background work
+/// (subagents, then shell/monitor processes).
 fn thread_status(thread: &crate::thread::Thread) -> Option<t::EntryStatus> {
+    let waiting = match thread.pending_prompts().next() {
+        Some((_, tool)) if tool.name == "AskUserQuestion" => Waiting::Question,
+        Some(_) => Waiting::Permission,
+        None => Waiting::None,
+    };
     status_of(ThreadState {
-        waiting: thread.has_pending_permission(),
+        waiting,
         running: thread.is_running(),
-        background: thread.working_in_background(),
         unseen: thread.finished_unseen(),
+        bg_agents: thread.background_agent_count(),
+        bg_commands: thread.background_command_count(),
     })
+}
+
+/// Which prompt, if any, is waiting on the user.
+#[derive(Clone, Copy, Default)]
+enum Waiting {
+    #[default]
+    None,
+    /// A tool permission approval waits for the user.
+    Permission,
+    /// An `AskUserQuestion` card waits for the user's answer.
+    Question,
 }
 
 /// What [`thread_status`] goes by.
 #[derive(Clone, Copy, Default)]
 struct ThreadState {
-    /// A permission prompt or question waits for the user.
-    waiting: bool,
+    waiting: Waiting,
     /// A turn runs.
     running: bool,
-    /// Background work runs.
-    background: bool,
     /// A finished turn the user hasn't looked at.
     unseen: bool,
+    /// Background subagents still running.
+    bg_agents: u32,
+    /// Background shell commands or monitors still running.
+    bg_commands: u32,
 }
 
 fn status_of(state: ThreadState) -> Option<t::EntryStatus> {
-    let (kind, label) = if state.waiting {
-        (t::StatusKind::Attention, "Waiting for you")
-    } else if state.running {
-        (t::StatusKind::Working, "Working")
-    } else if state.background {
-        (t::StatusKind::Working, "Working in the background")
-    } else if state.unseen {
-        (t::StatusKind::Done, "Finished")
-    } else {
-        return None;
+    let (kind, label) = match state.waiting {
+        Waiting::Question => (t::StatusKind::Question, "Waiting for your answer".into()),
+        Waiting::Permission => (t::StatusKind::Attention, "Waiting for permission".into()),
+        Waiting::None if state.running => (t::StatusKind::Working, "Working".into()),
+        Waiting::None if state.unseen => (t::StatusKind::Done, "Finished".into()),
+        Waiting::None if state.bg_agents > 0 => {
+            let label = if state.bg_agents == 1 {
+                "Waiting on 1 subagent".into()
+            } else {
+                format!("Waiting on {} subagents", state.bg_agents)
+            };
+            (t::StatusKind::Waiting, label)
+        }
+        Waiting::None if state.bg_commands > 0 => {
+            let label = if state.bg_commands == 1 {
+                "1 background process".into()
+            } else {
+                format!("{} background processes", state.bg_commands)
+            };
+            (t::StatusKind::Background, label)
+        }
+        Waiting::None => return None,
     };
-    Some(t::EntryStatus { kind, label: label.into() })
+    Some(t::EntryStatus { kind, label })
 }
 
 /// Every project's threads, each with its project, in one list: most
@@ -1031,24 +1061,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_thread_working_in_the_background_isn_t_finished() {
+    fn thread_status_separates_turn_state_from_background_work() {
         let kind = |state| status_of(state).map(|s| (s.kind, s.label));
-        let unseen = ThreadState { unseen: true, ..Default::default() };
         assert_eq!(kind(ThreadState::default()), None);
+
+        // Background commands alone get StatusKind::Background (not Working).
+        let bg_cmd = ThreadState { bg_commands: 1, ..Default::default() };
+        assert_eq!(kind(bg_cmd), Some((t::StatusKind::Background, "1 background process".into())));
+        assert_eq!(
+            kind(ThreadState { bg_commands: 2, ..Default::default() }),
+            Some((t::StatusKind::Background, "2 background processes".into()))
+        );
+
+        // Background subagents outrank plain background commands.
+        let bg_agent = ThreadState { bg_agents: 1, ..bg_cmd };
+        assert_eq!(kind(bg_agent), Some((t::StatusKind::Waiting, "Waiting on 1 subagent".into())));
+
+        // A finished unseen turn beats background work (server still up doesn't hide Done).
+        let unseen = ThreadState { unseen: true, ..bg_agent };
         assert_eq!(kind(unseen), Some((t::StatusKind::Done, "Finished".into())));
-        // Background work beats a finish: the thread isn't done yet.
-        let background = ThreadState { background: true, ..unseen };
+
+        // Active turn beats Done and background work.
+        let running = ThreadState { running: true, ..unseen };
+        assert_eq!(kind(running), Some((t::StatusKind::Working, "Working".into())));
+
+        // Permission and question prompts beat everything; question has its own kind.
         assert_eq!(
-            kind(background),
-            Some((t::StatusKind::Working, "Working in the background".into()))
+            kind(ThreadState { waiting: Waiting::Permission, ..running }),
+            Some((t::StatusKind::Attention, "Waiting for permission".into()))
         );
         assert_eq!(
-            kind(ThreadState { running: true, ..background }),
-            Some((t::StatusKind::Working, "Working".into()))
-        );
-        assert_eq!(
-            kind(ThreadState { waiting: true, running: true, ..background }),
-            Some((t::StatusKind::Attention, "Waiting for you".into()))
+            kind(ThreadState { waiting: Waiting::Question, ..running }),
+            Some((t::StatusKind::Question, "Waiting for your answer".into()))
         );
     }
 

@@ -496,13 +496,23 @@ pub fn ghost_button(label: impl Into<String>) -> El {
         .child(text(label))
 }
 
-/// A catalog entry's status (`CatalogEntry::status`) as a small mark: the
-/// spinner while working, else a dot in [`status_color`]. Its label is the
-/// tooltip; put the label beside it yourself where there's room.
+/// A catalog entry's status (`CatalogEntry::status`) as a small static mark:
+/// blue dotted circle while working, amber shield/question when waiting on
+/// the user, purple bot for background subagents, muted terminal for
+/// background shell commands, green circled check when done, else a dot in
+/// [`status_color`]. Its label is the tooltip; put the label beside it
+/// yourself where there's room.
 pub fn status_mark(status: &crate::EntryStatus) -> El {
     let mark = match status.kind {
-        crate::StatusKind::Working => spinner(),
-        kind => div().size(7.).rounded_full().bg(status_color(kind)),
+        crate::StatusKind::Working => icon("circle-dashed").size(12.5).text_color("info"),
+        crate::StatusKind::Attention => icon("shield").size(12.).text_color("warning"),
+        crate::StatusKind::Question => icon("help").size(12.).text_color("warning"),
+        crate::StatusKind::Waiting => icon("bot").size(12.).text_color("series-3"),
+        crate::StatusKind::Background => icon("terminal").size(11.5).text_color("text-muted"),
+        crate::StatusKind::Done => icon("circle-check").size(12.5).text_color("success"),
+        crate::StatusKind::Failed | crate::StatusKind::Info => {
+            div().size(7.).rounded_full().bg(status_color(status.kind))
+        }
     };
     div()
         .flex_none()
@@ -514,15 +524,103 @@ pub fn status_mark(status: &crate::EntryStatus) -> El {
         .child(mark)
 }
 
-/// The theme token for a kind of status: amber waiting for you, green done,
-/// red failed, faint otherwise.
+/// The theme token for a kind of status: blue working, amber waiting for you,
+/// purple waiting on subagents, muted background command, green done, red
+/// failed, faint otherwise.
 pub fn status_color(kind: crate::StatusKind) -> &'static str {
     match kind {
-        crate::StatusKind::Attention => "warning",
+        crate::StatusKind::Working => "info",
+        crate::StatusKind::Attention | crate::StatusKind::Question => "warning",
+        crate::StatusKind::Waiting => "series-3",
+        crate::StatusKind::Background => "text-muted",
         crate::StatusKind::Done => "success",
         crate::StatusKind::Failed => "danger",
-        crate::StatusKind::Working | crate::StatusKind::Info => "text-faint",
+        crate::StatusKind::Info => "text-faint",
     }
+}
+
+/// Count running background tasks split into `(subagents, commands)`.
+pub fn count_background_tasks(tasks: &[crate::BackgroundTask]) -> (usize, usize) {
+    let mut agents = 0;
+    let mut commands = 0;
+    for task in tasks.iter().filter(|t| t.background && t.status == "running") {
+        if task.kind == "local_agent" || matches!(task.tool.as_deref(), Some("Agent" | "Task")) {
+            agents += 1;
+        } else {
+            commands += 1;
+        }
+    }
+    (agents, commands)
+}
+
+/// Active-turn thread status mark: static blue dotted circle.
+pub fn thread_working_mark() -> El {
+    status_mark(&crate::EntryStatus { kind: crate::StatusKind::Working, label: "Working".into() })
+}
+
+/// Needs-input thread status mark: amber question circle or permission shield.
+pub fn thread_input_mark(question: bool) -> El {
+    let (kind, label) = if question {
+        (crate::StatusKind::Question, "Waiting for your answer")
+    } else {
+        (crate::StatusKind::Attention, "Waiting for permission")
+    };
+    status_mark(&crate::EntryStatus { kind, label: label.into() })
+}
+
+/// Finished-unseen thread status mark: green circled check.
+pub fn thread_done_mark() -> El {
+    status_mark(&crate::EntryStatus { kind: crate::StatusKind::Done, label: "Finished".into() })
+}
+
+/// Quiet chip for idle threads waiting on running background subagents.
+pub fn background_agent_chip(count: usize) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(3.)
+        .h(16.)
+        .px(4.)
+        .rounded(crate::ui::BADGE_RADIUS)
+        .bg(faded("series-3", 0.14))
+        .border_1()
+        .border_color("border-strong")
+        .text_xs()
+        .medium()
+        .text_color("series-3")
+        .tooltip(if count == 1 {
+            "Waiting on 1 subagent".to_owned()
+        } else {
+            format!("Waiting on {count} subagents")
+        })
+        .child(icon("bot").size(10.5))
+        .child(text(count.to_string()))
+}
+
+/// Quiet chip for idle threads with running background shell/monitor processes.
+pub fn background_command_chip(count: usize) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(3.)
+        .h(16.)
+        .px(4.)
+        .rounded(crate::ui::BADGE_RADIUS)
+        .bg("surface-raised")
+        .border_1()
+        .border_color("border-strong")
+        .text_xs()
+        .medium()
+        .text_color("text-muted")
+        .tooltip(if count == 1 {
+            "1 background process running".to_owned()
+        } else {
+            format!("{count} background processes running")
+        })
+        .child(icon("terminal").size(10.5))
+        .child(text(count.to_string()))
 }
 
 /// A project's icon, `size` px square: its image (`Project::icon`, the one
@@ -1179,5 +1277,35 @@ mod tests {
         assert!(!picked.contains(&"series-8"), "the grey isn't a project color");
         let distinct: std::collections::HashSet<_> = picked.into_iter().collect();
         assert!(distinct.len() >= 5, "names should spread over the palette: {picked:?}");
+    }
+
+    #[test]
+    fn background_tasks_split_running_agents_from_commands() {
+        let task = |id: &str, kind: &str, tool: Option<&str>, bg: bool, status: &str| {
+            crate::BackgroundTask {
+                id: id.into(),
+                kind: kind.into(),
+                tool: tool.map(str::to_owned),
+                item: None,
+                description: String::new(),
+                background: bg,
+                status: status.into(),
+                started_at: 0,
+                ended_at: None,
+                output_file: None,
+                summary: None,
+                tokens: None,
+                tool_uses: None,
+                last_tool: None,
+            }
+        };
+        let tasks = [
+            task("a1", "local_agent", Some("Agent"), true, "running"),
+            task("a2", "other", Some("Task"), true, "running"),
+            task("a3", "local_agent", Some("Agent"), true, "completed"),
+            task("c1", "local_bash", Some("Bash"), true, "running"),
+            task("c2", "local_bash", Some("Bash"), false, "running"),
+        ];
+        assert_eq!(count_background_tasks(&tasks), (2, 1));
     }
 }

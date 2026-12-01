@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -645,7 +646,7 @@ private fun NeedsInputRow(thread: ThreadInfo, project: ProjectInfo, onClick: () 
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Box(Modifier.size(8.dp).clip(HalTheme.shapes.pill).background(colors.warning))
+        ThreadStatusIcon(thread, size = 16.dp)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
             Text(
                 thread.title ?: stringResource(R.string.untitled_thread),
@@ -811,10 +812,15 @@ private fun DrawerProjectRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (running > 0) PulsingDot(size = 7.dp)
+            if (running > 0) DottedCircleIcon(color = colors.info, size = 13.dp)
             when {
                 needsInput > 0 -> AttentionCountPill(count = needsInput, color = colors.warning)
-                unseen > 0 -> Box(Modifier.size(7.dp).clip(HalTheme.shapes.pill).background(colors.success))
+                unseen > 0 -> Icon(
+                    Icons.Outlined.CheckCircle,
+                    contentDescription = null,
+                    tint = colors.success,
+                    modifier = Modifier.size(13.dp),
+                )
             }
         }
     }

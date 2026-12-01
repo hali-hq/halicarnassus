@@ -563,7 +563,7 @@ impl Tiling {
                             .medium()
                             .text_color("success")
                             .tooltip("The turn finished. Click in the pane to dismiss.")
-                            .child(icon("check").size(12.))
+                            .child(icon("circle-check").size(12.5))
                             .child("Finished"),
                     )
                 })

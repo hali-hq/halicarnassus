@@ -867,14 +867,17 @@ impl Workspaces {
     }
 
     /// The most pressing status among what workspace `ix`'s panes show:
-    /// waiting for you, then failed, working, done.
+    /// waiting for you, then failed, working, done, waiting on subagents,
+    /// background processes.
     fn badge(&self, ix: usize, catalog: &[CatalogItem]) -> Option<EntryStatus> {
         let rank = |kind: StatusKind| match kind {
-            StatusKind::Attention => 0,
+            StatusKind::Attention | StatusKind::Question => 0,
             StatusKind::Failed => 1,
             StatusKind::Working => 2,
             StatusKind::Done => 3,
-            StatusKind::Info => 4,
+            StatusKind::Waiting => 4,
+            StatusKind::Background => 5,
+            StatusKind::Info => 6,
         };
         let refs = self.list[ix].tiling.references();
         catalog

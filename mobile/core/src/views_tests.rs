@@ -131,6 +131,9 @@ fn wire_summary() -> proto::ThreadSummary {
         branch: None,
         status: proto::ThreadStatus::Idle,
         needs_input: false,
+        pending_question: false,
+        bg_agents: 0,
+        bg_commands: 0,
         unseen: false,
         updated_at: 1,
         parent: None,
@@ -188,6 +191,20 @@ fn threads_show_their_model_and_the_effort_the_desktop_shows() {
     assert_eq!(old.mode, None);
     assert_eq!(old.context, None);
     assert!(old.outbox.is_empty());
+    assert!(!old.pending_question);
+    assert_eq!((old.bg_agents, old.bg_commands), (0, 0));
+
+    // Pending question and background task counts pass through (saturating at i32::MAX).
+    let with_status = ThreadInfo::from(proto::ThreadSummary {
+        needs_input: true,
+        pending_question: true,
+        bg_agents: 2,
+        bg_commands: u32::MAX,
+        ..wire_summary()
+    });
+    assert!(with_status.pending_question);
+    assert_eq!(with_status.bg_agents, 2);
+    assert_eq!(with_status.bg_commands, i32::MAX);
 
     // Outbox messages carry state, attachment count and sender; unknown states drop.
     let with_outbox = ThreadInfo::from(proto::ThreadSummary {

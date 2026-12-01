@@ -749,8 +749,8 @@ private fun HubChip(
 
 /**
  * A thread in the Project Hub: title and how long ago, then a status pill,
- * branch and model, the unsent [draft] under them when there is one, and the
- * activity dot at the bottom right when active.
+ * branch and model, the unsent [draft] under them when there is one, and
+ * background chips plus the turn-state icon at the bottom right when active.
  */
 @Composable
 private fun HubThreadRow(row: ThreadRow, draft: String?, selected: Boolean = false, onClick: () -> Unit) {
@@ -763,6 +763,7 @@ private fun HubThreadRow(row: ThreadRow, draft: String?, selected: Boolean = fal
         else -> Color.Transparent
     }
     val hasStatus = isActiveThread(thread)
+    val hasBg = hasBackgroundWork(thread)
     val hasMeta = thread.needsInput || thread.running ||
         !thread.branch.isNullOrBlank() || !thread.modelName.isNullOrBlank()
     Column(
@@ -801,21 +802,23 @@ private fun HubThreadRow(row: ThreadRow, draft: String?, selected: Boolean = fal
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 DraftLine(draft, Modifier.weight(1f))
-                if (hasStatus) ThreadStatusIcon(thread, size = 10.dp)
+                if (hasBg) BackgroundStatusChips(thread)
+                if (hasStatus) ThreadStatusIcon(thread, size = 16.dp)
             }
-        } else if (hasMeta || hasStatus) {
+        } else if (hasMeta || hasStatus || hasBg) {
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Box(Modifier.weight(1f)) {
                     if (hasMeta) HubThreadMeta(thread)
                 }
-                if (hasStatus) ThreadStatusIcon(thread, size = 10.dp)
+                if (hasBg) BackgroundStatusChips(thread)
+                if (hasStatus) ThreadStatusIcon(thread, size = 16.dp)
             }
         }
     }
@@ -937,7 +940,7 @@ private fun HubThreadMeta(thread: ThreadInfo) {
     val colors = HalTheme.colors
     val status = when {
         thread.needsInput -> stringResource(R.string.hub_waiting) to colors.warning
-        thread.running -> stringResource(R.string.hub_running) to colors.accent
+        thread.running -> stringResource(R.string.hub_running) to colors.info
         else -> null
     }
     val branch = thread.branch?.takeIf { it.isNotBlank() }

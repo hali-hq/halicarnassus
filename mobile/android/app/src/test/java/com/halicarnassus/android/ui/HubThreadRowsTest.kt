@@ -3,6 +3,8 @@ package com.halicarnassus.android.ui
 import com.halicarnassus.core.ProjectInfo
 import com.halicarnassus.core.ThreadInfo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HubThreadRowsTest {
@@ -19,7 +21,8 @@ class HubThreadRowsTest {
         modelName: String? = null,
     ) = ThreadInfo(
         id = id, title = title, project = project, cwd = project, branch = branch, running = running,
-        needsInput = needsInput, unseen = unseen, updatedAt = updatedAt, parent = parent, model = null,
+        needsInput = needsInput, pendingQuestion = false, bgAgents = 0, bgCommands = 0,
+        unseen = unseen, updatedAt = updatedAt, parent = parent, model = null,
         modelId = null, modelName = modelName, effort = null, effortLevels = emptyList(),
         mode = null, context = null, outbox = emptyList(),
     )
@@ -84,12 +87,25 @@ class HubThreadRowsTest {
         val waiting = needsInputThreads(listOf(p, w), more)
         assertEquals(listOf("x" to "/w", "a" to "/p"), waiting.map { it.first.id to it.second.path })
     }
+
+    @Test
+    fun hasBackgroundWorkShowsWhenIdleOrUnseenAndHidesWhileRunning() {
+        val idle = thread("t1", "Idle", 10)
+        assertFalse(hasBackgroundWork(idle))
+        assertTrue(hasBackgroundWork(idle.copy(bgCommands = 1)))
+        assertTrue(hasBackgroundWork(idle.copy(bgAgents = 1)))
+        // Orthogonal to unseen: a finished turn with a running dev server still shows chips.
+        assertTrue(hasBackgroundWork(idle.copy(unseen = true, bgCommands = 1)))
+        // While an active turn runs, background chips are suppressed.
+        assertFalse(hasBackgroundWork(idle.copy(running = true, bgCommands = 1, bgAgents = 1)))
+    }
 }
 
 class ResolveProjectForThreadTest {
     private fun thread(project: String, cwd: String) = ThreadInfo(
         id = "t", title = null, project = project, cwd = cwd, branch = null, running = false,
-        needsInput = false, unseen = false, updatedAt = 0, parent = null, model = null,
+        needsInput = false, pendingQuestion = false, bgAgents = 0, bgCommands = 0, unseen = false,
+        updatedAt = 0, parent = null, model = null,
         modelId = null, modelName = null, effort = null, effortLevels = emptyList(),
         mode = null, context = null, outbox = emptyList(),
     )

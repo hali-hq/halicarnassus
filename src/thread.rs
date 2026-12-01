@@ -1467,14 +1467,24 @@ impl Thread {
         cx.notify();
     }
 
-    /// Whether background work runs (commands, monitors, subagents): once
-    /// the turn ends, the thread is idle but not done.
-    pub fn working_in_background(&self) -> bool {
-        self.tasks.running_in_background() > 0
+    /// Background subagents still running on this thread.
+    pub fn background_agent_count(&self) -> u32 {
+        u32::try_from(self.tasks.running_background_agents()).unwrap_or(u32::MAX)
+    }
+
+    /// Background shell commands / monitors still running on this thread.
+    pub fn background_command_count(&self) -> u32 {
+        u32::try_from(self.tasks.running_background_commands()).unwrap_or(u32::MAX)
     }
 
     pub fn has_pending_permission(&self) -> bool {
         self.pending_prompts().next().is_some()
+    }
+
+    /// Whether the newest pending prompt is an `AskUserQuestion` card rather
+    /// than a tool permission approval.
+    pub fn pending_question(&self) -> bool {
+        self.pending_prompts().next().is_some_and(|(_, tool)| tool.name == "AskUserQuestion")
     }
 
     /// Cold restores settle stale permissions. Only loaded, live items
@@ -3322,12 +3332,20 @@ impl Thread {
                 }
             }
             AgentEvent::Task(event) => {
-                let running = self.tasks.running_in_background();
+                let running = (
+                    self.tasks.running_background_agents(),
+                    self.tasks.running_background_commands(),
+                );
                 if self.tasks.apply(event) {
                     self.resolve_task_calls();
                     self.persist_dirty = true;
                     // The sidebar marks threads with work still running.
-                    if running != self.tasks.running_in_background() {
+                    if running
+                        != (
+                            self.tasks.running_background_agents(),
+                            self.tasks.running_background_commands(),
+                        )
+                    {
                         cx.emit(ThreadEvent::MetadataChanged);
                     }
                 }
@@ -4321,6 +4339,30 @@ mod tests {
             expanded: false,
         })));
         assert!(!thread.is_idle(0));
+        assert!(thread.has_pending_permission());
+        assert!(thread.pending_question());
+
+        // A newer non-question permission prompt makes pending_question() false.
+        thread.push(ItemKind::Tool(Box::new(ToolCall {
+            id: "t2".into(),
+            name: "Bash".into(),
+            partial_input: String::new(),
+            input: Value::Null,
+            output: None,
+            permission: Some(PermissionState::Pending(
+                serde_json::from_value(serde_json::json!({
+                    "request_id": "r2",
+                    "tool_name": "Bash",
+                    "input": {},
+                }))
+                .unwrap(),
+            )),
+            subagent: Vec::new(),
+            answers: None,
+            expanded: false,
+        })));
+        assert!(thread.has_pending_permission());
+        assert!(!thread.pending_question());
     }
 
     #[test]

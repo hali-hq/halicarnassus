@@ -785,6 +785,16 @@ pub struct ThreadSummary {
     pub status: ThreadStatus,
     /// A permission prompt or question waits on the user.
     pub needs_input: bool,
+    /// True when the pending prompt is a question (`AskUserQuestion`) rather
+    /// than a tool permission approval. False from an older Mac.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_question: bool,
+    /// Running background subagents on this thread. Zero from an older Mac.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub bg_agents: u32,
+    /// Running background shell commands / monitors on this thread. Zero from an older Mac.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub bg_commands: u32,
     /// Finished since the user last looked at it (on any device).
     pub unseen: bool,
     /// Unix seconds.

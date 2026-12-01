@@ -1371,10 +1371,12 @@ answers about the user's threads.{earlier}",
         let rows = days.iter().take(if self.all_days { usize::MAX } else { SHOWN_DAYS }).map(
             |(day, thread)| {
                 let on = active.as_deref() == Some(thread.id.as_str());
-                let mark = if thread.status == ThreadStatus::Running {
-                    Some(spinner())
-                } else if thread.needs_input {
-                    Some(div().size(7.).rounded_full().bg("warning"))
+                let mark = if thread.needs_input {
+                    Some(thread_input_mark(thread.pending_question))
+                } else if thread.status == ThreadStatus::Running {
+                    Some(thread_working_mark())
+                } else if host::thread_finished_unseen(&thread.id) {
+                    Some(thread_done_mark())
                 } else {
                     None
                 };

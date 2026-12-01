@@ -213,6 +213,7 @@ fn threads_say_when_they_were_last_active() {
         status,
         updated_at,
         needs_input: false,
+        pending_question: false,
         plugin_source: None,
         parent: None,
     };

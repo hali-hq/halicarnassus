@@ -799,11 +799,17 @@ interface types {
 
     /// How a catalog entry's status looks.
     enum status-kind {
-        /// Busy: a spinner.
+        /// Active turn / busy: blue dotted circle.
         working,
-        /// Waiting for the user: an amber dot.
+        /// Waiting for permission (or general user attention): amber shield.
         attention,
-        /// Finished, or something new to look at: a green dot.
+        /// Waiting for the user's answer to a question: amber question circle.
+        question,
+        /// Idle turn waiting on background subagent(s): purple bot.
+        waiting,
+        /// Idle turn with background shell/monitor process(es): muted terminal.
+        background,
+        /// Finished, or something new to look at: green circled check.
         done,
         /// Failed: a red dot.
         failed,
@@ -1284,6 +1290,9 @@ interface types {
         updated-at: u64,
         /// Waiting on the user (permission prompt or question).
         needs-input: bool,
+        /// True when the pending prompt is a question (`AskUserQuestion`)
+        /// rather than a tool permission approval.
+        pending-question: bool,
         /// Editing a plugin's source (a Customize thread).
         plugin-source: option<string>,
         /// Who started it, if a thread or plugin did (`start-thread-with`), or
@@ -1497,6 +1506,9 @@ interface types {
         turn-elapsed-ms: option<u64>,
         context: option<context-usage>,
         needs-input: bool,
+        /// True when the pending prompt is a question (`AskUserQuestion`)
+        /// rather than a tool permission approval.
+        pending-question: bool,
         plugin-source: option<string>,
         /// The Claude Code session this thread resumes.
         session-id: option<string>,

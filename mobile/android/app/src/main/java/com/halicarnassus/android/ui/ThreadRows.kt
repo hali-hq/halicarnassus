@@ -49,6 +49,10 @@ fun threadRows(project: ProjectInfo, all: Map<String, ThreadInfo>): List<ThreadR
 /** A thread worth a look: waiting on the user, running, or with news they haven't seen. */
 fun isActiveThread(thread: ThreadInfo): Boolean = thread.needsInput || thread.running || thread.unseen
 
+/** Whether an idle thread still has running background subagents or shell commands. */
+fun hasBackgroundWork(thread: ThreadInfo): Boolean =
+    !thread.running && (thread.bgAgents > 0 || thread.bgCommands > 0)
+
 /** Whether [thread] matches a search: its title, branch or model name, ignoring case. */
 fun threadMatches(thread: ThreadInfo, query: String): Boolean {
     val q = query.trim()

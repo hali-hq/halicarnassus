@@ -1231,18 +1231,13 @@ impl Sidebar {
         let indent = INDENT * place.row.depth.min(MAX_DEPTH) as f32;
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
         let running = thread.status == ThreadStatus::Running;
-        // Idle, but with work still going in the background (commands,
-        // monitors, agents): not "nothing happening".
-        let background = if running {
-            0
-        } else {
-            host::thread_tasks(&thread.id)
-                .iter()
-                .filter(|t| t.background && t.status == "running")
-                .count()
-        };
-        // A turn ended that you haven't looked at yet.
-        let unseen = !running && background == 0 && host::thread_finished_unseen(&thread.id);
+        // Idle, with work still going in the background (subagents, commands,
+        // monitors): shown as quiet orthogonal chips, never hiding turn state.
+        let (bg_agents, bg_commands) =
+            if running { (0, 0) } else { count_background_tasks(&host::thread_tasks(&thread.id)) };
+        // A turn ended that you haven't looked at yet (even if a background
+        // process is still running).
+        let unseen = !running && !thread.needs_input && host::thread_finished_unseen(&thread.id);
         let renaming = self.renaming.as_ref().is_some_and(|r| r.thread == thread.id);
         // The plugin that started it, if one did: named quietly after the title.
         let started_by = match &thread.parent {
@@ -1295,11 +1290,17 @@ impl Sidebar {
                     div()
                         .absolute()
                         .left(15. + indent)
-                        .top(12.)
-                        .size(5.)
-                        .rounded_full()
-                        .bg(if active { "accent" } else { "text-faint" })
-                        .tooltip("Open in a pane"),
+                        .top(0.)
+                        .bottom(0.)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            div()
+                                .size(5.)
+                                .rounded_full()
+                                .bg(if active { "accent" } else { "text-faint" })
+                                .tooltip("Open in a pane"),
+                        ),
                 )
             })
             // A ring: a click goes to that workspace, ⌥-click opens it here.
@@ -1308,12 +1309,20 @@ impl Sidebar {
                     div()
                         .absolute()
                         .left(14. + indent)
-                        .top(11.)
-                        .size(7.)
-                        .rounded_full()
-                        .border_1()
-                        .border_color("text-faint")
-                        .tooltip("Open in another tab or workspace (⌥-click opens it here)"),
+                        .top(0.)
+                        .bottom(0.)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            div()
+                                .size(7.)
+                                .rounded_full()
+                                .border_1()
+                                .border_color("text-faint")
+                                .tooltip(
+                                    "Open in another tab or workspace (⌥-click opens it here)",
+                                ),
+                        ),
                 )
             })
             .hover(|s| s.bg("surface-hover").text_color("text"))
@@ -1397,24 +1406,22 @@ impl Sidebar {
                         .child(hidden.to_string()),
                 )
             })
+            // Idle with background work: quiet orthogonal chips before the
+            // primary turn-state mark (or relative age).
+            .when(!renaming && !hovered && bg_agents > 0, |d| {
+                d.child(background_agent_chip(bg_agents))
+            })
+            .when(!renaming && !hovered && bg_commands > 0, |d| {
+                d.child(background_command_chip(bg_commands))
+            })
             .child(if renaming {
                 div()
             } else if thread.needs_input {
-                div().size(7.).rounded_full().bg("warning").tooltip("Waiting for you")
+                thread_input_mark(thread.pending_question)
             } else if running {
-                spinner()
-            } else if background > 0 && !hovered {
-                // Still at work, as far as you're concerned: the turn's
-                // spinner, not a quiet mark.
-                div()
-                    .tooltip(if background == 1 {
-                        "Working: 1 task running in the background".to_owned()
-                    } else {
-                        format!("Working: {background} tasks running in the background")
-                    })
-                    .child(spinner())
+                thread_working_mark()
             } else if unseen && !hovered {
-                div().size(7.).rounded_full().bg("success").tooltip("Finished")
+                thread_done_mark()
             } else if hovered {
                 div()
                     .flex_row()
@@ -2405,6 +2412,7 @@ mod tests {
             status: ThreadStatus::Idle,
             updated_at: 0,
             needs_input: false,
+            pending_question: false,
             plugin_source: None,
             parent,
         }

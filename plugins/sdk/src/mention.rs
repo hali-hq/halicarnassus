@@ -374,6 +374,7 @@ mod tests {
             status: crate::ThreadStatus::Idle,
             updated_at,
             needs_input: false,
+            pending_question: false,
             plugin_source: None,
             parent: None,
         };

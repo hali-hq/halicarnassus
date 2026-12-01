@@ -112,6 +112,12 @@ impl BackgroundTask {
         self.status == TaskStatus::Running
     }
 
+    /// Whether this task is a subagent (rather than a shell command or monitor).
+    pub fn is_agent(&self) -> bool {
+        self.kind == "local_agent"
+            || matches!(self.call.as_ref().map(|(_, tool)| tool.as_str()), Some("Agent" | "Task"))
+    }
+
     fn end(&mut self, status: TaskStatus) {
         self.status = status;
         self.ended_at.get_or_insert_with(store::now_unix);
@@ -135,6 +141,16 @@ impl Tasks {
     /// Background tasks still running.
     pub fn running_in_background(&self) -> usize {
         self.0.iter().filter(|t| t.background && t.is_running()).count()
+    }
+
+    /// Background subagents still running.
+    pub fn running_background_agents(&self) -> usize {
+        self.0.iter().filter(|t| t.background && t.is_running() && t.is_agent()).count()
+    }
+
+    /// Background shell commands / monitors still running (non-subagent tasks).
+    pub fn running_background_commands(&self) -> usize {
+        self.0.iter().filter(|t| t.background && t.is_running() && !t.is_agent()).count()
     }
 
     pub fn get(&self, id: &str) -> Option<&BackgroundTask> {
@@ -464,6 +480,28 @@ mod tests {
         // ctrl-b, or `background_tasks`: it moves to the background.
         tasks.apply(TaskEvent::Background { tasks: vec![brief("a1")] });
         assert_eq!(tasks.running_in_background(), 1);
+    }
+
+    #[test]
+    fn background_agents_and_commands_are_counted_separately() {
+        let mut tasks = Tasks::default();
+        tasks.apply(TaskEvent::Started {
+            id: "a1".into(),
+            tool_use_id: None,
+            description: "Explore".into(),
+            kind: "local_agent".into(),
+            background: true,
+        });
+        tasks.apply(TaskEvent::Started {
+            id: "c1".into(),
+            tool_use_id: None,
+            description: "Vite dev".into(),
+            kind: "local_bash".into(),
+            background: true,
+        });
+        assert_eq!(tasks.running_background_agents(), 1);
+        assert_eq!(tasks.running_background_commands(), 1);
+        assert_eq!(tasks.running_in_background(), 2);
     }
 
     #[test]

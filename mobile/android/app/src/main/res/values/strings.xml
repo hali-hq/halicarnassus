@@ -147,9 +147,18 @@
     <string name="action_scroll_to_end">Jump to the latest</string>
 
     <!-- Content descriptions -->
-    <string name="cd_needs_input">Needs your input</string>
+    <string name="cd_waiting_permission">Waiting for permission</string>
+    <string name="cd_waiting_answer">Waiting for your answer</string>
     <string name="cd_working">Working</string>
     <string name="cd_unseen">Finished</string>
+    <plurals name="cd_bg_agents">
+        <item quantity="one">%1$d background subagent</item>
+        <item quantity="other">%1$d background subagents</item>
+    </plurals>
+    <plurals name="cd_bg_commands">
+        <item quantity="one">%1$d background process</item>
+        <item quantity="other">%1$d background processes</item>
+    </plurals>
     <string name="cd_image">Image</string>
     <!-- The full-screen viewer's place among a thread's pictures: "3 / 7". -->
     <string name="image_page">%1$d / %2$d</string>
