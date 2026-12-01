@@ -356,6 +356,17 @@ impl Palette {
             entry.look.status = status;
             all.push(entry);
         }
+        // Remote threads from paired computers: findable by title, project,
+        // or computer name, and openable in a pane (or placed with ⌘Enter).
+        let servers = host::remote_servers();
+        if !servers.is_empty() {
+            let computers = host::remote_computers();
+            let shares: Vec<(String, host::RemoteShare)> = servers
+                .iter()
+                .filter_map(|s| Some((s.id.clone(), host::remote_threads(&s.id)?)))
+                .collect();
+            all.extend(remote_thread_entries(&servers, &computers, &shares));
+        }
         // Everything else a pane can show. Parts of a conversation pane
         // aren't worth opening on their own, and files only appear in root ⌘K
         // when they're recent (project-wide file search lives in Open file…).
@@ -667,6 +678,9 @@ impl Plugin for Palette {
             // Files matching what's typed in Open file… (`search_files`).
             Interest::all(Topic::Files),
             Interest::all(Topic::Plugins),
+            // Paired computers' lists and states (`remote_computers` reads `Settings`).
+            Interest::all(Topic::Settings),
+            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
         ]);
         // The list the palette kept itself: hand it to the host, oldest first
         // so the latest ends up in front.
@@ -808,6 +822,59 @@ impl Plugin for Palette {
             _ => {}
         }
     }
+}
+
+/// Build ⌘K entries for remote threads shared by paired computers.
+fn remote_thread_entries(
+    servers: &[host::RemoteServer],
+    computers: &[host::RemoteComputer],
+    shares: &[(String, host::RemoteShare)],
+) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for server in servers {
+        let Some((_, share)) = shares.iter().find(|(id, _)| *id == server.id) else { continue };
+        let unknown = computers.iter().any(|c| c.id == server.id && c.unknown);
+        let state_suffix = (!(server.state == host::RemoteServerState::Connected && server.synced))
+            .then(|| hal_sdk::remote::state_label(server, unknown));
+        let mut threads: Vec<&host::RemoteThread> = share.threads.iter().collect();
+        threads.sort_by_key(|rt| std::cmp::Reverse(rt.summary.updated_at));
+        for rt in threads {
+            let project = share
+                .projects
+                .iter()
+                .find(|p| p.id == rt.project)
+                .map(|p| p.name.as_str())
+                .or_else(|| folder_name(&rt.path))
+                .unwrap_or_default();
+            let mut parts: Vec<&str> = vec![server.name.as_str()];
+            if !project.is_empty() {
+                parts.push(project);
+            }
+            if let Some(suffix) = state_suffix {
+                parts.push(suffix);
+            }
+            let detail = parts.join(" · ");
+            let title = rt.summary.title.clone().unwrap_or_else(|| "New thread".into());
+            let mut entry = Entry::new(Target::Thread(rt.summary.id.clone()), title, detail, "cpu");
+            entry.look.status = if rt.summary.needs_input {
+                Some(EntryStatus {
+                    kind: if rt.summary.pending_question {
+                        StatusKind::Question
+                    } else {
+                        StatusKind::Attention
+                    },
+                    label: "Waiting for you".into(),
+                })
+            } else if rt.summary.status == ThreadStatus::Running {
+                Some(EntryStatus { kind: StatusKind::Working, label: "Working".into() })
+            } else {
+                None
+            };
+            entry.keywords = format!("{} {} remote", server.name, project);
+            out.push(entry);
+        }
+    }
+    out
 }
 
 /// The active thread's folder: none for one on another computer, whose
@@ -1256,5 +1323,118 @@ mod tests {
         // Filename matches beat directory-only matches.
         let name_results = build_file_entries("lib", Some(cwd), None, &[], &[], &project);
         assert_eq!(name_results.last().unwrap().target.key(), "file:/repo/lib_helpers/foo.rs");
+    }
+
+    #[test]
+    fn remote_threads_join_palette_with_server_and_status() {
+        let servers = vec![
+            host::RemoteServer {
+                id: "0123456789abcdef".into(),
+                name: "Linux box".into(),
+                state: host::RemoteServerState::Connected,
+                synced: true,
+            },
+            host::RemoteServer {
+                id: "fedcba9876543210".into(),
+                name: "Office Mac".into(),
+                state: host::RemoteServerState::Offline,
+                synced: false,
+            },
+        ];
+        let shares = vec![
+            (
+                "0123456789abcdef".into(),
+                host::RemoteShare {
+                    synced: true,
+                    projects: vec![host::RemoteProject {
+                        id: "remote:0123456789abcdef:/srv/api".into(),
+                        path: "/srv/api".into(),
+                        name: "api".into(),
+                        threads: vec!["remote:0123456789abcdef:t1".into()],
+                        git: Some(true),
+                    }],
+                    threads: vec![host::RemoteThread {
+                        summary: ThreadSummary {
+                            id: "remote:0123456789abcdef:t1".into(),
+                            title: Some("Deploy service".into()),
+                            cwd: "remote:0123456789abcdef:/srv/api".into(),
+                            status: ThreadStatus::Running,
+                            updated_at: 200,
+                            needs_input: false,
+                            pending_question: false,
+                            plugin_source: None,
+                            parent: None,
+                            background: false,
+                        },
+                        server: "0123456789abcdef".into(),
+                        project: "remote:0123456789abcdef:/srv/api".into(),
+                        path: "/srv/api".into(),
+                        branch: None,
+                        unseen: false,
+                    }],
+                },
+            ),
+            (
+                "fedcba9876543210".into(),
+                host::RemoteShare {
+                    synced: false,
+                    projects: vec![host::RemoteProject {
+                        id: "remote:fedcba9876543210:/work/ui".into(),
+                        path: "/work/ui".into(),
+                        name: "ui".into(),
+                        threads: vec!["remote:fedcba9876543210:t2".into()],
+                        git: None,
+                    }],
+                    threads: vec![host::RemoteThread {
+                        summary: ThreadSummary {
+                            id: "remote:fedcba9876543210:t2".into(),
+                            title: Some("Polish sidebar".into()),
+                            cwd: "remote:fedcba9876543210:/work/ui".into(),
+                            status: ThreadStatus::Idle,
+                            updated_at: 100,
+                            needs_input: true,
+                            pending_question: false,
+                            plugin_source: None,
+                            parent: None,
+                            background: false,
+                        },
+                        server: "fedcba9876543210".into(),
+                        project: "remote:fedcba9876543210:/work/ui".into(),
+                        path: "/work/ui".into(),
+                        branch: None,
+                        unseen: false,
+                    }],
+                },
+            ),
+        ];
+        let entries = remote_thread_entries(&servers, &[], &shares);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].look.title, "Deploy service");
+        assert_eq!(entries[0].look.detail, "Linux box · api");
+        assert_eq!(entries[0].look.icon, "cpu");
+        assert_eq!(entries[0].look.status.as_ref().map(|s| s.kind), Some(StatusKind::Working));
+        assert_eq!(entries[0].target.key(), "thread:remote:0123456789abcdef:t1");
+
+        assert_eq!(entries[1].look.title, "Polish sidebar");
+        assert_eq!(entries[1].look.detail, "Office Mac · ui · Offline");
+        assert_eq!(entries[1].look.status.as_ref().map(|s| s.kind), Some(StatusKind::Attention));
+
+        let unknown_computer = host::RemoteComputer {
+            id: "fedcba9876543210".into(),
+            name: "Office Mac".into(),
+            state: host::RemoteComputerState::Offline,
+            pairing: false,
+            digits: None,
+            confirmed: false,
+            note: None,
+            retrying: true,
+            unknown: true,
+            projects: 1,
+            threads: 1,
+            paired_at: None,
+            last_connected: None,
+        };
+        let entries_unknown = remote_thread_entries(&servers, &[unknown_computer], &shares);
+        assert_eq!(entries_unknown[1].look.detail, "Office Mac · ui · Not recognised");
     }
 }

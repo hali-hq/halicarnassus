@@ -407,3 +407,19 @@ fn remote_panes_are_repaired_only_once_confirmed_gone() {
     cold.root.pane_mut(3).unwrap().show = format!("thread:{R}pending");
     assert!(!cold.repair_threads(Vec::new(), None, presence));
 }
+
+#[test]
+fn remote_pane_title_uses_remote_thread_title() {
+    const REMOTE_REF: &str = "thread:remote:0123456789abcdef:t1";
+    assert_eq!(
+        render::title_of_with(&[], REMOTE_REF, |id| {
+            assert_eq!(id, "remote:0123456789abcdef:t1");
+            Some("Deploy API".into())
+        }),
+        "Deploy API"
+    );
+    // Falls back to "Conversation" before the remote summary arrives.
+    assert_eq!(render::title_of_with(&[], REMOTE_REF, |_| None), "Conversation");
+    // Local thread lookup stays on the catalog.
+    assert_eq!(render::title_of_with(&[], "thread:local-uuid", |_| unreachable!()), "Conversation");
+}

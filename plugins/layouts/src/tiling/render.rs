@@ -78,9 +78,21 @@ impl Ctx {
     }
 }
 
-/// What a pane showing `reference` is called: its catalog title, else
-/// something readable from the reference (never a bare id like "term-2").
+/// What a pane showing `reference` is called: its catalog title, else (for a
+/// remote thread, which isn't in the local catalog) its remote thread title,
+/// else something readable from the reference (never a bare id like "term-2").
 pub fn title_of(catalog: &[CatalogItem], reference: &str) -> String {
+    title_of_with(catalog, reference, |id| {
+        host::thread(id).map(|info| info.title.unwrap_or_else(|| "New thread".into()))
+    })
+}
+
+/// Pure core of [`title_of`], parameterized on remote thread lookup for tests.
+pub(super) fn title_of_with(
+    catalog: &[CatalogItem],
+    reference: &str,
+    remote_title: impl FnOnce(&str) -> Option<String>,
+) -> String {
     if reference.is_empty() {
         return "New pane".into();
     }
@@ -92,6 +104,9 @@ pub fn title_of(catalog: &[CatalogItem], reference: &str) -> String {
     match r.kind.as_str() {
         Ref::FILE | Ref::PANEL => last(),
         Ref::TERMINAL => "Terminal".into(),
+        Ref::THREAD if hal_sdk::is_remote(&r.id) => {
+            remote_title(&r.id).unwrap_or_else(|| "Conversation".into())
+        }
         Ref::THREAD => "Conversation".into(),
         // A plugin's own kind ("me.todo"): its last part.
         kind => kind.rsplit('.').next().unwrap_or(kind).to_owned(),

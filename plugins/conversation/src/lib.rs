@@ -22,6 +22,7 @@ mod drawer;
 mod groups;
 mod hal_call;
 mod images;
+mod remote;
 mod time;
 
 const ID: &str = "hal.conversation";
@@ -92,6 +93,9 @@ struct Conversation {
     worktree_default: Option<bool>,
     /// Whether we have asked `hal.composer` for its worktree default once.
     worktree_synced: bool,
+    /// First item id before `load_earlier` was clicked on a remote thread, so
+    /// the scroll anchor stays on that item once earlier items are prepended.
+    earlier_anchor: HashMap<String, remote::EarlierAnchor>,
 }
 persist!(Conversation { drafts, counter, drawers, mentions_rev, worktree_default });
 
@@ -236,11 +240,17 @@ impl Plugin for Conversation {
                     mount(Ref::panel("hal.composer/composer"), "composer", composer_props);
                 // A thread that hasn't started: the composer in the middle,
                 // under the greeting. It moves down once there's a message.
-                let fresh = thread.as_deref().and_then(host::thread).filter(|info| {
-                    info.session_id.is_none()
-                        && info.outbox.is_empty()
-                        && host::thread_items(&info.id).is_empty()
-                });
+                // Remote threads never have a local session_id, so never treat
+                // them as a fresh local draft.
+                let fresh = thread
+                    .as_deref()
+                    .filter(|t| !hal_sdk::is_remote(t))
+                    .and_then(host::thread)
+                    .filter(|info| {
+                        info.session_id.is_none()
+                            && info.outbox.is_empty()
+                            && host::thread_items(&info.id).is_empty()
+                    });
                 if let Some(info) = fresh {
                     self.ensure_worktree_synced();
                     return div()
@@ -305,6 +315,9 @@ impl Plugin for Conversation {
         };
         if rest == "end" {
             return div().h(24.);
+        }
+        if let Some((earlier, loading, can_load)) = remote::parse_earlier_key(rest) {
+            return remote::earlier_row(thread, earlier, loading, can_load);
         }
         if let Some(header) = GroupHeader::parse(rest) {
             return div().w_full().flex_row().justify_center().px(24.).child(
@@ -376,7 +389,9 @@ impl Plugin for Conversation {
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         match event {
             UiEvent::Command(c) if c == "fork" => {
-                if let Some(thread) = host::active_thread() {
+                if let Some(thread) = host::active_thread()
+                    && hal_sdk::remote::supports(&thread, "fork")
+                {
                     host::fork_thread(&thread);
                 }
             }
@@ -384,6 +399,9 @@ impl Plugin for Conversation {
             // with the original.
             UiEvent::Command(c) if c == "fork-last-turn" => {
                 let Some(thread) = host::active_thread() else { return };
+                if !hal_sdk::remote::supports(&thread, "fork") {
+                    return;
+                }
                 let last = host::thread_items(&thread).into_iter().rev().find(|k| {
                     // The cheap check first: it rules out all but messages
                     // and turns' ends without copying them.
@@ -402,6 +420,7 @@ impl Plugin for Conversation {
             }
             UiEvent::Command(c) if c == "interrupt" => {
                 if let Some(thread) = host::active_thread()
+                    && hal_sdk::remote::supports(&thread, "interrupt")
                     && host::thread(&thread).is_some_and(|t| t.status == ThreadStatus::Running)
                 {
                     host::interrupt(&thread);
@@ -479,6 +498,16 @@ impl Plugin for Conversation {
             }
             HostEvent::ThreadDeleted(thread) => {
                 self.drafts.retain(|slot, _| slot_thread(slot) != Some(thread.as_str()));
+                self.earlier_anchor.remove(&thread);
+            }
+            HostEvent::ThreadItemsChanged((thread, _)) => {
+                self.restore_earlier_anchor(&thread);
+            }
+            HostEvent::ChannelChanged(ch) if ch == hal_sdk::remote::SERVERS_CHANNEL => {
+                // Drop pending load-earlier anchors for threads whose server
+                // went offline or disappeared before answering.
+                self.earlier_anchor
+                    .retain(|thread, _| host::thread_presence(thread) == host::Existence::Present);
             }
             HostEvent::KeybindingsChanged => {
                 self.keys = None;
@@ -595,7 +624,8 @@ impl Conversation {
             .cloned()
             .chain(self.drafts.keys().filter_map(|slot| slot_thread(slot)).map(str::to_owned))
             .collect();
-        interests::subscribe(&[
+        let has_remote = shows.iter().any(|t| hal_sdk::is_remote(t));
+        let mut list = vec![
             // Their title, status and place (header, place line, the Session
             // section), whether they run (tool calls' spinners), questions.
             Interest::threads(Topic::Threads, with_drafts),
@@ -611,7 +641,14 @@ impl Conversation {
             Interest::all(Topic::Mentionables),
             // The Session section's model.
             Interest::all(Topic::Models),
-        ]);
+            // Paired computers' state and names (header badge, offline/sync banners).
+            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+        ];
+        if has_remote {
+            // `remote_computers()` (for the `unknown` / "Not recognised" flag).
+            list.push(Interest::all(Topic::Settings));
+        }
+        interests::subscribe(&list);
     }
 }
 
@@ -619,19 +656,22 @@ impl Conversation {
 /// it doesn't render again while another conversation streams. The rest as
 /// in [`Conversation::subscribe`].
 fn subscribe_view(view: &ViewInfo, thread: Option<&str>) {
+    let is_remote = thread.is_some_and(hal_sdk::is_remote);
     let own: Vec<&str> = thread.into_iter().collect();
-    interests::subscribe_view(
-        view.id,
-        &[
-            Interest::threads(Topic::Threads, own.iter().copied()),
-            Interest::threads(Topic::ThreadItems, own),
-            Interest::all(Topic::Views),
-            Interest::all(Topic::Keybindings),
-            Interest::all(Topic::Plugins),
-            Interest::all(Topic::Mentionables),
-            Interest::all(Topic::Models),
-        ],
-    );
+    let mut list = vec![
+        Interest::threads(Topic::Threads, own.iter().copied()),
+        Interest::threads(Topic::ThreadItems, own),
+        Interest::all(Topic::Views),
+        Interest::all(Topic::Keybindings),
+        Interest::all(Topic::Plugins),
+        Interest::all(Topic::Mentionables),
+        Interest::all(Topic::Models),
+        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+    ];
+    if is_remote {
+        list.push(Interest::all(Topic::Settings));
+    }
+    interests::subscribe_view(view.id, &list);
 }
 
 /// The thread a view of ours on screen shows (as `view_thread`).
@@ -732,8 +772,89 @@ fn question_pending(slot: &str) -> bool {
 // ---- Transcript ------------------------------------------------------------------
 
 impl Conversation {
-    fn transcript(&mut self, thread: &str) -> El {
+    fn start_load_earlier(&mut self, thread: &str) {
+        let ready = hal_sdk::remote::supports(thread, "load-earlier")
+            && host::thread_presence(thread) == host::Existence::Present
+            && host::remote_transcript(thread)
+                .is_some_and(|ts| ts.live && ts.earlier > 0 && !ts.loading_earlier);
+        if !ready {
+            return;
+        }
+        if let Some(first) = host::thread_items(thread).first() {
+            self.earlier_anchor.insert(
+                thread.to_owned(),
+                remote::EarlierAnchor { item_id: first.id, saw_loading: false },
+            );
+        }
+        host::load_earlier(thread);
+    }
+
+    /// After `load_earlier` prepends items before the remembered first item,
+    /// scroll the list so that item stays at the top of the viewport. Clears
+    /// the anchor on any failure, offline transition, or dropped request.
+    fn restore_earlier_anchor(&mut self, thread: &str) {
+        let Some(&anchor) = self.earlier_anchor.get(thread) else { return };
         let items = host::thread_items(thread);
+        let ts = host::remote_transcript(thread);
+        let presence = host::thread_presence(thread);
+        let has_earlier = remote::has_earlier_row(thread, ts.as_ref());
+        let rows = self.rows(thread, &items);
+        match remote::step_anchor(anchor, &items, &rows, ts.as_ref(), presence, has_earlier) {
+            remote::AnchorStep::Keep(updated) => {
+                self.earlier_anchor.insert(thread.to_owned(), updated);
+            }
+            remote::AnchorStep::ScrollTo(target_row) => {
+                self.earlier_anchor.remove(thread);
+                if let Ok(row) = u32::try_from(target_row) {
+                    host::scroll_to_child(&transcript_list(thread), row);
+                }
+            }
+            remote::AnchorStep::Clear => {
+                self.earlier_anchor.remove(thread);
+            }
+        }
+    }
+
+    fn transcript(&mut self, thread: &str) -> El {
+        let is_remote = hal_sdk::is_remote(thread);
+        let items = host::thread_items(thread);
+        if is_remote {
+            let presence = host::thread_presence(thread);
+            let server = hal_sdk::remote::server_of(thread);
+            let unknown = server.as_ref().is_some_and(|s| hal_sdk::remote::is_unknown(&s.id));
+            let ts = host::remote_transcript(thread);
+            let server_name =
+                server.as_ref().map_or_else(|| "another computer".to_owned(), |s| s.name.clone());
+            if items.is_empty() {
+                return remote::empty_state(
+                    &server_name,
+                    presence,
+                    server.as_ref(),
+                    unknown,
+                    ts.as_ref(),
+                );
+            }
+            let banner = remote::classify_banner(presence, server.as_ref(), unknown, ts.as_ref());
+            let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
+            let rows = self.rows(thread, &items);
+            let mut keys: Vec<String> = Vec::with_capacity(rows.len() + 2);
+            if remote::has_earlier_row(thread, ts.as_ref())
+                && let Some(ts) = ts.as_ref()
+                && let Some(earlier_key) = remote::earlier_row_key(thread, ts, presence)
+            {
+                keys.push(earlier_key);
+            }
+            keys.extend(rows.iter().map(|row| match row {
+                &Row::Item(ix) => self.row_key(thread, &items[ix], items.get(ix + 1), running),
+                Row::Header { group, folded } => group_key(thread, &items, group, *folded, running),
+            }));
+            keys.push(format!("{thread}|end"));
+            return div()
+                .size_full()
+                .flex_col()
+                .when_some(banner, |d, kind| d.child(remote::status_banner(&server_name, &kind)))
+                .child(div().flex_1().min_h_0().child(list(transcript_list(thread), keys, true)));
+        }
         if items.is_empty() {
             let info = host::thread(thread);
             // Its first message waits for the thread's worktree (and the
@@ -863,6 +984,14 @@ impl Conversation {
             }
             // No project yet: the empty state's button.
             "add-project" => return host::open_folder(),
+            "open-computers" => {
+                open_settings(Some(hal_sdk::remote::COMPUTERS_SETTINGS));
+                return;
+            }
+            "load-earlier" => {
+                self.start_load_earlier(arg);
+                return;
+            }
             "drawer" => return self.toggle_drawer(arg),
             "drawer-close" => {
                 self.drawers.remove(arg);
@@ -922,18 +1051,31 @@ impl Conversation {
                 }
             }
             "allow" | "always" | "deny" => {
+                if !hal_sdk::remote::supports(thread, "answer") {
+                    return;
+                }
                 if let Some(Item::Tool(tool)) = host::thread_item(thread, id) {
                     host::answer_permission(thread, &tool.id, name != "deny", name == "always");
                 }
             }
             "opt" => {
+                if !hal_sdk::remote::supports(thread, "answer") {
+                    return;
+                }
                 let mut nums = parts.filter_map(|p| p.parse::<usize>().ok());
                 if let (Some(qi), Some(oi)) = (nums.next(), nums.next()) {
                     self.toggle_option(thread, id, qi, oi);
                 }
             }
-            "q-submit" => self.submit_question(&slot),
+            "q-submit" => {
+                if hal_sdk::remote::supports(thread, "answer") {
+                    self.submit_question(&slot);
+                }
+            }
             "q-skip" => {
+                if !hal_sdk::remote::supports(thread, "answer") {
+                    return;
+                }
                 self.drafts.remove(&slot);
                 if let Some(Item::Tool(tool)) = host::thread_item(thread, id) {
                     host::answer_permission(thread, &tool.id, false, false);
@@ -1109,7 +1251,9 @@ impl Conversation {
     fn sync_keyboard(&mut self) {
         let keyboard = host::focused_view()
             .and_then(|view| self.views.get(&view))
-            .filter(|thread| pending_question(thread).is_some())
+            .filter(|thread| {
+                hal_sdk::remote::supports(thread, "answer") && pending_question(thread).is_some()
+            })
             .cloned();
         if keyboard != self.keyboard {
             self.keyboard = keyboard;
@@ -1269,10 +1413,11 @@ impl Conversation {
                 }));
         }
 
+        let can_answer = hal_sdk::remote::supports(thread, "answer");
         let slot = format!("{thread}|{id}");
-        let draft = self.drafts.get(&slot);
+        let draft = can_answer.then(|| self.drafts.get(&slot)).flatten();
         // With the keyboard, the card shows where it is and the keys to pick.
-        let keyboard = self.keyboard.as_deref() == Some(thread);
+        let keyboard = can_answer && self.keyboard.as_deref() == Some(thread);
         let at = draft.map_or((0, 0), |d| (d.at_q, d.at_o));
         let mut card = div()
             .flex_col()
@@ -1343,12 +1488,16 @@ impl Conversation {
                         .text_color("text")
                         .child(sel_text(&q.question)),
                 );
-            let options = q
-                .options
-                .iter()
-                .cloned()
-                .chain(std::iter::once(("Other…".to_owned(), String::new())));
-            for (oi, (label, desc)) in options.enumerate() {
+            let options: Vec<(String, String)> = if can_answer {
+                q.options
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(("Other…".to_owned(), String::new())))
+                    .collect()
+            } else {
+                q.options.clone()
+            };
+            for (oi, (label, desc)) in options.into_iter().enumerate() {
                 let on = chosen.contains(&oi);
                 let lit = keyboard && at == (qi, oi);
                 let digit = keyboard.then(|| self.key_hint(&format!("q-{}", oi + 1))).flatten();
@@ -1364,7 +1513,9 @@ impl Conversation {
                         .border_1()
                         .when(on, |d| d.border_color("accent").bg("surface"))
                         .when(!on, |d| {
-                            d.border_color("border").bg("app-bg").hover(|s| s.bg("surface"))
+                            d.border_color("border")
+                                .bg("app-bg")
+                                .when(can_answer, |d| d.hover(|s| s.bg("surface")))
                         })
                         .when(lit, |d| {
                             d.bg("surface-hover").border_color(if on {
@@ -1373,7 +1524,9 @@ impl Conversation {
                                 "border-strong"
                             })
                         })
-                        .on_click(action("opt", format!("{slot}|{qi}|{oi}")))
+                        .when(can_answer, |d| {
+                            d.on_click(action("opt", format!("{slot}|{qi}|{oi}")))
+                        })
                         .child(choice_mark(on, q.multi))
                         .child(
                             div()
@@ -1419,6 +1572,19 @@ impl Conversation {
             card = card.child(block);
         }
 
+        if !can_answer {
+            return card.child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .px(4.)
+                    .text_xs()
+                    .text_color("text-muted")
+                    .child(icon("info").size(12.).text_color("text-faint"))
+                    .child("Answering questions on another computer isn't available yet."),
+            );
+        }
         let ready = self.answers(&slot, &questions).is_some();
         card.child(
             div()
@@ -2418,7 +2584,7 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
             d.child(div().px(8.).text_xs().text_color("text-muted").child(sel_text(detail)))
         })
         .child(card)
-        .child(
+        .child(if hal_sdk::remote::supports(thread, "answer") {
             div()
                 .flex_row()
                 .justify_end()
@@ -2433,8 +2599,19 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
                             .on_click(action("always", &slot)),
                     )
                 })
-                .child(primary_button("Allow").on_click(action("allow", &slot))),
-        )
+                .child(primary_button("Allow").on_click(action("allow", &slot)))
+        } else {
+            div()
+                .flex_row()
+                .items_center()
+                .gap(6.)
+                .px(8.)
+                .pb(4.)
+                .text_xs()
+                .text_color("text-muted")
+                .child(icon("info").size(12.).text_color("text-faint"))
+                .child("Approving prompts on another computer isn't available yet.")
+        })
 }
 
 fn turn_end(thread: &str, item: u64, end: &TurnEnd, at: Option<u64>, forkable: bool) -> El {
@@ -2785,8 +2962,14 @@ impl Conversation {
         docked: Option<bool>,
     ) -> El {
         let row = div().h_full().w_full().flex_row().items_center().gap(12.);
+        let remote_server =
+            thread.filter(|t| hal_sdk::is_remote(t)).and_then(hal_sdk::remote::server_of);
+        let remote_unknown =
+            remote_server.as_ref().is_some_and(|s| hal_sdk::remote::is_unknown(&s.id));
         let Some(info) = thread.and_then(host::thread) else {
-            return row;
+            return row.when_some(remote_server.as_ref(), |d, srv| {
+                d.child(remote::header_badge(srv, remote_unknown))
+            });
         };
         let title = info.title.clone().unwrap_or_else(|| "New thread".into());
         let running = info.status == ThreadStatus::Running;
@@ -2820,6 +3003,9 @@ impl Conversation {
                         .text_color("text")
                         .child(title),
                 )
+            })
+            .when_some(remote_server.as_ref().filter(|_| !tiny), |d, srv| {
+                d.child(remote::header_badge(srv, remote_unknown))
             })
             .when(info.needs_input, |d| d.child(thread_input_mark(info.pending_question)))
             .when(running && !info.needs_input, |d| d.child(thread_working_mark()))
@@ -3187,7 +3373,9 @@ impl Conversation {
             self.folded_groups.insert(format!("{thread}|{}", items[group.items.start].id), false);
             host::request_render();
         }
-        let row = u32::try_from(row).map_err(|_| "The transcript is too long.".to_owned())?;
+        let has_earlier = remote::has_earlier_row(thread, host::remote_transcript(thread).as_ref());
+        let row = u32::try_from(row + usize::from(has_earlier))
+            .map_err(|_| "The transcript is too long.".to_owned())?;
         host::scroll_to_child(&transcript_list(thread), row);
         Ok(format!("Scrolled to item {item}."))
     }
@@ -3230,6 +3418,45 @@ const SUMMARIES_BELOW: f32 = 220.;
 /// Claude is changing. Lined up with the composer's box (its side padding);
 /// it sits in the composer's bottom padding.
 fn place_line(thread: &str, width: f32) -> El {
+    let side = if width > 0. && width < 400. { 12. } else { 24. };
+    if hal_sdk::is_remote(thread) {
+        let Some(rt) = host::remote_thread_info(thread) else { return div() };
+        let server_name = remote::server_name(thread);
+        let project = project_name(&rt.path);
+        let tip = if rt.path.is_empty() {
+            format!("On {server_name}\n{project}")
+        } else {
+            format!("On {server_name}\n{project}\nWorking in {}", rt.path)
+        };
+        return div()
+            .flex_none()
+            .w_full()
+            .mt(-14.)
+            .pb(6.)
+            .px(side)
+            .flex_row()
+            .justify_center()
+            .child(
+                div().w_full().max_w(COMPOSER_MAX_W).min_w_0().px(12.).flex_row().child(
+                    div()
+                        .min_w_0()
+                        .flex_row()
+                        .items_center()
+                        .gap(5.)
+                        .text_xs()
+                        .text_color("text-faint")
+                        .tooltip(tip)
+                        .child(icon("cpu").size(11.).flex_none())
+                        .child(div().flex_none().child(server_name))
+                        .child(div().flex_none().child("·"))
+                        .child(div().min_w_0().truncate().child(project))
+                        .when_some(rt.branch, |d, branch| {
+                            d.child(icon("git-branch").size(11.).flex_none())
+                                .child(div().min_w_0().truncate().child(branch))
+                        }),
+                ),
+            );
+    }
     let Some(info) = host::thread(thread) else { return div() };
     // The project it's in: a worktree's thread is in its main checkout's.
     let project = thread_project_name(&info.id, &info.cwd);
@@ -3254,7 +3481,6 @@ fn place_line(thread: &str, width: f32) -> El {
     // Laid out like the composer above it (a centered column with its side
     // padding), and indented by its box's inner padding, so in a wide pane
     // the line sits under the box rather than at the pane's edge.
-    let side = if width > 0. && width < 400. { 12. } else { 24. };
     div().flex_none().w_full().mt(-14.).pb(6.).px(side).flex_row().justify_center().child(
         div().w_full().max_w(COMPOSER_MAX_W).min_w_0().px(12.).flex_row().child(
             div()

@@ -198,6 +198,7 @@ pub const SESSION_POINT: &str = "hal.conversation/session";
 
 /// The Session section: model, session, cost, folder.
 pub fn session(info: &ThreadInfo) -> El {
+    let is_remote = hal_sdk::is_remote(&info.id);
     let provider = host::thread_provider(&info.id);
     let (id, model) = models::model_name(info, &host::models(), &models::Providers::load());
     let model_id = id.or_else(|| info.resolved_model.clone()).filter(|m| !m.is_empty());
@@ -210,11 +211,23 @@ pub fn session(info: &ThreadInfo) -> El {
             .child(div().flex_1().min_w_0().text_color("text").child(value))
     };
     let faint_mono = |s: String| sel_text(s).mono().text_color("text-muted");
+    let display_folder = hal_sdk::remote::display_folder(&info.id, &info.cwd);
     div()
         .flex_col()
         .gap(10.)
         .p(16.)
         .text_xs()
+        .when(is_remote, |d| {
+            d.child(row(
+                "Computer",
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(6.)
+                    .child(icon("cpu").size(12.).text_color("text-faint"))
+                    .child(sel_text(crate::remote::server_name(&info.id))),
+            ))
+        })
         .child(row(
             "Model",
             div()
@@ -223,33 +236,39 @@ pub fn session(info: &ThreadInfo) -> El {
                 .child(sel_text(model))
                 .when_some(model_id, |d, id| d.child(faint_mono(id))),
         ))
-        .child(row(
-            "Session",
-            match info.session_id.clone() {
-                Some(session) => div()
-                    .flex_col()
-                    .gap(2.)
-                    .child(faint_mono(session).text_color("text"))
-                    .when_some(resume_hint(provider.as_deref()), |d, hint| {
-                        d.child(div().text_color("text-faint").child(hint))
-                    }),
-                None => div().text_color("text-faint").child("Not started yet"),
-            },
-        ))
-        // Cost, what the cache saved and the subagents' share: a plugin's
-        // to work out and draw if one extends the point, else the plain cost.
-        .child(match host::extensions(SESSION_POINT).first() {
-            Some(cost) => {
-                mount(Ref::panel(cost.panel.clone()), "session-cost", thread_props(&info.id))
-                    .h_auto()
-            }
-            None if provider.as_deref() == Some("hal.codex") => row(
-                "Cost",
-                mount(Ref::panel("hal.codex/thread-cost"), "session-cost", thread_props(&info.id)),
-            ),
-            None => row("Cost", sel_text(format!("${:.4}", info.total_cost))),
+        .when(!is_remote, |d| {
+            d.child(row(
+                "Session",
+                match info.session_id.clone() {
+                    Some(session) => div()
+                        .flex_col()
+                        .gap(2.)
+                        .child(faint_mono(session).text_color("text"))
+                        .when_some(resume_hint(provider.as_deref()), |d, hint| {
+                            d.child(div().text_color("text-faint").child(hint))
+                        }),
+                    None => div().text_color("text-faint").child("Not started yet"),
+                },
+            ))
+            // Cost, what the cache saved and the subagents' share: a plugin's
+            // to work out and draw if one extends the point, else the plain cost.
+            .child(match host::extensions(SESSION_POINT).first() {
+                Some(cost) => {
+                    mount(Ref::panel(cost.panel.clone()), "session-cost", thread_props(&info.id))
+                        .h_auto()
+                }
+                None if provider.as_deref() == Some("hal.codex") => row(
+                    "Cost",
+                    mount(
+                        Ref::panel("hal.codex/thread-cost"),
+                        "session-cost",
+                        thread_props(&info.id),
+                    ),
+                ),
+                None => row("Cost", sel_text(format!("${:.4}", info.total_cost))),
+            })
         })
-        .child(row("Folder", faint_mono(info.cwd.clone())))
+        .child(row("Folder", faint_mono(display_folder)))
 }
 
 fn resume_hint(provider: Option<&str>) -> Option<&'static str> {

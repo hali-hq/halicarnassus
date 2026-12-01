@@ -495,6 +495,8 @@ impl Plugin for Layouts {
             Interest::all(Topic::Files),
             // Project custom initials on project-tagged workspace tabs.
             Interest::all(Topic::Settings),
+            // Remote server state and names (remote pane/tab titles and repair).
+            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
         ]);
         // Tabs and workspaces reorder along their strips: a line shows where.
         host::list_drops(&[

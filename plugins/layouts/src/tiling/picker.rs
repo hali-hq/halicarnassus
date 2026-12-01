@@ -418,6 +418,7 @@ pub(super) fn with_files(mut catalog: Vec<CatalogItem>, query: &str) -> Vec<Cata
         .flatten()
         .and_then(|t| host::thread(&t))
         .map(|t| t.cwd)
+        .filter(|cwd| !hal_sdk::is_remote(cwd))
     else {
         return catalog;
     };

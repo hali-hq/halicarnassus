@@ -535,6 +535,9 @@ impl Plugin for Composer {
             let [thread, text, attachments @ ..] = args.as_slice() else {
                 return Err("Usage: draft <thread> <text> [<path> <media type> <name>]…".into());
             };
+            if !hal_sdk::remote::supports(thread, "send") {
+                return Err("Sending to this thread isn't available yet.".into());
+            }
             let st = self.threads.entry(thread.clone()).or_default();
             let (attachments, _) = attachments.as_chunks::<3>();
             st.attachments.extend(attachments.iter().map(|[path, media_type, name]| Att {
@@ -561,6 +564,9 @@ impl Plugin for Composer {
             return Ok(format!("Put the message in the composer of thread {thread}."));
         }
         let thread = host::active_thread().ok_or("There's no active thread to write in.")?;
+        if matches!(method, "insert" | "mention") && !hal_sdk::remote::supports(&thread, "send") {
+            return Err("Sending to this thread isn't available yet.".into());
+        }
         match method {
             "insert" => {
                 let text = args.join(" ");
@@ -615,12 +621,29 @@ impl Plugin for Composer {
             self.sync_worktree_to_conversation();
         }
         let thread = view_thread(view);
+        let can_send = thread.as_deref().is_some_and(|t| hal_sdk::remote::supports(t, "send"));
         let info = thread.as_deref().and_then(host::thread);
-        if let (Some(thread), Some(info)) = (&thread, &info) {
+        if can_send && let (Some(thread), Some(info)) = (&thread, &info) {
             self.threads.entry(thread.clone()).or_default().reads_items = reads_items(info);
         }
         self.subscribe(thread.as_deref().filter(|_| view.surface == COMPOSER_PANEL));
-        let (Some(thread), Some(info)) = (thread, info) else { return div() };
+        let Some(thread) = thread else { return div() };
+        if !can_send {
+            // Driven by `thread-support("send")`: show plainly that sending
+            // isn't available yet rather than an input that drops messages.
+            if info.is_some() || hal_sdk::is_remote(&thread) {
+                return div()
+                    .w_full()
+                    .flex_row()
+                    .justify_center()
+                    .px(side_padding(view.width))
+                    .pb(20.)
+                    .pt(4.)
+                    .child(readonly_composer(&thread, info.as_ref(), view.width));
+            }
+            return div();
+        }
+        let Some(info) = info else { return div() };
         if !self.focus_loaded {
             self.focus_loaded = true;
             self.focused_pane = host::focused_view().and_then(pane_of);
@@ -707,8 +730,9 @@ impl Plugin for Composer {
                 // Composers with no thread of their own follow the active one.
                 self.note_views();
                 // "New thread" reuses an empty thread instead of creating one:
-                // focus it too.
+                // focus it too (never for a thread that doesn't support send).
                 if let Some(id) = id
+                    && hal_sdk::remote::supports(&id, "send")
                     && host::thread_items(&id).is_empty()
                 {
                     self.threads.entry(id).or_default().focus_pending = true;
@@ -786,6 +810,8 @@ impl Composer {
             Interest::all(Topic::Models),
             // What new threads start with (Settings).
             Interest::all(Topic::Settings),
+            // Paired computers' names/states for the read-only remote composer.
+            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
         ]);
     }
 }
@@ -986,7 +1012,9 @@ impl Composer {
                 }
             }
             UiEvent::Command(c) if c == "focus" => {
-                if let Some(thread) = host::active_thread() {
+                if let Some(thread) = host::active_thread()
+                    && hal_sdk::remote::supports(&thread, "send")
+                {
                     host::focus_input(&input_id(&thread));
                 }
             }
@@ -2270,6 +2298,90 @@ fn mode_menu(info: &ThreadInfo) -> El {
         }))
 }
 
+/// Plain text shown in the read-only composer card when `send` isn't supported.
+fn readonly_message(is_remote: bool, server_name: Option<&str>) -> String {
+    match (is_remote, server_name) {
+        (true, Some(name)) => {
+            format!("Read-only — sending messages to {name} isn't available yet.")
+        }
+        (true, None) => {
+            "Read-only — sending messages to remote threads isn't available yet.".to_owned()
+        }
+        (false, _) => "Read-only — sending messages isn't available for this thread.".to_owned(),
+    }
+}
+
+/// Shown in place of the editable composer when `thread-support(thread, "send")`
+/// isn't `Supported`. No text input, no send button, no fake dropdowns.
+fn readonly_composer(thread: &str, info: Option<&ThreadInfo>, width: f32) -> El {
+    let is_remote = hal_sdk::is_remote(thread);
+    let server = is_remote.then(|| hal_sdk::remote::server_of(thread)).flatten().map(|s| s.name);
+    let message = readonly_message(is_remote, server.as_deref());
+    let running = info.is_some_and(|i| i.status == ThreadStatus::Running);
+    let needs_input = info.is_some_and(|i| i.needs_input);
+    let pending_question = info.is_some_and(|i| i.pending_question);
+    let inner = (width - 2. * side_padding(width)).min(CONTENT_MAX_W) - 26.;
+    let show_meta = width <= 0. || inner >= TIGHT_BELOW;
+    let model = info
+        .filter(|_| show_meta)
+        .map(|i| i.model_label.trim())
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
+    let status = running.then(|| {
+        let label = if needs_input {
+            if pending_question { "Waiting for an answer" } else { "Waiting for approval" }
+        } else {
+            "Working"
+        };
+        div()
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .px(8.)
+            .pb(8.)
+            .text_xs()
+            .text_color("text-muted")
+            .child(spinner())
+            .child(label)
+    });
+    let card = div()
+        .id(format!("composer-readonly-{thread}"))
+        .flex_row()
+        .items_center()
+        .gap(10.)
+        .px(14.)
+        .py(11.)
+        .rounded(16.)
+        .bg("surface")
+        .border_1()
+        .border_color("border")
+        .child(
+            icon(if is_remote { "cpu" } else { "info" })
+                .size(14.)
+                .flex_none()
+                .text_color("text-faint"),
+        )
+        .child(div().flex_1().min_w_0().text_sm().text_color("text-muted").child(message))
+        .when_some(model, |d, label| {
+            d.child(
+                div()
+                    .flex_none()
+                    .max_w(160.)
+                    .truncate()
+                    .px(8.)
+                    .py(3.)
+                    .rounded(6.)
+                    .bg("app-bg")
+                    .border_1()
+                    .border_color("border")
+                    .text_xs()
+                    .text_color("text-faint")
+                    .child(label),
+            )
+        });
+    div().w_full().max_w(CONTENT_MAX_W).flex_col().when_some(status, |d, s| d.child(s)).child(card)
+}
+
 fn status_line(thread: &str, info: &ThreadInfo) -> El {
     let label = if info.needs_input {
         if waiting_on_question(thread) {
@@ -2290,7 +2402,9 @@ fn status_line(thread: &str, info: &ThreadInfo) -> El {
         .text_color("text-muted")
         .child(spinner())
         .child(label)
-        .child(text("esc to interrupt").text_color("text-faint"))
+        .when(hal_sdk::remote::supports(thread, "interrupt"), |d| {
+            d.child(text("esc to interrupt").text_color("text-faint"))
+        })
 }
 
 /// Under a thread waiting for its worktree before its first turn.
@@ -3001,6 +3115,22 @@ mod tests {
 
     fn names(atts: &[Att]) -> Vec<&str> {
         atts.iter().map(|a| a.name.as_str()).collect()
+    }
+
+    #[test]
+    fn readonly_message_names_server_when_known() {
+        assert_eq!(
+            readonly_message(true, Some("Linux box")),
+            "Read-only — sending messages to Linux box isn't available yet."
+        );
+        assert_eq!(
+            readonly_message(true, None),
+            "Read-only — sending messages to remote threads isn't available yet."
+        );
+        assert_eq!(
+            readonly_message(false, None),
+            "Read-only — sending messages isn't available for this thread."
+        );
     }
 
     #[test]
