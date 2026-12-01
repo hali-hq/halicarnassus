@@ -1,0 +1,11 @@
+{
+  "comments": [],
+  "created": 1796062632,
+  "description": "Add a way to mark a thread as silent (or similar) so independently started subthreads behave more like subagents. When a thread creates subthreads, they currently send notifications and other user-facing activity; provide a mode that suppresses those notifications and related noise for threads started independently by the agent, while preserving the ability to inspect and interact with them when needed.",
+  "id": "T-izl3",
+  "labels": [],
+  "priority": 0,
+  "status": "todo",
+  "title": "Support silent threads for independently started subthreads",
+  "updated": 1796062632
+}
