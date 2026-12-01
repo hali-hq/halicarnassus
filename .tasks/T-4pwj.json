@@ -2,7 +2,20 @@
   "blocked-by": [
     "T-ngqq"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796142648,
+      "by": "Paulius Imbrasas",
+      "text": "From stage 1 (T-ngqq): Tailscale detection isn't done yet (`onTailnet` is always false), so a Tailscale-only pairing won't connect. It belongs in this stage with the rest of the network paths. In the Simulator, NWPathMonitor reports the Mac's interfaces; if the Mac runs Tailscale, the utun interface may be visible for testing.",
+      "thread": "Building iOS Apps Without iPhone"
+    },
+    {
+      "at": 1796142911,
+      "by": "Paulius Imbrasas",
+      "text": "From the stage 1 review: on a real device, the first LAN connection before the user answers the Local Network prompt goes `.waiting` with a policy-denied error (the Simulator doesn't enforce Local Network privacy). Stage 1 maps it to our own message; check the whole first-pairing flow on the first device test, and keep Bonjour browsing from tripping it.",
+      "thread": "Building iOS Apps Without iPhone"
+    }
+  ],
   "created": 1796141472,
   "description": "Second stage of T-rbdz, on the stage 1 skeleton (T-ngqq). Port from the Android app, same behaviour:\n\n- `Network.kt`: which networks the phone is on (`NWPathMonitor`) and Bonjour discovery of paired Macs (`NWBrowser`; `NSLocalNetworkUsageDescription` and `NSBonjourServices` in Info.plist), fed to the core, which picks the path.\n- `Machine.kt`, `Hub.kt`: per-Mac state and the several-Macs hub (T-wydk).\n- `Drawer.kt`, `Navigation.kt`, `ProjectHubScreen.kt`, `ThreadRows.kt`, `ProjectTabPrefs.kt`: the Discord-style drawer, the project hub with its threads (subthreads folded, persisted) and the navigation between them, including dragging the conversation away (T-7rtj).\n- The thread screen itself is a placeholder here; it's stage 3.\n\nExtend `mobile/ios/smoke-test.sh` to cover what's added.",
   "id": "T-4pwj",
@@ -14,5 +27,5 @@
   "size": "l",
   "status": "todo",
   "title": "iOS 2/5: network paths, several Macs, drawer, project hub and thread lists",
-  "updated": 1796141472
+  "updated": 1796142911
 }

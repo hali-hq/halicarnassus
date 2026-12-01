@@ -1,0 +1,97 @@
+# The iOS app's Xcode project, for XcodeGen: `xcodegen generate` in this
+# folder writes Hal.xcodeproj (gitignored; the scripts generate it).
+name: Hal
+options:
+  bundleIdPrefix: com.halicarnassus
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    # Swift 5 mode: the generated bindings' callback types aren't ready for
+    # Swift 6's strict concurrency checks.
+    SWIFT_VERSION: "5.0"
+    # build-core.sh reads the Rust sources and writes build/core: outside
+    # what a sandboxed script phase may touch.
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    # The core is built for Apple silicon Simulators only (build-core.sh).
+    EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+
+aggregateTargets:
+  # Builds the Rust core and its bindings before the app (build-core.sh).
+  Core:
+    buildScripts:
+      - name: Build the Rust core
+        script: exec "$PROJECT_DIR/build-core.sh"
+        basedOnDependencyAnalysis: false
+
+targets:
+  Hal:
+    type: application
+    platform: iOS
+    dependencies:
+      - target: Core
+      - framework: build/core/HalCore.xcframework
+        embed: false
+    sources:
+      - path: Hal
+        excludes:
+          - Info.plist
+      - path: build/core/HalCore.swift
+        optional: true
+        group: Generated
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.halicarnassus.ios
+        PRODUCT_NAME: Hal
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: YES
+        # NSBonjourServices (an array, which INFOPLIST_KEY_ settings can't
+        # hold); Xcode merges the keys below into it.
+        INFOPLIST_FILE: Hal/Info.plist
+        INFOPLIST_KEY_CFBundleDisplayName: Halicarnassus
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: Halicarnassus connects to your Mac over your local network.
+
+  HalTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: HalTests
+    dependencies:
+      - target: Hal
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.halicarnassus.ios.tests
+
+  HalUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: HalUITests
+    dependencies:
+      - target: Hal
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.halicarnassus.ios.uitests
+        TEST_TARGET_NAME: Hal
+
+schemes:
+  Hal:
+    build:
+      targets:
+        Hal: all
+        HalTests: [test]
+        HalUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - HalTests
+        - HalUITests

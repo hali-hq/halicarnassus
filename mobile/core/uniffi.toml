@@ -2,3 +2,12 @@
 package_name = "com.halicarnassus.core"
 # `val` fields: the records are values, and Compose can treat them as stable.
 generate_immutable_records = true
+
+[bindings.swift]
+# `HalCore.swift`, compiled into the app; it imports the C side as `HalCoreFFI`,
+# the module the XCFramework's headers declare (`mobile/ios/build-core.sh`).
+module_name = "HalCore"
+ffi_module_name = "HalCoreFFI"
+ffi_module_filename = "HalCoreFFI"
+# `let` fields, as Kotlin's `val`s: the records are values.
+generate_immutable_records = true

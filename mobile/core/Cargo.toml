@@ -30,7 +30,9 @@ publish.workspace = true
 
 [lib]
 name = "hal_mobile_core"
-# cdylib: Android's libhal_mobile_core.so. lib: the tests and uniffi-bindgen.
+# cdylib: Android's libhal_mobile_core.so. lib: the tests and uniffi-bindgen. iOS's
+# static library is built on its own (`cargo rustc --crate-type staticlib` in
+# `mobile/ios/build-core.sh`), so other builds don't link one they don't use.
 crate-type = ["cdylib", "lib"]
 
 [dependencies]
@@ -54,5 +56,7 @@ tungstenite.workspace = true
 
 [profile.release]
 codegen-units = 1
+# Only iOS's `cargo rustc --crate-type staticlib` build gets it: cargo skips LTO
+# while `lib` is among the crate-types, as for Android's cdylib (T-m7oy).
 lto = true
 strip = "debuginfo"

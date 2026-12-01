@@ -1,0 +1,134 @@
+# Halicarnassus for iOS
+
+The iPhone (and iPad) app for Halicarnassus, in SwiftUI. It's the Android
+app (`../android`) for iOS, on the same Rust core (`../core`), which does the
+connection, encryption, state, path choice and markdown. The Swift side only
+adds what iOS has to do itself (TCP sockets, timers, the Keychain, network
+changes) and the screens.
+
+So far (stage 1 of T-rbdz): pairing by pasting the pairing code, and a plain
+screen with the connection state and the Mac's projects.
+
+- `Hal/`: the app.
+  - `SocketTransport.swift`: the core's sockets on `NWConnection`: reads in
+    chunks, idle reads, paced writes and the write timeout, as Android's
+    `SocketTransport.kt`.
+  - `CredentialStore.swift`: the paired Macs, in Android's layout. Tokens in
+    the Keychain (this device only, after first unlock), the rest in defaults.
+  - `MacConnection.swift`: one Mac's `HalClient` and the core's `Platform`.
+  - `AppModel.swift`: the paired Mac, a pairing under way, network changes.
+  - `PairView.swift`, `HomeView.swift`: the screens.
+- `HalTests/`: unit tests (the credential store, a disposed connection
+  letting go of its core).
+- `HalUITests/`: the UI tests `smoke-test.sh` runs.
+- `project.yml`: the Xcode project, for XcodeGen. `Hal.xcodeproj` is
+  generated from it and not checked in.
+- `build-core.sh`: builds the core for iOS and the Simulator, generates the
+  Swift bindings (`HalCore.swift`) and packages `HalCore.xcframework`, all in
+  `build/core`. The Xcode project runs it before every build.
+
+## Setup
+
+On a Mac with Xcode (with an iOS Simulator runtime) and Homebrew:
+
+```sh
+rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+brew install xcodegen
+```
+
+## Build
+
+```sh
+cd mobile/ios
+./build-core.sh --debug         # once, so Xcode finds the XCFramework
+xcodegen generate               # Hal.xcodeproj, after project.yml changes or new files
+xcodebuild -project Hal.xcodeproj -scheme Hal -derivedDataPath build/DerivedData \
+  -destination 'generic/platform=iOS Simulator' build
+```
+
+Or open `Hal.xcodeproj` in Xcode. Xcode's Debug configuration builds the core
+with cargo's dev profile, and Release with the release profile (with LTO,
+about 30 s a target from clean). After that, with no Rust changes,
+`build-core.sh` takes a second or two and Xcode recompiles nothing. The Simulator build is for
+Apple silicon only.
+
+The core's own tests: `cargo test --manifest-path mobile/core/Cargo.toml`.
+
+## Run it on the Simulator, against the fake host
+
+The Simulator shares the Mac's network, so the app reaches the fake host on
+loopback, which debug builds accept. Keep to a device of your own, booted
+headless (no Simulator window): the steps below pair it with a test host.
+
+1. **A device**, made once and booted without the Simulator app:
+
+   ```sh
+   udid=$(xcrun simctl create hal-ios-dev com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro \
+     com.apple.CoreSimulator.SimRuntime.iOS-27-2)
+   xcrun simctl boot $udid && xcrun simctl bootstatus $udid
+   ```
+
+2. **The fake host**, in another terminal (`--lan` puts the loopback address
+   in the pairing text):
+
+   ```sh
+   cd mobile/core && cargo run -p fake-host -- --port 7841 --lan 127.0.0.1:7841
+   ```
+
+   It prints `pairing link: HAL-PAIR-3 id=… code=… lan=127.0.0.1:7841`.
+   `../android/README.md` lists its other options.
+
+3. **Install and open the app:**
+
+   ```sh
+   xcrun simctl install $udid build/DerivedData/Build/Products/Debug-iphonesimulator/Hal.app
+   xcrun simctl launch $udid com.halicarnassus.ios
+   ```
+
+   Launching with `-hal-reset` (debug builds) forgets every pairing first;
+   `-hal-unreadable` shows the screen for a store that can't be read (a
+   locked device).
+
+4. **Pair:** put the pairing text on the device's pasteboard and paste it
+   with the paste button, then tap **Pair** and **Codes match**. The fake host
+   allows it by itself.
+
+   ```sh
+   echo -n 'HAL-PAIR-3 id=… code=… lan=127.0.0.1:7841' | xcrun simctl pbcopy $udid
+   ```
+
+   Headless, there's nothing to tap with: the smoke test's UI test does it
+   (`HalUITests/PairingUITests.swift`), or open the Simulator app if you
+   want to drive it by hand.
+
+5. **Screenshots** and dark mode:
+
+   ```sh
+   xcrun simctl io $udid screenshot /tmp/shot.png
+   xcrun simctl ui $udid appearance dark      # light to go back
+   ```
+
+6. **Stop everything:** `xcrun simctl shutdown $udid` and Ctrl-C the fake
+   host. `xcrun simctl delete $udid` removes the device.
+
+## Smoke test
+
+```sh
+mobile/ios/smoke-test.sh                  # PASS, or FAIL with the logs in /tmp/hal-ios-smoke
+mobile/ios/smoke-test.sh --shots <dir>    # also screenshots of each step, light and dark
+```
+
+It builds the core, the fake host and the app, then uses a Simulator device
+of its own, `hal-ios-smoke` (made the first time on the newest iOS runtime),
+booted headless. It starts the fake host on a free port and runs the unit
+tests and the pairing UI test: a bad code is refused, pairing compares the
+codes, the Mac's projects show, the app reconnects after a restart with the
+token it kept, and unpairing goes back to pairing. It also checks the screen
+for a store that can't be read (`-hal-unreadable`, debug builds). It shuts the
+device down and stops the fake host when it's done.
+
+The device stays between runs, shut down. To remove it:
+
+```sh
+xcrun simctl delete hal-ios-smoke
+```
