@@ -49,6 +49,18 @@ exec "$bin" "$@""#
     cmd
 }
 
+/// Model ids the CLI takes beyond its listed aliases: full ids, and Bedrock's
+/// (`arn:…` profiles, `anthropic.…` and its regional `us.anthropic.…` forms).
+const MODEL_PREFIXES: &[&str] = &[
+    "claude-",
+    "arn:",
+    "anthropic.",
+    "us.anthropic.",
+    "eu.anthropic.",
+    "apac.anthropic.",
+    "global.anthropic.",
+];
+
 #[derive(Default)]
 pub(super) struct Discovery {
     pub(super) installed: Option<bool>,
@@ -112,8 +124,11 @@ impl Claude {
             .find(|m| m.value == "haiku" || m.display_name.to_ascii_lowercase().contains("haiku"))
             .map(|m| m.value.clone());
         let info = ProviderInfo {
-            // Full ids, and its aliases' variants (`opus[1m]`).
-            model_prefixes: std::iter::once("claude-".to_owned())
+            // Full ids, Bedrock's forms of them, and its aliases' variants
+            // (`opus[1m]`).
+            model_prefixes: MODEL_PREFIXES
+                .iter()
+                .map(|p| (*p).to_owned())
                 .chain(models.iter().map(|m| format!("{}[", m.value)))
                 .collect(),
             // Until discovery says whether the CLI is there, and the probe

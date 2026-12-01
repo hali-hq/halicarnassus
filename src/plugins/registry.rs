@@ -2161,7 +2161,6 @@ pub fn plugins_ready(cx: &App) -> bool {
 
 /// Something about the set of loaded plugins changed.
 pub fn plugins_changed(cx: &mut App) {
-    crate::agent::plugins::wake_watchers();
     super::skill::write(cx);
     crate::remote::plugins_changed(cx);
     rebind_keys(cx);

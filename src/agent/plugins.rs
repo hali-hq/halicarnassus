@@ -32,10 +32,7 @@ use std::{
 
 use futures::{
     StreamExt as _,
-    channel::{
-        mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
-        oneshot,
-    },
+    channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
 };
 use gpui::App;
 use serde::{Deserialize, Serialize};
@@ -54,8 +51,26 @@ const MAX_ORPHANED: usize = 10_000;
 /// What the providers said about themselves, by plugin id.
 static PROVIDERS: LazyLock<Mutex<BTreeMap<String, ProviderInfo>>> = LazyLock::new(Default::default);
 
-/// Woken (and dropped) when a provider says something new (see [`next_change`]).
-static WATCHERS: LazyLock<Mutex<Vec<oneshot::Sender<()>>>> = LazyLock::new(Default::default);
+/// Each provider's last full model list, by plugin id: what a new thread's
+/// model is checked against while the provider refreshes its own (stale while
+/// revalidating). Kept in [`KNOWN_FILE`] across launches.
+static KNOWN: LazyLock<Mutex<BTreeMap<String, Known>>> = LazyLock::new(Default::default);
+
+/// Hands [`KNOWN`] to the thread that writes it to disk (set by [`init`];
+/// tests never write).
+static KNOWN_WRITER: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
+
+/// Where [`KNOWN`] is kept, in the data folder.
+const KNOWN_FILE: &str = "provider-models.json";
+
+/// A provider's last full model list (see [`KNOWN`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Known {
+    name: String,
+    models: Vec<ModelInfo>,
+    #[serde(default)]
+    model_prefixes: Vec<String>,
+}
 
 /// Where each live session's events go, by session id.
 static ROUTES: LazyLock<Mutex<HashMap<String, Route>>> = LazyLock::new(Default::default);
@@ -115,12 +130,14 @@ struct Delivery {
     what: String,
 }
 
-/// Start delivering commands. Call once, at startup.
+/// Start delivering commands, and keeping the providers' last model lists.
+/// Call once, at startup.
 pub fn init(cx: &mut App) {
     let (tx, mut rx) = unbounded::<Delivery>();
     if OUTBOX.set(tx).is_err() {
         return;
     }
+    keep_known(crate::store::data_dir().join(KNOWN_FILE));
     cx.spawn(async move |cx| {
         while let Some(delivery) = rx.next().await {
             cx.update(|cx| deliver(delivery, cx));
@@ -128,6 +145,42 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Read the last model lists from `path`, then write [`KNOWN`] back there
+/// whenever it changes, on a thread of its own: the file is read and written
+/// off the main thread.
+fn keep_known(path: std::path::PathBuf) {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    if KNOWN_WRITER.set(tx).is_err() {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("provider-models".into()).spawn(move || {
+        let saved: BTreeMap<String, Known> =
+            crate::store::load_json(&path, crate::store::SetAside::Copy).unwrap_or_default();
+        {
+            // What providers said since launch is newer than the file.
+            let mut known = lock(&KNOWN);
+            for (id, list) in saved {
+                known.entry(id).or_insert(list);
+            }
+        }
+        while rx.recv().is_ok() {
+            // One write for a burst of changes, of what's known now (the
+            // saved lists merged in above included).
+            while rx.try_recv().is_ok() {}
+            let latest = lock(&KNOWN).clone();
+            let written = serde_json::to_vec(&latest)
+                .map_err(anyhow::Error::from)
+                .and_then(|json| crate::store::write_atomic(&path, &json));
+            if let Err(err) = written {
+                log!("[agent] couldn't keep the providers' model lists: {err:#}");
+            }
+        }
+    });
+    if let Err(err) = spawned {
+        log!("[agent] couldn't start keeping the providers' model lists: {err}");
+    }
 }
 
 fn deliver(delivery: Delivery, cx: &mut App) {
@@ -181,55 +234,56 @@ pub fn provide(plugin: &str, info: &str) -> Result<Option<bool>, String> {
     }
     let readiness_changed =
         previous.is_some_and(|p| p.available && !p.off) != (info.available && !info.off);
+    let full_list = info.available && !info.off && !info.loading && !info.models.is_empty();
+    let known = full_list.then(|| Known {
+        name: info.name.clone(),
+        models: info.models.clone(),
+        model_prefixes: info.model_prefixes.clone(),
+    });
     providers.insert(plugin.to_owned(), info);
     drop(providers);
-    wake_watchers();
+    if let Some(known) = known {
+        remember_known(plugin, known);
+    }
     Ok(Some(readiness_changed))
 }
 
-/// Wake [`next_change`]'s waiters: what the providers offer may have changed
-/// (one said so, or the plugins finished loading).
-pub fn wake_watchers() {
-    let watchers = std::mem::take(&mut *lock(&WATCHERS));
-    for watcher in watchers {
-        // Its waiter may have stopped waiting: nothing to tell then.
-        watcher.send(()).ok();
+/// Keep `plugin`'s full list as its last known one, on disk too when it
+/// changed (see [`KNOWN`]).
+fn remember_known(plugin: &str, list: Known) {
+    let mut known = lock(&KNOWN);
+    if known.get(plugin) == Some(&list) {
+        return;
+    }
+    known.insert(plugin.to_owned(), list);
+    drop(known);
+    if let Some(writer) = KNOWN_WRITER.get() {
+        // The writer only stops with the app.
+        writer.send(()).ok();
     }
 }
 
-/// Resolves the next time a provider says something new (or the app drops
-/// the watchers). Take it before reading, so a change in between isn't missed.
-pub fn next_change() -> oneshot::Receiver<()> {
-    let (tx, rx) = oneshot::channel();
-    let mut watchers = lock(&WATCHERS);
-    // Those that stopped waiting (timed out) go, so they don't pile up.
-    watchers.retain(|w| !w.is_canceled());
-    watchers.push(tx);
-    rx
-}
-
-/// `model` (with `effort`) checked for a new thread now, without waiting,
-/// qualified with its provider. While a provider that might offer it is
-/// still loading, it goes ahead as named (a bare id on Claude, as before
-/// the check): a plugin's or a phone's request can't wait on the main thread.
+/// `model` (with `effort`) checked for a new thread, qualified with its
+/// provider, or why it's refused (see [`super::model_check`]). Never waits:
+/// a provider still refreshing is checked against its last known list.
 pub fn check_new_model(model: &str, effort: Option<&str>, cx: &App) -> Result<String, String> {
-    match super::model_check::check(model, effort, &model_providers(cx))? {
-        super::model_check::Checked::Model(model) => Ok(model),
-        super::model_check::Checked::Unsure { fallback, .. } => Ok(fallback),
-    }
+    super::model_check::check(model, effort, &model_providers(cx))
 }
 
-/// How far a provider is in saying what it offers, from what it said, for
-/// [`model_providers`]. Still loading wins over available: a list on its way
-/// may hold the model asked for.
-fn model_state(info: &ProviderInfo, loaded: bool) -> super::model_check::State {
+/// How far a provider is in saying what it offers, from what it said,
+/// whether its plugin runs (one that doesn't is disabled, uninstalled or
+/// crashed: reloads swap instances in place), and whether a list of its is
+/// known (its own, or the last one it gave), for [`model_providers`]. Still
+/// loading wins over available: the list it has may be about to change.
+fn model_state(info: &ProviderInfo, loaded: bool, has_list: bool) -> super::model_check::State {
     use super::model_check::State;
     if info.off {
         State::Off
     } else if !loaded {
         State::Unavailable("its plugin isn't running.".into())
     } else if info.loading {
-        State::Loading
+        // Refreshing: its last list stands.
+        if has_list { State::Stale } else { State::Unknown }
     } else if info.available {
         State::Ready
     } else {
@@ -238,32 +292,56 @@ fn model_state(info: &ProviderInfo, loaded: bool) -> super::model_check::State {
 }
 
 /// Every provider and what it offers now, for checking a new thread's
-/// model (see [`super::model_check`]). Provider plugins that are running
-/// but haven't said anything yet count as loading. In memory only: cheap
-/// enough for the main thread.
+/// model (see [`super::model_check`]). A provider that's loading or
+/// refreshing is checked against its last known list ([`KNOWN`]); one that
+/// has none is unknown. In memory only: cheap enough for the main thread.
 pub fn model_providers(cx: &App) -> Vec<super::model_check::Provider> {
     use super::model_check::{Provider, State};
+    let known = lock(&KNOWN).clone();
     let mut out: Vec<Provider> = lock(&PROVIDERS)
         .iter()
-        .map(|(id, info)| Provider {
-            id: id.clone(),
-            name: info.name.clone(),
-            state: model_state(info, loaded(id, cx)),
-            models: info.models.clone(),
-            prefixes: info.model_prefixes.clone(),
+        .map(|(id, info)| {
+            let last = known.get(id);
+            let (models, prefixes) = match last {
+                Some(last) if info.models.is_empty() => {
+                    (last.models.clone(), last.model_prefixes.clone())
+                }
+                _ => (info.models.clone(), info.model_prefixes.clone()),
+            };
+            Provider {
+                id: id.clone(),
+                name: info.name.clone(),
+                state: model_state(info, loaded(id, cx), !models.is_empty()),
+                models,
+                prefixes,
+            }
         })
         .collect();
-    let silent = registry::provider_plugins(cx)
-        .into_iter()
-        .filter(|(id, _)| !out.iter().any(|p| &p.id == id))
-        .collect::<Vec<_>>();
+    // Running but silent so far; or, until the first load is done, any
+    // provider known from before.
+    let mut silent = registry::provider_plugins(cx);
+    if !registry::plugins_ready(cx) {
+        silent.extend(known.iter().map(|(id, k)| (id.clone(), k.name.clone())));
+    }
     for (id, name) in silent {
-        out.push(Provider {
-            id,
-            name,
-            state: State::Loading,
-            models: Vec::new(),
-            prefixes: Vec::new(),
+        if out.iter().any(|p| p.id == id) {
+            continue;
+        }
+        out.push(match known.get(&id) {
+            Some(last) => Provider {
+                id,
+                name: last.name.clone(),
+                state: State::Stale,
+                models: last.models.clone(),
+                prefixes: last.model_prefixes.clone(),
+            },
+            None => Provider {
+                id,
+                name,
+                state: State::Unknown,
+                models: Vec::new(),
+                prefixes: Vec::new(),
+            },
         });
     }
     // Plugins not loaded yet can't be named: until the first load is done,
@@ -272,7 +350,7 @@ pub fn model_providers(cx: &App) -> Vec<super::model_check::Provider> {
         out.push(Provider {
             id: String::new(),
             name: "the app's plugins".into(),
-            state: State::Loading,
+            state: State::Unknown,
             models: Vec::new(),
             prefixes: Vec::new(),
         });
@@ -692,24 +770,40 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_provider_is_unavailable_not_loading() {
+    fn a_refreshing_provider_keeps_its_last_list() {
         use super::super::model_check::State;
         let info = |json: &str| serde_json::from_str::<ProviderInfo>(json).unwrap();
-        // Couldn't start its CLI, install state unknown: still a refusal.
+        // Couldn't start its CLI: a refusal, not "loading".
         let failed = info(r#"{"note":"Codex didn't start."}"#);
-        assert_eq!(model_state(&failed, true), State::Unavailable("Codex didn't start.".into()));
-        assert_eq!(model_state(&info(r#"{"loading":true}"#), true), State::Loading);
-        // A list on its way wins over the one it has.
         assert_eq!(
-            model_state(&info(r#"{"available":true,"loading":true}"#), true),
-            State::Loading
+            model_state(&failed, true, true),
+            State::Unavailable("Codex didn't start.".into())
         );
-        assert_eq!(model_state(&info(r#"{"available":true}"#), true), State::Ready);
-        assert_eq!(model_state(&info(r#"{"available":true,"off":true}"#), true), State::Off);
-        assert!(matches!(
-            model_state(&info(r#"{"available":true}"#), false),
-            State::Unavailable(_)
-        ));
+        // Refreshing: the last list stands, or nothing is known.
+        assert_eq!(model_state(&info(r#"{"loading":true}"#), true, true), State::Stale);
+        assert_eq!(model_state(&info(r#"{"loading":true}"#), true, false), State::Unknown);
+        let refreshing = info(r#"{"available":true,"loading":true}"#);
+        assert_eq!(model_state(&refreshing, true, true), State::Stale);
+        let ready = info(r#"{"available":true}"#);
+        assert_eq!(model_state(&ready, true, true), State::Ready);
+        assert_eq!(model_state(&info(r#"{"available":true,"off":true}"#), true, true), State::Off);
+        // Disabled, uninstalled or crashed: its list doesn't count, however full.
+        assert!(matches!(model_state(&ready, false, true), State::Unavailable(_)));
+        assert!(matches!(model_state(&refreshing, false, true), State::Unavailable(_)));
+    }
+
+    #[test]
+    fn only_full_lists_become_the_last_known_one() {
+        let id = "test.known";
+        provide(id, r#"{"name":"T","available":true,"loading":true,"models":[{"value":"a"}]}"#)
+            .unwrap();
+        assert!(!lock(&KNOWN).contains_key(id));
+        provide(id, r#"{"name":"T","available":true,"models":[{"value":"a"}]}"#).unwrap();
+        assert_eq!(lock(&KNOWN)[id].models[0].value, "a");
+        // Off, or an empty list while it looks again: the last one stays.
+        provide(id, r#"{"name":"T","off":true}"#).unwrap();
+        provide(id, r#"{"name":"T","loading":true}"#).unwrap();
+        assert_eq!(lock(&KNOWN)[id].models[0].value, "a");
     }
 
     #[test]

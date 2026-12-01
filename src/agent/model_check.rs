@@ -4,7 +4,7 @@
 //! has must be refused when it's asked for (`hal thread new --model`, a
 //! plugin's `start-thread-with`, a phone's new thread), not on the first
 //! turn. [`check`] decides from what the providers have said (see
-//! [`super::plugins::model_providers`]); it does no I/O.
+//! [`super::plugins::model_providers`]); it does no I/O and never waits.
 //!
 //! The rules, for a model the caller names:
 //!
@@ -12,14 +12,14 @@
 //!   of its [`ProviderInfo::model_prefixes`](super::protocol::ProviderInfo).
 //! - A bare model goes to the one provider that offers it that way. None:
 //!   refused, naming close matches. Several: refused as ambiguous, naming
-//!   the prefixed forms.
+//!   the prefixed forms. No provider is the default for bare ids.
 //! - An effort is refused when the model's listed levels leave it out. An
 //!   empty list says nothing: some providers don't know their models' levels.
-//! - Old Bedrock ids (`arn:…`, `…anthropic.…:0`) are Claude's, unchecked.
 //!
-//! While a provider is still finding out what it offers, a model only it
-//! might have can't be checked: that's [`Checked::Unsure`], and the caller
-//! decides whether to wait.
+//! Stale while revalidating: a provider that's still finding out what it
+//! offers is checked against the last list it gave ([`State::Stale`]). One
+//! with no list yet ([`State::Unknown`]) takes a model named with it
+//! unchecked, and a bare model it alone might offer is refused at once.
 
 use super::protocol::ModelInfo;
 
@@ -28,12 +28,22 @@ use super::protocol::ModelInfo;
 pub enum State {
     /// On and ready: its list is what it offers.
     Ready,
-    /// Loading, or still looking for its CLI: its list isn't in yet.
-    Loading,
+    /// Still finding out what it offers; its models are the last list it
+    /// gave, checked against as if it were ready.
+    Stale,
+    /// Still finding out, and it has never said: nothing to check against.
+    Unknown,
     /// Turned off in Settings.
     Off,
     /// Not usable, and why (not installed, logged out, …).
     Unavailable(String),
+}
+
+impl State {
+    /// Its list counts: the live one, or the last one while it refreshes.
+    fn listed(&self) -> bool {
+        matches!(self, Self::Ready | Self::Stale)
+    }
 }
 
 /// What one provider offers, for [`check`].
@@ -57,43 +67,17 @@ impl Provider {
     }
 }
 
-/// What [`check`] decided.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Checked {
-    /// Start the thread on this qualified model (`<provider>:<model>`).
-    Model(String),
-    /// A provider that might offer it hasn't said yet (`loading`, by name).
-    /// `fallback` is what starting it anyway would use: the model as named,
-    /// qualified as before this check (a bare id is Claude's).
-    Unsure { fallback: String, named_provider: bool, loading: Vec<String> },
-}
-
 /// Check `model` (and `effort`, if given) for a new thread against
-/// `providers`. `Err` says why it's refused, for the caller to show as is.
-pub fn check(model: &str, effort: Option<&str>, providers: &[Provider]) -> Result<Checked, String> {
+/// `providers`: the model qualified with its provider (`<provider>:<model>`),
+/// or why it's refused, for the caller to show as is.
+pub fn check(model: &str, effort: Option<&str>, providers: &[Provider]) -> Result<String, String> {
     let model = model.trim();
-    if super::plugins::provider_of(model).is_none() && model.contains(':') {
-        // An old Bedrock id: Claude's, as it always was.
-        return Ok(Checked::Model(super::plugins::qualify_model(model.to_owned())));
+    if let Some((id, bare)) = model.split_once(':')
+        && let Some(provider) = providers.iter().find(|p| p.id == id)
+    {
+        return check_on(provider, model, bare, effort);
     }
-    if let Some((id, bare)) = model.split_once(':') {
-        if let Some(provider) = providers.iter().find(|p| p.id == id) {
-            return check_on(provider, model, bare, effort);
-        }
-        // No provider by that name (yet): a model with a colon of its own
-        // (`qwen3:8b`) is checked as bare below, as is anything while a
-        // provider is loading; otherwise there's no such provider.
-        let offered = providers.iter().any(|p| p.state == State::Ready && p.takes(model));
-        let loading = providers.iter().any(|p| p.state == State::Loading);
-        if !offered && !loading {
-            let ids: Vec<&str> =
-                providers.iter().filter(|p| !p.id.is_empty()).map(|p| p.id.as_str()).collect();
-            return Err(format!(
-                "There's no provider \"{id}\", and none offers \"{model}\". The providers: {}.",
-                if ids.is_empty() { "none".to_owned() } else { ids.join(", ") }
-            ));
-        }
-    }
+    // Bare, or a colon that names no provider (`qwen3:8b`, a Bedrock ARN).
     check_bare(model, effort, providers)
 }
 
@@ -103,16 +87,11 @@ fn check_on(
     qualified: &str,
     bare: &str,
     effort: Option<&str>,
-) -> Result<Checked, String> {
+) -> Result<String, String> {
     match &provider.state {
-        State::Ready => {}
-        State::Loading => {
-            return Ok(Checked::Unsure {
-                fallback: qualified.to_owned(),
-                named_provider: true,
-                loading: vec![provider.name.clone()],
-            });
-        }
+        State::Ready | State::Stale => {}
+        // Named with its provider: the caller chose; nothing to check yet.
+        State::Unknown => return Ok(qualified.to_owned()),
         State::Off => {
             return Err(format!(
                 "{} is turned off: turn it on in Settings › Providers, or pick another model.",
@@ -138,40 +117,37 @@ fn check_on(
         return Err(format!("{} has no model \"{bare}\". {offers}", provider.name));
     }
     check_effort(provider, bare, effort)?;
-    Ok(Checked::Model(qualified.to_owned()))
+    Ok(qualified.to_owned())
 }
 
 /// A model named without its provider.
-fn check_bare(
-    model: &str,
-    effort: Option<&str>,
-    providers: &[Provider],
-) -> Result<Checked, String> {
+fn check_bare(model: &str, effort: Option<&str>, providers: &[Provider]) -> Result<String, String> {
     let offering: Vec<&Provider> =
-        providers.iter().filter(|p| p.state == State::Ready && p.takes(model)).collect();
+        providers.iter().filter(|p| p.state.listed() && p.takes(model)).collect();
     match offering.as_slice() {
         [provider] => {
             check_effort(provider, model, effort)?;
-            Ok(Checked::Model(format!("{}:{model}", provider.id)))
+            Ok(format!("{}:{model}", provider.id))
         }
         [] => {
-            let loading: Vec<String> = providers
+            let unknown: Vec<&str> = providers
                 .iter()
-                .filter(|p| p.state == State::Loading)
-                .map(|p| p.name.clone())
+                .filter(|p| p.state == State::Unknown)
+                .map(|p| p.name.as_str())
                 .collect();
-            if !loading.is_empty() {
-                return Ok(Checked::Unsure {
-                    fallback: super::plugins::qualify_model(model.to_owned()),
-                    named_provider: false,
-                    loading,
-                });
+            if !unknown.is_empty() {
+                return Err(format!(
+                    "No provider offers \"{model}\" as far as the app knows yet: still waiting \
+                     on {} to list models. Name the provider (`<provider>:{model}`), or try \
+                     again in a moment.",
+                    unknown.join(" and ")
+                ));
             }
-            let ready: Vec<Provider> =
-                providers.iter().filter(|p| p.state == State::Ready).cloned().collect();
-            let close = close_matches(model, &ready);
+            let listed: Vec<Provider> =
+                providers.iter().filter(|p| p.state.listed()).cloned().collect();
+            let close = close_matches(model, &listed);
             let hint = if close.is_empty() {
-                let all: Vec<String> = ready
+                let all: Vec<String> = listed
                     .iter()
                     .flat_map(|p| p.models.iter().map(move |m| format!("{}:{}", p.id, m.value)))
                     .collect();
@@ -277,7 +253,7 @@ mod tests {
             State::Ready,
             vec![model("opus", &["low", "high"]), model("sonnet", &["low", "high"])],
         );
-        claude.prefixes = vec!["claude-".into()];
+        claude.prefixes = vec!["claude-".into(), "arn:".into()];
         vec![
             claude,
             provider("hal.codex", State::Ready, vec![model("gpt-6.2-astra", &["low", "xhigh"])]),
@@ -291,10 +267,7 @@ mod tests {
     }
 
     fn ok(model: &str) -> String {
-        match check(model, None, &providers()) {
-            Ok(Checked::Model(m)) => m,
-            other => panic!("{model}: {other:?}"),
-        }
+        check(model, None, &providers()).unwrap_or_else(|err| panic!("{model}: {err}"))
     }
 
     #[test]
@@ -306,6 +279,9 @@ mod tests {
         assert_eq!(ok("claude-fable-5-2"), "hal.claude:claude-fable-5-2");
         // A local model's own colon isn't a provider.
         assert_eq!(ok("qwen3:8b"), "hal.local:qwen3:8b");
+        // Nor is an ARN's: Claude takes those by prefix, not by default.
+        let arn = "arn:aws:bedrock:us-east-1:123:inference-profile/x";
+        assert_eq!(ok(arn), format!("hal.claude:{arn}"));
     }
 
     #[test]
@@ -325,6 +301,9 @@ mod tests {
         let err = check("nonsense-model", None, &providers()).unwrap_err();
         assert!(err.contains("The models on offer: hal.claude:opus"), "{err}");
         assert!(err.contains("hal.codex:gpt-6.2-astra"), "{err}");
+        // Nothing is anyone's by default, not even with a colon.
+        let err = check("hal.nope:gpt-6.2-astra", None, &providers()).unwrap_err();
+        assert!(err.starts_with("No provider that's on offers"), "{err}");
     }
 
     #[test]
@@ -340,8 +319,8 @@ mod tests {
     fn efforts_the_list_leaves_out_are_refused() {
         let p = providers();
         assert_eq!(
-            check("gpt-6.2-astra", Some("xhigh"), &p),
-            Ok(Checked::Model("hal.codex:gpt-6.2-astra".into()))
+            check("gpt-6.2-astra", Some("xhigh"), &p).as_deref(),
+            Ok("hal.codex:gpt-6.2-astra")
         );
         let err = check("gpt-6.2-astra", Some("max"), &p).unwrap_err();
         assert!(err.contains("\"max\" isn't an effort hal.codex:gpt-6.2-astra takes: low, xhigh"));
@@ -364,47 +343,32 @@ mod tests {
     }
 
     #[test]
-    fn a_loading_provider_makes_it_unsure() {
+    fn a_refreshing_provider_is_checked_against_its_last_list() {
         let mut p = providers();
-        p[1].state = State::Loading;
+        p[1].state = State::Stale;
+        assert_eq!(
+            check("gpt-6.2-astra", Some("xhigh"), &p).as_deref(),
+            Ok("hal.codex:gpt-6.2-astra")
+        );
+        assert!(check("gpt-6.2-astra", Some("max"), &p).is_err());
+        assert!(check("hal.codex:gpt-9", None, &p).is_err());
+    }
+
+    #[test]
+    fn a_provider_with_no_list_yet_refuses_bare_ids_at_once() {
+        let mut p = providers();
+        p[1].state = State::Unknown;
         p[1].models.clear();
+        let err = check("gpt-6.2-astra", None, &p).unwrap_err();
+        assert!(err.contains("still waiting on hal.codex to list models"), "{err}");
+        assert!(err.contains("`<provider>:gpt-6.2-astra`"), "{err}");
+        // Named with it: goes ahead unchecked.
         assert_eq!(
-            check("gpt-6.2-astra", None, &p),
-            Ok(Checked::Unsure {
-                fallback: "hal.claude:gpt-6.2-astra".into(),
-                named_provider: false,
-                loading: vec!["hal.codex".into()],
-            })
+            check("hal.codex:gpt-6.2-astra", None, &p).as_deref(),
+            Ok("hal.codex:gpt-6.2-astra")
         );
-        assert_eq!(
-            check("hal.codex:gpt-6.2-astra", None, &p),
-            Ok(Checked::Unsure {
-                fallback: "hal.codex:gpt-6.2-astra".into(),
-                named_provider: true,
-                loading: vec!["hal.codex".into()],
-            })
-        );
-        // What a ready provider offers needn't wait.
-        assert_eq!(ok("opus"), "hal.claude:opus");
-        assert_eq!(check("opus", None, &p), Ok(Checked::Model("hal.claude:opus".into())));
-    }
-
-    #[test]
-    fn an_unknown_provider_is_refused_unless_one_may_still_load() {
-        let err = check("hal.nope:gpt-6.2-astra", None, &providers()).unwrap_err();
-        assert!(err.starts_with("There's no provider \"hal.nope\""), "{err}");
-        // Before the plugins have loaded, only a stand-in is there.
-        let loading = [provider("", State::Loading, Vec::new())];
-        assert!(matches!(
-            check("hal.codex:gpt-6.2-astra", None, &loading),
-            Ok(Checked::Unsure { named_provider: false, .. })
-        ));
-    }
-
-    #[test]
-    fn old_bedrock_ids_stay_claudes() {
-        let arn = "arn:aws:bedrock:us-east-1:123:inference-profile/x";
-        assert_eq!(ok(arn), format!("hal.claude:{arn}"));
+        // What another provider offers is still known.
+        assert_eq!(check("opus", None, &p).as_deref(), Ok("hal.claude:opus"));
     }
 
     #[test]
