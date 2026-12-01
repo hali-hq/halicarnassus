@@ -15,6 +15,12 @@
       "by": "Paulius Imbrasas",
       "text": "Correction to the comment above (the user's framing: the client is another Halicarnassus machine, windowed or headless, not \"a desktop\"): (1) add a dedicated protocol feature by which a client tells the server it is another Halicarnassus machine, instead of the server inferring it from AllAlerts (src/remote/mod.rs from_device); (2) leave turns sent from those machines out of the server's phone-alert filter (convert::last_user_from_phone), using Sender::Mobile.computer.",
       "thread": "T-zdxw: remote client 4/5, acting on remote threads (host)"
+    },
+    {
+      "at": 1796148220,
+      "by": "Paulius Imbrasas",
+      "text": "From the T-nj2q review (2026-12-01): attaching an image to a remote thread still goes through host::import_attachments -> store_bytes, so the picture is written to this machine's data folder before upload. Decide whether remote attachments should stay strictly in memory, and verify it either way.",
+      "thread": "Desktop remote session support"
     }
   ],
   "created": 1796094805,
@@ -27,5 +33,5 @@
   "size": "m",
   "status": "todo",
   "title": "Remote client 5/5: end-to-end hardening and measurements",
-  "updated": 1796144361
+  "updated": 1796148220
 }
