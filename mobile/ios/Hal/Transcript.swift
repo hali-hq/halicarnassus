@@ -1,0 +1,763 @@
+import SwiftUI
+
+/// What a transcript row can ask its thread to do (the `ThreadModel`).
+@MainActor
+protocol TranscriptActions: AnyObject {
+    /// Goes up each time an answer fails, so buttons disabled after a tap come back.
+    var failures: Int { get }
+    /// The turn end the user's own Stop caused, if any.
+    var stoppedTurnEnd: Int64? { get }
+    func answerPermission(item: Int64, allow: Bool, remember: Bool)
+    func answerQuestion(item: Int64, answers: [AnswerInfo])
+}
+
+/// One transcript item. It reads its `ItemBox`, so a streaming reply
+/// redraws only this row.
+struct TranscriptItemView: View {
+    let box: ItemBox
+    let actions: TranscriptActions
+    let inRunningTurn: Bool
+
+    var body: some View {
+        let item = box.item
+        Group {
+            switch item.body {
+            case .user(let text, let images, let sender, let fromOther):
+                UserMessage(id: item.id, text: text, images: images, sender: sender, fromOther: fromOther)
+                    .padding(.top, 6)
+            case .assistant(let blocks, _, let images):
+                VStack(alignment: .leading, spacing: 8) {
+                    MarkdownView(blocks: blocks)
+                    // The pictures it links to, so they show without tapping each link.
+                    if !images.isEmpty { ThumbnailStrip(images: images) }
+                }
+                .padding(.vertical, 2)
+                .accessibilityIdentifier("transcript.assistant")
+            case .thinking(let text, let streaming):
+                ThinkingRow(text: text, streaming: streaming)
+            case .tool(let tool):
+                ToolRow(id: item.id, tool: tool, actions: actions, inRunningTurn: inRunningTurn)
+            case .turnEnd(let error, let subtype, let durationMs, let costUsd):
+                TurnEndRow(
+                    error: error, subtype: subtype, durationMs: durationMs, costUsd: costUsd,
+                    stoppedByUser: actions.stoppedTurnEnd == item.id
+                )
+                .padding(.vertical, 4)
+            case .notice(let text, let error):
+                NoticeRow(text: text, error: error)
+            case .unknown:
+                EmptyView()
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The header of a run of back-to-back tool calls, as the desktop's
+/// `tool_group`: folded, the call count, the latest call and the run's
+/// status, with the pictures its calls read or showed below; open, the
+/// count above the calls.
+struct ToolGroupHeaderView: View {
+    let header: GroupHeader
+    let running: Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Button {
+                Haptics.click()
+                onToggle()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: header.folded ? "chevron.right" : "chevron.down")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HalColors.textFaint)
+                        .frame(width: 18)
+                    Text(Strings.toolCalls(header.group.count))
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(HalColors.textMuted)
+                        .lineLimit(1)
+                        .fixedSize()
+                    if header.folded, let tool = header.lastTool {
+                        Text("·").foregroundStyle(HalColors.textFaint)
+                        ToolLabel(tool: tool, emphasized: false)
+                        status
+                        // Lines the status up with an open call's (left of its chevron).
+                        Spacer().frame(width: 18)
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+                }
+                .frame(minHeight: 44)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(header.folded ? Strings.expandCalls : Strings.collapseCalls)
+            .accessibilityIdentifier("toolGroup")
+            if header.folded && !header.images.isEmpty {
+                ThumbnailStrip(images: header.images)
+                    .padding(.leading, 26)
+                    .padding(.bottom, 6)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder private var status: some View {
+        switch header.group.status {
+        case .pending:
+            HalPill(text: Strings.needsApproval, fg: HalColors.warning, bg: HalColors.warningSoft)
+        case .failed:
+            Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(HalColors.danger)
+                .accessibilityLabel(Strings.toolFailed)
+        case .running:
+            if running && header.inLastTurn { PulsingDot(size: 8, color: HalColors.accent).frame(width: 8, height: 8) }
+        case .ok:
+            Image(systemName: "checkmark").font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(HalColors.success)
+                .accessibilityLabel(Strings.toolSucceeded)
+        }
+    }
+}
+
+/// A call's icon and one line: a `hal` call's title and the words left
+/// over, else the tool's name and its summary.
+private struct ToolLabel: View {
+    let tool: ToolView
+    /// A call waiting for approval reads a shade darker.
+    let emphasized: Bool
+
+    var body: some View {
+        let name = emphasized ? HalColors.text : HalColors.textMuted
+        let summary = emphasized ? HalColors.textMuted : HalColors.textFaint
+        HStack(spacing: 8) {
+            if let call = tool.halCall {
+                // The Mac's own command, as its row reads there.
+                Image(systemName: "sparkles")
+                    .font(.system(size: 14))
+                    .foregroundStyle(HalColors.accent)
+                    .frame(width: 17)
+                (Text(call.title).foregroundColor(name)
+                    + Text(call.detail.isEmpty ? "" : "  " + call.detail).font(.code(13)).foregroundColor(summary))
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+            } else {
+                Image(systemName: toolIcon(tool.name))
+                    .font(.system(size: 14))
+                    .foregroundStyle(emphasized ? HalColors.textMuted : HalColors.textFaint)
+                    .frame(width: 17)
+                Text(tool.name)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(name)
+                    .lineLimit(1)
+                    .fixedSize()
+                Text(tool.summary)
+                    .font(.code(13))
+                    .foregroundStyle(summary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+func toolIcon(_ name: String) -> String {
+    switch name.lowercased() {
+    case "bash", "shell", "exec": "terminal"
+    case "read": "doc.text"
+    case "edit", "write", "multiedit", "notebookedit": "pencil"
+    case "grep", "glob", "search": "magnifyingglass"
+    case "webfetch", "websearch": "globe"
+    case "askuserquestion": "questionmark.circle"
+    case "screenshot": "photo"
+    default: "wrench.and.screwdriver"
+    }
+}
+
+/// Lines a message from another thread, plugin or session shows before it folds.
+private let foldedMessageLines = 6
+
+private struct UserMessage: View {
+    let id: Int64
+    let text: String
+    let images: [String]
+    let sender: String?
+    let fromOther: Bool
+    @State private var expanded = false
+    /// The text's height cut at `foldedMessageLines`, and in full.
+    @State private var heights: (folded: CGFloat, full: CGFloat) = (0, 0)
+
+    var body: some View {
+        let folded = fromOther && !expanded
+        // Measured, as the text wraps on this screen: more than fits is cut.
+        let overflows = fromOther && heights.full > heights.folded + 1
+        VStack(alignment: fromOther ? .leading : .trailing, spacing: 4) {
+            if let sender {
+                Text(sender)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(HalColors.textMuted)
+                    .padding(.horizontal, 4)
+            }
+            if !images.isEmpty { ThumbnailStrip(images: images).padding(.bottom, 2) }
+            if !text.isBlank {
+                let bubble = fromOther ? HalColors.surface : HalColors.userBubble
+                Text(text)
+                    .font(.body)
+                    .foregroundStyle(HalColors.text)
+                    .lineLimit(folded ? foldedMessageLines : nil)
+                    .textSelection(.enabled)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        if folded { heights.folded = height }
+                    }
+                    .background(alignment: .top) {
+                        if fromOther {
+                            // The whole text, unseen, for its full height at this width.
+                            Text(text)
+                                .font(.body)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .hidden()
+                                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heights.full = $0 }
+                                .accessibilityHidden(true)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(bubble, in: RoundedRectangle(cornerRadius: HalRadius.sheet))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: HalRadius.sheet)
+                            .stroke(fromOther ? HalColors.accentSoft : HalColors.border)
+                    )
+                    .accessibilityIdentifier("transcript.user")
+                if overflows || (fromOther && expanded) {
+                    Button {
+                        Haptics.click()
+                        withAnimation(.easeOut(duration: 0.2)) { expanded.toggle() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: folded ? "chevron.down" : "chevron.up").font(.system(size: 11))
+                            Text(folded ? Strings.showAll : Strings.collapseMessage).font(.caption)
+                        }
+                        .foregroundStyle(HalColors.textFaint)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("transcript.showAll")
+                }
+            }
+        }
+        .padding(.leading, fromOther ? 0 : 48)
+        .padding(.trailing, fromOther ? 48 : 0)
+        .frame(maxWidth: .infinity, alignment: fromOther ? .leading : .trailing)
+    }
+}
+
+private struct ThinkingRow: View {
+    let text: String
+    let streaming: Bool
+    @State private var open = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Button {
+                open.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkle")
+                        .font(.system(size: 13))
+                    Text(streaming ? Strings.thinkingNow : Strings.thinking)
+                        .font(.subheadline.weight(.medium))
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                    if streaming { PulsingDot(size: 7, color: HalColors.accent).frame(width: 7, height: 7) }
+                }
+                .foregroundStyle(HalColors.textFaint)
+                .frame(minHeight: 40)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(open ? Strings.collapse : Strings.expand)
+            if open && !text.isBlank {
+                Text(text)
+                    .font(.callout)
+                    .foregroundStyle(HalColors.textMuted)
+                    .textSelection(.enabled)
+                    .padding(.leading, 12)
+                    .overlay(alignment: .leading) { Rectangle().fill(HalColors.border).frame(width: 1) }
+                    .padding(.leading, 10)
+                    .padding(.vertical, 2)
+            }
+        }
+    }
+}
+
+/// A tool call, as the desktop's: a flat row with its summary and status;
+/// waiting for approval, an amber card with the buttons; a question, a card
+/// of its own (answered, a quiet Q → A summary).
+private struct ToolRow: View {
+    let id: Int64
+    let tool: ToolView
+    let actions: TranscriptActions
+    let inRunningTurn: Bool
+    @State private var open = false
+
+    var body: some View {
+        if !tool.questions.isEmpty {
+            if tool.answers.isEmpty {
+                QuestionCard(id: id, tool: tool, actions: actions)
+            } else {
+                AnsweredQuestions(tool: tool)
+            }
+        } else if case .pending(let description, let canRemember) = tool.permission {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.shield")
+                        .font(.system(size: 14))
+                        .foregroundStyle(HalColors.warning)
+                    Text(Strings.permissionAsk(tool.name))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(HalColors.text)
+                }
+                if let description, !description.isBlank {
+                    Text(description).font(.footnote).foregroundStyle(HalColors.textMuted)
+                }
+                call(pending: true)
+                PermissionButtons(
+                    canRemember: canRemember, failures: actions.failures
+                ) { allow, remember in
+                    actions.answerPermission(item: id, allow: allow, remember: remember)
+                }
+            }
+            .padding(12)
+            .background(HalColors.warningCardBg, in: RoundedRectangle(cornerRadius: HalRadius.menu))
+            .overlay(RoundedRectangle(cornerRadius: HalRadius.menu).stroke(HalColors.warning.opacity(0.35)))
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("transcript.permission")
+        } else {
+            call(pending: false)
+        }
+    }
+
+    private func call(pending: Bool) -> some View {
+        let denied = tool.permission == .denied
+        let failed = tool.output?.error == true
+        let succeeded = tool.output != nil && !failed && !denied
+        let inFlight = tool.output == nil && inRunningTurn && !denied && !pending
+        return VStack(alignment: .leading, spacing: 4) {
+            Button {
+                withAnimation(.easeOut(duration: 0.18)) { open.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    ToolLabel(tool: tool, emphasized: pending)
+                    if denied {
+                        HalPill(text: Strings.permissionDenied, fg: HalColors.danger, bg: HalColors.danger.opacity(0.12))
+                    } else if failed {
+                        Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(HalColors.danger)
+                            .accessibilityLabel(Strings.toolFailed)
+                    } else if succeeded {
+                        Image(systemName: "checkmark").font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(HalColors.success)
+                            .accessibilityLabel(Strings.toolSucceeded)
+                    } else if inFlight {
+                        PulsingDot(size: 8, color: HalColors.accent).frame(width: 8, height: 8)
+                    }
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(pending ? HalColors.textMuted : HalColors.textFaint)
+                        .frame(width: 18)
+                }
+                .frame(minHeight: 44)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(open ? Strings.collapse : Strings.expand)
+            .accessibilityIdentifier("transcript.tool")
+            if !tool.images.isEmpty {
+                ThumbnailStrip(images: tool.images).padding(.leading, 22).padding(.bottom, 6)
+            }
+            if open {
+                ToolDetails(tool: tool).padding(.leading, 22).padding(.vertical, 4)
+            }
+        }
+    }
+}
+
+/// Lines of a `hal` call's command line before it's cut, as on the Mac.
+private let commandMaxLines = 40
+
+private struct ToolDetails: View {
+    let tool: ToolView
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let call = tool.halCall {
+                // Blank only when an older Mac sent neither input nor summary.
+                if !call.commandLine.isBlank {
+                    CodeBlock(code: call.commandLine, label: Strings.toolCommand, wrap: true, maxLines: commandMaxLines)
+                }
+            } else if !tool.input.isBlank {
+                CodeBlock(code: tool.input, label: Strings.toolInput)
+            }
+            if let output = tool.output {
+                if !output.text.isEmpty {
+                    CodeBlock(
+                        code: output.text, label: output.error ? Strings.toolError : Strings.toolOutput,
+                        error: output.error)
+                }
+                if output.truncated {
+                    Text(Strings.toolTruncated).font(.caption2).foregroundStyle(HalColors.textFaint)
+                }
+            }
+        }
+    }
+}
+
+private struct PermissionButtons: View {
+    let canRemember: Bool
+    let failures: Int
+    let onAnswer: (_ allow: Bool, _ remember: Bool) -> Void
+    /// Answered: disabled until the Mac's update replaces the card (or the answer fails).
+    @State private var answeredAt: Int?
+
+    var body: some View {
+        let answered = answeredAt == failures
+        // Side by side when they fit (large text stacks them).
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                buttons(answered)
+            }
+            VStack(alignment: .trailing, spacing: 6) { buttons(answered) }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+        .font(.subheadline)
+        .disabled(answered)
+        // Answered: every button reads as done, not just Allow.
+        .opacity(answered ? 0.55 : 1)
+    }
+
+    @ViewBuilder private func buttons(_ answered: Bool) -> some View {
+        Button(Strings.permissionDeny) {
+            Haptics.reject()
+            answer(false, false)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(HalColors.textMuted)
+        .padding(.horizontal, 12)
+        .frame(minHeight: 40)
+        .accessibilityIdentifier("permission.deny")
+        if canRemember {
+            Button(Strings.permissionAlways) {
+                Haptics.confirm()
+                answer(true, true)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(HalColors.text)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 40)
+            .background(HalColors.menuBg, in: RoundedRectangle(cornerRadius: HalRadius.control))
+            .overlay(RoundedRectangle(cornerRadius: HalRadius.control).stroke(HalColors.borderStrong))
+            .accessibilityIdentifier("permission.always")
+        }
+        Button(Strings.permissionAllow) {
+            Haptics.confirm()
+            answer(true, false)
+        }
+        .buttonStyle(.plain)
+        .fontWeight(.semibold)
+        .foregroundStyle(answered ? HalColors.textFaint : HalColors.onAccent)
+        .padding(.horizontal, 16)
+        .frame(minHeight: 40)
+        .background(
+            answered ? HalColors.surfaceHover : HalColors.accent, in: RoundedRectangle(cornerRadius: HalRadius.control)
+        )
+        .accessibilityIdentifier("permission.allow")
+    }
+
+    private func answer(_ allow: Bool, _ remember: Bool) {
+        answeredAt = failures
+        onAnswer(allow, remember)
+    }
+}
+
+/// The agent's questions: a sand card, an option card per choice, and
+/// "Something else" to write one's own.
+private struct QuestionCard: View {
+    let id: Int64
+    let tool: ToolView
+    let actions: TranscriptActions
+    @State private var chosen: [Int: Set<String>] = [:]
+    @State private var other: [Int: Bool] = [:]
+    @State private var otherText: [Int: String] = [:]
+    @State private var sentAt: Int?
+    @State private var openDetails = false
+
+    var body: some View {
+        let questions = tool.questions
+        let hasDetails = !tool.input.isBlank || tool.output != nil
+        let answers = questions.enumerated().map { q, question in
+            let own = other[q] == true ? (otherText[q] ?? "").trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            let parts = question.options.map(\.label).filter { chosen[q, default: []].contains($0) }
+                + (own.isEmpty ? [] : [own])
+            return AnswerInfo(question: question.question, answer: parts.joined(separator: ", "))
+        }
+        let sent = sentAt == actions.failures
+        VStack(alignment: .leading, spacing: 12) {
+            Button {
+                if hasDetails { withAnimation(.easeOut(duration: 0.18)) { openDetails.toggle() } }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "questionmark.circle")
+                        .font(.system(size: 14))
+                        .foregroundStyle(HalColors.accent)
+                    Text(questions.count == 1 ? Strings.questionOne : Strings.questionMany)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(HalColors.text)
+                    Spacer(minLength: 0)
+                    if hasDetails {
+                        Image(systemName: openDetails ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(HalColors.textMuted)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasDetails)
+            if !tool.images.isEmpty { ThumbnailStrip(images: tool.images) }
+            if openDetails && hasDetails { ToolDetails(tool: tool) }
+            ForEach(Array(questions.enumerated()), id: \.offset) { q, question in
+                VStack(alignment: .leading, spacing: 6) {
+                    if !question.header.isBlank || question.multiSelect {
+                        HStack(spacing: 8) {
+                            if !question.header.isBlank {
+                                HalPill(text: question.header, fg: HalColors.textMuted, bg: HalColors.surfaceHover)
+                            }
+                            if question.multiSelect {
+                                Text(Strings.questionChooseAny).font(.caption2).foregroundStyle(HalColors.textMuted)
+                            }
+                        }
+                    }
+                    Text(question.question)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(HalColors.text)
+                    ForEach(Array(question.options.enumerated()), id: \.offset) { _, option in
+                        let selected = chosen[q, default: []].contains(option.label)
+                        OptionRow(
+                            label: option.label, description: option.description, selected: selected,
+                            multi: question.multiSelect
+                        ) {
+                            if question.multiSelect {
+                                if selected {
+                                    chosen[q, default: []].remove(option.label)
+                                } else {
+                                    chosen[q, default: []].insert(option.label)
+                                }
+                            } else {
+                                other[q] = false
+                                chosen[q] = [option.label]
+                            }
+                        }
+                    }
+                    let writing = other[q] == true
+                    OptionRow(
+                        label: Strings.questionOther, description: "", selected: writing, multi: question.multiSelect
+                    ) {
+                        other[q] = !writing || !question.multiSelect
+                        if !question.multiSelect { chosen[q] = [] }
+                    }
+                    if writing {
+                        TextField(
+                            Strings.questionOtherHint,
+                            text: Binding(get: { otherText[q] ?? "" }, set: { otherText[q] = $0 }), axis: .vertical
+                        )
+                        .font(.callout)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(HalColors.appBg, in: RoundedRectangle(cornerRadius: HalRadius.control))
+                        .overlay(RoundedRectangle(cornerRadius: HalRadius.control).stroke(HalColors.borderStrong))
+                        .accessibilityIdentifier("question.other")
+                    }
+                }
+            }
+            let ready = !sent && answers.allSatisfy { !$0.answer.isEmpty }
+            HStack {
+                Spacer()
+                Button(Strings.questionSubmit) {
+                    Haptics.confirm()
+                    sentAt = actions.failures
+                    actions.answerQuestion(item: id, answers: answers)
+                }
+                .buttonStyle(.plain)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(ready ? HalColors.onAccent : HalColors.textFaint)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 40)
+                .background(ready ? HalColors.accent : HalColors.surfaceHover, in: RoundedRectangle(cornerRadius: HalRadius.control))
+                .disabled(!ready)
+                .accessibilityIdentifier("question.submit")
+            }
+        }
+        .padding(12)
+        .background(HalColors.accentCardBg, in: RoundedRectangle(cornerRadius: HalRadius.menu))
+        .overlay(RoundedRectangle(cornerRadius: HalRadius.menu).stroke(HalColors.accent.opacity(0.4)))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("transcript.question")
+    }
+}
+
+private struct OptionRow: View {
+    let label: String
+    let description: String
+    let selected: Bool
+    let multi: Bool
+    let onTap: () -> Void
+
+    var body: some View {
+        Button {
+            Haptics.click()
+            onTap()
+        } label: {
+            HStack(spacing: 10) {
+                Image(
+                    systemName: multi
+                        ? (selected ? "checkmark.square.fill" : "square")
+                        : (selected ? "largecircle.fill.circle" : "circle")
+                )
+                .font(.system(size: 18))
+                .foregroundStyle(selected ? HalColors.accent : HalColors.borderStrong)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(label).font(.callout).foregroundStyle(HalColors.text)
+                    if !description.isBlank {
+                        Text(description).font(.footnote).foregroundStyle(HalColors.textMuted)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(minHeight: 48)
+            .background(selected ? HalColors.surface : HalColors.appBg, in: RoundedRectangle(cornerRadius: HalRadius.control))
+            .overlay(
+                RoundedRectangle(cornerRadius: HalRadius.control).stroke(selected ? HalColors.accent : HalColors.border)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("question.option")
+    }
+}
+
+/// Answered questions: a quiet Q → A summary, with the details to open.
+private struct AnsweredQuestions: View {
+    let tool: ToolView
+    @State private var openDetails = false
+
+    var body: some View {
+        let hasDetails = !tool.input.isBlank || tool.output != nil
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                if hasDetails { withAnimation(.easeOut(duration: 0.18)) { openDetails.toggle() } }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "questionmark.circle").font(.system(size: 12))
+                        .foregroundStyle(HalColors.textFaint)
+                    Text(Strings.questionAnswered).font(.subheadline.weight(.medium))
+                        .foregroundStyle(HalColors.textMuted)
+                    Spacer(minLength: 0)
+                    if hasDetails {
+                        Image(systemName: openDetails ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(HalColors.textFaint)
+                    }
+                }
+                .frame(minHeight: 36)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasDetails)
+            ForEach(Array(tool.answers.enumerated()), id: \.offset) { _, answer in
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(answer.question).font(.footnote).foregroundStyle(HalColors.textFaint)
+                    Text(answer.answer).font(.callout).foregroundStyle(HalColors.text)
+                }
+                .padding(.leading, 22)
+            }
+            if !tool.images.isEmpty { ThumbnailStrip(images: tool.images).padding(.leading, 22).padding(.top, 4) }
+            if openDetails && hasDetails { ToolDetails(tool: tool).padding(.leading, 22).padding(.top, 4) }
+        }
+        .padding(4)
+        .accessibilityIdentifier("transcript.answered")
+    }
+}
+
+private struct TurnEndRow: View {
+    let error: Bool
+    let subtype: String
+    let durationMs: Int64?
+    let costUsd: Double?
+    let stoppedByUser: Bool
+
+    var body: some View {
+        // A stop the user asked for isn't a failure.
+        let stopped = subtype == "interrupted" || stoppedByUser
+        let failed = error && !stopped
+        let lead: String =
+            if stopped {
+                durationMs.map { Strings.turnStoppedFor(formatDuration($0)) } ?? Strings.turnStopped
+            } else if failed && subtype == "error_max_turns" {
+                Strings.turnMaxTurns
+            } else if failed {
+                Strings.turnFailed(subtype.replacingOccurrences(of: "_", with: " "))
+            } else {
+                durationMs.map { Strings.turnWorkedFor(formatDuration($0)) } ?? Strings.turnWorked
+            }
+        let cost = costUsd.flatMap { $0 > 0 ? String(format: "$%.2f", $0) : nil }
+        HStack(spacing: 10) {
+            Rectangle().fill(HalColors.borderStrong).frame(width: 16, height: 1)
+            Text(([lead] + (cost.map { [$0] } ?? [])).joined(separator: " · "))
+                .font(.caption)
+                .foregroundStyle(failed ? HalColors.danger : HalColors.textFaint)
+                .accessibilityIdentifier("transcript.turnEnd")
+            Rectangle().fill(HalColors.border).frame(height: 1)
+        }
+    }
+}
+
+/// "3.2s", "42s", "2m 5s", as the desktop writes a turn's length.
+func formatDuration(_ ms: Int64) -> String {
+    if ms < 10_000 { return String(format: "%.1fs", Double(ms) / 1000) }
+    let seconds = ms / 1000
+    return seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(seconds % 60)s"
+}
+
+private struct NoticeRow: View {
+    let text: String
+    let error: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: error ? "exclamationmark.circle" : "info.circle")
+                .font(.system(size: 14))
+                .foregroundStyle(error ? HalColors.danger : HalColors.textMuted)
+            Text(text).font(.callout).foregroundStyle(HalColors.text)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(error ? HalColors.dangerCardBg : HalColors.surface, in: RoundedRectangle(cornerRadius: HalRadius.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: HalRadius.card)
+                .stroke(error ? HalColors.danger.opacity(0.3) : HalColors.border))
+    }
+}

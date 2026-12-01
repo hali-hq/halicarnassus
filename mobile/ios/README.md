@@ -4,13 +4,14 @@ The iPhone (and iPad) app for Halicarnassus, in SwiftUI. It's the Android
 app (`../android`) for iOS, on the same Rust core (`../core`), which does the
 connection, encryption, state, path choice and markdown. The Swift side only
 adds what iOS has to do itself (TCP sockets, timers, the Keychain, network
-changes) and the screens.
+changes) and the screens. It runs on iOS 18 and later (iPhone and iPad).
 
-So far (stages 1, 2 and 4 of T-rbdz): pairing by pasting the pairing code,
-several Macs, the drawer and each project's hub with its threads, and plugin
-views: a project's panels in its hub's tabs, a conversation's beside it,
-app-wide ones from the drawer, and code blocks a Mac plugin draws. The
-conversation itself (stage 3) is a placeholder.
+So far (stages 1 to 4 of T-rbdz): pairing by pasting the pairing code,
+several Macs, the drawer and each project's hub with its threads, the
+conversation (its transcript, the composer, approvals and questions, and new
+threads), and plugin views: a project's panels in its hub's tabs, a
+conversation's beside it, app-wide ones from the drawer, and code blocks a
+Mac plugin draws, in conversations too.
 
 - `Hal/`: the app.
   - `SocketTransport.swift`: the core's sockets on `NWConnection`: reads in
@@ -30,6 +31,27 @@ conversation itself (stage 3) is a placeholder.
   - `Drawer.swift`, `ProjectHubScreen.swift`, `ThreadRows.swift`,
     `ProjectTabPrefs.swift`: the drawer, a project's hub (its threads,
     subthreads folded, the folds kept per Mac) and what it remembers.
+  - `ThreadScreen.swift`: a conversation (its `ThreadModel`), the composer
+    and what's on its way above it. `TranscriptState.swift` keeps an open
+    thread's items, one observed `ItemBox` each, so a streaming reply redraws
+    its own row; `ToolGroups.swift` folds runs of tool calls.
+    `Transcript.swift` draws the rows (messages, thinking, calls, approvals,
+    questions, turn ends), `Markdown.swift` the core's markdown model, and
+    `CodeFence.swift` every fenced code block (a plugin-claimed one through
+    `FenceCard.swift`, else plain code).
+  - `Machine+Threads.swift`: sends and new threads held by the Machine while
+    disconnected, their texts back as drafts when they fail, and the thread
+    calls (stop, unqueue, model, effort, answers, images, photo uploads).
+  - `NewThreadScreen.swift`, `NewThreadPrefs.swift`: a new thread, starting
+    with the last one's model, effort, mode and worktree.
+  - `DraftStore.swift`, `HubDrafts.swift`: unsent text (a thread's composer,
+    whole new threads), kept across restarts in Android's format; new-thread
+    drafts are listed at the top of the project's threads.
+  - `ComposerMeta.swift`: the model chip and context ring, and the model,
+    context and permissions sheets.
+  - `HalImages.swift`, `Gallery.swift`, `Attachments.swift`: the Mac's
+    pictures (cached in memory and in Caches), the full-screen viewer, and
+    photos picked to send.
   - Plugin views (Android's `PluginView.kt` and its neighbours), drawn from
     the core's trees and scenes:
     - `PluginStore.swift`: a Mac's mounted views (one object each, so a new
@@ -49,11 +71,11 @@ conversation itself (stage 3) is a placeholder.
     - `ThemeTokens.swift`: the token table plugins' colors resolve against.
     - `DebugPanel.swift`: debug builds launched with
       `-hal-debug-panel panel:fake/kitchen-sink` show a panel on its own.
-  - `ThreadScreen.swift`: placeholders that stage 3 replaces.
   - `PairView.swift`, `SettingsView.swift`, `Common.swift`, `Theme.swift`: the
     other screens and shared pieces.
 - `HalTests/`: unit tests (the credential store, a disposed connection
-  letting go of its core).
+  letting go of its core, tool groups, transcript patches, drafts, the
+  composer's labels).
 - `HalUITests/`: the UI tests `smoke-test.sh` runs.
 - `project.yml`: the Xcode project, for XcodeGen. `Hal.xcodeproj` is
   generated from it and not checked in.
@@ -167,7 +189,14 @@ A third fake host ("Plugin Mac") takes the plugin views' UI test: a project
 panel tab and Customize tabs, the tracker panel's input sent and cleared by
 the Mac, its lazy list, split, menu, refused capability and ⋮ commands, a
 conversation's panels pane, Token usage from the drawer with its chart full
-screen, and the kitchen sink's nested slots.
+screen, and the kitchen sink's nested slots. A fourth ("Thread Mac", replies
+streaming slowly) takes the conversation's (`HalUITests/ThreadUITests.swift`):
+a long transcript read further back once with the place kept, the picture
+viewer, a reply streaming in and scrolled up mid-reply, Stop, the model and
+context sheets, a thread's draft and a new thread's draft kept across a
+restart, a tool group opened, plugin-drawn code blocks, an approval and two
+questions answered, a new thread started from its draft, and Undo for a
+discarded draft.
 It also checks the screen for a store that can't be read (`-hal-unreadable`,
 debug builds). It shuts the device down and stops the fake hosts when it's
 done.

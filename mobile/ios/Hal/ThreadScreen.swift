@@ -1,58 +1,865 @@
+import Observation
+import PhotosUI
 import SwiftUI
 
-// Placeholders for stage 3 (T-1fxf), which replaces this file: the
-// navigation (`Navigation.swift`) slides these over the project hub, and
-// only needs their signatures.
+/// How long after the last keystroke a draft is saved.
+let draftSaveDelay: Duration = .milliseconds(250)
 
-/// A conversation: its transcript and composer (stage 3). `onBack` slides it
-/// away to the hub, where it stays open.
+/// The most photos one message takes.
+let maxPhotos = 6
+
+/// Which of the composer's sheets is open.
+enum ComposerSheet: String, Identifiable {
+    case model
+    case context
+
+    var id: String { rawValue }
+}
+
+/// A toast's text, once.
+struct Toast: Equatable {
+    let seq: Int
+    let text: String
+}
+
+/// One open thread (Android's `ThreadViewModel`): follows its transcript
+/// while the screen is up, and keeps its draft, photos and sheets.
+@MainActor
+@Observable
+final class ThreadModel: TranscriptActions {
+    let machine: Machine
+    let thread: String
+    let transcript: TranscriptState
+    let drafts: DraftStore
+    private(set) var failures = 0
+    /// The composer's text; saved as the thread's draft as it changes.
+    var draft = "" {
+        didSet { if draft != oldValue { scheduleSave() } }
+    }
+    /// Shown above the composer: a returned draft may have been sent after all.
+    var warning: String?
+    var toast: Toast?
+    var sheet: ComposerSheet?
+    /// The Mac's models for the thread's folder, once read for the model sheet.
+    private(set) var models: [ModelInfo]?
+    /// Why the models couldn't be read, or a switch the Mac refused: shown in the sheet.
+    private(set) var modelError: String?
+    @ObservationIgnored let attachments: Attachments
+    @ObservationIgnored let gallery: GalleryState
+    /// The views its code blocks a Mac plugin draws have mounted.
+    @ObservationIgnored let fences: FenceHost
+    /// The turn end the user's own Stop caused (an "error during execution"
+    /// that's no failure), once it's in.
+    private(set) var stoppedTurnEnd: Int64?
+    /// Where the transcript stood when the user tapped Stop: the turn end after it is theirs.
+    @ObservationIgnored private var stoppedAt: Int64?
+    @ObservationIgnored private var saving: Task<Void, Never>?
+    @ObservationIgnored private var loadingModels: Task<Void, Never>?
+    @ObservationIgnored private var sheetSeq = 0
+    @ObservationIgnored private var closed = false
+
+    init(machine: Machine, thread: String, drafts: DraftStore) {
+        self.machine = machine
+        self.thread = thread
+        self.drafts = drafts
+        let transcript = machine.openThread(thread)
+        self.transcript = transcript
+        gallery = GalleryState { threadImages(transcript.items) }
+        fences = FenceHost(machine: machine)
+        attachments = Attachments(machine: machine)
+        if let saved = drafts.threadDraft(hostId: machine.hostId, threadId: thread) { draft = saved }
+        attachments.onError = { [weak self] in self?.say($0) }
+        takeReturned()
+    }
+
+    /// A send that didn't go: its text back in the composer.
+    func takeReturned() {
+        guard let returned = machine.takeDraft(draftKey(thread)) else { return }
+        let merged = mergeReturned(draft, returned.text)
+        if merged != draft { draft = merged }
+        if let warning = returned.warning { self.warning = warning }
+        saveDraft()
+    }
+
+    func say(_ text: String) {
+        guard !text.isEmpty else { return }
+        toast = Toast(seq: (toast?.seq ?? 0) + 1, text: text)
+    }
+
+    var canSend: Bool { (!draft.isBlank || !attachments.items.isEmpty) && !attachments.uploading }
+
+    func send() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard canSend else { return }
+        let photos = attachments.take()
+        draft = ""
+        saving?.cancel()
+        // Gone from the store now: a send that fails comes back through takeReturned.
+        drafts.clearThreadDraft(hostId: machine.hostId, threadId: thread)
+        warning = nil
+        // The Machine owns it from here: it waits for the connection, and comes
+        // back as this thread's draft if it doesn't go. Mid-turn it steers.
+        machine.send(thread: thread, text: text, images: photos.compactMap(\.ref), queue: false)
+    }
+
+    func stop() {
+        let at = transcript.earlier + Int64(transcript.boxes.count)
+        call { [self] in
+            try await machine.stop(thread: thread)
+            // Only a Stop the Mac took: a failed one says nothing about the turn's end.
+            stoppedAt = at
+            refreshStopped()
+        }
+    }
+
+    func unqueue(_ id: Int64) { call { [self] in try await machine.unqueue(thread: thread, id: id) } }
+
+    /// A turn that ended "error during execution" right after the user's own
+    /// Stop was stopped, not failed: the first turn end at or after the
+    /// Stop. Worked out when the Stop lands and as items come (not by each
+    /// row, which would read every streamed item).
+    func refreshStopped() {
+        guard let from = stoppedAt else { return }
+        let end = transcript.boxes.lazy.map(\.item).first {
+            guard $0.ix >= from, case .turnEnd = $0.body else { return false }
+            return true
+        }
+        guard let end, case .turnEnd(_, let subtype, _, _) = end.body else { return }
+        let next: Int64? = subtype == "error_during_execution" ? end.id : nil
+        if stoppedTurnEnd != next { stoppedTurnEnd = next }
+    }
+
+    func loadEarlier() { machine.loadEarlier(thread) }
+
+    func openModelSheet(cwd: String) {
+        modelError = nil
+        sheet = .model
+        loadModels(cwd: cwd)
+    }
+
+    func closeSheet() {
+        sheet = nil
+        modelError = nil
+        sheetSeq += 1
+    }
+
+    func loadModels(cwd: String) {
+        guard loadingModels == nil else { return }
+        modelError = nil
+        loadingModels = Task { [self] in
+            defer { loadingModels = nil }
+            do {
+                models = try await machine.models(cwd: cwd)
+            } catch {
+                modelError = clientMessage(error)
+            }
+        }
+    }
+
+    func setModel(_ model: ModelInfo, effort: String?) {
+        sheetCall { [self] in try await machine.setModel(thread: thread, model: model.value, effort: effort) }
+    }
+
+    func setEffort(_ effort: String) {
+        sheetCall { [self] in try await machine.setEffort(thread: thread, effort: effort) }
+    }
+
+    /// A change from the model sheet: its refusal shows there, unless a
+    /// later change (or closing the sheet) came since.
+    private func sheetCall(_ action: @escaping @MainActor () async throws -> Void) {
+        sheetSeq += 1
+        let seq = sheetSeq
+        modelError = nil
+        Task {
+            do {
+                try await action()
+            } catch {
+                failures += 1
+                if seq == sheetSeq { modelError = clientMessage(error) }
+            }
+        }
+    }
+
+    func answerPermission(item: Int64, allow: Bool, remember: Bool) {
+        call { [self] in try await machine.answerPermission(thread: thread, item: item, allow: allow, remember: remember) }
+    }
+
+    func answerQuestion(item: Int64, answers: [AnswerInfo]) {
+        call { [self] in try await machine.answerQuestion(thread: thread, item: item, answers: answers) }
+    }
+
+    private func call(_ action: @escaping @MainActor () async throws -> Void) {
+        Task {
+            do {
+                try await action()
+            } catch {
+                failures += 1
+                say(clientMessage(error))
+            }
+        }
+    }
+
+    private func scheduleSave() {
+        saving?.cancel()
+        saving = Task { [weak self] in
+            try? await Task.sleep(for: draftSaveDelay)
+            guard !Task.isCancelled else { return }
+            self?.saveDraft()
+        }
+    }
+
+    func saveDraft() {
+        guard !closed else { return }
+        drafts.setThreadDraft(hostId: machine.hostId, threadId: thread, text: draft)
+    }
+
+    /// The screen went: save the draft now and stop following the thread.
+    func close() {
+        guard !closed else { return }
+        saving?.cancel()
+        saveDraft()
+        closed = true
+        fences.dispose()
+        machine.closeThread(thread)
+    }
+}
+
+/// A conversation: its transcript, and the composer floating over it
+/// (Android's `ThreadScreen`). `onBack` slides it away to the hub, where it
+/// stays open.
 struct ThreadScreen: View {
     let machine: Machine
     let threadId: String
     let onBack: () -> Void
 
+    /// The model lives as long as this screen does (its identity, not its
+    /// appearances: a full-screen picture over it makes it "disappear").
+    @State private var holder = ScreenModel<ThreadModel>()
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
-        let thread = machine.threads[threadId]
-        NavigationStack {
-            EmptyState(title: thread?.title ?? Strings.untitledThread, message: Strings.threadComing)
-                .accessibilityIdentifier("thread.placeholder")
-                .background(HalColors.appBg)
-                .navigationTitle(thread?.title ?? Strings.untitledThread)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button(action: onBack) { Image(systemName: "chevron.backward") }
-                            .accessibilityLabel(Strings.back)
-                            .accessibilityIdentifier("thread.back")
-                    }
-                }
+        Group {
+            if let model = holder.model {
+                ThreadContent(model: model, onBack: onBack)
+            } else {
+                HalColors.appBg
+            }
+        }
+        .onAppear {
+            if holder.model == nil {
+                holder.set(ThreadModel(machine: machine, thread: threadId, drafts: .shared)) { $0.close() }
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { holder.model?.saveDraft() }
         }
     }
 }
 
-/// A new thread being written in `project` (stage 3). `onStarted` gets the
-/// new thread's id, to open it in its place.
-struct NewThreadScreen: View {
-    let machine: Machine
-    let project: String
-    let draftId: UUID
+/// A screen's model, made once it first shows and closed (`onGone`) when
+/// the screen is gone for good: when SwiftUI lets go of the screen's state.
+@MainActor
+@Observable
+final class ScreenModel<Model: AnyObject> {
+    private(set) var model: Model?
+    /// Closes the model; read from `deinit`, which isn't on the main actor
+    /// (it only hands it back to the main actor).
+    @ObservationIgnored nonisolated(unsafe) private var close: UncheckedSend<() -> Void>?
+
+    func set(_ model: Model, onGone: @escaping (Model) -> Void) {
+        self.model = model
+        close = UncheckedSend { onGone(model) }
+    }
+
+    deinit {
+        guard let close else { return }
+        Task { @MainActor in close.value() }
+    }
+}
+
+/// Hands main-actor objects to a main-actor task from a nonisolated deinit.
+struct UncheckedSend<T>: @unchecked Sendable {
+    let value: T
+    init(_ value: T) { self.value = value }
+}
+
+/// The screen around the transcript. It reads nothing that changes with
+/// other threads: the views that show this thread's info read it
+/// themselves, so another thread streaming doesn't redraw this one.
+private struct ThreadContent: View {
+    let model: ThreadModel
     let onBack: () -> Void
-    let onStarted: (String) -> Void
+
+    @State private var picked: [PhotosPickerItem] = []
+    @State private var picking = false
+    /// The conversation's plugin panels, from the navigation (stage 4).
+    @Environment(\.panelsToggle) private var panels
 
     var body: some View {
+        @Bindable var model = model
+        @Bindable var gallery = model.gallery
+        let machine = model.machine
         NavigationStack {
-            EmptyState(title: Strings.newThread, message: Strings.newThreadComing)
-                .accessibilityIdentifier("newThread.placeholder")
-                .background(HalColors.appBg)
-                .navigationTitle(Strings.newThread)
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button(action: onBack) { Image(systemName: "chevron.backward") }
-                            .accessibilityLabel(Strings.back)
-                            .accessibilityIdentifier("thread.back")
+            VStack(spacing: 0) {
+                ConnectionBanner(machine: machine)
+                TranscriptPane(model: model)
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        VStack(spacing: 8) {
+                            if let toast = model.toast { ToastView(toast: toast) { model.toast = nil } }
+                            Composer(model: model, onAttach: { picking = true })
+                        }
+                        .background {
+                            // Lines peeking out under the composer fade out at the screen's edge.
+                            VStack(spacing: 0) {
+                                Spacer(minLength: 0)
+                                LinearGradient(
+                                    colors: [HalColors.appBg.opacity(0), HalColors.appBg], startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .frame(height: 48)
+                                HalColors.appBg.frame(height: 24)
+                            }
+                            .ignoresSafeArea(edges: .bottom)
+                            .allowsHitTesting(false)
+                        }
+                    }
+            }
+            .background(HalColors.appBg)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(action: onBack) { Image(systemName: "chevron.backward") }
+                        .accessibilityLabel(Strings.backToProject)
+                        .accessibilityIdentifier("thread.back")
+                }
+                ToolbarItem(placement: .principal) { TitleView(machine: machine, threadId: model.thread) }
+                if panels.available {
+                    ToolbarItem(placement: .topBarTrailing) { PanelsButton(toggle: panels) }
+                }
+            }
+            .toolbarBackground(HalColors.appBg, for: .navigationBar)
+        }
+        .environment(\.halMachine, machine)
+        // An object, not a closure: it stays equal, so nothing reading it redraws for it.
+        .environment(gallery)
+        .environment(\.fenceHost, model.fences)
+        .environment(\.openURL, OpenURLAction { gallery.openLink($0, web: machine.openLink) })
+        .vectorViewer(Binding(get: { model.fences.expanded }, set: { model.fences.expanded = $0 }))
+        .fullScreenCover(isPresented: $gallery.isOpen) {
+            ImageViewer(gallery: gallery).environment(\.halMachine, machine)
+        }
+        .sheet(item: $model.sheet, onDismiss: model.closeSheet) { sheet in
+            ComposerSheetView(model: model, sheet: sheet)
+        }
+        .photosPicker(
+            isPresented: $picking, selection: $picked, maxSelectionCount: maxPhotos, matching: .images,
+            photoLibrary: .shared()
+        )
+        .onChange(of: picked) { _, items in
+            guard !items.isEmpty else { return }
+            model.attachments.add(items)
+            picked = []
+        }
+        .onChange(of: machine.returnedSeq) { _, _ in model.takeReturned() }
+    }
+}
+
+/// A composer sheet, reading the thread itself.
+private struct ComposerSheetView: View {
+    let model: ThreadModel
+    let sheet: ComposerSheet
+
+    var body: some View {
+        if let thread = model.machine.threads[model.thread] {
+            switch sheet {
+            case .model:
+                ModelSheet(
+                    selected: { isCurrentModel(thread, $0) }, modelName: thread.modelName,
+                    effortLevels: thread.effortLevels, effort: thread.effort, models: model.models,
+                    error: model.modelError, onRetry: { model.loadModels(cwd: thread.cwd) },
+                    onModel: { m in
+                        // Keep the effort if the new model takes it; the Mac picks otherwise.
+                        model.setModel(m, effort: thread.effort.flatMap { m.effortLevels.contains($0) ? $0 : nil })
+                    },
+                    onEffort: model.setEffort)
+            case .context:
+                if let context = thread.context { ContextSheet(context: context) }
+            }
+        }
+    }
+}
+
+/// Reads whether the thread runs (which changes with any thread on the Mac)
+/// and hands the list just that: the list redraws only when it changes.
+private struct TranscriptPane: View {
+    let model: ThreadModel
+
+    var body: some View {
+        TranscriptList(model: model, running: model.machine.threads[model.thread]?.running == true)
+    }
+}
+
+private let transcriptSpace = "transcript"
+private let bottomId = "bottom"
+private let earlierId = "earlier"
+
+/// The transcript: oldest at the top, opening at its end. It follows what
+/// comes while it's at the end (and the reader isn't scrolling), reads
+/// further back when its top is on screen, and keeps the reader's place when
+/// earlier items come in above.
+private struct TranscriptList: View {
+    let model: ThreadModel
+    let running: Bool
+
+    /// The end of the list is on screen.
+    @State private var atBottom = true
+    /// The reader's finger (or a fling) is moving the list.
+    @State private var scrolling = false
+    /// The row to keep at the top while earlier items come in above it.
+    @State private var keep: TranscriptRow.ID?
+    @State private var viewport: CGFloat = 0
+    /// The dot that reads further back is within a screen of the top.
+    @State private var earlierInReach = false
+
+    var body: some View {
+        let transcript = model.transcript
+        if let error = transcript.error, transcript.boxes.isEmpty {
+            EmptyState(title: Strings.threadCantOpen, message: error)
+        } else if !transcript.loaded {
+            PulsingDot(size: 10, color: HalColors.textFaint).frame(width: 10, height: 10).frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if transcript.boxes.isEmpty {
+            EmptyState(title: Strings.threadEmpty)
+        } else {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        if transcript.earlier > 0 {
+                            PulsingDot(size: 8, color: HalColors.textFaint).frame(width: 8, height: 8)
+                                .frame(maxWidth: .infinity)
+                                .padding(16)
+                                .id(earlierId)
+                                .accessibilityIdentifier("thread.earlier")
+                                // Within a screen of the top: read further back. A batch in
+                                // above the kept row puts it far off again, so batches don't
+                                // chain; scrolling up to it again reads the next.
+                                .onGeometryChange(for: Bool.self) { geometry in
+                                    geometry.frame(in: .named(transcriptSpace)).maxY > -viewport
+                                } action: { earlierInReach = $0 }
+                                // Only once it stays there: opening lays the list out from
+                                // its top for a moment before it settles at its end.
+                                .task(id: earlierInReach) {
+                                    guard earlierInReach else { return }
+                                    try? await Task.sleep(for: .milliseconds(300))
+                                    if !Task.isCancelled && earlierInReach { loadEarlier() }
+                                }
+                        }
+                        ForEach(transcript.rows) { row in
+                            switch row {
+                            case .item(let box, let inLastTurn):
+                                TranscriptItemView(box: box, actions: model, inRunningTurn: running && inLastTurn)
+                            case .header(let header):
+                                ToolGroupHeaderView(header: header, running: running) {
+                                    transcript.toggleGroup(header.firstId, folded: header.folded)
+                                }
+                            }
+                        }
+                        if running { WorkingRow() }
+                        Color.clear
+                            .frame(height: 1)
+                            .id(bottomId)
+                            // Measured against the screen: a lazy list keeps rows "appeared"
+                            // well past its edge.
+                            .onGeometryChange(for: Bool.self) { geometry in
+                                geometry.frame(in: .named(transcriptSpace)).minY <= viewport + 8
+                            } action: { atBottom = $0 }
+                            .onDisappear { atBottom = false }
+                        if let last = transcript.boxes.last {
+                            FollowLast(box: last, follow: atBottom && !scrolling) {
+                                proxy.scrollTo(bottomId, anchor: .bottom)
+                            }
+                        }
+                    }
+                    .padding(.top, 8)
+                    .padding(.bottom, 8)
+                }
+                .coordinateSpace(.named(transcriptSpace))
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewport = $0 }
+                // Opens at the end; a reply growing doesn't move the list (FollowLast
+                // follows it while at the end); following pauses while the reader scrolls.
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(.top, for: .sizeChanges)
+                .onScrollPhaseChange { _, phase in scrolling = phase.isScrolling }
+                .scrollDismissesKeyboard(.interactively)
+                .accessibilityIdentifier("thread.transcript")
+                // A new item (not a reply growing): follow it if at the end.
+                .onChange(of: transcript.rows.last?.id) { _, _ in
+                    model.refreshStopped()
+                    if atBottom && !scrolling { proxy.scrollTo(bottomId, anchor: .bottom) }
+                }
+                // Earlier items came in above: the reader stays where they were.
+                .onChange(of: transcript.earlier) { _, _ in
+                    guard let held = keep else { return }
+                    keep = nil
+                    proxy.scrollTo(held, anchor: .top)
+                    // Again once the new rows are laid out (a lazy list places them a
+                    // pass later).
+                    Task { @MainActor in proxy.scrollTo(held, anchor: .top) }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if !atBottom {
+                        Button {
+                            Haptics.click()
+                            // A lazy list knows its ForEach rows' ids before it builds
+                            // them, not the end marker's: the last row first, then the
+                            // very end once it's there.
+                            if let last = transcript.rows.last?.id { proxy.scrollTo(last, anchor: .bottom) }
+                            Task { @MainActor in
+                                for _ in 0..<10 where !atBottom {
+                                    try? await Task.sleep(for: .milliseconds(80))
+                                    proxy.scrollTo(bottomId, anchor: .bottom)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "chevron.down")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(HalColors.text)
+                                .frame(width: 40, height: 40)
+                                .background(HalColors.menuBg, in: Circle())
+                                .overlay(Circle().stroke(HalColors.borderStrong))
+                                .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
+                        }
+                        .accessibilityLabel(Strings.scrollToEnd)
+                        .accessibilityIdentifier("thread.toBottom")
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 12)
+                        .transition(.scale.combined(with: .opacity))
+                    }
+                }
+                .animation(.easeOut(duration: 0.15), value: atBottom)
+            }
+        }
+    }
+
+    private func loadEarlier() {
+        let transcript = model.transcript
+        guard transcript.earlier > 0, !transcript.loadingEarlier else { return }
+        // The first row under the dot (the reader is within a screen of it):
+        // it stays at the top once they're in.
+        keep = transcript.rows.first?.id
+        model.loadEarlier()
+    }
+}
+
+/// Keeps the list at its end while the newest item grows (a reply
+/// streaming), if it was there: only this redraws as it does.
+private struct FollowLast: View {
+    let box: ItemBox
+    let follow: Bool
+    let scroll: () -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(height: 0)
+            .onChange(of: box.item) { _, _ in
+                if follow { scroll() }
+            }
+            .accessibilityHidden(true)
+    }
+}
+
+/// Shows or hides the conversation's plugin panels; a dot while it has
+/// some and they're hidden.
+private struct PanelsButton: View {
+    let toggle: PanelsToggle
+
+    var body: some View {
+        Button {
+            Haptics.click()
+            toggle.toggle()
+        } label: {
+            Image(systemName: "sidebar.right")
+                .foregroundStyle(toggle.open ? HalColors.accent : HalColors.textMuted)
+                .overlay(alignment: .topTrailing) {
+                    if !toggle.open {
+                        Circle()
+                            .fill(HalColors.accent)
+                            .frame(width: 7, height: 7)
+                            .overlay(Circle().stroke(HalColors.appBg, lineWidth: 1.5))
+                            .offset(x: 4, y: -3)
                     }
                 }
         }
+        .accessibilityLabel(toggle.open ? PluginStrings.closePanels : PluginStrings.openPanels)
+        .accessibilityIdentifier("thread.panels")
+    }
+}
+
+private struct TitleView: View {
+    let machine: Machine
+    let threadId: String
+
+    var body: some View {
+        let thread = machine.threads[threadId]
+        let running = thread?.running == true
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text(thread?.title ?? Strings.untitledThread)
+                    .font(.headline)
+                    .foregroundStyle(HalColors.text)
+                    .lineLimit(1)
+                if thread?.background == true {
+                    Image(systemName: "bell.slash")
+                        .font(.caption)
+                        .foregroundStyle(HalColors.textFaint)
+                        .accessibilityLabel(Strings.backgroundThread)
+                }
+            }
+            HStack(spacing: 5) {
+                if let branch = thread?.branch {
+                    Text(branch).font(.code(11)).foregroundStyle(HalColors.textFaint).lineLimit(1)
+                    Text("·").font(.caption2).foregroundStyle(HalColors.textFaint)
+                }
+                Text(running ? Strings.threadRunning : Strings.threadIdle)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(running ? HalColors.accent : HalColors.textFaint)
+                    .accessibilityIdentifier("thread.state")
+            }
+        }
+    }
+}
+
+private struct WorkingRow: View {
+    var body: some View {
+        HStack(spacing: 10) {
+            PulsingDot(size: 9, color: HalColors.accent).frame(width: 9, height: 9)
+            Text(Strings.threadWorking).font(.subheadline.weight(.medium)).foregroundStyle(HalColors.textMuted)
+            Spacer()
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("thread.working")
+    }
+}
+
+/// A line of news over the composer that goes by itself.
+struct ToastView: View {
+    let toast: Toast
+    let onGone: () -> Void
+
+    var body: some View {
+        Text(toast.text)
+            .font(.callout)
+            .foregroundStyle(HalColors.appBg)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(HalColors.text.opacity(0.9), in: RoundedRectangle(cornerRadius: HalRadius.menu))
+            .padding(.horizontal, 16)
+            .transition(.opacity)
+            .accessibilityIdentifier("toast")
+            .task(id: toast.seq) {
+                try? await Task.sleep(for: .seconds(4))
+                if !Task.isCancelled { onGone() }
+            }
+    }
+}
+
+/// The composer card, as the desktop's: the text above one quiet toolbar
+/// with Attach, the model to switch, the context ring, Stop while running
+/// and the sand Send. What's on its way (and any warning) floats above it.
+private struct Composer: View {
+    let model: ThreadModel
+    let onAttach: () -> Void
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        @Bindable var model = model
+        let machine = model.machine
+        let thread = machine.threads[model.thread]
+        let running = thread?.running == true
+        let outbox = thread?.outbox ?? []
+        let waiting = machine.connection.isConnected ? [] : machine.pending.filter { $0.thread == model.thread }
+        VStack(spacing: 8) {
+            if model.warning != nil || !outbox.isEmpty || !waiting.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    if let warning = model.warning {
+                        Text(warning).font(.footnote).foregroundStyle(HalColors.danger).padding(.horizontal, 4)
+                    }
+                    // In the Mac's outbox: steering mid-turn, or queued for after it.
+                    ForEach(outbox, id: \.id) { item in
+                        let queued = item.state == .queued
+                        PendingRow(
+                            text: outboxPreview(item), subtitle: queued ? Strings.outboxQueued : Strings.outboxSteering,
+                            icon: queued ? "clock" : "arrow.up",
+                            onCancel: queued
+                                ? {
+                                    Haptics.click()
+                                    model.unqueue(item.id)
+                                } : nil)
+                    }
+                    // Sent but not yet with the Mac: say so while there's no connection.
+                    ForEach(waiting) { item in
+                        PendingRow(
+                            text: item.text.isEmpty ? "📷" : item.text, subtitle: Strings.waitingToSend, icon: "clock"
+                        ) { machine.cancel(item) }
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(HalColors.menuBg, in: RoundedRectangle(cornerRadius: HalRadius.menu))
+                .overlay(RoundedRectangle(cornerRadius: HalRadius.menu).stroke(HalColors.borderStrong))
+                .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                .accessibilityIdentifier("composer.outbox")
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                if !model.attachments.items.isEmpty {
+                    AttachmentRow(attachments: model.attachments)
+                        .padding(.leading, 16)
+                        .padding(.trailing, 14)
+                        .padding(.bottom, 8)
+                }
+                TextField(running ? Strings.composerSteer : Strings.composerMessage, text: $model.draft, axis: .vertical)
+                    .lineLimit(1...6)
+                    .font(.body)
+                    .foregroundStyle(HalColors.text)
+                    .tint(HalColors.accent)
+                    .focused($focused)
+                    .textInputAutocapitalization(.sentences)
+                    .padding(.leading, 16)
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 4)
+                    .frame(minHeight: 28)
+                    .accessibilityIdentifier("composer.text")
+                HStack(spacing: 2) {
+                    Button(action: onAttach) {
+                        Image(systemName: "photo.badge.plus")
+                            .font(.system(size: 17))
+                            .foregroundStyle(HalColors.textMuted)
+                            .frame(width: 40, height: 40)
+                    }
+                    .accessibilityLabel(Strings.attachPhotos)
+                    .accessibilityIdentifier("composer.attach")
+                    Group {
+                        if let thread {
+                            ModelChip(name: thread.modelName, effort: thread.effort) {
+                                Haptics.click()
+                                model.openModelSheet(cwd: thread.cwd)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if let context = thread?.context {
+                        ContextRing(context: context) {
+                            Haptics.click()
+                            model.sheet = .context
+                        }
+                    }
+                    if running {
+                        RoundButton(
+                            icon: "stop.fill", iconSize: 13, fill: HalColors.surfaceHover, tint: HalColors.text,
+                            border: HalColors.borderStrong, label: Strings.stop, id: "composer.stop"
+                        ) {
+                            Haptics.reject()
+                            model.stop()
+                        }
+                    }
+                    let canSend = model.canSend
+                    RoundButton(
+                        icon: "arrow.up", iconSize: 15, fill: canSend ? HalColors.accent : HalColors.surfaceHover,
+                        tint: canSend ? HalColors.onAccent : HalColors.textFaint, border: nil, label: Strings.send,
+                        id: "composer.send"
+                    ) {
+                        Haptics.confirm()
+                        model.send()
+                    }
+                    .disabled(!canSend)
+                }
+                .padding(.leading, 6)
+                .padding(.trailing, 8)
+            }
+            .padding(.top, 12)
+            .padding(.bottom, 6)
+            .background(HalColors.menuBg, in: RoundedRectangle(cornerRadius: HalRadius.sheet))
+            .overlay(
+                RoundedRectangle(cornerRadius: HalRadius.sheet)
+                    .stroke(focused ? HalColors.accent.opacity(0.6) : HalColors.borderStrong)
+            )
+            .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
+        }
+        .padding(.horizontal, 14)
+        .padding(.bottom, 10)
+        // A breakdown with nothing to break down (a new session hasn't reported) closes.
+        .onChange(of: thread?.context == nil) { _, gone in
+            if gone && model.sheet == .context { model.closeSheet() }
+        }
+    }
+
+    private func outboxPreview(_ item: OutgoingMessage) -> String {
+        let lines = item.text.split(separator: "\n", omittingEmptySubsequences: false)
+        let first = (lines.first { !String($0).isBlank } ?? lines.first ?? "").trimmingCharacters(in: .whitespaces)
+        let base = first.isEmpty ? "📷" : first
+        let withSender = item.sender.flatMap { $0.isBlank ? nil : Strings.outboxFrom($0, base) } ?? base
+        return item.attachments > 0 ? Strings.outboxImages(withSender, Int(item.attachments)) : withSender
+    }
+}
+
+/// A circle button in the composer's toolbar (Send, Stop, Start).
+struct RoundButton: View {
+    let icon: String
+    let iconSize: CGFloat
+    let fill: Color
+    let tint: Color
+    let border: Color?
+    let label: String
+    let id: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: iconSize, weight: .bold))
+                .foregroundStyle(tint)
+                .frame(width: 32, height: 32)
+                .background(fill, in: Circle())
+                .overlay { if let border { Circle().stroke(border) } }
+                .frame(width: 40, height: 40)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(id)
+    }
+}
+
+/// A message on its way, above the composer: its first line, what's
+/// happening to it, and Cancel while it can be taken back.
+private struct PendingRow: View {
+    let text: String
+    let subtitle: String
+    let icon: String
+    let onCancel: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon).font(.system(size: 13)).foregroundStyle(HalColors.textFaint).frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(text).font(.callout).foregroundStyle(HalColors.text).lineLimit(1)
+                Text(subtitle).font(.caption2).foregroundStyle(HalColors.textFaint).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+            if let onCancel {
+                Button(action: onCancel) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HalColors.textMuted)
+                        .frame(width: 32, height: 32)
+                }
+                .accessibilityLabel(Strings.cancel)
+                .accessibilityIdentifier("outbox.cancel")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("outbox.row")
     }
 }

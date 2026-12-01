@@ -282,7 +282,11 @@ struct PairedNav: View {
                 showProjects = true
             }
             tabPrefs.retainHosts(paired)
+            // A Mac paired again may keep drafts again; an unpaired one's go.
+            if !paired.isEmpty { DraftStore.shared.retainHosts(paired) }
         }
+        // What a Mac says that belongs to no screen, over whichever shows.
+        .overlay(alignment: .top) { MachineNotices(hub: hub) }
     }
 
     /// The project last opened on the chosen Mac, else the drawer, open.
@@ -320,6 +324,11 @@ struct PairedNav: View {
                     tabPrefs.setLastProject(hostId: open.hostId, project: nil)
                     openProject = nil
                     if foreground == nil { showProjects = true }
+                },
+                onOpenDraft: { id in
+                    guard let draftId = UUID(uuidString: id) else { return }
+                    openForeground(
+                        .newThread(hostId: machine.hostId, project: open.path, draftId: draftId), project: open.path)
                 }
             )
             // Another project or Mac (or the Mac paired again): a new hub.

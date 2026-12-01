@@ -4,8 +4,9 @@ import SwiftUI
 // Code blocks a Mac plugin draws (Mermaid, Vega-Lite…), in a conversation
 // (Android's `FenceCard.kt` and `FenceBlock`): the plugin's view in the
 // code's place once the block is closed, the code meanwhile and if the view
-// goes. Stage 3's `CodeFence` shows `FenceBlock` for a block with a `fence`
-// (T-f3mp's iOS half), with one `FenceHost` per open thread.
+// goes (as the conversation's `CodeBlock`). `CodeFence` shows `FenceBlock`
+// for a block with a `fence` (T-f3mp's iOS half), with one `FenceHost` per
+// open thread (`ThreadModel.fences`).
 
 /// The views one thread's code blocks have mounted, and their last trees,
 /// so scrolling back shows a block at once. At most 32 stay
@@ -119,13 +120,13 @@ struct FenceBlock: View {
             if let cached = host.cached(key) {
                 PluginViewTree(tree: cached, machine: host.machine) { open($0, cached) }
             } else if !connected {
-                PlainCodeCard(language: language, code: code, footnote: PluginStrings.diagramOffline)
+                CodeBlock(code: code, label: language, footnote: PluginStrings.diagramOffline)
             } else {
                 FenceLoadingCard(language: language, code: code)
             }
         case .gone(let reason, let waiting):
-            PlainCodeCard(
-                language: language, code: code,
+            CodeBlock(
+                code: code, label: language,
                 footnote: !waiting && !reason.isEmpty ? PluginStrings.diagramUnavailable : nil
             )
             .onAppear { if !waiting { host.forget(key) } }
@@ -198,37 +199,6 @@ private struct CodeCardHeader: View {
             try? await Task.sleep(for: .seconds(1.5))
             copied = false
         }
-    }
-}
-
-/// The code itself, when no plugin view shows it (offline, or gone).
-/// Stage 3's `CodeFence` has the conversation's code block; this stands in
-/// until they're joined.
-struct PlainCodeCard: View {
-    let language: String?
-    let code: String
-    var footnote: String?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            CodeCardHeader(language: language, code: code)
-            Divider().overlay(HalColors.border)
-            ScrollView(.horizontal, showsIndicators: false) {
-                Text(code)
-                    .font(.system(size: 14, design: .monospaced))
-                    .foregroundStyle(HalColors.text)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-            }
-            if let footnote {
-                Divider().overlay(HalColors.border)
-                Text(footnote).font(.caption2).foregroundStyle(HalColors.textFaint)
-                    .padding(.horizontal, 12).padding(.vertical, 6)
-            }
-        }
-        .background(HalColors.codeBg, in: RoundedRectangle(cornerRadius: HalRadii.card))
-        .overlay(RoundedRectangle(cornerRadius: HalRadii.card).strokeBorder(HalColors.border))
     }
 }
 

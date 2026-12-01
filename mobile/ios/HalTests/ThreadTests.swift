@@ -1,0 +1,303 @@
+import XCTest
+
+@testable import Hal
+
+/// The conversation's non-UI parts: tool groups, the transcript's patches,
+/// drafts, new-thread choices and the composer's labels (Android's
+/// `ToolGroupsTest`, `DraftStoreTest`, `NewThreadPrefsTest`, `ComposerMetaTest`).
+@MainActor
+final class ThreadTests: XCTestCase {
+    // Items
+
+    private func tool(output: Bool = true, error: Bool = false, permission: PermissionState? = nil) -> ItemBody {
+        .tool(
+            tool: ToolView(
+                name: "Bash", summary: "ls", input: "", output: output
+                    ? ToolOutputView(text: "ok", error: error, truncated: false) : nil,
+                permission: permission, questions: [], answers: [], images: [], halCall: nil))
+    }
+
+    private func item(_ ix: Int64, _ body: ItemBody, id: Int64? = nil) -> ItemView {
+        ItemView(id: id ?? 100 + ix, ix: ix, at: nil, body: body)
+    }
+
+    private let text = ItemBody.assistant(
+        blocks: [.paragraph(spans: [MdSpan(text: "hi", bold: false, italic: false, strike: false, code: false, small: false, picture: nil, link: nil, image: nil, action: nil)])],
+        streaming: false, images: [])
+    private let user = ItemBody.user(text: "do it", images: [], sender: nil, fromOther: false)
+    private let thinking = ItemBody.thinking(text: "hmm", streaming: false)
+    private let turnEnd = ItemBody.turnEnd(error: false, subtype: "success", durationMs: 1200, costUsd: nil)
+
+    // Tool groups
+
+    func testGroupsNeedTwoCallsAndTakeThoughts() {
+        let kinds = [user, thinking, tool(), thinking, tool(error: true), text, tool()].map(itemGroupKind)
+        let groups = findToolGroups(kinds)
+        XCTAssertEqual(groups.count, 1)
+        XCTAssertEqual(groups[0].items, 1...4)
+        XCTAssertEqual(groups[0].lastCall, 4)
+        XCTAssertEqual(groups[0].count, 2)
+        XCTAssertEqual(groups[0].status, .failed)
+    }
+
+    func testAPendingApprovalOpensItsGroup() {
+        let kinds = [tool(), tool(output: false, permission: .pending(description: nil, canRemember: false))]
+            .map(itemGroupKind)
+        let groups = findToolGroups(kinds)
+        XCTAssertEqual(groups[0].status, .pending)
+        let rows = buildTranscriptRows(count: 2, groups: groups) { _, folded in folded }
+        XCTAssertEqual(rows, [.header(groups[0], folded: false), .item(0), .item(1)])
+    }
+
+    func testAFoldedGroupHidesItsItems() {
+        let groups = findToolGroups([tool(), tool(), text].map(itemGroupKind))
+        let rows = buildTranscriptRows(count: 3, groups: groups) { _, folded in folded }
+        XCTAssertEqual(rows, [.header(groups[0], folded: true), .item(2)])
+    }
+
+    func testAnEmptyReplyIsQuietButAPictureIsnt() {
+        XCTAssertEqual(itemGroupKind(.assistant(blocks: [], streaming: true, images: [])), .quiet)
+        XCTAssertEqual(itemGroupKind(.assistant(blocks: [], streaming: false, images: ["a"])), .other)
+    }
+
+    func testThreadImagesInOrderEachOnce() {
+        let items = [
+            item(0, .user(text: "", images: ["a", "b"], sender: nil, fromOther: false)),
+            item(1, .assistant(blocks: [], streaming: false, images: ["b", "c"])),
+        ]
+        XCTAssertEqual(threadImages(items), ["a", "b", "c"])
+        XCTAssertEqual(groupImages(items, 1...1), ["b", "c"])
+    }
+
+    // The transcript
+
+    private func patch(
+        _ items: [ItemView], reset: Bool = false, earlier: Int64 = 0, len: Int64? = nil
+    ) -> TranscriptPatch {
+        TranscriptPatch(
+            thread: "t", reset: reset, earlier: earlier, len: len ?? earlier + Int64(items.count), items: items,
+            loaded: true, loadingEarlier: false, error: nil)
+    }
+
+    func testAStreamingReplyChangesItsBoxNotTheRows() {
+        let state = TranscriptState(thread: "t")
+        state.apply(patch([item(0, user), item(1, text)], reset: true))
+        let box = state.boxes[1]
+        let rows = state.rows
+        let streamed = ItemBody.assistant(blocks: [], streaming: true, images: ["x"])
+        state.apply(patch([item(1, streamed)], len: 2))
+        XCTAssertTrue(state.boxes[1] === box, "the reply's box was replaced")
+        XCTAssertEqual(box.item.body, streamed)
+        XCTAssertEqual(state.rows, rows)
+    }
+
+    func testPatchesAppendAndTrim() {
+        let state = TranscriptState(thread: "t")
+        state.apply(patch([item(0, user), item(1, text), item(2, turnEnd)], reset: true))
+        state.apply(patch([item(3, user)], len: 4))
+        XCTAssertEqual(state.boxes.map(\.id), [100, 101, 102, 103])
+        state.apply(patch([], len: 2))
+        XCTAssertEqual(state.boxes.map(\.id), [100, 101])
+        // Earlier items read in: a reset with more before.
+        state.apply(patch([item(5, user), item(6, text)], reset: true, earlier: 5))
+        XCTAssertEqual(state.earlier, 5)
+        XCTAssertEqual(state.boxes.count, 2)
+    }
+
+    func testRowsKnowTheLastTurn() {
+        let state = TranscriptState(thread: "t")
+        state.apply(patch([item(0, user), item(1, turnEnd), item(2, user), item(3, tool(output: false))], reset: true))
+        let last = state.rows.map { row -> Bool in
+            if case .item(_, let inLastTurn) = row { inLastTurn } else { false }
+        }
+        XCTAssertEqual(last, [false, false, true, true])
+    }
+
+    func testFoldingAGroupKeepsItByItsFirstItem() {
+        let state = TranscriptState(thread: "t")
+        state.apply(patch([item(0, tool()), item(1, tool())], reset: true))
+        XCTAssertEqual(state.rows.count, 1)
+        state.toggleGroup(100, folded: true)
+        XCTAssertEqual(state.rows.count, 3)
+        state.apply(patch([item(2, tool())], len: 3))
+        XCTAssertEqual(state.rows.count, 4, "the open group closed as it grew")
+    }
+
+    // Drafts
+
+    private func store(_ values: [String: String] = [:]) -> (DraftStore, () -> [String: String]) {
+        var saved = values
+        let store = DraftStore(values: values) { key, value in saved[key] = value }
+        return (store, { saved })
+    }
+
+    private func newDraft(_ id: String, host: String = "mac", text: String = "a prompt", at: Int64 = 1)
+        -> NewThreadDraft
+    {
+        NewThreadDraft(
+            id: id, hostId: host, project: "/p", text: text, model: "opus", effort: "high", mode: "PLAN",
+            newWorktree: false, updatedAt: at)
+    }
+
+    func testDraftsSurviveARestart() {
+        let (first, saved) = store()
+        first.setThreadDraft(hostId: "mac:1", threadId: "t/1", text: "half a thought")
+        first.setNewThreadDraft(newDraft("d1", text: "x = a & b; 100%"))
+        let (second, _) = store(saved())
+        XCTAssertEqual(second.threadDraft(hostId: "mac:1", threadId: "t/1"), "half a thought")
+        XCTAssertEqual(second.newThreadDraft("d1"), newDraft("d1", text: "x = a & b; 100%"))
+    }
+
+    func testAndroidsKeysRead() {
+        // As Android's DraftStore writes them (URLEncoder).
+        let (store, _) = store([
+            "t:mac%3A1:t%2F1": "hello",
+            "n:d1": "v=1&id=d1&host=mac&project=%2Fp&text=two+words&mode=PLAN&worktree=false&at=5",
+        ])
+        XCTAssertEqual(store.threadDraft(hostId: "mac:1", threadId: "t/1"), "hello")
+        XCTAssertEqual(store.newThreadDraft("d1")?.text, "two words")
+        XCTAssertEqual(store.newThreadDraft("d1")?.newWorktree, false)
+        XCTAssertNil(decodeNewThreadDraft("id=&host=mac&project=p&text=x"))
+    }
+
+    func testBlankTextRemovesADraft() {
+        let (store, saved) = store()
+        store.setThreadDraft(hostId: "mac", threadId: "t", text: "x")
+        store.setThreadDraft(hostId: "mac", threadId: "t", text: "  \n")
+        XCTAssertNil(store.threadDraft(hostId: "mac", threadId: "t"))
+        XCTAssertTrue(saved().values.isEmpty)
+    }
+
+    func testADeletedDraftStaysDeletedUntilRevived() {
+        let (store, _) = store()
+        store.setNewThreadDraft(newDraft("d1"))
+        XCTAssertNotNil(store.deleteNewThreadDraft("d1"))
+        store.setNewThreadDraft(newDraft("d1", text: "flushed by a closing screen"))
+        XCTAssertNil(store.newThreadDraft("d1"))
+        XCTAssertTrue(store.reviveNewThreadDraft(id: "d1", text: "came back"))
+        XCTAssertEqual(store.newThreadDraft("d1")?.text, "came back")
+        XCTAssertEqual(store.newThreadDraft("d1")?.model, "opus")
+        XCTAssertFalse(store.reviveNewThreadDraft(id: "unknown", text: "x"))
+    }
+
+    func testAnUnpairedMacsDraftsGo() {
+        let (store, _) = store()
+        store.setThreadDraft(hostId: "gone", threadId: "t", text: "x")
+        store.setNewThreadDraft(newDraft("d1", host: "gone"))
+        store.setNewThreadDraft(newDraft("d2", host: "kept"))
+        store.forgetHost("gone")
+        store.setThreadDraft(hostId: "gone", threadId: "t", text: "flushed")
+        XCTAssertNil(store.threadDraft(hostId: "gone", threadId: "t"))
+        XCTAssertNil(store.newThreadDraft("d1"))
+        XCTAssertNotNil(store.newThreadDraft("d2"))
+        store.retainHosts(["kept"])
+        store.retainHosts(["kept", "gone"])
+        store.setThreadDraft(hostId: "gone", threadId: "t", text: "paired again")
+        XCTAssertEqual(store.threadDraft(hostId: "gone", threadId: "t"), "paired again")
+    }
+
+    func testHubDraftRows() {
+        let drafts = [newDraft("a", text: "Fix the build", at: 1), newDraft("b", text: "\n  Tidy up\nmore", at: 2)]
+        XCTAssertEqual(hubDraftRows(drafts, query: "", activeOnly: false).map(\.id), ["b", "a"])
+        XCTAssertEqual(hubDraftRows(drafts, query: "fix", activeOnly: false).map(\.id), ["a"])
+        XCTAssertEqual(hubDraftRows(drafts, query: "", activeOnly: true), [])
+        XCTAssertEqual(draftPreview(drafts[1].text), "Tidy up")
+    }
+
+    func testAStartedDraftCantBeRevived() {
+        let (store, _) = store()
+        store.setNewThreadDraft(newDraft("d1"))
+        store.deleteNewThreadDraft("d1")
+        store.startedNewThread("d1")
+        XCTAssertFalse(store.reviveNewThreadDraft(id: "d1", text: "x"))
+    }
+
+    func testPreviewSplitsAnyNewline() {
+        XCTAssertEqual(draftPreview("\r\n  first\r\nsecond"), "first")
+    }
+
+    func testWaitAtMostGivesUp() async {
+        let start = ContinuousClock.now
+        await waitAtMost(.milliseconds(100)) { try? await Task.sleep(for: .seconds(10)) }
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(2))
+        var done = false
+        await waitAtMost(.seconds(10)) { }
+        done = true
+        XCTAssertTrue(done)
+    }
+
+    func testMergeReturned() {
+        XCTAssertEqual(mergeReturned("", "sent"), "sent")
+        XCTAssertEqual(mergeReturned(" sent ", "sent"), " sent ")
+        XCTAssertEqual(mergeReturned("new", "sent"), "sent\nnew")
+    }
+
+    // New-thread choices
+
+    private func model(_ value: String, efforts: [String] = [], isDefault: Bool = false) -> ModelInfo {
+        ModelInfo(
+            value: value, displayName: value, description: "", provider: "p", effortLevels: efforts,
+            default: isDefault)
+    }
+
+    func testPickModelAndEffort() {
+        let models = [model("a"), model("b", efforts: ["low", "medium", "high"], isDefault: true)]
+        XCTAssertEqual(pickModel(models, wanted: "a")?.value, "a")
+        XCTAssertEqual(pickModel(models, wanted: "gone")?.value, "b")
+        XCTAssertEqual(pickModel([model("x")], wanted: nil)?.value, "x")
+        XCTAssertNil(pickEffort(models[0], wanted: "high"))
+        XCTAssertEqual(pickEffort(models[1], wanted: "high"), "high")
+        XCTAssertEqual(pickEffort(models[1], wanted: "max"), "medium")
+        XCTAssertEqual(pickEffort(model("c", efforts: ["low"]), wanted: nil), "low")
+    }
+
+    func testPrefsRemember() {
+        var values: [String: String] = [:]
+        let prefs = NewThreadPrefs(read: { values[$0] }, write: { values[$0] = $1 })
+        XCTAssertEqual(prefs.mode, .auto)
+        XCTAssertTrue(prefs.newWorktree)
+        prefs.mode = .acceptEdits
+        prefs.newWorktree = false
+        XCTAssertEqual(values["mode"], "ACCEPT_EDITS")
+        XCTAssertEqual(prefs.mode, .acceptEdits)
+        XCTAssertFalse(prefs.newWorktree)
+        XCTAssertEqual(permissionModeOf("NONSENSE"), .auto)
+    }
+
+    // Labels
+
+    func testComposerLabels() {
+        XCTAssertEqual(formatTokens(980), "980")
+        XCTAssertEqual(formatTokens(21_100), "21.1k")
+        XCTAssertEqual(formatTokens(20_000), "20k")
+        XCTAssertEqual(formatTokens(967_000), "967k")
+        XCTAssertEqual(formatTokens(1_000_000), "1M")
+        XCTAssertEqual(formatTokens(1_500_000), "1.5M")
+        XCTAssertEqual(effortLabel("xhigh"), "Extra high")
+        XCTAssertEqual(effortLabel("medium"), "Medium")
+        XCTAssertEqual(modelChipLabel("Opus 5.5", effort: "medium", fallback: "Default"), "Opus 5.5 · Medium")
+        XCTAssertEqual(modelChipLabel(nil, effort: nil, fallback: "Default"), "Default")
+        XCTAssertEqual(contextPercent(0.734), 73)
+        XCTAssertEqual(contextPercent(2), 100)
+        XCTAssertEqual(shareLabel(1, max: 1000), "<1%")
+        XCTAssertEqual(shareLabel(120, max: 1000), "12%")
+        XCTAssertEqual(shareLabel(5, max: 0), "0%")
+        XCTAssertEqual(formatDuration(3_200), "3.2s")
+        XCTAssertEqual(formatDuration(42_000), "42s")
+        XCTAssertEqual(formatDuration(125_000), "2m 5s")
+        let grouped = byProvider([
+            ModelInfo(value: "a", displayName: "", description: "", provider: "x", effortLevels: [], default: false),
+            ModelInfo(value: "b", displayName: "", description: "", provider: "y", effortLevels: [], default: false),
+            ModelInfo(value: "c", displayName: "", description: "", provider: "x", effortLevels: [], default: false),
+        ])
+        XCTAssertEqual(grouped.map(\.provider), ["x", "y"])
+        XCTAssertEqual(grouped[0].models.map(\.value), ["a", "c"])
+    }
+
+    func testMarkdownLinks() {
+        let url = MarkdownLink.image("/tmp/a b.png")!
+        XCTAssertEqual(MarkdownLink.imageRef(url), "/tmp/a b.png")
+        XCTAssertNil(MarkdownLink.web("javascript:alert(1)"))
+        XCTAssertNotNil(MarkdownLink.web("HTTPS://example.com"))
+    }
+}

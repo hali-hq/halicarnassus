@@ -125,6 +125,8 @@ final class Hub: MachineOwner {
             var seen = Set<String>()
             let unique = pairings.filter { seen.insert($0.paths.macId).inserted }
             registry.reset(unique.map(newMachine), chosen: activeId)
+            // Drafts for Macs no longer paired go.
+            DraftStore.shared.retainHosts(Set(seen))
             phase = .ready
             publish()
             registry.items.forEach(replayLan)
@@ -139,6 +141,7 @@ final class Hub: MachineOwner {
 
     /// Give up on the stored pairings: pair again.
     func forgetAll() {
+        HalImages.shared.forgetAll()
         phase = .loading
         load(reset: true)
     }
@@ -262,11 +265,21 @@ final class Hub: MachineOwner {
         guard registry[hostId] === machine else { return }
         registry.remove(hostId)
         machine.dispose()
+        DraftStore.shared.forgetHost(hostId)
+        // Its pictures go too: they're readable on the phone otherwise.
+        HalImages.shared.forget(hostId: hostId)
         publish()
         // After any save in flight (the queue is serial), so a quick unpair
         // can't be saved over.
         let store = store
         storeQueue.async { store.remove(hostId) }
+    }
+
+    /// A new thread that didn't start: its prompt is listed as its draft
+    /// again (an open screen still has it in its composer).
+    func draftReturned(_ machine: Machine, key: String) {
+        guard let id = newThreadDraftId(key), let returned = machine.takeDraft(key) else { return }
+        DraftStore.shared.reviveNewThreadDraft(id: id, text: returned.text)
     }
 
     // The app on and off screen

@@ -19,6 +19,12 @@
       "by": "Paulius Imbrasas",
       "text": "Split into stages (2026-12-01): T-ngqq (core packaging, skeleton, pairing), T-4pwj (network, drawer, hub), T-1fxf (thread screen), T-5owc (plugin views, incl. T-f3mp's iOS half), T-m88d (settings, theme, notifications, QR), then a design pass. APNs background notifications are T-pulb (backlog). The user has no iPhone: all testing is on the Simulator. This issue closes when the stages are done.",
       "thread": "Building iOS Apps Without iPhone"
+    },
+    {
+      "at": 1796158150,
+      "by": "Paulius Imbrasas",
+      "text": "Decided with the user (2026-12-01): the iOS app's minimum is iOS 18, raised from 17. iOS 17's scroll APIs made following a streaming reply drift, the Simulator only has iOS 27, and iOS 18 (2024) leaves out few devices. Applied on ios-stage3.",
+      "thread": "Building iOS Apps Without iPhone"
     }
   ],
   "created": 1795800927,
@@ -32,5 +38,5 @@
   "size": "l",
   "status": "todo",
   "title": "iOS app (SwiftUI) on the shared mobile core",
-  "updated": 1796141492
+  "updated": 1796158150
 }

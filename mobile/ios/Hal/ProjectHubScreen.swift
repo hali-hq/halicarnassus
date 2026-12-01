@@ -22,6 +22,8 @@ struct ProjectHubScreen: View {
     let onNewThread: () -> Void
     /// The Mac no longer lists this project.
     let onProjectGone: () -> Void
+    /// Carry on writing a new-thread draft, by its id (`HubDrafts.swift`).
+    var onOpenDraft: (String) -> Void = { _ in }
 
     @State private var pickedTab: String?
     @State private var showCustomize = false
@@ -52,7 +54,7 @@ struct ProjectHubScreen: View {
                         ThreadsTab(
                             machine: machine, project: info, tabPrefs: tabPrefs,
                             activeThreadId: activeThreadId, bottomRoom: barVisible ? 150 : 96,
-                            onOpenThread: onOpenThread)
+                            onOpenThread: onOpenThread, onOpenDraft: onOpenDraft)
                     } else if projects.isEmpty && !machine.connection.isConnected {
                         ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
@@ -166,6 +168,7 @@ private struct ThreadsTab: View {
     /// Room under the list for the floating controls.
     let bottomRoom: CGFloat
     let onOpenThread: (String) -> Void
+    let onOpenDraft: (String) -> Void
 
     @State private var query = ""
     @State private var activeOnly = false
@@ -210,6 +213,9 @@ private struct ThreadsTab: View {
                     .padding(.vertical, 10)
                 }
                 Divider().overlay(HalColors.border)
+                HubDraftRows(
+                    machine: machine, project: project.path, query: query, activeOnly: activeOnly && activeCount > 0,
+                    onOpen: onOpenDraft)
                 ForEach(rows, id: \.thread.id) { row in
                     HubThreadRow(
                         row: row, selected: row.thread.id == activeThreadId,

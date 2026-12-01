@@ -488,4 +488,5 @@ enum Haptics {
     static func click() { UIImpactFeedbackGenerator(style: .soft).impactOccurred() }
     static func confirm() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
     static func longPress() { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
+    static func reject() { UIImpactFeedbackGenerator(style: .rigid).impactOccurred() }
 }

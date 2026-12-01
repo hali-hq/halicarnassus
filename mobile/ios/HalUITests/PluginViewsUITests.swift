@@ -114,6 +114,11 @@ final class PluginViewsUITests: XCTestCase {
         shot("thread-panels")
         app.buttons["panels.close"].tap()
         XCTAssertTrue(waitUntil { !self.app.buttons["panels.close"].exists }, "the pane didn't close")
+        // The top bar's button shows them too.
+        app.buttons["thread.panels"].tap()
+        XCTAssertTrue(app.buttons["panels.close"].waitForExistence(timeout: 5), "the panels button showed nothing")
+        app.buttons["panels.close"].tap()
+        XCTAssertTrue(waitUntil { !self.app.buttons["panels.close"].exists }, "the pane didn't close")
         app.buttons["thread.back"].tap()
 
         // An app-wide panel from the drawer, full screen; its chart opens

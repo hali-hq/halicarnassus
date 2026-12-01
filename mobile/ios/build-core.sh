@@ -49,7 +49,7 @@ done
 # Xcode's PATH lacks rustup's.
 export PATH="$HOME/.cargo/bin:$PATH"
 # The app's minimum: objects built for older iOS link without warnings.
-export IPHONEOS_DEPLOYMENT_TARGET=17.0
+export IPHONEOS_DEPLOYMENT_TARGET=18.0
 
 targets=(aarch64-apple-ios aarch64-apple-ios-sim)
 target_dir="$(cd "$core" && cargo metadata --format-version 1 --no-deps \

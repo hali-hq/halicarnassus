@@ -9,12 +9,18 @@
 # project panel tab and Customize tabs, an interactive panel's input, list,
 # split, menu, refused capability and commands, a conversation's panels
 # pane, an app panel from the drawer and its chart full screen, and nested
-# slots. The Swift side's unit tests run too (HalTests).
+# slots. Against a fourth, the conversation (ThreadUITests): a long
+# transcript read further back, a message sent and streamed, Stop, the
+# model and context sheets, a thread's and a new thread's drafts kept
+# across a restart, tool groups, plugin-drawn code blocks, an approval and
+# questions answered, and a new thread started from its draft. The Swift
+# side's unit tests run too (HalTests).
 #
 #   mobile/ios/smoke-test.sh                  # light appearance
 #   mobile/ios/smoke-test.sh --shots <dir>    # also light and dark screenshots of each step
 #
-# It runs on a Simulator device of its own, `hal-ios-smoke` (made the first
+# It runs on a Simulator device of its own, `hal-ios-smoke` (or
+# $HAL_IOS_DEVICE, so parallel runs keep apart; made the first
 # time, on the newest iOS runtime installed), booted headless: no Simulator
 # window comes up. It shuts the device down if it booted it, and leaves no
 # fake host running. The xcodebuild log and result bundle of a failed run are
@@ -157,7 +163,7 @@ xcrun simctl bootstatus "$udid" > /dev/null
 
 # Run the tests against two fresh fake hosts, in the appearance $1.
 run_tests() {
-  local appearance=$1 first second third
+  local appearance=$1 first second third fourth
   xcrun simctl ui "$udid" appearance "$appearance"
   start_host fake-host "Fake Mac"
   first=$link
@@ -167,12 +173,15 @@ run_tests() {
   # Plugin views, paired on their own (a pairing code is used once).
   start_host fake-host-3 "Plugin Mac"
   third=$link
-  echo "== two Macs, and plugin views ($appearance)"
+  # The conversation's own, its replies streaming slowly enough to stop one.
+  start_host fake-host-4 "Thread Mac" --chunk-ms 800
+  fourth=$link
+  echo "== two Macs, plugin views and the conversation ($appearance)"
   local only=(-only-testing:HalUITests)
   [ "$appearance" = light ] && only+=(-only-testing:HalTests)
   local result="$OUT/tests-$appearance.xcresult"
   if ! TEST_RUNNER_HAL_PAIR_LINK="$first" TEST_RUNNER_HAL_PAIR_LINK_2="$second" \
-    TEST_RUNNER_HAL_PAIR_LINK_3="$third" \
+    TEST_RUNNER_HAL_PAIR_LINK_3="$third" TEST_RUNNER_HAL_PAIR_LINK_4="$fourth" \
     TEST_RUNNER_HAL_SHOT_DIR="$SHOTS" TEST_RUNNER_HAL_SHOT_TAG="$appearance" \
     xcodebuild -project "$HERE/Hal.xcodeproj" -scheme Hal -derivedDataPath "$DERIVED" \
       -destination "id=$udid" -resultBundlePath "$result" "${only[@]}" \
@@ -184,6 +193,12 @@ run_tests() {
   grep -A1 -E "Test Suite '.*\.xctest' (passed|failed)" "$OUT/test-$appearance.log" | grep -v '^--$' || true
   grep -q 'conn [0-9]*: open' "$OUT/fake-host.log" || fail "the app never reached the first fake host"
   grep -q 'conn [0-9]*: open' "$OUT/fake-host-2.log" || fail "the app never reached the second fake host"
+  grep -q 'conn [0-9]*: open' "$OUT/fake-host-3.log" || fail "the app never reached the third fake host"
+  grep -q 'conn [0-9]*: open' "$OUT/fake-host-4.log" || fail "the app never reached the fourth fake host"
+  # Read further back once, not all the way to the start in a chain.
+  local earlier
+  earlier=$(grep -c 'EarlierItems' "$OUT/fake-host-4.log" || true)
+  [ "$earlier" -ge 1 ] && [ "$earlier" -le 2 ] || fail "read further back $earlier times (expected 1 or 2)"
   stop_hosts
 }
 

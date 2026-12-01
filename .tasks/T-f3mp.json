@@ -27,6 +27,12 @@
       "by": "Paulius Imbrasas",
       "text": "Android half merged to main (2026-11-28): Compose interpreter for plugin views, vector-scene canvas and full-screen viewer, code-block cards in transcripts, hal.diagrams phone/tablet layout, and the documented `app:` action prefix (`app:expand-vector:<scene>`, refused by the Mac). Tested end to end with a Mac test instance and the emulator. Left: the SwiftUI interpreter, which needs the iOS app (T-rbdz); notes for it are in docs/design/phone-plugin-views-ui.md.",
       "thread": "Plugin Support in Mobile App"
+    },
+    {
+      "at": 1796156351,
+      "by": "Paulius Imbrasas",
+      "text": "iOS half done on branch ios-stage3: CodeFence draws a plugin-claimed code block through stage 4's FenceBlock with a per-thread FenceHost (ThreadModel.fences, disposed with the thread), plain CodeBlock otherwise (streaming, offline or gone, with stage 4's footnotes). Plugin markdown now draws through the conversation's MarkdownView with its link routing kept. ThreadUITests checks mermaid and vega-lite drawing as the plugin's views and the rust block staying code.",
+      "thread": "iOS 3/5: thread screen (T-1fxf)"
     }
   ],
   "created": 1795897357,
@@ -38,7 +44,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Phone: plugin code-block renderers in conversations (iOS; Android done)",
-  "updated": 1795915448
+  "updated": 1796156351
 }

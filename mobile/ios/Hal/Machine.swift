@@ -11,6 +11,9 @@ protocol MachineOwner: AnyObject {
     func pathsChanged(_ machine: Machine, paths: MacPaths)
     /// The user asked to forget this Mac.
     func unpair(_ machine: Machine)
+    /// A send or new thread didn't go: its text waits under `key` for
+    /// `Machine.takeDraft`, screen or no screen.
+    func draftReturned(_ machine: Machine, key: String)
     /// A plugin view's tap opened this conversation: show it.
     func openThread(_ machine: Machine, threadId: String)
     /// A plugin view's tap (or a link in one) opened this web page: in its
@@ -19,6 +22,7 @@ protocol MachineOwner: AnyObject {
 }
 
 extension MachineOwner {
+    func draftReturned(_ machine: Machine, key: String) {}
     func openThread(_ machine: Machine, threadId: String) {}
     func openUrl(_ machine: Machine, _ open: OpenUrl) {}
 }
@@ -74,7 +78,7 @@ final class Machine: Identifiable {
 
     /// Which Machine this is: a Mac paired again gets a new one with the same `hostId`.
     @ObservationIgnored let instanceId: Int
-    @ObservationIgnored private weak var owner: MachineOwner?
+    @ObservationIgnored private(set) weak var owner: MachineOwner?
     /// The pairing, token and all: it never leaves the Machine.
     @ObservationIgnored private var saved: Pairing?
     @ObservationIgnored private let platform: PlatformBridge
@@ -93,6 +97,19 @@ final class Machine: Identifiable {
     @ObservationIgnored let plugins: PluginStore
 
     @ObservationIgnored private static var instances = 0
+
+    // Threads (`Machine+Threads.swift`). Sends and new threads belong to the
+    // Machine, not the screen that made them: the core holds them while
+    // disconnected, whether or not that screen is still open.
+
+    /// Sent but not yet answered: waiting for the connection, or on the way.
+    var pending: [PendingSend] = []
+    /// Goes up each time a send's text comes back (`takeDraft`).
+    var returnedSeq = 0
+    /// Something to tell the user that belongs to no screen in particular.
+    var notice: MachineNotice?
+    @ObservationIgnored var transcripts: [String: TranscriptState] = [:]
+    @ObservationIgnored var returnedDrafts: [String: ReturnedDraft] = [:]
 
     init(owner: MachineOwner, deviceName: String, saved: Pairing?) {
         Self.instances += 1
@@ -153,6 +170,7 @@ final class Machine: Identifiable {
             for thread in changes.threads { next[thread.id] = thread }
             threads = next
         }
+        for patch in changes.transcripts { transcripts[patch.thread]?.apply(patch) }
         plugins.apply(changes)
         if let text = changes.copyText {
             UIPasteboard.general.string = text
@@ -289,6 +307,10 @@ final class Machine: Identifiable {
     func dispose() {
         guard !disposed else { return }
         disposed = true
+        for thread in transcripts.keys { client.closeThread(thread: thread) }
+        transcripts.removeAll()
+        returnedDrafts.removeAll()
+        pending = []
         plugins.dispose()
         client.forget()
         platform.detach()

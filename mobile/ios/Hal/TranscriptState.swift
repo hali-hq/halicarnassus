@@ -1,0 +1,165 @@
+import Foundation
+import Observation
+
+/// One transcript item, observed on its own: a streaming reply redraws its
+/// own row, not the list.
+@MainActor
+@Observable
+final class ItemBox {
+    let id: Int64
+    private(set) var item: ItemView
+
+    init(_ item: ItemView) {
+        id = item.id
+        self.item = item
+    }
+
+    fileprivate func set(_ item: ItemView) {
+        if self.item != item { self.item = item }
+    }
+}
+
+/// A tool group's header, as the transcript draws it.
+struct GroupHeader: Equatable {
+    /// The group's first item's id: its fold is kept under it.
+    let firstId: Int64
+    let group: ToolGroup
+    /// The call a folded header shows.
+    let lastTool: ToolView?
+    let folded: Bool
+    /// A folded group's pictures, shown under it.
+    let images: [String]
+    /// It's in the last turn (no turn end after it yet): it may be running.
+    let inLastTurn: Bool
+}
+
+/// What the transcript list draws, oldest first.
+enum TranscriptRow: Equatable, Identifiable {
+    case item(ItemBox, inLastTurn: Bool)
+    case header(GroupHeader)
+
+    enum ID: Hashable {
+        case item(Int64)
+        case group(Int64)
+    }
+
+    var id: ID {
+        switch self {
+        case .item(let box, _): .item(box.id)
+        case .header(let header): .group(header.firstId)
+        }
+    }
+
+    static func == (a: Self, b: Self) -> Bool {
+        switch (a, b) {
+        case (.item(let x, let xl), .item(let y, let yl)): x === y && xl == yl
+        case (.header(let x), .header(let y)): x == y
+        default: false
+        }
+    }
+}
+
+/// An open thread's transcript, as SwiftUI reads it (Android's
+/// `TranscriptState`). Patches from the core replace only the items that
+/// changed: a streaming reply changes its `ItemBox`, and `rows` only when
+/// the list's shape changes (an item comes or goes, a group folds).
+@MainActor
+@Observable
+final class TranscriptState {
+    let thread: String
+    /// Oldest first; item `ix` is at `ix - earlier`.
+    private(set) var boxes: [ItemBox] = []
+    private(set) var rows: [TranscriptRow] = []
+    /// Items before the first one here, still on the Mac.
+    private(set) var earlier: Int64 = 0
+    private(set) var loaded = false
+    private(set) var loadingEarlier = false
+    private(set) var error: String?
+    /// The user's folds, by each group's first item's id.
+    private(set) var folds: [Int64: Bool] = [:]
+
+    @ObservationIgnored var viewers = 0
+
+    init(thread: String) {
+        self.thread = thread
+    }
+
+    /// The items as they are now (reads every one: not for a view's body).
+    var items: [ItemView] { boxes.map(\.item) }
+
+    func apply(_ patch: TranscriptPatch) {
+        var next = boxes
+        var changed = false
+        if patch.reset {
+            let old = Dictionary(boxes.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+            next = patch.items.map { item in
+                if let box = old[item.id] {
+                    box.set(item)
+                    return box
+                }
+                return ItemBox(item)
+            }
+            changed = next.map(\.id) != boxes.map(\.id)
+        } else {
+            for item in patch.items {
+                let at = Int(item.ix - patch.earlier)
+                guard at >= 0 else { continue }
+                if at < next.count {
+                    if next[at].id == item.id {
+                        next[at].set(item)
+                    } else {
+                        next[at] = ItemBox(item)
+                        changed = true
+                    }
+                } else {
+                    next.append(ItemBox(item))
+                    changed = true
+                }
+            }
+            let keep = max(0, Int(patch.len - patch.earlier))
+            if next.count > keep {
+                next.removeSubrange(keep...)
+                changed = true
+            }
+        }
+        if changed { boxes = next }
+        if earlier != patch.earlier { earlier = patch.earlier }
+        if loaded != patch.loaded { loaded = patch.loaded }
+        if loadingEarlier != patch.loadingEarlier { loadingEarlier = patch.loadingEarlier }
+        if error != patch.error { error = patch.error }
+        rebuildRows()
+    }
+
+    /// Fold or unfold the group starting with item `firstId`.
+    func toggleGroup(_ firstId: Int64, folded: Bool) {
+        folds[firstId] = !folded
+        rebuildRows()
+    }
+
+    private func rebuildRows() {
+        let items = boxes.map(\.item)
+        let lastTurnEnd = items.lastIndex {
+            if case .turnEnd = $0.body { true } else { false }
+        } ?? -1
+        let groups = findToolGroups(items.map { itemGroupKind($0.body) })
+        let indexRows = buildTranscriptRows(count: items.count, groups: groups) { first, folded in
+            folds[items[first].id] ?? folded
+        }
+        let next: [TranscriptRow] = indexRows.map { row in
+            switch row {
+            case .item(let at):
+                return .item(boxes[at], inLastTurn: at > lastTurnEnd)
+            case .header(let group, let folded):
+                var lastTool: ToolView?
+                if case .tool(let tool) = items[group.lastCall].body { lastTool = tool }
+                return .header(
+                    GroupHeader(
+                        firstId: items[group.items.lowerBound].id, group: group,
+                        lastTool: folded ? lastTool : nil, folded: folded,
+                        images: folded ? groupImages(items, group.items) : [],
+                        inLastTurn: group.items.lowerBound > lastTurnEnd))
+            }
+        }
+        if next != rows { rows = next }
+    }
+}

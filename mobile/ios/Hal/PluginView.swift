@@ -245,7 +245,7 @@ struct NodeView: View, Equatable {
             }
         case .markdown(let blocks):
             PluginMarkdown(
-                blocks: blocks, onAction: { ctx.store.action(ctx.view, $0) }, onLink: { ctx.machine.openLink($0) })
+                blocks: blocks, machine: ctx.machine, onAction: { ctx.store.action(ctx.view, $0) }, onLink: { ctx.machine.openLink($0) })
         case .icon(let name):
             IconNode(store: ctx.store, machine: ctx.machine, name: name, tint: Color(rgba: style.text.color))
         case .image(let image):
