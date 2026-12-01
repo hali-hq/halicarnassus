@@ -2898,6 +2898,7 @@ impl Thread {
             }
         }
         let claude_dir = (provider == agent::CLAUDE).then(config_dir::current);
+        let drawing_note = crate::instance::drawing_note(&provider, cx);
         self.resume_prepared = None;
         let config = StartConfig {
             provider,
@@ -2914,7 +2915,7 @@ impl Thread {
             // started it asked for.
             append_system_prompt: Some(
                 std::iter::once(crate::instance::prompt())
-                    .chain(crate::instance::drawing_note(cx))
+                    .chain(drawing_note)
                     .chain(
                         self.plugin_source
                             .as_deref()

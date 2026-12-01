@@ -165,9 +165,10 @@ impl Plugin for Diagrams {
             .fence("vegalite", FENCE)
             .skill(
                 "diagrams",
-                "Use before drawing a diagram or chart in a reply: which ```mermaid \
-                 (flowchart, sequenceDiagram) and ```vega-lite features this app draws natively \
-                 in the conversation, and how to write them so they read well.",
+                "Lists which Mermaid flowchart/sequence and Vega-Lite chart/dashboard features \
+                 this app draws natively in replies, and how to write them. Use whenever creating \
+                 a diagram, architecture flowchart, sequence diagram, chart, graph, plot, or \
+                 metrics dashboard.",
                 include_str!("skill.md"),
             );
         KEYS.iter()

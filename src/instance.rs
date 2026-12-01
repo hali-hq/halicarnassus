@@ -278,24 +278,39 @@ pub fn prompt() -> String {
 /// One line telling every provider what the conversation view draws, so a
 /// model draws a diagram instead of ASCII art (Claude Code assumes a
 /// terminal). None when no plugin draws ```` ```mermaid ```` blocks.
-pub fn drawing_note(cx: &gpui::App) -> Option<String> {
+pub fn drawing_note(provider: &str, cx: &gpui::App) -> Option<String> {
     let registry = cx.try_global::<crate::plugins::registry::PluginRegistry>()?;
     let config = cx.global::<crate::plugins::config::UiConfig>();
     let mermaid = registry.fence_for("mermaid", config)?;
     // The built-in's kinds and skill; a plugin of the user's may draw others.
     let ours = mermaid.starts_with("hal.diagrams/");
     let charts = registry.fence_for("vega-lite", config).is_some();
-    Some(format!(
+    Some(format_drawing_note(ours, charts, diagrams_skill_for(provider)))
+}
+
+/// The name under which `provider` sees the built-in `diagrams` skill, or
+/// `None` for providers without skills (such as `hal.local`).
+fn diagrams_skill_for(provider: &str) -> Option<&'static str> {
+    match provider {
+        crate::agent::CLAUDE => Some("halicarnassus:diagrams"),
+        "hal.codex" | "hal.antigravity" => Some("diagrams"),
+        _ => None,
+    }
+}
+
+fn format_drawing_note(ours: bool, charts: bool, skill: Option<&str>) -> String {
+    let hint = match (ours, skill) {
+        (true, Some(name)) => {
+            format!(" (load the `{name}` skill first: it lists what's drawn and how to style it)")
+        }
+        _ => String::new(),
+    };
+    format!(
         "This app draws ```mermaid {}{} and markdown tables in the conversation: use them, never \
-         ASCII-art diagrams{}.",
+         ASCII-art diagrams{hint}.",
         if ours { "flowcharts and sequence diagrams" } else { "diagrams" },
         if charts { ", ```vega-lite charts" } else { "" },
-        if ours {
-            " (in Claude Code, the `halicarnassus:diagrams` skill lists what's drawn)"
-        } else {
-            ""
-        },
-    ))
+    )
 }
 
 /// Environment for each thread's agent process (and so its tools).
@@ -312,7 +327,28 @@ pub fn env() -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::host_summary;
+    use super::{diagrams_skill_for, format_drawing_note, host_summary};
+
+    #[test]
+    fn drawing_note_matches_provider_skill_support() {
+        let claude = format_drawing_note(true, true, diagrams_skill_for(crate::agent::CLAUDE));
+        assert!(claude.contains("`halicarnassus:diagrams` skill first"));
+        assert!(claude.contains("```vega-lite"));
+
+        for provider in ["hal.codex", "hal.antigravity"] {
+            let note = format_drawing_note(true, true, diagrams_skill_for(provider));
+            assert!(note.contains("`diagrams` skill first"), "{provider}: {note}");
+            assert!(!note.contains("Claude"), "{provider}: {note}");
+        }
+
+        let local = format_drawing_note(true, true, diagrams_skill_for("hal.local"));
+        assert!(!local.contains("skill"), "{local}");
+        assert!(local.contains("```vega-lite"), "{local}");
+
+        let custom = format_drawing_note(false, false, diagrams_skill_for(crate::agent::CLAUDE));
+        assert!(!custom.contains("skill"));
+        assert!(!custom.contains("vega-lite"));
+    }
 
     #[test]
     fn up_to_date_says_no_restart() {

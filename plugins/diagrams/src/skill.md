@@ -99,3 +99,38 @@ or Vega-Lite for pies and timelines.
 - **One idea per diagram:** under ~25 boxes, labels under ~30 characters. Flowcharts for structure
   and flow, sequence diagrams for who-calls-whom over time, Vega-Lite for numbers; a markdown
   table is often better for a handful of values.
+
+## Halicarnassus patterns
+
+KPI dashboard (`metrics` is a Halicarnassus extension; panels inherit top-level `data` and lift matching legends):
+
+```json
+{
+  "title": {"text": "Latency by release", "subtitle": "p50 solid, p90 dashed across recent deploys."},
+  "metrics": [{"label": "p50", "value": "42 ms", "detail": "-8 ms vs last week"}],
+  "data": {"values": [{"day": "Mon", "s": "p50", "ms": 42}, {"day": "Mon", "s": "p90", "ms": 95}]},
+  "vconcat": [
+    {
+      "title": "Response latency (ms)",
+      "mark": {"type": "line", "interpolate": "monotone"},
+      "encoding": {
+        "x": {"field": "day", "axis": {"title": null}},
+        "y": {"field": "ms", "type": "quantitative", "axis": {"title": null}},
+        "color": {"field": "s", "legend": {"title": null}},
+        "strokeDash": {"field": "s", "legend": {"title": null}}
+      }
+    }
+  ]
+}
+```
+
+Architecture flowchart (two-tier `<br>` labels + automatic per-subgraph tints, no hex needed):
+
+```mermaid
+flowchart TD
+  req["Incoming request<br>brief, auth token"] --> gw
+  subgraph edge [Edge layer]
+    gw["API gateway<br>rate limits, routing"] --> auth["Auth service<br>token checks"]
+  end
+  auth --> db[("Primary DB<br>Postgres")]
+```
