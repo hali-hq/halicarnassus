@@ -4,9 +4,11 @@ name: Release
 # version=X.Y.Z`, or Run workflow on GitHub): builds Halicarnassus.app for that
 # version (scripts/bundle.sh, with HAL_RELEASE_VERSION set, which turns on its
 # updater: src/updater.rs), signs it ad hoc, zips it as
-# Halicarnassus-macos-arm64.zip, then tags the commit vX.Y.Z and publishes the
-# "Next release" draft (release-notes.yml) as that tag's release, with the zip
-# attached. Installed release builds offer it as an update.
+# Halicarnassus-macos-arm64.zip, and Linux tarballs for running it headless on
+# a server (scripts/package-linux.sh, docs/linux-server.md), then tags the
+# commit vX.Y.Z and publishes the "Next release" draft (release-notes.yml) as
+# that tag's release, with all of them attached. Installed macOS release
+# builds offer it as an update.
 #
 # Releases run on main rather than on a pushed tag for the cargo cache: GitHub
 # lets a run restore caches from its own ref or main only, so tag runs would
@@ -35,6 +37,7 @@ env:
 
 jobs:
   build:
+    name: macOS
     runs-on: macos-15 # Apple Silicon
     timeout-minutes: 90
     steps:
@@ -92,11 +95,72 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: Halicarnassus-${{ env.HAL_RELEASE_VERSION || github.sha }}
+          name: Halicarnassus-macos-${{ env.HAL_RELEASE_VERSION || github.sha }}
           path: build/${{ env.ZIP }}
 
-      - name: Publish the release
+  linux:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Version
         if: env.VERSION != ''
+        run: echo "HAL_RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      # What GPUI's Linux platform links against (Zed's script/linux), less
+      # what a headless build doesn't (it has no x11/wayland feature).
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libfontconfig-dev \
+            libglib2.0-dev libssl-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev \
+            libzstd-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@1.100
+        with:
+          targets: wasm32-wasip2
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+          workspaces: |
+            . -> target
+            plugins -> plugins/target
+
+      - name: Build the tarball
+        run: scripts/package-linux.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Halicarnassus-linux-${{ matrix.arch }}-${{ env.HAL_RELEASE_VERSION || github.sha }}
+          path: build/Halicarnassus-linux-${{ matrix.arch }}.tar.gz
+
+  publish:
+    name: Publish
+    if: inputs.version != ''
+    needs: [build, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the notes need the previous tag
+
+      - uses: actions/download-artifact@v7
+        with:
+          path: build
+          merge-multiple: true
+
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -120,6 +184,6 @@ jobs:
             gh release create "$tag" --target "$GITHUB_SHA" --title "Halicarnassus $tag" \
               --notes-file /tmp/body.md --draft
           fi
-          gh release upload "$tag" "build/$ZIP" --clobber
+          gh release upload "$tag" "build/$ZIP" build/Halicarnassus-linux-*.tar.gz --clobber
           gh release edit "$tag" --draft=false --latest
           echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"

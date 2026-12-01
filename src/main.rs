@@ -50,7 +50,6 @@ use anyhow::Context as _;
 use gpui::{
     App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
 };
-use gpui_platform::application;
 
 use ui::icons::Assets;
 
@@ -62,7 +61,9 @@ fn inherit_login_shell_path() {
     if std::env::var_os("TERM").is_some() {
         return; // Started from a terminal; environment is already right.
     }
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+    // A systemd service may have no SHELL, and a Linux server no zsh.
+    let fallback = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" };
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| fallback.into());
     if let Ok(output) = Command::new(shell)
         .args(["-l", "-c", "printf %s \"$PATH\""])
         .stdin(Stdio::null())
@@ -143,10 +144,14 @@ fn main() {
     let explicit = if handoff::restarted() { None } else { explicit_project() };
 
     handoff::mark("main");
-    application().with_assets(Assets).run(move |cx: &mut App| {
+    let headless = headless();
+    let app = if headless { gpui_platform::headless() } else { gpui_platform::application() };
+    app.with_assets(Assets).run(move |cx: &mut App| {
         handoff::mark("app running");
         stall::start(cx);
-        ui::icons::init_dock_icon(cx);
+        if !headless {
+            ui::icons::init_dock_icon(cx);
+        }
         highlight::warm_up();
         ui::fonts::register(cx);
         watcher::init(cx);
@@ -161,6 +166,15 @@ fn main() {
         }
         agent::plugins::init(cx);
         plugins::init(cx);
+        if headless {
+            handoff::mark("plugins started");
+            log!("[app] headless: no window; reach it with `hal` and remote clients");
+            quit_on_signals(cx);
+            dev::install(None, cx);
+            pricing::start(cx);
+            updater::start(cx);
+            return;
+        }
         #[cfg(target_os = "macos")]
         ui::webview::init(cx);
         handoff::mark("plugins started");
@@ -215,7 +229,7 @@ fn main() {
         }
         #[cfg(target_os = "macos")]
         frames::start(window.into(), cx);
-        dev::install(window, cx);
+        dev::install(Some(window), cx);
         pricing::start(cx);
         updater::start(cx);
     });
@@ -234,9 +248,69 @@ fn corner_bounds(cx: &App) -> Bounds<gpui::Pixels> {
     }
 }
 
-/// A project passed on the command line (`halicarnassus [path]`).
+/// `--headless`: run without a window, as a server for remote clients
+/// (T-m53m). Threads, plugins, the `hal` socket and remote access run as
+/// usual; nothing draws, and nothing asks the user anything on screen.
+const HEADLESS_ARG: &str = "--headless";
+
+/// Whether this run is [`HEADLESS_ARG`]. Restarting in place keeps it: the
+/// new build gets the same arguments.
+fn headless() -> bool {
+    std::env::args_os().skip(1).any(|arg| arg == HEADLESS_ARG)
+}
+
+/// Headless, SIGTERM (`systemctl stop`) and SIGINT (Ctrl-C) quit the way
+/// ⌘Q does, so what's saved on the way out is (threads, plugin state,
+/// paired devices: `on_app_quit`). A second one while quitting stops it at
+/// once. With a window, macOS's own quitting covers this.
+fn quit_on_signals(cx: &mut App) {
+    use futures::StreamExt as _;
+    use signal_hook::consts::{SIGINT, SIGTERM};
+
+    let mut signals = match signal_hook::iterator::Signals::new([SIGTERM, SIGINT]) {
+        Ok(signals) => signals,
+        Err(err) => {
+            log!("[app] can't listen for SIGTERM: stopping it won't save first: {err}");
+            return;
+        }
+    };
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<i32>();
+    let spawned = std::thread::Builder::new().name("hal-signals".into()).spawn(move || {
+        let mut quitting = false;
+        for signal in signals.forever() {
+            if quitting {
+                log!("[app] signal {signal} again while quitting: stopping now");
+                std::process::exit(1);
+            }
+            quitting = true;
+            if tx.unbounded_send(signal).is_err() {
+                std::process::exit(1);
+            }
+        }
+    });
+    if let Err(err) = spawned {
+        log!("[app] can't listen for SIGTERM: stopping it won't save first: {err}");
+        return;
+    }
+    cx.spawn(async move |cx| {
+        if let Some(signal) = rx.next().await {
+            log!("[app] signal {signal}: quitting");
+            cx.update(|cx| {
+                // The quit handlers first: GPUI runs them from AppKit's
+                // terminate callback, which a headless Mac app never gets.
+                // Run here, they're gone when Linux's event loop ends.
+                cx.shutdown();
+                cx.quit();
+            });
+        }
+    })
+    .detach();
+}
+
+/// A project passed on the command line (`halicarnassus [--headless] [path]`).
 fn explicit_project() -> Option<PathBuf> {
-    let path = PathBuf::from(std::env::args().nth(1)?).canonicalize().ok()?;
+    let arg = std::env::args_os().skip(1).find(|arg| arg != HEADLESS_ARG)?;
+    let path = PathBuf::from(arg).canonicalize().ok()?;
     path.is_dir().then_some(path)
 }
 
@@ -264,12 +338,17 @@ fn refuse_if_data_folder_in_use() {
     std::process::exit(1);
 }
 
+/// Tell the user why the app can't start, in a dialog (its callers log it
+/// too). Headless, the log is all there is.
 #[cfg(target_os = "macos")]
 fn show_alert(title: &str, text: &str) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSAlert, NSApplication};
     use objc2_foundation::NSString;
 
+    if headless() {
+        return;
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };

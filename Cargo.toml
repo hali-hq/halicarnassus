@@ -64,6 +64,8 @@ unicode-width = "0.2"
 uuid = { version = "1", features = ["v4"] }
 # The local timezone offset for plugins (WASI clocks are UTC-only).
 libc = "0.2"
+# A headless server quits cleanly on SIGTERM and SIGINT (src/main.rs).
+signal-hook = "0.4"
 # The plugin runtime: every panel of the UI is a WebAssembly component.
 wasmtime = { version = "51", default-features = false, features = ["std", "anyhow", "runtime", "cranelift", "component-model", "parallel-compilation", "addr2line", "demangle", "backtrace"] }
 wasmtime-wasi = { version = "51", default-features = false, features = ["p2"] }

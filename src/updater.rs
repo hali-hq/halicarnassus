@@ -142,10 +142,14 @@ struct Updates {
 
 impl Global for Updates {}
 
-/// Whether this copy updates itself: a release build, not running from a
-/// source tree (or any copy, with the testing hook).
+/// Whether this copy updates itself: a macOS release build, not running
+/// from a source tree (or any copy, with the testing hook). Updates replace
+/// the `.app` bundle, so a Linux release is updated by unpacking a new one.
 pub fn supported() -> bool {
-    test_feed().is_some() || (!RELEASE_VERSION.is_empty() && !manager::running_from_source())
+    test_feed().is_some()
+        || (cfg!(target_os = "macos")
+            && !RELEASE_VERSION.is_empty()
+            && !manager::running_from_source())
 }
 
 fn test_feed() -> Option<String> {
@@ -576,6 +580,12 @@ pub fn phase_name(phase: Phase) -> &'static str {
 /// `hal update`'s report.
 pub fn describe(cx: &App) -> String {
     let status = status(cx);
+    if !status.supported && !cfg!(target_os = "macos") && !RELEASE_VERSION.is_empty() {
+        return format!(
+            "Halicarnassus {VERSION} doesn't update itself on this system: unpack a newer \
+             release from https://github.com/{REPO}/releases over it."
+        );
+    }
     if !status.supported {
         return format!(
             "Halicarnassus {VERSION} wasn't built for a release: it doesn't update itself \

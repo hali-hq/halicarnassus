@@ -2,7 +2,8 @@
 //! the `hal` command. Shared with `src/bin/hal/main.rs` (by `#[path]`), so it must
 //! stay free of dependencies.
 //!
-//! Each copy has its own data folder: `~/Library/Application Support/<APP_NAME>`.
+//! Each copy has its own data folder: `~/Library/Application Support/<APP_NAME>`
+//! on macOS, `$XDG_DATA_HOME/<APP_NAME>` (`~/.local/share/<APP_NAME>`) elsewhere.
 //! It can use the other copy's instead (Halicarnassium a release's, or the
 //! reverse), to carry on its threads: a small file beside the folders says
 //! so (`data_choice_path`), written by Settings → About. Two copies never
@@ -39,14 +40,28 @@ impl DataChoice {
     }
 }
 
-/// `~/Library/Application Support`, or `$HAL_SUPPORT_DIR` (a testing hook,
-/// for trying the switch without the real folders).
+/// `~/Library/Application Support` on macOS, `$XDG_DATA_HOME` (or
+/// `~/.local/share`) elsewhere; or `$HAL_SUPPORT_DIR` (a testing hook, for
+/// trying the switch without the real folders).
 fn support_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("HAL_SUPPORT_DIR") {
         return PathBuf::from(dir);
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join("Library/Application Support")
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        xdg_dir("XDG_DATA_HOME", &home, ".local/share")
+    }
+}
+
+/// `$<var>` when it's an absolute path (the XDG spec ignores relative ones),
+/// else `<home>/<fallback>`.
+pub fn xdg_dir(var: &str, home: &Path, fallback: &str) -> PathBuf {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| home.join(fallback))
 }
 
 /// The file that says this copy uses the other copy's folder:

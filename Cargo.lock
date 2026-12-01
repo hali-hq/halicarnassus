@@ -2983,6 +2983,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "signal-hook",
  "smol",
  "syntect",
  "tokio",

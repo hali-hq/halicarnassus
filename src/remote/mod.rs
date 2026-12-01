@@ -587,9 +587,31 @@ fn catalog_changed(cx: &mut App) {
     }
 }
 
+/// Who waits for what Settings shows to change: `hal remote pair` in a
+/// headless server's terminal, waiting for a phone to ask ([`changed`]).
+#[derive(Default)]
+struct Waiters(Vec<futures::channel::oneshot::Sender<()>>);
+
+impl Global for Waiters {}
+
+/// Resolves the next time what [`info`] says may have changed (or never, if
+/// the app goes first).
+pub fn changed(cx: &mut App) -> futures::channel::oneshot::Receiver<()> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    cx.default_global::<Waiters>().0.push(tx);
+    rx
+}
+
 /// Something Settings shows changed. Also keeps what a Welcome says about
 /// the paths ([`server::Paths`]) up to date.
 fn settings_changed(cx: &mut App) {
+    if let Some(waiters) = cx.try_global::<Waiters>()
+        && !waiters.0.is_empty()
+    {
+        for waiter in std::mem::take(&mut cx.global_mut::<Waiters>().0) {
+            let _ = waiter.send(());
+        }
+    }
     if let Some(remote) = cx.try_global::<Remote>() {
         let tailnet = tailnet_address(remote);
         let lan_port = remote.lan.as_ref().map(|lan| lan.port).or_else(test_port);

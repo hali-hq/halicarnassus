@@ -221,7 +221,7 @@ fn tool_decision(command: &[String], thread: Option<&str>, cx: &App) -> Option<D
     hal_rules::decide(&rules, command, &|name| registry::resolve_id(name, cx).ok())
 }
 
-const HELP: &str = "\
+pub(super) const HELP: &str = "\
 hal: drive the running Halicarnassus app.
 
   hal query [--format json|csv] <SQL>  run one read-only SELECT on saved conversation data (WITH is supported).
@@ -256,6 +256,15 @@ hal: drive the running Halicarnassus app.
   hal update install-mode <automatic|ask>  install a newer release by itself (restarting in
                                     place when the app is idle), or offer it first
   hal thread …                      start threads, message them, read them (`hal thread`)
+  hal remote                        remote access: on or off, how clients reach it (Tailscale,
+                                    local network), paired devices and any pairing under way
+  hal remote on|off                 let paired phones (and computers) connect, or stop
+  hal remote pair                   pair a phone: shows a QR code to scan, then asks you to
+                                    compare the digits the phone shows (a terminal only)
+  hal remote forget <device>        unpair a device (its id or name, as `hal remote` lists them)
+  hal project                       the projects: name, folder and how many threads
+  hal project add <folder>          open a folder as a project, so clients can start threads in it
+  hal project remove <folder|name>  close a project, archiving its threads
   hal call <plugin> <method> [args…]  run a plugin's own command (e.g. `hal call tasks help`)
   hal status [id]                   plugins: state, source, which build (when, git commit, worktree), errors
   hal panels                        layouts, panels, and the kinds of reference plugins show
@@ -417,6 +426,8 @@ async fn run(
             }
         }
         (Some("whoami"), _) => ok(crate::instance::describe(cx).await),
+        (Some("remote"), _) => super::cli_server::remote(&args[1..], thread.as_deref(), cx).await,
+        (Some("project"), _) => super::cli_server::project(&args[1..], cwd, cx).await,
         (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), progress, cx).await,
         (Some("call"), None | Some("-h" | "--help")) => {
             ok(usage(HELP, "hal call").unwrap_or_else(|| HELP.to_owned()))

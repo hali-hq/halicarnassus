@@ -499,7 +499,10 @@ fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Resu
         let shell = std::env::var("SHELL")
             .ok()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/bin/zsh".into());
+            // A Linux server may have no zsh (and a service no SHELL).
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" }.into()
+            });
         vec![shell, "-l".into()]
     } else {
         opts.command.clone()

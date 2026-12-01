@@ -175,10 +175,16 @@ pub fn set_disk(minutes: u32) -> Option<u64> {
     Some(until_ms)
 }
 
-/// `~/Library/Logs/<app name>` under `home`: the panic log, and the log when
-/// it's written to disk. Halicarnassus and Halicarnassium keep their own.
+/// `~/Library/Logs/<app name>` under `home` on macOS, `$XDG_STATE_HOME/<app
+/// name>` (`~/.local/state/<app name>`) elsewhere: the panic log, and the log
+/// when it's written to disk. Halicarnassus and Halicarnassium keep their own.
 pub fn logs_dir(home: &Path) -> PathBuf {
-    home.join("Library/Logs").join(crate::locations::APP_NAME)
+    let base = if cfg!(target_os = "macos") {
+        home.join("Library/Logs")
+    } else {
+        crate::locations::xdg_dir("XDG_STATE_HOME", home, ".local/state")
+    };
+    base.join(crate::locations::APP_NAME)
 }
 
 /// Where the log is written when that's on: `app.log` next to `panic.log`

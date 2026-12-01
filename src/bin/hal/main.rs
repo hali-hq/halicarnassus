@@ -2,9 +2,10 @@
 //! thread inside it (the `halicarnassus:ui-plugins` skill teaches it).
 //!
 //! It's a thin client: it sends its arguments to the app's socket and prints
-//! the reply. `hal help` lists the commands. One thing it does itself: when
-//! the app restarts in place while it's waiting on a thread (`thread wait`,
-//! `--wait`), it reconnects and waits again.
+//! the reply. `hal help` lists the commands. What it does itself: when the
+//! app restarts in place while it's waiting on a thread (`thread wait`,
+//! `--wait`), it reconnects and waits again; `hal log --follow` asks for new
+//! lines; and `hal remote pair` draws a QR code and asks about the digits.
 //!
 //! `hal mcp` serves the same commands as one MCP tool (see [`mcp`]), which
 //! providers can make available to a thread.
@@ -13,6 +14,7 @@ mod hal_tool_hook;
 #[path = "../../locations.rs"]
 mod locations;
 mod mcp;
+mod remote_pair;
 mod send_message_hook;
 
 use std::{
@@ -49,6 +51,9 @@ fn main() -> ExitCode {
     }
     if is_follow_log(&args) {
         return follow_log(&args);
+    }
+    if args == ["remote", "pair"] {
+        return remote_pair::run();
     }
     match ask(&args) {
         Ok((true, output)) => {

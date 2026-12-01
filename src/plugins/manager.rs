@@ -149,11 +149,18 @@ pub fn running_from_source() -> bool {
     dev_root().is_some()
 }
 
-/// Where the built-in plugins are: the source tree, else the app bundle.
+/// Where the built-in plugins are: the source tree, else what was installed
+/// with the app: the bundle's `Contents/Resources/plugins` on macOS,
+/// `share/halicarnassus/plugins` beside the release's `bin/` elsewhere.
 pub fn builtin_root() -> Option<PathBuf> {
     dev_root().map(Path::to_path_buf).or_else(|| {
         let exe = std::env::current_exe().ok()?;
-        let dir = exe.parent()?.parent()?.join("Resources/plugins");
+        let prefix = exe.parent()?.parent()?;
+        let dir = if cfg!(target_os = "macos") {
+            prefix.join("Resources/plugins")
+        } else {
+            prefix.join("share/halicarnassus/plugins")
+        };
         dir.exists().then_some(dir)
     })
 }

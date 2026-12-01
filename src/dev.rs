@@ -199,11 +199,13 @@ fn with_active(
     }
 }
 
-pub fn install(window: WindowHandle<Root>, cx: &mut App) {
-    if float() {
-        float_window(window, cx);
-    } else if background() {
-        background_window(window, cx);
+/// Act on the `HAL_*` test hooks. `window`: none when headless, where the
+/// hooks that need one say so in the log instead.
+pub fn install(window: Option<WindowHandle<Root>>, cx: &mut App) {
+    match window {
+        Some(window) if float() => float_window(window, cx),
+        Some(window) if background() => background_window(window, cx),
+        _ => {}
     }
     if let Ok(model) = std::env::var("HAL_MODEL") {
         with_active(cx, |t, cx| t.set_model(Some(model), cx));
@@ -320,14 +322,23 @@ enum Step {
     FramesTest,
 }
 
-fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
+/// A hook that needs a window, in a headless run: say so instead.
+fn no_window(hook: &str) {
+    log!("[dev] {hook} needs a window, and this run is headless");
+}
+
+fn run_step(step: Step, window: Option<WindowHandle<Root>>, cx: &mut AsyncApp) {
     match step {
-        Step::Screenshot(path) => screenshot(window, &path, cx),
+        Step::Screenshot(path) => match window {
+            Some(window) => screenshot(window, &path, cx),
+            None => no_window("HAL_SCREENSHOTS"),
+        },
         Step::Command(id) => cx.update(|cx| plugins::registry::run_command(&id, cx)),
         Step::Input(plugin, input, text) => {
             cx.update(|cx| plugins::inputs::set_text(&plugin, &input, &text, cx))
         }
         Step::Keys(spec) => {
+            let Some(window) = window else { return no_window("HAL_KEYS") };
             let any: gpui::AnyWindowHandle = window.into();
             let _ = any.update(cx, |_, window, cx| {
                 for keystroke in parse_keys(&spec) {
@@ -364,6 +375,7 @@ fn run_step(step: Step, window: WindowHandle<Root>, cx: &mut AsyncApp) {
         Step::Stall => std::thread::sleep(Duration::from_secs(10)),
         #[cfg(target_os = "macos")]
         Step::FramesTest => {
+            let Some(window) = window else { return no_window("HAL_FRAMES_TEST_AT") };
             let misses = std::env::var("HAL_FRAMES_TEST_MISSES")
                 .ok()
                 .and_then(|n| n.parse().ok())

@@ -1,0 +1,542 @@
+//! `hal remote …` and `hal project …`: running a headless server
+//! (`halicarnassus --headless`, T-m53m) from its terminal, where there's no
+//! Settings to turn remote access on, pair a phone or open a project.
+//!
+//! Letting phones in stays the user's call: the commands that do (`on`,
+//! `pair`, `forget`) work only on a headless instance (a windowed one has
+//! Settings for it), and not for one of the app's own threads using `hal`
+//! (`HAL_THREAD`). That keeps agents from doing it in passing; it isn't a
+//! wall against a shell running as the user, which can do what they can
+//! (their files, the data folder, this socket). `hal remote
+//! pair` itself runs in the `hal` client (`src/bin/hal/remote_pair.rs`),
+//! which drives `pair-offer`, `pair-wait` and `pair-answer` here: it shows
+//! the QR code, then asks the person at the terminal to compare the digits.
+
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use futures::future;
+use gpui::{App, AppContext as _, AsyncApp};
+
+use super::cli::{Reply, fail, ok};
+use crate::{
+    app_state,
+    remote::{self, Action, Info, PairingInfo},
+};
+
+/// How long `pair-answer … allow` waits for the phone to finish pairing.
+const PAIRING_FINISH: Duration = Duration::from_secs(30);
+/// How long after its code was used a phone's request to pair may take to
+/// come (it says its name and digits once its opening is through): more
+/// than the phone's own limit for that, 15 s.
+const REQUEST_AFTER_USE: Duration = Duration::from_secs(30);
+
+/// `hal remote …`. `caller`: the app thread that ran `hal`, if any.
+pub async fn remote(args: &[String], caller: Option<&str>, cx: &mut AsyncApp) -> Reply {
+    let arg = |i: usize| args.get(i).map(String::as_str);
+    let sub = arg(0).unwrap_or("status");
+    let allowed = may_let_in(crate::headless(), caller);
+    if sub != "status"
+        && let Err(err) = allowed
+    {
+        return fail(err);
+    }
+    match (sub, arg(1), arg(2)) {
+        ("status", None, _) => ok(cx.update(|cx| {
+            let mut info = remote::info(cx);
+            // Who's asking is for whoever may answer, as in Settings.
+            if allowed.is_err() {
+                info.pairing = remote::redact(info.pairing);
+            }
+            describe(&info)
+        })),
+        ("on" | "off", None, _) => {
+            let on = sub == "on";
+            cx.update(|cx| remote::act(Action::Enable(on), cx));
+            ok(if on {
+                "Remote access is on. `hal remote` says how clients reach it; `hal remote pair` \
+                 pairs one."
+            } else {
+                "Remote access is off."
+            })
+        }
+        ("forget", Some(device), None) => cx.update(|cx| forget(device, cx)),
+        ("pair", None, _) => fail(
+            "`hal remote pair` asks you to compare digits: run it in a terminal on this \
+             computer.",
+        ),
+        ("pair-offer", None, _) => cx.update(offer),
+        ("pair-wait", None, _) => wait_for_phone(cx).await,
+        ("pair-answer", Some(id), Some(answer @ ("allow" | "deny"))) => {
+            answer_phone(id, answer == "allow", cx).await
+        }
+        _ => fail(format!(
+            "Usage:\n{}",
+            super::cli::usage(super::cli::HELP, "hal remote").unwrap_or_default()
+        )),
+    }
+}
+
+/// Whether `hal` may change who gets in here: on a `headless` instance, not
+/// for one of the app's threads (`caller`).
+fn may_let_in(headless: bool, caller: Option<&str>) -> Result<(), String> {
+    if !headless {
+        return Err("Letting phones in is done in Settings → Mobile while the app has a window. \
+                    `hal remote` does it for a headless server (`halicarnassus --headless`)."
+            .into());
+    }
+    if caller.is_some() {
+        return Err(
+            "Only a person at this computer's terminal can let phones in, not a thread.".into()
+        );
+    }
+    Ok(())
+}
+
+/// What `hal remote` prints.
+fn describe(info: &Info) -> String {
+    let mut lines = vec![format!("remote access: {}", if info.enabled { "on" } else { "off" })];
+    let ts = &info.tailscale;
+    lines.push(match (&ts.address, ts.ready) {
+        (Some(address), true) => format!("tailscale: ready at {address}"),
+        _ if ts.busy => "tailscale: setting up".to_owned(),
+        _ => format!("tailscale: not ready{}", note(ts.note.as_deref())),
+    });
+    let lan = &info.lan;
+    lines.push(match (&lan.address, lan.on, lan.ready) {
+        (_, false, _) => "local network: off".to_owned(),
+        (Some(address), true, true) => format!("local network: ready at {address}"),
+        _ => format!("local network: not ready{}", note(lan.error.as_deref())),
+    });
+    if let Some(error) = &info.error {
+        lines.push(format!("error: {error}"));
+    }
+    let now = crate::store::now_unix();
+    if info.devices.is_empty() {
+        lines.push("paired devices: none (`hal remote pair` pairs one)".to_owned());
+    } else {
+        lines.push("paired devices:".to_owned());
+        lines.extend(info.devices.iter().map(|d| {
+            let seen = match d.last_seen {
+                _ if d.connected => "connected now".to_owned(),
+                Some(at) => format!("last seen {} ago", span(now.saturating_sub(at))),
+                None => "never connected".to_owned(),
+            };
+            format!("  {}  {}  {seen}", d.name, d.id)
+        }));
+    }
+    match &info.pairing {
+        PairingInfo::Offered(o) => lines.push(format!(
+            "pairing: a code is on offer for {}",
+            span(o.expires_at.saturating_sub(now))
+        )),
+        PairingInfo::Asking { name, .. } => lines.push(format!("pairing: “{name}” is asking")),
+        PairingInfo::AskingHidden => lines.push("pairing: a phone is asking".to_owned()),
+        PairingInfo::None | PairingInfo::Used => {}
+    }
+    lines.join("\n")
+}
+
+fn note(note: Option<&str>) -> String {
+    note.map(|n| format!(" ({n})")).unwrap_or_default()
+}
+
+/// `secs` as "12 s", "5 min", "3 h" or "2 days".
+fn span(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 => format!("{} min", secs / 60),
+        3600..86_400 => format!("{} h", secs / 3600),
+        86_400..172_800 => "1 day".to_owned(),
+        _ => format!("{} days", secs / 86_400),
+    }
+}
+
+fn forget(device: &str, cx: &mut App) -> Reply {
+    let info = remote::info(cx);
+    let found: Vec<_> =
+        info.devices.iter().filter(|d| d.id == device || d.name == device).collect();
+    let found = match found[..] {
+        [] => return fail(format!("No paired device “{device}”. `hal remote` lists them.")),
+        [one] => one,
+        _ => {
+            let ids: Vec<&str> = found.iter().map(|d| d.id.as_str()).collect();
+            return fail(format!(
+                "{} devices are called “{device}”: name one by its id ({}).",
+                found.len(),
+                ids.join(", ")
+            ));
+        }
+    };
+    let (id, name) = (found.id.clone(), found.name.clone());
+    if let Err(err) = remote::revoke_device(&id) {
+        return fail(err);
+    }
+    remote::act(Action::Revoke(id), cx);
+    ok(format!("Forgot “{name}”: it has to pair again to connect."))
+}
+
+/// Put a new code on offer: `link\t…`, `expires\t<unix secs>`, then the QR
+/// code a row per line (`qr\t…`, `#` dark), for the client to draw.
+fn offer(cx: &mut App) -> Reply {
+    if let Err(err) = remote::pair(cx) {
+        return fail(err);
+    }
+    remote::act(Action::CodeChanged { offered: true }, cx);
+    let PairingInfo::Offered(offer) = remote::info(cx).pairing else {
+        return fail("The code went before it could be shown: try again.");
+    };
+    let (Some(link), Some(qr)) = (offer.link, offer.qr) else {
+        return fail("The code went before it could be shown: try again.");
+    };
+    let head = [format!("link\t{link}"), format!("expires\t{}", offer.expires_at)];
+    let rows = qr.into_iter().map(|row| format!("qr\t{row}"));
+    ok(head.into_iter().chain(rows).collect::<Vec<_>>().join("\n"))
+}
+
+/// Where waiting for a phone to pair stands.
+#[derive(Debug, PartialEq)]
+enum Wait {
+    /// What `pair-wait` answers.
+    Done(String),
+    /// Look again after this long, or sooner if something changes.
+    For(Duration),
+}
+
+/// What waiting for a phone has seen so far.
+#[derive(Default)]
+struct Waiting {
+    /// When the code on offer runs out (unix seconds), once seen.
+    until: Option<u64>,
+    /// Since when no code reads as on offer and no phone as asking.
+    gone_since: Option<Instant>,
+}
+
+/// One look at the pairing while waiting for a phone to use its code
+/// (`now_unix`, `now`: the time, both ways).
+fn wait_step(
+    pairing: PairingInfo,
+    enabled: bool,
+    seen: &mut Waiting,
+    now_unix: u64,
+    now: Instant,
+) -> Wait {
+    let mut grace = None;
+    match pairing {
+        PairingInfo::Asking { id, name, code } => {
+            return Wait::Done(format!("asking\t{id}\t{name}\t{code}"));
+        }
+        _ if !enabled => return Wait::Done("ended".into()),
+        PairingInfo::Offered(offer) => {
+            seen.until = Some(offer.expires_at);
+            seen.gone_since = None;
+        }
+        // A phone's opening takes the code a moment before its request to
+        // pair comes in; it may also have gone, or been turned away.
+        PairingInfo::Used | PairingInfo::None | PairingInfo::AskingHidden => {
+            if seen.until.is_none() {
+                return Wait::Done("ended".into());
+            }
+            let since = *seen.gone_since.get_or_insert(now);
+            let left = REQUEST_AFTER_USE.saturating_sub(now.saturating_duration_since(since));
+            if left.is_zero() {
+                return Wait::Done("ended".into());
+            }
+            // Taken, its expiry no longer counts: a phone that scanned it
+            // in its last seconds still gets its answer.
+            if matches!(pairing, PairingInfo::Used) {
+                return Wait::For(left);
+            }
+            grace = Some(left);
+        }
+    }
+    // The server's own deadline: at most the code's lifetime away.
+    let until = seen.until.unwrap_or(now_unix);
+    let mut wait = Duration::from_secs(until.saturating_sub(now_unix));
+    if let Some(grace) = grace {
+        wait = wait.min(grace);
+    }
+    if wait.is_zero() { Wait::Done("expired".into()) } else { Wait::For(wait) }
+}
+
+/// Wait for a phone to use the code on offer: `asking\t<id>\t<name>\t<digits>`
+/// once one asks, else `expired`, or `ended` (none on offer, used up, or
+/// remote access went off).
+async fn wait_for_phone(cx: &mut AsyncApp) -> Reply {
+    let mut seen = Waiting::default();
+    loop {
+        let (info, changed) = cx.update(|cx| (remote::info(cx), remote::changed(cx)));
+        let step = wait_step(
+            info.pairing,
+            info.enabled,
+            &mut seen,
+            crate::store::now_unix(),
+            Instant::now(),
+        );
+        let wait = match step {
+            Wait::Done(answer) => return ok(answer),
+            Wait::For(wait) => wait,
+        };
+        // Woken by any change Settings would show; the timer covers the
+        // code running out (or the phone not asking), which may change
+        // nothing else.
+        let timer = cx.background_executor().timer(wait);
+        future::select(changed, Box::pin(timer)).await;
+    }
+}
+
+/// Answer the phone asking (`id`, from `pair-wait`). Allowed, wait for it to
+/// finish pairing, and say whether it did.
+async fn answer_phone(id: &str, allow: bool, cx: &mut AsyncApp) -> Reply {
+    let (before, error_before) = cx.update(|cx| {
+        let info = remote::info(cx);
+        (info.devices.into_iter().map(|d| d.id).collect::<Vec<_>>(), info.error)
+    });
+    let answered = cx.update(|cx| {
+        remote::can_answer_pairing(cx, id)?;
+        remote::act(Action::AnswerPairing { request: id.to_owned(), allow }, cx);
+        Ok::<_, String>(())
+    });
+    if let Err(err) = answered {
+        return fail(err);
+    }
+    if !allow {
+        return ok("Denied: that phone isn't paired.");
+    }
+    let deadline = std::time::Instant::now() + PAIRING_FINISH;
+    loop {
+        let (info, changed) = cx.update(|cx| (remote::info(cx), remote::changed(cx)));
+        if let Some(new) = info.devices.iter().find(|d| !before.contains(&d.id)) {
+            return ok(format!("Paired “{}”.", new.name));
+        }
+        // A new error, not one from before (a save that failed earlier).
+        if let Some(error) = info.error.filter(|e| error_before.as_ref() != Some(e)) {
+            return fail(error);
+        }
+        if matches!(info.pairing, PairingInfo::Used) {
+            return fail("The phone left before it finished pairing: pair it again.");
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return fail("The phone didn't finish pairing: `hal remote` says whether it did.");
+        }
+        let timer = cx.background_executor().timer(left);
+        future::select(changed, Box::pin(timer)).await;
+    }
+}
+
+/// `hal project …`, with relative folders taken from `cwd`.
+pub async fn project(args: &[String], cwd: &Path, cx: &mut AsyncApp) -> Reply {
+    let arg = |i: usize| args.get(i).map(String::as_str);
+    match (arg(0), arg(1), arg(2)) {
+        (None | Some("list"), None, _) => ok(cx.update(list_projects)),
+        (Some("add"), Some(folder), None) => {
+            let path = cwd.join(folder);
+            // Resolved off the main thread. `AppState::add_project` itself
+            // looks for a worktree's main checkout, as opening a folder does.
+            let resolved = cx
+                .background_spawn(async move {
+                    let path =
+                        path.canonicalize().map_err(|err| format!("{}: {err}", path.display()))?;
+                    if path.is_dir() {
+                        Ok(path)
+                    } else {
+                        Err(format!("{} isn't a folder.", path.display()))
+                    }
+                })
+                .await;
+            match resolved {
+                Ok(path) => cx.update(|cx| add_project(&path, cx)),
+                Err(err) => fail(err),
+            }
+        }
+        (Some("remove"), Some(which), None) => {
+            let given = cwd.join(which);
+            cx.update(|cx| remove_project(which, &given, cx))
+        }
+        _ => fail(format!(
+            "Usage:\n{}",
+            super::cli::usage(super::cli::HELP, "hal project").unwrap_or_default()
+        )),
+    }
+}
+
+fn list_projects(cx: &mut App) -> String {
+    let state = app_state::get(cx).read(cx);
+    if state.projects.is_empty() {
+        return "No projects yet: `hal project add <folder>` opens one.".into();
+    }
+    state
+        .projects
+        .iter()
+        .map(|p| {
+            let n = p.threads.len();
+            format!("{}  {}  {n} thread{}", p.name, p.path.display(), if n == 1 { "" } else { "s" })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn add_project(path: &Path, cx: &mut App) -> Reply {
+    let state = app_state::get(cx);
+    let shown = path.display().to_string();
+    let known = state.read(cx).projects.iter().any(|p| p.path == path);
+    if known {
+        return ok(format!("{shown} is a project already."));
+    }
+    state.update(cx, |s, cx| s.add_project(path.to_path_buf(), cx));
+    if state.read(cx).projects.iter().any(|p| p.path == path) {
+        ok(format!("Opened {shown} as a project."))
+    } else {
+        ok(format!("Opened {shown}, in its repository's project (`hal project` lists it)."))
+    }
+}
+
+/// Close the project named `which` (its folder name) or at `given` (its
+/// folder, resolved against the caller's).
+fn remove_project(which: &str, given: &Path, cx: &mut App) -> Reply {
+    let state = app_state::get(cx);
+    let found: Vec<PathBuf> = state
+        .read(cx)
+        .projects
+        .iter()
+        .filter(|p| p.path == given || p.name.as_ref() == which)
+        .map(|p| p.path.clone())
+        .collect();
+    let path = match &found[..] {
+        [] => return fail(format!("No project “{which}”. `hal project` lists them.")),
+        [one] => one.clone(),
+        _ => {
+            let paths: Vec<String> = found.iter().map(|p| p.display().to_string()).collect();
+            return fail(format!(
+                "{} projects are called “{which}”: name one by its folder ({}).",
+                found.len(),
+                paths.join(", ")
+            ));
+        }
+    };
+    match state.update(cx, |s, cx| s.remove_project(&path, cx)) {
+        Ok(()) => ok(format!("Closed {}; its threads are archived.", path.display())),
+        Err(err) => fail(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_picks_a_unit() {
+        assert_eq!(span(5), "5 s");
+        assert_eq!(span(125), "2 min");
+        assert_eq!(span(7200), "2 h");
+        assert_eq!(span(86_400), "1 day");
+        assert_eq!(span(3 * 86_400), "3 days");
+    }
+
+    #[test]
+    fn letting_in_takes_a_headless_instance_and_no_thread() {
+        assert!(may_let_in(true, None).is_ok());
+        assert!(may_let_in(true, Some("t1")).is_err());
+        assert!(may_let_in(false, None).is_err());
+    }
+
+    fn offered(expires_at: u64) -> PairingInfo {
+        PairingInfo::Offered(remote::Offer { link: None, qr: None, expires_at })
+    }
+
+    const T: u64 = 1_000_000;
+
+    #[test]
+    fn waits_until_the_servers_deadline() {
+        let (mut seen, now) = (Waiting::default(), Instant::now());
+        assert_eq!(
+            wait_step(offered(T + 600), true, &mut seen, T, now),
+            Wait::For(Duration::from_secs(600))
+        );
+        assert_eq!(
+            wait_step(offered(T + 600), true, &mut seen, T + 600, now),
+            Wait::Done("expired".into())
+        );
+    }
+
+    #[test]
+    fn a_phone_asking_ends_the_wait() {
+        let mut seen = Waiting::default();
+        let asking =
+            PairingInfo::Asking { id: "a".into(), name: "Pixel".into(), code: "123 456".into() };
+        assert_eq!(
+            wait_step(asking, true, &mut seen, T, Instant::now()),
+            Wait::Done("asking\ta\tPixel\t123 456".into())
+        );
+    }
+
+    #[test]
+    fn a_used_code_waits_a_while_for_the_request() {
+        let (mut seen, now) = (Waiting::default(), Instant::now());
+        wait_step(offered(T + 600), true, &mut seen, T, now);
+        // Taken: the request is on its way.
+        assert_eq!(
+            wait_step(PairingInfo::Used, true, &mut seen, T, now),
+            Wait::For(REQUEST_AFTER_USE)
+        );
+        let later = now + Duration::from_secs(10);
+        assert_eq!(
+            wait_step(PairingInfo::None, true, &mut seen, T + 10, later),
+            Wait::For(REQUEST_AFTER_USE - Duration::from_secs(10))
+        );
+        // It never came.
+        let too_late = now + REQUEST_AFTER_USE;
+        assert_eq!(
+            wait_step(PairingInfo::Used, true, &mut seen, T + 30, too_late),
+            Wait::Done("ended".into())
+        );
+    }
+
+    #[test]
+    fn a_code_used_as_it_runs_out_still_waits_for_the_request() {
+        let (mut seen, now) = (Waiting::default(), Instant::now());
+        wait_step(offered(T + 2), true, &mut seen, T, now);
+        let later = now + Duration::from_secs(3);
+        assert_eq!(
+            wait_step(PairingInfo::Used, true, &mut seen, T + 3, later),
+            Wait::For(REQUEST_AFTER_USE)
+        );
+        // Not taken, it has run out.
+        assert_eq!(
+            wait_step(
+                PairingInfo::None,
+                true,
+                &mut Waiting { until: Some(T + 2), gone_since: None },
+                T + 3,
+                later
+            ),
+            Wait::Done("expired".into())
+        );
+    }
+
+    #[test]
+    fn nothing_on_offer_or_remote_access_off_ends_it() {
+        let now = Instant::now();
+        assert_eq!(
+            wait_step(PairingInfo::None, true, &mut Waiting::default(), T, now),
+            Wait::Done("ended".into())
+        );
+        assert_eq!(
+            wait_step(offered(T + 600), false, &mut Waiting::default(), T, now),
+            Wait::Done("ended".into())
+        );
+    }
+
+    #[test]
+    fn help_covers_every_command() {
+        for command in ["hal remote", "hal remote pair", "hal project add", "hal project remove"] {
+            assert!(
+                super::super::cli::usage(super::super::cli::HELP, command).is_some(),
+                "{command}"
+            );
+        }
+    }
+}

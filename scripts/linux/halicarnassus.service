@@ -1,0 +1,21 @@
+# Halicarnassus as a headless server, run as your own user (docs/linux-server.md):
+#   mkdir -p ~/.config/systemd/user
+#   cp ~/.local/opt/halicarnassus/share/halicarnassus/halicarnassus.service ~/.config/systemd/user/
+#   systemctl --user enable --now halicarnassus
+#   sudo loginctl enable-linger "$USER"   # keep it running while you're logged out
+[Unit]
+Description=Halicarnassus (headless server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Where the release was unpacked; change it if you put it elsewhere.
+ExecStart=%h/.local/opt/halicarnassus/bin/halicarnassus --headless
+# The app takes PATH (where agents and their tools are) from a login shell of
+# $SHELL, which a service doesn't set: name yours.
+Environment=SHELL=/bin/bash
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

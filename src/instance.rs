@@ -70,7 +70,10 @@ fn build() -> String {
 pub async fn describe(cx: &mut AsyncApp) -> String {
     let host = match source_repo() {
         Some(repo) => cx.background_spawn(async move { host_status(&repo) }).await,
-        None => "not built from a source tree here (an app update replaces it)".to_owned(),
+        None if cfg!(target_os = "macos") => {
+            "not built from a source tree here (an app update replaces it)".to_owned()
+        }
+        None => "not built from a source tree here (a newer release replaces it)".to_owned(),
     };
     let app = app_path();
     let plugins =
