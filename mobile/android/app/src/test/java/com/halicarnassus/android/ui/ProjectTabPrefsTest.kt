@@ -111,7 +111,7 @@ class ProjectTabPrefsTest {
     }
 
     @Test
-    fun foldedThreadsPersistPerMacAndAreCleanedUpWhenUnpaired() {
+    fun expandedThreadsPersistPerMacAndAreCleanedUpWhenUnpaired() {
         fun t(id: String, parent: String? = null) = ThreadInfo(
             id = id, title = id, project = "/p", cwd = "/p", branch = null, running = false,
             needsInput = false, pendingQuestion = false, bgAgents = 0, bgCommands = 0,
@@ -122,21 +122,22 @@ class ProjectTabPrefsTest {
         val threads = listOf(t("a"), t("a1", parent = "a"), t("b")).associateBy { it.id }
         val backing = mutableMapOf<String, String>()
         val first = prefs(backing)
-        first.setThreadFolded("mac-1", "a", fold = true, threads = threads)
-        first.setThreadFolded("mac-2", "b", fold = true, threads = threads)
+        first.setThreadExpanded("mac-1", "a1", expand = true, threads = threads)
+        first.setThreadExpanded("mac-2", "b", expand = true, threads = threads)
 
         val again = prefs(backing)
-        assertEquals(setOf("a"), again.foldedThreads(again.values.value, "mac-1"))
-        assertEquals(setOf("b"), again.foldedThreads(again.values.value, "mac-2"))
+        assertEquals(setOf("a", "a1"), again.expandedThreads(again.values.value, "mac-1"))
+        assertEquals(setOf("b"), again.expandedThreads(again.values.value, "mac-2"))
 
-        // Unfolding a1 also unfolds its ancestor a, and removes the empty key.
-        again.setThreadFolded("mac-1", "a1", fold = false, threads = threads)
-        assertEquals(emptySet<String>(), again.foldedThreads(again.values.value, "mac-1"))
+        // Collapsing a and a1 removes the empty key.
+        again.setThreadExpanded("mac-1", "a", expand = false, threads = threads)
+        again.setThreadExpanded("mac-1", "a1", expand = false, threads = threads)
+        assertEquals(emptySet<String>(), again.expandedThreads(again.values.value, "mac-1"))
         assertFalse(backing.keys.any { "mac-1" in it })
 
-        // Unpairing mac-2 drops its folded threads too.
+        // Unpairing mac-2 drops its expanded threads too.
         again.retainHosts(setOf("mac-1"))
-        assertEquals(emptySet<String>(), again.foldedThreads(again.values.value, "mac-2"))
+        assertEquals(emptySet<String>(), again.expandedThreads(again.values.value, "mac-2"))
         assertTrue(backing.isEmpty())
     }
 }

@@ -73,15 +73,16 @@ fun threadMatches(thread: ThreadInfo, query: String): Boolean {
 }
 
 /**
- * [rows] (from [threadRows]) without what's nested under the [folded] threads,
- * except for threads where [keep] holds and the ancestors they're under.
+ * [rows] (from [threadRows]) with subtrees collapsed by default unless their
+ * parent's id is in [expanded], except for threads where [keep] holds and the
+ * ancestors they're under.
  *
  * Each returned row records how many [ThreadRow.subthreads] sit under it and
  * how many of them are [ThreadRow.hidden] by its own fold or one above it.
  */
 fun foldThreadRows(
     rows: List<ThreadRow>,
-    folded: Set<String>,
+    expanded: Set<String>,
     keep: (ThreadInfo) -> Boolean,
 ): List<ThreadRow> {
     val n = rows.size
@@ -105,7 +106,7 @@ fun foldThreadRows(
     // The fold that hid each row: always an ancestor of it.
     val hiddenBy = IntArray(n) { Int.MAX_VALUE }
     for (i in 0 until n) {
-        if (show[i] && rows[i].thread.id in folded) {
+        if (show[i] && rows[i].thread.id !in expanded) {
             for (k in i + 1 until ends[i]) {
                 val shown = kept[ends[k]] > kept[k]
                 if (!shown && show[k]) {
@@ -129,37 +130,39 @@ fun foldThreadRows(
 }
 
 /**
- * Fold [id]'s subthreads away, or bring them back: unfolding it also unfolds
- * any ancestors it's under, since their folds hide its subthreads as well.
- * Drops ids that are no longer in [threads].
+ * Expand [id]'s subthreads, or collapse them again: expanding it also expands
+ * any ancestors it's under, since a collapsed ancestor hides its subthreads as
+ * well. Drops ids that are no longer in [threads] when [threads] is loaded.
  */
-fun updateFoldedThreads(
-    folded: Set<String>,
+fun updateExpandedThreads(
+    expanded: Set<String>,
     id: String,
-    fold: Boolean,
+    expand: Boolean,
     threads: Map<String, ThreadInfo>,
 ): Set<String> {
-    val next = folded.toMutableSet()
-    if (fold) {
-        next.add(id)
-    } else {
+    val next = expanded.toMutableSet()
+    if (expand) {
         var at: String? = id
         // Guard against parent cycles.
         repeat(threads.size + 1) {
             val cur = at ?: return@repeat
-            next.remove(cur)
+            next.add(cur)
             at = threads[cur]?.parent
         }
+    } else {
+        next.remove(id)
     }
-    next.retainAll(threads.keys)
+    if (threads.isNotEmpty()) {
+        next.retainAll(threads.keys)
+    }
     return next
 }
 
 /**
  * The Project Hub's thread list: the Mac's order with children indented
- * under parents (and [folded] subtrees collapsed, keeping active/busy threads
- * visible) when nothing narrows or reorders it, else a flat list of the
- * threads matching [query] (and only active ones with [activeOnly]) in
+ * under parents (collapsed by default unless in [expanded], keeping busy
+ * threads visible) when nothing narrows or reorders it, else a flat list of
+ * the threads matching [query] (and only active ones with [activeOnly]) in
  * [sort]'s order.
  */
 fun hubThreadRows(
@@ -168,13 +171,12 @@ fun hubThreadRows(
     query: String,
     sort: ThreadSort,
     activeOnly: Boolean,
-    folded: Set<String> = emptySet(),
-    activeThreadId: String? = null,
+    expanded: Set<String> = emptySet(),
 ): List<ThreadRow> {
     val tree = threadRows(project, all)
     if (query.isBlank() && !activeOnly && sort == ThreadSort.RECENT) {
-        return foldThreadRows(tree, folded) { t ->
-            t.id == activeThreadId || t.needsInput || t.running
+        return foldThreadRows(tree, expanded) { t ->
+            t.needsInput || t.running
         }
     }
     val flat = tree.map { it.thread }

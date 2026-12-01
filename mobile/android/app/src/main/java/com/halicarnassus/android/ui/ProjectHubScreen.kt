@@ -203,7 +203,7 @@ fun ProjectHubScreen(
         onTabPicked(tab)
     }
     val sort = tabPrefs.sort(prefValues)
-    val foldedThreads = remember(prefValues, machine.hostId) { tabPrefs.foldedThreads(prefValues, machine.hostId) }
+    val expandedThreads = remember(prefValues, machine.hostId) { tabPrefs.expandedThreads(prefValues, machine.hostId) }
 
     var showMore by rememberSaveable { mutableStateOf(false) }
     var showCustomize by rememberSaveable { mutableStateOf(false) }
@@ -298,9 +298,9 @@ fun ProjectHubScreen(
                                 project = projectInfo,
                                 threads = threads,
                                 sort = sort,
-                                foldedThreads = foldedThreads,
-                                onToggleFold = { id, fold ->
-                                    tabPrefs.setThreadFolded(machine.hostId, id, fold, threads)
+                                expandedThreads = expandedThreads,
+                                onToggleExpand = { id, expand ->
+                                    tabPrefs.setThreadExpanded(machine.hostId, id, expand, threads)
                                 },
                                 listState = listState,
                                 bottomRoom = if (barVisible) ThreadsBottomRoomWithBar else ThreadsBottomRoom,
@@ -562,8 +562,8 @@ private fun ThreadsTab(
     project: ProjectInfo,
     threads: Map<String, ThreadInfo>,
     sort: ThreadSort,
-    foldedThreads: Set<String>,
-    onToggleFold: (String, Boolean) -> Unit,
+    expandedThreads: Set<String>,
+    onToggleExpand: (String, Boolean) -> Unit,
     listState: LazyListState,
     bottomRoom: Dp,
     onOpenSort: () -> Unit,
@@ -582,8 +582,8 @@ private fun ThreadsTab(
     val activeCount = remember(all) { all.count { isActiveThread(it.thread) } }
     // Nothing left to filter to: show everything again.
     LaunchedEffect(all, activeCount) { if (all.isNotEmpty() && activeCount == 0) activeOnly = false }
-    val rows = remember(project, threads, query, sort, activeOnly, foldedThreads, activeThreadId) {
-        hubThreadRows(project, threads, query, sort, activeOnly, foldedThreads, activeThreadId)
+    val rows = remember(project, threads, query, sort, activeOnly, expandedThreads) {
+        hubThreadRows(project, threads, query, sort, activeOnly, expandedThreads)
     }
     val drafts = remember(newThreadDrafts, query, activeOnly) { hubDraftRows(newThreadDrafts, query, activeOnly) }
     // Under the navigation bar, or the keyboard while searching, whichever is taller.
@@ -640,7 +640,7 @@ private fun ThreadsTab(
                 row = row,
                 draft = threadDrafts[row.thread.id],
                 selected = row.thread.id == activeThreadId,
-                onToggleFold = { onToggleFold(row.thread.id, !row.isFolded) },
+                onToggleFold = { onToggleExpand(row.thread.id, row.isFolded) },
             ) { onOpenThread(row.thread.id) }
             HorizontalDivider(color = colors.border)
         }

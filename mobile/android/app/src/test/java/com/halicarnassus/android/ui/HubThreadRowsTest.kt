@@ -40,17 +40,26 @@ class HubThreadRowsTest {
     private val p = project("/p", "a", "b", "d", "e")
 
     @Test
-    fun theDefaultViewOrdersByRecentSubtreeActivityWithChildrenIndented() {
-        val rows = hubThreadRows(p, all, "", ThreadSort.RECENT, activeOnly = false)
+    fun theDefaultViewOrdersByRecentSubtreeActivityWithChildrenCollapsedByDefault() {
+        // Default: subthreads are collapsed under their parent.
+        val collapsed = hubThreadRows(p, all, "", ThreadSort.RECENT, activeOnly = false)
+        assertEquals(listOf("a", "b", "d", "e"), collapsed.map { it.thread.id })
+        assertEquals(1, collapsed[1].hidden)
+
+        // Expanded: children appear indented under their parent.
+        val rows = hubThreadRows(p, all, "", ThreadSort.RECENT, activeOnly = false, expanded = setOf("b"))
         assertEquals(listOf("a", "b", "c", "d", "e"), rows.map { it.thread.id })
         assertEquals(listOf(0, 0, 1, 0, 0), rows.map { it.depth })
 
-        // New activity in a later thread or a subthread lifts it (and its parent) to the top.
+        // New activity in a later thread or a subthread lifts it (and its parent) to the top, even when collapsed.
         val updated = all + mapOf(
             "d" to all.getValue("d").copy(updatedAt = 60),
             "c" to all.getValue("c").copy(updatedAt = 70),
         )
-        val reordered = hubThreadRows(p, updated, "", ThreadSort.RECENT, activeOnly = false)
+        val reorderedCollapsed = hubThreadRows(p, updated, "", ThreadSort.RECENT, activeOnly = false)
+        assertEquals(listOf("b", "d", "a", "e"), reorderedCollapsed.map { it.thread.id })
+
+        val reordered = hubThreadRows(p, updated, "", ThreadSort.RECENT, activeOnly = false, expanded = setOf("b"))
         assertEquals(listOf("b", "c", "d", "a", "e"), reordered.map { it.thread.id })
         assertEquals(listOf(0, 1, 0, 0, 0), reordered.map { it.depth })
     }
@@ -101,7 +110,7 @@ class HubThreadRowsTest {
     }
 
     @Test
-    fun foldedThreadsHideTheirSubthreadsButBusyAndActiveOnes() {
+    fun subthreadsDefaultToCollapsedExceptBusyOnesAndExpandSelectively() {
         val treeThreads = listOf(
             thread("a", "Parent A", 80),
             thread("a1", "Child A1", 70, parent = "a"),
@@ -114,83 +123,70 @@ class HubThreadRowsTest {
         val proj = project("/p", "a", "b")
         fun summary(rows: List<ThreadRow>) = rows.map { Triple(it.thread.id, it.subthreads, it.hidden) }
 
-        // Nothing folded: every row appears, each knowing how many subthreads sit under it.
-        val expanded = hubThreadRows(proj, treeThreads, "", ThreadSort.RECENT, activeOnly = false)
-        assertEquals(Triple("a", 4, 0), summary(expanded)[0])
-        assertEquals(Triple("a2", 2, 0), summary(expanded)[2])
-        assertFalse(expanded[0].isFolded)
+        // Default (nothing expanded): whole subtrees are collapsed and counted.
+        val defaultCollapsed = hubThreadRows(proj, treeThreads, "", ThreadSort.RECENT, activeOnly = false)
+        assertEquals(listOf(Triple("a", 4, 4), Triple("b", 1, 1)), summary(defaultCollapsed))
+        assertTrue(defaultCollapsed[0].isFolded)
 
-        // Folded: whole subtrees hide and are counted.
-        val foldedBoth = hubThreadRows(
+        // Expanding a shows its direct children while keeping nested a2 collapsed.
+        val expandedA = hubThreadRows(
             proj,
             treeThreads,
             "",
             ThreadSort.RECENT,
             activeOnly = false,
-            folded = setOf("a", "b"),
+            expanded = setOf("a"),
         )
-        assertEquals(listOf(Triple("a", 4, 4), Triple("b", 1, 1)), summary(foldedBoth))
-        assertTrue(foldedBoth[0].isFolded)
+        assertEquals(
+            listOf(
+                Triple("a", 4, 0),
+                Triple("a1", 0, 0),
+                Triple("a2", 2, 2),
+                Triple("b", 1, 1),
+            ),
+            summary(expandedA),
+        )
+        assertFalse(expandedA[0].isFolded)
+        assertTrue(expandedA[2].isFolded)
 
-        // Folded further down: only that thread reports hidden subthreads, not its parent.
-        val foldedNested = hubThreadRows(
+        // Expanding a, a2, and b shows every row with zero hidden.
+        val expandedAll = hubThreadRows(
             proj,
             treeThreads,
             "",
             ThreadSort.RECENT,
             activeOnly = false,
-            folded = setOf("a2"),
+            expanded = setOf("a", "a2", "b"),
         )
-        assertEquals(Triple("a", 4, 0), summary(foldedNested)[0])
-        assertEquals(Triple("a2", 2, 2), summary(foldedNested)[2])
+        assertEquals(Triple("a", 4, 0), summary(expandedAll)[0])
+        assertEquals(Triple("a2", 2, 0), summary(expandedAll)[2])
+        assertEquals(7, expandedAll.size)
 
-        // A running, waiting, or currently open grandchild stays visible along with its parent,
-        // and each ancestor counts what the fold above it hid under it.
+        // A running or waiting grandchild stays visible under a collapsed parent along with
+        // its ancestor, and each ancestor counts what is still hidden under it.
         val withRunning = treeThreads + ("a21" to treeThreads.getValue("a21").copy(running = true))
-        val keptRunning = hubThreadRows(
-            proj,
-            withRunning,
-            "",
-            ThreadSort.RECENT,
-            activeOnly = false,
-            folded = setOf("a"),
-        )
+        val keptRunning = hubThreadRows(proj, withRunning, "", ThreadSort.RECENT, activeOnly = false)
         assertEquals(
             listOf(
                 Triple("a", 4, 2),
                 Triple("a2", 2, 1),
                 Triple("a21", 0, 0),
-                Triple("b", 1, 0),
-                Triple("b1", 0, 0),
+                Triple("b", 1, 1),
             ),
             summary(keptRunning),
         )
 
-        val keptActive = hubThreadRows(
-            proj,
-            treeThreads,
-            "",
-            ThreadSort.RECENT,
-            activeOnly = false,
-            folded = setOf("a"),
-            activeThreadId = "a21",
-        )
-        assertEquals(summary(keptRunning), summary(keptActive))
+        val withWaiting = treeThreads + ("a21" to treeThreads.getValue("a21").copy(needsInput = true))
+        val keptWaiting = hubThreadRows(proj, withWaiting, "", ThreadSort.RECENT, activeOnly = false)
+        assertEquals(summary(keptRunning), summary(keptWaiting))
 
         // Search, activeOnly, and other sorts ignore folds and flatten.
-        val searched = hubThreadRows(
-            proj,
-            treeThreads,
-            "Grandchild",
-            ThreadSort.RECENT,
-            activeOnly = false,
-            folded = setOf("a"),
-        )
+        val searched = hubThreadRows(proj, treeThreads, "Grandchild", ThreadSort.RECENT, activeOnly = false)
         assertEquals(listOf(Triple("a21", 0, 0), Triple("a22", 0, 0)), summary(searched))
     }
 
     @Test
-    fun unfoldingAThreadAlsoUnfoldsItsAncestorsAndPrunesGoneThreads() {
+    fun expandingAThreadAlsoExpandsItsAncestorsAndPrunesGoneThreads() {
         val treeThreads = listOf(
             thread("a", "Parent A", 80),
             thread("a2", "Child A2", 60, parent = "a"),
@@ -198,22 +194,20 @@ class HubThreadRowsTest {
             thread("b", "Parent B", 30),
         ).associateBy { it.id }
 
-        val afterFold = updateFoldedThreads(setOf("stale"), "a", fold = true, threads = treeThreads)
-        assertEquals(setOf("a"), afterFold)
+        // Expanding a2 also expands its ancestor a, and prunes stale ids.
+        val afterExpand = updateExpandedThreads(setOf("stale"), "a2", expand = true, threads = treeThreads)
+        assertEquals(setOf("a", "a2"), afterExpand)
 
-        val withBoth = updateFoldedThreads(afterFold, "b", fold = true, threads = treeThreads)
-        assertEquals(setOf("a", "b"), withBoth)
-
-        // Unfolding a2 also clears its folded ancestor a, leaving b alone.
-        val afterUnfold = updateFoldedThreads(withBoth, "a2", fold = false, threads = treeThreads)
-        assertEquals(setOf("b"), afterUnfold)
+        // Collapsing a removes a while leaving a2's own expanded state intact.
+        val afterCollapse = updateExpandedThreads(afterExpand, "a", expand = false, threads = treeThreads)
+        assertEquals(setOf("a2"), afterCollapse)
 
         // A parent cycle doesn't loop.
         val cyclic = listOf(
             thread("x", "X", 10, parent = "y"),
             thread("y", "Y", 10, parent = "x"),
         ).associateBy { it.id }
-        assertEquals(emptySet<String>(), updateFoldedThreads(setOf("x", "y"), "x", fold = false, threads = cyclic))
+        assertEquals(setOf("x", "y"), updateExpandedThreads(emptySet(), "x", expand = true, threads = cyclic))
     }
 }
 

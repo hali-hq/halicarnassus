@@ -89,20 +89,20 @@ class ProjectTabPrefs(
 
     fun setLastProject(hostId: String, project: String?) = put(lastKey(hostId), project)
 
-    /** Thread ids whose subthreads are folded away on [hostId]. */
-    fun foldedThreads(values: Map<String, String>, hostId: String): Set<String> =
-        values[foldedKey(hostId)]?.split('\n')?.filterTo(LinkedHashSet()) { it.isNotEmpty() }.orEmpty()
+    /** Thread ids whose subthreads are expanded on [hostId] (subthreads default to collapsed). */
+    fun expandedThreads(values: Map<String, String>, hostId: String): Set<String> =
+        values[expandedKey(hostId)]?.split('\n')?.filterTo(LinkedHashSet()) { it.isNotEmpty() }.orEmpty()
 
-    /** Fold or unfold [threadId]'s subthreads on [hostId], pruning ids not in [threads]. */
-    fun setThreadFolded(
+    /** Expand or collapse [threadId]'s subthreads on [hostId], pruning ids not in [threads]. */
+    fun setThreadExpanded(
         hostId: String,
         threadId: String,
-        fold: Boolean,
+        expand: Boolean,
         threads: Map<String, ThreadInfo>,
     ) {
-        val current = foldedThreads(_values.value, hostId)
-        val next = updateFoldedThreads(current, threadId, fold, threads)
-        put(foldedKey(hostId), next.takeIf { it.isNotEmpty() }?.joinToString("\n"))
+        val current = expandedThreads(_values.value, hostId)
+        val next = updateExpandedThreads(current, threadId, expand, threads)
+        put(expandedKey(hostId), next.takeIf { it.isNotEmpty() }?.joinToString("\n"))
     }
 
     /** Forget what's saved for Macs that are no longer paired. */
@@ -124,17 +124,18 @@ class ProjectTabPrefs(
         private const val KEY_SORT = "thread_sort"
         private const val ORDER = "order:"
         private const val LAST = "last:"
-        private const val FOLDED = "folded:"
+        private const val EXPANDED = "expanded:"
+        private const val OLD_FOLDED = "folded:"
 
         private fun orderKey(hostId: String, project: String) = "$ORDER$hostId:$project"
         private fun lastKey(hostId: String) = "$LAST$hostId"
-        private fun foldedKey(hostId: String) = "$FOLDED$hostId"
+        private fun expandedKey(hostId: String) = "$EXPANDED$hostId"
 
         /** The Mac a per-Mac key belongs to; `null` for an app-wide one. */
         private fun hostOf(key: String): String? = when {
             key.startsWith(ORDER) -> key.removePrefix(ORDER).substringBefore(':')
             key.startsWith(LAST) -> key.removePrefix(LAST)
-            key.startsWith(FOLDED) -> key.removePrefix(FOLDED)
+            key.startsWith(EXPANDED) -> key.removePrefix(EXPANDED)
             else -> null
         }
 
@@ -144,10 +145,15 @@ class ProjectTabPrefs(
         fun from(context: Context): ProjectTabPrefs {
             context.deleteSharedPreferences(OLD_DRAWER_PREFS)
             val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val staleFolded = prefs.all.keys.filter { it.startsWith(OLD_FOLDED) }
+            if (staleFolded.isNotEmpty()) {
+                prefs.edit(commit = true) { staleFolded.forEach(::remove) }
+            }
             return ProjectTabPrefs(
                 load = { prefs.all.mapNotNull { (k, v) -> (v as? String)?.let { k to it } }.toMap() },
                 save = { key, value ->
-                    prefs.edit { if (value == null) remove(key) else putString(key, value) }
+                    // Commit synchronously so choices survive an immediate swipe-away from Recents.
+                    prefs.edit(commit = true) { if (value == null) remove(key) else putString(key, value) }
                 },
             )
         }

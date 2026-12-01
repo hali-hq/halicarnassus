@@ -374,8 +374,10 @@ private fun PairedNav(
         if (panelHost != null && panelHost !in ids) closePanel()
         if (foreground != null && foreground.hostId !in ids) setForeground(null)
         // (The last Mac unpaired is handled by HalApp's unpair hook, as this goes with it.)
-        tabPrefs.retainHosts(ids)
-        draftStore.retainHosts(ids)
+        if (ids.isNotEmpty()) {
+            tabPrefs.retainHosts(ids)
+            draftStore.retainHosts(ids)
+        }
     }
     // The open project went from its Mac (or a remembered one no longer exists).
     val hubMachine = openHost?.let { host -> machines.firstOrNull { it.hostId == host } }
