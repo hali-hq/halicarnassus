@@ -101,8 +101,8 @@ impl Tiling {
             .or_else(|| self.pane_ids().into_iter().find(usable))
     }
 
-    /// The view mounted in pane `pane`'s slot, if it shows one (an empty
-    /// pane shows our picker instead).
+    /// The view mounted in pane `pane`'s slot, once drawn (empty panes mount
+    /// `hal.layouts/picker` there too).
     pub(super) fn pane_view(&self, pane: u32) -> Option<u64> {
         let slot = slot_of(self.root.pane(pane)?);
         let views = host::views();
@@ -110,8 +110,9 @@ impl Tiling {
         views.iter().find(|v| v.parent == Some(layout) && v.slot == slot).map(|v| v.id)
     }
 
-    /// Give the keyboard to what pane `pane` shows, or to its picker field
-    /// if it's empty.
+    /// Give the keyboard to what pane `pane` shows (including a mounted
+    /// empty-pane picker), falling back to focusing its filter field once
+    /// drawn if the view isn't mounted yet.
     pub(super) fn give_keyboard(&self, pane: u32) {
         match self.pane_view(pane) {
             Some(view) => host::focus_view(view),
@@ -154,6 +155,10 @@ impl Tiling {
                     && (changed || host::active_thread().as_deref() != Some(thread))
                 {
                     host::select_thread(thread);
+                } else if self.root.pane(id).is_some_and(|p| p.show.is_empty()) {
+                    // Ready for typing as soon as the user presses anywhere in
+                    // an empty pane.
+                    host::focus_input(&filter_id(id));
                 }
                 return changed;
             }
@@ -192,9 +197,9 @@ impl Tiling {
 
     /// ⌥⌘ + arrow: focus the pane next to the focused one (or, from the
     /// sidebar, the one commands act on), and give it the keyboard
-    /// (`host::focus_view`: its composer, terminal, file…; an empty pane's
-    /// picker field is ours). Every pane but the sidebar is a stop, panels
-    /// such as the terminal included. Returns whether that changed anything.
+    /// (`host::focus_view`: its composer, terminal, file, or mounted picker
+    /// field). Every pane but the sidebar is a stop, panels such as the
+    /// terminal included. Returns whether that changed anything.
     pub fn focus_dir(&mut self, dir: Dir) -> bool {
         self.drop_ghost();
         let stop = |id: u32| self.root.pane(id).is_some_and(|p| p.show != SIDEBAR);

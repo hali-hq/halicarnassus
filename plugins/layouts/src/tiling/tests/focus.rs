@@ -301,17 +301,17 @@ fn focusing_a_pane_keeps_header_and_body_element_ids_stable() {
 }
 
 #[test]
-fn empty_pane_body_focuses_its_pane_with_the_arrow_cursor() {
+fn empty_pane_mounts_the_picker_view_in_its_pane_slot() {
     let mut t = Tiling::default();
     let mut next = t.next_id;
     t.root.insert(3, Pane::new(11, ""), Axis::Horizontal, false, &mut next);
     let cx = Ctx {
         catalog: Vec::new(),
-        recent: OnceCell::from(Vec::new()),
-        active: OnceCell::from(None),
-        live: OnceCell::from(Vec::new()),
-        threads: OnceCell::from(Vec::new()),
-        now: OnceCell::from(0),
+        recent: OnceCell::new(),
+        active: OnceCell::new(),
+        live: OnceCell::new(),
+        threads: OnceCell::new(),
+        now: OnceCell::new(),
         open: Vec::new(),
         panes: 3,
         focused: 3,
@@ -323,8 +323,39 @@ fn empty_pane_body_focuses_its_pane_with_the_arrow_cursor() {
         workspace: 0,
         dragging: None,
     };
-    let nodes = t.empty_pane(t.root.pane(11).unwrap(), &cx).into_nodes();
-    let root = nodes.last().unwrap();
+    let nodes = t.pane(t.root.pane(11).unwrap(), false, false, &cx).into_nodes();
+    let body = nodes.iter().find(|n| n.id.as_deref() == Some("body")).unwrap();
+    let slot = body.children.iter().find_map(|&ix| match &nodes[ix as usize].kind {
+        NodeKind::Slot(spec) => Some(spec),
+        _ => None,
+    });
+    let spec = slot.expect("empty pane mounts a child view");
+    assert_eq!(spec.show, Ref::panel(PICKER).as_string());
+    assert_eq!(spec.id, "pane-11");
+    assert_eq!(spec.props, r#"{"pane":"11"}"#);
+
+    // Inside the mounted picker view, clicking blank background keeps the
+    // arrow cursor and stops propagation so the filter input isn't blurred.
+    let picker_cx = Ctx {
+        catalog: Vec::new(),
+        recent: OnceCell::from(Vec::new()),
+        active: OnceCell::from(None),
+        live: OnceCell::from(Vec::new()),
+        threads: OnceCell::from(Vec::new()),
+        now: OnceCell::from(0),
+        open: Vec::new(),
+        panes: 0,
+        focused: 11,
+        ghost: None,
+        widths: Vec::new(),
+        glow: None,
+        bare: false,
+        numbered: Vec::new(),
+        workspace: 0,
+        dragging: None,
+    };
+    let picker_nodes = t.empty_pane(t.root.pane(11).unwrap(), &picker_cx).into_nodes();
+    let root = picker_nodes.last().unwrap();
     let click = root.on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.as_str());
     assert_eq!(click, Some("tile-focus-pane:11"));
     let cursor = root.style.iter().rev().find_map(|s| match s {

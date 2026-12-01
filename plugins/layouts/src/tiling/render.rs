@@ -308,9 +308,7 @@ impl Tiling {
             // top row of panes) and the header sits under it.
             .when(pane.tab_count() > 1, |d| d.child(self.tab_strip(pane, top, left, cx)))
             .child(self.header(pane, top && pane.tab_count() < 2, left, cx))
-            .child(if pane.show.is_empty() {
-                self.empty_pane(pane, cx).id("body")
-            } else {
+            .child({
                 // Tell what it shows that it's in an island, so it can
                 // frame its insides to match (the conversation's drawer, a
                 // card). A thread is told which pane it's in too, as its
@@ -318,21 +316,23 @@ impl Tiling {
                 // keeps one slot everywhere (`slot_of`), and a view is kept
                 // only while its props stay the same, but its pane's id
                 // changes as it's hidden and shown and between workspaces.
+                // An empty pane mounts our picker panel so pressing anywhere
+                // inside it focuses the pane on mouse-down via `focus_view`,
+                // matching every other pane.
                 let id = pane.id.to_string();
-                // The sidebar's New thread and Open folder are in its header
-                // here (`SIDEBAR_HEADER`), so the list leaves its own out.
-                let props = if pane.show.starts_with("thread:") {
-                    props(&[("chrome", "islands"), ("pane", &id)])
+                let (reference, props) = if pane.show.is_empty() {
+                    (Ref::panel(PICKER).as_string(), props(&[("pane", &id)]))
+                } else if pane.show.starts_with("thread:") {
+                    (pane.show.clone(), props(&[("chrome", "islands"), ("pane", &id)]))
                 } else if pane.show == SIDEBAR {
-                    props(&[("chrome", "islands"), ("header", "layout")])
+                    // The sidebar's New thread and Open folder are in its
+                    // header here (`SIDEBAR_HEADER`), so the list leaves its
+                    // own out.
+                    (pane.show.clone(), props(&[("chrome", "islands"), ("header", "layout")]))
                 } else {
-                    props(&[("chrome", "islands")])
+                    (pane.show.clone(), props(&[("chrome", "islands")]))
                 };
-                div().id("body").flex_1().min_h_0().child(mount(
-                    pane.show.as_str(),
-                    slot_of(pane),
-                    props,
-                ))
+                div().id("body").flex_1().min_h_0().child(mount(reference, slot_of(pane), props))
             })
             // The pane being moved (or carried in, or dragged), in its new
             // place with the directional highlight wash.
@@ -503,15 +503,40 @@ impl Tiling {
             .child(strip)
     }
 
+    /// Render the mounted `hal.layouts/picker` view for empty pane `id`.
+    pub fn render_empty_pane(&self, id: u32) -> Option<El> {
+        let pane = self.root.pane(id).filter(|p| p.show.is_empty())?;
+        let cx = Ctx {
+            catalog: host::catalog(),
+            recent: OnceCell::new(),
+            active: OnceCell::new(),
+            live: OnceCell::new(),
+            threads: OnceCell::new(),
+            now: OnceCell::new(),
+            open: self.open_references(),
+            panes: 0,
+            focused: id,
+            ghost: None,
+            widths: Vec::new(),
+            glow: None,
+            bare: false,
+            numbered: Vec::new(),
+            workspace: 0,
+            dragging: None,
+        };
+        Some(self.empty_pane(pane, &cx))
+    }
+
     /// A pane that shows nothing yet: the picker, in place, as tall as the
     /// pane.
     pub(super) fn empty_pane(&self, pane: &Pane, cx: &Ctx) -> El {
-        // An empty pane mounts no child view, so the host can't tell when the
-        // user clicks in it: clicking anywhere off a picker row focuses the
-        // pane (and its filter field), while keeping the arrow cursor.
+        // Keep `on_click` on the background (with the arrow cursor): its
+        // `stop_propagation` on mouse-down prevents `PluginView`'s `track_focus`
+        // from blurring the filter input when the empty pane is already
+        // focused, while `capture_any_mouse_down` still focuses an unfocused
+        // pane immediately on mouse-down.
         div()
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .flex_col()
             .items_center()
             .pt(28.)

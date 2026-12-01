@@ -83,6 +83,12 @@ const OLD_TERMINAL_PANEL: &str = "panel:hal.terminal/terminal";
 const FILES: &str = "panel:hal.files/files";
 
 const HEADER: &str = "hal.conversation/header";
+/// An empty pane's picker, mounted as its own view so pressing anywhere inside
+/// it focuses the pane on mouse-down just like every other mounted pane.
+pub(crate) const PICKER_PANEL: &str = "picker";
+pub(crate) const PICKER: &str = "hal.layouts/picker";
+/// Viewer kind that keeps [`PICKER`] out of `host::catalog()`.
+pub(crate) const PICKER_KIND: &str = "hal.layouts.picker";
 
 /// Panels that only make sense as part of a conversation pane.
 const CONVERSATION_PARTS: [&str; 4] = [

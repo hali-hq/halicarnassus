@@ -61,7 +61,11 @@ impl Tiling {
         cx.bare = true;
         cx.widths = vec![(id, w)];
         let content = if pane.show.is_empty() {
-            self.empty_pane(pane, cx)
+            div().flex_1().min_h_0().child(mount(
+                Ref::panel(PICKER),
+                slot_of(pane),
+                props(&[("pane", &id.to_string())]),
+            ))
         } else {
             div().flex_1().min_h_0().child(mount(pane.show.as_str(), slot_of(pane), "{}"))
         };

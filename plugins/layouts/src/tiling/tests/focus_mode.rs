@@ -115,3 +115,22 @@ fn focus_mode_top_bar_has_exit_button_and_action_leaves_focus_mode() {
     assert!(!t.action("tile-focus-mode:999"));
     assert!(!t.in_focus_mode());
 }
+
+#[test]
+fn focus_mode_mounts_the_same_picker_slot_for_an_empty_pane() {
+    let mut t = three_panes();
+    let mut next = t.next_id;
+    t.root.insert(3, Pane::new(11, ""), Axis::Horizontal, false, &mut next);
+    let mut cx = empty_ctx();
+    let nodes = t.focus_mode_view(t.root.pane(11).unwrap(), 1200., &mut cx).into_nodes();
+    let spec = nodes
+        .iter()
+        .find_map(|n| match &n.kind {
+            NodeKind::Slot(spec) => Some(spec),
+            _ => None,
+        })
+        .expect("focus mode mounts the empty pane picker view");
+    assert_eq!(spec.show, Ref::panel(PICKER).as_string());
+    assert_eq!(spec.id, "pane-11");
+    assert_eq!(spec.props, r#"{"pane":"11"}"#);
+}

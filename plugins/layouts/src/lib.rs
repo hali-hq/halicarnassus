@@ -171,8 +171,8 @@ impl Layouts {
 
     /// Tell the composer which pane the accent marks when that changes, so
     /// it outlines only that pane's card. It can't tell from focus alone
-    /// when the keyboard goes to something we draw ourselves: an empty
-    /// pane's picker, a panel pane's header.
+    /// when the keyboard goes to something we draw ourselves (a panel pane's
+    /// header, a title menu's picker).
     fn publish_accent(&mut self) {
         if !Self::showing() {
             return;
@@ -385,6 +385,8 @@ impl Plugin for Layouts {
         let manifest = manifest(ID, "Layouts")
             .description("The tiling layout: panes split any way you like")
             .layout("tiling", "Tiling", "Panes split any way you like; drag to move and resize")
+            .panel(tiling::PICKER_PANEL, "New pane")
+            .viewer(tiling::PICKER_KIND, tiling::PICKER_PANEL)
             .command("toggle-sidebar", "Toggle sidebar", Some("cmd-b"))
             .command("focus-mode", FOCUS_MODE_TITLE, Some("cmd-shift-f"))
             .command("split-right", "Pane: Split right", Some("cmd-d"))
@@ -692,6 +694,11 @@ impl Plugin for Layouts {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         self.load();
+        if view.surface == tiling::PICKER_PANEL {
+            let pane = Value::parse(&view.props)
+                .and_then(|v| v.get("pane")?.as_str()?.parse::<u32>().ok());
+            return pane.and_then(|id| self.ws.tiling().render_empty_pane(id)).unwrap_or_else(div);
+        }
         self.active = host::active_thread();
         let mut changed = self.tiling().fix_threads();
         // A thread made active before we loaded (launching with a folder
