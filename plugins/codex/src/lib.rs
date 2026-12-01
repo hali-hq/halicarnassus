@@ -424,8 +424,11 @@ fn provide(
     models: Vec<agent::Model>,
     off: bool,
     installed: Option<bool>,
+    loading: bool,
 ) {
     let info = ProviderInfo {
+        model_prefixes: Vec::new(),
+        loading,
         utility: Some(agent::Utility::AfterTurn),
         fast_model: models
             .iter()
@@ -1228,7 +1231,9 @@ impl Codex {
         if matches!(status, Status::Ready(_)) {
             self.installed = Some(true);
         }
-        provide(matches!(status, Status::Ready(_)), &note, models, !self.enabled, self.installed);
+        let ready = matches!(status, Status::Ready(_));
+        let looking = matches!(status, Status::Looking);
+        provide(ready, &note, models, !self.enabled, self.installed, looking);
         self.status = status;
     }
 

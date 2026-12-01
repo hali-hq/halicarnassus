@@ -2152,6 +2152,13 @@ impl Host for HostState {
             }
             None => thread::ThreadParent::Plugin(self.plugin_id.clone()),
         };
+        let effort = options.effort.map(|e| e.trim().to_owned()).filter(|e| !e.is_empty());
+        let model = match options.model.filter(|m| !m.trim().is_empty()) {
+            Some(model) => {
+                Some(agent::plugins::check_new_model(&model, effort.as_deref(), self.app())?)
+            }
+            None => None,
+        };
         let id = uuid::Uuid::new_v4().to_string();
         let sender = self.sender();
         self.effects.push(Effect::StartThread {
@@ -2160,8 +2167,8 @@ impl Host for HostState {
             prompt,
             sender,
             setup: Box::new(app_state::NewThread {
-                model: options.model.filter(|m| !m.trim().is_empty()),
-                effort: options.effort.filter(|e| !e.trim().is_empty()),
+                model,
+                effort,
                 mode: options.mode.map(from_wit_mode),
                 title: options.title,
                 instructions: options.instructions,

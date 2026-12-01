@@ -556,6 +556,8 @@ impl Local {
         // Echoes: the loop says when it reads each message, so one sent mid-turn
         // joins the transcript where the model took it in.
         let info = ProviderInfo {
+            model_prefixes: Vec::new(),
+            loading: !off && status == Status::Looking,
             utility: Some(agent::Utility::Standalone),
             fast_model: default,
             name: NAME.into(),

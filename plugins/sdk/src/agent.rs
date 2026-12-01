@@ -60,8 +60,13 @@ pub enum Utility {
 }
 persist_enum!(Utility { Standalone, AfterTurn });
 
-/// What a provider offers (see [`provide`]).
+/// What a provider offers (see [`provide`]). Build it with
+/// `..Default::default()` after the fields you set: new fields keep coming.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "wire format: hosts read these as separate flags, older ones without `loading`"
+)]
 pub struct ProviderInfo {
     /// What to call it, e.g. `Codex`.
     pub name: String,
@@ -71,6 +76,15 @@ pub struct ProviderInfo {
     pub note: String,
     /// The models it offers, with your own (unqualified) values.
     pub models: Vec<Model>,
+    /// Unlisted model ids you take too: those starting with one of these
+    /// (Claude Code lists aliases, and takes any `claude-…` id). A new
+    /// thread's model is refused unless you list it or it starts with one.
+    pub model_prefixes: Vec<String>,
+    /// You're still finding out what you offer (looking for your CLI or
+    /// server, or waiting for its model list): a new thread's model that
+    /// only you might have waits for you, or isn't checked. Leave it off
+    /// once you know, available or not.
+    pub loading: bool,
     /// Unqualified value of the fast model for interactive helpers and background work.
     pub fast_model: Option<String>,
     /// How you handle `agent.utility`, if supported.
@@ -92,6 +106,8 @@ persist!(ProviderInfo {
     available,
     note,
     models,
+    model_prefixes,
+    loading,
     fast_model,
     utility,
     echoes,

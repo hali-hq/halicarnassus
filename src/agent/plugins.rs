@@ -32,7 +32,10 @@ use std::{
 
 use futures::{
     StreamExt as _,
-    channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
+    channel::{
+        mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
+        oneshot,
+    },
 };
 use gpui::App;
 use serde::{Deserialize, Serialize};
@@ -50,6 +53,9 @@ const MAX_ORPHANED: usize = 10_000;
 
 /// What the providers said about themselves, by plugin id.
 static PROVIDERS: LazyLock<Mutex<BTreeMap<String, ProviderInfo>>> = LazyLock::new(Default::default);
+
+/// Woken (and dropped) when a provider says something new (see [`next_change`]).
+static WATCHERS: LazyLock<Mutex<Vec<oneshot::Sender<()>>>> = LazyLock::new(Default::default);
 
 /// Where each live session's events go, by session id.
 static ROUTES: LazyLock<Mutex<HashMap<String, Route>>> = LazyLock::new(Default::default);
@@ -176,7 +182,102 @@ pub fn provide(plugin: &str, info: &str) -> Result<Option<bool>, String> {
     let readiness_changed =
         previous.is_some_and(|p| p.available && !p.off) != (info.available && !info.off);
     providers.insert(plugin.to_owned(), info);
+    drop(providers);
+    wake_watchers();
     Ok(Some(readiness_changed))
+}
+
+/// Wake [`next_change`]'s waiters: what the providers offer may have changed
+/// (one said so, or the plugins finished loading).
+pub fn wake_watchers() {
+    let watchers = std::mem::take(&mut *lock(&WATCHERS));
+    for watcher in watchers {
+        // Its waiter may have stopped waiting: nothing to tell then.
+        watcher.send(()).ok();
+    }
+}
+
+/// Resolves the next time a provider says something new (or the app drops
+/// the watchers). Take it before reading, so a change in between isn't missed.
+pub fn next_change() -> oneshot::Receiver<()> {
+    let (tx, rx) = oneshot::channel();
+    let mut watchers = lock(&WATCHERS);
+    // Those that stopped waiting (timed out) go, so they don't pile up.
+    watchers.retain(|w| !w.is_canceled());
+    watchers.push(tx);
+    rx
+}
+
+/// `model` (with `effort`) checked for a new thread now, without waiting,
+/// qualified with its provider. While a provider that might offer it is
+/// still loading, it goes ahead as named (a bare id on Claude, as before
+/// the check): a plugin's or a phone's request can't wait on the main thread.
+pub fn check_new_model(model: &str, effort: Option<&str>, cx: &App) -> Result<String, String> {
+    match super::model_check::check(model, effort, &model_providers(cx))? {
+        super::model_check::Checked::Model(model) => Ok(model),
+        super::model_check::Checked::Unsure { fallback, .. } => Ok(fallback),
+    }
+}
+
+/// How far a provider is in saying what it offers, from what it said, for
+/// [`model_providers`]. Still loading wins over available: a list on its way
+/// may hold the model asked for.
+fn model_state(info: &ProviderInfo, loaded: bool) -> super::model_check::State {
+    use super::model_check::State;
+    if info.off {
+        State::Off
+    } else if !loaded {
+        State::Unavailable("its plugin isn't running.".into())
+    } else if info.loading {
+        State::Loading
+    } else if info.available {
+        State::Ready
+    } else {
+        State::Unavailable(info.note.clone())
+    }
+}
+
+/// Every provider and what it offers now, for checking a new thread's
+/// model (see [`super::model_check`]). Provider plugins that are running
+/// but haven't said anything yet count as loading. In memory only: cheap
+/// enough for the main thread.
+pub fn model_providers(cx: &App) -> Vec<super::model_check::Provider> {
+    use super::model_check::{Provider, State};
+    let mut out: Vec<Provider> = lock(&PROVIDERS)
+        .iter()
+        .map(|(id, info)| Provider {
+            id: id.clone(),
+            name: info.name.clone(),
+            state: model_state(info, loaded(id, cx)),
+            models: info.models.clone(),
+            prefixes: info.model_prefixes.clone(),
+        })
+        .collect();
+    let silent = registry::provider_plugins(cx)
+        .into_iter()
+        .filter(|(id, _)| !out.iter().any(|p| &p.id == id))
+        .collect::<Vec<_>>();
+    for (id, name) in silent {
+        out.push(Provider {
+            id,
+            name,
+            state: State::Loading,
+            models: Vec::new(),
+            prefixes: Vec::new(),
+        });
+    }
+    // Plugins not loaded yet can't be named: until the first load is done,
+    // stand in for them.
+    if !registry::plugins_ready(cx) {
+        out.push(Provider {
+            id: String::new(),
+            name: "the app's plugins".into(),
+            state: State::Loading,
+            models: Vec::new(),
+            prefixes: Vec::new(),
+        });
+    }
+    out
 }
 
 /// `agent-emit`: events from `plugin` for `session`, a JSON array. Events the
@@ -588,6 +689,27 @@ mod tests {
         {
             assert_eq!(qualify_model(legacy.into()), format!("hal.claude:{legacy}"));
         }
+    }
+
+    #[test]
+    fn a_failed_provider_is_unavailable_not_loading() {
+        use super::super::model_check::State;
+        let info = |json: &str| serde_json::from_str::<ProviderInfo>(json).unwrap();
+        // Couldn't start its CLI, install state unknown: still a refusal.
+        let failed = info(r#"{"note":"Codex didn't start."}"#);
+        assert_eq!(model_state(&failed, true), State::Unavailable("Codex didn't start.".into()));
+        assert_eq!(model_state(&info(r#"{"loading":true}"#), true), State::Loading);
+        // A list on its way wins over the one it has.
+        assert_eq!(
+            model_state(&info(r#"{"available":true,"loading":true}"#), true),
+            State::Loading
+        );
+        assert_eq!(model_state(&info(r#"{"available":true}"#), true), State::Ready);
+        assert_eq!(model_state(&info(r#"{"available":true,"off":true}"#), true), State::Off);
+        assert!(matches!(
+            model_state(&info(r#"{"available":true}"#), false),
+            State::Unavailable(_)
+        ));
     }
 
     #[test]

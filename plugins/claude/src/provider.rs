@@ -57,6 +57,9 @@ pub(super) struct Discovery {
     version: Option<String>,
     probes: BTreeMap<String, Probe>,
     next: u64,
+    /// A probe for the model list has ended (or couldn't start) since the
+    /// config last changed: an empty catalog after that isn't "loading".
+    probed: bool,
 }
 
 struct Probe {
@@ -109,6 +112,19 @@ impl Claude {
             .find(|m| m.value == "haiku" || m.display_name.to_ascii_lowercase().contains("haiku"))
             .map(|m| m.value.clone());
         let info = ProviderInfo {
+            // Full ids, and its aliases' variants (`opus[1m]`).
+            model_prefixes: std::iter::once("claude-".to_owned())
+                .chain(models.iter().map(|m| format!("{}[", m.value)))
+                .collect(),
+            // Until discovery says whether the CLI is there, and the probe
+            // has listed its models.
+            loading: self.enabled
+                && match self.discovery.installed {
+                    None => true,
+                    Some(installed) => {
+                        installed && self.discovery.catalog.is_empty() && !self.discovery.probed
+                    }
+                },
             utility: Some(agent::Utility::Standalone),
             name: "Claude Code".into(),
             available,
@@ -160,6 +176,7 @@ impl Claude {
         self.publish_allowance();
         self.discovery.catalog.clear();
         self.discovery.version = None;
+        self.discovery.probed = false;
         host::kv_set("models", None);
         host::kv_set("version", None);
         self.publish();
@@ -192,7 +209,12 @@ impl Claude {
                 .map(str::to_owned)
                 .into(),
         );
-        Spawn::new(cmd).cwd(cwd.as_deref().unwrap_or("/tmp")).start(&id)?;
+        if let Err(err) = Spawn::new(cmd).cwd(cwd.as_deref().unwrap_or("/tmp")).start(&id) {
+            if cwd.is_none() {
+                self.probe_ended();
+            }
+            return Err(err);
+        }
         self.discovery.probes.insert(
             id.clone(),
             Probe { cwd, lines: process::Lines::from_offset(&id, 0), commands: None, skills: None },
@@ -263,9 +285,20 @@ impl Claude {
         }
     }
 
+    /// The model-list probe is over, with or without a list: stop saying
+    /// it's loading.
+    fn probe_ended(&mut self) {
+        if !std::mem::replace(&mut self.discovery.probed, true) {
+            self.publish();
+        }
+    }
+
     pub(super) fn finish_probe(&mut self, id: &str) {
         let Some(probe) = self.discovery.probes.remove(id) else { return };
         process::kill(id);
+        if probe.cwd.is_none() {
+            self.probe_ended();
+        }
         if let (Some(cwd), Some(commands)) = (probe.cwd, probe.commands) {
             let commands = commands
                 .into_iter()

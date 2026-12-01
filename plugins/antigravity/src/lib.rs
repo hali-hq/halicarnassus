@@ -1411,6 +1411,8 @@ impl Antigravity {
             self.installed = Some(true);
         }
         let info = ProviderInfo {
+            model_prefixes: Vec::new(),
+            loading: matches!(status, Status::Looking),
             utility: Some(agent::Utility::Standalone),
             fast_model: models
                 .iter()

@@ -449,6 +449,10 @@ pub enum Utility {
 /// What a provider plugin says about itself (`agent-provide`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "wire format: plugins built on older SDKs send these as separate flags"
+)]
 pub struct ProviderInfo {
     /// What to call it, e.g. `Codex`.
     pub name: String,
@@ -458,6 +462,11 @@ pub struct ProviderInfo {
     pub note: String,
     /// The models it offers, with its own (unqualified) values.
     pub models: Vec<ModelInfo>,
+    /// It also takes unlisted model ids that start with one of these (Claude
+    /// Code lists aliases but takes full `claude-…` ids too).
+    pub model_prefixes: Vec<String>,
+    /// It's still finding out what it offers (see [`super::model_check`]).
+    pub loading: bool,
     /// Unqualified value of the fast model for interactive helpers and background work.
     pub fast_model: Option<String>,
     /// How the provider handles `agent.utility`, if supported.

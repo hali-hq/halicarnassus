@@ -30,7 +30,9 @@ pub const HELP: &str = "\
                                     --worktree <name> (in a new git worktree of that repository,
                                     <main checkout>/.hal/worktrees/<name>, on branch <name>;
                                     the thread stays in the main checkout's project),
-                                    --model <m>, --effort <e>, --mode auto|ask|edits|plan|full,
+                                    --model <m> (`<provider>:<model>`, or a model only one
+                                    provider offers; checked before the thread starts),
+                                    --effort <e>, --mode auto|ask|edits|plan|full,
                                     --title <t>, --instructions <text> or --instructions-file
                                     <path> (added to its system prompt), --allow/--deny/--ask
                                     <rule> (repeatable, Claude Code rule syntax such as
@@ -367,7 +369,7 @@ impl Options {
                 "--cwd" => opts.cwd = Some(value("--cwd")?),
                 "--worktree" => opts.worktree = Some(value("--worktree")?),
                 "--model" => opts.model = Some(value("--model")?),
-                "--effort" => opts.effort = Some(value("--effort")?),
+                "--effort" => opts.effort = Some(value("--effort")?.trim().to_owned()),
                 "--mode" => {
                     let mode = value("--mode")?;
                     opts.mode = Some(match mode.as_str() {
@@ -677,6 +679,13 @@ async fn new(
         Ok(read) => read,
         Err(err) => return fail(err),
     };
+    // The model, checked before there's a thread on the wrong provider.
+    if let Some(model) = opts.model.take().filter(|m| !m.trim().is_empty()) {
+        match checked_model(&model, opts.effort.as_deref(), cx).await {
+            Ok(model) => opts.model = Some(model),
+            Err(err) => return fail(err),
+        }
+    }
     // What the prompt is from: the thread running `hal` (see `caller_sender`).
     let sender = cx.update(|cx| caller_sender(caller, cx));
     // The thread running `hal`, if it's still here (not archived mid-turn).
@@ -1105,6 +1114,50 @@ fn tool_summary(name: &str, input: &serde_json::Value) -> String {
     }
     let text = input.to_string();
     if text == "null" { String::new() } else { text }
+}
+
+/// How long `hal thread new` waits for providers still loading their models.
+const MODEL_LIST_WAIT: Duration = Duration::from_secs(10);
+
+/// `model` (with `effort`) checked for a new thread, qualified with its
+/// provider (see [`crate::agent::model_check`]). While a provider that might
+/// offer it is still loading, waits for it, up to [`MODEL_LIST_WAIT`]. Then a
+/// model named with a provider that's known (but loading) goes ahead
+/// unchecked. Anything else is refused, since there's no telling whose it is:
+/// a bare id, or one whose provider hasn't loaded at all (`qwen3:8b` could be
+/// a local model as well as provider `qwen3`'s).
+async fn checked_model(
+    model: &str,
+    effort: Option<&str>,
+    cx: &mut AsyncApp,
+) -> Result<String, String> {
+    use crate::agent::{model_check, plugins};
+    let deadline = Instant::now() + MODEL_LIST_WAIT;
+    loop {
+        // Before reading, so a change in between still wakes us.
+        let changed = plugins::next_change();
+        let checked =
+            cx.update(|cx| model_check::check(model, effort, &plugins::model_providers(cx)))?;
+        let (fallback, named_provider, loading) = match checked {
+            model_check::Checked::Model(model) => return Ok(model),
+            model_check::Checked::Unsure { fallback, named_provider, loading } => {
+                (fallback, named_provider, loading)
+            }
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            if named_provider {
+                return Ok(fallback);
+            }
+            return Err(format!(
+                "Can't tell whose model \"{model}\" is yet: still waiting on {} to list \
+                 models. Try again in a moment.",
+                loading.join(" and ")
+            ));
+        }
+        let timer = cx.background_executor().timer(left);
+        futures::future::select(changed, std::pin::pin!(timer)).await;
+    }
 }
 
 /// An error notice the last action added (e.g. the CLI couldn't start).

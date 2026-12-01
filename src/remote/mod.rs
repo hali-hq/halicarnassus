@@ -3158,6 +3158,13 @@ async fn new_thread(
         .await?;
     cx.update(|cx| {
         allowed(conn, device, cx)?;
+        let effort = effort.map(|e| e.trim().to_owned()).filter(|e| !e.is_empty());
+        let model = match model.filter(|m| !m.trim().is_empty()) {
+            Some(model) => {
+                Some(crate::agent::plugins::check_new_model(&model, effort.as_deref(), cx)?)
+            }
+            None => None,
+        };
         let attachments = take_uploads(device, &images, cx)?;
         let setup = app_state::NewThread { model, effort, mode, title, ..Default::default() };
         let state = app_state::get(cx);

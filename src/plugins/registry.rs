@@ -2139,8 +2139,29 @@ pub fn loaded_manifests(cx: &App) -> Vec<(t::Manifest, Option<PathBuf>)> {
         .collect()
 }
 
+/// The active plugins that declare the agent-provider capability: (id, name).
+pub fn provider_plugins(cx: &App) -> Vec<(String, String)> {
+    let (Some(registry), Some(config)) =
+        (cx.try_global::<PluginRegistry>(), cx.try_global::<UiConfig>())
+    else {
+        return Vec::new();
+    };
+    registry
+        .manifests(config)
+        .into_iter()
+        .filter(|m| m.capabilities.iter().any(|c| c == crate::agent::plugins::CAPABILITY))
+        .map(|m| (m.id.clone(), m.name.clone()))
+        .collect()
+}
+
+/// The plugins found at launch have all loaded (or failed to).
+pub fn plugins_ready(cx: &App) -> bool {
+    cx.try_global::<PluginRegistry>().is_some_and(|r| r.ready)
+}
+
 /// Something about the set of loaded plugins changed.
 pub fn plugins_changed(cx: &mut App) {
+    crate::agent::plugins::wake_watchers();
     super::skill::write(cx);
     crate::remote::plugins_changed(cx);
     rebind_keys(cx);
