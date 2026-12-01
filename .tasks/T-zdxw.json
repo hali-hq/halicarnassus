@@ -8,6 +8,12 @@
       "by": "Paulius Imbrasas",
       "text": "Acceptance criteria from the design review (2026-11-30):\n- Offline sends follow the core's actual contract: held for nine minutes, cancellable only before the first transmission; one that expires after being transmitted is \"unconfirmed\", not failed (mobile/core/src/session.rs:84,952-972).\n- Uploads aren't held, and upload handles can disappear on a route change (src/remote/mod.rs:977-992,3050). An image sent while offline keeps bounded bytes in RAM, uploads on reconnect, and recovers without sending a message twice. Test a disconnect between upload and send, and between send and ack.\n- Notification audience: the server suppresses alerts before it iterates connections (src/remote/mod.rs:2402,2452-2463), so the desktop can't recover a suppressed one. Negotiate the desktop's audience on the server before the phone's filtering, then apply the desktop's own focus suppression.\n- Enforce non-persistence for what this stage adds (composer drafts and attachments: plugins/composer/src/lib.rs:269,684).",
       "thread": "Desktop remote session support"
+    },
+    {
+      "at": 1796139044,
+      "by": "Paulius Imbrasas",
+      "text": "Split (2026-12-01, as stages 2 and 3 were): this task is the host and plugin-logic half: new-thread drafts bound on first send (NewThread), uploads and held sends with their states, permission and question answers bound to server/thread/item id, server-scoped models/efforts/modes, lazy item details, server-owned unseen and mark-seen, the one notification producer (keyed withdrawals, no replays on reconnect, the desktop's audience negotiated on the server, local focus suppression), desktop-owned pins/order/collapse keyed by opaque ids, and the WIT and capabilities that expose them (thread-support switching send/answer/settings/organize on). The visible composer, sidebar and card work is T-nj2q (Neon, after this one): keep plugin UI changes to what the logic needs.",
+      "thread": "Desktop remote session support"
     }
   ],
   "created": 1796094803,
@@ -19,6 +25,6 @@
   "priority": 3,
   "size": "l",
   "status": "todo",
-  "title": "Remote client 4/5: acting on remote threads, details, unseen and notifications",
-  "updated": 1796094889
+  "title": "Remote client 4/5: acting on remote threads, details, unseen and notifications (host)",
+  "updated": 1796139045
 }

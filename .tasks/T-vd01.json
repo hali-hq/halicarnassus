@@ -1,6 +1,7 @@
 {
   "blocked-by": [
-    "T-zdxw"
+    "T-zdxw",
+    "T-nj2q"
   ],
   "comments": [],
   "created": 1796094805,
@@ -13,5 +14,5 @@
   "size": "m",
   "status": "todo",
   "title": "Remote client 5/5: end-to-end hardening and measurements",
-  "updated": 1796094808
+  "updated": 1796139045
 }
