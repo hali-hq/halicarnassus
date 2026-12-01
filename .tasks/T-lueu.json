@@ -1,0 +1,12 @@
+{
+  "comments": [],
+  "created": 1796164368,
+  "description": "`Thread::resolve_pending_permissions(false)` runs when a turn ends (`AgentEvent::Result`) and on `interrupt`. It flips pending prompts to Denied in the transcript but never sends `AgentCommand::Deny` to the agent. A background subagent's (or an Antigravity child session's) permission request that's still open then is shown as denied while the agent's control request stays unanswered, so that agent hangs.\n\nFound in the review of branch `queue-send-while-waiting`. Fix: either answer the agent when settling (Deny), or don't settle prompts that belong to background work that outlives the turn.",
+  "id": "T-lueu",
+  "labels": [],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Prompts open when a turn ends are marked denied but never answered",
+  "updated": 1796164368
+}
