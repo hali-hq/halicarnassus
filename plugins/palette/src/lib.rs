@@ -810,8 +810,13 @@ impl Plugin for Palette {
     }
 }
 
+/// The active thread's folder: none for one on another computer, whose
+/// files aren't here to list.
 fn active_cwd() -> Option<String> {
-    host::active_thread().and_then(|t| host::thread(&t)).map(|t| t.cwd)
+    host::active_thread()
+        .and_then(|t| host::thread(&t))
+        .map(|t| t.cwd)
+        .filter(|cwd| !hal_sdk::is_remote(cwd))
 }
 
 fn folder_name(path: &str) -> Option<&str> {

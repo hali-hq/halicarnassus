@@ -412,6 +412,13 @@ pub fn announce(plugin: &str, cx: &mut App) {
     changed(names, 1, None, cx);
 }
 
+/// Something the host itself says on channel `name` changed (it has no
+/// values; `channel-changed` is the news): tell those who listen, a frame
+/// from now.
+pub fn host_changed(name: &str, cx: &mut App) {
+    changed([name.to_owned()].into(), 1, None, cx);
+}
+
 /// These names' values changed, in `round` (by `plugin`): tell those who
 /// listen, once each, a frame from the first change.
 fn changed(names: BTreeSet<String>, round: u32, plugin: Option<&str>, cx: &mut App) {

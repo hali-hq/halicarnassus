@@ -46,6 +46,7 @@ fn gate_write(host: &mut HostState) -> Result<(), String> {
 /// Never one of the app's secrets ([`crate::remote::is_secret`]): the paired
 /// phones' tokens, and the folder remote access listens in.
 fn absolute(path: &str) -> Result<PathBuf, String> {
+    crate::computers::ids::refuse_path(path)?;
     let path = PathBuf::from(path);
     if !path.is_absolute() {
         return Err(format!("{}: use an absolute path.", path.display()));

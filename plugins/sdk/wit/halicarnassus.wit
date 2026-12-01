@@ -1496,6 +1496,9 @@ interface types {
     record thread-info {
         id: string,
         title: option<string>,
+        /// The folder it works in. For a thread on another computer
+        /// (`remote:` id), the qualified folder `remote:<server>:<path>`:
+        /// never a local path (see `remote-thread-info`).
         cwd: string,
         status: thread-status,
         /// Selected model alias (none = CLI default) and its display name.
@@ -4257,6 +4260,191 @@ interface host {
     /// Act on them. Built-ins only, and never for `hal` input: pairing
     /// trusts another computer. Returns the computer's id.
     remote-computers-act: func(action: remote-computer-action) -> result<string, string>;
+
+    // ---- Threads on other computers (remote threads) -------------------------
+    //
+    // A paired computer's threads and projects have qualified ids:
+    // `remote:<server id>:<thread id>`, and `remote:<server id>:<path on that
+    // computer>` for a project or any folder there. Local ids are UUIDs and
+    // local paths start with `/`, so nothing local looks like one, and two
+    // servers with the same ids or paths don't clash. `hal_sdk::is_remote`
+    // tells them apart.
+    //
+    // - `threads()` and `projects()` stay this computer's own: remote ones
+    //   come from `remote-servers` and `remote-threads`.
+    // - Reading a thread by id works for remote ones too: `thread`,
+    //   `thread-items`, `thread-item` and `thread-finished-unseen`. What
+    //   needs this computer's disk or its own sessions (`thread-location`,
+    //   `thread-tasks`, `token-usage`, `thread-commands`, …) has nothing for
+    //   them.
+    // - `thread-info.cwd` and `thread-summary.cwd` of a remote thread hold
+    //   the qualified folder, `remote:<server>:<folder on that computer>`:
+    //   never a local path. Every host call that takes a folder or path
+    //   (`read-file`, `read-folder`, `file-open`, `watch`, `search-files`,
+    //   `process-spawn`'s cwd, `mentionables`, `slash-commands`,
+    //   `import-attachment`, `new-thread`, …) refuses one, or answers with
+    //   nothing. Show `remote-thread.path` instead: the folder as that
+    //   computer names it, display text only.
+    // - `active-thread` may be a remote id while the user is in one, and
+    //   `active-thread-changed` carries it; `select-thread` takes one. The
+    //   last local thread stays what new local threads start from.
+    // - Acting on one: ask `thread-support` first. Effects a remote thread
+    //   doesn't support are dropped (and logged), never applied to a local
+    //   thread.
+    // - Changes: `channel-changed("hal.remote/servers")` when a server comes
+    //   or goes, its state or name changes, or its project list does (list
+    //   the channel in an interest to hear it); views that read
+    //   `remote-servers` or `remote-threads` are drawn again by themselves.
+    //   A remote thread's items changing sends `thread-items-changed` with
+    //   its qualified id, as for a local one. Remote threads are never
+    //   persisted: nothing of them is written to this computer's disk.
+
+    /// Where a remote server stands (`remote-server`).
+    enum remote-server-state {
+        connected,
+        /// Connecting, or reading its key at launch.
+        connecting,
+        /// Not connected: what it shared last stays readable.
+        offline,
+        /// Needs pairing again (its key is missing): Settings → Computers.
+        unpaired,
+    }
+
+    /// A paired computer whose threads this one shows (`remote-servers`).
+    record remote-server {
+        /// Its id, 16 hex digits: the `<server>` of qualified ids.
+        id: string,
+        /// Its name, or the one the user gave it.
+        name: string,
+        state: remote-server-state,
+        /// Its project list came on the current connection. Until it does
+        /// (after launch, after a reconnect) `remote-threads` has what it
+        /// had last, if anything, and `thread-presence` can't confirm a
+        /// thread is gone.
+        synced: bool,
+    }
+
+    /// A project on another computer (`remote-threads`).
+    record remote-project {
+        /// Qualified: `remote:<server>:<path on that computer>`.
+        id: string,
+        /// Its folder there: display text only, never a local path.
+        path: string,
+        name: string,
+        /// Its threads' qualified ids in that computer's order (newest first
+        /// unless moved). Empty for a project with no threads.
+        threads: list<string>,
+        /// In a git repository with a main checkout; none if it didn't say.
+        git: option<bool>,
+    }
+
+    /// A thread on another computer (`remote-threads`, `remote-thread-info`).
+    record remote-thread {
+        /// As a local thread's, but `id` is qualified, `cwd` is the qualified
+        /// folder (see above), and a `parent` thread is qualified too.
+        summary: thread-summary,
+        /// Its server's id.
+        server: string,
+        /// Its project's qualified id.
+        project: string,
+        /// The folder it works in there: display text only.
+        path: string,
+        /// The git branch it works on, if it's in a worktree.
+        branch: option<string>,
+        /// Finished since the user last looked at it, on any device (the
+        /// server keeps this mark, so it matches across devices).
+        unseen: bool,
+    }
+
+    /// What a remote server shares (`remote-threads`).
+    record remote-share {
+        /// As `remote-server.synced`.
+        synced: bool,
+        /// In that computer's order.
+        projects: list<remote-project>,
+        /// The threads it has sent summaries of, in no order.
+        threads: list<remote-thread>,
+    }
+
+    /// Whether a thread is there (`thread-presence`), local or remote.
+    enum existence {
+        /// A local thread `threads` lists, or a remote one its server lists.
+        present,
+        /// Confirmed gone: no local thread has the id, or (remote) its
+        /// server's list, received on the current connection, doesn't.
+        removed,
+        /// Its server is offline or needs pairing again: unknown until it's
+        /// back. Keep showing it.
+        offline,
+        /// Its server is connecting and hasn't sent its list yet (at launch,
+        /// say): unknown for now. Keep showing it.
+        pending-sync,
+        /// Its server isn't paired any more (forgotten), or the id names no
+        /// server: it won't come back.
+        forgotten,
+    }
+
+    /// Whether an operation works on a thread (`thread-support`).
+    enum operation-support {
+        supported,
+        /// It works, but only here: this computer keeps it (a tool row
+        /// expanded); the thread's own computer doesn't hear of it.
+        presentation-only,
+        /// Not for this thread: the effect is dropped. Hide or disable it.
+        unavailable,
+    }
+
+    /// The paired computers whose threads this one shows, in Settings'
+    /// order. Pairings under way aren't here (see `remote-computers`).
+    remote-servers: func() -> list<remote-server>;
+    /// What server `server` (its id) shares, as last heard: none if it
+    /// isn't paired.
+    remote-threads: func(server: string) -> option<remote-share>;
+    /// One remote thread by qualified id, as last heard: for its display
+    /// path, project and server. None for a local or unknown id.
+    remote-thread-info: func(id: string) -> option<remote-thread>;
+    /// Whether thread `id` (local or remote) is there. For layouts deciding
+    /// whether to replace a pane: only `removed` and `forgotten` are gone.
+    thread-presence: func(id: string) -> existence;
+    /// Whether `operation` works on thread `thread`. Operations: `read`
+    /// (`thread`, `thread-items`, `thread-item`), `select`, `expand`
+    /// (`toggle-expanded`), `load-earlier`, `send` (`send`, `send-with`,
+    /// `queue-message` and the outbox), `interrupt`, `answer`
+    /// (`answer-permission`, `answer-question`), `settings` (`set-model`,
+    /// `set-effort`, `set-mode`, `rename-thread`, `set-thread-background`),
+    /// `organize` (`pin-thread`, `move-thread`, `archive-thread`,
+    /// `delete-thread`, `move-thread-to-folder`), `fork`, `stop-task`,
+    /// `mark-seen`, and `files` (anything that reads the thread's folder on
+    /// this computer: files, changes, git, terminals, the viewer, `@`
+    /// mentions, attachments by path). An unknown operation, or an unknown
+    /// thread, is `unavailable`.
+    thread-support: func(thread: string, operation: string) -> operation-support;
+
+    /// How much of a remote thread's transcript is held (`remote-transcript`).
+    record remote-transcript-state {
+        /// A view shows it, so it's followed as it changes. Not live: what's
+        /// held is a read cache, which may be out of date or evicted.
+        live: bool,
+        /// Its first reply came since it was (re)opened: until then
+        /// `thread-items` has what was held before, if anything.
+        loaded: bool,
+        /// Items before the first one `thread-items` lists that its server
+        /// still has: `load-earlier` reads them.
+        earlier: u64,
+        loading-earlier: bool,
+        /// Why it couldn't be read, if it couldn't.
+        error: option<string>,
+    }
+
+    /// The state of remote thread `thread`'s transcript: none if nothing of
+    /// it is held. A remote transcript is held while a view shows the
+    /// thread (`thread:<id>` mounted), and kept in memory (at most 32 MiB of
+    /// those no view shows) for a while after.
+    remote-transcript: func(thread: string) -> option<remote-transcript-state>;
+    /// Read further back in remote thread `thread`, while a view shows it.
+    /// The items come with `thread-items-changed`; keep the scroll position
+    /// on the item that was first.
+    load-earlier: func(thread: string);
 }
 
 world plugin {

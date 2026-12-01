@@ -347,3 +347,63 @@ fn the_sidebar_is_never_shown_twice() {
     assert!(t.put(SIDEBAR, How::Auto, None).is_ok());
     assert_eq!(count(&t), 1);
 }
+
+fn local(id: &str, updated_at: u64) -> ThreadSummary {
+    ThreadSummary {
+        id: id.into(),
+        title: None,
+        cwd: "/p".into(),
+        status: ThreadStatus::Idle,
+        updated_at,
+        needs_input: false,
+        pending_question: false,
+        plugin_source: None,
+        parent: None,
+        background: false,
+    }
+}
+
+/// Remote panes (and hidden tabs) stay while their computer is offline or
+/// hasn't sent its list (a cold restore); only a confirmed removal (or a
+/// forgotten computer) repairs them, with a local thread.
+#[test]
+fn remote_panes_are_repaired_only_once_confirmed_gone() {
+    use host::Existence as E;
+    const R: &str = "remote:0123456789abcdef:";
+    let presence = |id: &str| match id.strip_prefix(R) {
+        Some("present") => E::Present,
+        Some("offline") => E::Offline,
+        Some("pending") => E::PendingSync,
+        Some("removed") => E::Removed,
+        _ => E::Forgotten,
+    };
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    for (pane, state) in [(10, "present"), (11, "offline"), (12, "pending"), (13, "removed")] {
+        let mut p = Pane::new(pane, format!("thread:{R}{state}"));
+        p.add_tab(&format!("thread:{R}removed"));
+        p.add_tab(&format!("thread:{R}pending"));
+        assert!(p.switch_tab(0));
+        t.root.insert(3, p, Axis::Horizontal, false, &mut next);
+    }
+    t.root.pane_mut(3).unwrap().show = "thread:l1".into();
+    let threads = vec![local("l1", 5), local("l2", 9)];
+    assert!(t.repair_threads(threads.clone(), Some(format!("{R}present")), presence));
+    let shows = |id| t.root.pane(id).unwrap().show.clone();
+    assert_eq!(shows(10), format!("thread:{R}present"));
+    assert_eq!(shows(11), format!("thread:{R}offline"));
+    assert_eq!(shows(12), format!("thread:{R}pending"));
+    // Removed: the most recent local thread no pane shows.
+    assert_eq!(shows(13), "thread:l2");
+    // Hidden tabs: the removed one closed, the pending one kept.
+    for id in [10, 11, 12] {
+        let tabs = t.root.pane(id).unwrap().tab_shows();
+        assert!(!tabs.contains(&format!("thread:{R}removed").as_str()), "{tabs:?}");
+        assert!(tabs.contains(&format!("thread:{R}pending").as_str()), "{tabs:?}");
+    }
+    // Nothing more to do; and before local threads load, nothing at all.
+    assert!(!t.repair_threads(threads, None, presence));
+    let mut cold = Tiling::default();
+    cold.root.pane_mut(3).unwrap().show = format!("thread:{R}pending");
+    assert!(!cold.repair_threads(Vec::new(), None, presence));
+}

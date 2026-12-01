@@ -1544,3 +1544,20 @@ fn a_host_cant_make_the_client_hold_more_than_the_limits() {
     s.forget();
     assert_eq!(s.thread_bytes, 0);
 }
+
+#[test]
+fn everything_held_can_be_reported_again() {
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    mac.event(&mut s, Event::Thread(summary("a", ThreadStatus::Idle)));
+    mac.event(&mut s, Event::Thread(summary("b", ThreadStatus::Running)));
+    s.take_changes();
+    assert!(s.take_changes().threads.is_empty(), "taken already");
+    s.report_all();
+    assert!(s.take_effects().contains(&Effect::Wake));
+    let changes = s.take_changes();
+    assert!(changes.projects.is_some());
+    let mut ids: Vec<_> = changes.threads.iter().map(|t| t.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["a", "b"]);
+}

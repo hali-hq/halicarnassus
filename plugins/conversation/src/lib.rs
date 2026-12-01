@@ -1902,9 +1902,17 @@ fn open_message_link(arg: &str) {
         return;
     };
     let Some((kind, token)) = url.strip_prefix("mention:").and_then(|m| m.split_once(':')) else {
-        host::open_url(url);
+        // In another computer's thread, a link to a file names one there:
+        // only web links open.
+        if !hal_sdk::is_remote(thread) || url.starts_with("https:") || url.starts_with("http:") {
+            host::open_url(url);
+        }
         return;
     };
+    if hal_sdk::is_remote(thread) {
+        // This computer's plugins offer nothing about another's threads.
+        return;
+    }
     let Ok(item) = item.parse::<u64>() else { return };
     let Some(Item::User((text, _))) = host::thread_item(thread, item) else {
         return;
@@ -1948,6 +1956,9 @@ fn mention_opener(
 /// are drawn once, and the project's file index may still be loading then
 /// (right after launch).
 fn resolve_mention(kind: MentionKind<'_>, cwd: &str, sent: &[SentThread]) -> Option<Resolved> {
+    if hal_sdk::is_remote(cwd) {
+        return resolve_remote_mention(kind, cwd, sent);
+    }
     let file = |path: String| Some(Resolved::new(Ref::file(path)));
     match kind {
         MentionKind::Thread(token) => {
@@ -1971,6 +1982,24 @@ fn resolve_mention(kind: MentionKind<'_>, cwd: &str, sent: &[SentThread]) -> Opt
         }
         MentionKind::File(_) => None,
     }
+}
+
+/// A mention in a message of a thread on another computer (whose folder,
+/// `cwd`, is `remote:<server>:<path>`): a thread sent along with it, as
+/// that computer's (qualified with its server). Files there, and threads
+/// found by title (which would be this computer's), stay text.
+fn resolve_remote_mention(
+    kind: MentionKind<'_>,
+    cwd: &str,
+    sent: &[SentThread],
+) -> Option<Resolved> {
+    let MentionKind::Thread(token) = kind else { return None };
+    let server = cwd.strip_prefix(hal_sdk::remote::PREFIX)?.split_once(':')?.0;
+    let t = sent.iter().find(|t| t.id.is_some() && slug(&t.title) == token)?;
+    let id = format!("{}{server}:{}", hal_sdk::remote::PREFIX, t.id.as_deref()?);
+    let title = t.title.trim();
+    let label = (!title.is_empty()).then(|| format!("@{title}"));
+    Some(Resolved { label, ..Resolved::new(Ref::thread(id)) })
 }
 
 /// A mention that names a file rather than someone: it has a folder or an
@@ -2306,7 +2335,9 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
         None
     };
 
-    let shown_image = read_image(&tool.name, &input, tool.output.as_ref());
+    // A picture Read showed on another computer isn't on this one.
+    let shown_image =
+        read_image(&tool.name, &input, tool.output.as_ref()).filter(|_| !hal_sdk::is_remote(&slot));
     let details = (tool.expanded || pending).then(|| {
         let is_agent = matches!(tool.name.as_str(), "Agent" | "Task");
         div()

@@ -1,0 +1,44 @@
+//! Built once against the WIT of 2026-12-01 (before remote threads) and kept
+//! compiled: the host must still load it and call it.
+use hal_sdk::*;
+
+#[derive(Default)]
+struct Probe {
+    events: u32,
+}
+
+impl Plugin for Probe {
+    fn manifest(&self) -> Manifest {
+        manifest("test.compat-probe", "Compat probe").build()
+    }
+
+    fn render(&mut self, _view: &ViewInfo) -> El {
+        div()
+    }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        let _ = event;
+        self.events += 1;
+    }
+
+    fn call(&mut self, method: &str, args: Vec<String>, _caller: &Caller) -> Result<String, String> {
+        match method {
+            "events" => Ok(self.events.to_string()),
+            "threads" => Ok(format!(
+                "{} {} {:?}",
+                host::projects().len(),
+                host::threads().len(),
+                host::active_thread()
+            )),
+            "thread" => {
+                let id = args.first().cloned().unwrap_or_default();
+                let info = host::thread(&id).map(|t| t.cwd);
+                let items = host::thread_items(&id).len();
+                Ok(format!("{info:?} {items}"))
+            }
+            _ => Err(format!("no method {method}")),
+        }
+    }
+}
+
+export_plugin!(Probe);

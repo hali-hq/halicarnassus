@@ -254,6 +254,11 @@ impl Transcript {
         self.changed.clear();
     }
 
+    /// Send all of it again with the next patch.
+    pub(crate) fn report_all(&mut self) {
+        self.reset = true;
+    }
+
     /// Mark the items `which` picks as changed: they're drawn differently
     /// now (the plugin names a `hal call` row shows changed, say).
     pub(crate) fn redraw(&mut self, which: fn(&proto::Item) -> bool) {

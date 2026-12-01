@@ -225,7 +225,7 @@ impl Plugin for Terminal {
             return Err("Expected a command to run.".into());
         }
         self.attach();
-        let cwd = default_cwd();
+        let cwd = default_cwd()?;
         let Some(id) = self.spawn_command(&cwd, cmd.to_vec()) else {
             if self.pending.is_some() || self.declined {
                 // A pane that asks for permission, then starts a shell.
@@ -454,7 +454,13 @@ impl Terminal {
     /// Start the terminal that waited for permission, in a launcher still
     /// waiting for one if there is (else in a pane beside).
     fn start_pending(&mut self) {
-        let cwd = self.pending.clone().unwrap_or_else(default_cwd);
+        let cwd = match self.pending.clone().map_or_else(default_cwd, Ok) {
+            Ok(cwd) => cwd,
+            Err(err) => {
+                self.error = Some(err);
+                return;
+            }
+        };
         let Some(id) = self.open_term(cwd) else { return };
         match self.launched.iter_mut().find(|(_, launched)| launched.is_empty()) {
             Some((_, launched)) => {
@@ -612,7 +618,13 @@ impl Terminal {
     /// A new shell in the active thread's folder; its id, or `None` if it
     /// couldn't start (see `error` and `pending`).
     fn start(&mut self) -> Option<String> {
-        self.open_term(default_cwd())
+        match default_cwd() {
+            Ok(cwd) => self.open_term(cwd),
+            Err(err) => {
+                self.error = Some(err);
+                None
+            }
+        }
     }
 
     /// View `view` draws terminal `id`: if that's the one waiting for the
@@ -857,13 +869,21 @@ fn error_bar(err: &str) -> El {
         .child(icon_button("x").tooltip("Dismiss").on_click("dismiss-error"))
 }
 
-/// The active thread's folder, else the home folder.
-fn default_cwd() -> String {
-    host::active_thread()
+/// The active thread's folder, else the home folder. A thread on another
+/// computer has no folder here, and a terminal for it isn't one in this
+/// computer's home folder either: `Err` says so.
+fn default_cwd() -> Result<String, String> {
+    let thread = host::active_thread();
+    if thread.as_deref().is_some_and(hal_sdk::is_remote) {
+        return Err("The thread you're in is on another computer: a terminal there isn't \
+                    available."
+            .into());
+    }
+    Ok(thread
         .and_then(|id| host::thread(&id))
         .map(|t| t.cwd)
         .filter(|cwd| !cwd.is_empty())
-        .unwrap_or_else(home_dir)
+        .unwrap_or_else(home_dir))
 }
 
 /// The sandbox has no environment, so $HOME is usually unset: infer it from

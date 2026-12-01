@@ -26,6 +26,12 @@ enum Row {
 
 impl Gallery {
     pub(super) fn note(&mut self, slot: &str, item: Option<&Item>) {
+        // A slot is "<thread>|<item>": another computer's pictures and the
+        // paths its replies link to aren't files on this one.
+        if hal_sdk::is_remote(slot) {
+            self.rows.remove(slot);
+            return;
+        }
         let row = match item {
             Some(Item::Assistant((text, _)))
                 if text.contains('/') && (text.contains(']') || text.contains('<')) =>

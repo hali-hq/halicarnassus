@@ -275,6 +275,9 @@ pub struct Computers {
     jobs: Vec<Job>,
     /// What [`Computers::list`] returns changed.
     changed: bool,
+    /// Paired computers given a new link since last asked: what was open
+    /// on the old one is opened again on it ([`Computers::take_relinked`]).
+    relinked: Vec<String>,
 }
 
 impl Computers {
@@ -310,6 +313,24 @@ impl Computers {
     /// Whether the list changed since last asked.
     pub fn take_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)
+    }
+
+    /// Paired computers given a new link since last asked.
+    pub fn take_relinked(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.relinked)
+    }
+
+    /// Change paired computer `server`'s session, if it has a link now.
+    /// Whether it had one.
+    pub fn run_on(&self, server: &str, change: Change) -> bool {
+        let link = self.paired(server).and_then(|i| self.entries[i].link.as_ref());
+        match link {
+            Some((_, link)) => {
+                link.run(change);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether any computer is paired or pairing (worth browsing for).
@@ -623,6 +644,7 @@ impl Computers {
         let entry = &mut self.entries[i];
         entry.link = Some(link);
         entry.state = State::Connecting;
+        self.relinked.push(server.to_owned());
     }
 
     /// A pairing's key (and entry) was kept, or couldn't be.
@@ -657,6 +679,7 @@ impl Computers {
         entry.pairing = false;
         entry.saving = false;
         entry.problem = unsaved.map(|why| unsaved_note(&why));
+        self.relinked.push(server.to_owned());
         if let Some(connection) = entry.connection.clone() {
             self.connection(i, connection);
         }
@@ -683,10 +706,11 @@ impl Computers {
     }
 
     /// A link's changes came: take them (one from a link that's gone does
-    /// nothing).
-    pub fn drained(&mut self, link: LinkId, drained: Drained) {
-        let Some(i) = self.by_link(link) else { return };
-        let Drained { changes, out, counts } = drained;
+    /// nothing). What a paired computer shares comes back, with its id, for
+    /// [`super::mirror::Mirror::apply`]; a pairing's is dropped.
+    pub fn drained(&mut self, link: LinkId, drained: Drained) -> Option<(String, Changes)> {
+        let i = self.by_link(link)?;
+        let Drained { mut changes, out, counts } = drained;
         let entry = &mut self.entries[i];
         let projects = u32::try_from(counts.0).unwrap_or(u32::MAX);
         let threads = u32::try_from(counts.1).unwrap_or(u32::MAX);
@@ -695,12 +719,21 @@ impl Computers {
             entry.threads = threads;
             self.changed = true;
         }
-        if let Some(connection) = changes.connection {
+        if let Some(connection) = changes.connection.clone() {
             self.connection(i, connection);
         }
         for out in out {
             self.out(i, out);
         }
+        // Read again: the connection or what came out may have shut it, or
+        // made it the paired one.
+        let entry = self.by_link(link).map(|i| &self.entries[i])?;
+        if entry.pairing {
+            return None;
+        }
+        changes.notifications.clear();
+        changes.withdrawn_notifications.clear();
+        Some((entry.saved.id.clone(), changes))
     }
 
     fn connection(&mut self, i: usize, connection: Connection) {

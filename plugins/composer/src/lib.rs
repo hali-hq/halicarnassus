@@ -462,7 +462,7 @@ impl Plugin for Composer {
     }
 
     fn save_state(&self) -> Option<String> {
-        util::save(self)
+        Some(self.saved())
     }
 
     /// For other plugins (`call-plugin`) and `hal call composer …`; both
@@ -556,7 +556,7 @@ impl Plugin for Composer {
             } else {
                 st.focus_pending = true;
             }
-            session::save(SESSION_KEY, self);
+            session::set(SESSION_KEY, &self.saved());
             host::request_render();
             return Ok(format!("Put the message in the composer of thread {thread}."));
         }
@@ -681,7 +681,7 @@ impl Plugin for Composer {
         }
         self.on_event(event);
         if persist {
-            session::save(SESSION_KEY, self);
+            session::set(SESSION_KEY, &self.saved());
         }
     }
 
@@ -722,7 +722,7 @@ impl Plugin for Composer {
                 if self.menu.as_ref().is_some_and(|(t, _)| *t == id) {
                     self.close_menus();
                 }
-                session::save(SESSION_KEY, self);
+                session::set(SESSION_KEY, &self.saved());
             }
             HostEvent::ProcessExited((id, _)) if id.starts_with(worktree::JOB_PREFIX) => {
                 self.worktree_job_exited(&id);
@@ -943,7 +943,9 @@ impl Composer {
                     {
                         self.submit(thread, queue);
                     }
-                } else if let Some(thread) = id.strip_prefix("composer:") {
+                } else if let Some(thread) = id.strip_prefix("composer:")
+                    && !hal_sdk::is_remote(thread)
+                {
                     let st = self.threads.entry(thread.to_owned()).or_default();
                     st.attachments.extend(attachments.into_iter().map(Att::from));
                 }
@@ -1235,6 +1237,18 @@ impl Composer {
         host::kv_set("setup-drafts", util::save(&self.setup_drafts).as_deref());
     }
 
+    /// What's kept of it (over a reload, and in the session store): nothing
+    /// of another computer's threads, whose drafts stay in memory only.
+    fn saved(&self) -> String {
+        let mut saved = hal_sdk::json::Persist::to_json(self);
+        if let hal_sdk::json::Value::Object(map) = &mut saved
+            && let Some(hal_sdk::json::Value::Object(threads)) = map.get_mut("threads")
+        {
+            threads.retain(|thread, _| !hal_sdk::is_remote(thread));
+        }
+        saved.to_string()
+    }
+
     /// Send the input, steer a running turn, or queue for the next turn.
     fn submit(&mut self, thread: &str, queue: bool) {
         // Not while it may not send (as for `hal` input, which the app doesn't
@@ -1242,6 +1256,12 @@ impl Composer {
         // or hold it for images still coming in.
         if !matches!(host::capability("threads"), CapabilityState::Allowed) {
             host::log("not sending: this plugin may not drive threads right now");
+            return;
+        }
+        // A thread on another computer that can't take messages (yet): keep
+        // the draft rather than send it nowhere.
+        if hal_sdk::is_remote(thread) && !hal_sdk::remote::supports(thread, "send") {
+            host::log("not sending: threads on other computers are read-only for now");
             return;
         }
         let st = self.threads.entry(thread.to_owned()).or_default();
@@ -1303,6 +1323,11 @@ impl Composer {
     /// downscaled); they arrive as `input-attachments` for
     /// "import:<n>:<thread>", and show as pending until then.
     fn attach_paths(&mut self, thread: &str, paths: Vec<String>) {
+        // This computer's files mean nothing to another computer's thread,
+        // and nothing here picks bytes to upload to one (yet).
+        if hal_sdk::is_remote(thread) && !hal_sdk::remote::supports(thread, "files") {
+            return;
+        }
         let (images, others): (Vec<String>, Vec<String>) =
             paths.into_iter().partition(|path| is_image(path));
         if !images.is_empty() {

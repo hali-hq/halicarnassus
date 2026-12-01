@@ -10,20 +10,27 @@
 //! - `network.rs`: network changes. Bonjour answers with a paired
 //!   computer's local address come from `remote::Browser`, beside the
 //!   server's own advertisement.
+//! - `ids.rs`: qualified ids (`remote:<server>:<id>`) and the typed target
+//!   reads and effects route by (stage 3).
+//! - `mirror.rs`: what paired computers share (projects, threads, the
+//!   transcripts views show), in memory only.
+//! - `routing.rs`: the host's two seams for remote ids: reads (for
+//!   `host_api`) and effects (for the dispatcher).
 //!
-//! What this stage keeps of a computer is its connection state and how
-//! many projects and threads it shares (Settings → Computers). Nothing it
-//! sends is shown elsewhere yet, so nothing of it is exported again to
-//! this app's own phones or clients: `src/remote/` serves local threads
-//! only. Its notifications, clipboard, link and view effects are dropped
-//! (the client has no extension for views).
+//! What another computer shares is never exported again to this app's own
+//! phones or clients: `src/remote/` serves local threads only. Its
+//! notifications, clipboard, link and view effects are dropped (the client
+//! has no extension for views); notifications come in stage 4.
 //!
 //! Pairing links and codes stay in memory: never in Settings, the log, or
 //! what `hal` prints.
 
 mod driver;
+pub mod ids;
+mod mirror;
 mod model;
 mod network;
+pub mod routing;
 mod secrets;
 
 use std::sync::{Arc, mpsc as std_mpsc};
@@ -32,6 +39,7 @@ use futures::{StreamExt as _, channel::mpsc};
 use gpui::{App, AppContext as _, Global};
 use serde::{Deserialize, Serialize};
 
+pub use mirror::{Presence, ServerState};
 pub use model::{Action, Listed, State};
 
 use model::{Computers, Done, Job, LinkId};
@@ -91,6 +99,25 @@ struct Global_ {
 
 impl Global for Global_ {}
 
+/// What paired computers share ([`mirror::Mirror`]), apart from their
+/// connections so tests can fill it without any.
+#[derive(Default)]
+pub struct Remotes {
+    pub mirror: mirror::Mirror,
+}
+
+impl Global for Remotes {}
+
+/// The channel the host says on that remote servers changed: one came or
+/// went, its state or name changed, or its project list did
+/// (`channel-changed`). Not for streaming updates.
+pub const SERVERS_CHANNEL: &str = "hal.remote/servers";
+
+/// What paired computers share, if it's set up.
+pub fn mirror(cx: &App) -> Option<&mirror::Mirror> {
+    cx.try_global::<Remotes>().map(|r| &r.mirror)
+}
+
 /// Load the paired computers and connect to them. Once, at launch.
 pub fn init(cx: &mut App) {
     let (tx, mut rx) = mpsc::unbounded();
@@ -102,6 +129,7 @@ pub fn init(cx: &mut App) {
     .detach();
     let saved = crate::settings::get(|s| s.computers.clone());
     let model = Computers::load(saved);
+    cx.set_global(Remotes::default());
     cx.set_global(Global_ {
         model,
         tx,
@@ -117,18 +145,25 @@ pub fn init(cx: &mut App) {
     })
     .detach();
     settle(cx);
+    // At launch too: a cold restore finds its servers connecting, not gone.
+    sync_servers(cx);
 }
 
 fn handle(msg: Msg, cx: &mut App) {
     let mut new_link = link_maker(cx);
     let model = &mut cx.global_mut::<Global_>().model;
+    let mut shared = None;
     match msg {
-        Msg::Drained(link, drained) => model.drained(link, *drained),
+        Msg::Drained(link, drained) => shared = model.drained(link, *drained),
         Msg::Done(done) => model.done(done, &mut new_link),
         Msg::Network { lan, tailnet } => model.network_changed(lan, tailnet),
         Msg::Lan { server, addr } => model.lan(&server, addr.as_deref()),
     }
     settle(cx);
+    if let Some((server, changes)) = shared {
+        let applied = cx.global_mut::<Remotes>().mirror.apply(&server, changes);
+        routing::tell(applied, cx);
+    }
 }
 
 /// After a change: start the jobs it queued, watch the network and browse
@@ -179,6 +214,88 @@ fn settle(cx: &mut App) {
     }
     if cx.global_mut::<Global_>().model.take_changed() {
         crate::plugins::settings_changed(cx);
+        sync_servers(cx);
+    }
+    // A new link has none of the old one's subscriptions.
+    for server in cx.global_mut::<Global_>().model.take_relinked() {
+        let mirror = &mut cx.global_mut::<Remotes>().mirror;
+        mirror.relinked(&server);
+        let live = mirror.live(&server);
+        let model = &cx.global::<Global_>().model;
+        // A pairing that became the paired link got its lists while they
+        // weren't taken: have them again.
+        model.run_on(&server, Box::new(hal_remote_client::Session::report_all));
+        for thread in live {
+            model.run_on(&server, Box::new(move |s| s.open_thread(thread)));
+        }
+    }
+}
+
+/// The paired computers, as the mirror keeps them: a pairing under way
+/// isn't one (pairing a paired one again lists it twice; the paired one
+/// counts).
+fn sync_servers(cx: &mut App) {
+    let servers: Vec<mirror::ServerInfo> = cx
+        .global::<Global_>()
+        .model
+        .list()
+        .into_iter()
+        .filter(|c| !c.pairing)
+        .map(|c| mirror::ServerInfo {
+            state: match c.state {
+                State::Connected => ServerState::Connected,
+                State::Loading | State::Connecting | State::Comparing { .. } => {
+                    ServerState::Connecting
+                }
+                State::Offline { .. } => ServerState::Offline,
+                State::Unpaired { .. } => ServerState::Unpaired,
+            },
+            id: c.id,
+            name: c.name,
+        })
+        .collect();
+    if cx.global_mut::<Remotes>().mirror.set_servers(servers) {
+        routing::servers_changed(cx);
+        // A pane may show a thread of a server that just came (or went).
+        let shown = crate::plugins::screen::view_references(cx);
+        views_shown(shown.iter().map(String::as_str), cx);
+    }
+}
+
+/// Subscribe to the remote threads `shown` (views' references, one per
+/// view), and from the ones no view shows any more.
+pub fn views_shown<'a>(shown: impl Iterator<Item = &'a str>, cx: &mut App) {
+    if cx.try_global::<Remotes>().is_none() {
+        return;
+    }
+    let mut counts = std::collections::BTreeMap::<(String, String), u32>::new();
+    for reference in shown {
+        let Some(remote) = reference.strip_prefix("thread:").and_then(ids::remote) else {
+            continue;
+        };
+        *counts.entry((remote.server.to_owned(), remote.id.to_owned())).or_default() += 1;
+    }
+    let subs = cx.global_mut::<Remotes>().mirror.set_consumers(&counts);
+    let Some(global) = cx.try_global::<Global_>() else { return };
+    for sub in subs {
+        match sub {
+            mirror::Sub::Open { server, thread } => {
+                global.model.run_on(&server, Box::new(move |s| s.open_thread(thread)))
+            }
+            mirror::Sub::Close { server, thread } => {
+                global.model.run_on(&server, Box::new(move |s| s.close_thread(&thread)))
+            }
+        };
+    }
+}
+
+/// Read further back in remote thread `thread`, if a view shows it.
+pub fn load_earlier(thread: ids::Remote, cx: &mut App) {
+    let live = mirror(cx).and_then(|m| m.transcript(thread)).is_some_and(|held| held.live());
+    let Some(global) = cx.try_global::<Global_>() else { return };
+    if live {
+        let id = thread.id.to_owned();
+        global.model.run_on(thread.server, Box::new(move |s| s.load_earlier(&id)));
     }
 }
 

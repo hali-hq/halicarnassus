@@ -115,6 +115,7 @@
 #[path = "bindings.rs"]
 pub mod bindings;
 
+pub mod remote;
 #[doc(hidden)]
 pub mod rt;
 
@@ -150,6 +151,7 @@ pub use bindings::hal::plugin::host;
 pub use bindings::hal::plugin::types::*;
 pub use el::*;
 pub use reference::Ref;
+pub use remote::is_remote;
 pub use vector::{expand_vector_action, vector};
 pub use worker::Worker;
 

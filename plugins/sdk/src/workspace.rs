@@ -61,6 +61,15 @@ impl Here {
         }
     }
 
+    /// It's a thread or project on another computer: panels that need its
+    /// files say they aren't available (`crate::remote::NOT_HERE`).
+    pub fn remote(&self) -> bool {
+        match self {
+            Here::Thread(id) | Here::Project(id) => crate::is_remote(id),
+            Here::Nothing | Here::Unknown => false,
+        }
+    }
+
     /// The thread, if it's one.
     pub fn thread(&self) -> Option<&str> {
         match self {
@@ -70,8 +79,13 @@ impl Here {
     }
 
     /// The folder to open on: a thread's checkout's top folder where it works
-    /// now (a worktree it went into, say), or the project's folder.
+    /// now (a worktree it went into, say), or the project's folder. None for
+    /// a thread or project on another computer: its folder isn't here (see
+    /// [`Here::remote`]).
     pub fn folder(&self) -> Option<String> {
+        if self.remote() {
+            return None;
+        }
         match self {
             Here::Thread(thread) => {
                 let location = host::thread_location(thread)?;

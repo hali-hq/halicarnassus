@@ -241,13 +241,14 @@ impl Inner {
     /// Take what changed and hand it to the app.
     fn drain(&mut self) {
         self.draining = false;
-        // Only what the app uses goes to the main thread (this stage shows
-        // the connection and counts): the rest, perhaps thousands of thread
-        // summaries from a big host, is dropped here, not there.
-        let mut taken = self.client.run(Session::take_changes);
-        let connection = taken.connection.take();
-        drop(taken);
-        let changes = hal_remote_client::Changes { connection, ..Default::default() };
+        // Only what the app uses goes to the main thread: the connection,
+        // the lists and the transcripts views show. Notifications and item
+        // details (stage 4) are dropped here, not there.
+        let mut changes = self.client.run(Session::take_changes);
+        changes.notifications.clear();
+        changes.withdrawn_notifications.clear();
+        changes.details.clear();
+        changes.plugins = None;
         let counts = self.client.session().counts();
         let out = std::mem::take(&mut self.out);
         self.pump();

@@ -428,7 +428,7 @@ struct PendingItems(Option<std::collections::BTreeMap<String, u64>>);
 
 impl gpui::Global for PendingItems {}
 
-fn items_changed(thread: String, count: u64, cx: &mut App) {
+pub(crate) fn items_changed(thread: String, count: u64, cx: &mut App) {
     let pending = cx.default_global::<PendingItems>();
     if let Some(waiting) = &mut pending.0 {
         waiting.insert(thread, count);

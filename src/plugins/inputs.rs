@@ -71,6 +71,9 @@ pub fn export(cx: &App) -> Vec<InputHandoff> {
     inputs
         .map
         .iter()
+        // An input for another computer's thread (`composer:remote:…`)
+        // isn't handed over: the handoff is written to disk.
+        .filter(|(_, id, _)| !id.contains(crate::computers::ids::PREFIX))
         .filter_map(|(plugin, id, entry)| {
             let input = entry.entity.read(cx);
             (!input.text().is_empty()).then(|| InputHandoff {

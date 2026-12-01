@@ -491,9 +491,11 @@ fn threads(cx: &App) -> Vec<Entity<Thread>> {
 /// prefix (also as `thread:<id>`), an `@thread:<title-slug>` mention, or its
 /// Claude session id.
 fn find(given: &str, cx: &App) -> Result<Entity<Thread>, String> {
-    let all = threads(cx);
     let key = given.trim().trim_start_matches('@');
     let key = key.strip_prefix("thread:").unwrap_or(key);
+    // Before any prefix or title matching: never a local thread instead.
+    refuse_remote(key)?;
+    let all = threads(cx);
     let pick = |matches: Vec<Entity<Thread>>, what: &str| match matches.as_slice() {
         [one] => Some(Ok(one.clone())),
         [] => None,
@@ -527,6 +529,18 @@ fn find(given: &str, cx: &App) -> Result<Entity<Thread>, String> {
     })
 }
 
+/// `hal thread` doesn't reach threads on other computers (T-gfek): one
+/// named by its qualified id is refused, not matched against local ones.
+fn refuse_remote(key: &str) -> Result<(), String> {
+    if crate::computers::ids::is_remote(key) {
+        return Err(format!(
+            "“{key}” is a thread on another computer: `hal thread` works on this computer's \
+             threads only."
+        ));
+    }
+    Ok(())
+}
+
 /// A title as `@thread:` mentions spell it: "Fix the build!" -> "fix-the-build".
 /// The composer's `slug` (plugins/composer) must stay the same.
 fn title_slug(title: &str) -> String {
@@ -548,6 +562,7 @@ fn title_slug(title: &str) -> String {
 /// An archived thread's full id, by id or unique id prefix.
 fn find_archived(id: &str, cx: &App) -> Result<String, String> {
     let id = id.trim();
+    refuse_remote(id.strip_prefix("thread:").unwrap_or(id))?;
     if id.len() < 4 {
         return Err(format!(
             "“{id}” is too short to identify a thread (use 4+ characters of its id)."

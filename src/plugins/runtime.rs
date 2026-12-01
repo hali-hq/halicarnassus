@@ -300,6 +300,8 @@ pub enum Effect {
     Screenshot(PathBuf, u32),
     /// `watch`: start (true) or stop following changes at a path.
     Watch(PathBuf, bool),
+    /// `load-earlier`: read further back in a remote thread.
+    LoadEarlier(String),
     /// `move-to-new-worktree`: move an untouched thread into a new worktree
     /// named after its title, the one `text` (its first message) gets.
     MoveToWorktree {
@@ -818,6 +820,31 @@ mod tests {
         assert!(usage.memory_growing(16 * page, cap, None).unwrap(), "up to it");
         assert_eq!(usage.memory, MAX_MEMORY);
         assert!(!usage.memory_growing(cap, cap + page, None).unwrap(), "not a page more");
+    }
+
+    /// A plugin built against the WIT of 2026-12-01, before remote threads
+    /// (`fixtures/compat_probe/`, kept compiled): the host must still link
+    /// it, hand it events and take its calls. Additions to the WIT that
+    /// change an existing record, variant or function break this.
+    #[test]
+    fn loads_a_plugin_built_against_an_older_wit() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let rt = Runtime::new().expect("the runtime starts");
+            let wasm = include_bytes!("fixtures/compat_probe.wasm");
+            let component = Component::new(rt.engine(), wasm).expect("it compiles");
+            let (mut instance, manifest) =
+                rt.instantiate(&component, BTreeMap::new(), cx).expect("it links");
+            assert_eq!(manifest.id, "test.compat-probe");
+            instance.call_init(cx, None).expect("init");
+            let event =
+                t::HostEvent::ActiveThreadChanged(Some("remote:0123456789abcdef:t1".into()));
+            instance.call(cx, |p, s| p.call_on_host_event(s, &event)).expect("an event");
+            let caller = t::Caller { plugin: None, thread: None, cwd: String::new() };
+            let events =
+                instance.call(cx, |p, s| p.call_call(s, "events", &[], &caller)).expect("a call");
+            assert_eq!(events, Ok("1".to_owned()));
+        });
     }
 
     /// The answer to `action` of `plugin`'s commit, once the storage writer

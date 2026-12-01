@@ -14,6 +14,12 @@
       "by": "Paulius Imbrasas",
       "text": "Split (2026-12-01, as stage 2 was): this task is the host and plugin-logic half: qualified ids, the two seams, active-pane targeting, the local-I/O boundary in every plugin it lists plus its test, the additive WIT (remote-servers, remote-threads, existence lookup, capabilities, servers-changed event), layout repair, reference-counted transcript subscriptions with a byte-bounded memory-only cache, and routing thread-item reads so the conversation plugin can render a remote thread. The sidebar section and the look of a read-only remote pane are T-iwvq (Neon, after this one).",
       "thread": "Desktop remote session support"
+    },
+    {
+      "at": 1796133393,
+      "by": "Paulius Imbrasas",
+      "text": "Landed on main (branch remote-client-routing). Qualified ids `remote:<server>:<id>` with a typed Local|Remote target (src/computers/ids.rs); reads and effects routed at two seams (src/computers/routing.rs); a remote active thread apart from the last local one (AppState::remote_active); a memory-only mirror with ref-counted transcript subscriptions and a 32 MiB read cache (src/computers/mirror.rs); the local-I/O boundary in the host and plugins with a colliding-paths test; additive WIT: remote-servers, remote-threads, remote-thread-info, thread-presence, thread-support, remote-transcript, load-earlier. thread-info.cwd of a remote thread is the qualified folder; display path is remote-thread-info.path. Server changes go out as channel-changed(\"hal.remote/servers\"): a new host-event case breaks compiled plugins (compat test). Layout repair uses thread-presence. See docs/history/2026-12-01.md.",
+      "thread": "T-fv8y: remote client 3/5, routing and boundary (host)"
     }
   ],
   "created": 1796094801,
@@ -24,7 +30,7 @@
   ],
   "priority": 3,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Remote client 3/5: qualified routing, local-I/O boundary, remote threads in the WIT (host)",
-  "updated": 1796129831
+  "updated": 1796133393
 }

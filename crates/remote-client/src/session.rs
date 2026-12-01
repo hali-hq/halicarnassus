@@ -1763,6 +1763,19 @@ impl<E: Extension> Session<E> {
         }
     }
 
+    /// Report everything held again with the next changes: the projects,
+    /// every thread, and each open transcript whole. For a caller that
+    /// dropped what came before (it took a pairing's changes as not yet its
+    /// own, say).
+    pub fn report_all(&mut self) {
+        self.dirty.projects = true;
+        self.dirty.threads.extend(self.threads.keys().cloned());
+        for transcript in self.open.values_mut() {
+            transcript.report_all();
+        }
+        self.wake();
+    }
+
     /// How many projects and threads the host shares, as kept.
     pub fn counts(&self) -> (usize, usize) {
         (self.projects.len(), self.threads.len())

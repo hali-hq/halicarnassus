@@ -97,7 +97,15 @@ impl Source {
             Go to a thread, or pick a worktree in the menu above.";
         match self {
             Source::Follow | Source::Launcher => {
-                workspace::here().or_active_thread().folder().ok_or(NOTHING_HERE)
+                let here = workspace::here().or_active_thread();
+                if here.remote() {
+                    return Err(hal_sdk::remote::NOT_HERE);
+                }
+                here.folder().ok_or(NOTHING_HERE)
+            }
+            // Another computer's thread or folder: its checkout isn't here.
+            Source::Thread(id) | Source::Folder(id) if hal_sdk::is_remote(id) => {
+                Err(hal_sdk::remote::NOT_HERE)
             }
             Source::Thread(thread) => crate::checkout_of(thread).ok_or("The thread is gone."),
             Source::Folder(folder) => Ok(folder.clone()),

@@ -2098,10 +2098,11 @@ fn check_mention_kind(kind: &str) -> Result<(), String> {
 }
 
 /// Note the active thread's folder; true if that changes which project
-/// plugins are in scope.
+/// plugins are in scope. A thread on another computer has none here: no
+/// project's plugins serve it.
 pub fn update_active_cwd(cx: &mut App) -> bool {
     let state = app_state::get(cx);
-    let cwd = state.read(cx).active.as_ref().map(|t| t.read(cx).cwd.clone());
+    let cwd = state.read(cx).active_local().map(|t| t.read(cx).cwd.clone());
     let registry = cx.global::<PluginRegistry>();
     if registry.active_cwd == cwd {
         return false;
@@ -2285,6 +2286,8 @@ fn reach(effect: &Effect) -> Reach {
         // Its handler tells Settings itself, once there's news.
         | Effect::Remote(_)
         | Effect::Computers(_)
+        // What it loads comes back with `thread-items-changed`.
+        | Effect::LoadEarlier(_)
         // A frame later, `channel-changed` reaches those who listed the
         // channel; the publisher handled something already.
         | Effect::Publish { .. }
@@ -2409,8 +2412,21 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
 /// [`apply_effects`] for a plugin's `call` that thread `thread` made (`hal
 /// call`): what it opens goes to that thread's workspace (see [`open_near`]).
 fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>, cx: &mut App) {
+    use crate::computers::routing::{self, Route};
+    // A thread or folder on another computer: carried out there (it tells
+    // whom it concerns itself), or dropped, in its place among the others.
+    // Never applied to a local thread or the local disk, and nothing redraws
+    // for what's dropped.
+    let effects: Vec<(Effect, Route)> = effects
+        .into_iter()
+        .map(|effect| {
+            let route = routing::route(&effect);
+            (effect, route)
+        })
+        .collect();
+    let local = || effects.iter().filter(|(_, r)| *r == Route::Local).map(|(e, _)| e);
     let mut change = Change::default();
-    for effect in &effects {
+    for effect in local() {
         match reach(effect) {
             Reach::Nothing => continue,
             Reach::Own => {}
@@ -2420,15 +2436,25 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
         change.plugin = Some(plugin_id.to_owned());
     }
     if change.plugin.is_some() && trace_epoch() {
-        let kinds: Vec<String> = effects
-            .iter()
+        let kinds: Vec<String> = local()
             .filter(|e| !matches!(reach(e), Reach::Nothing))
             .map(|e| format!("{e:?}").chars().take(60).collect())
             .collect();
         eprintln!("[epoch] effects from {plugin_id}: {kinds:?}");
     }
     let state = app_state::get(cx);
-    for effect in effects {
+    for (effect, route) in effects {
+        match route {
+            Route::Local => {}
+            Route::Remote => {
+                routing::apply(plugin_id, &effect, cx);
+                continue;
+            }
+            Route::Refused(why) => {
+                plugin_log!(plugin_id, "[remote] dropped: {why}");
+                continue;
+            }
+        }
         if !matches!(reach(&effect), Reach::Nothing) {
             super::storm::effect_applied(plugin_id, &effect, cx);
         }
@@ -3022,6 +3048,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::Changed(_) => {}
             Effect::LogToDiskChanged => super::log_to_disk_changed(cx),
             Effect::Remote(action) => crate::remote::act(action, cx),
+            Effect::LoadEarlier(thread) => crate::computers::routing::load_earlier(&thread, cx),
             Effect::Computers(action) => {
                 // It changed since the host call checked it (rare): say so
                 // in the plugin's log.

@@ -1,0 +1,543 @@
+//! What the computers this app is a client of share, as it keeps it: in
+//! memory only, never on disk. Pure state, so it can be tested; `mod.rs`
+//! feeds it each link's changes and carries out the subscriptions it asks
+//! for.
+//!
+//! - **Servers** come from the computers' list ([`Mirror::set_servers`]):
+//!   only paired ones, under their own ids. Forgetting one drops all it
+//!   shared.
+//! - **Projects and threads** are each server's last lists. They stay while
+//!   it's offline (greyed by whoever draws them). `synced` says a project
+//!   list came on the current connection: until it does after launch,
+//!   nothing about a thread is known ([`Presence::PendingSync`]).
+//! - **Transcripts** are held per thread while a view shows it, counted
+//!   ([`Mirror::set_consumers`]): the first view subscribes, a second one
+//!   doesn't open it again (which would reset it), and the last one going
+//!   unsubscribes without discarding it. What no view shows stays as a
+//!   read cache until [`CACHE_BYTES`] is reached, least recently shown
+//!   first out. One a view shows is never evicted: its size is bounded by
+//!   the client already ([`hal_remote_client::MAX_HELD_ITEMS`]).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use hal_remote_client::{Changes, Connection, RawPatch};
+use hal_remote_proto as proto;
+
+use super::ids::{Remote, qualify};
+
+/// The most all transcripts no view shows may hold together (bytes, by
+/// [`item_bytes`]). Past it, the least recently shown go.
+pub const CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Where a server stands, as plugins see it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerState {
+    Connected,
+    /// Connecting, or reading its key at launch.
+    Connecting,
+    Offline,
+    /// Needs pairing again (its key is missing).
+    Unpaired,
+}
+
+/// A paired server as the computers' list has it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub id: String,
+    pub name: String,
+    pub state: ServerState,
+}
+
+/// Whether a thread is there, as far as the app knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    Present,
+    /// Confirmed gone: its server's list, received on this connection,
+    /// doesn't have it.
+    Removed,
+    /// Its server is offline (or needs pairing again): unknown till it's back.
+    Offline,
+    /// Its server is connecting and hasn't sent its list yet.
+    PendingSync,
+    /// Its server isn't paired (any more).
+    Forgotten,
+}
+
+/// A subscription to start or stop on a server's link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sub {
+    Open { server: String, thread: String },
+    Close { server: String, thread: String },
+}
+
+/// What applying a link's changes changed, for telling plugins.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// The server's projects (or its state): every list of it.
+    pub list: bool,
+    /// Threads whose summaries changed, qualified.
+    pub threads: Vec<String>,
+    /// Threads whose transcripts changed, qualified, with their item count.
+    pub items: Vec<(String, u64)>,
+}
+
+/// One server's lists.
+#[derive(Debug)]
+pub struct Server {
+    pub info: ServerInfo,
+    /// Its project list came on this connection.
+    pub synced: bool,
+    pub projects: Vec<proto::Project>,
+    pub threads: HashMap<String, proto::ThreadSummary>,
+}
+
+impl Server {
+    /// Whether its last lists have `thread`: in a project's list, or as a
+    /// summary that came after them.
+    fn lists(&self, thread: &str) -> bool {
+        self.threads.contains_key(thread)
+            || self.projects.iter().any(|p| p.threads.iter().any(|t| t == thread))
+    }
+}
+
+/// A thread's transcript, as held.
+#[derive(Debug, Default)]
+pub struct Held {
+    /// Items before the first one held that its server still has.
+    pub earlier: u64,
+    items: Vec<proto::Item>,
+    /// Each item's revision for plugins (changes when the item does).
+    revs: Vec<u64>,
+    /// Where each item is in `items`, by id: rows are read one at a time
+    /// while a transcript draws.
+    places: HashMap<u64, usize>,
+    /// Its first reply came (since it was last subscribed to).
+    pub loaded: bool,
+    pub loading_earlier: bool,
+    pub error: Option<String>,
+    /// Items the user expanded here (a tool's output, thinking): this
+    /// app's own, never sent.
+    expanded: HashSet<u64>,
+    /// Views showing it.
+    consumers: u32,
+    /// What it holds, by [`item_bytes`].
+    bytes: usize,
+    /// When a view last stopped showing it, for eviction.
+    shown_at: u64,
+}
+
+impl Held {
+    /// (item id, revision), oldest first.
+    #[cfg(test)]
+    pub fn keys(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.entries().map(|(item, rev)| (item.id, rev))
+    }
+
+    /// Each item with its revision, oldest first.
+    pub fn entries(&self) -> impl Iterator<Item = (&proto::Item, u64)> + '_ {
+        self.items.iter().zip(self.revs.iter().copied())
+    }
+
+    pub fn item(&self, id: u64) -> Option<&proto::Item> {
+        self.items.get(*self.places.get(&id)?)
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn expanded(&self, id: u64) -> bool {
+        self.expanded.contains(&id)
+    }
+
+    /// A view shows it, so it's followed.
+    pub fn live(&self) -> bool {
+        self.consumers > 0
+    }
+
+    /// Apply a patch (see [`RawPatch`]'s docs). Whether anything changed.
+    fn apply(&mut self, patch: RawPatch, next_rev: &mut u64) -> bool {
+        let flags = (patch.loaded, patch.loading_earlier, patch.error.clone());
+        let changed_flags = flags != (self.loaded, self.loading_earlier, self.error.clone());
+        (self.loaded, self.loading_earlier, self.error) = flags;
+        if patch.reset && !patch.loaded && patch.items.is_empty() && !self.items.is_empty() {
+            // Opened again (shown again, or the connection came back):
+            // what's held stays readable until the reply replaces it.
+            return changed_flags;
+        }
+        let mut bump = || {
+            *next_rev += 1;
+            *next_rev
+        };
+        let mut changed = changed_flags;
+        if patch.reset {
+            // Items that didn't change keep their revisions, so rows drawn
+            // already aren't drawn again (scrolling back resets the list).
+            let old: HashMap<u64, (&proto::Item, u64)> = self
+                .items
+                .iter()
+                .zip(&self.revs)
+                .map(|(item, rev)| (item.id, (item, *rev)))
+                .collect();
+            let revs: Vec<u64> = patch
+                .items
+                .iter()
+                .map(|item| match old.get(&item.id) {
+                    Some((held, rev)) if same(held, item) => *rev,
+                    _ => bump(),
+                })
+                .collect();
+            self.items = patch.items;
+            self.revs = revs;
+            self.earlier = patch.earlier;
+            changed = true;
+        } else {
+            for item in patch.items {
+                let Some(place) = item.ix.checked_sub(self.earlier) else { continue };
+                let place = usize::try_from(place).unwrap_or(usize::MAX);
+                if place < self.items.len() {
+                    self.items[place] = item;
+                    self.revs[place] = bump();
+                } else if place == self.items.len() {
+                    self.items.push(item);
+                    self.revs.push(bump());
+                } else {
+                    // A gap: the client resets the list when it has the rest.
+                    continue;
+                }
+                changed = true;
+            }
+            let keep =
+                usize::try_from(patch.len.saturating_sub(self.earlier)).unwrap_or(usize::MAX);
+            if self.items.len() > keep {
+                self.items.truncate(keep);
+                self.revs.truncate(keep);
+                changed = true;
+            }
+        }
+        self.places = self.items.iter().enumerate().map(|(i, item)| (item.id, i)).collect();
+        self.expanded.retain(|id| self.places.contains_key(id));
+        self.bytes = self.items.iter().map(item_bytes).sum();
+        changed
+    }
+}
+
+/// The same item, wherever it is (`ix` aside).
+fn same(a: &proto::Item, b: &proto::Item) -> bool {
+    a.id == b.id && a.at == b.at && a.kind == b.kind && a.meta == b.meta
+}
+
+/// About what holding `item` costs: its texts, which the server chooses the
+/// length of.
+pub fn item_bytes(item: &proto::Item) -> usize {
+    use proto::ItemKind as K;
+    let images = |images: &[proto::ImageRef]| images.iter().map(|i| i.0.len()).sum::<usize>();
+    let kind = match &item.kind {
+        K::User { text, images: imgs, sender, .. } => {
+            text.len() + images(imgs) + sender.as_ref().map_or(0, String::len)
+        }
+        K::Assistant { text, images: linked, .. } => {
+            text.len() + linked.iter().map(|l| l.target.len() + l.image.0.len()).sum::<usize>()
+        }
+        K::Thinking { text, .. } => text.len(),
+        K::Tool(tool) => {
+            let questions: usize = tool
+                .questions
+                .iter()
+                .map(|q| {
+                    q.question.len()
+                        + q.header.len()
+                        + q.options
+                            .iter()
+                            .map(|o| o.label.len() + o.description.len())
+                            .sum::<usize>()
+                })
+                .sum();
+            let answers: usize =
+                tool.answers.iter().map(|a| a.question.len() + a.answer.len()).sum();
+            tool.name.len()
+                + tool.summary.len()
+                + tool.input.len()
+                + tool.output.as_ref().map_or(0, |o| o.text.len())
+                + questions
+                + answers
+                + images(&tool.images)
+        }
+        K::TurnEnd { subtype, .. } => subtype.len(),
+        K::Notice { text, .. } => text.len(),
+        K::Unknown => 0,
+    };
+    let meta = item.meta.as_ref().map_or(0, |m| {
+        m.label.len()
+            + m.preview.len()
+            + m.turn.as_ref().map_or(0, String::len)
+            + m.sender.as_ref().map_or(0, |s| s.name.len() + s.reference.len())
+            + m.tool
+                .as_ref()
+                .map_or(0, |t| t.id.len() + t.last_step.as_ref().map_or(0, String::len))
+            + m.turn_end.as_ref().map_or(0, |e| e.message.as_ref().map_or(0, String::len))
+    });
+    // What every item costs besides its texts.
+    const OVERHEAD: usize = 96;
+    kind + meta + OVERHEAD
+}
+
+/// What the paired servers share.
+#[derive(Debug)]
+pub struct Mirror {
+    /// In the computers' list's order.
+    servers: Vec<Server>,
+    /// By (server, thread id).
+    transcripts: HashMap<(String, String), Held>,
+    next_rev: u64,
+    /// Counts views coming and going, for eviction's order.
+    clock: u64,
+    /// See [`CACHE_BYTES`].
+    cache_bytes: usize,
+}
+
+impl Default for Mirror {
+    fn default() -> Self {
+        Mirror::with_cache(CACHE_BYTES)
+    }
+}
+
+impl Mirror {
+    pub fn with_cache(cache_bytes: usize) -> Self {
+        Mirror {
+            servers: Vec::new(),
+            transcripts: HashMap::new(),
+            next_rev: 0,
+            clock: 0,
+            cache_bytes,
+        }
+    }
+
+    pub fn servers(&self) -> &[Server] {
+        &self.servers
+    }
+
+    pub fn server(&self, id: &str) -> Option<&Server> {
+        self.servers.iter().find(|s| s.info.id == id)
+    }
+
+    fn server_mut(&mut self, id: &str) -> Option<&mut Server> {
+        self.servers.iter_mut().find(|s| s.info.id == id)
+    }
+
+    /// The paired servers now. Ones gone (forgotten) take all they shared
+    /// with them; one going offline keeps its lists, and needs a new list
+    /// before what it says counts again. Whether any changed.
+    pub fn set_servers(&mut self, list: Vec<ServerInfo>) -> bool {
+        let mut changed = list.len() != self.servers.len();
+        let mut old: Vec<Server> = std::mem::take(&mut self.servers);
+        for info in list {
+            let server = match old.iter().position(|s| s.info.id == info.id) {
+                Some(i) => {
+                    let mut server = old.swap_remove(i);
+                    if server.info != info {
+                        changed = true;
+                        if info.state != ServerState::Connected {
+                            server.synced = false;
+                        }
+                        server.info = info;
+                    }
+                    server
+                }
+                None => {
+                    changed = true;
+                    Server { info, synced: false, projects: Vec::new(), threads: HashMap::new() }
+                }
+            };
+            self.servers.push(server);
+        }
+        for gone in old {
+            self.transcripts.retain(|(server, _), _| *server != gone.info.id);
+        }
+        changed
+    }
+
+    /// A new link (a new key) for `server`: what it says counts from its
+    /// next list on.
+    pub fn relinked(&mut self, server: &str) {
+        if let Some(server) = self.server_mut(server) {
+            server.synced = false;
+        }
+    }
+
+    /// Take a link's changes. Changes from a server that isn't paired (a
+    /// pairing under way) are dropped.
+    pub fn apply(&mut self, server_id: &str, changes: Changes) -> Applied {
+        let mut applied = Applied::default();
+        let Some(server) = self.servers.iter_mut().find(|s| s.info.id == server_id) else {
+            return applied;
+        };
+        if let Some(connection) = &changes.connection
+            && !matches!(connection, Connection::Connected { .. })
+        {
+            server.synced = false;
+        }
+        if let Some(projects) = changes.projects {
+            server.projects = projects;
+            server.synced = true;
+            applied.list = true;
+        }
+        for summary in changes.threads {
+            applied.threads.push(qualify(server_id, &summary.id));
+            server.threads.insert(summary.id.clone(), summary);
+        }
+        for gone in changes.removed_threads {
+            server.threads.remove(&gone);
+            // The server may say so without a new project list.
+            for project in &mut server.projects {
+                project.threads.retain(|t| *t != gone);
+            }
+            applied.threads.push(qualify(server_id, &gone));
+            let key = (server_id.to_owned(), gone);
+            if let Some(held) = self.transcripts.remove(&key)
+                && held.live()
+            {
+                // Its view still shows it (until the layout repairs it).
+                self.transcripts.insert(key, held);
+            }
+        }
+        for patch in changes.transcripts {
+            let key = (server_id.to_owned(), patch.thread.clone());
+            // Only what a view asked for: a patch for a thread no view
+            // shows (one closed meanwhile) is dropped unless it's held.
+            let Some(held) = self.transcripts.get_mut(&key) else { continue };
+            if held.apply(patch, &mut self.next_rev) {
+                applied.items.push((qualify(server_id, &key.1), held.len() as u64));
+            }
+        }
+        self.evict();
+        applied
+    }
+
+    /// Whether `thread` is there.
+    pub fn presence(&self, thread: Remote) -> Presence {
+        let Some(server) = self.server(thread.server) else { return Presence::Forgotten };
+        match server.info.state {
+            ServerState::Offline | ServerState::Unpaired => Presence::Offline,
+            ServerState::Connected | ServerState::Connecting if !server.synced => {
+                Presence::PendingSync
+            }
+            ServerState::Connected | ServerState::Connecting => {
+                if server.lists(thread.id) {
+                    Presence::Present
+                } else {
+                    Presence::Removed
+                }
+            }
+        }
+    }
+
+    pub fn summary(&self, thread: Remote) -> Option<&proto::ThreadSummary> {
+        self.server(thread.server)?.threads.get(thread.id)
+    }
+
+    pub fn transcript(&self, thread: Remote) -> Option<&Held> {
+        self.transcripts.get(&(thread.server.to_owned(), thread.id.to_owned()))
+    }
+
+    /// Expand an item, or fold it again. Whether the item is held.
+    pub fn toggle_expanded(&mut self, thread: Remote, item: u64) -> bool {
+        let key = (thread.server.to_owned(), thread.id.to_owned());
+        let Some(held) = self.transcripts.get_mut(&key) else { return false };
+        let Some(&place) = held.places.get(&item) else { return false };
+        if !held.expanded.remove(&item) {
+            held.expanded.insert(item);
+        }
+        self.next_rev += 1;
+        held.revs[place] = self.next_rev;
+        true
+    }
+
+    /// How many views show each remote thread now: subscribe to the ones
+    /// that weren't shown, unsubscribe from the ones no longer shown. A
+    /// thread of a server that isn't paired is left out.
+    pub fn set_consumers(&mut self, shown: &BTreeMap<(String, String), u32>) -> Vec<Sub> {
+        let mut subs = Vec::new();
+        self.clock += 1;
+        for ((server, thread), held) in &mut self.transcripts {
+            let now = shown.get(&(server.clone(), thread.clone())).copied().unwrap_or(0);
+            if held.consumers > 0 && now == 0 {
+                held.shown_at = self.clock;
+                held.loading_earlier = false;
+                subs.push(Sub::Close { server: server.clone(), thread: thread.clone() });
+            } else if held.consumers == 0 && now > 0 {
+                subs.push(Sub::Open { server: server.clone(), thread: thread.clone() });
+            }
+            held.consumers = now;
+        }
+        for ((server, thread), &count) in shown {
+            let key = (server.clone(), thread.clone());
+            if count == 0 || self.transcripts.contains_key(&key) || self.server(server).is_none() {
+                continue;
+            }
+            self.transcripts.insert(key, Held { consumers: count, ..Held::default() });
+            subs.push(Sub::Open { server: server.clone(), thread: thread.clone() });
+        }
+        subs.sort_by(|a, b| sub_key(a).cmp(&sub_key(b)));
+        self.evict();
+        subs
+    }
+
+    /// The threads of `server` a view shows: subscribed to again on a new
+    /// link.
+    pub fn live(&self, server: &str) -> Vec<String> {
+        let mut live: Vec<String> = self
+            .transcripts
+            .iter()
+            .filter(|((s, _), held)| s == server && held.live())
+            .map(|((_, thread), _)| thread.clone())
+            .collect();
+        live.sort_unstable();
+        live
+    }
+
+    /// What all held transcripts take (bytes).
+    #[cfg(test)]
+    pub fn held_bytes(&self) -> usize {
+        self.transcripts.values().map(|held| held.bytes).sum()
+    }
+
+    /// Drop what no view shows, least recently shown first, down to the
+    /// cache's size.
+    fn evict(&mut self) {
+        let cached_bytes: usize =
+            self.transcripts.values().filter(|held| !held.live()).map(|held| held.bytes).sum();
+        if cached_bytes <= self.cache_bytes {
+            return;
+        }
+        let mut cached: Vec<(u64, usize, (String, String))> = self
+            .transcripts
+            .iter()
+            .filter(|(_, held)| !held.live())
+            .map(|(key, held)| (held.shown_at, held.bytes, key.clone()))
+            .collect();
+        let mut total: usize = cached.iter().map(|(_, bytes, _)| bytes).sum();
+        if total <= self.cache_bytes {
+            return;
+        }
+        cached.sort();
+        for (_, bytes, key) in cached {
+            if total <= self.cache_bytes {
+                break;
+            }
+            self.transcripts.remove(&key);
+            total -= bytes;
+        }
+    }
+}
+
+fn sub_key(sub: &Sub) -> (&str, &str, bool) {
+    match sub {
+        Sub::Open { server, thread } => (server, thread, true),
+        Sub::Close { server, thread } => (server, thread, false),
+    }
+}
+
+#[cfg(test)]
+#[path = "mirror_tests.rs"]
+pub(crate) mod tests;

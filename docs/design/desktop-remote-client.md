@@ -163,6 +163,12 @@ watches, process starts, or unintended context in the outgoing message.
   don't go through it.
 - Existing records and events don't change shape. A compatibility test loads an
   already-compiled external plugin.
+- **As built (stage 3, T-fv8y):** a new `host-event` case would change the event's shape
+  (old plugins fail to load, the compatibility test shows), so server changes are
+  `channel-changed("hal.remote/servers")`. A remote thread's `thread-info.cwd` is the
+  qualified folder `remote:<server>:<path>`, which every folder-taking host call refuses;
+  the display path is `remote-thread-info(id).path`. Operations for `thread-support` are
+  strings, so new ones add no WIT type. Existence is `thread-presence`.
 
 ### Composer and actions (stage 4)
 

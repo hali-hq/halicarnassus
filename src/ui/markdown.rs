@@ -742,6 +742,8 @@ struct Ctx<'a> {
     gallery: Rc<[String]>,
     on_link: Option<LinkHandler>,
     image_source: Option<SharedString>,
+    /// See [`Navigation::remote`].
+    remote: bool,
     fences: Option<FenceHandler<'a>>,
     /// For measuring text (a table's columns).
     window: &'a Window,
@@ -789,6 +791,10 @@ pub struct Navigation {
     pub on_link: Option<LinkHandler>,
     pub image_source: Option<SharedString>,
     pub scroll: Option<gpui::ScrollHandle>,
+    /// The text is from a thread on another computer: its file links and
+    /// app references name things there, so only web links and that
+    /// computer's own threads (qualified) open.
+    pub remote: bool,
 }
 
 /// Draw parsed markdown. `id` must be unique among siblings (e.g. the item
@@ -805,7 +811,7 @@ pub fn render<'a>(
     fences: Option<FenceHandler<'a>>,
     window: &'a Window,
 ) -> AnyElement {
-    let Navigation { on_link, image_source, scroll } = navigation;
+    let Navigation { on_link, image_source, scroll, remote } = navigation;
     let blocks = &doc.blocks;
     let mut ctx = Ctx {
         id: id.into(),
@@ -815,6 +821,7 @@ pub fn render<'a>(
         gallery: doc.gallery.clone(),
         on_link,
         image_source,
+        remote,
         fences,
         window,
     };
@@ -955,17 +962,23 @@ pub fn opens_itself(url: &str) -> bool {
 /// links another plugin claims), anything else with `on_link`, or outside
 /// the app without one.
 pub fn follow_link(url: &str, on_link: Option<&LinkHandler>, window: &mut Window, cx: &mut App) {
-    follow_link_from(url, on_link, None, window, cx)
+    follow_link_from(url, on_link, None, false, window, cx)
 }
 
 fn follow_link_from(
     url: &str,
     on_link: Option<&LinkHandler>,
     image_source: Option<(&str, usize)>,
+    remote: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
     let plain = !(window.modifiers().platform || window.modifiers().alt);
+    if remote && !remote_link_opens(url) {
+        // A file or app link in another computer's thread names something
+        // there: never this computer's file or thread of the same name.
+        return;
+    }
     if let Some(path) = local_file_link(url) {
         crate::plugins::registry::open_file_link(path.into_owned(), image_source, cx);
     } else if app_reference(url).is_some() {
@@ -988,6 +1001,13 @@ fn follow_link_from(
     } else {
         cx.open_url(url)
     }
+}
+
+/// What a link in another computer's thread may open here: a web page, or
+/// another of that computer's threads (qualified, `thread:remote:…`).
+fn remote_link_opens(url: &str) -> bool {
+    is_web(url)
+        || url.strip_prefix("thread:").is_some_and(|id| crate::computers::ids::remote(id).is_some())
 }
 
 /// The most web pictures [`web_pictures`] names: a comment with more is
@@ -1124,15 +1144,16 @@ fn picture(
     };
     let link = link.map(str::to_owned);
     let anchors = ctx.anchors.clone();
+    let remote = ctx.remote;
     el.id(ctx.next_id())
         .cursor_pointer()
         .child(image)
         .on_click(move |_, window, cx| {
             if let Some(link) = &link {
                 if !anchors.as_ref().is_some_and(|a| a.follow(link, window, cx)) {
-                    follow_link(link, None, window, cx);
+                    follow_link_from(link, None, None, remote, window, cx);
                 }
-            } else {
+            } else if !remote {
                 let (paths, index) = on_disk(&gallery, index);
                 if !paths.is_empty() {
                     crate::plugins::registry::open_image_gallery(&paths, index, cx);
@@ -1241,6 +1262,7 @@ fn render_runs(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla, runs: Vec<TextRu
         .collect();
     let on_link = ctx.on_link.clone();
     let image_source = ctx.image_source.clone();
+    let remote = ctx.remote;
     let anchors = ctx.anchors.clone();
     let mut interactive =
         InteractiveText::new(ctx.next_id(), text).on_click(ranges, move |ix, window, cx| {
@@ -1252,6 +1274,7 @@ fn render_runs(inline: &Inline, ctx: &mut Ctx<'_>, color: Hsla, runs: Vec<TextRu
                     url,
                     on_link.as_ref(),
                     image_source.as_deref().map(|id| (id, *offset)),
+                    remote,
                     window,
                     cx,
                 );
@@ -1575,6 +1598,15 @@ mod tests {
         assert_eq!(chip_text(p), "@a b.rs|@t|");
         assert!(app_reference("file:///etc/hosts").is_none());
         assert!(app_reference("thread:").is_none());
+    }
+
+    #[test]
+    fn links_in_another_computers_thread_never_open_local_files() {
+        for url in ["/Users/me/a.png", "file:///etc/hosts", "thread:5d2c-uuid", "file:/tmp/x"] {
+            assert!(!remote_link_opens(url), "{url}");
+        }
+        assert!(remote_link_opens("https://example.com"));
+        assert!(remote_link_opens("thread:remote:0123456789abcdef:t2"));
     }
 
     #[test]

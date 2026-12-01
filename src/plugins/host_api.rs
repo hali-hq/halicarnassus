@@ -20,6 +20,7 @@ use crate::{
     agent::{self, ContextKind, PermissionMode},
     app_state,
     attachments::{self, Attachment},
+    computers::{ids, routing},
     git, project,
     thread::{self, ItemKind, PermissionState, SubStatus, SubStep, Thread, ThreadStatus},
     ui::tool_summary,
@@ -107,6 +108,9 @@ impl Host for HostState {
     fn thread(&mut self, id: String) -> Option<t::ThreadInfo> {
         self.reads("thread", &[Topic::Threads], Read::Thread(&id));
         let cx = self.app();
+        if ids::is_remote(&id) {
+            return routing::info(ids::remote(&id)?, cx);
+        }
         let thread = app_state::get(cx).read(cx).thread(&id, cx)?;
         let thread = thread.read(cx);
         Some(thread_info(thread, thread.effective_model(cx)))
@@ -131,6 +135,9 @@ impl Host for HostState {
     fn thread_finished_unseen(&mut self, thread: String) -> bool {
         self.reads("thread-finished-unseen", &[Topic::Threads], Read::Thread(&thread));
         let cx = self.app();
+        if ids::is_remote(&thread) {
+            return ids::remote(&thread).is_some_and(|remote| routing::unseen(remote, cx));
+        }
         app_state::get(cx)
             .read(cx)
             .thread(&thread, cx)
@@ -147,6 +154,9 @@ impl Host for HostState {
     fn thread_items(&mut self, thread: String) -> Vec<t::ItemKey> {
         self.reads("thread-items", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();
+        if ids::is_remote(&thread) {
+            return ids::remote(&thread).map(|r| routing::item_keys(r, cx)).unwrap_or_default();
+        }
         let state = app_state::get(cx);
         let state = state.read(cx);
         let Some(entity) = state.thread(&thread, cx) else {
@@ -168,6 +178,9 @@ impl Host for HostState {
     fn thread_item(&mut self, thread: String, item: u64) -> Option<t::Item> {
         self.reads("thread-item", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();
+        if ids::is_remote(&thread) {
+            return routing::item(ids::remote(&thread)?, item, cx);
+        }
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
         let thread = entity.read(cx);
         Some(convert_item(&thread.item(item)?.kind, &thread.cwd))
@@ -176,6 +189,9 @@ impl Host for HostState {
     fn item_sender(&mut self, thread: String, item: u64) -> Option<t::MessageSender> {
         self.reads("item-sender", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();
+        if ids::is_remote(&thread) {
+            return routing::sender(ids::remote(&thread)?, item, cx);
+        }
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
         let thread = entity.read(cx);
         match &thread.item(item)?.kind {
@@ -511,10 +527,16 @@ impl Host for HostState {
     }
 
     fn slash_commands(&mut self, cwd: String) -> Vec<t::SlashCommand> {
+        if ids::is_remote(&cwd) {
+            return Vec::new();
+        }
         self.project_commands(PathBuf::from(cwd), self.active_provider(), false)
     }
 
     fn skills(&mut self, cwd: String) -> Vec<t::SlashCommand> {
+        if ids::is_remote(&cwd) {
+            return Vec::new();
+        }
         self.project_commands(PathBuf::from(cwd), self.active_provider(), true)
     }
 
@@ -532,6 +554,7 @@ impl Host for HostState {
         skills: Vec<String>,
     ) -> Result<(), String> {
         self.is_provider()?;
+        ids::refuse_path(&cwd)?;
         let generation = registry::generation(&self.plugin_id, self.app());
         self.effects.push(Effect::ProjectCommands(
             PathBuf::from(cwd),
@@ -551,6 +574,10 @@ impl Host for HostState {
 
     fn search_files(&mut self, cwd: String, query: String, limit: u32) -> Vec<String> {
         self.reads("search-files", &[Topic::Files], Read::List);
+        // Another computer's folder: nothing here to index.
+        if ids::is_remote(&cwd) {
+            return Vec::new();
+        }
         let path = PathBuf::from(&cwd);
         self.effects.push(Effect::EnsureProject(path.clone()));
         let cx = self.app();
@@ -686,6 +713,7 @@ impl Host for HostState {
         if !prompt.trim().is_empty() {
             self.drive_threads("send messages to threads")?;
         }
+        ids::refuse_path(&cwd)?;
         let worktree = git::new_worktree(Path::new(&cwd), &name)?;
         let id = uuid::Uuid::new_v4().to_string();
         let sender = self.sender();
@@ -812,6 +840,7 @@ impl Host for HostState {
         self.effects.push(Effect::PickFolder(token, prompt));
     }
     fn import_attachment(&mut self, path: String) -> Result<t::Attachment, String> {
+        ids::refuse_path(&path)?;
         if crate::remote::is_secret(Path::new(&path)) {
             return Err(format!("{path}: the app's own, not for plugins."));
         }
@@ -820,7 +849,10 @@ impl Host for HostState {
             .map_err(|e| format!("{e:#}"))
     }
     fn import_attachments(&mut self, input: String, paths: Vec<String>) {
-        let paths = paths.into_iter().filter(|p| !crate::remote::is_secret(Path::new(p))).collect();
+        let paths = paths
+            .into_iter()
+            .filter(|p| !ids::is_remote(p) && !crate::remote::is_secret(Path::new(p)))
+            .collect();
         self.effects.push(Effect::ImportAttachments(input, paths, self.plugin_name.clone()));
     }
 
@@ -863,6 +895,10 @@ impl Host for HostState {
     }
     fn mentionables(&mut self, cwd: String) -> Vec<t::MentionSource> {
         self.reads("mentionables", &[Topic::Mentionables], Read::List);
+        // Nothing of this computer's plugins is about another's folder.
+        if ids::is_remote(&cwd) {
+            return Vec::new();
+        }
         let cx = self.app();
         cx.global::<PluginRegistry>()
             .mentionables(Path::new(&cwd), cx.global::<super::config::UiConfig>())
@@ -1634,6 +1670,7 @@ impl Host for HostState {
     // ---- Processes (src/processes) -------------------------------------------------
 
     fn process_spawn(&mut self, id: String, opts: t::SpawnOptions) -> Result<(), String> {
+        ids::refuse_path(&opts.cwd)?;
         crate::processes::spawn(self, id, opts)
     }
     fn processes(&mut self) -> Vec<t::ProcessInfo> {
@@ -1692,12 +1729,14 @@ impl Host for HostState {
     }
 
     fn read_folder(&mut self, path: String) -> Result<Vec<t::FolderEntry>, String> {
+        ids::refuse_path(&path)?;
         if crate::remote::is_secret(Path::new(&path)) {
             return Err(format!("{path}: the app's own, not for plugins."));
         }
         crate::textfiles::read_folder(self, &path)
     }
     fn file_open(&mut self, path: String) -> Result<u32, String> {
+        ids::refuse_path(&path)?;
         crate::textfiles::open(self, &path)
     }
     fn file(&mut self, handle: u32) -> Option<t::FileInfo> {
@@ -2086,6 +2125,43 @@ impl Host for HostState {
         self.effects.push(Effect::Remote(effect));
         Ok(())
     }
+    fn remote_servers(&mut self) -> Vec<h::RemoteServer> {
+        self.reads("remote-servers", &[Topic::Threads], Read::List);
+        routing::servers(self.app())
+    }
+
+    fn remote_threads(&mut self, server: String) -> Option<h::RemoteShare> {
+        self.reads("remote-threads", &[Topic::Threads], Read::EveryThread);
+        routing::share(&server, self.app())
+    }
+
+    fn remote_thread_info(&mut self, id: String) -> Option<h::RemoteThread> {
+        self.reads("remote-thread-info", &[Topic::Threads], Read::Thread(&id));
+        routing::thread(&id, self.app())
+    }
+
+    fn thread_presence(&mut self, id: String) -> h::Existence {
+        // A remote thread's presence changes with its server's list.
+        self.reads("thread-presence", &[Topic::Threads], Read::List);
+        routing::existence(&id, self.app())
+    }
+
+    fn thread_support(&mut self, thread: String, operation: String) -> h::OperationSupport {
+        self.reads("thread-support", &[Topic::Threads], Read::List);
+        routing::support(&thread, &operation, self.app())
+    }
+
+    fn remote_transcript(&mut self, thread: String) -> Option<h::RemoteTranscriptState> {
+        self.reads("remote-transcript", &[Topic::ThreadItems], Read::Thread(&thread));
+        routing::transcript_state(ids::remote(&thread)?, self.app())
+    }
+
+    fn load_earlier(&mut self, thread: String) {
+        if ids::is_remote(&thread) {
+            self.effects.push(Effect::LoadEarlier(thread));
+        }
+    }
+
     fn remote_computers(&mut self) -> Vec<h::RemoteComputer> {
         use crate::computers::State;
         use h::RemoteComputerState as S;
@@ -2229,6 +2305,7 @@ impl Host for HostState {
         options: t::ThreadOptions,
     ) -> Result<String, String> {
         self.drive_threads("start threads")?;
+        ids::refuse_path(&cwd)?;
         let cwd = PathBuf::from(cwd);
         if !cwd.is_dir() {
             return Err(format!("{} isn't a folder.", cwd.display()));

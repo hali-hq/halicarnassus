@@ -312,6 +312,9 @@ fn commit_frame(window: &mut Window, cx: &mut App) {
         return;
     }
     screen.views = frame.views;
+    // Remote threads are followed while a view shows them.
+    let shown = view_references(cx);
+    crate::computers::views_shown(shown.iter().map(String::as_str), cx);
     registry::broadcast(t::HostEvent::ViewsChanged, cx);
 }
 
@@ -706,6 +709,13 @@ fn current_layout_plugin(cx: &App) -> Option<String> {
 pub fn shows_thread(id: &str, cx: &App) -> bool {
     cx.try_global::<Screen>()
         .is_some_and(|s| s.views.iter().any(|v| v.reference.strip_prefix("thread:") == Some(id)))
+}
+
+/// What each view on screen shows (`view.reference`), one per view.
+pub fn view_references(cx: &App) -> Vec<String> {
+    cx.try_global::<Screen>()
+        .map(|s| s.views.iter().map(|v| v.reference.to_string()).collect())
+        .unwrap_or_default()
 }
 
 /// The threads views show, or the layout keeps off screen: the ones that

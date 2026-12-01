@@ -541,8 +541,10 @@ impl MiniAgent {
             host::close_modal();
             return;
         }
-        // Where you were: the thread its question is about, unless it's ours.
-        self.focused = host::active_thread().filter(|t| !self.is_mine(t));
+        // Where you were: the thread its question is about, unless it's ours
+        // or on another computer (this computer's agent can't reach it, nor
+        // its folder).
+        self.focused = host::active_thread().filter(|t| !self.is_mine(t) && !hal_sdk::is_remote(t));
         self.shown = 1;
         self.handoff = None;
         self.error = None;

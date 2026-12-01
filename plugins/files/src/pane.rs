@@ -134,7 +134,8 @@ impl Shared {
     fn folder_now(&mut self) -> Option<String> {
         match self.here() {
             Here::Thread(thread) => self.cwd_of(&thread),
-            Here::Project(project) => Some(project),
+            Here::Project(project) if !hal_sdk::is_remote(&project) => Some(project),
+            Here::Project(_) => None,
             Here::Nothing | Here::Unknown => None,
         }
     }
@@ -142,6 +143,10 @@ impl Shared {
     /// The folder to show for thread `id` ([`thread_folder`]); `None` once
     /// the thread is gone.
     fn cwd_of(&mut self, id: &str) -> Option<String> {
+        // Another computer's thread: its folder isn't on this one.
+        if hal_sdk::is_remote(id) {
+            return None;
+        }
         let now = host::now();
         match self.cwds.get(id) {
             Some((cwd, at)) if now.saturating_sub(*at) < CWD_SECS => Some(cwd.clone()),
@@ -360,13 +365,19 @@ impl Pane {
         if self.saved.thread.is_none() && self.saved.folder.is_none() {
             match sh.here() {
                 Here::Thread(thread) => self.saved.thread = Some(thread),
-                Here::Project(project) => self.saved.pinned = Some(project),
-                Here::Nothing | Here::Unknown => {}
+                Here::Project(project) if !hal_sdk::is_remote(&project) => {
+                    self.saved.pinned = Some(project)
+                }
+                Here::Project(_) | Here::Nothing | Here::Unknown => {}
             }
             self.changed |= self.saved.thread.is_some() || self.saved.pinned.is_some();
             if let Some(pinned) = &self.saved.pinned {
                 return Some(pinned.clone());
             }
+        }
+        // Not the folder it showed before: that's this computer's.
+        if self.saved.thread.as_deref().is_some_and(hal_sdk::is_remote) {
+            return None;
         }
         let cwd = self.saved.thread.clone().and_then(|t| sh.cwd_of(&t));
         match cwd {
@@ -1120,12 +1131,21 @@ impl Pane {
         div().w_full().flex_row().items_center().pl(indent).child(pill)
     }
 
+    /// It would show a thread or project on another computer.
+    fn shows_remote(&self, sh: &Shared) -> bool {
+        match (&self.saved.thread, self.saved.follow) {
+            (Some(thread), false) => hal_sdk::is_remote(thread),
+            _ => sh.here().remote(),
+        }
+    }
+
     /// The filter box, the tree (or filter matches) and the selection footer;
     /// a line of the tree's keys while it has the keyboard (`focused`).
     pub fn tree_column(&self, sh: &Shared, focused: bool) -> El {
         let mut filter_keys = vec!["escape", "up", "down", "enter"];
         filter_keys.extend(sh.mention_keys.iter().flatten().map(String::as_str));
         let body = match &self.root {
+            None if self.shows_remote(sh) => empty_state(hal_sdk::remote::NOT_HERE, true),
             None => empty_state("Open a thread to see its project's files.", true),
             Some(_) if self.gone => gone_state(),
             Some(_) if self.files.is_empty() && !self.listed => {

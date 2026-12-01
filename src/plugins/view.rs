@@ -432,6 +432,10 @@ pub struct PluginView {
     pub frozen: bool,
     /// A mounted conversation waits for its shared background transcript read.
     history_ready: bool,
+    /// It shows a thread on another computer (its reference or its `thread`
+    /// prop is `remote:…`): links in its markdown never open this
+    /// computer's files or threads.
+    remote_thread: bool,
     /// Where its gliding nodes were (`glide-nodes`), the id prefixes that
     /// glide, and whether they may glide now: as of this render.
     glides: glide::Tracks,
@@ -633,6 +637,21 @@ fn nesting_refused(
     }
 }
 
+/// Whether a view mounted with `reference` and `props` shows a thread on
+/// another computer.
+fn shows_remote_thread(reference: &str, props: &str) -> bool {
+    use crate::computers::ids::is_remote;
+    if reference.strip_prefix("thread:").is_some_and(is_remote) {
+        return true;
+    }
+    // Cheap first: most props never mention one.
+    props.contains(crate::computers::ids::PREFIX)
+        && serde_json::from_str::<serde_json::Value>(props)
+            .ok()
+            .and_then(|v| v.get("thread")?.as_str().map(is_remote))
+            .unwrap_or(false)
+}
+
 impl PluginView {
     pub fn new(plugin: String, surface: String, mount: Mount, cx: &mut Context<Self>) -> Self {
         let view_id = {
@@ -652,6 +671,7 @@ impl PluginView {
             parent: mount.parent,
             slot: mount.slot.into(),
         };
+        let remote_thread = shows_remote_thread(&record.reference, &record.props);
         let history = mount
             .reference
             .strip_prefix("thread:")
@@ -681,6 +701,7 @@ impl PluginView {
             passive: false,
             frozen: false,
             history_ready,
+            remote_thread,
             glides: glide::Tracks::default(),
             glide_prefixes: Vec::new(),
             gliding: false,
@@ -1048,12 +1069,13 @@ impl PluginView {
                     }
                     _ => None,
                 };
+                let remote = self.remote_thread;
                 let mut fences = |lang: &str, source: &SharedString| self.fence(lang, source, cx);
                 let md = markdown::render(
                     "md",
                     doc,
                     sel,
-                    markdown::Navigation { on_link, image_source, scroll: document_scroll },
+                    markdown::Navigation { on_link, image_source, scroll: document_scroll, remote },
                     Some(&mut fences),
                     window,
                 );
@@ -3997,6 +4019,15 @@ fn list_changes(old: &[String], new: &[String]) -> ListChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn views_of_remote_threads_are_told_apart() {
+        let remote = "remote:0123456789abcdef:t1";
+        assert!(shows_remote_thread(&format!("thread:{remote}"), "{}"));
+        assert!(shows_remote_thread("", &format!(r#"{{"thread":"{remote}"}}"#)));
+        assert!(!shows_remote_thread("thread:5d2c-uuid", r#"{"thread":"5d2c-uuid"}"#));
+        assert!(!shows_remote_thread("file:/tmp/remote:x", r#"{"note":"remote:x"}"#));
+    }
 
     #[test]
     fn revealing_a_row_stops_following_the_tail() {

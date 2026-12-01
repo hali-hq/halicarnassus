@@ -1,0 +1,597 @@
+//! The host's two seams for qualified ids (stage 3 of
+//! `docs/design/desktop-remote-client.md`), not a thread trait:
+//!
+//! - **Reads:** `host_api` asks here for what a remote id names ([`info`],
+//!   [`item_keys`], [`item`], …), from the [`Mirror`](super::mirror::Mirror).
+//!   A local id never reaches this; a remote one never reaches the app's
+//!   own threads, which are looked up by exact id and are all UUIDs.
+//! - **Effects:** the dispatcher asks [`route`] before applying one. An
+//!   effect naming a remote thread is carried out here ([`apply`]) or
+//!   dropped, and one naming a remote folder or path is dropped: neither
+//!   ever falls through to a local thread or the local disk. The checks a
+//!   host call makes before it queues an effect (capabilities, who may
+//!   drive threads, `hal` input) happen before routing, so they hold for
+//!   remote ids too.
+//!
+//! Stage 3 is read-only: reading, selecting, expanding rows and loading
+//! earlier items work on remote threads; acting on them is stage 4.
+
+use gpui::App;
+use hal_remote_proto as proto;
+
+use super::{
+    Presence, Remotes, SERVERS_CHANNEL, ServerState,
+    ids::{self, Remote, Target, qualify},
+    mirror::{Applied, Server},
+};
+use crate::{
+    app_state,
+    plugins::{
+        interests::{self, Change, Topics},
+        runtime::{
+            Effect, t,
+            wit::hal::plugin::host::{self as h, Topic},
+        },
+    },
+};
+
+// ---- Telling plugins ----------------------------------------------------------------
+
+/// A link's changes reached the mirror: tell the plugins they concern.
+pub fn tell(applied: Applied, cx: &mut App) {
+    if applied.list {
+        servers_changed(cx);
+    }
+    let topics = Topics::of(Topic::Threads).with(Topic::Catalog);
+    if applied.threads.len() > MANY_THREADS {
+        // A sync: one change for all, rather than one walk of every plugin
+        // and view per thread.
+        interests::bump(Change::topics(topics), cx);
+    } else {
+        for thread in applied.threads {
+            interests::bump(Change { topics, thread: Some(thread), ..Change::default() }, cx);
+        }
+    }
+    for (thread, count) in applied.items {
+        items_changed(thread, count, cx);
+    }
+    leave_if_gone(cx);
+}
+
+/// Past this many summaries changed at once, plugins are told the list
+/// changed rather than each thread.
+const MANY_THREADS: usize = 16;
+
+/// A remote thread's items changed: as for a local one, its views draw
+/// again and `thread-items-changed` goes out (once a frame at most).
+fn items_changed(thread: String, count: u64, cx: &mut App) {
+    interests::bump(Change::thread(Topic::ThreadItems, thread.clone()), cx);
+    crate::plugins::items_changed(thread, count, cx);
+}
+
+/// Servers came or went, or their state, names or project lists changed:
+/// what lists them draws again, and `channel-changed` says so. The user
+/// can't stay in a thread of a computer that was forgotten.
+pub fn servers_changed(cx: &mut App) {
+    interests::bump(Change::topics(Topics::of(Topic::Threads).with(Topic::Catalog)), cx);
+    crate::plugins::channels::host_changed(SERVERS_CHANNEL, cx);
+    leave_if_gone(cx);
+}
+
+/// The user can't stay in a remote thread that's confirmed gone, or whose
+/// computer was forgotten: back to the last local thread.
+fn leave_if_gone(cx: &mut App) {
+    let state = app_state::get(cx);
+    let gone = state.read(cx).remote_active().and_then(ids::remote).is_some_and(|remote| {
+        matches!(presence(remote, cx), Presence::Forgotten | Presence::Removed)
+    });
+    if gone {
+        state.update(cx, |s, cx| s.leave_remote(cx));
+    }
+}
+
+// ---- Reads ------------------------------------------------------------------------------
+
+fn mirror(cx: &App) -> Option<&super::mirror::Mirror> {
+    super::mirror(cx)
+}
+
+/// Whether remote thread `thread` is there.
+pub fn presence(thread: Remote, cx: &App) -> Presence {
+    mirror(cx).map_or(Presence::PendingSync, |m| m.presence(thread))
+}
+
+/// Whether thread `id` (local or remote) is there.
+pub fn existence(id: &str, cx: &App) -> h::Existence {
+    match ids::target(id) {
+        Ok(Target::Local(id)) => {
+            if app_state::get(cx).read(cx).thread(id, cx).is_some() {
+                h::Existence::Present
+            } else {
+                h::Existence::Removed
+            }
+        }
+        Ok(Target::Remote(remote)) => match presence(remote, cx) {
+            Presence::Present => h::Existence::Present,
+            Presence::Removed => h::Existence::Removed,
+            Presence::Offline => h::Existence::Offline,
+            Presence::PendingSync => h::Existence::PendingSync,
+            Presence::Forgotten => h::Existence::Forgotten,
+        },
+        Err(_) => h::Existence::Forgotten,
+    }
+}
+
+/// The operations [`support`] knows, for local threads all supported.
+const OPERATIONS: &[&str] = &[
+    "read",
+    "select",
+    "expand",
+    "load-earlier",
+    "send",
+    "interrupt",
+    "answer",
+    "settings",
+    "organize",
+    "fork",
+    "stop-task",
+    "mark-seen",
+    "files",
+];
+
+/// Whether `operation` works on thread `id` (see the WIT's `thread-support`).
+pub fn support(id: &str, operation: &str, cx: &App) -> h::OperationSupport {
+    use h::OperationSupport as S;
+    if !OPERATIONS.contains(&operation) {
+        return S::Unavailable;
+    }
+    match ids::target(id) {
+        Ok(Target::Local(id)) => {
+            if app_state::get(cx).read(cx).thread(id, cx).is_some() {
+                S::Supported
+            } else {
+                S::Unavailable
+            }
+        }
+        Ok(Target::Remote(remote)) => {
+            if mirror(cx).and_then(|m| m.server(remote.server)).is_none() {
+                return S::Unavailable;
+            }
+            match operation {
+                "read" | "select" | "load-earlier" => S::Supported,
+                "expand" => S::PresentationOnly,
+                _ => S::Unavailable,
+            }
+        }
+        Err(_) => S::Unavailable,
+    }
+}
+
+pub fn servers(cx: &App) -> Vec<h::RemoteServer> {
+    let Some(mirror) = mirror(cx) else { return Vec::new() };
+    mirror
+        .servers()
+        .iter()
+        .map(|s| h::RemoteServer {
+            id: s.info.id.clone(),
+            name: s.info.name.clone(),
+            state: match s.info.state {
+                ServerState::Connected => h::RemoteServerState::Connected,
+                ServerState::Connecting => h::RemoteServerState::Connecting,
+                ServerState::Offline => h::RemoteServerState::Offline,
+                ServerState::Unpaired => h::RemoteServerState::Unpaired,
+            },
+            synced: s.synced,
+        })
+        .collect()
+}
+
+/// What server `server` shares.
+pub fn share(server: &str, cx: &App) -> Option<h::RemoteShare> {
+    let server = mirror(cx)?.server(server)?;
+    let id = &server.info.id;
+    let projects = server
+        .projects
+        .iter()
+        .map(|p| h::RemoteProject {
+            id: qualify(id, &p.path),
+            path: p.path.clone(),
+            name: p.name.clone(),
+            threads: p.threads.iter().map(|t| qualify(id, t)).collect(),
+            git: p.git,
+        })
+        .collect();
+    let threads = server.threads.values().map(|s| remote_thread(server, s)).collect();
+    Some(h::RemoteShare { synced: server.synced, projects, threads })
+}
+
+/// Remote thread `id`, as last heard.
+pub fn thread(id: &str, cx: &App) -> Option<h::RemoteThread> {
+    let remote = ids::remote(id)?;
+    let server = mirror(cx)?.server(remote.server)?;
+    Some(remote_thread(server, server.threads.get(remote.id)?))
+}
+
+fn remote_thread(server: &Server, s: &proto::ThreadSummary) -> h::RemoteThread {
+    let id = &server.info.id;
+    h::RemoteThread {
+        summary: summary(id, s),
+        server: id.clone(),
+        project: qualify(id, &s.project),
+        path: s.cwd.clone(),
+        branch: s.branch.clone(),
+        unseen: s.unseen,
+    }
+}
+
+fn status(status: proto::ThreadStatus) -> t::ThreadStatus {
+    match status {
+        proto::ThreadStatus::Running => t::ThreadStatus::Running,
+        proto::ThreadStatus::Idle | proto::ThreadStatus::Unknown => t::ThreadStatus::Idle,
+    }
+}
+
+/// `server`'s thread as a local one's summary: ids and folders qualified.
+pub fn summary(server: &str, s: &proto::ThreadSummary) -> t::ThreadSummary {
+    t::ThreadSummary {
+        id: qualify(server, &s.id),
+        title: s.title.clone(),
+        cwd: qualify(server, &s.cwd),
+        status: status(s.status),
+        updated_at: s.updated_at,
+        needs_input: s.needs_input,
+        pending_question: s.pending_question,
+        plugin_source: None,
+        parent: s.parent.as_ref().map(|p| t::ThreadParent::Thread(qualify(server, p))),
+        background: s.background,
+    }
+}
+
+/// What `thread-info` says of remote thread `thread`: what its summary
+/// has. What only this computer's own sessions know (cost, the session,
+/// the prompt cache, rules) is empty.
+pub fn info(thread: Remote, cx: &App) -> Option<t::ThreadInfo> {
+    let s = mirror(cx)?.summary(thread)?;
+    let server = thread.server;
+    Some(t::ThreadInfo {
+        id: qualify(server, &s.id),
+        title: s.title.clone(),
+        cwd: qualify(server, &s.cwd),
+        status: status(s.status),
+        model: s.model.clone(),
+        model_label: s.model_name.clone().or_else(|| s.model.clone()).unwrap_or_default(),
+        resolved_model: None,
+        effort: s.effort.clone(),
+        effort_levels: s.effort_levels.clone(),
+        mode: match s.mode {
+            Some(proto::PermissionMode::Ask) => t::PermissionMode::Ask,
+            Some(proto::PermissionMode::AcceptEdits) => t::PermissionMode::AcceptEdits,
+            Some(proto::PermissionMode::Plan) => t::PermissionMode::Plan,
+            Some(proto::PermissionMode::FullAccess) => t::PermissionMode::FullAccess,
+            Some(proto::PermissionMode::Auto | proto::PermissionMode::Unknown) | None => {
+                t::PermissionMode::Auto
+            }
+        },
+        total_cost: 0.0,
+        turn_elapsed_ms: None,
+        context: s.context.as_ref().map(|c| t::ContextUsage {
+            slices: c
+                .slices
+                .iter()
+                .filter_map(|slice| {
+                    let kind = match slice.kind {
+                        proto::ContextKind::Used => "used",
+                        proto::ContextKind::Buffer => "buffer",
+                        proto::ContextKind::Free => "free",
+                        proto::ContextKind::Unknown => return None,
+                    };
+                    Some(t::ContextSlice {
+                        id: slice.id.clone(),
+                        name: slice.name.clone(),
+                        tokens: slice.tokens,
+                        kind: kind.into(),
+                    })
+                })
+                .collect(),
+            total_tokens: c.total_tokens,
+            max_tokens: c.max_tokens,
+            auto_compact_at: c.auto_compact_at,
+            message_parts: c.message_parts.iter().map(|p| (p.name.clone(), p.tokens)).collect(),
+        }),
+        needs_input: s.needs_input,
+        pending_question: s.pending_question,
+        plugin_source: None,
+        session_id: None,
+        outbox: s
+            .outbox
+            .iter()
+            .map(|o| t::Outgoing {
+                id: o.id,
+                text: o.text.clone(),
+                attachments: o.attachments,
+                state: match o.state {
+                    proto::OutgoingState::Steering => t::OutgoingState::Steering,
+                    proto::OutgoingState::Queued | proto::OutgoingState::Unknown => {
+                        t::OutgoingState::Queued
+                    }
+                },
+            })
+            .collect(),
+        cache_expires_at: None,
+        cache_ttl: None,
+        parent: s.parent.as_ref().map(|p| t::ThreadParent::Thread(qualify(server, p))),
+        instructions: None,
+        rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
+        background: s.background,
+    })
+}
+
+/// Its finished turn is unseen (its server's mark).
+pub fn unseen(thread: Remote, cx: &App) -> bool {
+    mirror(cx).and_then(|m| m.summary(thread)).is_some_and(|s| s.unseen)
+}
+
+/// The items held of remote thread `thread`, with their revisions. Kinds
+/// this app doesn't know are left out.
+pub fn item_keys(thread: Remote, cx: &App) -> Vec<t::ItemKey> {
+    let Some(held) = mirror(cx).and_then(|m| m.transcript(thread)) else { return Vec::new() };
+    held.entries()
+        .filter(|(item, _)| !matches!(item.kind, proto::ItemKind::Unknown))
+        .map(|(item, rev)| t::ItemKey { id: item.id, rev })
+        .collect()
+}
+
+/// Item `item` of remote thread `thread`, as a local one's.
+pub fn item(thread: Remote, item: u64, cx: &App) -> Option<t::Item> {
+    let held = mirror(cx)?.transcript(thread)?;
+    convert(held.item(item)?, held.expanded(item))
+}
+
+/// Who sent message `item` of remote thread `thread`, when the user didn't
+/// type it there. A thread it names is qualified with the same server.
+pub fn sender(thread: Remote, item: u64, cx: &App) -> Option<t::MessageSender> {
+    let held = mirror(cx)?.transcript(thread)?;
+    let item = held.item(item)?;
+    let sender = item.meta.as_ref()?.sender.as_ref()?;
+    let reference = match sender.reference.strip_prefix("thread:") {
+        Some(id) => format!("thread:{}", qualify(thread.server, id)),
+        None => sender.reference.clone(),
+    };
+    Some(t::MessageSender { reference, name: sender.name.clone() })
+}
+
+pub fn transcript_state(thread: Remote, cx: &App) -> Option<h::RemoteTranscriptState> {
+    let held = mirror(cx)?.transcript(thread)?;
+    Some(h::RemoteTranscriptState {
+        live: held.live(),
+        loaded: held.loaded,
+        earlier: held.earlier,
+        loading_earlier: held.loading_earlier,
+        error: held.error.clone(),
+    })
+}
+
+/// A remote item as plugins read a local one. What would be a local path
+/// isn't one: a message's pictures are the server's (not shown until they
+/// can be fetched, stage 4), so it has no attachments; links in texts stay
+/// text, and the conversation doesn't open them on this computer.
+fn convert(item: &proto::Item, expanded: bool) -> Option<t::Item> {
+    use proto::ItemKind as K;
+    let meta = item.meta.as_deref();
+    Some(match &item.kind {
+        K::User { text, .. } => t::Item::User((text.clone(), Vec::new())),
+        K::Assistant { text, streaming, .. } => t::Item::Assistant((text.clone(), *streaming)),
+        K::Thinking { text, streaming } => t::Item::Thinking((text.clone(), *streaming, expanded)),
+        K::Tool(tool) => {
+            let (permission, detail, always) = match &tool.permission {
+                None => (t::PermissionState::None, None, false),
+                Some(proto::Permission::Pending { description, can_remember }) => {
+                    (t::PermissionState::Pending, description.clone(), *can_remember)
+                }
+                Some(proto::Permission::Allowed) => (t::PermissionState::Allowed, None, false),
+                Some(proto::Permission::Denied) => (t::PermissionState::Denied, None, false),
+                Some(proto::Permission::Unknown) => (t::PermissionState::None, None, false),
+            };
+            let answers = (!tool.answers.is_empty()).then(|| {
+                tool.answers.iter().map(|a| (a.question.clone(), a.answer.clone())).collect()
+            });
+            t::Item::Tool(t::ToolItem {
+                id: meta
+                    .and_then(|m| m.tool.as_ref())
+                    .map_or_else(|| format!("remote-{}", item.id), |tool| tool.id.clone()),
+                name: tool.name.clone(),
+                input: tool.input.clone(),
+                summary: tool.summary.clone(),
+                output: tool
+                    .output
+                    .as_ref()
+                    .map(|o| t::ToolOutput { content: o.text.clone(), is_error: o.error }),
+                permission,
+                permission_detail: detail,
+                can_always_allow: always,
+                subagent: Vec::new(),
+                answers,
+                expanded,
+            })
+        }
+        K::TurnEnd { error, subtype, duration_ms, cost_usd } => {
+            let end = meta.and_then(|m| m.turn_end.as_ref());
+            t::Item::TurnEnd(t::TurnEnd {
+                is_error: *error,
+                subtype: subtype.clone(),
+                message: end.and_then(|e| e.message.clone()),
+                duration_ms: *duration_ms,
+                cost: *cost_usd,
+                output_tokens: end.and_then(|e| e.output_tokens),
+            })
+        }
+        K::Notice { text, error } => t::Item::Notice((text.clone(), *error)),
+        K::Unknown => return None,
+    })
+}
+
+// ---- Effects ------------------------------------------------------------------------------
+
+/// Where an effect goes.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Route {
+    /// This app's own: applied as always.
+    Local,
+    /// About a remote thread: [`apply`].
+    Remote,
+    /// Names something on another computer this can't do there (a folder,
+    /// a malformed id): dropped, saying why.
+    Refused(String),
+}
+
+/// The thread an effect acts on, if it acts on one.
+fn effect_thread(effect: &Effect) -> Option<&str> {
+    Some(match effect {
+        Effect::SelectThread(id)
+        | Effect::DeleteThread(id)
+        | Effect::ArchiveThread(id)
+        | Effect::UnarchiveThread(id)
+        | Effect::MoveThread(id, _)
+        | Effect::PinThread(id, _)
+        | Effect::UnpinThread(id)
+        | Effect::MoveThreadToFolder(id, _)
+        | Effect::Interrupt(id)
+        | Effect::StopTask(id, _)
+        | Effect::Unqueue(id, _)
+        | Effect::SendQueued(id, _)
+        | Effect::ForkThread(id)
+        | Effect::SetModel(id, _)
+        | Effect::SetEffort(id, _)
+        | Effect::RenameThread(id, _)
+        | Effect::SetThreadBackground(id, _)
+        | Effect::SetMode(id, _)
+        | Effect::ToggleExpanded(id, _) => id,
+        Effect::Send { thread, .. }
+        | Effect::QueueMessage { thread, .. }
+        | Effect::ForkThreadAt { thread, .. }
+        | Effect::AnswerPermission { thread, .. }
+        | Effect::AnswerQuestion { thread, .. }
+        | Effect::MoveToWorktree { thread, .. } => thread,
+        _ => return None,
+    })
+}
+
+/// What a thread's effect is called, for the log (never its contents: a
+/// message's text).
+fn effect_name(effect: &Effect) -> &'static str {
+    match effect {
+        Effect::SelectThread(_) => "select-thread",
+        Effect::DeleteThread(_) => "delete-thread",
+        Effect::ArchiveThread(_) => "archive-thread",
+        Effect::UnarchiveThread(_) => "unarchive-thread",
+        Effect::MoveThread(..) => "move-thread",
+        Effect::PinThread(..) => "pin-thread",
+        Effect::UnpinThread(_) => "unpin-thread",
+        Effect::MoveThreadToFolder(..) => "move-thread-to-folder",
+        Effect::Interrupt(_) => "interrupt",
+        Effect::StopTask(..) => "stop-task",
+        Effect::Unqueue(..) => "unqueue-message",
+        Effect::SendQueued(..) => "send-queued",
+        Effect::ForkThread(_) | Effect::ForkThreadAt { .. } => "fork-thread",
+        Effect::SetModel(..) => "set-model",
+        Effect::SetEffort(..) => "set-effort",
+        Effect::RenameThread(..) => "rename-thread",
+        Effect::SetThreadBackground(..) => "set-thread-background",
+        Effect::SetMode(..) => "set-mode",
+        Effect::ToggleExpanded(..) => "toggle-expanded",
+        Effect::Send { .. } => "send",
+        Effect::QueueMessage { .. } => "queue-message",
+        Effect::AnswerPermission { .. } => "answer-permission",
+        Effect::AnswerQuestion { .. } => "answer-question",
+        Effect::MoveToWorktree { .. } => "move-to-new-worktree",
+        _ => "this",
+    }
+}
+
+/// The folders or paths on this computer an effect reads, watches or
+/// works in.
+fn effect_paths(effect: &Effect) -> Vec<&str> {
+    fn path(p: &std::path::Path) -> &str {
+        p.to_str().unwrap_or_default()
+    }
+    match effect {
+        Effect::EnsureProject(p)
+        | Effect::ProbeCommands(p, _)
+        | Effect::ProjectCommands(p, ..)
+        | Effect::MoveProject(p, _)
+        | Effect::RemoveProject(p)
+        | Effect::SyncProjectName(p)
+        | Effect::Watch(p, _)
+        | Effect::Screenshot(p, _)
+        | Effect::MoveThreadToFolder(_, p) => vec![path(p)],
+        Effect::SetProjectIcon(p, image) => {
+            let mut paths = vec![path(p)];
+            paths.extend(image.as_deref().map(path));
+            paths
+        }
+        Effect::NewThread(Some(cwd)) | Effect::NewPaneThread(Some(cwd)) => vec![cwd],
+        Effect::ImportAttachments(_, paths, _) => paths.iter().map(String::as_str).collect(),
+        Effect::StartThread { cwd, .. } => vec![path(cwd)],
+        Effect::Send { attachments, .. } | Effect::QueueMessage { attachments, .. } => {
+            attachments.iter().map(|a| a.path.as_str()).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Where `effect` goes. A remote thread's effect goes to [`apply`]; one
+/// with a remote folder or path, or a malformed remote id, nowhere.
+pub fn route(effect: &Effect) -> Route {
+    if let Some(path) = effect_paths(effect).into_iter().find(|p| ids::is_remote(p)) {
+        return Route::Refused(ids::refuse_path(path).err().unwrap_or_default());
+    }
+    match effect_thread(effect).map(ids::target) {
+        None | Some(Ok(Target::Local(_))) => Route::Local,
+        Some(Ok(Target::Remote(_))) => Route::Remote,
+        Some(Err(err)) => Route::Refused(err),
+    }
+}
+
+/// Carry out `plugin`'s effect on a remote thread ([`route`] said so):
+/// select it, expand a row, or drop what stage 3 doesn't do, saying so in
+/// the plugin's log.
+pub fn apply(plugin: &str, effect: &Effect, cx: &mut App) {
+    let Some(remote) = effect_thread(effect).and_then(ids::remote) else { return };
+    let qualified = remote.qualified();
+    match effect {
+        Effect::SelectThread(_) => {
+            if mirror(cx).and_then(|m| m.server(remote.server)).is_none() {
+                plugin_log!(plugin, "[remote] select-thread: no paired computer has {qualified}");
+                return;
+            }
+            app_state::get(cx).update(cx, |s, cx| s.select_remote(qualified, cx));
+        }
+        Effect::ToggleExpanded(_, item) => {
+            let toggled = cx.has_global::<Remotes>()
+                && cx.global_mut::<Remotes>().mirror.toggle_expanded(remote, *item);
+            if toggled {
+                let count = mirror(cx).and_then(|m| m.transcript(remote)).map_or(0, |h| h.len());
+                items_changed(qualified, count as u64, cx);
+            }
+        }
+        other => {
+            let what = effect_name(other);
+            plugin_log!(
+                plugin,
+                "[remote] {what} isn't available for threads on other computers yet: dropped \
+                 ({qualified})"
+            );
+        }
+    }
+}
+
+/// Read further back in remote thread `id`.
+pub fn load_earlier(id: &str, cx: &mut App) {
+    if let Some(remote) = ids::remote(id) {
+        super::load_earlier(remote, cx);
+    }
+}
+
+#[cfg(test)]
+#[path = "routing_tests.rs"]
+mod tests;

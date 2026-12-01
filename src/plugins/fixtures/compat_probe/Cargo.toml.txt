@@ -1,0 +1,20 @@
+[package]
+name = "compat-probe"
+description = "A plugin built against an older WIT, kept compiled to check the host still loads it"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "<checkout at f65d1631>/plugins/sdk" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+
+[workspace]

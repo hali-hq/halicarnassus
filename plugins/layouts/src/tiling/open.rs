@@ -134,34 +134,61 @@ impl Tiling {
 
     /// Point conversation panes that have no thread at one: those that stood
     /// for the active thread (`thread:` without an id, from before panes held
-    /// references) and those whose thread is gone (deleted, or empty and never
-    /// saved). They get the active thread unless another pane shows it, else
-    /// the most recent thread no pane shows. Returns whether any changed.
+    /// references) and those whose thread is gone. Gone is what
+    /// `thread-presence` confirms (`removed`, `forgotten`): a remote thread
+    /// whose computer is offline or hasn't sent its list yet (at launch) stays
+    /// in its pane, as do hidden tabs of one. They get the active thread
+    /// unless another pane shows it, else the most recent local thread no
+    /// pane shows. Returns whether any changed.
     pub fn fix_threads(&mut self) -> bool {
-        let mut threads = host::threads();
-        if threads.is_empty() {
-            return false;
-        }
-        threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-        let exists = |id: &str| threads.iter().any(|t| t.id == id);
-        let active = host::active_thread().filter(|id| exists(id));
+        let threads = host::threads();
+        let active = host::active_thread();
+        self.repair_threads(threads, active, host::thread_presence)
+    }
+
+    /// [`Tiling::fix_threads`] with what the host says: this computer's
+    /// `threads`, the `active` thread, and whether a remote thread is there
+    /// (`presence`, asked only of remote ids).
+    pub(super) fn repair_threads(
+        &mut self,
+        mut threads: Vec<ThreadSummary>,
+        active: Option<String>,
+        presence: impl Fn(&str) -> host::Existence,
+    ) -> bool {
+        // No local threads yet (still loading, or none at all): nothing
+        // local is known gone.
+        let local_known = !threads.is_empty();
+        let gone = |id: &str| {
+            if hal_sdk::is_remote(id) {
+                matches!(presence(id), host::Existence::Removed | host::Existence::Forgotten)
+            } else {
+                local_known && (id.is_empty() || !threads.iter().any(|t| t.id == id))
+            }
+        };
         let mut changed = false;
         // Tabs behind others whose thread is gone just close.
         for id in self.pane_ids() {
             if let Some(p) = self.root.pane_mut(id) {
                 changed |= p.retain_hidden_tabs(|show| {
-                    show.strip_prefix("thread:").is_none_or(|t| t.is_empty() || exists(t))
+                    show.strip_prefix("thread:").is_none_or(|t| t.is_empty() || !gone(t))
                 });
             }
         }
-        for id in self.pane_ids() {
-            let Some(thread) = self.root.pane(id).and_then(|p| p.show.strip_prefix("thread:"))
-            else {
-                continue;
-            };
-            if exists(thread) {
-                continue;
-            }
+        let broken: Vec<u32> = self
+            .pane_ids()
+            .into_iter()
+            .filter(|id| {
+                self.root.pane(*id).and_then(|p| p.show.strip_prefix("thread:")).is_some_and(gone)
+            })
+            .collect();
+        // Replacements are local threads: remote ones come and go with their
+        // computers.
+        if broken.is_empty() || threads.is_empty() {
+            return changed;
+        }
+        threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        let active = active.filter(|id| threads.iter().any(|t| t.id == *id));
+        for id in broken {
             let shown: Vec<String> = self
                 .pane_ids()
                 .iter()

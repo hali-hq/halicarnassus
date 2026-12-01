@@ -1,0 +1,317 @@
+use super::*;
+
+pub(crate) const A: &str = "0123456789abcdef";
+pub(crate) const B: &str = "fedcba9876543210";
+
+pub(crate) fn info(id: &str, state: ServerState) -> ServerInfo {
+    ServerInfo { id: id.into(), name: format!("server {id}"), state }
+}
+
+pub(crate) fn project(path: &str, threads: &[&str]) -> proto::Project {
+    proto::Project {
+        path: path.into(),
+        name: path.rsplit('/').next().unwrap_or(path).into(),
+        icon: None,
+        threads: threads.iter().map(|t| (*t).to_owned()).collect(),
+        git: Some(true),
+    }
+}
+
+pub(crate) fn summary(id: &str, project: &str) -> proto::ThreadSummary {
+    proto::ThreadSummary {
+        id: id.into(),
+        title: Some(format!("Thread {id}")),
+        project: project.into(),
+        cwd: project.into(),
+        branch: None,
+        status: proto::ThreadStatus::Idle,
+        needs_input: false,
+        pending_question: false,
+        bg_agents: 0,
+        bg_commands: 0,
+        unseen: false,
+        updated_at: 1,
+        parent: None,
+        model: None,
+        model_id: None,
+        model_name: None,
+        effort: None,
+        effort_levels: Vec::new(),
+        mode: None,
+        context: None,
+        outbox: Vec::new(),
+        background: false,
+    }
+}
+
+pub(crate) fn notice(id: u64, ix: u64, text: &str) -> proto::Item {
+    proto::Item {
+        id,
+        ix,
+        at: None,
+        kind: proto::ItemKind::Notice { text: text.into(), error: false },
+        meta: None,
+    }
+}
+
+pub(crate) fn patch(thread: &str, reset: bool, items: Vec<proto::Item>, len: u64) -> RawPatch {
+    RawPatch {
+        thread: thread.into(),
+        reset,
+        earlier: 0,
+        len,
+        items,
+        loaded: true,
+        loading_earlier: false,
+        error: None,
+        waiting_for_visit: false,
+    }
+}
+
+/// What a connected server sends first: its connection, then its projects.
+pub(crate) fn synced(projects: Vec<proto::Project>, threads: Vec<proto::ThreadSummary>) -> Changes {
+    Changes {
+        connection: Some(Connection::Connected { host_name: "h".into(), host_version: "1".into() }),
+        projects: Some(projects),
+        threads,
+        ..Changes::default()
+    }
+}
+
+fn r<'a>(server: &'a str, id: &'a str) -> Remote<'a> {
+    Remote { server, id }
+}
+
+fn shown(list: &[(&str, &str, u32)]) -> BTreeMap<(String, String), u32> {
+    list.iter().map(|(s, t, n)| (((*s).to_owned(), (*t).to_owned()), *n)).collect()
+}
+
+fn texts(held: &Held) -> Vec<String> {
+    held.items
+        .iter()
+        .map(|item| match &item.kind {
+            proto::ItemKind::Notice { text, .. } => text.clone(),
+            _ => String::new(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_cold_restore_waits_for_the_first_list() {
+    // At launch: the server is known (Settings) but hasn't answered.
+    let mut mirror = Mirror::default();
+    mirror.set_servers(vec![info(A, ServerState::Connecting)]);
+    assert_eq!(mirror.presence(r(A, "t1")), Presence::PendingSync);
+    // Connected, but its list isn't here yet.
+    mirror.set_servers(vec![info(A, ServerState::Connected)]);
+    let connected = Changes {
+        connection: Some(Connection::Connected { host_name: "h".into(), host_version: "1".into() }),
+        ..Changes::default()
+    };
+    mirror.apply(A, connected);
+    assert_eq!(mirror.presence(r(A, "t1")), Presence::PendingSync);
+    // Its list: t1 is there, t2 isn't.
+    let applied = mirror.apply(A, synced(vec![project("/p", &["t1"])], Vec::new()));
+    assert!(applied.list);
+    assert_eq!(mirror.presence(r(A, "t1")), Presence::Present);
+    assert_eq!(mirror.presence(r(A, "t2")), Presence::Removed);
+    // A server nobody paired.
+    assert_eq!(mirror.presence(r(B, "t1")), Presence::Forgotten);
+}
+
+#[test]
+fn offline_keeps_what_it_had_and_confirms_nothing() {
+    let mut mirror = Mirror::default();
+    mirror.set_servers(vec![info(A, ServerState::Connected)]);
+    mirror.apply(A, synced(vec![project("/p", &["t1"])], vec![summary("t1", "/p")]));
+    mirror.set_servers(vec![info(A, ServerState::Offline)]);
+    assert_eq!(mirror.presence(r(A, "t1")), Presence::Offline);
+    assert_eq!(mirror.presence(r(A, "gone")), Presence::Offline, "unknown till it's back");
+    assert!(mirror.summary(r(A, "t1")).is_some(), "the last list stays");
+    // Back: until the new list comes, nothing is confirmed.
+    mirror.set_servers(vec![info(A, ServerState::Connected)]);
+    assert_eq!(mirror.presence(r(A, "gone")), Presence::PendingSync);
+    // The new list (t1 deleted while offline).
+    mirror.apply(A, synced(vec![project("/p", &[])], Vec::new()));
+    assert_eq!(mirror.presence(r(A, "t1")), Presence::Present, "its summary is still held");
+    let removed = Changes { removed_threads: vec!["t1".into()], ..Changes::default() };
+    mirror.apply(A, removed);
+    assert_eq!(mirror.presence(r(A, "t1")), Presence::Removed);
+}
+
+#[test]
+fn an_empty_project_is_listed() {
+    let mut mirror = Mirror::default();
+    mirror.set_servers(vec![info(A, ServerState::Connected)]);
+    mirror.apply(A, synced(vec![project("/empty", &[]), project("/p", &["t1"])], Vec::new()));
+    let server = mirror.server(A).unwrap();
+    assert!(server.synced);
+    assert_eq!(server.projects.len(), 2);
+    assert!(server.projects[0].threads.is_empty());
+}
+
+#[test]
+fn two_servers_with_the_same_ids_and_paths_stay_apart() {
+    let mut mirror = Mirror::default();
+    mirror.set_servers(vec![info(A, ServerState::Connected), info(B, ServerState::Connected)]);
+    let mut a = summary("t1", "/p");
+    a.title = Some("on A".into());
+    let mut b = summary("t1", "/p");
+    b.title = Some("on B".into());
+    mirror.apply(A, synced(vec![project("/p", &["t1"])], vec![a]));
+    mirror.apply(B, synced(vec![project("/p", &["t1"])], vec![b]));
+    assert_eq!(mirror.summary(r(A, "t1")).unwrap().title.as_deref(), Some("on A"));
+    assert_eq!(mirror.summary(r(B, "t1")).unwrap().title.as_deref(), Some("on B"));
+
+    // Shown on both: two subscriptions, two transcripts.
+    let subs = mirror.set_consumers(&shown(&[(A, "t1", 1), (B, "t1", 1)]));
+    assert_eq!(subs.len(), 2);
+    let on_a = Changes {
+        transcripts: vec![patch("t1", true, vec![notice(1, 0, "from A")], 1)],
+        ..Changes::default()
+    };
+    let applied = mirror.apply(A, on_a);
+    assert_eq!(applied.items, vec![(qualify(A, "t1"), 1)]);
+    assert_eq!(texts(mirror.transcript(r(A, "t1")).unwrap()), ["from A"]);
+    assert_eq!(mirror.transcript(r(B, "t1")).unwrap().len(), 0, "B's isn't touched");
+
+    // Forgetting A drops all of A's, none of B's.
+    mirror.set_servers(vec![info(B, ServerState::Connected)]);
+    assert!(mirror.transcript(r(A, "t1")).is_none());
+    assert!(mirror.summary(r(A, "t1")).is_none());
+    assert_eq!(mirror.presence(r(A, "t1")), Presence::Forgotten);
+    assert!(mirror.transcript(r(B, "t1")).is_some());
+}
+
+#[test]
+fn subscriptions_are_counted() {
+    let mut mirror = Mirror::default();
+    mirror.set_servers(vec![info(A, ServerState::Connected)]);
+    let open = Sub::Open { server: A.into(), thread: "t1".into() };
+    let close = Sub::Close { server: A.into(), thread: "t1".into() };
+    assert_eq!(mirror.set_consumers(&shown(&[(A, "t1", 1)])), [open.clone()]);
+    mirror.apply(
+        A,
+        Changes {
+            transcripts: vec![patch("t1", true, vec![notice(1, 0, "a")], 1)],
+            ..Changes::default()
+        },
+    );
+    // A second view: no second open (which would reset it).
+    assert!(mirror.set_consumers(&shown(&[(A, "t1", 2)])).is_empty());
+    // One goes: still subscribed, nothing discarded.
+    assert!(mirror.set_consumers(&shown(&[(A, "t1", 1)])).is_empty());
+    assert_eq!(texts(mirror.transcript(r(A, "t1")).unwrap()), ["a"]);
+    // The last goes: unsubscribed, kept as a read cache.
+    assert_eq!(mirror.set_consumers(&shown(&[])), [close]);
+    let held = mirror.transcript(r(A, "t1")).unwrap();
+    assert!(!held.live());
+    assert_eq!(texts(held), ["a"]);
+    // Shown again: subscribed again, and what's held stays readable while
+    // the reopen's empty reset waits for its reply.
+    assert_eq!(mirror.set_consumers(&shown(&[(A, "t1", 1)])), [open]);
+    let reopened = RawPatch { loaded: false, ..patch("t1", true, Vec::new(), 0) };
+    mirror.apply(A, Changes { transcripts: vec![reopened], ..Changes::default() });
+    let held = mirror.transcript(r(A, "t1")).unwrap();
+    assert_eq!(texts(held), ["a"]);
+    assert!(!held.loaded);
+    // A thread of a server that isn't paired isn't subscribed to.
+    assert!(mirror.set_consumers(&shown(&[(A, "t1", 1), (B, "t9", 1)])).is_empty());
+}
+
+#[test]
+fn patches_follow_the_client_and_keep_unchanged_revisions() {
+    let mut mirror = Mirror::default();
+    mirror.set_servers(vec![info(A, ServerState::Connected)]);
+    mirror.set_consumers(&shown(&[(A, "t1", 1)]));
+    let first = patch("t1", true, vec![notice(1, 0, "a"), notice(2, 1, "b")], 2);
+    mirror.apply(A, Changes { transcripts: vec![first], ..Changes::default() });
+    let revs = |m: &Mirror| m.transcript(r(A, "t1")).unwrap().keys().collect::<Vec<_>>();
+    let before = revs(&mirror);
+    // b changes, c comes.
+    let delta = patch("t1", false, vec![notice(2, 1, "b2"), notice(3, 2, "c")], 3);
+    mirror.apply(A, Changes { transcripts: vec![delta], ..Changes::default() });
+    let after = revs(&mirror);
+    assert_eq!(texts(mirror.transcript(r(A, "t1")).unwrap()), ["a", "b2", "c"]);
+    assert_eq!(after[0], before[0], "a didn't change");
+    assert_ne!(after[1].1, before[1].1);
+    // Earlier items come: the list is reset, a and b2 keep their revisions.
+    let mut earlier = patch(
+        "t1",
+        true,
+        vec![notice(0, 0, "z"), notice(1, 1, "a"), notice(2, 2, "b2"), notice(3, 3, "c")],
+        4,
+    );
+    earlier.earlier = 0;
+    mirror.apply(A, Changes { transcripts: vec![earlier], ..Changes::default() });
+    let reset = revs(&mirror);
+    assert_eq!(&reset[1..], &after[..]);
+    // Expanding an item changes its revision, and drops with it.
+    assert!(mirror.toggle_expanded(r(A, "t1"), 3));
+    let held = mirror.transcript(r(A, "t1")).unwrap();
+    assert!(held.expanded(3));
+    assert_ne!(held.keys().last(), reset.last().copied());
+    let shorter = patch("t1", false, Vec::new(), 2);
+    mirror.apply(A, Changes { transcripts: vec![shorter], ..Changes::default() });
+    let held = mirror.transcript(r(A, "t1")).unwrap();
+    assert_eq!(held.len(), 2);
+    assert!(!held.expanded(3));
+}
+
+#[test]
+fn the_read_cache_is_bounded_and_never_evicts_what_is_shown() {
+    let text = "x".repeat(1000);
+    let one = item_bytes(&notice(1, 0, &text));
+    // Room for two transcripts no view shows.
+    let mut mirror = Mirror::with_cache(2 * one);
+    mirror.set_servers(vec![info(A, ServerState::Connected)]);
+    let fill = |mirror: &mut Mirror, thread: &str| {
+        let p = patch(thread, true, vec![notice(1, 0, &text)], 1);
+        mirror.apply(A, Changes { transcripts: vec![p], ..Changes::default() });
+    };
+    for (i, thread) in ["t1", "t2", "t3", "t4"].into_iter().enumerate() {
+        mirror.set_consumers(&shown(&[(A, thread, 1)]));
+        fill(&mut mirror, thread);
+        assert!(mirror.transcript(r(A, thread)).unwrap().live(), "{i}");
+    }
+    // Only t4 is shown now: t1 was shown least recently, so it goes first.
+    mirror.set_consumers(&shown(&[(A, "t4", 1)]));
+    assert!(mirror.held_bytes() <= 3 * one);
+    assert!(mirror.transcript(r(A, "t1")).is_none());
+    assert!(mirror.transcript(r(A, "t2")).is_some());
+    assert!(mirror.transcript(r(A, "t3")).is_some());
+    assert!(mirror.transcript(r(A, "t4")).is_some());
+    // However big, a shown one stays.
+    let mut tiny = Mirror::with_cache(0);
+    tiny.set_servers(vec![info(A, ServerState::Connected)]);
+    tiny.set_consumers(&shown(&[(A, "t1", 1)]));
+    fill(&mut tiny, "t1");
+    assert!(tiny.transcript(r(A, "t1")).is_some());
+    tiny.set_consumers(&shown(&[]));
+    assert!(tiny.transcript(r(A, "t1")).is_none(), "evicted once no view shows it");
+}
+
+#[test]
+fn patches_for_threads_nobody_shows_are_dropped() {
+    let mut mirror = Mirror::default();
+    mirror.set_servers(vec![info(A, ServerState::Connected)]);
+    let stray = patch("t1", true, vec![notice(1, 0, "a")], 1);
+    let applied = mirror.apply(A, Changes { transcripts: vec![stray], ..Changes::default() });
+    assert!(applied.items.is_empty());
+    assert!(mirror.transcript(r(A, "t1")).is_none());
+    // A server that isn't paired (a pairing): nothing kept at all.
+    let applied = mirror.apply(B, synced(vec![project("/p", &["t1"])], Vec::new()));
+    assert_eq!(applied, Applied::default());
+}
+
+#[test]
+fn a_removal_without_a_new_list_is_confirmed() {
+    let mut mirror = Mirror::default();
+    mirror.set_servers(vec![info(A, ServerState::Connected)]);
+    mirror.apply(A, synced(vec![project("/p", &["t1", "t2"])], vec![summary("t1", "/p")]));
+    let removed = Changes { removed_threads: vec!["t1".into()], ..Changes::default() };
+    mirror.apply(A, removed);
+    assert_eq!(mirror.presence(r(A, "t1")), Presence::Removed);
+    assert_eq!(mirror.presence(r(A, "t2")), Presence::Present);
+    assert_eq!(mirror.server(A).unwrap().projects[0].threads, ["t2"]);
+}

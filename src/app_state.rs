@@ -223,7 +223,14 @@ struct Revs {
 
 pub struct AppState {
     pub projects: Vec<Project>,
+    /// The last local thread the user was in: what new threads start from,
+    /// and what's restored after a restart.
     pub active: Option<Entity<Thread>>,
+    /// The thread on another computer the user is in now, if they're in one
+    /// (`remote:<server>:<id>`): what [`AppState::active_id`] says then, so
+    /// whatever follows the active thread (the composer, the layout) never
+    /// points at the last local one instead. Memory only, never saved.
+    remote_active: Option<String>,
     /// Archived threads, most recently archived first (see [`ArchivedEntry`]).
     pub archived: Vec<ArchivedEntry>,
     /// Thread files to remove on the next save.
@@ -295,6 +302,7 @@ impl AppState {
         let mut this = AppState {
             projects: Vec::new(),
             active: None,
+            remote_active: None,
             archived: Vec::new(),
             deleted: Vec::new(),
             archived_writes: Vec::new(),
@@ -446,8 +454,38 @@ impl AppState {
         self.all_threads().find(|t| t.read(cx).id == id).cloned()
     }
 
+    /// The thread the user is in: a remote one ([`AppState::select_remote`]),
+    /// else the last local one.
     pub fn active_id(&self, cx: &App) -> Option<String> {
+        self.remote_active.clone().or_else(|| self.active_local_id(cx))
+    }
+
+    /// The last local thread the user was in, even while they're in a
+    /// remote one.
+    pub fn active_local_id(&self, cx: &App) -> Option<String> {
         self.active.as_ref().map(|t| t.read(cx).id.clone())
+    }
+
+    /// The local thread the user is in now: none while they're in a remote
+    /// one.
+    pub fn active_local(&self) -> Option<&Entity<Thread>> {
+        self.active.as_ref().filter(|_| self.remote_active.is_none())
+    }
+
+    /// The remote thread the user is in, if they're in one.
+    pub fn remote_active(&self) -> Option<&str> {
+        self.remote_active.as_deref()
+    }
+
+    /// Put `thread` in the project of its folder, as a restore would, without
+    /// saving anything.
+    #[cfg(test)]
+    pub fn insert_for_test(&mut self, thread: Entity<Thread>, cx: &App) {
+        let path = thread.read(cx).cwd.clone();
+        match self.projects.iter_mut().find(|p| p.path == path) {
+            Some(project) => project.threads.push(thread),
+            None => self.projects.push(Project::new(path, vec![thread], Vec::new())),
+        }
     }
 
     /// Revision of each item in a thread (bumped whenever an item changes).
@@ -725,7 +763,8 @@ impl AppState {
     }
 
     pub fn activate(&mut self, thread: Entity<Thread>, cx: &mut Context<Self>) {
-        if self.active.as_ref() == Some(&thread) {
+        let left_remote = self.remote_active.take().is_some();
+        if self.active.as_ref() == Some(&thread) && !left_remote {
             return;
         }
         let id = thread.read(cx).id.clone();
@@ -734,6 +773,29 @@ impl AppState {
         cx.emit(AppEvent::ActiveThreadChanged(Some(id)));
         self.schedule_save(cx);
         self.list_changed(cx);
+    }
+
+    /// The user went to a thread on another computer (`remote:<server>:<id>`,
+    /// checked by the caller): it's the active one until they go to a local
+    /// one. The last local thread stays [`AppState::active`]. Not saved.
+    pub fn select_remote(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.remote_active.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        self.remote_active = Some(id.clone());
+        cx.emit(AppEvent::ActiveThreadChanged(Some(id)));
+        // The list as a whole (the active thread), with nothing to probe.
+        cx.notify();
+    }
+
+    /// The remote thread the user was in can't be shown any more (its
+    /// computer was forgotten): back to the last local thread, or none.
+    pub fn leave_remote(&mut self, cx: &mut Context<Self>) {
+        if self.remote_active.take().is_none() {
+            return;
+        }
+        cx.emit(AppEvent::ActiveThreadChanged(self.active_local_id(cx)));
+        cx.notify();
     }
 
     pub fn select_thread(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -864,7 +926,7 @@ impl AppState {
             })
             .cloned()
         {
-            if self.active.as_ref() == Some(&existing) {
+            if self.active.as_ref() == Some(&existing) && self.remote_active.is_none() {
                 // Already showing it: still tell plugins a "new" thread is up
                 // (the composer focuses its input).
                 cx.emit(AppEvent::ActiveThreadChanged(Some(existing.read(cx).id.clone())));
@@ -1307,6 +1369,12 @@ impl AppState {
         }
         if was_active {
             let next = self.projects.iter().find_map(|p| p.threads.first().cloned());
+            if self.remote_active.is_some() {
+                // The user is in a remote thread: it stays the active one.
+                self.active = next;
+                self.schedule_save(cx);
+                return archived;
+            }
             match next {
                 Some(next) => self.activate(next, cx),
                 None => {
@@ -1571,6 +1639,13 @@ impl AppState {
         cx.emit(AppEvent::ThreadDeleted(id.to_owned()));
         if self.active.as_ref() == Some(&thread) {
             self.active = None;
+            if self.remote_active.is_some() {
+                // The user is in a remote thread: it stays the active one,
+                // and no new local thread is made for them.
+                self.active = self.projects[pix].threads.first().cloned();
+                self.schedule_save(cx);
+                return Some(pix);
+            }
             match self.projects[pix].threads.first().cloned() {
                 Some(next) => self.activate(next, cx),
                 None => {
