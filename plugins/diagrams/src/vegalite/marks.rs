@@ -10,9 +10,10 @@ use hal_sdk::{Color, VectorCircle, VectorPath, VectorRect, VectorText, Weight};
 use super::data::Datum;
 use super::encode::{self, Rec};
 use super::layout::{
-    Frame, Out, Pos, Prepared, Rect, SURFACE, Seg, TICK_SIZE, seg_of, with_opacity,
+    Frame, Out, PointShape, Pos, Prepared, Rect, SURFACE, Seg, StrokeDash, TICK_SIZE, seg_of,
+    with_opacity,
 };
-use super::spec::{Ch, Interp, MarkKind, Orient};
+use super::spec::{Baseline, Ch, Interp, MarkKind, Orient};
 use crate::diagram::token;
 
 /// Bars are at most this thick (unless the spec sets their width): the
@@ -23,8 +24,8 @@ const BAR_RADIUS: f32 = 4.;
 /// The space between touching fills (stacked segments, grouped bars).
 const GAP: f32 = 2.;
 const LINE_WIDTH: f32 = 2.;
-/// A dot's radius when nothing sizes it (an 9 px dot).
-const DOT: f32 = 4.5;
+/// A dot's radius when nothing sizes it (an 8 px dot).
+const DOT: f32 = 4.;
 
 pub fn draw(p: &Prepared, f: &Frame, out: &mut Out) {
     match p.layer.mark.kind {
@@ -41,13 +42,13 @@ pub fn draw(p: &Prepared, f: &Frame, out: &mut Out) {
 }
 
 /// A mark's color: its encoded color, a constant, the mark's own, or the
-/// theme's first series; at the mark's opacity.
+/// theme's first series; at the mark's and channel's opacity.
 fn color(p: &Prepared, f: &Frame, rec: &Rec) -> Color {
     let mark = &p.layer.mark;
     let def = p.layer.enc.get(Ch::Color);
     let conditional = def
         .and_then(|d| d.condition.as_ref())
-        .filter(|_| rec.test)
+        .filter(|_| rec.cond(Ch::Color))
         .and_then(|(_, v)| v.as_str())
         .and_then(super::spec::color_of);
     let encoded = match def {
@@ -62,9 +63,163 @@ fn color(p: &Prepared, f: &Frame, rec: &Rec) -> Color {
         _ => token(super::layout::SERIES[0]),
     };
     let base = encoded.or_else(|| mark.color.clone()).unwrap_or_else(fallback);
-    let opacity =
-        mark.opacity.unwrap_or(1.) * constant(p, Ch::Opacity).map_or(1., |o| o.clamp(0., 1.));
+    let opacity = opacity_of(p, f, rec);
     if opacity < 1. { with_opacity(base, opacity) } else { base }
+}
+
+/// A mark's effective opacity: `mark.opacity` × encoded/conditional/constant `opacity`.
+fn opacity_of(p: &Prepared, f: &Frame, rec: &Rec) -> f32 {
+    let def = p.layer.enc.get(Ch::Opacity);
+    let ch_opacity = if let Some(v) = def
+        .and_then(|d| d.condition.as_ref())
+        .filter(|_| rec.cond(Ch::Opacity))
+        .and_then(|(_, v)| v.as_f64())
+    {
+        v as f32
+    } else if def.is_some_and(|d| d.is_data()) {
+        f.opacity.of(rec.get(Ch::Opacity)).unwrap_or(1.)
+    } else {
+        constant(p, Ch::Opacity).unwrap_or(1.)
+    };
+    (p.layer.mark.opacity.unwrap_or(1.) * ch_opacity).clamp(0., 1.)
+}
+
+/// A mark's stroke dash pattern: conditional, encoded, constant, or mark-level.
+fn dash_of(p: &Prepared, f: &Frame, rec: &Rec) -> Option<(f32, f32)> {
+    let def = p.layer.enc.get(Ch::StrokeDash);
+    if let Some((_, v)) =
+        def.and_then(|d| d.condition.as_ref()).filter(|_| rec.cond(Ch::StrokeDash))
+    {
+        return super::spec::dash_of(Some(v));
+    }
+    if def.is_some_and(|d| d.is_data()) {
+        return match f.dash.of(rec.get(Ch::StrokeDash)) {
+            Some(StrokeDash::Solid) => None,
+            Some(StrokeDash::Dashed(d, g)) => Some((d, g)),
+            None => p.layer.mark.dash,
+        };
+    }
+    if let Some(v) = def.and_then(|d| d.value.as_ref()) {
+        return super::spec::dash_of(Some(v));
+    }
+    p.layer.mark.dash
+}
+
+/// A mark's stroke width: conditional, encoded, constant, mark-level, or `default`.
+fn stroke_width_of(p: &Prepared, f: &Frame, rec: &Rec, default: f32) -> f32 {
+    let def = p.layer.enc.get(Ch::StrokeWidth);
+    let w = if let Some(v) = def
+        .and_then(|d| d.condition.as_ref())
+        .filter(|_| rec.cond(Ch::StrokeWidth))
+        .and_then(|(_, v)| v.as_f64())
+    {
+        v as f32
+    } else if def.is_some_and(|d| d.is_data()) {
+        f.stroke_width.of(rec.get(Ch::StrokeWidth)).unwrap_or(default)
+    } else {
+        constant(p, Ch::StrokeWidth).or(p.layer.mark.stroke_width).unwrap_or(default)
+    };
+    w.clamp(0., 20.)
+}
+
+/// A point/marker's shape: conditional, encoded, constant, or mark-level default.
+fn shape_of(p: &Prepared, f: &Frame, rec: &Rec) -> PointShape {
+    let def = p.layer.enc.get(Ch::Shape);
+    if let Some(s) = def
+        .and_then(|d| d.condition.as_ref())
+        .filter(|_| rec.cond(Ch::Shape))
+        .and_then(|(_, v)| v.as_str())
+        .and_then(PointShape::parse)
+    {
+        return s;
+    }
+    if def.is_some_and(|d| d.is_data())
+        && let Some(s) = f.shape.of(rec.get(Ch::Shape))
+    {
+        return s;
+    }
+    if let Some(s) = def.and_then(|d| d.value.as_ref()?.as_str()).and_then(PointShape::parse) {
+        return s;
+    }
+    if p.layer.mark.kind == MarkKind::Square { PointShape::Square } else { PointShape::Circle }
+}
+
+/// Draw a marker (circle, diamond, square, triangle, cross) centred at `(x, y)`.
+pub fn draw_marker(
+    shape: PointShape,
+    (x, y): (f32, f32),
+    r: f32,
+    c: Color,
+    filled: bool,
+    ring_width: f32,
+    out: &mut Out,
+) {
+    let paint = |path: VectorPath| {
+        if filled {
+            if ring_width > 0. {
+                path.fill(c.clone()).stroke(token(SURFACE), ring_width)
+            } else {
+                path.fill(c.clone())
+            }
+        } else {
+            path.stroke(c.clone(), 1.5)
+        }
+    };
+    match shape {
+        PointShape::Circle => {
+            let dot = VectorCircle::new(x, y, r);
+            out.push(if filled {
+                if ring_width > 0. {
+                    dot.fill(c).stroke(token(SURFACE), ring_width)
+                } else {
+                    dot.fill(c)
+                }
+            } else {
+                dot.stroke(c, 1.5)
+            });
+        }
+        PointShape::Square => {
+            let rect = VectorRect::new(x - r, y - r, 2. * r, 2. * r).radius(1.2);
+            out.push(if filled {
+                if ring_width > 0. {
+                    rect.fill(c).stroke(token(SURFACE), ring_width)
+                } else {
+                    rect.fill(c)
+                }
+            } else {
+                rect.stroke(c, 1.5)
+            });
+        }
+        PointShape::Diamond => {
+            let d = r * 1.18;
+            let path =
+                VectorPath::polyline([(x, y - d), (x + d, y), (x, y + d), (x - d, y)]).close();
+            out.push(paint(path));
+        }
+        PointShape::TriangleUp => {
+            let h = r * 1.15;
+            let w = r * 1.15;
+            let path =
+                VectorPath::polyline([(x, y - h), (x + w, y + h * 0.8), (x - w, y + h * 0.8)])
+                    .close();
+            out.push(paint(path));
+        }
+        PointShape::TriangleDown => {
+            let h = r * 1.15;
+            let w = r * 1.15;
+            let path =
+                VectorPath::polyline([(x - w, y - h * 0.8), (x + w, y - h * 0.8), (x, y + h)])
+                    .close();
+            out.push(paint(path));
+        }
+        PointShape::Cross => {
+            let s = r * 0.95;
+            out.push(
+                VectorPath::new((x - s, y - s)).line_to((x + s, y + s)).stroke(c.clone(), 1.75),
+            );
+            out.push(VectorPath::new((x + s, y - s)).line_to((x - s, y + s)).stroke(c, 1.75));
+        }
+    }
 }
 
 /// A channel's constant number (`{"value": 0.5}`).
@@ -172,6 +327,7 @@ fn bars(p: &Prepared, f: &Frame, out: &mut Out) {
         if vertical { (f.plot.bottom(), f.plot.y) } else { (f.plot.x, f.plot.right()) };
     let mark = &p.layer.mark;
     let explicit = mark.width.or(mark.size);
+    let bar_max = f.bar_max;
     let binned = p.layer.enc.get(dim).is_some_and(|d| d.bin.is_some());
     let auto = matches!(dpos, Pos::Cont(_)).then(|| auto_width(p, dpos, plot_len));
     for (i, rec) in p.enc.recs.iter().enumerate() {
@@ -186,7 +342,7 @@ fn bars(p: &Prepared, f: &Frame, out: &mut Out) {
                     };
                     let n = offsets.len() as f32;
                     let w = explicit
-                        .unwrap_or_else(|| ((bw - (n - 1.) * GAP) / n).min(BAR_MAX))
+                        .unwrap_or_else(|| ((bw - (n - 1.) * GAP) / n).min(bar_max))
                         .max(0.5);
                     let group = n * w + (n - 1.) * GAP;
                     let d0 = start + (bw - group) / 2. + ix as f32 * (w + GAP);
@@ -196,7 +352,7 @@ fn bars(p: &Prepared, f: &Frame, out: &mut Out) {
                         .width_band
                         .map(|b| b * bw)
                         .or(explicit)
-                        .unwrap_or_else(|| bw.min(BAR_MAX))
+                        .unwrap_or_else(|| bw.min(bar_max))
                         .max(0.5);
                     (start + (bw - w) / 2., start + (bw + w) / 2.)
                 }
@@ -209,18 +365,18 @@ fn bars(p: &Prepared, f: &Frame, out: &mut Out) {
                     Some(b) => {
                         // A time unit's span: a thin bar in its middle.
                         let w =
-                            explicit.unwrap_or_else(|| ((a - b).abs() - GAP).clamp(1., BAR_MAX));
+                            explicit.unwrap_or_else(|| ((a - b).abs() - GAP).clamp(1., bar_max));
                         let mid = (a + b) / 2.;
                         (mid - w / 2., mid + w / 2.)
                     }
                     None => {
-                        let w = explicit.or(auto).unwrap_or(BAR_MAX);
+                        let w = explicit.or(auto).unwrap_or(bar_max);
                         (a - w / 2., a + w / 2.)
                     }
                 }
             }
             Pos::None => {
-                let w = explicit.unwrap_or(BAR_MAX);
+                let w = explicit.unwrap_or(bar_max);
                 let mid = plot_d0 + plot_len / 2.;
                 (mid - w / 2., mid + w / 2.)
             }
@@ -273,7 +429,8 @@ fn bars(p: &Prepared, f: &Frame, out: &mut Out) {
             continue;
         }
         let fill = color(p, f, rec);
-        let radius = if outer { BAR_RADIUS } else { 0. };
+        let thick = (across.1 - across.0).abs();
+        let radius = if outer { BAR_RADIUS.min(thick * 0.35) } else { 0. };
         if ranged {
             let (x, y, w, h) = if vertical {
                 (across.0, m0.min(m1), across.1 - across.0, (m1 - m0).abs())
@@ -300,13 +457,21 @@ fn bars(p: &Prepared, f: &Frame, out: &mut Out) {
 
 // ---- Lines and areas -------------------------------------------------------------------
 
-/// The records in series (by color and detail), each in order along its
-/// dimension.
+/// The records in series (by color, detail, dash, width and shape), each in
+/// order along its dimension.
 fn series(p: &Prepared, f: &Frame) -> Vec<Vec<usize>> {
     let dim = p.dim();
-    let mut groups: BTreeMap<(Datum, Datum), Vec<usize>> = BTreeMap::new();
+    type Key = (Datum, Datum, Datum, Datum, Datum);
+    let mut groups: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
     for (i, r) in p.enc.recs.iter().enumerate() {
-        groups.entry((r.get(Ch::Color).clone(), r.get(Ch::Detail).clone())).or_default().push(i);
+        let key = (
+            r.get(Ch::Color).clone(),
+            r.get(Ch::Detail).clone(),
+            r.get(Ch::StrokeDash).clone(),
+            r.get(Ch::StrokeWidth).clone(),
+            r.get(Ch::Shape).clone(),
+        );
+        groups.entry(key).or_default().push(i);
     }
     let pos = if dim == Ch::X { &f.x } else { &f.y };
     let ordered = p.layer.enc.data(Ch::Order).is_some();
@@ -433,7 +598,11 @@ fn monotone_tangents(pts: &[(f32, f32)]) -> Vec<f32> {
 fn lines(p: &Prepared, f: &Frame, out: &mut Out, area: bool) {
     let mark = &p.layer.mark;
     let swap = p.orient == Orient::Horizontal && !area;
-    let mut markers = Vec::new();
+    let mut markers: Vec<(f32, f32, Color, PointShape)> = Vec::new();
+    let total_pts = p.enc.recs.len();
+    // On very dense multi-line charts (thousands of points), stride hotspots so
+    // every series remains hoverable within the global hotspot budget.
+    let stride = if total_pts > 1200 { (total_pts / 900).max(1) } else { 1 };
     for s in series(p, f) {
         // (x, y, base) for each record with a place.
         let mut pts: Vec<(usize, (f32, f32), f32)> = Vec::with_capacity(s.len());
@@ -458,43 +627,50 @@ fn lines(p: &Prepared, f: &Frame, out: &mut Out, area: bool) {
             pts.push((i, (x, top), base));
         }
         let Some(&(first, start, _)) = pts.first() else { continue };
-        let line_color = color(p, f, &p.enc.recs[first]);
+        let first_rec = &p.enc.recs[first];
+        let line_color = color(p, f, first_rec);
+        let line_dash = dash_of(p, f, first_rec);
+        let line_shape = shape_of(p, f, first_rec);
         let top: Vec<(f32, f32)> = pts.iter().map(|(_, xy, _)| *xy).collect();
         if area && pts.len() > 1 {
             let stacked = p.stack.is_some();
-            let wash = mark.opacity.map_or(if stacked { 0.5 } else { 0.16 }, |o| o * 0.6);
+            let wash = mark.opacity.map_or(if stacked { 0.45 } else { 0.14 }, |o| o * 0.6);
             let base: Vec<(f32, f32)> = pts.iter().rev().map(|(_, (x, _), b)| (*x, *b)).collect();
             let mut path = curve(VectorPath::new(start), &top, mark.interpolate, false);
             path = path.line_to(base[0]);
             path = curve(path, &base, mark.interpolate, false).close();
-            let fill = match color(p, f, &p.enc.recs[first]) {
+            let fill = match color(p, f, first_rec) {
                 c if mark.opacity.is_some() => c,
                 c => with_opacity(c, wash),
             };
             out.push(path.fill(fill));
         }
         if top.len() > 1 {
-            let width = mark.stroke_width.unwrap_or(if area { 1.5 } else { LINE_WIDTH });
+            let default_w = if area { 1.5 } else { LINE_WIDTH };
+            let width = stroke_width_of(p, f, first_rec, default_w);
             if width > 0. {
                 let mut path = curve(VectorPath::new(start), &top, mark.interpolate, swap)
                     .stroke(line_color.clone(), width);
-                if let Some((dash, gap)) = mark.dash {
+                if let Some((dash, gap)) = line_dash {
                     path = path.dashed(dash, gap);
                 }
                 out.push(path);
             }
         }
         let dots = mark.point || top.len() == 1;
-        for (i, (x, y), _) in &pts {
+        let last_ix = pts.len().saturating_sub(1);
+        for (idx, (i, (x, y), _)) in pts.iter().enumerate() {
             if dots {
-                markers.push((*x, *y, line_color.clone()));
+                markers.push((*x, *y, line_color.clone(), line_shape));
             }
-            let rec = &p.enc.recs[*i];
-            hotspot(p, rec, Rect { x: x - 10., y: y - 10., w: 20., h: 20. }, 10., out);
+            if stride == 1 || idx % stride == 0 || idx == last_ix {
+                let rec = &p.enc.recs[*i];
+                hotspot(p, rec, Rect { x: x - 9., y: y - 9., w: 18., h: 18. }, 9., out);
+            }
         }
     }
-    for (x, y, c) in markers {
-        out.push(VectorCircle::new(x, y, DOT).fill(c).stroke(Color::Token(SURFACE.into()), 2.));
+    for (x, y, c, shape) in markers {
+        draw_marker(shape, (x, y), DOT, c, true, 1.5, out);
     }
 }
 
@@ -525,24 +701,11 @@ fn dots(p: &Prepared, f: &Frame, out: &mut Out) {
         };
         let r = radius(p, f, rec);
         let mut c = color(p, f, rec);
-        if many && mark.opacity.is_none() {
+        if many && mark.opacity.is_none() && p.layer.enc.get(Ch::Opacity).is_none() {
             c = with_opacity(c, 0.8);
         }
-        if mark.kind == MarkKind::Square {
-            let rect = VectorRect::new(x - r, y - r, 2. * r, 2. * r).radius(1.);
-            out.push(if filled {
-                rect.fill(c).stroke(token(SURFACE), 1.5)
-            } else {
-                rect.stroke(c, 1.5)
-            });
-        } else {
-            let dot = VectorCircle::new(x, y, r);
-            out.push(if filled {
-                dot.fill(c).stroke(token(SURFACE), 1.5)
-            } else {
-                dot.stroke(c, 1.5)
-            });
-        }
+        let shape = shape_of(p, f, rec);
+        draw_marker(shape, (x, y), r, c, filled, 1.5, out);
         let h = (2. * r + 4.).max(16.);
         hotspot(p, rec, Rect { x: x - h / 2., y: y - h / 2., w: h, h }, h / 2., out);
     }
@@ -607,7 +770,6 @@ fn rects(p: &Prepared, f: &Frame, out: &mut Out) {
 fn rules(p: &Prepared, f: &Frame, out: &mut Out) {
     let mark = &p.layer.mark;
     let enc = &p.layer.enc;
-    let width = mark.stroke_width.or(mark.size).unwrap_or(1.).clamp(0.25, 12.);
     let has = |ch| enc.get(ch).is_some();
     for rec in &p.enc.recs {
         let end = |ch: Ch, pos: &Pos| pos.map(rec.get(ch));
@@ -636,8 +798,9 @@ fn rules(p: &Prepared, f: &Frame, out: &mut Out) {
             }
             (false, false) => continue,
         };
+        let width = stroke_width_of(p, f, rec, mark.size.unwrap_or(1.)).clamp(0.25, 12.);
         let mut path = VectorPath::new(a).line_to(b).stroke(color(p, f, rec), width);
-        if let Some((dash, gap)) = mark.dash {
+        if let Some((dash, gap)) = dash_of(p, f, rec) {
             path = path.dashed(dash, gap);
         }
         out.push(path);
@@ -683,7 +846,12 @@ fn texts(p: &Prepared, f: &Frame, out: &mut Out) {
         };
         let Some((x, y)) = at else { continue };
         let fill = ink.clone().unwrap_or_else(|| color(p, f, rec));
-        let mut t = VectorText::new(x + mark.dx, y + mark.dy, content, size).color(fill);
+        let base_dy = match mark.baseline {
+            Some(Baseline::Top) => size * 0.55,
+            Some(Baseline::Bottom) => -size * 0.55,
+            Some(Baseline::Middle) | None => 0.,
+        };
+        let mut t = VectorText::new(x + mark.dx, y + mark.dy + base_dy, content, size).color(fill);
         if mark.bold {
             t = t.weight(Weight::Semibold);
         }

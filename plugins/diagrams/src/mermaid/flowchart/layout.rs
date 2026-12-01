@@ -38,25 +38,27 @@ use super::{Dir, End, Graph, Line, MAX_GROUPS, Shape};
 use crate::diagram::{Measure, look, wrap};
 
 /// Around a group's members, and above them for its title.
-pub(super) const PAD: f32 = 14.;
-pub(super) const TITLE: f32 = 22.;
+pub(super) const PAD: f32 = 16.;
+pub(super) const TITLE: f32 = 24.;
 /// Where a group's title starts, from its left side.
-pub(super) const TITLE_X: f32 = 10.;
+pub(super) const TITLE_X: f32 = 12.;
 /// Between neighbours in a rank: nodes, lanes of edges, a node and a lane.
-const NODE_GAP: f32 = 28.;
+const NODE_GAP: f32 = 32.;
 const LANE_GAP: f32 = 10.;
-const MIXED_GAP: f32 = 16.;
+const MIXED_GAP: f32 = 18.;
 /// Half the gap between ranks (they're doubled), along the ranks.
-const HALF_GAP: f32 = 26.;
-const HALF_GAP_ACROSS: f32 = 24.;
+const HALF_GAP: f32 = 28.;
+const HALF_GAP_ACROSS: f32 = 26.;
 /// Around a label in a node, and its least height.
-const NODE_PAD: (f32, f32) = (16., 9.);
-const MIN_H: f32 = 36.;
+const NODE_PAD: (f32, f32) = (20., 12.);
+const MIN_H: f32 = 42.;
+/// Vertical gap between a node's title line and its `<br>` subtitle lines.
+pub(super) const SUBTITLE_GAP: f32 = 3.;
 /// Labels wider than these wrap.
 const MAX_LABEL_W: f32 = 220.;
 const MAX_EDGE_LABEL_W: f32 = 160.;
 /// Around a label on an edge (its background).
-const LABEL_PAD: (f32, f32) = (8., 4.);
+const LABEL_PAD: (f32, f32) = (9., 4.);
 /// How far a node's loop to itself reaches out.
 const LOOP: f32 = 24.;
 /// Ports on one side are at most this far apart.
@@ -172,13 +174,23 @@ pub(super) struct GroupBox {
     pub title: (f32, f32),
 }
 
+/// A node's label as drawn: either a single block or a bold title over a muted
+/// `<br>` subtitle.
+#[derive(Clone, Debug)]
+pub(super) struct NodeLabel {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub title_h: f32,
+    pub sub_h: f32,
+}
+
 /// A flowchart placed, everything in px with the margin included.
 pub(super) struct Placed {
     pub width: f32,
     pub height: f32,
     pub nodes: Vec<Rect>,
-    /// Labels as drawn: long ones wrapped.
-    pub node_labels: Vec<String>,
+    /// Labels as drawn: long ones wrapped, `<br>` split into title + subtitle.
+    pub node_labels: Vec<NodeLabel>,
     pub groups: Vec<Option<GroupBox>>,
     pub edges: Vec<Option<Route>>,
     pub edge_labels: Vec<String>,
@@ -217,7 +229,7 @@ pub(super) fn layout(g: &Graph, m: &mut dyn Measure) -> Result<Placed, String> {
 /// Everything's size, measured once (and once more for what wraps).
 struct Sizes {
     node: Vec<(f32, f32)>,
-    node_labels: Vec<String>,
+    node_labels: Vec<NodeLabel>,
     /// A label's box on its edge; (0, 0) when there's none to draw.
     edge_label: Vec<(f32, f32)>,
     edge_labels: Vec<String>,
@@ -225,24 +237,48 @@ struct Sizes {
     title: Vec<f32>,
 }
 
+/// Split an explicit `<br>` multi-line node label into `(title, subtitle)`.
+fn split_node_label(label: &str) -> (&str, Option<&str>) {
+    let Some((head, tail)) = label.split_once('\n') else {
+        return (label, None);
+    };
+    let head = head.trim();
+    let tail = tail.trim();
+    if head.is_empty() || tail.is_empty() { (label, None) } else { (head, Some(tail)) }
+}
+
 impl Sizes {
     fn measure(g: &Graph, m: &mut dyn Measure) -> Sizes {
         let (nn, ne) = (g.nodes.len(), g.edges.len());
-        let mut texts: Vec<TextMeasure> = g
-            .nodes
-            .iter()
-            .map(|n| TextMeasure::new(n.label.clone(), look::TEXT_SIZE))
-            .chain(g.edges.iter().map(|e| TextMeasure::new(e.label.clone(), look::SMALL_SIZE)))
-            .chain(g.groups.iter().map(|gr| {
-                TextMeasure::new(gr.title.clone(), look::SMALL_SIZE).weight(Weight::Semibold)
-            }))
-            .collect();
+        let mut texts: Vec<TextMeasure> = Vec::with_capacity(nn * 2 + ne + g.groups.len());
+        // Track (title_idx, Option<sub_idx>) for each node.
+        let mut node_slots: Vec<(usize, Option<usize>)> = Vec::with_capacity(nn);
+        for n in &g.nodes {
+            let (title, sub) = split_node_label(&n.label);
+            let ti = texts.len();
+            texts.push(TextMeasure::new(title, look::TEXT_SIZE).weight(Weight::Semibold));
+            let si = sub.map(|s| {
+                let idx = texts.len();
+                texts.push(TextMeasure::new(s, look::SMALL_SIZE));
+                idx
+            });
+            node_slots.push((ti, si));
+        }
+        let edge_start = texts.len();
+        texts.extend(g.edges.iter().map(|e| TextMeasure::new(e.label.clone(), look::SMALL_SIZE)));
+        let group_start = texts.len();
+        texts.extend(
+            g.groups.iter().map(|gr| {
+                TextMeasure::new(gr.title.clone(), look::SMALL_SIZE).weight(Weight::Medium)
+            }),
+        );
+
         let mut sizes = m.measure(&texts);
         sizes.resize(texts.len(), (0., 0.));
         // Wrap what's too wide, and measure that again.
         let mut again = Vec::new();
-        for (i, text) in texts.iter_mut().enumerate().take(nn + ne) {
-            let max = if i < nn { MAX_LABEL_W } else { MAX_EDGE_LABEL_W };
+        for (i, text) in texts.iter_mut().enumerate().take(group_start) {
+            let max = if i < edge_start { MAX_LABEL_W } else { MAX_EDGE_LABEL_W };
             if sizes[i].0 > max {
                 let wrapped = wrap(&text.content, sizes[i].0, max);
                 if wrapped != text.content {
@@ -261,20 +297,29 @@ impl Sizes {
             let ok = |v: f32| if v.is_finite() { v.clamp(0., 4000.) } else { 0. };
             (ok(w), ok(h))
         };
-        let mut texts = texts.into_iter().map(|t| t.content);
-        let node_labels: Vec<String> = texts.by_ref().take(nn).collect();
-        let edge_labels: Vec<String> = texts.take(ne).collect();
+        let mut node_boxes = Vec::with_capacity(nn);
+        let mut node_labels = Vec::with_capacity(nn);
+        for (node, &(ti, si)) in g.nodes.iter().zip(&node_slots) {
+            let (tw, th) = sane(sizes[ti]);
+            let (sw, sh) = si.map_or((0., 0.), |i| sane(sizes[i]));
+            let content =
+                if si.is_some() { (tw.max(sw), th + SUBTITLE_GAP + sh) } else { (tw, th) };
+            node_boxes.push(node_size(node.shape, content));
+            node_labels.push(NodeLabel {
+                title: texts[ti].content.clone(),
+                subtitle: si.map(|i| texts[i].content.clone()),
+                title_h: th,
+                sub_h: sh,
+            });
+        }
+        let edge_labels: Vec<String> =
+            texts[edge_start..group_start].iter().map(|t| t.content.clone()).collect();
         Sizes {
-            node: g
-                .nodes
-                .iter()
-                .zip(&sizes)
-                .map(|(node, &size)| node_size(node.shape, sane(size)))
-                .collect(),
+            node: node_boxes,
             edge_label: g
                 .edges
                 .iter()
-                .zip(&sizes[nn..])
+                .zip(&sizes[edge_start..group_start])
                 .map(|(e, &size)| {
                     let (w, h) = sane(size);
                     if e.label.is_empty() || e.line == Line::Invisible {
@@ -286,7 +331,7 @@ impl Sizes {
                 .collect(),
             node_labels,
             edge_labels,
-            title: sizes[nn + ne..].iter().map(|&s| sane(s).0).collect(),
+            title: sizes[group_start..].iter().map(|&s| sane(s).0).collect(),
         }
     }
 }

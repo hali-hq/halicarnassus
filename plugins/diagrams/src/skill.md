@@ -14,7 +14,8 @@ or Vega-Lite for pies and timelines.
 - Directions `TD`/`TB`, `BT`, `LR`, `RL`.
 - Shapes: `[rect]`, `(round)`, `([stadium])`, `[[subroutine]]`, `[(database)]`, `((circle))`,
   `(((double circle)))`, `{decision}`, `{{hexagon}}`, `[/slanted/]`, `[/trapezoid\]`, `>flag]`,
-  and Mermaid 11's `A@{ shape: cyl, label: "DB" }`.
+  and Mermaid 11's `A@{ shape: cyl, label: "DB" }`. Stadiums, decisions, databases and subroutines
+  automatically get subtle theme tints so use semantic shapes instead of hard-coding hex colors.
 - Edges `-->`, `---`, `-.->`, `==>`, `~~~` (invisible), `--o`, `--x`, `<-->`, longer ones
   (`--->`) for more space, labels as `-->|text|` or `-- text -->`, chains (`A --> B --> C`) and
   `&` (`A & B --> C`).
@@ -27,8 +28,11 @@ or Vega-Lite for pies and timelines.
 - `click Node href "https://…" "tooltip"` opens a web page; `click Node "file:/abs/path"` (one
   slash, an absolute path; `file:///` doesn't open in the app) opens a file in the app,
   `"thread:<id>"` a thread. Use these to link boxes to the code they describe.
-- Labels: quote them when they hold brackets (`A["upload.ts [chunked]"]`), `<br>` for a line break.
-  Keep them short: a few words per box, details in the text around the diagram.
+- Labels: quote them when they hold brackets (`A["upload.ts [chunked]"]`). Use `<br>` for a crisp
+  two-tier title + muted subtitle inside boxes (e.g. `A["API Gateway<br>auth, rate limits"]`) and
+  group subsystems with `subgraph`—each subgraph's boxes automatically receive a cohesive theme
+  tint inside a dashed container. Keep them short: a few words per box, details in the text around
+  the diagram.
 
 ## Mermaid sequence diagrams (`sequenceDiagram`)
 
@@ -45,30 +49,53 @@ or Vega-Lite for pies and timelines.
 
 - Data: inline `data.values` as a JSON array of objects (or named `datasets`), at most 5,000
   rows. No URLs, no inline CSV strings.
-- Marks: `bar`, `line`, `trail`, `area`, `point`, `circle`, `square`, `tick`, `rule`, `text`,
-  `rect` (heatmaps, Gantt bars), `arc` (pie; a donut with `innerRadius`); `layer` them.
-- Encodings: `x`, `y`, `x2`, `y2`, `color`, `theta`, `size`, `text`, `xOffset`/`yOffset`
-  (grouped bars), `detail`, `order`, `href` (a web link per mark), `tooltip`; types quantitative,
-  nominal, ordinal, temporal. In an encoding: `aggregate` (count, sum, mean, median, min, max,
-  distinct, stdev, …), `bin`, `timeUnit`, `sort`, `stack` (incl. `normalize`), `scale` (linear,
-  log, sqrt, pow, time; `domain`, `zero`, `reverse`), axis titles and formats, legend titles,
-  and a `condition` with a `test` on `color` only.
+- Marks: `bar`, `line`, `trail`, `area`, `point`, `circle`, `square`, `tick`, `rule`, `text`
+  (with `align`, `baseline`, `dx`, `dy`), `rect` (heatmaps, Gantt bars), `arc` (pie; a donut with
+  `innerRadius`); `layer` them.
+- Encodings: `x`, `y`, `x2`, `y2`, `color`, `strokeDash`, `strokeWidth`, `opacity`, `shape`
+  (`circle`, `diamond`, `square`, `triangle-up`, `triangle-down`, `cross`), `theta`, `size`,
+  `text`, `xOffset`/`yOffset` (grouped bars), `detail`, `order`, `href` (a web link per mark),
+  `tooltip`; types quantitative, nominal, ordinal, temporal. In an encoding: `aggregate` (count,
+  sum, mean, median, min, max, distinct, stdev, …), `bin`, `timeUnit`, `sort`, `stack` (incl.
+  `normalize`), `scale` (linear, log, sqrt, pow, time; `domain`, `range`, `zero`, `reverse`),
+  axis titles/formats/grid/values, legend titles, and `condition` with a `test` (on `color`,
+  `opacity`, `strokeWidth`, `strokeDash`, or `shape`).
+- Multi-panel dashboards: `vconcat` (stacked charts with aligned y-axes and a shared top legend
+  when series match) and `hconcat` (side-by-side charts), up to 8 panels (top-level `data` and
+  `transform` inherit into every panel). An optional top-level `"metrics"` array of
+  `{"label", "value", "detail"}` objects draws a clean KPI stat card strip above the chart(s).
 - Transforms: `filter` (field predicates, and/or/not, simple `datum.x > 3` tests with no
   negative numbers), `fold`, `aggregate`, `timeUnit`.
-- Not drawn (the source shows instead): facet/row/column, repeat, concat, maps, other transforms
-  (`calculate`, `window`, `bin` as a transform, `lookup`, `regression`, …), boxplot, errorbar and
-  errorband, `radius`/`theta2` channels (radial charts), pre-binned data, `sequence` data, areas
-  along x, a pie layered over x/y marks, independent scales (two y axes), `argmax`/`argmin`.
-- Ignored, so don't rely on them: `shape`, `strokeDash` and `strokeWidth` encodings (a dashed
-  forecast line comes out solid), `opacity` from a field, `trail` widths, legend formats,
-  `config`, params and selections, `scheme`, label angles (text isn't rotated: keep category
-  labels short). All times are UTC.
+- Not drawn (the source shows instead): `facet`/`row`/`column`, `repeat`, `concat`, nested
+  `vconcat`/`hconcat`, maps, other transforms (`calculate`, `window`, `bin` as a transform,
+  `lookup`, `regression`, …), boxplot, errorbar and errorband, `radius`/`theta2` channels (radial
+  charts), pre-binned data, `sequence` data, areas along x, a pie layered over x/y marks,
+  independent scales (two y axes), `argmax`/`argmin`.
+- Ignored, so don't rely on them: `trail` widths, legend formats, `config`, params and
+  selections, `scheme`, label angles (text isn't rotated: keep category labels short). All times
+  are UTC.
 - At most 8 colored series: more share one "other" color unless `scale.range` lists colors.
-  Otherwise leave colors to the chart (the theme's series colors); every mark gets a tooltip.
+  Otherwise leave colors to the chart (the theme's series colors); every mark gets a multi-line
+  tooltip.
 
-## Tips
+## Visual craft (make charts and diagrams read cleanly)
 
-- One idea per diagram; split a big system into a small overview plus focused ones.
-- Flowcharts for structure and flow, sequence diagrams for who-calls-whom over time, Vega-Lite
-  for numbers. A table is often better than a chart for a handful of values.
-- Expect it to be read at message width: under ~25 boxes, labels under ~30 characters.
+- **Always give charts a clear title and a short explanatory subtitle** (`"title": {"text": "…",
+  "subtitle": "…"}`) telling the reader what each line/bar is and what to notice. Subtitles wrap
+  automatically.
+- **Put units in the title, subtitle, or tick format** (`".0%"`, `",d"`) and hide redundant axis
+  titles (`"axis": {"title": null}`) and redundant legend titles (`"legend": {"title": null}`).
+- **Use visual hierarchy, not rainbows:** for comparisons, encode baseline/historical series in a
+  muted grey (`"#6e7280"`) or lower `opacity` (`0.35–0.55`) and reserve 1–2 accents (theme default
+  cobalt + terracotta) with heavier `strokeWidth` for what matters. Pair `strokeDash` (solid vs.
+  dashed) and `shape` (`circle` vs. `diamond`) to distinguish secondary dimensions like p50 vs. p90
+  or regions.
+- **Smooth time series & annotate targets:** use `"interpolate": "monotone"` on continuous time
+  series, layer a dashed `rule` + right-aligned `text` (`"align": "right", "baseline": "bottom",
+  "dy": -4`) for SLOs/targets, and layer direct end-of-bar `text` labels (`"align": "left",
+  "dx": 6`) on horizontal bar charts.
+- **Combine related metrics into one `vconcat` dashboard** (optionally with `"metrics"` KPI cards
+  on top) instead of emitting three separate chart blocks.
+- **One idea per diagram:** under ~25 boxes, labels under ~30 characters. Flowcharts for structure
+  and flow, sequence diagrams for who-calls-whom over time, Vega-Lite for numbers; a markdown
+  table is often better for a handful of values.

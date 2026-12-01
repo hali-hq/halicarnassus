@@ -1,6 +1,6 @@
 //! The spec: what of Vega-Lite's JSON is read, into layers of a mark, its
 //! encoding and its rows. Whatever changes what the chart means and isn't
-//! read (facets, concatenation, some transforms and marks, data from a
+//! read (facets, nested concatenation, some transforms and marks, data from a
 //! URL) is an error naming it, so the block shows its source; styling
 //! that isn't read (`config`, `params`, axis colors…) is left out and the
 //! look stays ours.
@@ -25,7 +25,24 @@ pub struct Chart {
     pub subtitle: Option<String>,
     pub width: Size,
     pub height: Size,
+    pub metrics: Vec<Metric>,
     pub layers: Vec<Layer>,
+    pub concat: Option<(ConcatDir, Vec<Chart>)>,
+}
+
+/// Direction of a multi-panel chart (`vconcat` / `hconcat`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConcatDir {
+    Vertical,
+    Horizontal,
+}
+
+/// A top-of-chart KPI summary card (optional `"metrics"` array).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Metric {
+    pub label: String,
+    pub value: String,
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,10 +79,13 @@ pub enum Ch {
     Order,
     Href,
     Opacity,
+    StrokeDash,
+    StrokeWidth,
+    Shape,
 }
 
 impl Ch {
-    pub const ALL: [Ch; 14] = [
+    pub const ALL: [Ch; 17] = [
         Ch::X,
         Ch::Y,
         Ch::X2,
@@ -80,6 +100,9 @@ impl Ch {
         Ch::Order,
         Ch::Href,
         Ch::Opacity,
+        Ch::StrokeDash,
+        Ch::StrokeWidth,
+        Ch::Shape,
     ];
 
     pub fn ix(self) -> usize {
@@ -345,6 +368,13 @@ pub enum Align {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Baseline {
+    Top,
+    Middle,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Orient {
     Horizontal,
     Vertical,
@@ -372,6 +402,7 @@ pub struct Mark {
     pub font_size: Option<f32>,
     pub bold: bool,
     pub align: Option<Align>,
+    pub baseline: Option<Baseline>,
     pub text: Option<String>,
     /// Where text sits from a pie's centre.
     pub radius: Option<f32>,
@@ -402,6 +433,7 @@ impl Mark {
             font_size: None,
             bold: false,
             align: None,
+            baseline: None,
             text: None,
             radius: None,
             width: None,
@@ -461,6 +493,12 @@ impl Mark {
             Some("left") => Some(Align::Left),
             Some("center") => Some(Align::Center),
             Some("right") => Some(Align::Right),
+            _ => None,
+        };
+        m.baseline = match v.get("baseline").and_then(Value::as_str) {
+            Some("top" | "line-top") => Some(Baseline::Top),
+            Some("middle") => Some(Baseline::Middle),
+            Some("bottom" | "alphabetic" | "line-bottom") => Some(Baseline::Bottom),
             _ => None,
         };
         m.text = v.get("text").map(|t| match t {
@@ -532,7 +570,7 @@ pub fn color_of(text: &str) -> Option<Color> {
     })
 }
 
-fn dash_of(v: Option<&Value>) -> Option<(f32, f32)> {
+pub fn dash_of(v: Option<&Value>) -> Option<(f32, f32)> {
     let list = v?.as_array()?;
     let n = |i: usize| list.get(i).and_then(Value::as_f64).map(|n| (n as f32).clamp(0., 100.));
     let dash = n(0)?;
@@ -542,25 +580,21 @@ fn dash_of(v: Option<&Value>) -> Option<(f32, f32)> {
 
 // ---- Parsing ---------------------------------------------------------------------------
 
+/// At most this many child charts in `vconcat` / `hconcat`.
+const MAX_CONCAT: usize = 8;
+
 /// The chart a spec describes, or what of it isn't drawn.
 pub fn parse(source: &str) -> Result<Chart, String> {
     let spec = Value::parse(source).ok_or("The spec isn't valid JSON.")?;
     if spec.as_object().is_none() {
         return Err("The spec isn't a JSON object.".into());
     }
-    for (key, what) in [
-        ("facet", "small multiples (`facet`)"),
-        ("repeat", "`repeat`"),
-        ("concat", "`concat`"),
-        ("hconcat", "side-by-side charts (`hconcat`)"),
-        ("vconcat", "stacked charts (`vconcat`)"),
-        ("projection", "maps (`projection`)"),
-    ] {
-        if spec.get(key).is_some() {
-            return Err(what.into());
-        }
-    }
-    let (title, subtitle) = match spec.get("title") {
+    let datasets = spec.get("datasets").and_then(Value::as_object);
+    parse_chart(&spec, datasets, &[], 0)
+}
+
+fn parse_title(spec: &Value) -> (Option<String>, Option<String>) {
+    match spec.get("title") {
         Some(Value::String(t)) => (Some(t.clone()), None),
         Some(Value::Array(lines)) => {
             (Some(lines.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n")), None)
@@ -580,23 +614,126 @@ pub fn parse(source: &str) -> Result<Chart, String> {
             }),
         ),
         _ => (None, None),
-    };
-    let size = |key: &str| match spec.get(key) {
+    }
+}
+
+fn parse_size(spec: &Value, key: &str) -> Size {
+    match spec.get(key) {
         Some(Value::Number(n)) if n.is_finite() => Size::Px((*n as f32).clamp(20., 4000.)),
         Some(Value::Object(o)) => o
             .get("step")
             .and_then(Value::as_f64)
             .map_or(Size::Auto, |s| Size::Step((s as f32).clamp(2., 200.))),
         _ => Size::Auto,
+    }
+}
+
+fn parse_metrics(spec: &Value) -> Vec<Metric> {
+    let Some(list) = spec.get("metrics").and_then(Value::as_array) else {
+        return Vec::new();
     };
-    let datasets = spec.get("datasets").and_then(Value::as_object);
+    list.iter()
+        .take(8)
+        .filter_map(|item| {
+            let label = item.get("label")?.as_str()?.trim().to_owned();
+            let value = match item.get("value")? {
+                Value::String(s) => s.trim().to_owned(),
+                other => Datum::from_json(other).text(),
+            };
+            if label.is_empty() && value.is_empty() {
+                return None;
+            }
+            let detail = item
+                .get("detail")
+                .or_else(|| item.get("subtitle"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            Some(Metric { label, value, detail })
+        })
+        .collect()
+}
+
+fn parse_chart(
+    spec: &Value,
+    datasets: Option<&BTreeMap<String, Value>>,
+    parent_rows: &[Row],
+    concat_depth: usize,
+) -> Result<Chart, String> {
+    for (key, what) in [
+        ("facet", "small multiples (`facet`)"),
+        ("repeat", "`repeat`"),
+        ("concat", "`concat`"),
+        ("projection", "maps (`projection`)"),
+    ] {
+        if spec.get(key).is_some() {
+            return Err(what.into());
+        }
+    }
+    let (title, subtitle) = parse_title(spec);
+    let width = parse_size(spec, "width");
+    let height = parse_size(spec, "height");
+    let metrics = if concat_depth == 0 { parse_metrics(spec) } else { Vec::new() };
+
+    if spec.get("vconcat").is_some() && spec.get("hconcat").is_some() {
+        return Err("both `vconcat` and `hconcat` in one view".into());
+    }
+    let concat_spec = spec
+        .get("vconcat")
+        .map(|v| (ConcatDir::Vertical, v))
+        .or_else(|| spec.get("hconcat").map(|v| (ConcatDir::Horizontal, v)));
+    if let Some((dir, list_val)) = concat_spec {
+        if concat_depth > 0 {
+            return Err("nested `vconcat`/`hconcat`".into());
+        }
+        let list = list_val.as_array().ok_or("`vconcat`/`hconcat` isn't a list.")?;
+        if list.is_empty() {
+            return Err("There's no chart to draw.".into());
+        }
+        if list.len() > MAX_CONCAT {
+            return Err(format!("The chart has more than {MAX_CONCAT} panels."));
+        }
+        // Inherit top-level data & transforms into each panel.
+        let mut dummy = Vec::new();
+        let ctx = Ctx { datasets, layers: &mut dummy, nodes: 0 };
+        let own;
+        let base_rows = match spec.get("data") {
+            Some(data) => {
+                own = ctx.data(data)?;
+                &own[..]
+            }
+            None => parent_rows,
+        };
+        let transformed;
+        let base_rows = match spec.get("transform").and_then(Value::as_array) {
+            Some(t) => {
+                transformed = data::transform(base_rows.to_vec(), t)?;
+                &transformed[..]
+            }
+            None => base_rows,
+        };
+        let mut children = Vec::with_capacity(list.len());
+        for child in list {
+            children.push(parse_chart(child, datasets, base_rows, concat_depth + 1)?);
+        }
+        return Ok(Chart {
+            title,
+            subtitle,
+            width,
+            height,
+            metrics,
+            layers: Vec::new(),
+            concat: Some((dir, children)),
+        });
+    }
+
     let mut layers = Vec::new();
     let mut ctx = Ctx { datasets, layers: &mut layers, nodes: 0 };
-    ctx.unit(&spec, &[], &Encoding::default(), 0)?;
+    ctx.unit(spec, parent_rows, &Encoding::default(), 0)?;
     if layers.is_empty() {
         return Err("There's no mark to draw.".into());
     }
-    Ok(Chart { title, subtitle, width: size("width"), height: size("height"), layers })
+    Ok(Chart { title, subtitle, width, height, metrics, layers, concat: None })
 }
 
 struct Ctx<'a> {
@@ -725,7 +862,10 @@ fn parse_encoding(v: &Value) -> Result<Encoding, String> {
             "detail" => Ch::Detail,
             "order" => Ch::Order,
             "href" => Ch::Href,
-            "opacity" | "fillOpacity" => Ch::Opacity,
+            "opacity" | "fillOpacity" | "strokeOpacity" => Ch::Opacity,
+            "strokeDash" => Ch::StrokeDash,
+            "strokeWidth" => Ch::StrokeWidth,
+            "shape" => Ch::Shape,
             "tooltip" => {
                 enc.tooltip = match def {
                     Value::Null | Value::Bool(false) => Tooltip::Off,
@@ -745,9 +885,7 @@ fn parse_encoding(v: &Value) -> Result<Encoding, String> {
                 return Err("maps (`latitude`/`longitude`)".into());
             }
             "url" => return Err("`image` marks".into()),
-            // Read for nothing: shapes are dots, strokes take the mark's.
-            "shape" | "strokeDash" | "strokeWidth" | "strokeOpacity" | "key" | "description"
-            | "angle" => continue,
+            "key" | "description" | "angle" => continue,
             other => return Err(format!("the `{other}` channel")),
         };
         if ch == Ch::Detail
@@ -1101,7 +1239,7 @@ mod tests {
         assert!(err("{").contains("JSON"));
         assert!(err("[1]").contains("object"));
         assert!(err(r#"{"facet":{"field":"a"},"spec":{}}"#).contains("facet"));
-        assert!(err(r#"{"hconcat":[]}"#).contains("hconcat"));
+        assert!(err(r#"{"hconcat":[]}"#).contains("no chart"));
         assert!(err(r#"{"data":{"url":"data/cars.json"},"mark":"point"}"#).contains("URL"));
         assert!(err(r#"{"data":{"values":[]},"mark":"boxplot"}"#).contains("boxplot"));
         assert!(

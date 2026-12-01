@@ -51,18 +51,28 @@ const MAX_INLINE_HEIGHT: f32 = 800.;
 /// so a very tall diagram scrolls vertically with the message rather than
 /// turning into a narrow strip. Width always scales down to fit the pane.
 const MIN_HEIGHT_SCALE: f32 = 0.75;
+/// Charts laid out to the pane's width (tall horizontal bars, stacked
+/// dashboards) get a much taller budget so their typography isn't shrunk.
+const MAX_CHART_INLINE_HEIGHT: f32 = 1600.;
 /// Phone inline caps: keep tall diagrams within roughly half a phone viewport
 /// (tapping opens the native full-screen pinch-zoom viewer).
 const PHONE_MAX_INLINE_HEIGHT: f32 = 380.;
 const PHONE_MIN_HEIGHT_SCALE: f32 = 0.55;
-/// Space around an inline drawing.
-const INLINE_PAD: f32 = 12.;
+/// Space around an inline drawing (desktop/tablet).
+const INLINE_PAD: f32 = 16.;
 /// Tighter inset on phones to preserve horizontal width.
 const PHONE_INLINE_PAD: f32 = 10.;
+/// Card corner radius for drawn figures.
+const FIGURE_RADIUS: f32 = 12.;
 /// Minimum touch-target size on phones, in px (dp).
 const PHONE_TOUCH_TARGET: f32 = 44.;
 /// A block's frame (`block`).
 const BORDER: f32 = 1.;
+/// Width bucket step for responsive chart layout, so tiny pane jitters don't
+/// re-lay out the chart.
+const WIDTH_BUCKET: f32 = 32.;
+/// Default desktop chart width before the view reports its measured width.
+const DEFAULT_CHART_WIDTH: f32 = 640.;
 /// Pixel density for PNG clipboard export.
 const PNG_SCALE: f32 = 2.;
 /// How long the "Copied" confirmation stays on the button.
@@ -97,11 +107,28 @@ struct Copied {
     token: String,
 }
 
+/// Max cached width buckets per `(key, slot)` so two split panes showing the
+/// same chart at different widths never thrash each other, while continuous
+/// window resizes still stay bounded and never evict other diagrams.
+const MAX_SLOT_WIDTHS: usize = 2;
+
+/// Which view class owns a cache slot for a given block `key`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheSlot {
+    Default,
+    Desktop,
+    Tablet,
+    Phone,
+}
+
 /// A block, drawn or not.
 struct Entry {
     key: u64,
     lang: String,
     source: String,
+    slot: CacheSlot,
+    /// Quantized target width used to lay out a responsive chart, if any.
+    width_bucket: Option<u32>,
     drawn: Drawn,
 }
 
@@ -210,8 +237,25 @@ impl Diagrams {
         let key = key_of(&lang, &source);
         let copied = self.copied_kind(key);
         let form_factor = view.form_factor;
-        let entry = self.entry(&lang, &source);
-        fence_card(entry, copied, form_factor, |d| vector(&scene_name(entry.key, false), &d.scene))
+        let pad = match form_factor {
+            FormFactor::Phone => PHONE_INLINE_PAD,
+            FormFactor::Desktop | FormFactor::Tablet => INLINE_PAD,
+        };
+        let slot = cache_slot(&lang, form_factor);
+        let target_width = chart_target_width(&lang, view.width, pad, form_factor);
+        // On desktop, skip laying out a new chart on the initial unmeasured
+        // frame (`view.width <= 0`): the host measures `w_full()` and
+        // immediately re-renders at the real pane width.
+        if slot == CacheSlot::Desktop && target_width.is_none() {
+            if let Some(entry) = self.cache.iter().rev().find(|e| e.key == key && e.slot == slot) {
+                let name = scene_name(entry.key, false, entry.slot, entry.width_bucket);
+                return fence_card(entry, copied, form_factor, |d| vector(&name, &d.scene));
+            }
+            return block(true).h(220.);
+        }
+        let entry = self.entry(&lang, &source, slot, target_width);
+        let name = scene_name(entry.key, false, entry.slot, entry.width_bucket);
+        fence_card(entry, copied, form_factor, |d| vector(&name, &d.scene))
     }
 
     fn render_expanded(&mut self, view: &ViewInfo) -> El {
@@ -221,7 +265,9 @@ impl Diagrams {
             host::focus_view_itself(view.id);
         }
         self.draw_shown(view.width);
-        let entry = self.expanded().and_then(|key| self.cache.iter().find(|e| e.key == key));
+        let entry = self.expanded().and_then(|key| {
+            self.cache.iter().find(|e| e.key == key && e.slot == CacheSlot::Default)
+        });
         let Some(entry) = entry else {
             return div()
                 .size_full()
@@ -235,12 +281,11 @@ impl Diagrams {
                 .child(ghost_button("Close").on_click("close"));
         };
         let stage = match &entry.drawn {
-            Ok(d) => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .bg("code-bg")
-                .child(vector(&scene_name(entry.key, true), &d.scene).size_full().pan_zoom()),
+            Ok(d) => div().flex_1().min_h_0().w_full().bg(diagram::look::CARD_BG).child(
+                vector(&scene_name(entry.key, true, CacheSlot::Default, None), &d.scene)
+                    .size_full()
+                    .pan_zoom(),
+            ),
             Err(why) => div().flex_1().min_h_0().scroll_y().id("expanded-source").child(not_drawn(
                 &entry.source,
                 why,
@@ -271,11 +316,14 @@ impl Diagrams {
             .border_t(1.)
             .border_color("border")
             .children(self.gallery[shown.clone()].iter().zip(shown).filter_map(|(slide, ix)| {
-                let entry = self.cache.iter().find(|e| e.key == slide.key)?;
+                let entry = self
+                    .cache
+                    .iter()
+                    .find(|e| e.key == slide.key && e.slot == CacheSlot::Default)?;
                 Some(thumb(entry, ix == self.index, |d| {
-                    // The message's scene: a block scrolled out of view
-                    // hasn't set it.
-                    vector(&scene_name(entry.key, false), &d.scene)
+                    // The default-width scene: a block scrolled out of view
+                    // hasn't set it, and inline responsive renders stay separate.
+                    vector(&scene_name(entry.key, false, CacheSlot::Default, None), &d.scene)
                 }))
             }))
     }
@@ -292,7 +340,7 @@ impl Diagrams {
             0..0
         };
         for slide in strip.chain(self.index..=self.index).filter_map(|ix| gallery.get(ix)) {
-            self.entry(&slide.lang, &slide.source);
+            self.entry(&slide.lang, &slide.source, CacheSlot::Default, None);
         }
         self.gallery = gallery;
     }
@@ -357,19 +405,66 @@ impl Diagrams {
             )
     }
 
-    /// The block `lang`/`source`, drawn now if it's new, as the newest.
-    fn entry(&mut self, lang: &str, source: &str) -> &Entry {
+    /// The block `lang`/`source` in `slot` at `target_width`, drawn now if new
+    /// or resized, and moved to the newest position.
+    fn entry(
+        &mut self,
+        lang: &str,
+        source: &str,
+        slot: CacheSlot,
+        target_width: Option<f32>,
+    ) -> &Entry {
+        self.entry_with(lang, source, slot, target_width, &mut diagram::Host, |name| {
+            host::clear_vector_scene(name);
+        })
+    }
+
+    /// Testable core of [`Self::entry`]: keeps at most `MAX_SLOT_WIDTHS`
+    /// active width buckets per `(key, slot)` so split panes showing the same
+    /// chart at two widths hit cache without thrashing, while continuous
+    /// window resizes evict only the oldest width for that slot instead of
+    /// pushing other diagrams out of the cache.
+    fn entry_with(
+        &mut self,
+        lang: &str,
+        source: &str,
+        slot: CacheSlot,
+        target_width: Option<f32>,
+        measure: &mut dyn Measure,
+        mut clear_scene: impl FnMut(&str),
+    ) -> &Entry {
         let key = key_of(lang, source);
-        if let Some(ix) = self.cache.iter().position(|e| e.key == key) {
+        let bucket = target_width.map(|w| w.round() as u32);
+        if let Some(ix) = self
+            .cache
+            .iter()
+            .position(|e| e.key == key && e.slot == slot && e.width_bucket == bucket)
+        {
             let entry = self.cache.remove(ix);
             self.cache.push(entry);
-        } else {
-            let drawn = draw(lang, source, &mut diagram::Host);
-            self.cache.push(Entry { key, lang: lang.to_owned(), source: source.to_owned(), drawn });
-            if self.cache.len() > CACHE {
-                let old = self.cache.remove(0);
-                host::clear_vector_scene(&scene_name(old.key, false));
-                host::clear_vector_scene(&scene_name(old.key, true));
+            return self.cache.last().expect("just pushed");
+        }
+        let slot_count = self.cache.iter().filter(|e| e.key == key && e.slot == slot).count();
+        if slot_count >= MAX_SLOT_WIDTHS
+            && let Some(old_ix) = self.cache.iter().position(|e| e.key == key && e.slot == slot)
+        {
+            let old = self.cache.remove(old_ix);
+            clear_scene(&scene_name(old.key, false, old.slot, old.width_bucket));
+        }
+        let drawn = draw_in(lang, source, target_width, measure);
+        self.cache.push(Entry {
+            key,
+            lang: lang.to_owned(),
+            source: source.to_owned(),
+            slot,
+            width_bucket: bucket,
+            drawn,
+        });
+        if self.cache.len() > CACHE {
+            let old = self.cache.remove(0);
+            clear_scene(&scene_name(old.key, false, old.slot, old.width_bucket));
+            if !self.cache.iter().any(|e| e.key == old.key) {
+                clear_scene(&scene_name(old.key, true, CacheSlot::Default, None));
             }
         }
         self.cache.last().expect("just pushed")
@@ -433,7 +528,7 @@ impl Diagrams {
             };
         } else {
             let op = if forward { VectorZoomOp::PanRight } else { VectorZoomOp::PanLeft };
-            host::vector_zoom(&scene_name(key, true), op);
+            host::vector_zoom(&scene_name(key, true, CacheSlot::Default, None), op);
         }
     }
 
@@ -447,16 +542,19 @@ impl Diagrams {
     }
 
     fn copy_png(&mut self, key: u64) {
+        // Prefer the widest desktop layout cached for this block so a phone
+        // render doesn't shrink a desktop PNG export.
         let Some(scene) = self
             .cache
             .iter()
-            .find(|e| e.key == key)
+            .filter(|e| e.key == key)
+            .max_by_key(|e| e.width_bucket.unwrap_or(DEFAULT_CHART_WIDTH as u32))
             .and_then(|e| e.drawn.as_ref().ok())
             .map(|d| d.scene.clone())
         else {
             return;
         };
-        let bg = Color::Token(diagram::look::LABEL_BG.into());
+        let bg = Color::Token(diagram::look::CARD_BG.into());
         match host::rasterize_vector_scene(&scene, PNG_SCALE, Some(&bg)) {
             Ok(png) => {
                 host::copy_image_to_clipboard(&png);
@@ -503,7 +601,7 @@ impl Diagrams {
             "diagram-copy-png" => return self.copy_png(key),
             _ => return,
         };
-        host::vector_zoom(&scene_name(key, true), op);
+        host::vector_zoom(&scene_name(key, true, CacheSlot::Default, None), op);
     }
 
     /// Read the keys once, and claim them while the window has the keyboard.
@@ -531,21 +629,70 @@ impl Diagrams {
 
 /// The widest an inline `w` x `h` drawing shows: at most actual size, and
 /// narrowed for tall drawings so they stay within the inline height cap down
-/// to the minimum height scale. The container's `w_full()` always shrinks it
-/// further to fit the message pane.
-fn inline_max_width(w: f32, h: f32, form_factor: FormFactor) -> f32 {
+/// to the minimum height scale. Charts laid out to the pane's width aren't
+/// squished horizontally by the diagram height cap. The container's `w_full()`
+/// always shrinks it further to fit the message pane.
+fn inline_max_width(w: f32, h: f32, form_factor: FormFactor, is_chart: bool) -> f32 {
     let (max_h, min_scale) = match form_factor {
         FormFactor::Phone => (PHONE_MAX_INLINE_HEIGHT, PHONE_MIN_HEIGHT_SCALE),
+        FormFactor::Desktop | FormFactor::Tablet if is_chart => {
+            (MAX_CHART_INLINE_HEIGHT, MIN_HEIGHT_SCALE)
+        }
         FormFactor::Desktop | FormFactor::Tablet => (MAX_INLINE_HEIGHT, MIN_HEIGHT_SCALE),
     };
     w * (max_h / h).clamp(min_scale, 1.)
 }
 
+fn is_chart_lang(lang: &str) -> bool {
+    matches!(lang.to_ascii_lowercase().as_str(), "vega-lite" | "vegalite")
+}
+
+fn cache_slot(lang: &str, form_factor: FormFactor) -> CacheSlot {
+    if !is_chart_lang(lang) {
+        return CacheSlot::Default;
+    }
+    match form_factor {
+        FormFactor::Phone => CacheSlot::Phone,
+        FormFactor::Tablet => CacheSlot::Tablet,
+        FormFactor::Desktop => CacheSlot::Desktop,
+    }
+}
+
+/// Target inner width for responsive Vega-Lite charts, quantized into buckets
+/// so tiny pane resizes don't re-lay out the scene. Returns `None` on Desktop
+/// while `view_width <= 0` so the initial unmeasured frame doesn't lay out
+/// twice.
+fn chart_target_width(
+    lang: &str,
+    view_width: f32,
+    pad: f32,
+    form_factor: FormFactor,
+) -> Option<f32> {
+    if !is_chart_lang(lang) {
+        return None;
+    }
+    let raw = if view_width > 0. {
+        (view_width - 2. * pad - 2. * BORDER).clamp(320., 1200.)
+    } else {
+        match form_factor {
+            FormFactor::Desktop => return None,
+            FormFactor::Phone => 340.,
+            FormFactor::Tablet => DEFAULT_CHART_WIDTH,
+        }
+    };
+    Some(((raw / WIDTH_BUCKET).round() * WIDTH_BUCKET).clamp(320., 1200.))
+}
+
 /// Draw a block in `lang`.
 pub fn draw(lang: &str, source: &str, m: &mut dyn Measure) -> Drawn {
+    draw_in(lang, source, None, m)
+}
+
+/// Draw a block in `lang`, targeting `target_width` px when laying out a chart.
+pub fn draw_in(lang: &str, source: &str, target_width: Option<f32>, m: &mut dyn Measure) -> Drawn {
     match lang.to_ascii_lowercase().as_str() {
         "mermaid" => mermaid::draw(source, m),
-        "vega-lite" | "vegalite" => vegalite::draw(source, m),
+        "vega-lite" | "vegalite" => vegalite::draw_in(source, target_width, m),
         other => Err(format!("“{other}” blocks aren't drawn.")),
     }
 }
@@ -606,7 +753,7 @@ fn thumb(entry: &Entry, current: bool, make_picture: impl FnOnce(&Diagram) -> El
         .rounded(6.)
         .border(2.)
         .border_color(if current { "accent" } else { "border" })
-        .bg("code-bg")
+        .bg(diagram::look::CARD_BG)
         .opacity(if current { 1. } else { 0.65 })
         .hover(|s| s.opacity(1.))
         .tooltip(kind_of(entry))
@@ -652,10 +799,24 @@ fn top_bar(entry: &Entry, position: Option<(usize, usize)>) -> El {
         .child(icon_button("x").on_click("close").tooltip("Close (Esc)"))
 }
 
-/// The scene a block is drawn as: one for messages, another for the window,
-/// so zooming the window leaves the message alone.
-fn scene_name(key: u64, expanded: bool) -> String {
-    format!("{}-{key:016x}", if expanded { "x" } else { "d" })
+/// The scene a block is drawn as: isolated per `(slot, width_bucket)` for
+/// inline renders and separate for the expanded window, so zooming, split
+/// panes at two widths, or rendering on another form factor never clobber
+/// another view.
+fn scene_name(key: u64, expanded: bool, slot: CacheSlot, width_bucket: Option<u32>) -> String {
+    if expanded {
+        return format!("x-{key:016x}");
+    }
+    let tag = match slot {
+        CacheSlot::Default => return format!("d-{key:016x}"),
+        CacheSlot::Desktop => "desk",
+        CacheSlot::Tablet => "tab",
+        CacheSlot::Phone => "phone",
+    };
+    match width_bucket {
+        Some(b) => format!("d-{key:016x}-{tag}-{b}"),
+        None => format!("d-{key:016x}-{tag}"),
+    }
 }
 
 fn kind_of(entry: &Entry) -> String {
@@ -665,15 +826,24 @@ fn kind_of(entry: &Entry) -> String {
     }
 }
 
-/// A block's frame, like a code block's.
-fn block() -> El {
+/// A human-friendly caption for untitled inline figures ("Flowchart", "Bar chart").
+fn kind_caption(kind: &str) -> String {
+    let mut chars = kind.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// A block's frame: an elevated figure card when drawn, or a code block on fallback.
+fn block(drawn: bool) -> El {
     div()
         .w_full()
         .flex_col()
-        .rounded(ui::CARD_RADIUS)
+        .rounded(if drawn { FIGURE_RADIUS } else { ui::CARD_RADIUS })
         .border(BORDER)
         .border_color("border")
-        .bg("code-bg")
+        .bg(if drawn { diagram::look::CARD_BG } else { "code-bg" })
         .overflow_hidden()
 }
 
@@ -691,16 +861,21 @@ fn fence_card(
         FormFactor::Phone => PHONE_INLINE_PAD,
         FormFactor::Desktop | FormFactor::Tablet => INLINE_PAD,
     };
+    let drawn = entry.drawn.is_ok();
     let body = match &entry.drawn {
         Ok(d) => {
             let (w, h) = (d.scene.width.max(1.), d.scene.height.max(1.));
-            let max_w = inline_max_width(w, h, form_factor);
+            let max_w = inline_max_width(w, h, form_factor, d.is_chart);
             let picture = make_picture(d).w_full().max_w(max_w).aspect_ratio(w / h);
-            div().w_full().p(pad).flex_row().justify_center().child(picture)
+            let wrap = div().w_full().flex_row().justify_center().child(picture);
+            match form_factor {
+                FormFactor::Desktop => wrap.px(pad).pb(pad).pt(if d.titled { 2. } else { 8. }),
+                FormFactor::Phone | FormFactor::Tablet => wrap.p(pad),
+            }
         }
         Err(why) => not_drawn(&entry.source, why, form_factor),
     };
-    block().child(header(entry, copied, form_factor)).child(body)
+    block(drawn).child(header(entry, copied, form_factor)).child(body)
 }
 
 /// What it is, and its buttons: desktop offers expand, copy as PNG (when drawn),
@@ -750,7 +925,12 @@ fn touch_header(entry: &Entry, copied_source: bool) -> El {
                     .min_h(PHONE_TOUCH_TARGET)
                     .rounded(ui::MENU_ITEM_RADIUS)
                     .text_color("text-faint")
-                    .on_click(expand_vector_action(&scene_name(key, false)))
+                    .on_click(expand_vector_action(&scene_name(
+                        key,
+                        false,
+                        entry.slot,
+                        entry.width_bucket,
+                    )))
                     .tooltip("Expand")
                     .child(icon("maximize").size(16.)),
             )
@@ -780,45 +960,61 @@ fn touch_header(entry: &Entry, copied_source: bool) -> El {
 
 fn desktop_header(entry: &Entry, copied: Option<CopyKind>) -> El {
     let key = entry.key;
-    let drawn = entry.drawn.is_ok();
     let copied_source = copied == Some(CopyKind::Source);
     let copied_png = copied == Some(CopyKind::Png);
-    div()
+    let actions = div()
         .flex_row()
-        .items_center()
-        .justify_between()
-        .pl(12.)
-        .pr(6.)
-        .py(2.)
-        .border_b(1.)
-        .border_color("border")
-        .text_xs()
-        .text_color("text-faint")
-        .child(text(kind_of(entry)))
+        .gap(2.)
+        .when(entry.drawn.is_ok(), |d| {
+            d.child(
+                icon_button("maximize").on_click(format!("expand:{key:016x}")).tooltip("Expand"),
+            )
+            .child(
+                icon_button(if copied_png { "check" } else { "image" })
+                    .when(copied_png, |b| b.text_color("success"))
+                    .on_click(format!("copy-png:{key:016x}"))
+                    .tooltip(if copied_png { "Copied PNG" } else { "Copy as PNG" }),
+            )
+        })
         .child(
+            icon_button(if copied_source { "check" } else { "copy" })
+                .when(copied_source, |b| b.text_color("success"))
+                .on_click(format!("copy:{key:016x}"))
+                .tooltip(if copied_source { "Copied source" } else { "Copy source" }),
+        );
+    match &entry.drawn {
+        Ok(d) => {
+            let left = if d.titled {
+                div()
+            } else {
+                text(kind_caption(&d.kind)).text_xs().text_color("text-faint")
+            };
             div()
                 .flex_row()
-                .gap(2.)
-                .when(drawn, |d| {
-                    d.child(
-                        icon_button("maximize")
-                            .on_click(format!("expand:{key:016x}"))
-                            .tooltip("Expand"),
-                    )
-                    .child(
-                        icon_button(if copied_png { "check" } else { "image" })
-                            .when(copied_png, |b| b.text_color("success"))
-                            .on_click(format!("copy-png:{key:016x}"))
-                            .tooltip(if copied_png { "Copied PNG" } else { "Copy as PNG" }),
-                    )
-                })
-                .child(
-                    icon_button(if copied_source { "check" } else { "copy" })
-                        .when(copied_source, |b| b.text_color("success"))
-                        .on_click(format!("copy:{key:016x}"))
-                        .tooltip(if copied_source { "Copied source" } else { "Copy source" }),
-                ),
-        )
+                .items_center()
+                .justify_between()
+                .pl(16.)
+                .pr(8.)
+                .pt(8.)
+                .text_xs()
+                .text_color("text-faint")
+                .child(left)
+                .child(actions.opacity(0.75).hover(|s| s.opacity(1.)))
+        }
+        Err(_) => div()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .pl(12.)
+            .pr(6.)
+            .py(2.)
+            .border_b(1.)
+            .border_color("border")
+            .text_xs()
+            .text_color("text-faint")
+            .child(text(kind_of(entry)))
+            .child(actions),
+    }
 }
 
 /// A block that isn't drawn: its source, and why not.
@@ -872,7 +1068,14 @@ mod tests {
     fn sample_entry(lang: &str, source: &str) -> Entry {
         let key = key_of(lang, source);
         let drawn = draw(lang, source, &mut diagram::Estimate);
-        Entry { key, lang: lang.to_owned(), source: source.to_owned(), drawn }
+        Entry {
+            key,
+            lang: lang.to_owned(),
+            source: source.to_owned(),
+            slot: CacheSlot::Default,
+            width_bucket: None,
+            drawn,
+        }
     }
 
     fn click_actions(el: El) -> Vec<String> {
@@ -906,18 +1109,24 @@ mod tests {
 
     #[test]
     fn inline_max_width_caps_actual_size_and_tall_drawings() {
-        // Desktop & tablet: capped at actual width; tall drawings capped at 800 down to 0.75.
+        // Desktop & tablet diagrams: capped at actual width; tall drawings capped at 800 down to 0.75.
         for ff in [FormFactor::Desktop, FormFactor::Tablet] {
-            assert_eq!(inline_max_width(300., 200., ff), 300.);
-            assert_eq!(inline_max_width(1400., 200., ff), 1400.);
-            assert_eq!(inline_max_width(300., 1000., ff), 240.);
-            assert_eq!(inline_max_width(300., 4000., ff), 300. * MIN_HEIGHT_SCALE);
+            assert_eq!(inline_max_width(300., 200., ff, false), 300.);
+            assert_eq!(inline_max_width(1400., 200., ff, false), 1400.);
+            assert_eq!(inline_max_width(300., 1000., ff, false), 240.);
+            assert_eq!(inline_max_width(300., 4000., ff, false), 300. * MIN_HEIGHT_SCALE);
+            // Charts laid out to pane width keep 1:1 width up to 1600 px, then cap softly.
+            assert_eq!(inline_max_width(640., 1200., ff, true), 640.);
+            assert_eq!(inline_max_width(640., 2400., ff, true), 640. * MIN_HEIGHT_SCALE);
         }
 
         // Phone: tall drawings cap tighter at 380 down to 0.55 so they don't swallow a screen.
-        assert_eq!(inline_max_width(300., 200., FormFactor::Phone), 300.);
-        assert_eq!(inline_max_width(300., 600., FormFactor::Phone), 190.);
-        assert_eq!(inline_max_width(300., 2000., FormFactor::Phone), 300. * PHONE_MIN_HEIGHT_SCALE);
+        assert_eq!(inline_max_width(300., 200., FormFactor::Phone, false), 300.);
+        assert_eq!(inline_max_width(300., 600., FormFactor::Phone, false), 190.);
+        assert_eq!(
+            inline_max_width(300., 2000., FormFactor::Phone, false),
+            300. * PHONE_MIN_HEIGHT_SCALE
+        );
     }
 
     #[test]
@@ -973,14 +1182,28 @@ mod tests {
         let entry = sample_entry("mermaid", "flowchart TD\n  A --> B\n  B --> C");
         let diagram = entry.drawn.as_ref().expect("sample flowchart should draw");
 
-        let body_padding_and_max_w = |ff: FormFactor| {
-            let card = fence_card(&entry, None, ff, |_| div());
+        let body_padding_and_max_w = |entry: &Entry, ff: FormFactor| {
+            let card = fence_card(entry, None, ff, |_| div());
             let nodes = card.into_nodes();
-            let pads: Vec<f32> = nodes
+            // The body wrapper is the only non-clickable node using `justify_center`.
+            let body = nodes
                 .iter()
-                .flat_map(|n| &n.style)
-                .filter_map(|s| match s {
-                    Style::P(px) => Some(*px),
+                .find(|n| {
+                    n.on.is_empty()
+                        && n.style.iter().any(|s| matches!(s, Style::Justify(Justify::Center)))
+                })
+                .expect("diagram body wrapper");
+            let pads: Vec<(char, f32)> = body
+                .style
+                .iter()
+                .filter_map(|s| match *s {
+                    Style::P(px) => Some(('a', px)),
+                    Style::Px(px) => Some(('x', px)),
+                    Style::Py(px) => Some(('y', px)),
+                    Style::Pt(px) => Some(('t', px)),
+                    Style::Pb(px) => Some(('b', px)),
+                    Style::Pl(px) => Some(('l', px)),
+                    Style::Pr(px) => Some(('r', px)),
                     _ => None,
                 })
                 .collect();
@@ -996,15 +1219,137 @@ mod tests {
         };
 
         let (w, h) = (diagram.scene.width.max(1.), diagram.scene.height.max(1.));
-        let (phone_pads, phone_max_ws) = body_padding_and_max_w(FormFactor::Phone);
-        assert_eq!(phone_pads, vec![PHONE_INLINE_PAD]);
-        assert_eq!(phone_max_ws, vec![inline_max_width(w, h, FormFactor::Phone)]);
+        let (phone_pads, phone_max_ws) = body_padding_and_max_w(&entry, FormFactor::Phone);
+        assert_eq!(phone_pads, vec![('a', PHONE_INLINE_PAD)]);
+        assert_eq!(phone_max_ws, vec![inline_max_width(w, h, FormFactor::Phone, false)]);
 
-        for ff in [FormFactor::Desktop, FormFactor::Tablet] {
-            let (pads, max_ws) = body_padding_and_max_w(ff);
-            assert_eq!(pads, vec![INLINE_PAD]);
-            assert_eq!(max_ws, vec![inline_max_width(w, h, ff)]);
+        let (tablet_pads, tablet_max_ws) = body_padding_and_max_w(&entry, FormFactor::Tablet);
+        assert_eq!(tablet_pads, vec![('a', INLINE_PAD)]);
+        assert_eq!(tablet_max_ws, vec![inline_max_width(w, h, FormFactor::Tablet, false)]);
+
+        let (desk_pads, desk_max_ws) = body_padding_and_max_w(&entry, FormFactor::Desktop);
+        assert_eq!(desk_pads, vec![('x', INLINE_PAD), ('b', INLINE_PAD), ('t', 8.)]);
+        assert_eq!(desk_max_ws, vec![inline_max_width(w, h, FormFactor::Desktop, false)]);
+
+        let titled = sample_entry(
+            "vega-lite",
+            r#"{"title":"Sales","data":{"values":[{"x":"a","y":1}]},"mark":"bar","encoding":{"x":{"field":"x"},"y":{"field":"y","type":"quantitative"}}}"#,
+        );
+        let (titled_pads, _) = body_padding_and_max_w(&titled, FormFactor::Desktop);
+        assert_eq!(titled_pads, vec![('x', INLINE_PAD), ('b', INLINE_PAD), ('t', 2.)]);
+    }
+
+    #[test]
+    fn chart_target_width_rounds_clamps_and_handles_zero() {
+        // Non-chart languages never request a responsive chart width.
+        assert_eq!(chart_target_width("mermaid", 800., INLINE_PAD, FormFactor::Desktop), None);
+        // Unmeasured first frame (`width == 0`): Desktop defers layout, while
+        // remote touch form factors fall back to a sensible bucket.
+        assert_eq!(chart_target_width("vega-lite", 0., INLINE_PAD, FormFactor::Desktop), None);
+        assert_eq!(
+            chart_target_width("vega-lite", 0., PHONE_INLINE_PAD, FormFactor::Phone),
+            Some(352.)
+        );
+        assert_eq!(
+            chart_target_width("vegalite", 0., INLINE_PAD, FormFactor::Tablet),
+            Some(DEFAULT_CHART_WIDTH)
+        );
+        // Quantizes to 32 px buckets and clamps to [320, 1200].
+        assert_eq!(
+            chart_target_width("vega-lite", 200., INLINE_PAD, FormFactor::Desktop),
+            Some(320.)
+        );
+        assert_eq!(
+            chart_target_width("vega-lite", 2000., INLINE_PAD, FormFactor::Desktop),
+            Some(1200.)
+        );
+        let w1 = chart_target_width("vega-lite", 700., INLINE_PAD, FormFactor::Desktop).unwrap();
+        let w2 = chart_target_width("vega-lite", 704., INLINE_PAD, FormFactor::Desktop).unwrap();
+        assert_eq!(w1, w2);
+        assert_eq!(w1 % WIDTH_BUCKET, 0.);
+    }
+
+    #[test]
+    fn cache_replaces_width_in_place_and_evicts_cleanly() {
+        struct CountingMeasure {
+            calls: usize,
         }
+        impl Measure for CountingMeasure {
+            fn measure(&mut self, texts: &[TextMeasure]) -> Vec<(f32, f32)> {
+                self.calls += 1;
+                diagram::Estimate.measure(texts)
+            }
+        }
+
+        let chart = r#"{"data":{"values":[{"x":"a","y":1}]},"mark":"bar","encoding":{"x":{"field":"x"},"y":{"field":"y","type":"quantitative"}}}"#;
+        let flow = "flowchart LR\n  A --> B";
+        let mut d = Diagrams::default();
+        let mut cleared: Vec<String> = Vec::new();
+        let mut measure = CountingMeasure { calls: 0 };
+        d.entry_with("mermaid", flow, CacheSlot::Default, None, &mut measure, |n| {
+            cleared.push(n.to_owned());
+        });
+
+        // Two split panes on Desktop at different widths plus a Tablet view all
+        // hit cache with zero re-layouts on alternating redraws.
+        d.entry_with("vega-lite", chart, CacheSlot::Desktop, Some(512.), &mut measure, |n| {
+            cleared.push(n.to_owned());
+        });
+        d.entry_with("vega-lite", chart, CacheSlot::Desktop, Some(800.), &mut measure, |n| {
+            cleared.push(n.to_owned());
+        });
+        d.entry_with("vega-lite", chart, CacheSlot::Tablet, Some(640.), &mut measure, |n| {
+            cleared.push(n.to_owned());
+        });
+        let after_warm = measure.calls;
+        for _ in 0..10 {
+            d.entry_with("vega-lite", chart, CacheSlot::Desktop, Some(512.), &mut measure, |n| {
+                cleared.push(n.to_owned());
+            });
+            d.entry_with("vega-lite", chart, CacheSlot::Desktop, Some(800.), &mut measure, |n| {
+                cleared.push(n.to_owned());
+            });
+            d.entry_with("vega-lite", chart, CacheSlot::Tablet, Some(640.), &mut measure, |n| {
+                cleared.push(n.to_owned());
+            });
+        }
+        assert_eq!(measure.calls, after_warm, "alternating widths/devices must not re-lay out");
+
+        // Continuous desktop resizes keep at most `MAX_SLOT_WIDTHS` entries in
+        // Desktop and never evict the Mermaid diagram or Tablet entry.
+        let flow_key = key_of("mermaid", flow);
+        for step in 0..120 {
+            let w = 320. + (step % 25) as f32 * WIDTH_BUCKET;
+            d.entry_with("vega-lite", chart, CacheSlot::Desktop, Some(w), &mut measure, |n| {
+                cleared.push(n.to_owned());
+            });
+        }
+        let desk_entries = d.cache.iter().filter(|e| e.slot == CacheSlot::Desktop).count();
+        assert_eq!(desk_entries, MAX_SLOT_WIDTHS);
+        assert!(d.cache.iter().any(|e| e.key == flow_key));
+        assert!(d.cache.iter().any(|e| e.slot == CacheSlot::Tablet));
+
+        // Phone and Default/expanded slots stay isolated per key too.
+        d.entry_with("vega-lite", chart, CacheSlot::Phone, Some(352.), &mut measure, |n| {
+            cleared.push(n.to_owned());
+        });
+        d.entry_with("vega-lite", chart, CacheSlot::Default, None, &mut measure, |n| {
+            cleared.push(n.to_owned());
+        });
+        assert_eq!(d.cache.len(), 1 + MAX_SLOT_WIDTHS + 3);
+
+        // Filling past `CACHE` evicts the oldest entry and only clears the
+        // expanded scene once the last slot for that key leaves.
+        cleared.clear();
+        for i in 0..CACHE {
+            let src = format!("flowchart LR\n  N{i} --> M{i}");
+            d.entry_with("mermaid", &src, CacheSlot::Default, None, &mut measure, |n| {
+                cleared.push(n.to_owned());
+            });
+        }
+        assert_eq!(d.cache.len(), CACHE);
+        assert!(cleared.contains(&scene_name(flow_key, false, CacheSlot::Default, None)));
+        assert!(cleared.contains(&scene_name(flow_key, true, CacheSlot::Default, None)));
     }
 
     #[test]

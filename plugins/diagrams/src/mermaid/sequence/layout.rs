@@ -12,7 +12,7 @@ use hal_sdk::{
 };
 
 use super::{Event, Figure, Fragment, Head, Message, Note, Sequence, Side};
-use crate::diagram::{Measure, faded, look, token, wrap};
+use crate::diagram::{Measure, cylinder_shapes, faded, look, token, wrap};
 
 /// Message text, and notes'.
 const MSG_SIZE: f32 = 12.5;
@@ -24,21 +24,21 @@ const MAX_NOTE_W: f32 = 220.;
 /// Fragment keywords and conditions, `box` titles.
 const LABEL_SIZE: f32 = look::SMALL_SIZE;
 const NUMBER_SIZE: f32 = 10.;
-const TITLE_SIZE: f32 = 14.;
+const TITLE_SIZE: f32 = 15.5;
 
 /// A header box's padding and least size.
-const HEAD_PAD: (f32, f32) = (14., 9.);
-const HEAD_MIN: (f32, f32) = (64., 36.);
+const HEAD_PAD: (f32, f32) = (16., 10.);
+const HEAD_MIN: (f32, f32) = (72., 38.);
 /// An actor's stick figure, over its name.
 const FIGURE_H: f32 = 32.;
 /// Between header boxes.
-const COL_GAP: f32 = 28.;
+const COL_GAP: f32 = 32.;
 /// Each side of a message's text, between the lifelines.
 const MSG_PAD: f32 = 14.;
 /// Between a message's text and its line.
 const TEXT_GAP: f32 = 5.;
 /// Below each row.
-const ROW_GAP: f32 = 14.;
+const ROW_GAP: f32 = 16.;
 /// Above the first row.
 const FIRST_GAP: f32 = 18.;
 /// Activation bars, and how far right each nested one sits.
@@ -219,7 +219,8 @@ pub(super) fn layout(seq: &Sequence, m: &mut dyn Measure) -> VectorScene {
         canvas.lifelines.push(
             VectorPath::new((c, life_top))
                 .line_to((c, life_end))
-                .stroke(look::GROUP_STROKE, look::STROKE)
+                .stroke(faded("text", 0.14), look::STROKE)
+                .dashed(4., 4.)
                 .into(),
         );
         canvas.grow(Span::new(c, life_top, c, life_end));
@@ -319,7 +320,11 @@ const KINDS: [Fragment; 7] = [
 impl Sizes {
     fn measure(seq: &Sequence, m: &mut dyn Measure) -> Sizes {
         let mut texts: Vec<TextMeasure> = Vec::new();
-        texts.extend(seq.participants.iter().map(|p| TextMeasure::new(&p.label, look::TEXT_SIZE)));
+        texts.extend(
+            seq.participants
+                .iter()
+                .map(|p| TextMeasure::new(&p.label, look::TEXT_SIZE).weight(Weight::Medium)),
+        );
         texts.push(TextMeasure::new(&seq.title, TITLE_SIZE).weight(Weight::Semibold));
         texts.extend(seq.events.iter().map(|e| match e {
             Event::Message(msg) => TextMeasure::new(&msg.text, MSG_SIZE),
@@ -617,7 +622,7 @@ impl Walk<'_> {
     /// is which way the line runs at its end (1 right, -1 left).
     fn arrow(&mut self, msg: &Message, points: &[(f32, f32)], dir: f32) {
         let (Some(&start), Some(&end)) = (points.first(), points.last()) else { return };
-        let stroke = token(look::EDGE);
+        let stroke = faded(look::EDGE, 0.78);
         let mut line =
             VectorPath::polyline(points.iter().copied()).stroke(stroke.clone(), look::EDGE_WIDTH);
         if msg.dotted {
@@ -709,11 +714,15 @@ impl Walk<'_> {
             }
         };
         let top = self.y;
+        // Opaque backing first so lifelines and activation bars don't bleed through.
+        self.canvas
+            .front
+            .push(VectorRect::new(x, top, w, h).radius(6.).fill(look::LABEL_BG).into());
         self.canvas.front.push(
             VectorRect::new(x, top, w, h)
-                .radius(3.)
-                .fill(token("warning-soft"))
-                .stroke(faded("warning", 0.45), look::STROKE)
+                .radius(6.)
+                .fill(faded("accent", 0.09))
+                .stroke(faded("accent", 0.35), look::STROKE)
                 .into(),
         );
         if th > 0. {
@@ -731,9 +740,9 @@ impl Walk<'_> {
         let end = end.max(start + 8.);
         self.canvas.bars.push(
             VectorRect::new(x, start, BAR_W, end - start)
-                .radius(2.)
-                .fill(look::NODE_FILL)
-                .stroke(look::NODE_STROKE, look::STROKE)
+                .radius(3.)
+                .fill(faded("accent", 0.16))
+                .stroke(faded("accent", 0.50), look::STROKE)
                 .into(),
         );
         self.canvas.grow(Span::new(x, start, x + BAR_W, end));
@@ -785,17 +794,17 @@ impl Walk<'_> {
         let c = &mut *self.canvas;
         if frame.kind == Fragment::Rect {
             let fill = frame.color.map_or_else(|| faded("accent", 0.08), tint);
-            c.back.push(VectorRect::new(x0, top, x1 - x0, h).radius(4.).fill(fill).into());
+            c.back.push(VectorRect::new(x0, top, x1 - x0, h).radius(6.).fill(fill).into());
         } else {
             c.frames.push(
                 VectorRect::new(x0, top, x1 - x0, h)
-                    .radius(4.)
-                    .stroke(look::NODE_STROKE, look::STROKE)
+                    .radius(8.)
+                    .stroke(faded("text", 0.16), look::STROKE)
                     .into(),
             );
             for fill in [token(look::LABEL_BG), faded("text", 0.07)] {
                 c.frames.push(
-                    VectorRect::new(x0, top, tab_w, frame.tab_h).radius(4.).fill(fill).into(),
+                    VectorRect::new(x0, top, tab_w, frame.tab_h).radius(6.).fill(fill).into(),
                 );
             }
             let mid = top + frame.tab_h / 2.;
@@ -859,15 +868,14 @@ fn header(c: &mut Canvas, figure: Figure, label: &str, (_, th): (f32, f32), s: S
             s.y0 + 4. + (h - 4.) / 2.
         }
         Figure::Database => {
-            let lip = 7.;
-            c.front.push(boxed(s.x0, s.y0, w, h, 8.));
-            c.front.push(
-                VectorPath::new((s.x0, s.y0 + lip))
-                    .cubic_to((s.x0, s.y0 + lip * 2.), (s.x1, s.y0 + lip * 2.), (s.x1, s.y0 + lip))
-                    .stroke(look::NODE_STROKE, look::STROKE)
-                    .into(),
-            );
-            s.y0 + h / 2. + 5.
+            c.front.extend(cylinder_shapes(
+                (s.x0, s.y0, s.x1, s.y1),
+                faded("series-1", 0.11),
+                faded("series-1", 0.50),
+                look::STROKE,
+                false,
+            ));
+            s.y0 + h / 2. + 3.
         }
         Figure::Actor => {
             let top = s.y0;
@@ -892,6 +900,7 @@ fn header(c: &mut Canvas, figure: Figure, label: &str, (_, th): (f32, f32), s: S
     };
     c.front.push(
         VectorText::new(cx, name_y, label.to_owned(), look::TEXT_SIZE)
+            .weight(Weight::Medium)
             .color(look::TEXT)
             .center()
             .into(),

@@ -428,8 +428,13 @@ pub fn element(scene: Option<Arc<Stored>>, painted: Rc<Painted>, behavior: Behav
             if let Some(spot) = hovered.as_ref().filter(|s| s.clickable) {
                 paint_highlight(spot, window);
                 window.set_cursor_style(CursorStyle::PointingHand, &hitbox);
-            } else if painted.press.get().is_some_and(|press| press.dragged) {
-                window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+            } else {
+                if let Some(spot) = hovered.as_ref().filter(|s| !s.tooltip.is_empty()) {
+                    paint_hover_tint(spot, window);
+                }
+                if painted.press.get().is_some_and(|press| press.dragged) {
+                    window.set_cursor_style(CursorStyle::ClosedHand, &hitbox);
+                }
             }
             if let Some(spot) = hovered.filter(|s| !s.tooltip.is_empty()) {
                 paint_tooltip(&spot, bounds, window, cx);
@@ -923,7 +928,8 @@ pub struct Spot {
     pub radius: f32,
     pub tooltip: String,
     /// It does something when clicked (its action isn't empty): highlighted
-    /// and given a pointing hand while hovered. Otherwise only its tooltip shows.
+    /// with the accent color and given a pointing hand while hovered. Otherwise
+    /// its tooltip shows with a subtle hover tint on the mark.
     pub clickable: bool,
 }
 
@@ -948,74 +954,158 @@ pub fn spot_at(scene: &t::VectorScene, frame: &Frame, p: Pt) -> Option<usize> {
     })
 }
 
-fn paint_highlight(spot: &Spot, window: &mut Window) {
+fn paint_spot_frame(
+    spot: &Spot,
+    fill: t::Color,
+    stroke: t::Color,
+    stroke_width: f32,
+    window: &mut Window,
+) {
     let r = spot.radius.min((spot.max.0 - spot.min.0).min(spot.max.1 - spot.min.1) / 2.);
     let outline = rounded_rect(spot.min.0, spot.min.1, spot.max.0, spot.max.1, r);
-    let fill = Piece {
-        ink: Ink::Fill,
-        color: t::Color::Faded(("accent".into(), 0.10)),
-        cmds: outline.clone(),
-    };
-    let stroke = Piece {
-        ink: Ink::Stroke { width: 1.5, dash: None, round: false },
-        color: t::Color::Token("accent".into()),
+    let fill_piece = Piece { ink: Ink::Fill, color: fill, cmds: outline.clone() };
+    let stroke_piece = Piece {
+        ink: Ink::Stroke { width: stroke_width, dash: None, round: false },
+        color: stroke,
         cmds: outline,
     };
-    for piece in [fill, stroke] {
+    for piece in [fill_piece, stroke_piece] {
         if let Some(path) = piece.to_path() {
             window.paint_path(path, super::view::resolve_color(&piece.color));
         }
     }
 }
 
-/// A hotspot's tooltip: under it, or over it when there's no room below,
-/// and inside the box (the scene's clip would cut it off).
+fn paint_highlight(spot: &Spot, window: &mut Window) {
+    paint_spot_frame(
+        spot,
+        t::Color::Faded(("accent".into(), 0.10)),
+        t::Color::Token("accent".into()),
+        1.5,
+        window,
+    );
+}
+
+fn paint_hover_tint(spot: &Spot, window: &mut Window) {
+    paint_spot_frame(
+        spot,
+        t::Color::Faded(("text".into(), 0.08)),
+        t::Color::Faded(("text".into(), 0.22)),
+        1.,
+        window,
+    );
+}
+
+/// A hotspot's tooltip: over it (or under when there's no room above),
+/// centred on the mark and kept inside the box. Lines of `key: value` draw
+/// as a two-column table (muted key left, medium value right).
 fn paint_tooltip(spot: &Spot, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-    const SIZE: f32 = 12.;
-    const PAD: (f32, f32) = (8., 4.);
+    const SIZE: f32 = 11.5;
+    const PAD: (f32, f32) = (10., 7.);
+    const ROW_GAP: f32 = 2.;
+    const KV_GAP: f32 = 14.;
     /// A tooltip shows at most this many lines (`\n` breaks them)…
     const MAX_LINES: usize = 12;
     let line_h = SIZE * LINE_HEIGHT;
+    let step = line_h + ROW_GAP;
     // …and no more than fit in the box (the scene's clip would cut them off);
     // an ellipsis says some were left out.
-    let fits = ((f32::from(bounds.size.height) - PAD.1 * 2.) / line_h).floor().max(1.) as usize;
+    let fits =
+        ((f32::from(bounds.size.height) - PAD.1 * 2. + ROW_GAP) / step).floor().max(1.) as usize;
     let room = fits.min(MAX_LINES);
     let mut lines: Vec<&str> = spot.tooltip.lines().collect();
     if lines.len() > room {
         lines.truncate(room - 1);
         lines.push("…");
     }
-    let shaped: Vec<_> = lines
+    let regular_font = font(fonts::ui());
+    let mut value_font = font(fonts::ui());
+    value_font.weight = gpui::FontWeight::MEDIUM;
+    struct Row {
+        left: gpui::ShapedLine,
+        right: Option<gpui::ShapedLine>,
+    }
+    let structured = lines.len() > 1
+        && lines.iter().any(|l| l.split_once(": ").is_some_and(|(k, _)| !k.is_empty()));
+    let shape_text = |text: &str, font: &Font, color: gpui::Hsla, window: &mut Window| {
+        let run = TextRun {
+            len: text.len(),
+            font: font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window.text_system().shape_line(text.to_owned().into(), px(SIZE), &[run], None)
+    };
+    let rows: Vec<Row> = lines
         .into_iter()
         .map(|line| {
-            let run = TextRun {
-                len: line.len(),
-                font: font(fonts::ui()),
-                color: theme::text(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            window.text_system().shape_line(line.to_owned().into(), px(SIZE), &[run], None)
+            if structured
+                && let Some((k, v)) = line.split_once(": ")
+                && !k.is_empty()
+            {
+                Row {
+                    left: shape_text(k, &regular_font, theme::text_muted(), window),
+                    right: Some(shape_text(v, &value_font, theme::text(), window)),
+                }
+            } else {
+                Row { left: shape_text(line, &regular_font, theme::text(), window), right: None }
+            }
         })
         .collect();
-    let widest = shaped.iter().map(|l| f32::from(l.width)).fold(0., f32::max);
-    let (w, h) = (widest + PAD.0 * 2., line_h * shaped.len() as f32 + PAD.1 * 2.);
+    let mut max_k: f32 = 0.;
+    let mut max_v: f32 = 0.;
+    let mut max_plain: f32 = 0.;
+    for r in &rows {
+        if let Some(v) = &r.right {
+            max_k = max_k.max(f32::from(r.left.width));
+            max_v = max_v.max(f32::from(v.width));
+        } else {
+            max_plain = max_plain.max(f32::from(r.left.width));
+        }
+    }
+    let content_w = max_plain.max(if max_k > 0. { max_k + KV_GAP + max_v } else { 0. });
+    let content_h = if rows.is_empty() {
+        0.
+    } else {
+        line_h * rows.len() as f32 + ROW_GAP * (rows.len() - 1) as f32
+    };
+    let (w, h) = (content_w + PAD.0 * 2., content_h + PAD.1 * 2.);
     let ((bx, by), (bw, bh)) = box_of(bounds);
-    let below = spot.max.1 + 6.;
-    let y = if below + h <= by + bh { below } else { (spot.min.1 - 6. - h).max(by) };
-    let x = spot.min.0.clamp(bx, (bx + bw - w).max(bx));
+    let above = spot.min.1 - 8. - h;
+    let below = spot.max.1 + 8.;
+    let y = if above >= by {
+        above
+    } else if below + h <= by + bh {
+        below
+    } else {
+        above.max(by)
+    };
+    let cx_spot = (spot.min.0 + spot.max.0) / 2.;
+    let x = (cx_spot - w / 2.).clamp(bx + 2., (bx + bw - w - 2.).max(bx + 2.));
     let rect = Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
     window.paint_quad(
         fill(rect, theme::surface_raised())
-            .corner_radii(px(6.))
+            .corner_radii(px(8.))
             .border_widths(px(1.))
             .border_color(theme::border_strong()),
     );
-    for (i, line) in shaped.iter().enumerate() {
-        let at = point(px(x + PAD.0), px(y + PAD.1 + line_h * i as f32));
+    for (i, row) in rows.iter().enumerate() {
+        let ry = y + PAD.1 + step * i as f32;
         // As for labels: only a glyph that can't be rasterized fails.
-        let _ = line.paint(at, px(line_h), TextAlign::Left, None, window, cx);
+        let _ = row.left.paint(
+            point(px(x + PAD.0), px(ry)),
+            px(line_h),
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+        if let Some(v) = &row.right {
+            let vx = x + w - PAD.0 - f32::from(v.width);
+            let _ = v.paint(point(px(vx), px(ry)), px(line_h), TextAlign::Left, None, window, cx);
+        }
     }
 }
 

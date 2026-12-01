@@ -111,15 +111,17 @@ colors! {
     warning_soft = rgba(0xfbbf2418);
     info = rgb(0x7dd3fc);
 
-    // Categorical series (context breakdown), distinct on the dark surfaces.
-    series_1 = rgb(0x6ea8fe);
-    series_2 = rgb(0xa3e635);
-    series_3 = rgb(0xc084fc);
-    series_4 = rgb(0xfbbf24);
-    series_5 = rgb(0x4ade80);
-    series_6 = rgb(0xf472b6);
-    series_7 = rgb(0x2dd4bf);
-    series_8 = rgb(0x94a3b8);
+    // Categorical series: balanced OKLCH lightness (0.67–0.75), >=30° hue gap
+    // across 1–7, CR >= 5.6 on dark surfaces, matching Light's hue roles, with
+    // `series_8` kept as the themes' neutral grey (SDK, composer, usage).
+    series_1 = rgb(0x5b92f5);
+    series_2 = rgb(0xcfa43e);
+    series_3 = rgb(0xc494f7);
+    series_4 = rgb(0xe07a3d);
+    series_5 = rgb(0x52ad6c);
+    series_6 = rgb(0xe06b92);
+    series_7 = rgb(0x36ab9a);
+    series_8 = rgb(0x949ca8);
 
     // Code (`crate::highlight`).
     syntax_comment = rgb(0x6f7280);

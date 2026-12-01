@@ -545,6 +545,55 @@ fn any_prefix_of_real_source_draws_or_says_why() {
 }
 
 #[test]
+fn two_tier_labels_dashed_subgraphs_and_custom_fill_contrast() {
+    let src = r#"flowchart TD
+      client[Client app<br>photo, metadata] --> up
+      fb[Fallback store<br>degraded mode] -.-> queue
+      subgraph ingest [Upload service]
+        up[Uploader<br>edge worker] --> queue[Upload queue<br>buffers parts]
+      end
+      style fb fill:#5c2d16,stroke:#a85527
+    "#;
+    let scene = draw(src, &mut Estimate).unwrap().scene;
+    let texts: Vec<_> = scene
+        .shapes
+        .iter()
+        .filter_map(|s| match s {
+            VectorShape::Text(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    // `<br>` splits into a semibold title + smaller muted subtitle.
+    let up_title = texts.iter().find(|t| t.content == "Uploader").expect("title");
+    let up_sub = texts.iter().find(|t| t.content == "edge worker").expect("subtitle");
+    assert_eq!(up_title.size, look::TEXT_SIZE);
+    assert_eq!(up_title.weight, hal_sdk::Weight::Semibold);
+    assert_eq!(up_sub.size, look::SMALL_SIZE);
+    assert!(up_sub.y > up_title.y);
+    // Dark custom hex fill without `color:` automatically receives light ink.
+    let fb_title = texts.iter().find(|t| t.content == "Fallback store").expect("fallback title");
+    assert!(matches!(fb_title.color, Color::Rgba(0xf5f5_f5ff)));
+    // Default subgraph container uses a dashed border and its nodes get a
+    // cohesive translucent tint over an opaque card-background backing.
+    let rects: Vec<_> = scene
+        .shapes
+        .iter()
+        .filter_map(|s| match s {
+            VectorShape::Rect(r) => Some(r),
+            _ => None,
+        })
+        .collect();
+    assert!(rects.iter().any(|r| r.paint.dash.is_some()), "expected dashed subgraph container");
+    assert!(
+        rects.iter().any(|r| matches!(
+            &r.paint.fill,
+            Some(Color::Faded((tok, a))) if tok == "series-3" && (*a - 0.20).abs() < 0.02
+        )),
+        "expected cohesive tinted node inside subgraph"
+    );
+}
+
+#[test]
 #[ignore = "writes SVGs to look at"]
 fn dump() {
     for (name, src) in SAMPLES {

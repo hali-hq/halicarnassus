@@ -8,6 +8,8 @@ use super::data::{self, Datum, Op, Row};
 use super::format;
 use super::spec::{Ch, Def, Layer, MarkKind, Ty};
 
+const _: () = assert!(Ch::ALL.len() <= u32::BITS as usize);
+
 /// One mark's values, by channel (`Ch::ix`), Null where a channel isn't
 /// encoded or its value is missing.
 #[derive(Clone, Debug)]
@@ -15,8 +17,8 @@ pub struct Rec {
     pub v: Vec<Datum>,
     /// The tooltip's values, one per [`Encoded::tips`].
     pub tips: Vec<Datum>,
-    /// Whether its color's `condition` holds.
-    pub test: bool,
+    /// Bitmask of channels whose `condition` predicate holds on this row.
+    pub cond_mask: u32,
 }
 
 impl Rec {
@@ -26,6 +28,10 @@ impl Rec {
 
     pub fn num(&self, ch: Ch) -> Option<f64> {
         self.v[ch.ix()].num()
+    }
+
+    pub fn cond(&self, ch: Ch) -> bool {
+        (self.cond_mask & (1u32 << ch.ix())) != 0
     }
 }
 
@@ -106,10 +112,13 @@ pub fn encode(layer: &Layer) -> Encoded {
             v[Ch::Detail.ix()] = Datum::Str(key);
         }
         let tips = tips.iter().zip(&tip_bins).map(|(t, b)| read(&t.def, row, *b)).collect();
-        let test = defs[Ch::Color.ix()]
-            .and_then(|d| d.condition.as_ref())
-            .is_some_and(|(pred, _)| pred.test(row));
-        Rec { v, tips, test }
+        let mut cond_mask = 0u32;
+        for (i, d) in defs.iter().enumerate() {
+            if d.and_then(|d| d.condition.as_ref()).is_some_and(|(pred, _)| pred.test(row)) {
+                cond_mask |= 1u32 << i;
+            }
+        }
+        Rec { v, tips, cond_mask }
     };
 
     let aggregates = defs.iter().any(|d| d.is_some_and(|d| d.aggregate.is_some()))
@@ -223,6 +232,8 @@ fn tips_of(layer: &Layer) -> Vec<Tip> {
                 Ch::Y,
                 Ch::Theta,
                 Ch::Color,
+                Ch::StrokeDash,
+                Ch::Shape,
                 Ch::Size,
                 Ch::XOffset,
                 Ch::YOffset,
@@ -293,8 +304,7 @@ pub fn tooltip(enc: &Encoded, rec: &Rec) -> String {
             lines.push(format!("{}: {text}", tip.title));
         }
     }
-    // One line: the host's tooltips don't break at newlines.
-    let mut out = lines.join(" · ");
+    let mut out = lines.join("\n");
     if out.chars().count() > 600 {
         out = out.chars().take(600).collect::<String>() + "…";
     }
@@ -330,7 +340,7 @@ mod tests {
                 ("y".into(), "p".into(), 4.)
             ]
         );
-        assert_eq!(tooltip(e, &e.recs[0]), "a: x · Sum of b: 3 · c: p");
+        assert_eq!(tooltip(e, &e.recs[0]), "a: x\nSum of b: 3\nc: p");
     }
 
     #[test]
@@ -345,7 +355,7 @@ mod tests {
             .map(|r| (r.num(Ch::X).unwrap(), r.num(Ch::X2).unwrap(), r.num(Ch::Y).unwrap()))
             .collect();
         assert_eq!(bins, [(1., 2., 1.), (2., 3., 2.), (9., 10., 1.)]);
-        assert_eq!(tooltip(e, &e.recs[1]), "v (binned): 2 – 3 · Count of Records: 2");
+        assert_eq!(tooltip(e, &e.recs[1]), "v (binned): 2 – 3\nCount of Records: 2");
 
         let e = &encoded(
             r#"{"data":{"values":[{"d":"2024-01-03","v":1},{"d":"2024-01-20","v":2},{"d":"2024-02-02","v":4}]},"mark":"bar",
@@ -364,7 +374,7 @@ mod tests {
                "encoding":{"x":{"field":"a"},"y":{"field":"b","type":"quantitative","format":".0%"},
                "tooltip":[{"field":"n","title":"Note"},{"field":"b","format":".1%","type":"quantitative"}]}}"#,
         )[0];
-        assert_eq!(tooltip(e, &e.recs[0]), "Note: note · b: 25.6%");
+        assert_eq!(tooltip(e, &e.recs[0]), "Note: note\nb: 25.6%");
         let off = &encoded(
             r#"{"data":{"values":[{"a":1}]},"mark":{"type":"point","tooltip":false},"encoding":{"x":{"field":"a"}}}"#,
         )[0];

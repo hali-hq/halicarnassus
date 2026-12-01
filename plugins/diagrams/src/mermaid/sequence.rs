@@ -31,7 +31,12 @@ pub fn draw(source: &str, m: &mut dyn Measure) -> Drawn {
     if seq.participants.is_empty() {
         return Err("There are no participants to draw.".into());
     }
-    Ok(Diagram { kind: "sequence diagram".into(), scene: layout::layout(&seq, m) })
+    Ok(Diagram {
+        kind: "sequence diagram".into(),
+        titled: !seq.title.is_empty(),
+        is_chart: false,
+        scene: layout::layout(&seq, m),
+    })
 }
 
 // ---- The diagram ----------------------------------------------------------------------

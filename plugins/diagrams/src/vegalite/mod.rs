@@ -22,9 +22,18 @@ mod spec;
 use crate::diagram::{Diagram, Drawn, Measure};
 
 pub fn draw(source: &str, m: &mut dyn Measure) -> Drawn {
+    draw_in(source, None, m)
+}
+
+pub fn draw_in(source: &str, target_width: Option<f32>, m: &mut dyn Measure) -> Drawn {
     let chart = spec::parse(source).map_err(not_drawn)?;
-    let (scene, kind) = layout::draw(&chart, m).map_err(not_drawn)?;
-    Ok(Diagram { kind, scene })
+    let titled = chart.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+        || !chart.metrics.is_empty()
+        || chart.concat.as_ref().is_some_and(|(_, children)| {
+            children.first().and_then(|c| c.title.as_deref()).is_some_and(|t| !t.trim().is_empty())
+        });
+    let (scene, kind) = layout::draw(&chart, target_width, m).map_err(not_drawn)?;
+    Ok(Diagram { kind, scene, titled, is_chart: true })
 }
 
 /// Why a spec isn't drawn, as a sentence. Errors are either sentences

@@ -13,22 +13,32 @@ use super::encode::{self, Encoded};
 use super::format;
 use super::marks;
 use super::scale::{self, Band, Continuous, Kind};
-use super::spec::{Ch, Chart, Def, Layer, MarkKind, Orient, Size, Sort, Stack, Ty};
-use crate::diagram::{look, token};
+use super::spec::{
+    Ch, Chart, ConcatDir, Def, Layer, MarkKind, Metric, Orient, Size, Sort, Stack, Ty,
+};
+use crate::diagram::{faded, look, token};
 
 /// Records drawn across all layers, at most.
 pub const MAX_RECORDS: usize = 20_000;
 /// Categories on one axis or in one legend, at most.
 const MAX_CATEGORIES: usize = 500;
 
-pub const SURFACE: &str = "code-bg";
+pub const SURFACE: &str = look::CARD_BG;
 pub const TICK_SIZE: f32 = look::SMALL_SIZE;
-const TITLE_SIZE: f32 = 14.;
-const SUBTITLE_SIZE: f32 = 12.;
-const PAD: f32 = 10.;
-const GRID: &str = "border";
-const BASELINE: &str = "border-strong";
+const TITLE_SIZE: f32 = 16.;
+const SUBTITLE_SIZE: f32 = 12.5;
+const PANEL_TITLE_SIZE: f32 = 13.;
+const PAD: f32 = 8.;
 const LABEL: &str = "text-muted";
+const AXIS_TITLE: &str = "text-muted";
+
+fn grid_color() -> Color {
+    faded("text", 0.065)
+}
+
+fn baseline_color() -> Color {
+    faded("text", 0.14)
+}
 
 /// The theme's categorical colors, in the order that keeps neighbours
 /// apart for colour-blind readers in Dark and Light (checked with the
@@ -169,6 +179,161 @@ impl Prepared<'_> {
     }
 }
 
+/// Marker shapes for `point` / `line` with `shape` encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointShape {
+    Circle,
+    Diamond,
+    Square,
+    TriangleUp,
+    TriangleDown,
+    Cross,
+}
+
+impl PointShape {
+    pub fn parse(name: &str) -> Option<PointShape> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "circle" => PointShape::Circle,
+            "diamond" => PointShape::Diamond,
+            "square" => PointShape::Square,
+            "triangle" | "triangle-up" => PointShape::TriangleUp,
+            "triangle-down" => PointShape::TriangleDown,
+            "cross" => PointShape::Cross,
+            _ => return None,
+        })
+    }
+}
+
+/// Whether a line stroke is solid or dashed `(dash, gap)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StrokeDash {
+    Solid,
+    Dashed(f32, f32),
+}
+
+impl StrokeDash {
+    pub fn pattern(self) -> Option<(f32, f32)> {
+        match self {
+            StrokeDash::Solid => None,
+            StrokeDash::Dashed(d, g) => Some((d, g)),
+        }
+    }
+}
+
+/// Stroke dash patterns for categorical `strokeDash` encodings.
+#[derive(Clone, Debug, Default)]
+pub enum DashScale {
+    #[default]
+    None,
+    Categorical {
+        domain: Vec<Datum>,
+        dashes: Vec<StrokeDash>,
+    },
+}
+
+impl DashScale {
+    pub fn of(&self, d: &Datum) -> Option<StrokeDash> {
+        match self {
+            DashScale::None => None,
+            DashScale::Categorical { domain, dashes } => {
+                let ix = domain.iter().position(|v| v == d)?;
+                dashes.get(ix).copied()
+            }
+        }
+    }
+}
+
+/// Stroke widths for categorical or continuous `strokeWidth` encodings.
+#[derive(Clone, Debug, Default)]
+pub enum WidthScale {
+    #[default]
+    None,
+    Categorical {
+        domain: Vec<Datum>,
+        widths: Vec<f32>,
+    },
+    Continuous {
+        lo: f64,
+        hi: f64,
+        range: (f32, f32),
+    },
+}
+
+impl WidthScale {
+    pub fn of(&self, d: &Datum) -> Option<f32> {
+        match self {
+            WidthScale::None => None,
+            WidthScale::Categorical { domain, widths } => {
+                let ix = domain.iter().position(|v| v == d)?;
+                widths.get(ix).copied()
+            }
+            WidthScale::Continuous { lo, hi, range } => {
+                let n = d.num()?;
+                let t = if hi > lo { ((n - lo) / (hi - lo)).clamp(0., 1.) as f32 } else { 1. };
+                let t = if t.is_finite() { t } else { 0.5 };
+                Some(range.0 + (range.1 - range.0) * t)
+            }
+        }
+    }
+}
+
+/// Opacities for categorical or continuous `opacity` encodings.
+#[derive(Clone, Debug, Default)]
+pub enum OpacityScale {
+    #[default]
+    None,
+    Categorical {
+        domain: Vec<Datum>,
+        opacities: Vec<f32>,
+    },
+    Continuous {
+        lo: f64,
+        hi: f64,
+        range: (f32, f32),
+    },
+}
+
+impl OpacityScale {
+    pub fn of(&self, d: &Datum) -> Option<f32> {
+        match self {
+            OpacityScale::None => None,
+            OpacityScale::Categorical { domain, opacities } => {
+                let ix = domain.iter().position(|v| v == d)?;
+                opacities.get(ix).copied()
+            }
+            OpacityScale::Continuous { lo, hi, range } => {
+                let n = d.num()?;
+                let t = if hi > lo { ((n - lo) / (hi - lo)).clamp(0., 1.) as f32 } else { 1. };
+                let t = if t.is_finite() { t } else { 0.5 };
+                Some((range.0 + (range.1 - range.0) * t).clamp(0., 1.))
+            }
+        }
+    }
+}
+
+/// Point shapes for categorical `shape` encodings.
+#[derive(Clone, Debug, Default)]
+pub enum ShapeScale {
+    #[default]
+    None,
+    Categorical {
+        domain: Vec<Datum>,
+        shapes: Vec<PointShape>,
+    },
+}
+
+impl ShapeScale {
+    pub fn of(&self, d: &Datum) -> Option<PointShape> {
+        match self {
+            ShapeScale::None => None,
+            ShapeScale::Categorical { domain, shapes } => {
+                let ix = domain.iter().position(|v| v == d)?;
+                shapes.get(ix).copied()
+            }
+        }
+    }
+}
+
 /// Everything the marks need to place themselves.
 pub struct Frame {
     pub plot: Rect,
@@ -177,8 +342,14 @@ pub struct Frame {
     pub x_offset: Vec<Datum>,
     pub y_offset: Vec<Datum>,
     pub color: ColorScale,
+    pub dash: DashScale,
+    pub stroke_width: WidthScale,
+    pub opacity: OpacityScale,
+    pub shape: ShapeScale,
     /// Value to area (px²), for points.
     pub size: Option<(f64, f64)>,
+    /// Maximum bar thickness for this chart (tighter on dense horizontal bars).
+    pub bar_max: f32,
 }
 
 /// Shapes in drawing order, and hotspots (drawn on top by the host).
@@ -240,14 +411,12 @@ pub fn finite(shape: &VectorShape) -> bool {
     }
 }
 
-/// The chart drawn, and what kind it is (for its header).
-pub fn draw(chart: &Chart, m: &mut dyn super::Measure) -> Result<(VectorScene, String), String> {
-    let mut layers: Vec<Prepared> = Vec::with_capacity(chart.layers.len());
-    let mut total = 0;
+fn prepare_layers<'a>(chart: &'a Chart, budget: &mut usize) -> Result<Vec<Prepared<'a>>, String> {
+    let mut layers: Vec<Prepared<'a>> = Vec::with_capacity(chart.layers.len());
     for layer in &chart.layers {
         let enc = encode::encode(layer);
-        total += enc.recs.len();
-        if total > MAX_RECORDS {
+        *budget += enc.recs.len();
+        if *budget > MAX_RECORDS {
             return Err(format!(
                 "The chart makes more than {MAX_RECORDS} marks, too many to draw."
             ));
@@ -260,15 +429,37 @@ pub fn draw(chart: &Chart, m: &mut dyn super::Measure) -> Result<(VectorScene, S
             normalized: false,
         });
     }
+    Ok(layers)
+}
+
+/// The chart drawn, and what kind it is (for its header).
+pub fn draw(
+    chart: &Chart,
+    target_width: Option<f32>,
+    m: &mut dyn super::Measure,
+) -> Result<(VectorScene, String), String> {
+    let mut budget = 0;
+    if let Some((dir, children)) = &chart.concat {
+        let kind = if !chart.metrics.is_empty() {
+            "dashboard".into()
+        } else {
+            match dir {
+                ConcatDir::Vertical => "stacked charts".into(),
+                ConcatDir::Horizontal => "charts".into(),
+            }
+        };
+        let scene = draw_concat(*dir, children, chart, target_width, &mut budget, m)?;
+        return Ok((scene, kind));
+    }
+    let mut layers = prepare_layers(chart, &mut budget)?;
     let polar = layers
         .iter()
         .any(|p| p.layer.mark.kind == MarkKind::Arc || p.layer.enc.data(Ch::Theta).is_some());
     let kind = kind_of(&layers, polar);
-    let header = Header::new(chart, m);
     let scene = if polar {
-        draw_polar(&mut layers, header, chart, m)?
+        draw_polar(&mut layers, chart, target_width, m)?
     } else {
-        draw_xy(&mut layers, header, chart, m)?
+        draw_xy(layers, chart, target_width, m)?
     };
     Ok((scene, kind))
 }
@@ -308,36 +499,98 @@ fn kind_of(layers: &[Prepared], polar: bool) -> String {
     .into()
 }
 
-// ---- The title -------------------------------------------------------------------------
+// ---- The title and KPI metrics strip ---------------------------------------------------
 
 struct Header {
     title: Option<(String, f32, f32)>,
     subtitle: Option<(String, f32, f32)>,
+    title_size: f32,
+    title_weight: Weight,
 }
 
 impl Header {
-    fn new(chart: &Chart, m: &mut dyn super::Measure) -> Header {
-        let clip = |s: &str| -> String { s.chars().take(300).collect() };
-        let title = chart.title.as_deref().map(clip).filter(|t| !t.trim().is_empty());
-        let subtitle = chart.subtitle.as_deref().map(clip).filter(|t| !t.trim().is_empty());
+    fn new(
+        title: Option<&str>,
+        subtitle: Option<&str>,
+        max_w: f32,
+        title_size: f32,
+        title_weight: Weight,
+        m: &mut dyn super::Measure,
+    ) -> Header {
+        let clip_str = |s: &str| -> String { s.chars().take(400).collect() };
+        let mut title = title.map(clip_str).filter(|t| !t.trim().is_empty());
+        let mut subtitle = subtitle.map(clip_str).filter(|t| !t.trim().is_empty());
+        let max_w = max_w.max(200.);
         let mut texts = Vec::new();
         if let Some(t) = &title {
-            texts.push(TextMeasure::new(t.clone(), TITLE_SIZE).weight(Weight::Semibold));
+            texts.push(TextMeasure::new(t.clone(), title_size).weight(title_weight));
         }
         if let Some(t) = &subtitle {
             texts.push(TextMeasure::new(t.clone(), SUBTITLE_SIZE));
         }
         let sizes = if texts.is_empty() { Vec::new() } else { m.measure(&texts) };
         let mut sizes = sizes.into_iter();
-        let title = title.map(|t| {
-            let (w, h) = sizes.next().unwrap_or((0., 0.));
-            (t, w, h)
-        });
-        let subtitle = subtitle.map(|t| {
-            let (w, h) = sizes.next().unwrap_or((0., 0.));
-            (t, w, h)
-        });
-        Header { title, subtitle }
+        let mut t_size = title.as_ref().map(|_| sizes.next().unwrap_or((0., 0.)));
+        let mut s_size = subtitle.as_ref().map(|_| sizes.next().unwrap_or((0., 0.)));
+
+        // Wrap long titles/subtitles to `max_w` so prose subtitles never blow out chart width.
+        let mut remeasure = Vec::new();
+        let mut re_title = false;
+        let mut re_sub = false;
+        if let (Some(t), Some((w, _))) = (&mut title, t_size)
+            && w > max_w
+        {
+            let wrapped = wrap(t, w, max_w, 3);
+            if wrapped != *t {
+                *t = wrapped;
+                remeasure.push(TextMeasure::new(t.clone(), title_size).weight(title_weight));
+                re_title = true;
+            }
+        }
+        if let (Some(s), Some((w, _))) = (&mut subtitle, s_size)
+            && w > max_w
+        {
+            let wrapped = wrap(s, w, max_w, 4);
+            if wrapped != *s {
+                *s = wrapped;
+                remeasure.push(TextMeasure::new(s.clone(), SUBTITLE_SIZE));
+                re_sub = true;
+            }
+        }
+        if !remeasure.is_empty() {
+            let mut next = m.measure(&remeasure).into_iter();
+            if re_title {
+                t_size = Some(next.next().unwrap_or((0., 0.)));
+            }
+            if re_sub {
+                s_size = Some(next.next().unwrap_or((0., 0.)));
+            }
+        }
+        let title = title.zip(t_size).map(|(t, (w, h))| (t, w, h));
+        let subtitle = subtitle.zip(s_size).map(|(t, (w, h))| (t, w, h));
+        Header { title, subtitle, title_size, title_weight }
+    }
+
+    fn main(chart: &Chart, max_w: f32, m: &mut dyn super::Measure) -> Header {
+        Header::new(
+            chart.title.as_deref(),
+            chart.subtitle.as_deref(),
+            max_w,
+            TITLE_SIZE,
+            Weight::Semibold,
+            m,
+        )
+    }
+
+    fn panel(chart: &Chart, max_w: f32, m: &mut dyn super::Measure) -> Header {
+        Header::new(
+            chart.title.as_deref(),
+            chart.subtitle.as_deref(),
+            max_w,
+            PANEL_TITLE_SIZE,
+            Weight::Medium,
+            m,
+        )
     }
 
     fn width(&self) -> f32 {
@@ -346,23 +599,132 @@ impl Header {
     }
 
     fn height(&self) -> f32 {
-        let h = |t: &Option<(String, f32, f32)>| t.as_ref().map_or(0., |t| t.2);
-        let both = h(&self.title) + h(&self.subtitle);
-        if both > 0. { both + 2. } else { 0. }
+        match (&self.title, &self.subtitle) {
+            (Some((_, _, th)), Some((_, _, sh))) => th + 4. + sh,
+            (Some((_, _, th)), None) => *th,
+            (None, Some((_, _, sh))) => *sh,
+            (None, None) => 0.,
+        }
     }
 
     fn draw(&self, out: &mut Out, x: f32, y: f32) {
         let mut y = y;
         if let Some((t, _, h)) = &self.title {
             out.push(
-                VectorText::new(x, y + h / 2., t.clone(), TITLE_SIZE)
-                    .weight(Weight::Semibold)
+                VectorText::new(x, y + h / 2., t.clone(), self.title_size)
+                    .weight(self.title_weight)
                     .color(token(look::TEXT)),
             );
-            y += h + 2.;
+            y += h + 4.;
         }
         if let Some((t, _, h)) = &self.subtitle {
             out.push(VectorText::new(x, y + h / 2., t.clone(), SUBTITLE_SIZE).color(token(LABEL)));
+        }
+    }
+}
+
+struct MetricCard {
+    rect: Rect,
+    label: String,
+    value: String,
+    detail: Option<String>,
+}
+
+/// Optional top-of-chart KPI summary cards.
+struct MetricsStrip {
+    cards: Vec<MetricCard>,
+    height: f32,
+}
+
+impl MetricsStrip {
+    const GAP: f32 = 10.;
+    const PAD_X: f32 = 14.;
+    const PAD_Y: f32 = 11.;
+    const LABEL_SZ: f32 = 11.5;
+    const VALUE_SZ: f32 = 21.;
+    const DETAIL_SZ: f32 = 11.5;
+
+    fn new(metrics: &[Metric], width: f32, m: &mut dyn super::Measure) -> Option<MetricsStrip> {
+        if metrics.is_empty() {
+            return None;
+        }
+        let max_cols = ((width + Self::GAP) / (132. + Self::GAP)).floor().clamp(1., 4.) as usize;
+        let cols = metrics.len().min(max_cols).max(1);
+        let any_detail = metrics.iter().any(|k| k.detail.is_some());
+        let label_h = Self::LABEL_SZ * 1.25;
+        let value_h = Self::VALUE_SZ * 1.2;
+        let detail_h = if any_detail { Self::DETAIL_SZ * 1.25 } else { 0. };
+        let card_h =
+            Self::PAD_Y * 2. + label_h + 3. + value_h + if any_detail { 3. + detail_h } else { 0. };
+
+        let cap = |s: &str| -> String { s.chars().take(200).collect() };
+        let capped: Vec<(String, String, Option<String>)> = metrics
+            .iter()
+            .map(|k| (cap(&k.label), cap(&k.value), k.detail.as_deref().map(cap)))
+            .collect();
+        let mut to_measure = Vec::with_capacity(capped.len() * 3);
+        for (label, value, detail) in &capped {
+            to_measure.push(TextMeasure::new(label.clone(), Self::LABEL_SZ));
+            to_measure
+                .push(TextMeasure::new(value.clone(), Self::VALUE_SZ).weight(Weight::Semibold));
+            to_measure.push(TextMeasure::new(detail.clone().unwrap_or_default(), Self::DETAIL_SZ));
+        }
+        let sizes = m.measure(&to_measure);
+        let mut cards = Vec::with_capacity(capped.len());
+        let rows = capped.len().div_ceil(cols);
+        for (i, (label, value, detail)) in capped.iter().enumerate() {
+            let row = i / cols;
+            let col = i % cols;
+            let row_count = if row + 1 == rows { capped.len() - row * cols } else { cols };
+            let cw = ((width - Self::GAP * (row_count - 1) as f32) / row_count as f32).max(110.);
+            let iw = (cw - Self::PAD_X * 2.).max(40.);
+            let x = col as f32 * (cw + Self::GAP);
+            let y = row as f32 * (card_h + Self::GAP);
+            let lw = sizes.get(i * 3).map_or(0., |s| s.0);
+            let vw = sizes.get(i * 3 + 1).map_or(0., |s| s.0);
+            let dw = sizes.get(i * 3 + 2).map_or(0., |s| s.0);
+            cards.push(MetricCard {
+                rect: Rect { x, y, w: cw, h: card_h },
+                label: clip(label, lw, iw),
+                value: clip(value, vw, iw),
+                detail: detail.as_deref().map(|d| clip(d, dw, iw)),
+            });
+        }
+        let height = rows as f32 * card_h + (rows.saturating_sub(1)) as f32 * Self::GAP;
+        Some(MetricsStrip { cards, height })
+    }
+
+    fn draw(&self, out: &mut Out, x0: f32, y0: f32) {
+        let label_h = Self::LABEL_SZ * 1.25;
+        let value_h = Self::VALUE_SZ * 1.2;
+        let detail_h = Self::DETAIL_SZ * 1.25;
+        for card in &self.cards {
+            let r = card.rect;
+            let x = x0 + r.x;
+            let y = y0 + r.y;
+            out.push(
+                VectorRect::new(x, y, r.w, r.h)
+                    .radius(10.)
+                    .fill(faded("text", 0.03))
+                    .stroke(token("border"), 1.),
+            );
+            let tx = x + Self::PAD_X;
+            let ly = y + Self::PAD_Y + label_h / 2.;
+            out.push(
+                VectorText::new(tx, ly, card.label.clone(), Self::LABEL_SZ).color(token(LABEL)),
+            );
+            let vy = y + Self::PAD_Y + label_h + 3. + value_h / 2.;
+            out.push(
+                VectorText::new(tx, vy, card.value.clone(), Self::VALUE_SZ)
+                    .weight(Weight::Semibold)
+                    .color(token(look::TEXT)),
+            );
+            if let Some(d) = &card.detail {
+                let dy = y + Self::PAD_Y + label_h + 3. + value_h + 3. + detail_h / 2.;
+                out.push(
+                    VectorText::new(tx, dy, d.clone(), Self::DETAIL_SZ).color(token(AXIS_TITLE)),
+                );
+            }
         }
     }
 }
@@ -741,6 +1103,154 @@ fn color_scale<'a>(layers: &'a [Prepared]) -> (ColorScale, Option<&'a Def>) {
     (ColorScale::Sequential { lo, hi, ends }, Some(def))
 }
 
+const DEFAULT_DASHES: [StrokeDash; 5] = [
+    StrokeDash::Solid,
+    StrokeDash::Dashed(5., 4.),
+    StrokeDash::Dashed(2., 3.),
+    StrokeDash::Dashed(9., 4.),
+    StrokeDash::Dashed(6., 3.),
+];
+const DEFAULT_WIDTHS: [f32; 4] = [1.5, 2.25, 3., 1.];
+const DEFAULT_OPACITIES: [f32; 4] = [1., 0.55, 0.35, 0.75];
+const DEFAULT_SHAPES: [PointShape; 6] = [
+    PointShape::Circle,
+    PointShape::Diamond,
+    PointShape::Square,
+    PointShape::TriangleUp,
+    PointShape::TriangleDown,
+    PointShape::Cross,
+];
+
+fn dash_scale<'a>(layers: &'a [Prepared]) -> (DashScale, Option<&'a Def>) {
+    let Some(def) = first_def(layers, Ch::StrokeDash).filter(|d| d.is_data()) else {
+        return (DashScale::None, None);
+    };
+    let domain = discrete_domain(layers, Ch::StrokeDash, def);
+    let given: Vec<StrokeDash> = def
+        .scale
+        .range
+        .as_ref()
+        .map(|r| {
+            r.iter()
+                .map(|v| match super::spec::dash_of(Some(v)) {
+                    Some((d, g)) => StrokeDash::Dashed(d, g),
+                    None => StrokeDash::Solid,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let dashes = if given.is_empty() {
+        (0..domain.len()).map(|i| DEFAULT_DASHES[i % DEFAULT_DASHES.len()]).collect()
+    } else {
+        (0..domain.len()).map(|i| given[i % given.len()]).collect()
+    };
+    (DashScale::Categorical { domain, dashes }, Some(def))
+}
+
+fn num_extent(layers: &[Prepared], ch: Ch, def: &Def) -> (f64, f64) {
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in layers {
+        for r in &p.enc.recs {
+            if let Some(n) = r.num(ch) {
+                lo = lo.min(n);
+                hi = hi.max(n);
+            }
+        }
+    }
+    if let Some([a, b]) = def.scale.domain.as_deref() {
+        lo = a.num().unwrap_or(lo);
+        hi = b.num().unwrap_or(hi);
+    }
+    if !lo.is_finite() { (0., 1.) } else { (lo, hi) }
+}
+
+fn width_scale(layers: &[Prepared]) -> WidthScale {
+    let Some(def) = first_def(layers, Ch::StrokeWidth).filter(|d| d.is_data()) else {
+        return WidthScale::None;
+    };
+    let nums: Vec<f32> = def
+        .scale
+        .range
+        .as_ref()
+        .map(|r| {
+            r.iter()
+                .filter_map(|v| v.as_f64())
+                .filter(|n| n.is_finite())
+                .map(|n| (n as f32).clamp(0.25, 16.))
+                .collect()
+        })
+        .unwrap_or_default();
+    if is_discrete(def) {
+        let domain = discrete_domain(layers, Ch::StrokeWidth, def);
+        let widths = if nums.is_empty() {
+            (0..domain.len()).map(|i| DEFAULT_WIDTHS[i % DEFAULT_WIDTHS.len()]).collect()
+        } else {
+            (0..domain.len()).map(|i| nums[i % nums.len()]).collect()
+        };
+        WidthScale::Categorical { domain, widths }
+    } else {
+        let (lo, hi) = num_extent(layers, Ch::StrokeWidth, def);
+        let range = match (nums.first().copied(), nums.last().copied()) {
+            (Some(a), Some(b)) if nums.len() >= 2 => (a, b),
+            _ => (1., 3.5),
+        };
+        WidthScale::Continuous { lo, hi, range }
+    }
+}
+
+fn opacity_scale(layers: &[Prepared]) -> OpacityScale {
+    let Some(def) = first_def(layers, Ch::Opacity).filter(|d| d.is_data()) else {
+        return OpacityScale::None;
+    };
+    let nums: Vec<f32> = def
+        .scale
+        .range
+        .as_ref()
+        .map(|r| {
+            r.iter()
+                .filter_map(|v| v.as_f64())
+                .filter(|n| n.is_finite())
+                .map(|n| (n as f32).clamp(0., 1.))
+                .collect()
+        })
+        .unwrap_or_default();
+    if is_discrete(def) {
+        let domain = discrete_domain(layers, Ch::Opacity, def);
+        let opacities = if nums.is_empty() {
+            (0..domain.len()).map(|i| DEFAULT_OPACITIES[i % DEFAULT_OPACITIES.len()]).collect()
+        } else {
+            (0..domain.len()).map(|i| nums[i % nums.len()]).collect()
+        };
+        OpacityScale::Categorical { domain, opacities }
+    } else {
+        let (lo, hi) = num_extent(layers, Ch::Opacity, def);
+        let range = match (nums.first().copied(), nums.last().copied()) {
+            (Some(a), Some(b)) if nums.len() >= 2 => (a, b),
+            _ => (0.25, 1.),
+        };
+        OpacityScale::Continuous { lo, hi, range }
+    }
+}
+
+fn shape_scale<'a>(layers: &'a [Prepared]) -> (ShapeScale, Option<&'a Def>) {
+    let Some(def) = first_def(layers, Ch::Shape).filter(|d| d.is_data()) else {
+        return (ShapeScale::None, None);
+    };
+    let domain = discrete_domain(layers, Ch::Shape, def);
+    let given: Vec<PointShape> = def
+        .scale
+        .range
+        .as_ref()
+        .map(|r| r.iter().filter_map(|v| v.as_str()).filter_map(PointShape::parse).collect())
+        .unwrap_or_default();
+    let shapes = if given.is_empty() {
+        (0..domain.len()).map(|i| DEFAULT_SHAPES[i % DEFAULT_SHAPES.len()]).collect()
+    } else {
+        (0..domain.len()).map(|i| given[i % given.len()]).collect()
+    };
+    (ShapeScale::Categorical { domain, shapes }, Some(def))
+}
+
 // ---- Labels ----------------------------------------------------------------------------
 
 /// `text` cut to about `max` px wide (it measures `width`), with an
@@ -872,276 +1382,637 @@ fn measure_all(m: &mut dyn super::Measure, texts: &[String], size: f32) -> Vec<f
 // ---- Cartesian charts ------------------------------------------------------------------
 
 /// Default plot sizes: about a message's width.
-const PLOT_W: f32 = 560.;
+const PLOT_W: f32 = 580.;
 const PLOT_H: f32 = 260.;
 /// The widest the plot grows to fit its categories.
 const MAX_PLOT: f32 = 2400.;
 
-fn draw_xy(
-    layers: &mut [Prepared],
+struct XyPanel<'a> {
+    layers: Vec<Prepared<'a>>,
     header: Header,
-    chart: &Chart,
-    m: &mut dyn super::Measure,
-) -> Result<VectorScene, String> {
-    for p in layers.iter_mut() {
-        p.orient = orient_of(p.layer);
-        if p.layer.mark.kind == MarkKind::Area
-            && p.orient == Orient::Horizontal
-            && p.layer.enc.get(Ch::Y).is_some()
-        {
-            return Err("sideways areas (`area` along x)".into());
-        }
-    }
-    let (color, color_def) = color_scale(layers);
-    let color_def = color_def.cloned();
-    let color_domain: Vec<Datum> = match &color {
-        ColorScale::Categorical { domain, .. } => domain.clone(),
-        _ => Vec::new(),
-    };
-    for p in layers.iter_mut() {
-        stack_layer(p, &color_domain);
-    }
-    let layers: &[Prepared] = layers;
-    let x_def = first_def(layers, Ch::X).cloned();
-    let y_def = first_def(layers, Ch::Y).cloned();
-    let offsets =
-        |ch| first_def(layers, ch).map(|d| discrete_domain(layers, ch, d)).unwrap_or_default();
-    let (x_offset, y_offset) = (offsets(Ch::XOffset), offsets(Ch::YOffset));
-    let x_domain =
-        x_def.as_ref().filter(|d| is_discrete(d)).map(|d| discrete_domain(layers, Ch::X, d));
-    let y_domain =
-        y_def.as_ref().filter(|d| is_discrete(d)).map(|d| discrete_domain(layers, Ch::Y, d));
-    let normalized = layers.iter().any(|p| p.normalized);
-    let has_bars = layers.iter().any(|p| matches!(p.layer.mark.kind, MarkKind::Bar));
-    let heat = layers.iter().all(|p| matches!(p.layer.mark.kind, MarkKind::Rect | MarkKind::Text));
+    color: ColorScale,
+    color_def: Option<Def>,
+    dash: DashScale,
+    dash_def: Option<Def>,
+    stroke_width: WidthScale,
+    opacity: OpacityScale,
+    shape: ShapeScale,
+    shape_def: Option<Def>,
+    x_def: Option<Def>,
+    y_def: Option<Def>,
+    x_offset: Vec<Datum>,
+    y_offset: Vec<Datum>,
+    x_domain: Option<Vec<Datum>>,
+    y_domain: Option<Vec<Datum>>,
+    normalized: bool,
+    has_lines: bool,
+    heat: bool,
+    bar_max: f32,
+    plot_w: f32,
+    plot_h: f32,
+    y: Pos,
+    y_labels: Labels,
+    x_axis: bool,
+    y_axis: bool,
+    x_title: Option<String>,
+    y_title: Option<String>,
+    left: f32,
+    right_overhang: f32,
+    legend: Option<Legend>,
+}
 
-    // Plot size: the spec's, or room for each category.
-    let bar_step = |offsets: usize| {
-        if heat {
-            30.
-        } else if offsets > 1 {
-            offsets as f32 * (marks::BAR_MAX + 2.) + 14.
+impl<'a> XyPanel<'a> {
+    fn prepare(
+        mut layers: Vec<Prepared<'a>>,
+        chart: &Chart,
+        avail_w: Option<f32>,
+        default_h: f32,
+        is_subplot: bool,
+        m: &mut dyn super::Measure,
+    ) -> Result<XyPanel<'a>, String> {
+        for p in layers.iter_mut() {
+            p.orient = orient_of(p.layer);
+            if p.layer.mark.kind == MarkKind::Area
+                && p.orient == Orient::Horizontal
+                && p.layer.enc.get(Ch::Y).is_some()
+            {
+                return Err("sideways areas (`area` along x)".into());
+            }
+        }
+        let (color, color_def) = color_scale(&layers);
+        let color_def = color_def.cloned();
+        let (dash, dash_def) = dash_scale(&layers);
+        let dash_def = dash_def.cloned();
+        let stroke_width = width_scale(&layers);
+        let opacity = opacity_scale(&layers);
+        let (shape, shape_def) = shape_scale(&layers);
+        let shape_def = shape_def.cloned();
+        let color_domain: Vec<Datum> = match &color {
+            ColorScale::Categorical { domain, .. } => domain.clone(),
+            _ => Vec::new(),
+        };
+        for p in layers.iter_mut() {
+            stack_layer(p, &color_domain);
+        }
+
+        let x_def = first_def(&layers, Ch::X).cloned();
+        let y_def = first_def(&layers, Ch::Y).cloned();
+        let offsets = |ch| {
+            first_def(&layers, ch).map(|d| discrete_domain(&layers, ch, d)).unwrap_or_default()
+        };
+        let (x_offset, y_offset) = (offsets(Ch::XOffset), offsets(Ch::YOffset));
+        let x_domain =
+            x_def.as_ref().filter(|d| is_discrete(d)).map(|d| discrete_domain(&layers, Ch::X, d));
+        let y_domain =
+            y_def.as_ref().filter(|d| is_discrete(d)).map(|d| discrete_domain(&layers, Ch::Y, d));
+        let normalized = layers.iter().any(|p| p.normalized);
+        let has_bars = layers.iter().any(|p| matches!(p.layer.mark.kind, MarkKind::Bar));
+        let has_lines =
+            layers.iter().any(|p| matches!(p.layer.mark.kind, MarkKind::Line | MarkKind::Area));
+        let heat =
+            layers.iter().all(|p| matches!(p.layer.mark.kind, MarkKind::Rect | MarkKind::Text));
+
+        // Compact horizontal bar density when there are many rows (like 20–30 release bars).
+        let (y_step, bar_max) = if heat {
+            (28., marks::BAR_MAX)
+        } else if y_offset.len() > 1 {
+            (y_offset.len() as f32 * (marks::BAR_MAX + 2.) + 14., marks::BAR_MAX)
+        } else if has_bars && let Some(d) = &y_domain {
+            if d.len() > 16 {
+                (19., 12.)
+            } else if d.len() > 8 {
+                (24., 15.)
+            } else {
+                (30., 20.)
+            }
         } else if has_bars {
-            40.
+            (32., marks::BAR_MAX)
+        } else {
+            (26., marks::BAR_MAX)
+        };
+        let plot_h = match (chart.height, &y_domain) {
+            (Size::Px(h), _) => h,
+            (Size::Step(s), Some(d)) => (s * d.len().max(1) as f32).min(MAX_PLOT),
+            (_, Some(d)) => (d.len() as f32 * y_step).clamp(60., MAX_PLOT),
+            _ if y_def.is_none() => 60.,
+            _ => default_h,
+        };
+
+        // Build Y scale & labels first so we know the exact left margin before picking plot_w.
+        let padding = if heat { (0.06, 0.03) } else { (0.22, 0.12) };
+        let y_count = ((plot_h / 44.).round() as usize).clamp(2, 10);
+        let y = build_pos(&layers, &y_def, &y_domain, Ch::Y, plot_h, y_count, padding);
+        let show = |def: &Option<Def>| {
+            def.as_ref()
+                .is_some_and(|d| !d.axis.off && d.is_data() || d.datum.is_some() && !d.axis.off)
+        };
+        let x_axis = show(&x_def) && x_def.as_ref().is_some_and(|d| d.is_data());
+        let y_axis = show(&y_def) && y_def.as_ref().is_some_and(|d| d.is_data());
+        let y_labels = if y_axis && y_def.as_ref().is_some_and(|d| d.axis.labels) {
+            axis_labels(&y, y_def.as_ref(), y_count, plot_h, false, normalized, m)
+        } else {
+            Labels::none()
+        };
+
+        let left_base = PAD + if y_labels.items.is_empty() { 0. } else { y_labels.width + 10. };
+        let x_bar_step = if heat {
+            30.
+        } else if x_offset.len() > 1 {
+            x_offset.len() as f32 * (marks::BAR_MAX + 2.) + 14.
+        } else if has_bars {
+            38.
         } else {
             28.
-        }
-    };
-    let plot_w = match (chart.width, &x_domain) {
-        (Size::Px(w), _) => w,
-        (Size::Step(s), Some(d)) => (s * d.len().max(1) as f32).min(MAX_PLOT),
-        (_, Some(d)) => (d.len() as f32 * bar_step(x_offset.len())).clamp(PLOT_W, MAX_PLOT),
-        _ => PLOT_W,
-    };
-    let plot_h = match (chart.height, &y_domain) {
-        (Size::Px(h), _) => h,
-        (Size::Step(s), Some(d)) => (s * d.len().max(1) as f32).min(MAX_PLOT),
-        (_, Some(d)) => (d.len() as f32 * bar_step(y_offset.len()).min(34.)).clamp(60., MAX_PLOT),
-        _ if y_def.is_none() => 60.,
-        _ => PLOT_H,
-    };
+        };
+        let default_plot_w =
+            avail_w.map(|tw| (tw - left_base - PAD - 8.).clamp(200., MAX_PLOT)).unwrap_or(PLOT_W);
+        let plot_w = match (chart.width, &x_domain) {
+            (Size::Px(w), _) => w,
+            (Size::Step(s), Some(d)) => (s * d.len().max(1) as f32).min(MAX_PLOT),
+            (_, Some(d)) => (d.len() as f32 * x_bar_step).clamp(default_plot_w, MAX_PLOT),
+            _ => default_plot_w,
+        };
 
-    // Scales, with the plot at the origin for now.
-    let kind_of = |def: &Def| match def.scale.kind {
+        // Measure X ticks at `plot_w` to find any overhang on left/right ends.
+        let x_count = ((plot_w / 88.).round() as usize).clamp(2, 12);
+        let x_probe = build_pos(&layers, &x_def, &x_domain, Ch::X, plot_w, x_count, padding);
+        let x_labels = if x_axis && x_def.as_ref().is_some_and(|d| d.axis.labels) {
+            axis_labels(&x_probe, x_def.as_ref(), x_count, plot_w, true, normalized, m)
+        } else {
+            Labels::none()
+        };
+        let last_x = x_labels.items.last().map_or(0., |(pos, text)| {
+            let w = measure_all(m, std::slice::from_ref(text), TICK_SIZE)
+                .first()
+                .copied()
+                .unwrap_or(0.);
+            (pos + w / 2. - plot_w).max(0.)
+        });
+        let first_x = x_labels.items.first().map_or(0., |(pos, text)| {
+            let w = measure_all(m, std::slice::from_ref(text), TICK_SIZE)
+                .first()
+                .copied()
+                .unwrap_or(0.);
+            (w / 2. - pos - (left_base - PAD)).max(0.)
+        });
+        let left = left_base + first_x;
+        let right_overhang = PAD.max(last_x + 4.);
+        let content_w = (left + plot_w + right_overhang - 2. * PAD).max(200.);
+        let header = if is_subplot {
+            Header::panel(chart, content_w, m)
+        } else {
+            Header::main(chart, content_w, m)
+        };
+        let legend = Legend::build(
+            &layers,
+            color_def.as_ref(),
+            &color,
+            dash_def.as_ref(),
+            &dash,
+            shape_def.as_ref(),
+            &shape,
+            content_w,
+            m,
+        );
+        let title_of = |def: &Option<Def>, axis: bool| -> Option<String> {
+            let def = def.as_ref().filter(|_| axis)?;
+            let t = def.axis_title()?;
+            let t: String = t.chars().take(200).collect();
+            (!t.trim().is_empty()).then_some(t)
+        };
+        let x_title = title_of(&x_def, x_axis);
+        let y_title = title_of(&y_def, y_axis);
+
+        Ok(XyPanel {
+            layers,
+            header,
+            color,
+            color_def,
+            dash,
+            dash_def,
+            stroke_width,
+            opacity,
+            shape,
+            shape_def,
+            x_def,
+            y_def,
+            x_offset,
+            y_offset,
+            x_domain,
+            y_domain,
+            normalized,
+            has_lines,
+            heat,
+            bar_max,
+            plot_w,
+            plot_h,
+            y,
+            y_labels,
+            x_axis,
+            y_axis,
+            x_title,
+            y_title,
+            left,
+            right_overhang,
+            legend,
+        })
+    }
+
+    /// Paint this panel into `out` starting at `(origin_x, origin_y)`, placing
+    /// the plot at `(origin_x + plot_left, ..)` with width `plot_w`. Returns
+    /// the bottom y coordinate drawn.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal panel paint helper shared by single charts, vconcat, and hconcat"
+    )]
+    fn paint(
+        &self,
+        origin_x: f32,
+        origin_y: f32,
+        plot_left: f32,
+        plot_w: f32,
+        draw_header: bool,
+        draw_legend: bool,
+        out: &mut Out,
+        m: &mut dyn super::Measure,
+    ) -> f32 {
+        let line_h = TICK_SIZE * 1.25;
+        let mut y_cur = origin_y;
+        if draw_header && self.header.height() > 0. {
+            self.header.draw(out, origin_x, y_cur);
+            y_cur += self.header.height() + 10.;
+        }
+        if draw_legend && let Some(l) = &self.legend {
+            l.draw(out, origin_x, y_cur);
+            y_cur += l.height + 10.;
+        }
+        let y_title_y = y_cur;
+        if self.y_title.is_some() {
+            y_cur += line_h + 6.;
+        }
+        y_cur += if self.y_labels.items.is_empty() { 2. } else { line_h / 2. };
+
+        let plot = Rect { x: origin_x + plot_left, y: y_cur, w: plot_w, h: self.plot_h };
+        let padding = if self.heat { (0.06, 0.03) } else { (0.22, 0.12) };
+        let x_count = ((plot_w / 88.).round() as usize).clamp(2, 12);
+        let mut x =
+            build_pos(&self.layers, &self.x_def, &self.x_domain, Ch::X, plot_w, x_count, padding);
+        let mut x_labels = if self.x_axis && self.x_def.as_ref().is_some_and(|d| d.axis.labels) {
+            axis_labels(&x, self.x_def.as_ref(), x_count, plot_w, true, self.normalized, m)
+        } else {
+            Labels::none()
+        };
+        let mut y = self.y.clone();
+        let mut y_labels = Labels {
+            items: self.y_labels.items.clone(),
+            width: self.y_labels.width,
+            lines: self.y_labels.lines,
+        };
+        shift(&mut x, plot.x);
+        shift(&mut y, plot.y);
+        for item in &mut x_labels.items {
+            item.0 += plot.x;
+        }
+        for item in &mut y_labels.items {
+            item.0 += plot.y;
+        }
+
+        let size = first_def(&self.layers, Ch::Size)
+            .filter(|d| d.is_data() && !is_discrete(d))
+            .map(|_| {
+                let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                for p in &self.layers {
+                    for r in &p.enc.recs {
+                        if let Some(n) = r.num(Ch::Size) {
+                            lo = lo.min(n);
+                            hi = hi.max(n);
+                        }
+                    }
+                }
+                if lo.is_finite() { (lo.min(0.), hi) } else { (0., 1.) }
+            });
+        let frame = Frame {
+            plot,
+            x,
+            y,
+            x_offset: self.x_offset.clone(),
+            y_offset: self.y_offset.clone(),
+            color: self.color.clone(),
+            dash: self.dash.clone(),
+            stroke_width: self.stroke_width.clone(),
+            opacity: self.opacity.clone(),
+            shape: self.shape.clone(),
+            size,
+            bar_max: self.bar_max,
+        };
+
+        // Subtle gridlines: horizontal for continuous Y; vertical for horizontal
+        // bars and scatter plots (kept off on vertical line/area charts unless
+        // `axis.grid: true` asks for them).
+        let x_grid = self.x_def.as_ref().is_some_and(|d| {
+            let default_on = d.ty == Ty::Quantitative
+                && d.bin.is_none()
+                && (self.y_domain.is_some() || !self.has_lines);
+            d.axis.grid.unwrap_or(default_on) && self.x_axis
+        });
+        let y_grid = self
+            .y_def
+            .as_ref()
+            .is_some_and(|d| d.axis.grid.unwrap_or_else(|| !is_discrete(d)) && self.y_axis);
+        let grid = grid_color();
+        if let Pos::Cont(_) = frame.y
+            && y_grid
+        {
+            for (pos, _) in &y_labels.items {
+                if (pos - plot.bottom()).abs() > 0.5 {
+                    out.push(
+                        VectorPath::new((plot.x, *pos))
+                            .line_to((plot.right(), *pos))
+                            .stroke(grid.clone(), 1.),
+                    );
+                }
+            }
+        }
+        if let Pos::Cont(_) = frame.x
+            && x_grid
+        {
+            for (pos, _) in &x_labels.items {
+                out.push(
+                    VectorPath::new((*pos, plot.y))
+                        .line_to((*pos, plot.bottom()))
+                        .stroke(grid.clone(), 1.),
+                );
+            }
+        }
+        baselines(&frame, out, self.x_axis, self.y_axis);
+
+        for p in &self.layers {
+            marks::draw(p, &frame, out);
+        }
+
+        // Axis labels and quiet titles.
+        let label = |x: f32, y: f32, text: &str| {
+            VectorText::new(x, y, text.to_owned(), TICK_SIZE).color(token(LABEL))
+        };
+        for (pos, text) in &y_labels.items {
+            out.push(label(plot.x - 10., *pos, text).end());
+        }
+        let x_label_y = plot.bottom() + 7. + x_labels.lines as f32 * line_h / 2.;
+        for (pos, text) in &x_labels.items {
+            out.push(label(*pos, x_label_y, text).center());
+        }
+        let below =
+            if x_labels.items.is_empty() { 0. } else { 7. + x_labels.lines as f32 * line_h }
+                + if self.x_title.is_some() { 6. + line_h } else { 0. };
+        if let Some(t) = &self.y_title {
+            let x = if y_labels.items.is_empty() { plot.x } else { origin_x };
+            out.push(
+                VectorText::new(x, y_title_y + line_h / 2., t.clone(), TICK_SIZE)
+                    .color(token(AXIS_TITLE)),
+            );
+        }
+        if let Some(t) = &self.x_title {
+            let y = plot.bottom() + below - line_h / 2.;
+            // Right-aligned under the axis's right end, like editorial charts.
+            out.push(
+                VectorText::new(plot.right(), y, t.clone(), TICK_SIZE)
+                    .color(token(AXIS_TITLE))
+                    .end(),
+            );
+        }
+        plot.bottom() + below
+    }
+}
+
+fn build_pos(
+    layers: &[Prepared],
+    def: &Option<Def>,
+    domain: &Option<Vec<Datum>>,
+    ch: Ch,
+    len: f32,
+    count: usize,
+    padding: (f32, f32),
+) -> Pos {
+    let Some(def) = def else { return Pos::None };
+    let flip = def.scale.reverse;
+    if let Some(domain) = domain {
+        let mut b = Band::new(domain.clone(), (0., len), padding.0, padding.1);
+        if flip {
+            b.domain.reverse();
+        }
+        return Pos::Band(b);
+    }
+    let kind = match def.scale.kind {
         Some(k) => k,
         None if def.ty == Ty::Temporal || def.unit.is_some() => Kind::Time,
         None => Kind::Linear,
     };
-    let padding = if heat { (0.06, 0.03) } else { (0.2, 0.1) };
-    let x_count = ((plot_w / 90.).round() as usize).clamp(2, 12);
-    let y_count = ((plot_h / 50.).round() as usize).clamp(2, 10);
-    // Bars on a continuous axis without spans: room for half a bar at the ends.
-    let inset = |ch: Ch, len: f32| {
-        let bare = layers.iter().any(|p| {
-            p.layer.mark.kind == MarkKind::Bar
-                && p.dim() == ch
-                && p.layer.enc.get(if ch == Ch::X { Ch::X2 } else { Ch::Y2 }).is_none()
-                && p.layer.enc.get(ch).is_some_and(|d| d.bin.is_none() && d.unit.is_none())
-        });
-        if !bare {
-            return 0.;
-        }
+    let domain = continuous_domain(layers, ch, def, kind, count);
+    let bare = layers.iter().any(|p| {
+        p.layer.mark.kind == MarkKind::Bar
+            && p.dim() == ch
+            && p.layer.enc.get(if ch == Ch::X { Ch::X2 } else { Ch::Y2 }).is_none()
+            && p.layer.enc.get(ch).is_some_and(|d| d.bin.is_none() && d.unit.is_none())
+    });
+    let pad = if bare {
         let n = values_of(layers, ch).len().max(1) as f32;
         marks::BAR_MAX.min(len / n * 0.7) / 2. + 4.
-    };
-    let make =
-        |def: &Option<Def>, domain: &Option<Vec<Datum>>, ch: Ch, len: f32, count: usize| -> Pos {
-            let Some(def) = def else { return Pos::None };
-            let flip = def.scale.reverse;
-            if let Some(domain) = domain {
-                let mut b = Band::new(domain.clone(), (0., len), padding.0, padding.1);
-                if flip {
-                    b.domain.reverse();
-                }
-                return Pos::Band(b);
-            }
-            let kind = kind_of(def);
-            let domain = continuous_domain(layers, ch, def, kind, count);
-            let pad = inset(ch, len);
-            let range = if ch == Ch::X { (pad, len - pad) } else { (len - pad, pad) };
-            let range = if flip { (range.1, range.0) } else { range };
-            Pos::Cont(Continuous { kind, domain, range })
-        };
-    let mut x = make(&x_def, &x_domain, Ch::X, plot_w, x_count);
-    let mut y = make(&y_def, &y_domain, Ch::Y, plot_h, y_count);
-
-    // Axes: y labels on the left, x labels below.
-    let show = |def: &Option<Def>| {
-        def.as_ref().is_some_and(|d| !d.axis.off && d.is_data() || d.datum.is_some() && !d.axis.off)
-    };
-    let x_axis = show(&x_def) && x_def.as_ref().is_some_and(|d| d.is_data());
-    let y_axis = show(&y_def) && y_def.as_ref().is_some_and(|d| d.is_data());
-    let y_labels = if y_axis && y_def.as_ref().is_some_and(|d| d.axis.labels) {
-        axis_labels(&y, y_def.as_ref(), y_count, plot_h, false, normalized, m)
     } else {
-        Labels::none()
+        0.
     };
-    let x_labels = if x_axis && x_def.as_ref().is_some_and(|d| d.axis.labels) {
-        axis_labels(&x, x_def.as_ref(), x_count, plot_w, true, normalized, m)
-    } else {
-        Labels::none()
-    };
-    let title_of = |def: &Option<Def>, axis: bool| -> Option<String> {
-        let def = def.as_ref().filter(|_| axis)?;
-        let t = def.axis_title()?;
-        let t: String = t.chars().take(200).collect();
-        (!t.trim().is_empty()).then_some(t)
-    };
-    let x_title = title_of(&x_def, x_axis);
-    let y_title = title_of(&y_def, y_axis);
-    let titles = [x_title.clone().unwrap_or_default(), y_title.clone().unwrap_or_default()];
-    let title_w = measure_all(m, &titles, TICK_SIZE);
-    let line_h = TICK_SIZE * 1.25;
+    let range = if ch == Ch::X { (pad, len - pad) } else { (len - pad, pad) };
+    let range = if flip { (range.1, range.0) } else { range };
+    Pos::Cont(Continuous { kind, domain, range })
+}
 
-    let left = PAD + if y_labels.items.is_empty() { 0. } else { y_labels.width + 8. };
-    let last_x = x_labels.items.last().map_or(0., |(pos, text)| {
-        let w =
-            measure_all(m, std::slice::from_ref(text), TICK_SIZE).first().copied().unwrap_or(0.);
-        (pos + w / 2. - plot_w).max(0.)
-    });
-    let first_x = x_labels.items.first().map_or(0., |(pos, text)| {
-        let w =
-            measure_all(m, std::slice::from_ref(text), TICK_SIZE).first().copied().unwrap_or(0.);
-        (w / 2. - pos - (left - PAD)).max(0.)
-    });
-    let left = left + first_x;
-    let mut total_w = left + plot_w + PAD.max(last_x + 4.);
-    total_w = total_w.max(header.width() + 2. * PAD).max(title_w[1] + left.min(PAD) + PAD);
-
-    // The legend, wrapped to the chart's width.
-    let legend = color_def
-        .as_ref()
-        .filter(|d| !d.legend.off)
-        .map(|def| Legend::new(def, &color, swatch_of(layers), total_w - 2. * PAD, m))
-        .filter(|l| !l.items.is_empty() || l.ramp != Ramp::None);
-
-    let mut top = PAD;
-    let header_h = header.height();
-    let header_y = top;
-    if header_h > 0. {
-        top += header_h + 10.;
+fn draw_xy<'a>(
+    layers: Vec<Prepared<'a>>,
+    chart: &Chart,
+    target_width: Option<f32>,
+    m: &mut dyn super::Measure,
+) -> Result<VectorScene, String> {
+    let panel = XyPanel::prepare(layers, chart, target_width, PLOT_H, false, m)?;
+    let mut total_w = (panel.left + panel.plot_w + panel.right_overhang)
+        .max(panel.header.width() + 2. * PAD)
+        .max(panel.legend.as_ref().map_or(0., Legend::max_width) + 2. * PAD);
+    if chart.width == Size::Auto {
+        total_w = total_w.max(target_width.unwrap_or(0.));
     }
-    let legend_y = top;
-    if let Some(l) = &legend {
-        top += l.height + 10.;
+    if !chart.metrics.is_empty() {
+        total_w = total_w.max(200. + 2. * PAD);
     }
-    let y_title_y = top;
-    if y_title.is_some() {
-        top += line_h + 6.;
-    }
-    top += if y_labels.items.is_empty() { 2. } else { line_h / 2. };
-    let plot = Rect { x: left, y: top, w: plot_w, h: plot_h };
-    let below = if x_labels.items.is_empty() { 0. } else { 6. + x_labels.lines as f32 * line_h }
-        + if x_title.is_some() { 8. + line_h } else { 0. };
-    let total_h = plot.bottom() + below + PAD;
-
-    // Move the scales onto the plot.
-    shift(&mut x, plot.x);
-    shift(&mut y, plot.y);
-    let shift_labels = |l: &mut Labels, by: f32| {
-        for item in &mut l.items {
-            item.0 += by;
-        }
-    };
-    let (mut x_labels, mut y_labels) = (x_labels, y_labels);
-    shift_labels(&mut x_labels, plot.x);
-    shift_labels(&mut y_labels, plot.y);
-
-    let size = first_def(layers, Ch::Size).filter(|d| d.is_data() && !is_discrete(d)).map(|_| {
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for p in layers {
-            for r in &p.enc.recs {
-                if let Some(n) = r.num(Ch::Size) {
-                    lo = lo.min(n);
-                    hi = hi.max(n);
-                }
-            }
-        }
-        if lo.is_finite() { (lo.min(0.), hi) } else { (0., 1.) }
-    });
-    let frame = Frame { plot, x, y, x_offset, y_offset, color, size };
-
+    let inner_w = (total_w - 2. * PAD).max(200.);
+    let metrics = MetricsStrip::new(&chart.metrics, inner_w, m);
     let mut out = Out::default();
-    // Gridlines and baselines, behind the marks.
-    let x_grid = x_def.as_ref().is_some_and(|d| {
-        d.axis.grid.unwrap_or_else(|| d.ty == Ty::Quantitative && d.bin.is_none()) && x_axis
-    });
-    let y_grid =
-        y_def.as_ref().is_some_and(|d| d.axis.grid.unwrap_or_else(|| !is_discrete(d)) && y_axis);
-    if let Pos::Cont(_) = frame.y
-        && y_grid
-    {
-        for (pos, _) in &y_labels.items {
-            if (pos - plot.bottom()).abs() > 0.5 {
-                out.push(
-                    VectorPath::new((plot.x, *pos))
-                        .line_to((plot.right(), *pos))
-                        .stroke(token(GRID), 1.),
-                );
-            }
-        }
+    let mut y = PAD;
+    if panel.header.height() > 0. {
+        panel.header.draw(&mut out, PAD, y);
+        y += panel.header.height() + 12.;
     }
-    if let Pos::Cont(_) = frame.x
-        && x_grid
-    {
-        for (pos, _) in &x_labels.items {
-            out.push(
-                VectorPath::new((*pos, plot.y))
-                    .line_to((*pos, plot.bottom()))
-                    .stroke(token(GRID), 1.),
-            );
-        }
+    if let Some(strip) = &metrics {
+        strip.draw(&mut out, PAD, y);
+        y += strip.height + 14.;
     }
-    baselines(&frame, &mut out, x_axis, y_axis);
-
-    for p in layers {
-        marks::draw(p, &frame, &mut out);
-    }
-
-    // Axis labels and titles.
-    let label = |x: f32, y: f32, text: &str| {
-        VectorText::new(x, y, text.to_owned(), TICK_SIZE).color(token(LABEL))
+    let plot_left = panel.left - PAD;
+    let plot_w = if chart.width == Size::Auto && panel.x_domain.is_none() {
+        (total_w - panel.left - panel.right_overhang).max(panel.plot_w)
+    } else {
+        panel.plot_w
     };
-    for (pos, text) in &y_labels.items {
-        out.push(label(plot.x - 8., *pos, text).end());
+    let bottom = panel.paint(PAD, y, plot_left, plot_w, false, true, &mut out, m);
+    Ok(VectorScene::new(total_w.ceil(), (bottom + PAD).ceil()).contain().shapes(out.shapes))
+}
+
+fn draw_concat(
+    dir: ConcatDir,
+    children: &[Chart],
+    chart: &Chart,
+    target_width: Option<f32>,
+    budget: &mut usize,
+    m: &mut dyn super::Measure,
+) -> Result<VectorScene, String> {
+    let default_h = match (dir, children.len()) {
+        (ConcatDir::Vertical, n) if n >= 3 => 145.,
+        (ConcatDir::Vertical, 2) => 185.,
+        _ => 210.,
+    };
+    let avail_w = match chart.width {
+        Size::Px(w) => w,
+        _ => target_width.unwrap_or(620.),
+    };
+    let per_w = match dir {
+        ConcatDir::Vertical => Some(avail_w),
+        ConcatDir::Horizontal => {
+            let gap = 18. * (children.len().saturating_sub(1)) as f32;
+            Some(((avail_w - 2. * PAD - gap) / children.len().max(1) as f32).max(180.))
+        }
+    };
+    let mut panels = Vec::with_capacity(children.len());
+    for child in children {
+        let layers = prepare_layers(child, budget)?;
+        let polar = layers
+            .iter()
+            .any(|p| p.layer.mark.kind == MarkKind::Arc || p.layer.enc.data(Ch::Theta).is_some());
+        if polar {
+            return Err("pie charts inside `vconcat`/`hconcat`".into());
+        }
+        panels.push(XyPanel::prepare(layers, child, per_w, default_h, true, m)?);
     }
-    let x_label_y = plot.bottom() + 6. + x_labels.lines as f32 * line_h / 2.;
-    for (pos, text) in &x_labels.items {
-        out.push(label(*pos, x_label_y, text).center());
+
+    // Lift one shared legend to the top when every panel that has a legend
+    // agrees on its items (like multi-metric dashboards comparing p50 vs p90).
+    let legends: Vec<&Legend> = panels.iter().filter_map(|p| p.legend.as_ref()).collect();
+    let shared_legend = if legends.len() >= 2 && legends.iter().all(|l| l.same_items(legends[0])) {
+        panels.iter().find(|p| p.legend.is_some()).and_then(|p| {
+            Legend::build(
+                &p.layers,
+                p.color_def.as_ref(),
+                &p.color,
+                p.dash_def.as_ref(),
+                &p.dash,
+                p.shape_def.as_ref(),
+                &p.shape,
+                (avail_w - 2. * PAD).max(200.),
+                m,
+            )
+        })
+    } else {
+        None
+    };
+
+    let header = Header::main(chart, (avail_w - 2. * PAD).max(200.), m);
+    match dir {
+        ConcatDir::Vertical => {
+            Ok(draw_vconcat(&panels, chart, &header, shared_legend.as_ref(), avail_w, m))
+        }
+        ConcatDir::Horizontal => {
+            Ok(draw_hconcat(&panels, chart, &header, shared_legend.as_ref(), avail_w, m))
+        }
     }
-    if let Some(t) = &y_title {
-        let x = if y_labels.items.is_empty() { plot.x } else { PAD };
-        out.push(label(x, y_title_y + line_h / 2., t).weight(Weight::Medium));
+}
+
+fn paint_concat_preamble(
+    header: &Header,
+    metrics: Option<&MetricsStrip>,
+    shared_legend: Option<&Legend>,
+    out: &mut Out,
+) -> f32 {
+    let mut y = PAD;
+    if header.height() > 0. {
+        header.draw(out, PAD, y);
+        y += header.height() + 12.;
     }
-    if let Some(t) = &x_title {
-        let y = plot.bottom() + below - line_h / 2.;
-        out.push(label(plot.x + plot.w / 2., y, t).weight(Weight::Medium).center());
+    if let Some(strip) = metrics {
+        strip.draw(out, PAD, y);
+        y += strip.height + 14.;
     }
-    if let Some(l) = &legend {
-        l.draw(&mut out, PAD, legend_y);
+    if let Some(l) = shared_legend {
+        l.draw(out, PAD, y);
+        y += l.height + 12.;
     }
-    header.draw(&mut out, PAD, header_y);
-    Ok(VectorScene::new(total_w.ceil(), total_h.ceil()).contain().shapes(out.shapes))
+    y
+}
+
+fn draw_vconcat(
+    panels: &[XyPanel<'_>],
+    chart: &Chart,
+    header: &Header,
+    shared_legend: Option<&Legend>,
+    avail_w: f32,
+    m: &mut dyn super::Measure,
+) -> VectorScene {
+    // Align every subplot's y-axis edge and plot width.
+    let shared_left = panels.iter().map(|p| p.left).fold(PAD, f32::max);
+    let shared_right = panels.iter().map(|p| p.right_overhang).fold(PAD, f32::max);
+    let max_natural_w = panels.iter().map(|p| p.plot_w).fold(200., f32::max);
+    let total_w =
+        (shared_left + max_natural_w + shared_right).max(avail_w).max(header.width() + 2. * PAD);
+    let shared_plot_w = (total_w - shared_left - shared_right).max(200.);
+    let metrics = MetricsStrip::new(&chart.metrics, (total_w - 2. * PAD).max(200.), m);
+    let mut out = Out::default();
+    let mut y = paint_concat_preamble(header, metrics.as_ref(), shared_legend, &mut out);
+    let plot_left = shared_left - PAD;
+    let draw_own_legend = shared_legend.is_none();
+    for (i, panel) in panels.iter().enumerate() {
+        if i > 0 {
+            y += 18.;
+        }
+        y = panel.paint(PAD, y, plot_left, shared_plot_w, true, draw_own_legend, &mut out, m);
+    }
+    VectorScene::new(total_w.ceil(), (y + PAD).ceil()).contain().shapes(out.shapes)
+}
+
+fn draw_hconcat(
+    panels: &[XyPanel<'_>],
+    chart: &Chart,
+    header: &Header,
+    shared_legend: Option<&Legend>,
+    avail_w: f32,
+    m: &mut dyn super::Measure,
+) -> VectorScene {
+    const H_GAP: f32 = 18.;
+    let col_widths: Vec<f32> = panels
+        .iter()
+        .map(|p| (p.left - PAD) + p.plot_w + (p.right_overhang - PAD).max(4.))
+        .collect();
+    let sum_w: f32 =
+        col_widths.iter().sum::<f32>() + H_GAP * (panels.len().saturating_sub(1)) as f32;
+    let total_w = (sum_w + 2. * PAD).max(header.width() + 2. * PAD).max(avail_w);
+    let metrics = MetricsStrip::new(&chart.metrics, (total_w - 2. * PAD).max(200.), m);
+    let mut out = Out::default();
+    let y = paint_concat_preamble(header, metrics.as_ref(), shared_legend, &mut out);
+    let extra = ((total_w - 2. * PAD - sum_w) / panels.len().max(1) as f32).max(0.);
+    let draw_own_legend = shared_legend.is_none();
+    let mut x = PAD;
+    let mut max_bottom = y;
+    for (i, panel) in panels.iter().enumerate() {
+        let plot_left = panel.left - PAD;
+        let plot_w = panel.plot_w + extra;
+        let b = panel.paint(x, y, plot_left, plot_w, true, draw_own_legend, &mut out, m);
+        max_bottom = max_bottom.max(b);
+        x += col_widths[i] + extra + H_GAP;
+    }
+    VectorScene::new(total_w.ceil(), (max_bottom + PAD).ceil()).contain().shapes(out.shapes)
 }
 
 fn shift(pos: &mut Pos, by: f32) {
@@ -1159,8 +2030,9 @@ fn shift(pos: &mut Pos, by: f32) {
 /// it's inside), and zero on a lying bar chart.
 fn baselines(frame: &Frame, out: &mut Out, x_axis: bool, y_axis: bool) {
     let plot = frame.plot;
+    let base = baseline_color();
     let line = |out: &mut Out, a: (f32, f32), b: (f32, f32)| {
-        out.push(VectorPath::new(a).line_to(b).stroke(token(BASELINE), 1.));
+        out.push(VectorPath::new(a).line_to(b).stroke(base.clone(), 1.));
     };
     match (&frame.x, &frame.y) {
         (_, Pos::Cont(y)) if x_axis || y_axis => {
@@ -1275,33 +2147,44 @@ fn axis_labels(
 
 // ---- Legends ---------------------------------------------------------------------------
 
-/// How a legend shows a color: the mark's shape.
+/// How a legend shows one entry: a rounded square, a (possibly dashed) line, or a shape dot.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Swatch {
+enum SwatchKind {
     Square,
-    Line,
-    Dot,
+    Line { dash: Option<(f32, f32)>, shape: Option<PointShape> },
+    Dot(PointShape),
 }
 
-fn swatch_of(layers: &[Prepared]) -> Swatch {
-    let colored =
-        layers.iter().find(|p| p.layer.enc.data(Ch::Color).is_some()).or_else(|| layers.first());
-    match colored.map(|p| p.layer.mark.kind) {
-        Some(MarkKind::Line | MarkKind::Rule) => Swatch::Line,
-        Some(MarkKind::Point | MarkKind::Circle) => Swatch::Dot,
-        _ => Swatch::Square,
+fn primary_swatch(layers: &[Prepared]) -> (bool, bool) {
+    let colored = layers
+        .iter()
+        .find(|p| {
+            p.layer.enc.data(Ch::Color).is_some() || p.layer.enc.data(Ch::StrokeDash).is_some()
+        })
+        .or_else(|| layers.first());
+    match colored.map(|p| &p.layer.mark.kind) {
+        Some(MarkKind::Line | MarkKind::Rule) => (true, false),
+        Some(MarkKind::Point | MarkKind::Circle | MarkKind::Square) => (false, true),
+        _ => (false, false),
     }
+}
+
+struct LegendItem {
+    color: Color,
+    label: String,
+    width: f32,
+    x: f32,
+    row: usize,
+    swatch: SwatchKind,
 }
 
 struct Legend {
     title: Option<(String, f32)>,
-    /// (color, label, label's width), and where each sits (x, row).
-    items: Vec<(Color, String, f32, f32, usize)>,
-    swatch: Swatch,
+    items: Vec<LegendItem>,
     /// A quantitative color's ramp instead of items, and the labels at its
-    /// ends with the first one's width.
+    /// ends with both labels' widths.
     ramp: Ramp,
-    ends: (String, f32, String),
+    ends: (String, f32, String, f32),
     height: f32,
 }
 
@@ -1314,61 +2197,164 @@ enum Ramp {
 }
 
 const SWATCH: f32 = 10.;
-const ROW: f32 = 18.;
+const LINE_SWATCH: f32 = 18.;
+const ROW: f32 = 20.;
+const GRADIENT_W: f32 = 120.;
 
 impl Legend {
-    fn new(
-        def: &Def,
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal builder combining color, strokeDash, and shape legend channels"
+    )]
+    fn build(
+        layers: &[Prepared],
+        color_def: Option<&Def>,
         color: &ColorScale,
-        swatch: Swatch,
+        dash_def: Option<&Def>,
+        dash: &DashScale,
+        shape_def: Option<&Def>,
+        shape: &ShapeScale,
         width: f32,
         m: &mut dyn super::Measure,
-    ) -> Legend {
-        let title = match &def.legend.title {
-            super::spec::Title::Off => None,
-            super::spec::Title::Text(t) => Some(t.clone()),
-            super::spec::Title::Default => def.title(),
-        }
-        .map(|t| t.chars().take(80).collect::<String>())
-        .filter(|t| !t.trim().is_empty());
-        let mut texts: Vec<String> = Vec::new();
-        texts.extend(title.iter().cloned());
-        let (entries, ramp, ends) =
+    ) -> Option<Legend> {
+        let (is_line, is_dot) = primary_swatch(layers);
+        let color_on = color_def.is_some_and(|d| !d.legend.off);
+        let dash_on = dash_def.is_some_and(|d| !d.legend.off);
+        let shape_on = shape_def.is_some_and(|d| !d.legend.off);
+        let same_field = |a: Option<&Def>, b: Option<&Def>| -> bool {
+            match (a.and_then(|d| d.field.as_deref()), b.and_then(|d| d.field.as_deref())) {
+                (Some(fa), Some(fb)) => fa == fb,
+                _ => false,
+            }
+        };
+        let dash_same = same_field(color_def, dash_def);
+        let shape_same = same_field(color_def, shape_def);
+
+        // Title: from color def if color drives the legend, else dash/shape.
+        let title_def = if color_on {
+            color_def
+        } else if dash_on {
+            dash_def
+        } else if shape_on {
+            shape_def
+        } else {
+            None
+        };
+        let title = title_def
+            .and_then(|def| match &def.legend.title {
+                super::spec::Title::Off => None,
+                super::spec::Title::Text(t) => Some(t.clone()),
+                super::spec::Title::Default => def.title(),
+            })
+            .map(|t| t.chars().take(80).collect::<String>())
+            .filter(|t| !t.trim().is_empty());
+
+        let mut entries: Vec<(Color, String, SwatchKind)> = Vec::new();
+        let mut ramp = Ramp::None;
+        let mut ends = (String::new(), String::new());
+
+        if color_on && let Some(def) = color_def {
             match color {
                 ColorScale::Categorical { domain, colors } => {
-                    let mut entries: Vec<(Color, String)> = domain
-                        .iter()
-                        .zip(colors)
-                        .take(SERIES.len())
-                        .map(|(d, c)| (c.clone(), clip_chars(&encode::text_of(def, d), 60)))
-                        .collect();
+                    let mut cat: Vec<(Color, String, SwatchKind)> =
+                        Vec::with_capacity(domain.len().min(SERIES.len() + 24));
+                    let make_swatch = |d: &Datum| {
+                        let d_pat =
+                            if dash_same { dash.of(d).and_then(StrokeDash::pattern) } else { None };
+                        let pt_shape = if shape_same { shape.of(d) } else { None };
+                        if is_line {
+                            SwatchKind::Line { dash: d_pat, shape: pt_shape }
+                        } else if is_dot {
+                            SwatchKind::Dot(pt_shape.unwrap_or(PointShape::Circle))
+                        } else {
+                            SwatchKind::Square
+                        }
+                    };
+                    for (d, c) in domain.iter().zip(colors).take(SERIES.len()) {
+                        cat.push((
+                            c.clone(),
+                            clip_chars(&encode::text_of(def, d), 60),
+                            make_swatch(d),
+                        ));
+                    }
                     if domain.len() > SERIES.len() && def.scale.range.is_none() {
-                        entries
-                            .push((token(OTHER), format!("{} more", domain.len() - SERIES.len())));
+                        cat.push((
+                            token(OTHER),
+                            format!("{} more", domain.len() - SERIES.len()),
+                            if is_line {
+                                SwatchKind::Line { dash: None, shape: None }
+                            } else if is_dot {
+                                SwatchKind::Dot(PointShape::Circle)
+                            } else {
+                                SwatchKind::Square
+                            },
+                        ));
                     } else if domain.len() > SERIES.len() {
-                        entries.extend(
-                            domain.iter().zip(colors).skip(SERIES.len()).take(24).map(|(d, c)| {
-                                (c.clone(), clip_chars(&encode::text_of(def, d), 60))
-                            }),
-                        );
+                        for (d, c) in domain.iter().zip(colors).skip(SERIES.len()).take(24) {
+                            cat.push((
+                                c.clone(),
+                                clip_chars(&encode::text_of(def, d), 60),
+                                make_swatch(d),
+                            ));
+                        }
                     }
-                    // One series needs no legend: the title says what it is.
-                    if entries.len() < 2 {
-                        entries.clear();
+                    if cat.len() >= 2 {
+                        entries.extend(cat);
                     }
-                    (entries, Ramp::None, (String::new(), String::new()))
                 }
-                ColorScale::Sequential { lo, hi, ends } => {
-                    let labels = (
+                ColorScale::Sequential { lo, hi, ends: c_ends } => {
+                    ends = (
                         encode::text_of(def, &Datum::Num(*lo)),
                         encode::text_of(def, &Datum::Num(*hi)),
                     );
-                    (Vec::new(), Ramp::Colors(*ends), labels)
+                    ramp = Ramp::Colors(*c_ends);
                 }
-                ColorScale::None => (Vec::new(), Ramp::None, (String::new(), String::new())),
-            };
-        texts.extend(entries.iter().map(|(_, t)| t.clone()));
+                ColorScale::None => {}
+            }
+        }
+
+        // Append separate strokeDash entries when dash encodes a different field
+        // from color (like region solid vs dashed alongside era colors).
+        if dash_on
+            && (!dash_same || entries.is_empty())
+            && ramp == Ramp::None
+            && let (Some(def), DashScale::Categorical { domain, dashes }) = (dash_def, dash)
+            && domain.len() >= 2
+        {
+            for (d, pat) in domain.iter().zip(dashes).take(8) {
+                entries.push((
+                    token(LABEL),
+                    clip_chars(&encode::text_of(def, d), 60),
+                    SwatchKind::Line { dash: pat.pattern(), shape: None },
+                ));
+            }
+        }
+
+        // Append separate shape entries if shape encodes its own field.
+        if shape_on
+            && (!shape_same || entries.is_empty())
+            && ramp == Ramp::None
+            && let (Some(def), ShapeScale::Categorical { domain, shapes }) = (shape_def, shape)
+            && domain.len() >= 2
+        {
+            for (d, sh) in domain.iter().zip(shapes).take(8) {
+                entries.push((
+                    token(LABEL),
+                    clip_chars(&encode::text_of(def, d), 60),
+                    SwatchKind::Dot(*sh),
+                ));
+            }
+        }
+
+        if entries.is_empty() && ramp == Ramp::None {
+            return None;
+        }
+
+        let mut texts: Vec<String> = Vec::with_capacity(entries.len() + 3);
+        texts.extend(title.iter().cloned());
+        texts.extend(entries.iter().map(|(_, t, _)| t.clone()));
         texts.push(ends.0.clone());
+        texts.push(ends.1.clone());
         let widths = measure_all(m, &texts, TICK_SIZE);
         let mut widths = widths.into_iter();
         let title = title.map(|t| {
@@ -1378,25 +2364,57 @@ impl Legend {
         let mut x = title.as_ref().map_or(0., |(_, w)| w + 12.);
         let mut row = 0;
         let mut items = Vec::with_capacity(entries.len());
-        for (c, text) in entries {
+        for (c, text, swatch) in entries {
             let w = widths.next().unwrap_or(0.);
-            let item = SWATCH + 6. + w;
+            let sw = match swatch {
+                SwatchKind::Line { .. } => LINE_SWATCH,
+                SwatchKind::Square | SwatchKind::Dot(_) => SWATCH,
+            };
+            let item = sw + 6. + w;
             if x > 0. && x + item > width {
                 row += 1;
                 x = 0.;
             }
-            items.push((c, text, w, x, row));
+            items.push(LegendItem { color: c, label: text, width: w, x, row, swatch });
             x += item + 16.;
         }
         let lo_w = widths.next().unwrap_or(0.);
-        Legend {
+        let hi_w = widths.next().unwrap_or(0.);
+        Some(Legend {
             title,
             items,
-            swatch,
             ramp,
-            ends: (ends.0, lo_w, ends.1),
+            ends: (ends.0, lo_w, ends.1, hi_w),
             height: (row + 1) as f32 * ROW,
+        })
+    }
+
+    fn same_items(&self, other: &Legend) -> bool {
+        if self.ramp != Ramp::None || other.ramp != Ramp::None {
+            return false;
         }
+        self.items.len() == other.items.len()
+            && self.items.iter().zip(&other.items).all(|(a, b)| {
+                a.label == b.label && a.swatch == b.swatch && same_color(&a.color, &b.color)
+            })
+    }
+
+    fn max_width(&self) -> f32 {
+        let title_w = self.title.as_ref().map_or(0., |(_, w)| *w);
+        if self.ramp != Ramp::None {
+            let prefix = if title_w > 0. { title_w + 12. } else { 0. };
+            return prefix + self.ends.1 + 8. + GRADIENT_W + 8. + self.ends.3;
+        }
+        self.items
+            .iter()
+            .map(|it| {
+                let sw = match it.swatch {
+                    SwatchKind::Line { .. } => LINE_SWATCH,
+                    _ => SWATCH,
+                };
+                it.x + sw + 6. + it.width
+            })
+            .fold(title_w, f32::max)
     }
 
     fn draw(&self, out: &mut Out, x0: f32, y0: f32) {
@@ -1411,7 +2429,6 @@ impl Legend {
         }
         if let Ramp::Colors(colors) = self.ramp {
             const STEPS: usize = 24;
-            const GRADIENT_W: f32 = 120.;
             out.push(text(x, mid, &self.ends.0));
             let gx = x + self.ends.1 + 8.;
             let step = GRADIENT_W / STEPS as f32;
@@ -1423,27 +2440,70 @@ impl Legend {
             out.push(text(gx + GRADIENT_W + 8., mid, &self.ends.2));
             return;
         }
-        // Items' places already leave room for the title.
-        for (c, label, _, ix, row) in &self.items {
-            let x = x0 + ix;
-            let y = y0 + *row as f32 * ROW + ROW / 2.;
-            match self.swatch {
-                Swatch::Line => out.push(
-                    VectorPath::new((x, y)).line_to((x + SWATCH + 2., y)).stroke(c.clone(), 2.),
-                ),
-                Swatch::Dot => out.push(
-                    hal_sdk::VectorCircle::new(x + SWATCH / 2., y, SWATCH / 2.).fill(c.clone()),
-                ),
-                Swatch::Square => {
+        for item in &self.items {
+            let x = x0 + item.x;
+            let y = y0 + item.row as f32 * ROW + ROW / 2.;
+            let sw = match item.swatch {
+                SwatchKind::Line { dash, shape } => {
+                    let mut line = VectorPath::new((x, y))
+                        .line_to((x + LINE_SWATCH, y))
+                        .stroke(item.color.clone(), 2.25);
+                    if let Some((d, g)) = dash {
+                        // Preserve each category's own dash pattern, scaling down
+                        // only very long cycles so the swatch still shows a gap.
+                        let cycle = d + g;
+                        let scale =
+                            if cycle > LINE_SWATCH - 2. { (LINE_SWATCH - 2.) / cycle } else { 1. };
+                        line = line.dashed((d * scale).max(1.5), (g * scale).max(1.5));
+                    }
+                    out.push(line);
+                    if let Some(sh) = shape {
+                        marks::draw_marker(
+                            sh,
+                            (x + LINE_SWATCH / 2., y),
+                            3.2,
+                            item.color.clone(),
+                            true,
+                            0.,
+                            out,
+                        );
+                    }
+                    LINE_SWATCH
+                }
+                SwatchKind::Dot(sh) => {
+                    marks::draw_marker(
+                        sh,
+                        (x + SWATCH / 2., y),
+                        4.2,
+                        item.color.clone(),
+                        true,
+                        0.,
+                        out,
+                    );
+                    SWATCH
+                }
+                SwatchKind::Square => {
                     out.push(
                         VectorRect::new(x, y - SWATCH / 2., SWATCH, SWATCH)
-                            .radius(2.)
-                            .fill(c.clone()),
+                            .radius(2.5)
+                            .fill(item.color.clone()),
                     );
+                    SWATCH
                 }
-            }
-            out.push(text(x + SWATCH + 6., y, label));
+            };
+            out.push(text(x + sw + 6., y, &item.label));
         }
+    }
+}
+
+fn same_color(a: &Color, b: &Color) -> bool {
+    match (a, b) {
+        (Color::Token(x), Color::Token(y)) => x == y,
+        (Color::Rgba(x), Color::Rgba(y)) => x == y,
+        (Color::Faded((tx, ax)), Color::Faded((ty, ay))) => {
+            tx == ty && ax.to_bits() == ay.to_bits()
+        }
+        _ => false,
     }
 }
 
@@ -1460,8 +2520,8 @@ fn clip_chars(text: &str, max: usize) -> String {
 
 fn draw_polar(
     layers: &mut [Prepared],
-    header: Header,
     chart: &Chart,
+    target_width: Option<f32>,
     m: &mut dyn super::Measure,
 ) -> Result<VectorScene, String> {
     if layers.iter().any(|p| {
@@ -1472,6 +2532,7 @@ fn draw_polar(
     }
     let (color, color_def) = color_scale(layers);
     let color_def = color_def.cloned();
+    let opacity = opacity_scale(layers);
     let color_domain: Vec<Datum> = match &color {
         ColorScale::Categorical { domain, .. } => domain.clone(),
         _ => Vec::new(),
@@ -1520,26 +2581,38 @@ fn draw_polar(
         (Size::Px(s), _) | (_, Size::Px(s)) => s,
         _ => 240.,
     };
-    let legend = color_def
-        .as_ref()
-        .filter(|d| !d.legend.off)
-        .map(|def| {
-            Legend::new(def, &color, Swatch::Square, (side + 2. * PAD).max(360.) - 2. * PAD, m)
-        })
-        .filter(|l| !l.items.is_empty() || l.ramp != Ramp::None);
+    let max_w = target_width.unwrap_or_else(|| (side + 2. * PAD).max(380.));
+    let header = Header::main(chart, max_w - 2. * PAD, m);
+    let legend = Legend::build(
+        layers,
+        color_def.as_ref(),
+        &color,
+        None,
+        &DashScale::None,
+        None,
+        &ShapeScale::None,
+        max_w - 2. * PAD,
+        m,
+    );
+    let legend_w = legend.as_ref().map_or(0., Legend::max_width);
+    let mut total_w = (side + 2. * PAD).max(legend_w + 2. * PAD).max(header.width() + 2. * PAD);
+    if !chart.metrics.is_empty() {
+        total_w = total_w.max(200. + 2. * PAD);
+    }
+    let metrics = MetricsStrip::new(&chart.metrics, (total_w - 2. * PAD).max(200.), m);
     let mut top = PAD;
     let header_y = top;
     if header.height() > 0. {
-        top += header.height() + 10.;
+        top += header.height() + 12.;
+    }
+    let metrics_y = top;
+    if let Some(strip) = &metrics {
+        top += strip.height + 14.;
     }
     let legend_y = top;
     if let Some(l) = &legend {
         top += l.height + 12.;
     }
-    let legend_w = legend.as_ref().map_or(0., |l| {
-        l.items.iter().map(|(_, _, w, x, _)| x + SWATCH + 6. + w).fold(0., f32::max)
-    });
-    let total_w = (side + 2. * PAD).max(legend_w + 2. * PAD).max(header.width() + 2. * PAD);
     let plot = Rect { x: (total_w - side) / 2., y: top, w: side, h: side };
     let frame = Frame {
         plot,
@@ -1548,11 +2621,19 @@ fn draw_polar(
         x_offset: Vec::new(),
         y_offset: Vec::new(),
         color,
+        dash: DashScale::None,
+        stroke_width: WidthScale::None,
+        opacity,
+        shape: ShapeScale::None,
         size: None,
+        bar_max: marks::BAR_MAX,
     };
     let mut out = Out::default();
     for p in layers.iter() {
         marks::draw(p, &frame, &mut out);
+    }
+    if let Some(strip) = &metrics {
+        strip.draw(&mut out, PAD, metrics_y);
     }
     if let Some(l) = &legend {
         l.draw(&mut out, PAD, legend_y);

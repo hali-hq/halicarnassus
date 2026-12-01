@@ -59,7 +59,12 @@ pub fn draw(source: &str, m: &mut dyn Measure) -> Drawn {
         return Err("There are no nodes to draw.".into());
     }
     let placed = layout::layout(&graph, m)?;
-    Ok(Diagram { kind: "flowchart".into(), scene: paint::scene(&graph, &placed) })
+    Ok(Diagram {
+        kind: "flowchart".into(),
+        scene: paint::scene(&graph, &placed),
+        titled: false,
+        is_chart: false,
+    })
 }
 
 // ---- The graph ------------------------------------------------------------------------

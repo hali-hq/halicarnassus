@@ -3,7 +3,7 @@
 
 use hal_sdk::{Color, VectorAlign, VectorScene, VectorSegment, VectorShape, Weight};
 
-use super::draw;
+use super::{draw, draw_in};
 use crate::diagram::Estimate;
 
 pub const GROUPED: &str = r##"{
@@ -402,7 +402,7 @@ fn kinds_and_contents() {
         assert!(t.contains(&want), "missing {want}: {t:?}");
     }
     assert!(
-        tooltips(&grouped).contains(&"region: West · quarter: Q4 · revenue: $115"),
+        tooltips(&grouped).contains(&"region: West\nquarter: Q4\nrevenue: $115"),
         "{:?}",
         tooltips(&grouped)
     );
@@ -448,6 +448,260 @@ fn whats_left_out_falls_back_with_a_reason() {
         "The chart uses the `window` transform: not drawn yet."
     );
     assert_eq!(reason("{nope"), "The spec isn't valid JSON.");
+}
+
+#[test]
+fn dash_width_opacity_shape_and_wrapped_subtitle() {
+    let spec = r##"{
+      "title": {
+        "text": "Fleet migrated by minute",
+        "subtitle": "One line per production release and region. Hover a line to see its release and the share migrated at that minute. The grey dashed line is the target above."
+      },
+      "data": {"values": [
+        {"m": 0, "pct": 0, "era": "Baseline", "region": "CA"},
+        {"m": 10, "pct": 50, "era": "Baseline", "region": "CA"},
+        {"m": 0, "pct": 0, "era": "Baseline", "region": "US"},
+        {"m": 10, "pct": 65, "era": "Baseline", "region": "US"},
+        {"m": 0, "pct": 0, "era": "Replica", "region": "CA"},
+        {"m": 10, "pct": 99, "era": "Replica", "region": "CA"}
+      ]},
+      "mark": {"type": "line", "point": true, "interpolate": "monotone"},
+      "encoding": {
+        "x": {"field": "m", "type": "quantitative"},
+        "y": {"field": "pct", "type": "quantitative"},
+        "color": {"field": "era", "type": "nominal", "legend": {"title": null}},
+        "strokeDash": {"field": "region", "type": "nominal", "legend": {"title": null}},
+        "strokeWidth": {"field": "era", "type": "nominal", "scale": {"range": [1.2, 3.0]}},
+        "opacity": {"field": "era", "type": "nominal", "scale": {"range": [0.45, 1.0]}},
+        "shape": {"field": "era", "type": "nominal", "scale": {"range": ["circle", "diamond"]}}
+      }
+    }"##;
+    let diagram = draw_in(spec, Some(640.), &mut Estimate).unwrap();
+    // Long explanatory subtitle wraps instead of blowing out the chart's width.
+    assert!(diagram.scene.width <= 680., "width blew out: {}", diagram.scene.width);
+    let t = texts(&diagram.scene);
+    assert!(t.iter().any(|s| s.contains('\n')), "subtitle should wrap: {t:?}");
+    assert!(t.contains(&"Baseline") && t.contains(&"Replica"));
+    assert!(t.contains(&"CA") && t.contains(&"US"));
+    let has_dashed = diagram
+        .scene
+        .shapes
+        .iter()
+        .any(|s| matches!(s, VectorShape::Path(p) if p.paint.dash.is_some()));
+    let has_thick =
+        diagram.scene.shapes.iter().any(
+            |s| matches!(s, VectorShape::Path(p) if (p.paint.stroke_width - 3.0).abs() < 0.01),
+        );
+    assert!(has_dashed && has_thick);
+}
+
+#[test]
+fn vconcat_hconcat_and_kpi_metrics() {
+    let spec = r##"{
+      "metrics": [
+        {"label": "First output, p50", "value": "9.3 s", "detail": "p90 ~26 s"},
+        {"label": "Turn finished, p50", "value": "58 s", "detail": "weekdays 53–65 s"},
+        {"label": "Human turns", "value": "52,083", "detail": "1.4% failed"}
+      ],
+      "data": {"values": [
+        {"day": "Wed 11", "series": "p50", "ttfo": 9.5, "turns": 9500},
+        {"day": "Thu 12", "series": "p50", "ttfo": 9.1, "turns": 9600},
+        {"day": "Wed 11", "series": "p90", "ttfo": 26.0, "turns": 9500},
+        {"day": "Thu 12", "series": "p90", "ttfo": 40.2, "turns": 9600}
+      ]},
+      "vconcat": [
+        {
+          "title": "Time to first output (seconds)",
+          "mark": {"type": "line", "point": true, "interpolate": "monotone"},
+          "encoding": {
+            "x": {"field": "day", "type": "nominal", "sort": null, "axis": {"title": null}},
+            "y": {"field": "ttfo", "type": "quantitative", "axis": {"title": null}},
+            "color": {"field": "series", "type": "nominal", "legend": {"title": null}},
+            "strokeDash": {"field": "series", "type": "nominal", "legend": {"title": null}}
+          }
+        },
+        {
+          "title": "Human turns per day",
+          "mark": "bar",
+          "encoding": {
+            "x": {"field": "day", "type": "nominal", "sort": null, "axis": {"title": null}},
+            "y": {"field": "turns", "aggregate": "max", "type": "quantitative", "axis": {"title": null}}
+          }
+        }
+      ]
+    }"##;
+    let diagram = draw_in(spec, Some(640.), &mut Estimate).unwrap();
+    assert_eq!(diagram.kind, "dashboard");
+    let t = texts(&diagram.scene);
+    for want in [
+        "First output, p50",
+        "9.3 s",
+        "52,083",
+        "Time to first output (seconds)",
+        "Human turns per day",
+        "p50",
+        "p90",
+    ] {
+        assert!(t.contains(&want), "missing {want}: {t:?}");
+    }
+
+    let h = r##"{
+      "hconcat": [
+        {"data":{"values":[{"x":"a","y":1},{"x":"b","y":2}]},"mark":"bar","encoding":{"x":{"field":"x"},"y":{"field":"y","type":"quantitative"}}},
+        {"data":{"values":[{"x":"c","y":3},{"x":"d","y":4}]},"mark":"bar","encoding":{"x":{"field":"x"},"y":{"field":"y","type":"quantitative"}}}
+      ]
+    }"##;
+    let hd = draw_in(h, Some(640.), &mut Estimate).unwrap();
+    assert_eq!(hd.kind, "charts");
+    assert!(hd.scene.width >= 600.);
+
+    // Shared legend is still lifted when panel 0 has no legend and panels 1 & 2 share one.
+    let led = r##"{
+      "data": {"values": [
+        {"d": "A", "s": "p50", "v": 1, "n": 10},
+        {"d": "B", "s": "p50", "v": 2, "n": 20},
+        {"d": "A", "s": "p90", "v": 5, "n": 10},
+        {"d": "B", "s": "p90", "v": 6, "n": 20}
+      ]},
+      "vconcat": [
+        {"title": "Totals", "mark": "bar", "encoding": {"x": {"field": "d"}, "y": {"field": "n", "aggregate": "max"}}},
+        {"title": "Metric 1", "mark": "line", "encoding": {"x": {"field": "d"}, "y": {"field": "v", "type": "quantitative"}, "color": {"field": "s"}}},
+        {"title": "Metric 2", "mark": "line", "encoding": {"x": {"field": "d"}, "y": {"field": "v", "type": "quantitative"}, "color": {"field": "s"}}}
+      ]
+    }"##;
+    let ld = draw_in(led, Some(640.), &mut Estimate).unwrap();
+    let p50_count = texts(&ld.scene).into_iter().filter(|t| *t == "p50").count();
+    assert_eq!(p50_count, 1, "shared legend should appear once at top");
+
+    // Explicit `width` isn't inflated by a wider pane `target_width`.
+    let fixed = r##"{"width": 200, "data": {"values": [{"x": "a", "y": 1}, {"x": "b", "y": 2}]}, "mark": "bar", "encoding": {"x": {"field": "x"}, "y": {"field": "y", "type": "quantitative"}}}"##;
+    let fd = draw_in(fixed, Some(900.), &mut Estimate).unwrap();
+    assert!(fd.scene.width < 320., "explicit width inflated: {}", fd.scene.width);
+
+    // Both `vconcat` and `hconcat`, and nested concats, are rejected cleanly.
+    let both = r##"{"vconcat":[{"data":{"values":[{"x":1,"y":1}]},"mark":"point","encoding":{"x":{"field":"x"},"y":{"field":"y"}}}],"hconcat":[{"data":{"values":[{"x":1,"y":1}]},"mark":"point","encoding":{"x":{"field":"x"},"y":{"field":"y"}}}]}"##;
+    let err = draw(both, &mut Estimate).err().expect("both vconcat and hconcat should error");
+    assert!(err.contains("vconcat") && err.contains("hconcat"), "{err}");
+    let nested = r##"{"vconcat":[{"hconcat":[{"data":{"values":[{"x":1,"y":1}]},"mark":"point","encoding":{"x":{"field":"x"},"y":{"field":"y"}}}]}]}"##;
+    let err = draw(nested, &mut Estimate).err().expect("nested concat should error");
+    assert!(err.contains("nested"), "{err}");
+}
+
+#[test]
+fn legend_dash_patterns_long_titles_and_conditional_encodings() {
+    // Three dash categories render distinct legend swatch dash patterns.
+    let dashes_spec = r##"{
+      "data": {"values": [
+        {"x": 1, "y": 1, "k": "solid"}, {"x": 2, "y": 2, "k": "solid"},
+        {"x": 1, "y": 2, "k": "dashed"}, {"x": 2, "y": 3, "k": "dashed"},
+        {"x": 1, "y": 3, "k": "dotted"}, {"x": 2, "y": 4, "k": "dotted"}
+      ]},
+      "mark": "line",
+      "encoding": {
+        "x": {"field": "x", "type": "quantitative"},
+        "y": {"field": "y", "type": "quantitative"},
+        "strokeDash": {"field": "k", "type": "nominal"}
+      }
+    }"##;
+    let dd = draw(dashes_spec, &mut Estimate).unwrap();
+    let legend_dashes: Vec<Option<(f32, f32)>> = dd
+        .scene
+        .shapes
+        .iter()
+        .filter_map(|s| match s {
+            VectorShape::Path(p)
+                if p.segments.len() == 1
+                    && (p.paint.stroke_width - 2.25).abs() < 0.05
+                    && matches!(p.segments[0], VectorSegment::LineTo((x2, _)) if (x2 - p.start.0 - 18.).abs() < 0.5) =>
+            {
+                Some(p.paint.dash)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(legend_dashes.len(), 3, "expected 3 legend line swatches: {legend_dashes:?}");
+    assert!(legend_dashes[0].is_none());
+    assert!(legend_dashes[1].is_some() && legend_dashes[2].is_some());
+    assert_ne!(
+        legend_dashes[1], legend_dashes[2],
+        "distinct dash categories must differ in legend"
+    );
+
+    // Long title and subtitle wrap to multiple lines within target width.
+    let long_hdr = r##"{
+      "title": {
+        "text": "Quarterly production fleet migration velocity across all regional clusters and edge zones",
+        "subtitle": "Each line tracks one deployment cohort from initial backend rollout through full ninety percent completion across both regions."
+      },
+      "data": {"values": [{"x": "A", "y": 1}, {"x": "B", "y": 2}]},
+      "mark": "bar",
+      "encoding": {"x": {"field": "x"}, "y": {"field": "y", "type": "quantitative"}}
+    }"##;
+    let hd = draw_in(long_hdr, Some(380.), &mut Estimate).unwrap();
+    assert!(hd.scene.width <= 420., "long header blew out width: {}", hd.scene.width);
+    let hdr_texts: Vec<&str> = texts(&hd.scene);
+    assert!(
+        hdr_texts.iter().any(|t| t.contains("Quarterly") && t.contains('\n')),
+        "title should wrap: {hdr_texts:?}"
+    );
+    assert!(
+        hdr_texts.iter().any(|t| t.contains("Each line") && t.contains('\n')),
+        "subtitle should wrap: {hdr_texts:?}"
+    );
+
+    // Conditional opacity, strokeWidth, and shape on matching vs non-matching rows.
+    let cond_spec = r##"{
+      "data": {"values": [
+        {"x": 1, "y": 1, "g": "hero"}, {"x": 2, "y": 3, "g": "hero"},
+        {"x": 1, "y": 2, "g": "base"}, {"x": 2, "y": 2, "g": "base"}
+      ]},
+      "layer": [
+        {
+          "mark": "line",
+          "encoding": {
+            "x": {"field": "x", "type": "quantitative"},
+            "y": {"field": "y", "type": "quantitative"},
+            "detail": {"field": "g"},
+            "strokeWidth": {"condition": {"test": "datum.g == 'hero'", "value": 4.0}, "value": 1.0},
+            "opacity": {"condition": {"test": "datum.g == 'hero'", "value": 1.0}, "value": 0.3}
+          }
+        },
+        {
+          "mark": {"type": "point", "filled": true},
+          "encoding": {
+            "x": {"field": "x", "type": "quantitative"},
+            "y": {"field": "y", "type": "quantitative"},
+            "shape": {"condition": {"test": "datum.g == 'hero'", "value": "diamond"}, "value": "circle"}
+          }
+        }
+      ]
+    }"##;
+    let cd = draw(cond_spec, &mut Estimate).unwrap();
+    let widths: Vec<f32> = cd
+        .scene
+        .shapes
+        .iter()
+        .filter_map(|s| match s {
+            VectorShape::Path(p) if !p.closed && p.paint.stroke.is_some() => {
+                Some(p.paint.stroke_width)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(widths.iter().any(|&w| (w - 4.0).abs() < 0.05), "missing hero strokeWidth: {widths:?}");
+    assert!(widths.iter().any(|&w| (w - 1.0).abs() < 0.05), "missing base strokeWidth: {widths:?}");
+    let has_faded_line = cd.scene.shapes.iter().any(|s| match s {
+        VectorShape::Path(p) => {
+            matches!(p.paint.stroke, Some(Color::Faded((_, a))) if (a - 0.3).abs() < 0.05)
+        }
+        _ => false,
+    });
+    assert!(has_faded_line, "expected conditional 0.3 opacity line");
+    let diamonds =
+        cd.scene.shapes.iter().filter(|s| matches!(s, VectorShape::Path(p) if p.closed)).count();
+    let circles = cd.scene.shapes.iter().filter(|s| matches!(s, VectorShape::Circle(_))).count();
+    assert_eq!(diamonds, 2, "expected 2 conditional diamond points");
+    assert_eq!(circles, 2, "expected 2 fallback circle points");
 }
 
 #[test]
@@ -553,15 +807,16 @@ fn dark(token: &str) -> u32 {
         "text-faint" => 0x6b6b76,
         "border" => 0x26262b,
         "border-strong" => 0x34343b,
+        "surface" => 0x18181b,
         "code-bg" => 0x141417,
-        "series-1" => 0x6ea8fe,
-        "series-2" => 0xa3e635,
-        "series-3" => 0xc084fc,
-        "series-4" => 0xfbbf24,
-        "series-5" => 0x4ade80,
-        "series-6" => 0xf472b6,
-        "series-7" => 0x2dd4bf,
-        "series-8" => 0x94a3b8,
+        "series-1" => 0x5b92f5,
+        "series-2" => 0xcfa43e,
+        "series-3" => 0xc494f7,
+        "series-4" => 0xe07a3d,
+        "series-5" => 0x52ad6c,
+        "series-6" => 0xe06b92,
+        "series-7" => 0x36ab9a,
+        "series-8" => 0x949ca8,
         _ => 0xff00ff,
     }
 }

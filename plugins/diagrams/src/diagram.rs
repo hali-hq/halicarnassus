@@ -7,7 +7,7 @@
 //! plugin shows it scaled to the message's width, and full size (zoomable)
 //! when expanded.
 
-use hal_sdk::{Color, TextMeasure, VectorScene, Weight};
+use hal_sdk::{Color, TextMeasure, VectorPath, VectorScene, VectorShape, Weight};
 
 /// A block drawn.
 pub struct Diagram {
@@ -15,6 +15,13 @@ pub struct Diagram {
     pub kind: String,
     /// `contain`, one unit a px at actual size.
     pub scene: VectorScene,
+    /// True when the scene already draws its own title (so the inline card
+    /// doesn't repeat a redundant caption above it).
+    pub titled: bool,
+    /// True for charts laid out to the pane's width (e.g. tall horizontal bars
+    /// or stacked dashboards), which shouldn't be squished horizontally by the
+    /// diagram height cap.
+    pub is_chart: bool,
 }
 
 /// A block drawn, or why not (shown under its source, so keep it short:
@@ -70,18 +77,20 @@ pub mod look {
 
     pub const TEXT: &str = "text";
     pub const TEXT_MUTED: &str = "text-muted";
+    pub const CARD_BG: &str = "surface";
     pub const NODE_FILL: &str = "surface-raised";
     pub const NODE_STROKE: &str = "border-strong";
-    pub const EDGE: &str = "text-faint";
-    /// Behind a label on a line, so the line doesn't run through it.
-    pub const LABEL_BG: &str = "code-bg";
+    pub const EDGE: &str = "text-muted";
+    /// Behind a label on a line or a translucent note, so lines don't run
+    /// through it (uses `surface-raised` so it stays opaque in Glass too).
+    pub const LABEL_BG: &str = NODE_FILL;
     pub const GROUP_STROKE: &str = "border";
 
     pub const STROKE: f32 = 1.;
-    pub const EDGE_WIDTH: f32 = 1.25;
-    pub const RADIUS: f32 = 6.;
+    pub const EDGE_WIDTH: f32 = 1.4;
+    pub const RADIUS: f32 = 8.;
     /// Space around the whole drawing.
-    pub const MARGIN: f32 = 8.;
+    pub const MARGIN: f32 = 14.;
 }
 
 /// A soft tint of the theme's `token`.
@@ -91,6 +100,70 @@ pub fn faded(token: &str, opacity: f32) -> Color {
 
 pub fn token(token: &str) -> Color {
     Color::Token(token.into())
+}
+
+/// A closed polygon through `pts` with corners softened by `radius` px.
+pub fn rounded_polygon(pts: &[(f32, f32)], radius: f32) -> VectorPath {
+    let n = pts.len();
+    if n < 3 || radius <= 0. {
+        return VectorPath::polyline(pts.iter().copied()).close();
+    }
+    let step = |from: (f32, f32), to: (f32, f32), dist: f32| -> (f32, f32) {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let len = dx.hypot(dy);
+        if len < 1e-3 {
+            return from;
+        }
+        let d = dist.min(len * 0.4);
+        (from.0 + dx / len * d, from.1 + dy / len * d)
+    };
+    let mut corners = Vec::with_capacity(n);
+    for i in 0..n {
+        let prev = pts[(i + n - 1) % n];
+        let curr = pts[i];
+        let next = pts[(i + 1) % n];
+        corners.push((step(curr, prev, radius), curr, step(curr, next, radius)));
+    }
+    let mut path = VectorPath::new(corners[0].2);
+    for i in 1..=n {
+        let (a, c, b) = corners[i % n];
+        // Cubic approximation of a quadratic corner at `c`.
+        let c1 = (a.0 + (c.0 - a.0) * 0.67, a.1 + (c.1 - a.1) * 0.67);
+        let c2 = (b.0 + (c.0 - b.0) * 0.67, b.1 + (c.1 - b.1) * 0.67);
+        path = path.line_to(a).cubic_to(c1, c2, b);
+    }
+    path.close()
+}
+
+/// A clean database cylinder filling `(x0, y0)..(x1, y1)` with elliptical top
+/// cap and curved bottom edge.
+pub fn cylinder_shapes(
+    (x0, y0, x1, y1): (f32, f32, f32, f32),
+    fill: Color,
+    stroke: Color,
+    width: f32,
+    dashed: bool,
+) -> Vec<VectorShape> {
+    let h = (y1 - y0).max(16.);
+    let ry = (h * 0.14).clamp(4.5, 7.5);
+    let cy_top = y0 + ry;
+    let cy_bot = y1 - ry;
+    let k = ry * 1.333;
+    let body = VectorPath::new((x0, cy_top))
+        .cubic_to((x0, cy_top - k), (x1, cy_top - k), (x1, cy_top))
+        .line_to((x1, cy_bot))
+        .cubic_to((x1, cy_bot + k), (x0, cy_bot + k), (x0, cy_bot))
+        .close()
+        .fill(fill)
+        .stroke(stroke.clone(), width);
+    let rim = VectorPath::new((x0, cy_top))
+        .cubic_to((x0, cy_top + k), (x1, cy_top + k), (x1, cy_top))
+        .stroke(stroke, width);
+    if dashed {
+        vec![body.dashed(5., 4.).into(), rim.dashed(5., 4.).into()]
+    } else {
+        vec![body.into(), rim.into()]
+    }
 }
 
 /// `text`, `width` px wide, broken at spaces to about `max`.
