@@ -1,6 +1,7 @@
 {
   "blocked-by": [
-    "T-3q0j"
+    "T-3q0j",
+    "T-inue"
   ],
   "comments": [
     {
@@ -20,5 +21,5 @@
   "size": "l",
   "status": "todo",
   "title": "Remote client 3/5: qualified routing, local-I/O boundary, read-only sidebar and transcripts",
-  "updated": 1796094886
+  "updated": 1796097848
 }

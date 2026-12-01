@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-4iwo"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796097851,
+      "by": "Paulius Imbrasas",
+      "text": "Split on 2026-12-01: this task is the host side only (Opus worker). The Settings → Computers section is T-inue (a Neon UI worker, after this lands). Here: expose host calls for that section (list servers with state and counts, add by link, the digits to compare, confirm or cancel, rename, forget) and test them without the UI: unit tests, plus a dev hook or hal-driven path on test instances. Stage 1's crates/remote-client is the client to drive (see 05f1cb13 and the stage 1 report in its history entry). Its user-facing texts still say \"the Mac\"/\"this phone\": word them for a desktop client where the desktop shows them.",
+      "thread": "Desktop remote session support"
+    }
+  ],
   "created": 1796094798,
   "description": "Stage 2 of T-km5m (docs/design/desktop-remote-client.md, \"Transport and credentials\"). One client per paired server, driven by the host (background sockets with limits, coalesced delivery, no idle frame clock). Device id and token in the Keychain, keyed by profile and server id, with the full lifecycle (locked, re-pair, forget, revoked; an unauthenticated refusal never erases a credential). Settings → Computers: add by pasted link with the digit comparison, state, rename, forget. Bonjour browsing on the Mac and mDNS advertising on Linux. Payload limits against a hostile server; no re-export loops.",
   "id": "T-3q0j",
@@ -13,5 +20,5 @@
   "size": "l",
   "status": "todo",
   "title": "Remote client 2/5: transport, Keychain credentials, Settings → Computers, discovery",
-  "updated": 1796094798
+  "updated": 1796097851
 }

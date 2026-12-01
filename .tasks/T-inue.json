@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-3q0j"
+  ],
+  "comments": [],
+  "created": 1796097845,
+  "description": "The UI half of stage 2 of T-km5m (docs/design/desktop-remote-client.md): a Settings → Computers section built on the host calls T-3q0j adds. It lists paired servers with their state (connected, connecting, offline, unpaired) and their project and thread counts. Add a computer: paste a pairing link, see the six digits, confirm they match. Rename and Forget. Keyboard-first, as the other Settings sections. Goes to a Gemini 4 Neon (high) thread that can run a test instance (a --headless server plus a background desktop) and see what it builds. Screenshots go to the user before merging.",
+  "id": "T-inue",
+  "labels": [
+    "remote",
+    "ui"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Remote client 2b/5: Settings → Computers (UI)",
+  "updated": 1796097845
+}
