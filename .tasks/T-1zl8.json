@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796160253,
+  "description": "Support rich interactive inline visuals in conversations (sliders, pickers, hover crosshairs, custom layouts) like Claude Desktop's \"Made a visual\" artifacts—either via Vega-Lite interactive `params` / native widgets or a sandboxed webview. Deferred while we first do the native visual and Vega-Lite design pass on `hal.diagrams`.",
+  "id": "T-1zl8",
+  "labels": [
+    "diagrams"
+  ],
+  "priority": 0,
+  "size": "xl",
+  "status": "backlog",
+  "title": "Interactive visuals in conversations (Claude Desktop 'Made a visual' style)",
+  "updated": 1796160253
+}
