@@ -7,8 +7,10 @@
 //! language and source. Each block is drawn once (parse, measure, lay out:
 //! see [`diagram`]) into a `contain` vector scene, cached by a hash of its
 //! source, and shown scaled to the message's width. Its header expands it
-//! into the `expanded` window, where the host pans and zooms it (`pan-zoom`)
-//! and our keys do the same; and copies its source.
+//! over the whole window (`expanded`), where the host pans and zooms it
+//! (`pan-zoom`) and our keys do the same; and copies its source. There ← and
+//! → (or a strip of small drawings) step through every diagram in the
+//! thread it came from (see [`gallery`]).
 //!
 //! A block it can't draw (a kind not done yet, a syntax error) shows its
 //! source with a one-line note saying why. Hotspots (`click` in Mermaid)
@@ -16,15 +18,12 @@
 //! back as actions.
 
 pub mod diagram;
+pub mod gallery;
 pub mod mermaid;
 pub mod vegalite;
 
-use std::{
-    collections::hash_map::DefaultHasher,
-    hash::{Hash, Hasher},
-};
-
 use diagram::{Diagram, Drawn, Measure};
+use gallery::{Slide, key_of};
 use hal_sdk::{
     interests::{self, Interest, Topic},
     *,
@@ -37,6 +36,15 @@ const FENCE: &str = "fence";
 const EXPANDED: &str = "expanded";
 /// Blocks kept drawn. A long thread's worth; the oldest go first.
 const CACHE: usize = 96;
+/// The most blocks the expanded view steps through, nearest the one
+/// expanded. Only the ones on screen are drawn (see `draw_shown`).
+const GALLERY_MAX: usize = 48;
+/// A drawing in the expanded view's strip, and the space between them.
+const THUMB_W: f32 = 144.;
+const THUMB_H: f32 = 72.;
+const THUMB_GAP: f32 = 8.;
+/// Space either side of the strip.
+const STRIP_PAD: f32 = 24.;
 /// An inline drawing is no taller than this: a tall one shows narrower…
 const MAX_INLINE_HEIGHT: f32 = 800.;
 /// …but height-capping alone won't shrink it below this share of actual size,
@@ -61,14 +69,17 @@ const PNG_SCALE: f32 = 2.;
 const COPIED_MS: u32 = 1500;
 
 /// The window's keys: (name, title, defaults).
-const KEYS: [(&str, &str, &[&str]); 9] = [
+/// ← and → step between diagrams, as they step between files in `hal.preview`.
+const KEYS: [(&str, &str, &[&str]); 11] = [
+    ("diagram-prev", "Diagram: Previous in the thread", &["left"]),
+    ("diagram-next", "Diagram: Next in the thread", &["right"]),
     ("diagram-zoom-in", "Diagram: Zoom in", &["cmd-=", "="]),
     ("diagram-zoom-out", "Diagram: Zoom out", &["cmd--", "-"]),
     ("diagram-fit", "Diagram: Fit to the window", &["cmd-0", "0"]),
-    ("diagram-left", "Diagram: Look left", &["left", "h"]),
-    ("diagram-right", "Diagram: Look right", &["right", "l"]),
-    ("diagram-up", "Diagram: Look up", &["up", "k"]),
-    ("diagram-down", "Diagram: Look down", &["down", "j"]),
+    ("diagram-left", "Diagram: Look left", &["shift-left", "h"]),
+    ("diagram-right", "Diagram: Look right", &["shift-right", "l"]),
+    ("diagram-up", "Diagram: Look up", &["up", "shift-up", "k"]),
+    ("diagram-down", "Diagram: Look down", &["down", "shift-down", "j"]),
     ("diagram-copy", "Diagram: Copy its source", &["c"]),
     ("diagram-copy-png", "Diagram: Copy as PNG", &["p"]),
 ];
@@ -98,8 +109,13 @@ struct Entry {
 struct Diagrams {
     /// Drawn blocks, the most recently shown last.
     cache: Vec<Entry>,
-    /// The block the window shows.
-    expanded: Option<u64>,
+    /// What the expanded view steps through, by key: the thread's blocks in
+    /// order, or just the one expanded when it isn't in a thread.
+    gallery: Vec<Slide>,
+    /// Which of them it shows.
+    index: usize,
+    /// The thread last expanded from, read item by item.
+    scan: gallery::ThreadScan,
     /// The keys bound to `KEYS` now, once asked.
     keys: Option<Vec<(&'static str, Vec<String>)>>,
     /// The window view last given the keyboard: once per opening.
@@ -113,7 +129,10 @@ impl Plugin for Diagrams {
         let manifest = manifest(ID, "Diagrams")
             .description("Mermaid diagrams and Vega-Lite charts, drawn natively in messages")
             .panel(FENCE, "Diagram")
-            .window(EXPANDED, "Diagram", WindowSize::Dialog)
+            // Opened only full-window (`host::open_fullscreen`); as a viewer
+            // it stays out of ⌘K and pane pickers, as `hal.preview` does.
+            .panel(EXPANDED, "Diagram")
+            .viewer(ID, EXPANDED)
             .fence("mermaid", FENCE)
             .fence("vega-lite", FENCE)
             .fence("vegalite", FENCE)
@@ -142,15 +161,17 @@ impl Plugin for Diagrams {
         }
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         match event {
             UiEvent::Action(action) => {
                 let (name, arg) = action.split_once(':').unwrap_or((&action, ""));
                 let key = u64::from_str_radix(arg, 16).ok();
                 match (name, key) {
-                    ("expand", Some(key)) => self.expand(key),
+                    ("expand", Some(key)) => self.expand(key, view.map(|v| v.id)),
+                    ("go", Some(key)) => self.go(key),
                     ("copy", Some(key)) => self.copy(key),
                     ("copy-png", Some(key)) => self.copy_png(key),
+                    ("close", _) => host::close_modal(),
                     // Hotspots that aren't links (`click X call f()`): nothing yet.
                     _ => {}
                 }
@@ -199,15 +220,19 @@ impl Diagrams {
             self.focused = Some(view.id);
             host::focus_view_itself(view.id);
         }
-        let entry = self.expanded.and_then(|key| self.cache.iter().find(|e| e.key == key));
+        self.draw_shown(view.width);
+        let entry = self.expanded().and_then(|key| self.cache.iter().find(|e| e.key == key));
         let Some(entry) = entry else {
             return div()
                 .size_full()
                 .flex_col()
                 .items_center()
                 .justify_center()
+                .gap(12.)
+                .bg("surface")
                 .text_color("text-faint")
-                .child(text("Nothing to show"));
+                .child(text("Nothing to show"))
+                .child(ghost_button("Close").on_click("close"));
         };
         let stage = match &entry.drawn {
             Ok(d) => div()
@@ -222,7 +247,54 @@ impl Diagrams {
                 view.form_factor,
             )),
         };
-        div().size_full().flex_col().child(stage).child(self.hints(entry))
+        let total = self.gallery.len();
+        div()
+            .size_full()
+            .flex_col()
+            .bg("surface")
+            .child(top_bar(entry, (total > 1).then_some((self.index, total))))
+            .child(stage)
+            .when(total > 1, |d| d.child(self.strip(view.width)))
+            .child(self.hints(entry))
+    }
+
+    /// The gallery, small, as many as fit around the one shown.
+    fn strip(&self, width: f32) -> El {
+        let shown = gallery::window(self.gallery.len(), self.index, thumbs_fitting(width));
+        div()
+            .flex_none()
+            .flex_row()
+            .justify_center()
+            .gap(THUMB_GAP)
+            .px(STRIP_PAD)
+            .py(10.)
+            .border_t(1.)
+            .border_color("border")
+            .children(self.gallery[shown.clone()].iter().zip(shown).filter_map(|(slide, ix)| {
+                let entry = self.cache.iter().find(|e| e.key == slide.key)?;
+                Some(thumb(entry, ix == self.index, |d| {
+                    // The message's scene: a block scrolled out of view
+                    // hasn't set it.
+                    vector(&scene_name(entry.key, false), &d.scene)
+                }))
+            }))
+    }
+
+    /// Draw what the expanded view shows (the strip's blocks, then the
+    /// current one, so it's dropped last). Only those: drawing a long
+    /// thread's whole gallery at once could push the blocks other panes
+    /// show out of the cache, and blank them.
+    fn draw_shown(&mut self, width: f32) {
+        let gallery = std::mem::take(&mut self.gallery);
+        let strip = if gallery.len() > 1 {
+            gallery::window(gallery.len(), self.index, thumbs_fitting(width))
+        } else {
+            0..0
+        };
+        for slide in strip.chain(self.index..=self.index).filter_map(|ix| gallery.get(ix)) {
+            self.entry(&slide.lang, &slide.source);
+        }
+        self.gallery = gallery;
     }
 
     /// The window's footer: what the keys do.
@@ -252,14 +324,19 @@ impl Diagrams {
             .border_color("border")
             .text_xs()
             .text_color("text-faint")
-            .child(text(kind_of(entry)).text_color("text-muted"))
             .child(div().flex_1())
+            .when(self.gallery.len() > 1, |d| {
+                d.child(hint(format!("{} {}", key("diagram-prev"), key("diagram-next")), "switch"))
+            })
             .child(hint(
                 format!("{} {}", key("diagram-zoom-in"), key("diagram-zoom-out")),
                 "zoom (or pinch, ⌘-scroll)",
             ))
             .child(hint(key("diagram-fit"), "fit (or double-click)"))
-            .child(hint("← ↑ → ↓".into(), "look about (or drag)"))
+            .child(hint(
+                ["diagram-left", "diagram-up", "diagram-right", "diagram-down"].map(key).join(" "),
+                "look about (or drag)",
+            ))
             .child(
                 div()
                     .flex_row()
@@ -298,13 +375,66 @@ impl Diagrams {
         self.cache.last().expect("just pushed")
     }
 
-    fn expand(&mut self, key: u64) {
-        if !self.cache.iter().any(|e| e.key == key) {
+    /// The block the expanded view shows.
+    fn expanded(&self) -> Option<u64> {
+        self.gallery.get(self.index).map(|s| s.key)
+    }
+
+    /// Expand block `key`, from the fence view `from`: with the blocks in
+    /// that view's thread to step through (drawn as they're shown).
+    fn expand(&mut self, key: u64, from: Option<u64>) {
+        let Some(clicked) = self.cache.iter().find(|e| e.key == key).map(|e| Slide {
+            key,
+            lang: e.lang.clone(),
+            source: e.source.clone(),
+        }) else {
             return;
-        }
-        self.expanded = Some(key);
+        };
+        let slides = from
+            .and_then(thread_of)
+            .map(|thread| gallery::around(self.thread_blocks(&thread), key, GALLERY_MAX))
+            .unwrap_or_default();
+        // Not in a thread (a file, a plan), or not found there: just it.
+        self.gallery = if slides.is_empty() { vec![clicked] } else { slides };
+        self.index = self.gallery.iter().position(|s| s.key == key).unwrap_or(0);
         self.focused = None;
-        host::open_modal(&format!("{ID}/{EXPANDED}"), "{}");
+        // The whole window, as `hal.preview` shows pictures: a dialog was too small.
+        host::open_fullscreen(&format!("{ID}/{EXPANDED}"), "{}");
+    }
+
+    /// Every block the replies in `thread` draw, in order (only items
+    /// changed since the last opening are read again). The user's own
+    /// messages show as text, so a block pasted there isn't one.
+    fn thread_blocks(&mut self, thread: &str) -> Vec<gallery::Block> {
+        let items = host::thread_items(thread).into_iter().map(|k| (k.id, k.rev));
+        self.scan.blocks(thread, items, |id| match host::thread_item(thread, id)? {
+            Item::Assistant((text, _)) => Some(text),
+            _ => None,
+        })
+    }
+
+    /// Show the gallery's block `key`.
+    fn go(&mut self, key: u64) {
+        if let Some(ix) = self.gallery.iter().position(|s| s.key == key) {
+            self.index = ix;
+        }
+        // The expanded view renders again after the event (the blocks in
+        // messages don't: they draw only from their props).
+    }
+
+    /// Step one block `forward` or back; with nothing to step to, ← and → pan
+    /// as they did before there was a gallery.
+    fn step(&mut self, forward: bool, key: u64) {
+        if self.gallery.len() > 1 {
+            self.index = if forward {
+                (self.index + 1).min(self.gallery.len() - 1)
+            } else {
+                self.index.saturating_sub(1)
+            };
+        } else {
+            let op = if forward { VectorZoomOp::PanRight } else { VectorZoomOp::PanLeft };
+            host::vector_zoom(&scene_name(key, true), op);
+        }
     }
 
     fn copy(&mut self, key: u64) {
@@ -358,8 +488,10 @@ impl Diagrams {
     }
 
     fn run(&mut self, name: &str) {
-        let Some(key) = self.expanded else { return };
+        let Some(key) = self.expanded() else { return };
         let op = match name {
+            "diagram-prev" => return self.step(false, key),
+            "diagram-next" => return self.step(true, key),
             "diagram-zoom-in" => VectorZoomOp::ZoomIn,
             "diagram-zoom-out" => VectorZoomOp::ZoomOut,
             "diagram-fit" => VectorZoomOp::Fit,
@@ -426,11 +558,98 @@ fn props(props: &str) -> Option<(String, String)> {
     Some((lang, source))
 }
 
-fn key_of(lang: &str, source: &str) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    lang.to_ascii_lowercase().hash(&mut hasher);
-    source.hash(&mut hasher);
-    hasher.finish()
+/// The thread the view `view` is in: the one its nearest thread-showing
+/// ancestor shows.
+fn thread_of(view: u64) -> Option<String> {
+    let views = host::views();
+    let mut id = view;
+    // At most one step per view: a parent loop can't spin.
+    for _ in 0..views.len() {
+        let entry = views.iter().find(|v| v.id == id)?;
+        // An empty id is a draft: no thread yet.
+        if let Some(thread) = entry.reference.strip_prefix("thread:").filter(|t| !t.is_empty()) {
+            return Some(thread.to_owned());
+        }
+        id = entry.parent?;
+    }
+    None
+}
+
+/// How many drawings the strip has room for in a view `width` across.
+fn thumbs_fitting(width: f32) -> usize {
+    if width <= 0. {
+        // Not laid out yet: the view renders again once it is.
+        return 1;
+    }
+    let fits = ((width - 2. * STRIP_PAD + THUMB_GAP) / (THUMB_W + THUMB_GAP)).floor();
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped to 1..=GALLERY_MAX and floored, so it neither wraps nor truncates"
+    )]
+    let fits = fits.clamp(1., GALLERY_MAX as f32) as usize;
+    fits
+}
+
+/// One block in the strip: its drawing (`make_picture`), outlined when it's
+/// the one shown.
+fn thumb(entry: &Entry, current: bool, make_picture: impl FnOnce(&Diagram) -> El) -> El {
+    let frame = div()
+        .id(format!("thumb-{:016x}", entry.key))
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .w(THUMB_W)
+        .h(THUMB_H)
+        .p(4.)
+        .rounded(6.)
+        .border(2.)
+        .border_color(if current { "accent" } else { "border" })
+        .bg("code-bg")
+        .opacity(if current { 1. } else { 0.65 })
+        .hover(|s| s.opacity(1.))
+        .tooltip(kind_of(entry))
+        .on_click(format!("go:{:016x}", entry.key));
+    match &entry.drawn {
+        Ok(d) => frame.child(make_picture(d).size_full()),
+        Err(_) => frame.text_color("text-faint").child(icon("alert").size(16.)),
+    }
+}
+
+/// The full-window view's title row: what it is, which of the gallery's
+/// (`position`: index and count, when there's more than one), and a close
+/// button (a fullscreen panel has no frame of its own).
+fn top_bar(entry: &Entry, position: Option<(usize, usize)>) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(12.)
+        .h(44.)
+        // Clear of the window's traffic lights.
+        .pl(84.)
+        .pr(12.)
+        .border_b(1.)
+        .border_color("border")
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex_row()
+                .items_baseline()
+                .gap(8.)
+                .child(text(kind_of(entry)).semibold().truncate())
+                .when_some(position, |d, (ix, total)| {
+                    d.child(
+                        text(format!("{} of {total}", ix + 1))
+                            .text_xs()
+                            .text_color("text-faint")
+                            .nowrap(),
+                    )
+                }),
+        )
+        .child(icon_button("x").on_click("close").tooltip("Close (Esc)"))
 }
 
 /// The scene a block is drawn as: one for messages, another for the window,
@@ -786,6 +1005,43 @@ mod tests {
             assert_eq!(pads, vec![INLINE_PAD]);
             assert_eq!(max_ws, vec![inline_max_width(w, h, ff)]);
         }
+    }
+
+    #[test]
+    fn strip_fits_whole_thumbs_and_always_one() {
+        assert_eq!(thumbs_fitting(0.), 1);
+        assert_eq!(thumbs_fitting(10.), 1);
+        let one = 2. * STRIP_PAD + THUMB_W;
+        assert_eq!(thumbs_fitting(one), 1);
+        assert_eq!(thumbs_fitting(one + THUMB_GAP + THUMB_W), 2);
+        assert_eq!(thumbs_fitting(one + THUMB_GAP + THUMB_W - 1.), 1);
+        assert_eq!(thumbs_fitting(1.0e6), GALLERY_MAX);
+    }
+
+    #[test]
+    fn top_bar_says_which_of_the_gallery() {
+        let entry = sample_entry("mermaid", "flowchart LR\n  A --> B");
+        let alone = texts(top_bar(&entry, None));
+        assert_eq!(alone, vec!["mermaid · flowchart"]);
+        let third = texts(top_bar(&entry, Some((2, 7))));
+        assert_eq!(third, vec!["mermaid · flowchart", "3 of 7"]);
+        assert_eq!(click_actions(top_bar(&entry, None)), vec!["close"]);
+    }
+
+    #[test]
+    fn thumb_goes_to_its_block_and_outlines_the_current_one() {
+        let entry = sample_entry("mermaid", "flowchart LR\n  A --> B");
+        let go = format!("go:{:016x}", entry.key);
+        assert_eq!(click_actions(thumb(&entry, false, |_| div())), vec![go]);
+        let border = |el: El| {
+            el.into_nodes().into_iter().flat_map(|n| n.style).find_map(|s| match s {
+                Style::BorderColor(c) => Some(format!("{c:?}")),
+                _ => None,
+            })
+        };
+        assert_ne!(border(thumb(&entry, true, |_| div())), border(thumb(&entry, false, |_| div())));
+        let broken = sample_entry("mermaid", "gantt\n  title nope");
+        assert_eq!(icons(thumb(&broken, false, |_| div())), vec!["alert"]);
     }
 
     #[test]
