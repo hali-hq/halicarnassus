@@ -1,0 +1,63 @@
+name: Linux
+
+# The host must keep building on Linux, where it runs headless as a server
+# (docs/linux-server.md), though nobody builds it there day to day: code that
+# only macOS compiles, or that only macOS calls (dead code, so a warning
+# here), slips in unnoticed. This checks every push to main that touches the
+# host, with warnings as errors, and runs the host's tests (T-w46e). The
+# release (release.yml) builds the real tarballs.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "assets/**"
+      - "plugins/sdk/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "pricing.json"
+      - ".github/workflows/linux.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: linux-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Build and test the host
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v7
+
+      # What GPUI's Linux platform links against (Zed's script/linux), as in
+      # release.yml's Linux job.
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libfontconfig-dev \
+            libglib2.0-dev libssl-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev \
+            libzstd-dev pkg-config
+
+      # Pinned with release.yml (and Cargo.toml's rust-version).
+      - uses: dtolnay/rust-toolchain@1.100
+
+      # Saved when a test fails too, so a red main doesn't rebuild from cold.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      # A build, not a check: the tests reuse what it compiled.
+      - name: Build
+        run: cargo build --bins
+
+      - name: Test
+        run: cargo test --bin halicarnassus --bin hal

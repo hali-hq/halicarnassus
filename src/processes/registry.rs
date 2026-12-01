@@ -753,13 +753,15 @@ fn run(
             // after a signal to end them (quitting waits for it).
             let mut fast_until = None;
             let mut next_check = Instant::now();
+            // The member found last time, checked first next time.
+            let mut member = None;
             loop {
                 let now = Instant::now();
                 if waiter_shared.signalled.swap(false, Ordering::AcqRel) {
                     fast_until = Some(now + GROUP_FAST_FOR);
                 }
                 if fast_until.is_some_and(|until| now < until) || now >= next_check {
-                    if !group_has_others(pid) {
+                    if !group_has_others(pid, &mut member) {
                         break;
                     }
                     next_check = now + GROUP_POLL;
@@ -836,7 +838,7 @@ fn reap(pid: i32) {
 /// Whether process group `pgid` has members other than its leader (pid
 /// `pgid`, a zombie by now): background jobs it left.
 #[cfg(target_os = "macos")]
-fn group_has_others(pgid: i32) -> bool {
+fn group_has_others(pgid: i32, _member: &mut Option<i32>) -> bool {
     // `<sys/proc_info.h>`: list a process group's members.
     const PROC_PGRP_ONLY: u32 = 2;
     let mut pids = [0 as libc::pid_t; 32];
@@ -849,9 +851,52 @@ fn group_has_others(pgid: i32) -> bool {
     pids[..count.min(pids.len())].iter().any(|&p| p != 0 && p != pgid)
 }
 
-/// Elsewhere a group's members can't be listed this way: reap right away.
-#[cfg(not(target_os = "macos"))]
-fn group_has_others(_pgid: i32) -> bool {
+/// Whether process group `pgid` has members other than its leader: on
+/// Linux, a live process in `/proc` whose `stat` names that group. Polled
+/// from the process's waiter thread while the group has jobs left, so the
+/// member found last time (`member`) is checked first: one file read while
+/// it lives, a scan of `/proc` only once it's gone. (A pid reused since
+/// can't pass for a member: the group's id stays taken while its leader is
+/// a zombie.)
+#[cfg(target_os = "linux")]
+fn group_has_others(pgid: i32, member: &mut Option<i32>) -> bool {
+    let is_member = |pid: i32| {
+        pid != pgid
+            && std::fs::read(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| stat_member(&stat))
+                // A zombie can't be signalled or hold anything: not a job.
+                .is_some_and(|(state, group)| group == pgid && !matches!(state, b'Z' | b'X'))
+    };
+    if member.is_some_and(is_member) {
+        return true;
+    }
+    let found = std::fs::read_dir("/proc").ok().and_then(|entries| {
+        entries
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+            .find(|&pid| is_member(pid))
+    });
+    *member = found;
+    found.is_some()
+}
+
+/// The state and process group in a `/proc/<pid>/stat` line: the first and
+/// third fields after the command, which is in parentheses and may hold
+/// spaces, `)` and bytes that aren't UTF-8.
+#[cfg(target_os = "linux")]
+fn stat_member(stat: &[u8]) -> Option<(u8, i32)> {
+    let after_command = &stat[stat.iter().rposition(|&b| b == b')')? + 1..];
+    let mut fields = std::str::from_utf8(after_command).ok()?.split_whitespace();
+    let state = fields.next()?.bytes().next()?;
+    // Past the parent's pid.
+    let group = fields.nth(1)?.parse().ok()?;
+    Some((state, group))
+}
+
+/// Elsewhere a group's members can't be listed: reap right away.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn group_has_others(_pgid: i32, _member: &mut Option<i32>) -> bool {
     false
 }
 
@@ -1100,6 +1145,17 @@ mod tests {
         assert_eq!(wait(sleeps, Some(libc::SIGKILL)), Ended::Zombie(None));
         // Not our child: never to be signalled as if it were.
         assert_eq!(super::wait_exit(1), Ended::Gone);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stat_member_reads_past_the_command() {
+        let stat = b"1234 (my (odd) cmd) S 1 4321 4321 0 -1 4194560 0 0";
+        assert_eq!(super::stat_member(stat), Some((b'S', 4321)));
+        // A name cut inside a multibyte character, and a zombie.
+        let stat = b"1234 (skript\xc4) Z 1 4321 4321 0";
+        assert_eq!(super::stat_member(stat), Some((b'Z', 4321)));
+        assert_eq!(super::stat_member(b"garbage"), None);
     }
 
     #[test]
