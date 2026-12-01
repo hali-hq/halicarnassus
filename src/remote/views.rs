@@ -1719,6 +1719,7 @@ pub fn test_connection(conn: u64, cx: &mut App) -> impl Fn() -> Vec<String> + us
             mode: proto::Mode::Full,
             out: outbox,
             open: HashMap::new(),
+            granted: Default::default(),
         },
     );
     cx.set_global(remote);

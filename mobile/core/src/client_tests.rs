@@ -8,7 +8,86 @@ use hal_remote_proto::{ClientMessage, ReplyResult, Response, ServerMessage};
 use tungstenite::Message;
 
 use super::*;
-use crate::wire::tests::Server;
+
+/// The bytes between the test's server and its WebSocket.
+#[derive(Default)]
+struct Pipe {
+    input: std::collections::VecDeque<u8>,
+    output: Vec<u8>,
+}
+
+impl std::io::Read for Pipe {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.input.is_empty() {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        self.input.read(buf)
+    }
+}
+
+impl std::io::Write for Pipe {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.output.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The Mac's side of one connection, in memory.
+struct Server {
+    ws: tungstenite::WebSocket<Pipe>,
+}
+
+impl Server {
+    /// The `101` answering `request` (the client's upgrade request), with
+    /// `extra` headers.
+    fn upgrade(request: &[u8], extra: &str) -> Vec<u8> {
+        let request = std::str::from_utf8(request).unwrap();
+        let key = request
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("Sec-WebSocket-Key: ")
+                    .or_else(|| line.strip_prefix("sec-websocket-key: "))
+            })
+            .expect("a key");
+        let accept = tungstenite::handshake::derive_accept_key(key.trim().as_bytes());
+        format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n{extra}\r\n"
+        )
+        .into_bytes()
+    }
+
+    fn new() -> Self {
+        let role = tungstenite::protocol::Role::Server;
+        Server { ws: tungstenite::WebSocket::from_raw_socket(Pipe::default(), role, None) }
+    }
+
+    /// `message` as the bytes on the wire.
+    fn say(&mut self, message: Message) -> Vec<u8> {
+        self.ws.send(message).unwrap();
+        std::mem::take(&mut self.ws.get_mut().output)
+    }
+
+    /// What the client's `bytes` say: its messages, pings and pongs too.
+    fn hear(&mut self, bytes: &[u8]) -> Vec<Message> {
+        self.ws.get_mut().input.extend(bytes);
+        let mut heard = Vec::new();
+        loop {
+            match self.ws.read() {
+                Ok(message) => heard.push(message),
+                Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    return heard;
+                }
+                Err(tungstenite::Error::ConnectionClosed) => return heard,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+}
 
 /// What the fake platform was asked to do.
 #[derive(Debug, PartialEq)]
@@ -168,6 +247,7 @@ fn pairs_then_answers_requests() {
         lan_port: None,
         plugins: Vec::new(),
         catalog: None,
+        features: Vec::new(),
     };
     mac.reply(&client, hello.id, Response::Welcome(welcome));
     client.confirm_pairing(true);
@@ -381,6 +461,7 @@ fn the_wire_takes_sealed_frames_once_the_mac_proved_itself() {
             .map(|i| proto::PluginName { id: format!("p{i}"), name: format!("Plugin {i}") })
             .collect(),
         catalog: None,
+        features: Vec::new(),
     };
     let message =
         ServerMessage::Reply { id: hello_id, result: ReplyResult::Ok(Response::Welcome(welcome)) };
@@ -434,6 +515,7 @@ fn a_big_upload_over_a_slow_network_goes_out_as_writes_finish() {
         lan_port: None,
         plugins: Vec::new(),
         catalog: None,
+        features: Vec::new(),
     };
     mac.reply(&client, hello.id, Response::Welcome(welcome));
     fake.take();

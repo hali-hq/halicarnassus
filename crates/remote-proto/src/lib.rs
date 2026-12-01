@@ -144,6 +144,24 @@
 //! [`Event::OpenUrl`] for a web page, and
 //! [`Event::CapabilityRefused`] for a capability only the Mac can grant.
 //!
+//! # Features
+//!
+//! A client may ask for more than the base protocol in its hello
+//! ([`Request::Hello::features`]); the Mac grants those it knows
+//! ([`Welcome::features`]) and keeps to them **for that connection
+//! only**: an older phone on the same Mac gets exactly what it got before.
+//!
+//! - [`Feature::RichItems`]: every item it's sent (an open, earlier items,
+//!   live [`Event::Items`]) carries [`Item::meta`]: its revision, how its
+//!   row reads collapsed, its status, a short preview, who sent it, its
+//!   turn, and what detail there is to fetch.
+//! - [`Feature::ItemDetail`]: [`Request::ItemDetail`] reads an item's full
+//!   tool input, output or subagent steps, in chunks of at most
+//!   [`DETAIL_CHUNK`] bytes, [`MAX_DETAIL`] at most in all.
+//! - [`Feature::SeenApart`]: [`Request::OpenThread`] only subscribes; the
+//!   client says when the user looked with [`Request::MarkSeen`]. Without
+//!   it, opening a thread marks it seen, as it always has.
+//!
 //! # Compatibility
 //!
 //! [`PROTOCOL`] goes up only for changes an older peer would misread. New
@@ -153,8 +171,14 @@
 
 use serde::{Deserialize, Serialize};
 
+mod rich;
 pub mod secure;
 pub mod view;
+
+pub use rich::{
+    DETAIL_CHUNK, DetailChunk, DetailPart, DetailRequest, Feature, ItemMeta, ItemStatus,
+    MAX_DETAIL, PREVIEW_LIMIT, SenderInfo, SubStep, SubStepStatus, ToolMeta, TurnEndMeta, preview,
+};
 
 pub use view::{
     Catalog, FenceClaim, FormFactor, InputEvent, LinkOffer, LinkOrigin, ListRow, PanelOffer,
@@ -252,6 +276,11 @@ pub enum Request {
         mode: Mode,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         device_name: Option<String>,
+        /// What this client asks for beyond the base protocol (see
+        /// "Features"). An older app sends none; the [`Welcome::features`]
+        /// says which were granted.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        features: Vec<Feature>,
     },
     /// The models a new thread can use. Answered with [`Response::Models`].
     Models {
@@ -273,6 +302,17 @@ pub enum Request {
     OpenThread { thread: String, last: u32 },
     /// Stop sending its [`Event::Items`].
     CloseThread { thread: String },
+    /// The user looked at the thread: clear its unseen mark. Only on a
+    /// connection granted [`Feature::SeenApart`] (on others
+    /// [`Request::OpenThread`] marks it seen). Answered with
+    /// [`Response::Done`].
+    MarkSeen { thread: String },
+    /// A chunk of an item's detail, which [`ItemMeta`] items leave out or
+    /// cut short. Only on a connection granted [`Feature::ItemDetail`].
+    /// `rev`: the item's [`ItemMeta::rev`] the client holds; if the item
+    /// changed since, the reply is an error and the client asks again with
+    /// the newer revision. Answered with [`Response::ItemDetail`].
+    ItemDetail(DetailRequest),
     /// Up to `count` items before the item with id `before`, for scrolling
     /// back. Answered with [`Response::Transcript`].
     EarlierItems { thread: String, before: u64, count: u32 },
@@ -521,6 +561,10 @@ pub struct ImageRef(pub String);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "response", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per reply, made and serialized at once; boxing Welcome would change every match on it"
+)]
 pub enum Response {
     Welcome(Welcome),
     Models {
@@ -550,6 +594,8 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         scene: Option<VectorScene>,
     },
+    /// A chunk of an item's detail ([`Request::ItemDetail`]).
+    ItemDetail(DetailChunk),
     /// [`Request::TerminalScreen`]'s screen: one string per row, trailing
     /// spaces trimmed, `cols` × `rows` as the terminal is now.
     TerminalScreen {
@@ -601,6 +647,10 @@ pub struct Welcome {
     /// later changes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginName>,
+    /// The features of the hello's [`Request::Hello::features`] this Mac
+    /// grants this connection. Empty from an older Mac.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<Feature>,
     /// What the Mac's plugins offer the phone, as of the hello;
     /// [`Event::Catalog`] brings later changes. None from an older Mac,
     /// which mounts no views.
@@ -631,6 +681,7 @@ impl std::fmt::Debug for Welcome {
             .field("tailnet", &self.tailnet)
             .field("lan_port", &self.lan_port)
             .field("plugins", &self.plugins.len())
+            .field("features", &self.features)
             .field("catalog", &self.catalog)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .finish()
@@ -963,6 +1014,10 @@ pub struct Item {
     pub at: Option<u64>,
     #[serde(flatten)]
     pub kind: ItemKind,
+    /// More about it, for a connection granted [`Feature::RichItems`]:
+    /// never sent to others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Box<ItemMeta>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

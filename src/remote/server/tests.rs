@@ -300,7 +300,15 @@ impl Client {
 
     fn hello(&mut self, name: Option<&str>) {
         let device_name = name.map(str::to_owned);
-        self.send(1, Request::Hello { protocol: PROTOCOL, mode: Mode::Full, device_name });
+        self.send(
+            1,
+            Request::Hello {
+                protocol: PROTOCOL,
+                mode: Mode::Full,
+                device_name,
+                features: Vec::new(),
+            },
+        );
     }
 }
 
@@ -330,6 +338,40 @@ fn pair(fixture: &mut Fixture, name: &str) -> (Client, String, String) {
     answer.send(true).unwrap();
     let Response::Welcome(welcome) = client.reply(1).unwrap() else { panic!("not welcomed") };
     (client, welcome.device_id, welcome.token.unwrap())
+}
+
+/// An app from before features gets a welcome that grants none, and its
+/// connection none; one that asks gets what this Mac knows of it, for its
+/// connection alone.
+#[test]
+fn features_are_granted_per_connection_as_asked() {
+    let mut fixture = Fixture::new("features", false);
+    let (_, device, token) = pair(&mut fixture, "Pixel 9");
+    fixture.connected();
+    let connect = |fixture: &mut Fixture, features: Vec<Feature>| {
+        let auth = Auth::Device { device_id: device.clone() };
+        let mut client = opened(open(fixture.ws(WS_PATH, &[]).unwrap(), auth, &token));
+        let hello =
+            Request::Hello { protocol: PROTOCOL, mode: Mode::Full, device_name: None, features };
+        client.send(1, hello);
+        let Response::Welcome(welcome) = client.reply(1).unwrap() else { panic!("not welcomed") };
+        let granted = loop {
+            if let Inbound::Connected { features, .. } = fixture.inbound() {
+                break features;
+            }
+        };
+        (client, welcome, granted)
+    };
+    // The old phone: nothing asked, nothing granted, and no `features` on
+    // the wire either way.
+    let (_old, welcome, granted) = connect(&mut fixture, Vec::new());
+    assert!(welcome.features.is_empty() && granted.is_empty());
+    assert!(serde_json::to_value(&welcome).unwrap().get("features").is_none());
+    // A new client, asking for one feature this Mac knows and one it doesn't.
+    let asked = vec![Feature::SeenApart, Feature::Unknown, Feature::RichItems];
+    let (_new, welcome, granted) = connect(&mut fixture, asked);
+    assert_eq!(welcome.features, [Feature::RichItems, Feature::SeenApart]);
+    assert_eq!(granted, welcome.features);
 }
 
 #[test]
@@ -447,7 +489,15 @@ fn passes_requests_on_and_answers_what_it_cant_read() {
     // One that isn't a request at all is answered here, by its id.
     client.send_raw(r#"{"id": 10, "request": 3}"#);
     assert!(client.reply(10).unwrap_err().contains("doesn't understand"));
-    client.send(11, Request::Hello { protocol: PROTOCOL, mode: Mode::Full, device_name: None });
+    client.send(
+        11,
+        Request::Hello {
+            protocol: PROTOCOL,
+            mode: Mode::Full,
+            device_name: None,
+            features: Vec::new(),
+        },
+    );
     assert!(client.reply(11).is_err());
     out.close();
     assert!(client.closed());
@@ -1132,7 +1182,12 @@ fn notifications_connections_use_slower_keepalives_and_reset_ping_on_client_ping
     let mut client = opened(open(ws, Auth::Device { device_id: device }, &token));
     client.send(
         1,
-        Request::Hello { protocol: PROTOCOL, mode: Mode::Notifications, device_name: None },
+        Request::Hello {
+            protocol: PROTOCOL,
+            mode: Mode::Notifications,
+            device_name: None,
+            features: Vec::new(),
+        },
     );
     assert!(matches!(client.reply(1), Ok(Response::Welcome(_))));
     let (conn, _, mode, out) = loop {

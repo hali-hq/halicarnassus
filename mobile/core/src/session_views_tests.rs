@@ -129,7 +129,7 @@ fn a_mounted_view_gets_its_tree_and_scenes_once() {
         },
     );
     mac.event(&mut s, Event::View { view, rev: 1, plugin: plugin.clone(), nodes: nodes() });
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert_eq!(changes.scenes.len(), 1);
     assert_eq!(changes.scenes[0].key, "hal.diagrams/d@1");
     let UiShape::Circle { paint, .. } = &changes.scenes[0].shapes[0] else { panic!() };
@@ -144,7 +144,7 @@ fn a_mounted_view_gets_its_tree_and_scenes_once() {
 
     // A new tree naming the same scene doesn't send the scene again.
     mac.event(&mut s, Event::View { view, rev: 2, plugin: plugin.clone(), nodes: nodes() });
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert!(changes.scenes.is_empty());
     assert_eq!(changes.views.len(), 1);
 
@@ -153,7 +153,7 @@ fn a_mounted_view_gets_its_tree_and_scenes_once() {
         &mut s,
         Event::Scene { plugin: plugin.clone(), name: "d".into(), version: 2, scene: scene("text") },
     );
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert_eq!(changes.scenes[0].key, "hal.diagrams/d@2");
     let [ViewUpdate::Tree { tree }] = &changes.views[..] else { panic!() };
     assert!(
@@ -162,7 +162,7 @@ fn a_mounted_view_gets_its_tree_and_scenes_once() {
 
     // A new theme: everything again, in its colors.
     s.set_theme(Theme::new([("text".to_owned(), 0x2222_22ff)].into(), false));
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert_eq!(changes.views.len(), 1);
     let UiShape::Circle { paint, .. } = &changes.scenes[0].shapes[0] else { panic!() };
     assert_eq!(paint.fill, Some(UiColor::Rgba { rgba: 0x2222_22ff }));
@@ -180,7 +180,7 @@ fn a_mounted_view_gets_its_tree_and_scenes_once() {
     let sent = mac.read(&s.take_effects());
     assert_eq!(sent[0].1, json!({"request": "unmount_view", "view": view}));
     mac.event(&mut s, Event::View { view, rev: 3, plugin, nodes: nodes() });
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert!(changes.views.is_empty() && changes.scenes.is_empty());
     assert!(s.mounted().take().finish().1.is_empty());
 }
@@ -199,7 +199,7 @@ fn views_mount_again_after_a_reconnect_and_go_when_refused() {
     assert_eq!(mounts[0].1["view"], view);
     // An older Mac doesn't know the request: that view goes.
     mac.error(&mut s, mounts[1].0, "This Mac doesn't know that request");
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert_eq!(
         changes.views,
         vec![ViewUpdate::Gone {
@@ -209,7 +209,7 @@ fn views_mount_again_after_a_reconnect_and_go_when_refused() {
         }]
     );
     mac.event(&mut s, Event::View { view, rev: 1, plugin: "a".into(), nodes: nodes() });
-    s.take_changes();
+    s.take_phone_changes();
 
     // Lost and back: mounted again, at its latest size.
     s.resize_view(view, 200.0, 0.0);
@@ -219,12 +219,12 @@ fn views_mount_again_after_a_reconnect_and_go_when_refused() {
     let mounts = mac.read(&effects);
     assert_eq!(mounts.len(), 1);
     assert_eq!(mounts[0].1["width"], 200.0);
-    assert!(s.take_changes().views.is_empty(), "the old tree stays until the new one");
+    assert!(s.take_phone_changes().views.is_empty(), "the old tree stays until the new one");
 
     // The Mac ends it.
     let reason = "The plugin stopped".to_owned();
     mac.event(&mut s, Event::ViewGone { view, reason: reason.clone(), not_offered: false });
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert_eq!(changes.views, vec![ViewUpdate::Gone { view, reason, waiting: false }]);
     s.view_action(view, "copy".into());
     assert!(mac.read(&s.take_effects()).is_empty(), "no actions for a view that's gone");
@@ -235,9 +235,9 @@ fn forgetting_the_mac_ends_every_view() {
     let mut s = session();
     let _mac = connected(&mut s);
     let view = s.mount_view("panel:a/b".into(), String::new(), 1.0, 0.0, None, None);
-    s.take_changes();
+    s.take_phone_changes();
     s.forget();
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert!(matches!(&changes.views[..], [ViewUpdate::Gone { view: v, .. }] if *v == view));
 }
 
@@ -266,11 +266,11 @@ fn the_catalog_marks_closed_fences_in_open_transcripts() {
             })
             .collect()
     };
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert_eq!(fences(&changes), vec![None, None], "no catalog yet");
 
     mac.event(&mut s, Event::Catalog(diagrams()));
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert_eq!(changes.catalog.as_ref().unwrap().fences[0].show, "panel:hal.diagrams/fence");
     let mount = crate::FenceMount {
         show: "panel:hal.diagrams/fence".into(),
@@ -279,7 +279,7 @@ fn the_catalog_marks_closed_fences_in_open_transcripts() {
     assert_eq!(fences(&changes), vec![Some(mount), None], "the streaming block stays code");
     // The same catalog again changes nothing.
     mac.event(&mut s, Event::Catalog(diagrams()));
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert!(changes.catalog.is_none() && changes.transcripts.is_empty());
 }
 
@@ -288,8 +288,8 @@ fn a_copy_from_a_phone_action_reaches_the_app() {
     let mut s = session();
     let mut mac = connected(&mut s);
     mac.event(&mut s, Event::CopyText { text: "graph TD".into() });
-    assert_eq!(s.take_changes().copy_text.as_deref(), Some("graph TD"));
-    assert_eq!(s.take_changes().copy_text, None);
+    assert_eq!(s.take_phone_changes().copy_text.as_deref(), Some("graph TD"));
+    assert_eq!(s.take_phone_changes().copy_text, None);
 }
 
 #[test]
@@ -300,7 +300,7 @@ fn the_welcome_brings_the_catalog() {
     let Response::Welcome(mut w) = welcome(None) else { panic!() };
     w.catalog = Some(diagrams());
     handshake(&mut s, conn, TOKEN, Response::Welcome(w));
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert_eq!(
         changes.catalog,
         Some(crate::PhoneCatalog {
@@ -319,7 +319,7 @@ fn panels_come_in_the_catalog_and_by_project() {
     let mut mac = connected(&mut s);
     assert!(s.panels_for("/site").is_empty(), "nothing before a catalog");
     mac.event(&mut s, Event::Catalog(panels()));
-    let catalog = s.take_changes().catalog.expect("the catalog changed");
+    let catalog = s.take_phone_changes().catalog.expect("the catalog changed");
     let shows: Vec<&str> = catalog.panels.iter().map(|p| p.show.as_str()).collect();
     assert_eq!(shows, ["panel:me.tasks/tasks", "panel:site.checks/checks"]);
     assert_eq!(catalog.panels[1].project.as_deref(), Some("/site"));
@@ -332,7 +332,7 @@ fn panels_come_in_the_catalog_and_by_project() {
     assert_eq!(titles("/other"), ["Tasks"]);
     // The same again isn't a change.
     mac.event(&mut s, Event::Catalog(panels()));
-    assert_eq!(s.take_changes().catalog, None);
+    assert_eq!(s.take_phone_changes().catalog, None);
 }
 
 #[test]
@@ -377,18 +377,18 @@ fn a_view_mounted_again_gets_its_scene_again() {
         view
     };
     let view = show(&mut s, &mut mac);
-    assert_eq!(s.take_changes().scenes.len(), 1);
+    assert_eq!(s.take_phone_changes().scenes.len(), 1);
     // Off screen and back (switching threads), before or after a take.
     s.unmount_view(view);
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert!(changes.views.is_empty() && changes.scenes.is_empty());
     let again = show(&mut s, &mut mac);
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert_eq!(changes.scenes.len(), 1, "the scene again, for the new view");
     assert_eq!(changes.scenes[0].key, "hal.diagrams/d@1");
     s.unmount_view(again);
     show(&mut s, &mut mac);
-    assert_eq!(s.take_changes().scenes.len(), 1, "unmounted and mounted again in one take");
+    assert_eq!(s.take_phone_changes().scenes.len(), 1, "unmounted and mounted again in one take");
 }
 
 #[test]
@@ -410,12 +410,12 @@ fn a_scene_set_after_the_tree_naming_it_is_shown_then_dropped() {
             scene: scene("accent"),
         },
     );
-    assert_eq!(s.take_changes().scenes.len(), 1);
+    assert_eq!(s.take_phone_changes().scenes.len(), 1);
     // The next tree doesn't show it: the core lets it go.
     let mut root = ViewNode::new(NodeKind::Container);
     root.children = vec![];
     mac.event(&mut s, Event::View { view, rev: 2, plugin, nodes: vec![root] });
-    s.take_changes();
+    s.take_phone_changes();
     assert_eq!(s.mounted().held_scenes(), 0);
 }
 
@@ -470,7 +470,7 @@ fn views_the_mac_didnt_offer_yet_mount_when_a_catalog_does() {
         &mut s,
         Event::ViewGone { view: crashed, reason: "Crashed".into(), not_offered: false },
     );
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     let waiting: Vec<(u64, bool)> = (changes.views.iter())
         .map(|v| match v {
             ViewUpdate::Gone { view, waiting, .. } => (*view, *waiting),
@@ -494,7 +494,7 @@ fn views_the_mac_didnt_offer_yet_mount_when_a_catalog_does() {
         &mut s,
         Event::View { view: fence, rev: 1, plugin: "hal.diagrams".into(), nodes: nodes() },
     );
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert!(matches!(&changes.views[..], [ViewUpdate::Tree { tree }] if tree.view == fence));
     // Once mounted, the same catalog again mounts nothing more.
     mac.event(&mut s, Event::Catalog(Catalog::default()));
@@ -522,7 +522,7 @@ fn panels_are_placed_by_scope() {
     let mut mac = connected(&mut s);
     assert!(s.app_panels().is_empty(), "nothing before a catalog");
     mac.event(&mut s, Event::Catalog(scoped()));
-    let catalog = s.take_changes().catalog.expect("the catalog changed");
+    let catalog = s.take_phone_changes().catalog.expect("the catalog changed");
     let scopes: Vec<(&str, crate::PanelScope)> =
         catalog.panels.iter().map(|p| (p.title.as_str(), p.scope)).collect();
     assert_eq!(
@@ -584,7 +584,7 @@ fn panels_of_every_scope_mount_again_as_they_were() {
     for view in [usage, tasks, changes] {
         mac.event(&mut s, Event::ViewGone { view, reason: "Not yet".into(), not_offered: true });
     }
-    s.take_changes();
+    s.take_phone_changes();
     mac.event(&mut s, Event::Catalog(Catalog::default()));
     assert!(mac.read(&s.take_effects()).is_empty());
     mac.event(&mut s, Event::Catalog(scoped()));
@@ -656,7 +656,7 @@ fn mounted_panel() -> (Session, Mac, u64) {
             nodes: panel("", 0, 0, &["a", "b", "c"]),
         },
     );
-    s.take_changes();
+    s.take_phone_changes();
     (s, mac, view)
 }
 
@@ -677,28 +677,28 @@ fn inputs_keep_the_phones_text_until_the_mac_has_it() {
     );
     // A tree from before the edit, while focused or not: the phone's text.
     mac.event(&mut s, Event::View { view, rev: 2, plugin: tasks(), nodes: panel("", 0, 0, &[]) });
-    assert_eq!(shown(&s.take_changes()), "bug");
+    assert_eq!(shown(&s.take_phone_changes()), "bug");
     s.view_input(view, "q".into(), "bug".into(), 3, InputEvent::Blur);
     mac.read(&s.take_effects());
     mac.event(&mut s, Event::View { view, rev: 3, plugin: tasks(), nodes: panel("", 0, 0, &[]) });
-    assert_eq!(shown(&s.take_changes()), "bug", "its edit is on the way");
+    assert_eq!(shown(&s.take_phone_changes()), "bug", "its edit is on the way");
     // The Mac has it: its value from now on.
     mac.event(
         &mut s,
         Event::View { view, rev: 4, plugin: tasks(), nodes: panel("bug", 1, 0, &[]) },
     );
-    assert_eq!(shown(&s.take_changes()), "bug");
+    assert_eq!(shown(&s.take_phone_changes()), "bug");
     mac.event(
         &mut s,
         Event::View { view, rev: 5, plugin: tasks(), nodes: panel("Bug", 1, 0, &[]) },
     );
-    assert_eq!(shown(&s.take_changes()), "Bug");
+    assert_eq!(shown(&s.take_phone_changes()), "Bug");
     // The plugin clears it after a submit, though the field is focused.
     s.view_input(view, "q".into(), String::new(), 0, InputEvent::Focus);
     s.view_input(view, "q".into(), "Bug 2".into(), 5, InputEvent::Submit);
     mac.read(&s.take_effects());
     mac.event(&mut s, Event::View { view, rev: 6, plugin: tasks(), nodes: panel("", 2, 1, &[]) });
-    assert_eq!(shown(&s.take_changes()), "");
+    assert_eq!(shown(&s.take_phone_changes()), "");
 }
 
 #[test]
@@ -718,7 +718,7 @@ fn a_reconnect_sends_the_phones_text_again() {
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0].1["text"], "draft");
     assert_eq!(sent[0].1["seq"], 2);
-    assert_eq!(shown(&s.take_changes()), "draft");
+    assert_eq!(shown(&s.take_phone_changes()), "draft");
 }
 
 #[test]
@@ -744,7 +744,7 @@ fn rows_are_asked_for_once_and_kept_by_key() {
         &mut s,
         Event::ListRows { view, list: "issues".into(), rows: vec![row("b", "B"), row("zz", "Z")] },
     );
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     let [rows] = &changes.rows[..] else { panic!("{:?}", changes.rows) };
     assert_eq!((rows.view, rows.list.as_str()), (view, "issues"));
     let keys: Vec<&str> = rows.rows.iter().map(|r| r.key.as_str()).collect();
@@ -757,13 +757,13 @@ fn rows_are_asked_for_once_and_kept_by_key() {
     s.list_rows(view, "issues", 1, 1);
     assert!(mac.read(&s.take_effects()).is_empty());
     s.set_theme(theme());
-    assert_eq!(s.take_changes().rows.len(), 1);
+    assert_eq!(s.take_phone_changes().rows.len(), 1);
     // A list without it forgets it; back, it's asked for again.
     let nodes = panel("", 0, 0, &["a", "c"]);
     mac.event(&mut s, Event::View { view, rev: 2, plugin: "me.tasks".into(), nodes });
     let nodes = panel("", 0, 0, &["b"]);
     mac.event(&mut s, Event::View { view, rev: 3, plugin: "me.tasks".into(), nodes });
-    s.take_changes();
+    s.take_phone_changes();
     s.list_rows(view, "issues", 0, 1);
     assert_eq!(mac.read(&s.take_effects())[0].1["keys"], json!(["b"]));
 }
@@ -774,7 +774,7 @@ fn commands_refusals_threads_and_terminals_reach_the_app() {
     let new =
         hal_remote_proto::ViewCommand { name: "new".into(), title: "New issue".into(), on: None };
     mac.event(&mut s, Event::ViewCommands { view, commands: vec![new] });
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert_eq!(changes.commands.len(), 1);
     assert_eq!(changes.commands[0].commands[0].title, "New issue");
     s.run_view_command(view, "delete".into());
@@ -796,12 +796,12 @@ fn commands_refusals_threads_and_terminals_reach_the_app() {
     mac.event(&mut s, Event::OpenThread { thread: "t-9".into() });
     mac.event(&mut s, Event::TerminalOutput { view, process: "sh".into() });
     mac.event(&mut s, Event::TerminalOutput { view, process: "sh".into() });
-    let changes = s.take_changes();
+    let changes = s.take_phone_changes();
     assert_eq!(changes.refused.len(), 1);
     assert_eq!(changes.refused[0].capability, "threads");
     assert_eq!(changes.open_thread.as_deref(), Some("t-9"));
     assert_eq!(changes.terminals, vec![TerminalChanged { view, process: "sh".into() }]);
-    let again = s.take_changes();
+    let again = s.take_phone_changes();
     assert!(again.refused.is_empty() && again.open_thread.is_none() && again.terminals.is_empty());
 }
 
@@ -837,14 +837,14 @@ fn web_pages_a_tap_opens_go_to_their_panel_or_the_browser() {
     assert!(s.link_panel("https://github.com/o/r/commit/a").is_none(), "a thread panel isn't one");
     assert!(s.link_panel("https://example.com/").is_none());
     mac.event(&mut s, Event::OpenUrl { url: url.into(), browser: false });
-    let opened = s.take_changes().open_url.expect("opened");
+    let opened = s.take_phone_changes().open_url.expect("opened");
     assert_eq!(opened.url, url);
     assert_eq!(opened.panel, Some(link));
     // The plugin asked for the browser: past the claim.
     mac.event(&mut s, Event::OpenUrl { url: url.into(), browser: true });
-    let opened = s.take_changes().open_url.expect("opened");
+    let opened = s.take_phone_changes().open_url.expect("opened");
     assert_eq!((opened.url.as_str(), opened.panel), (url, None));
-    assert!(s.take_changes().open_url.is_none());
+    assert!(s.take_phone_changes().open_url.is_none());
 }
 
 #[test]

@@ -1,6 +1,6 @@
-//! The WebSocket under the session, sans IO: the app moves a plain TCP
-//! connection's bytes ([`crate::Platform::open_socket`],
-//! [`crate::HalClient::on_data`]) and this speaks WebSocket over them, so
+//! The WebSocket under the session, sans IO: the caller moves a plain TCP
+//! connection's bytes ([`crate::Action::Connect`],
+//! [`crate::Client::on_data`]) and this speaks WebSocket over them, so
 //! every limit holds **while** bytes arrive, not after a library has put a
 //! whole message together.
 //!
@@ -24,7 +24,7 @@
 //! chunk, plus one frame under its limit, waits in its buffers.
 //!
 //! Writes are paced: at most [`WRITE_WINDOW`] bytes are with the platform,
-//! not yet written, at once ([`crate::HalClient::on_written`] gives credit
+//! not yet written, at once ([`crate::Client::on_written`] gives credit
 //! back). The rest waits here, up to [`MAX_QUEUED`]. So a big upload over a
 //! slow network goes out as fast as the network takes it, and the platform
 //! only has to notice writes that stop moving.
@@ -58,7 +58,7 @@ const NOT_OPEN: &str = "The connection to the Mac isn't open";
 const TOO_MUCH_WAITING: &str = "Too much is waiting to go to the Mac";
 /// The most bytes handed to the platform and not yet written. A write may
 /// take it past this by one message (a sealed frame is at most 64 KiB).
-pub(crate) const WRITE_WINDOW: usize = 1024 * 1024;
+pub const WRITE_WINDOW: usize = 1024 * 1024;
 /// The most bytes waiting here for the window to open: two whole messages
 /// of the largest size.
 const MAX_QUEUED: usize = 2 * secure::MAX_MESSAGE;

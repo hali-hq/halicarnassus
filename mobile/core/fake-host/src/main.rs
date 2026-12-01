@@ -402,7 +402,7 @@ impl World {
         let id = self.next_id;
         self.next_id += 1;
         let items = self.items.entry(thread.into()).or_default();
-        items.push(Item { id, ix: items.len() as u64, at: Some(now()), kind });
+        items.push(Item { id, ix: items.len() as u64, at: Some(now()), kind, meta: None });
         id
     }
 
@@ -1042,7 +1042,7 @@ fn hello(
     pairing: bool,
     request: Request,
 ) -> (ReplyResult, bool) {
-    let Request::Hello { protocol, mode, device_name } = request else {
+    let Request::Hello { protocol, mode, device_name, .. } = request else {
         return (ReplyResult::Error("Say hello first".into()), true);
     };
     if protocol != proto::PROTOCOL {
@@ -1103,6 +1103,7 @@ fn hello(
         lan_port: w.paths.lan_port,
         plugins: plugin_names(),
         catalog: Some(w.views.catalog()),
+        features: Vec::new(),
     };
     (ReplyResult::Ok(Response::Welcome(welcome)), false)
 }
@@ -1522,7 +1523,10 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             }
         }
         Request::Hello { .. } => err("Already said hello"),
-        Request::Unknown => err("This Mac doesn't know that request"),
+        // It grants no features (a Mac from before them), so nobody asks.
+        Request::MarkSeen { .. } | Request::ItemDetail(_) | Request::Unknown => {
+            err("This Mac doesn't know that request")
+        }
     }
 }
 

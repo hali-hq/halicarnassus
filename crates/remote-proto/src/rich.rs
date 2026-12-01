@@ -1,0 +1,246 @@
+//! What a client that asks for more gets (see the crate's "Features"): the
+//! fields that let it draw a transcript the way the desktop draws its own,
+//! and the detail it fetches only when the user opens an item.
+//!
+//! All of it is negotiated per connection. A connection that didn't ask
+//! (every phone app so far) never sees any of it, so its payloads stay as
+//! small as they were.
+
+use serde::{Deserialize, Serialize};
+
+use crate::is_false;
+
+/// Something a client may ask for in its hello, beyond the base protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Feature {
+    /// [`crate::Item::meta`] on every item sent.
+    RichItems,
+    /// [`crate::Request::ItemDetail`].
+    ItemDetail,
+    /// Opening a thread doesn't mark it seen; [`crate::Request::MarkSeen`]
+    /// does.
+    SeenApart,
+    /// One this peer doesn't know (from a newer one): never granted.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Feature {
+    /// Every feature this build knows, which a host grants when asked.
+    pub const ALL: [Feature; 3] = [Feature::RichItems, Feature::ItemDetail, Feature::SeenApart];
+
+    /// The features of `asked` that `known` has too, once each, in
+    /// [`Feature::ALL`]'s order: what a host grants, and what a client takes
+    /// a welcome to have granted.
+    pub fn granted(asked: &[Feature], known: &[Feature]) -> Vec<Feature> {
+        Feature::ALL.into_iter().filter(|f| asked.contains(f) && known.contains(f)).collect()
+    }
+}
+
+/// How long [`ItemMeta::preview`] may be, in bytes.
+pub const PREVIEW_LIMIT: usize = 240;
+/// The most one [`DetailChunk`] carries, in bytes.
+pub const DETAIL_CHUNK: usize = 256 * 1024;
+/// The most of one item's detail a host serves, in bytes: past it the
+/// detail ends, [`DetailChunk::truncated`].
+pub const MAX_DETAIL: usize = 8 * 1024 * 1024;
+
+/// What a [`crate::Feature::RichItems`] connection gets with each item.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemMeta {
+    /// Goes up whenever the item changes (a host-wide counter, not one per
+    /// item; it starts again when the host restarts). Detail requests name
+    /// it, so a reply for an older version can be told apart.
+    pub rev: u64,
+    /// How its row reads collapsed: a tool's one-line summary, a message's
+    /// first line.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// The start of its text (a reply, a tool's output), one line, at most
+    /// [`PREVIEW_LIMIT`] bytes.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub preview: String,
+    pub status: ItemStatus,
+    /// Still coming in (a reply or thinking that streams, a tool whose input
+    /// is still partial).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub streaming: bool,
+    /// Who sent a message when the user didn't type it here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<SenderInfo>,
+    /// The turn it belongs to, when the host recorded it: items of one turn
+    /// group together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<ToolMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_end: Option<TurnEndMeta>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    #[default]
+    Done,
+    /// A tool still running, a reply still streaming.
+    Running,
+    /// A permission prompt or question waits on the user.
+    Waiting,
+    /// A tool that failed or was denied, a turn that ended in an error, an
+    /// error notice.
+    Failed,
+    /// One this peer doesn't know yet: show it as done.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Who sent a message the user didn't type here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SenderInfo {
+    /// What to call it: a thread's title, a plugin's name, a session's
+    /// name, a phone's name.
+    pub name: String,
+    /// What it is: `thread:<id>` (a thread of the same host: a link to it),
+    /// `plugin:<id>`, `session:<name>` or `mobile:<device id>`.
+    pub reference: String,
+}
+
+/// More about a tool call.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolMeta {
+    /// The agent's id for the call.
+    pub id: String,
+    /// The whole input's size as JSON, in bytes: more than
+    /// [`crate::Tool::input`] holds when it was cut short.
+    pub input_bytes: u64,
+    /// The whole output's size, in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bytes: Option<u64>,
+    /// How many steps its subagent took ([`DetailPart::SubSteps`]).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sub_steps: u32,
+    /// The last of them, as a line ("Read src/main.rs").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_step: Option<String>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
+/// More about a turn's end.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnEndMeta {
+    /// What the agent said it ended with (an error's text, say).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+}
+
+/// Which detail of an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetailPart {
+    /// A tool's whole input, as JSON.
+    ToolInput,
+    /// A tool's whole output.
+    ToolOutput,
+    /// A subagent's steps, as a JSON list of [`SubStep`]s.
+    SubSteps,
+    /// One this peer doesn't know (from a newer one): the host refuses it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// See [`crate::Request::ItemDetail`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetailRequest {
+    pub thread: String,
+    /// The item's [`crate::Item::id`].
+    pub item: u64,
+    pub rev: u64,
+    pub part: DetailPart,
+    /// Where to start, in bytes (a character boundary the last chunk ended
+    /// on).
+    #[serde(default)]
+    pub offset: u64,
+}
+
+/// A chunk of an item's detail.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetailChunk {
+    pub item: u64,
+    pub rev: u64,
+    pub part: DetailPart,
+    pub offset: u64,
+    /// At most [`DETAIL_CHUNK`] bytes, cut on a character boundary.
+    pub text: String,
+    /// The whole detail's size, in bytes (at most [`MAX_DETAIL`]).
+    pub total: u64,
+    /// The detail was longer than [`MAX_DETAIL`] and ends there.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+}
+
+impl DetailChunk {
+    /// Whether this is the last chunk.
+    pub fn done(&self) -> bool {
+        self.offset + self.text.len() as u64 >= self.total
+    }
+}
+
+/// A step of a subagent's work ([`DetailPart::SubSteps`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum SubStep {
+    Text {
+        text: String,
+    },
+    Tool {
+        id: String,
+        name: String,
+        summary: String,
+        status: SubStepStatus,
+    },
+    /// One this peer doesn't know yet: skip it.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubStepStatus {
+    Running,
+    Done,
+    Failed,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `text` made into one line of at most [`PREVIEW_LIMIT`] bytes: runs of
+/// whitespace (newlines included) become one space, and a cut ends in `…`.
+pub fn preview(text: &str) -> String {
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+        if out.len() > PREVIEW_LIMIT {
+            break;
+        }
+    }
+    if out.len() <= PREVIEW_LIMIT {
+        return out;
+    }
+    let mut end = PREVIEW_LIMIT - '…'.len_utf8();
+    while !out.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.truncate(end);
+    out.push('…');
+    out
+}

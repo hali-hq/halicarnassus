@@ -69,6 +69,7 @@ kotlin {
 
 val coreSources = rootProject.layout.projectDirectory.dir("../core")
 val protoSources = rootProject.layout.projectDirectory.dir("../../crates/remote-proto")
+val clientSources = rootProject.layout.projectDirectory.dir("../../crates/remote-client")
 // How `hal` tool calls read: shared with the Mac's conversation plugin.
 val halCallSources = rootProject.layout.projectDirectory.dir("../../plugins/sdk/hal-call")
 
@@ -151,6 +152,8 @@ val cargoNdk = tasks.register<CargoNdkTask>("cargoNdk") {
         coreSources.dir("src"),
         protoSources.dir("src"),
         protoSources.file("Cargo.toml"),
+        clientSources.dir("src"),
+        clientSources.file("Cargo.toml"),
         halCallSources.dir("src"),
         halCallSources.file("Cargo.toml"),
     )

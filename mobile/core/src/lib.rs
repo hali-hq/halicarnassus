@@ -13,21 +13,20 @@
 //! Requests that answer (models, a new thread, an image) are `async`: Kotlin
 //! suspend functions and Swift async ones, resolved when the reply arrives.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_channel::oneshot;
+use hal_remote_client::{Action, Client};
 use hal_remote_proto::{self as proto, ImageRef, Request, Response, Upload};
 
 mod markdown;
 mod mounted;
 mod session;
-mod transcript;
 mod ui_tree;
 mod views;
-mod wire;
 
 pub use markdown::{FenceMount, MdAlign, MdBlock, MdCell, MdListItem, MdPicture, MdRow, MdSpan};
 pub use mounted::{
@@ -38,8 +37,7 @@ pub use session::{CapabilityNotice, Changes, Credentials, MacPaths, TerminalChan
 pub use ui_tree::*;
 pub use views::*;
 
-use session::{Effect, Session};
-use wire::{Incoming, Io, Wire};
+use session::{PhoneSession as _, Session};
 
 /// A terminal's screen ([`HalClient::terminal_screen`]).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -66,24 +64,18 @@ pub struct FileLines {
 /// types print a handle and never the secret; `Debug` here prints nothing of
 /// it either.
 #[derive(PartialEq, Eq, uniffi::Object)]
-pub struct Secret(String);
+pub struct Secret(hal_remote_client::Secret);
 
 #[uniffi::export]
 impl Secret {
     #[uniffi::constructor]
     pub fn new(text: String) -> Arc<Self> {
-        Arc::new(Secret(text))
+        Arc::new(Secret(hal_remote_client::Secret::new(text)))
     }
 
     /// The secret itself: only for putting it in secure storage.
     pub fn reveal(&self) -> String {
-        self.0.clone()
-    }
-}
-
-impl Secret {
-    pub(crate) fn text(&self) -> &str {
-        &self.0
+        self.0.reveal().to_owned()
     }
 }
 
@@ -202,11 +194,9 @@ pub struct HalClient {
 }
 
 struct State {
-    session: Session,
-    /// The connections' WebSockets.
-    wire: Wire,
-    /// Platform calls not yet made, oldest first.
-    outbox: VecDeque<Out>,
+    /// The session over its connections' WebSockets, and the platform
+    /// calls not yet made.
+    client: Client<session::Phone>,
     /// A thread is carrying effects out; others leave theirs to it.
     draining: bool,
 }
@@ -229,9 +219,7 @@ impl HalClient {
         let hosts = if any_host { proto::Hosts::Any } else { proto::Hosts::Strict };
         Arc::new(HalClient {
             state: Mutex::new(State {
-                session: Session::new(device_name, mode, hosts),
-                wire: Wire::default(),
-                outbox: VecDeque::new(),
+                client: Client::new(session::session(device_name, mode, hosts)),
                 draining: false,
             }),
             platform,
@@ -242,7 +230,7 @@ impl HalClient {
     /// [`Platform::paths_changed`]) and connect, by the local network when
     /// it can, else Tailscale.
     pub fn set_server(&self, paths: MacPaths, credentials: Credentials) {
-        self.run(|s| s.set_server(paths, credentials));
+        self.run(|s| s.set_server(paths.into(), credentials.into()));
     }
 
     /// The phone's networks changed: `on_lan`, on a local network (Wi-Fi or
@@ -291,15 +279,12 @@ impl HalClient {
 
     /// Connection `conn` is up ([`Platform::open_socket`]).
     pub fn on_connected(&self, conn: u64) {
-        self.run_state(|state| {
-            let result = state.wire.connected(conn);
-            state.after_wire(conn, result);
-        });
+        self.run_client(|client| client.on_connected(conn));
     }
 
     /// Bytes read from connection `conn`, at most [`socket_read_chunk`].
     pub fn on_data(&self, conn: u64, data: Vec<u8>) {
-        self.run_state(|state| state.on_data(conn, &data));
+        self.run_client(|client| client.on_data(conn, &data));
     }
 
     /// `bytes` of what [`Platform::send_bytes`] handed over for connection
@@ -307,42 +292,33 @@ impl HalClient {
     /// core keeps at most about a MiB unwritten with the platform.
     pub fn on_written(&self, conn: u64, bytes: u64) {
         let bytes = usize::try_from(bytes).unwrap_or(usize::MAX);
-        self.run_state(|state| {
-            state.wire.written(conn, bytes);
-            state.take_io();
-        });
+        self.run_client(|client| client.on_written(conn, bytes));
     }
 
     /// Connection `conn` read nothing for [`socket_idle_ms`] (or
     /// [`notifications_socket_idle_ms`] for a `notifications_only` client).
     pub fn on_idle(&self, conn: u64) {
-        self.run_state(|state| {
-            let result = state.wire.idle(conn);
-            state.after_wire(conn, result);
-        });
+        self.run_client(|client| client.on_idle(conn));
     }
 
     /// The connection closed or failed; `error` says why when it's known.
     pub fn on_closed(&self, conn: u64, error: Option<String>) {
-        self.run_state(|state| {
-            state.wire.closed(conn);
-            state.session.on_closed(conn, error);
-        });
+        self.run_client(|client| client.on_closed(conn, error));
     }
 
     pub fn on_timer(&self, timer: u64) {
-        self.run(|s| s.on_timer(timer));
+        self.run_client(|client| client.on_timer(timer));
     }
 
     /// Where the connection stands now.
     pub fn connection(&self) -> ConnectionState {
-        self.lock().session.connection()
+        self.lock().client.session().connection().into()
     }
 
     /// Everything that changed since the last take. Call it off the main
     /// thread: it parses changed messages' markdown.
     pub fn take_changes(&self) -> Changes {
-        let raw = self.lock().session.take_raw_changes();
+        let raw = self.lock().client.run(|s| s.take_raw_changes());
         raw.finish()
     }
 
@@ -399,7 +375,7 @@ impl HalClient {
     /// its op: its call fails with [`ClientError::Cancelled`].
     /// [`ClientError::AlreadySent`] if it went to the Mac (or is done).
     pub fn cancel_held(&self, op: String) -> Result<(), ClientError> {
-        self.run(|s| s.cancel_held(&op))
+        self.run(|s| s.cancel_held(&op)).map_err(ClientError::from)
     }
 
     pub async fn stop(&self, thread: String) -> Result<(), ClientError> {
@@ -521,14 +497,14 @@ impl HalClient {
     /// the project the phone shows (else the first it serves), an
     /// [`PanelScope::App`] one with none. Changes with the catalog.
     pub fn link_panel(&self, url: String) -> Option<LinkPanel> {
-        self.lock().session.link_panel(&url)
+        self.lock().client.session().link_panel(&url)
     }
 
     /// The app-wide plugin panels, for the drawer, in the Mac's order. Empty
     /// until the catalog arrives (and while none has a phone layout);
     /// [`Changes::catalog`] says when it changes.
     pub fn app_panels(&self) -> Vec<PanelInfo> {
-        self.lock().session.app_panels()
+        self.lock().client.session().app_panels()
     }
 
     /// The plugin panels beside a conversation in `project` (a
@@ -537,7 +513,7 @@ impl HalClient {
     /// in the Mac's order. Empty until the catalog arrives;
     /// [`Changes::catalog`] says when it changes.
     pub fn panels_for(&self, project: String) -> Vec<PanelInfo> {
-        self.lock().session.panels_for(&project)
+        self.lock().client.session().panels_for(&project)
     }
 
     /// A mounted view's box changed.
@@ -584,7 +560,7 @@ impl HalClient {
     /// what ⌘K lists for it on the Mac. [`Changes::commands`] says when
     /// they change.
     pub fn view_commands(&self, view: u64) -> Vec<UiCommand> {
-        self.lock().session.mounted().commands(view)
+        self.lock().client.run(|s| s.mounted().commands(view))
     }
 
     /// Run one of [`HalClient::view_commands`] in the view.
@@ -640,8 +616,10 @@ impl HalClient {
         let key = format!("icon/{name}");
         let held = {
             let mut state = self.lock();
-            let theme = state.session.mounted().theme();
-            state.session.mounted().icon(&name).map(|scene| (scene, theme))
+            state.client.run(|s| {
+                let theme = s.mounted().theme();
+                s.mounted().icon(&name).map(|scene| (scene, theme))
+            })
         };
         if let Some((scene, theme)) = held {
             return scene.map(|scene| ui_tree::ui_scene(key, &scene, &theme));
@@ -653,8 +631,10 @@ impl HalClient {
         };
         let theme = {
             let mut state = self.lock();
-            state.session.mounted().keep_icon(name, scene.clone());
-            state.session.mounted().theme()
+            state.client.run(|s| {
+                s.mounted().keep_icon(name, scene.clone());
+                s.mounted().theme()
+            })
         };
         scene.map(|scene| ui_tree::ui_scene(key, &scene, &theme))
     }
@@ -685,22 +665,17 @@ impl HalClient {
 
     /// Change the session, then carry out what it asks, in order.
     fn run<R>(&self, change: impl FnOnce(&mut Session) -> R) -> R {
-        self.run_state(|state| change(&mut state.session))
+        self.run_client(|client| client.run(change))
     }
 
     /// [`HalClient::run`] for a change that involves the connections too.
-    fn run_state<R>(&self, change: impl FnOnce(&mut State) -> R) -> R {
-        let result = {
-            let mut state = self.lock();
-            let result = change(&mut state);
-            state.settle();
-            result
-        };
+    fn run_client<R>(&self, change: impl FnOnce(&mut Client<session::Phone>) -> R) -> R {
+        let result = change(&mut self.lock().client);
         self.drain();
         result
     }
 
-    /// Carry out queued effects outside the lock, one thread at a time so
+    /// Carry out queued actions outside the lock, one thread at a time so
     /// they keep their order (frames especially).
     fn drain(&self) {
         {
@@ -712,28 +687,28 @@ impl HalClient {
         }
         let panicked = Draining(self);
         loop {
-            let effect = {
+            let action = {
                 let mut state = self.lock();
-                let Some(effect) = state.outbox.pop_front() else {
+                let Some(action) = state.client.next_action() else {
                     // Under the same lock as the check, so nothing queued
                     // after it is left waiting for a drainer that has gone.
                     state.draining = false;
                     std::mem::forget(panicked);
                     return;
                 };
-                effect
+                action
             };
             let p = &self.platform;
-            match effect {
-                Out::Io(Io::Connect { conn, host, port }) => p.open_socket(conn, host, port),
-                Out::Io(Io::Write { conn, bytes }) => p.send_bytes(conn, bytes),
-                Out::Io(Io::Close { conn }) => p.close_socket(conn),
-                Out::SetTimer { timer, delay_ms } => p.set_timer(timer, delay_ms),
-                Out::Paired { paths, device_id, token, host_name } => {
-                    p.paired(paths, device_id, token, host_name);
+            match action {
+                Action::Connect { conn, host, port } => p.open_socket(conn, host, port),
+                Action::Write { conn, bytes } => p.send_bytes(conn, bytes),
+                Action::Close { conn } => p.close_socket(conn),
+                Action::SetTimer { timer, delay_ms } => p.set_timer(timer, delay_ms),
+                Action::Paired { paths, device_id, token, host_name } => {
+                    p.paired(paths.into(), device_id, Arc::new(Secret(token)), host_name);
                 }
-                Out::PathsChanged(paths) => p.paths_changed(paths),
-                Out::Wake => p.wake(),
+                Action::PathsChanged(paths) => p.paths_changed(paths.into()),
+                Action::Wake => p.wake(),
             }
         }
     }
@@ -747,7 +722,8 @@ impl HalClient {
         let sent = self.run(|s| s.call(request, Some(responder)));
         async move {
             sent?;
-            reply.await.unwrap_or(Err(ClientError::Disconnected))
+            let reply = reply.await.unwrap_or(Err(hal_remote_client::Error::Disconnected));
+            reply.map_err(ClientError::from)
         }
     }
 
@@ -756,105 +732,6 @@ impl HalClient {
         match self.call(request).await? {
             Response::Done => Ok(()),
             _ => Err(ClientError::Unexpected),
-        }
-    }
-}
-
-/// A platform call to make.
-enum Out {
-    Io(Io),
-    SetTimer { timer: u64, delay_ms: u64 },
-    Paired { paths: MacPaths, device_id: String, token: Arc<Secret>, host_name: String },
-    PathsChanged(MacPaths),
-    Wake,
-}
-
-impl State {
-    /// Carry the session's effects into the wire and the outbox, until it
-    /// has nothing more to say (a failed send tells it the connection
-    /// closed, which may make more).
-    fn settle(&mut self) {
-        loop {
-            let effects = self.session.take_effects();
-            if effects.is_empty() {
-                return;
-            }
-            for effect in effects {
-                let out = match effect {
-                    Effect::Open { conn, url } => {
-                        let result = self.wire.open(conn, &url);
-                        self.after_wire(conn, result);
-                        continue;
-                    }
-                    Effect::Send { conn, frame } => {
-                        let result = self.wire.send(conn, frame);
-                        self.after_wire(conn, result);
-                        continue;
-                    }
-                    Effect::Close { conn } => {
-                        self.wire.close(conn);
-                        self.take_io();
-                        continue;
-                    }
-                    Effect::SetTimer { timer, delay_ms } => Out::SetTimer { timer, delay_ms },
-                    Effect::Paired { paths, device_id, token, host_name } => {
-                        Out::Paired { paths, device_id, token, host_name }
-                    }
-                    Effect::PathsChanged(paths) => Out::PathsChanged(paths),
-                    Effect::Wake => Out::Wake,
-                };
-                self.outbox.push_back(out);
-            }
-        }
-    }
-
-    fn take_io(&mut self) {
-        let io = self.wire.take_io();
-        self.outbox.extend(io.into_iter().map(Out::Io));
-    }
-
-    /// Queue what the wire asked for; if it failed `conn`, close it and
-    /// tell the session.
-    fn after_wire(&mut self, conn: u64, result: Result<(), String>) {
-        self.take_io();
-        if let Err(error) = result {
-            self.fail(conn, error);
-        }
-    }
-
-    fn fail(&mut self, conn: u64, error: String) {
-        self.wire.close(conn);
-        self.take_io();
-        self.session.on_closed(conn, Some(error));
-    }
-
-    /// Bytes from `conn`: hand the session each message in turn, raising
-    /// the wire's limits as soon as the Mac proved itself (before the next
-    /// message is read).
-    fn on_data(&mut self, conn: u64, data: &[u8]) {
-        if !self.wire.feed(conn, data) {
-            return;
-        }
-        loop {
-            let secured = self.session.proven(conn);
-            let Some(incoming) = self.wire.next(conn, secured) else {
-                return self.take_io();
-            };
-            self.take_io();
-            match incoming {
-                Incoming::Opened => self.session.on_open(conn),
-                Incoming::Binary(message) => self.session.on_binary(conn, &message),
-                Incoming::Text(text) => self.session.on_text(conn, &text),
-                Incoming::Closed => {
-                    self.wire.close(conn);
-                    self.take_io();
-                    self.session.on_closed(conn, None);
-                }
-                Incoming::Failed(error) => self.fail(conn, error),
-            }
-            // Whatever the session did (a close, say) applies before the
-            // next message.
-            self.settle();
         }
     }
 }

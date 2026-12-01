@@ -19,6 +19,7 @@ mod devices;
 mod lan;
 mod netwatch;
 mod pairing;
+mod rich;
 mod server;
 mod tailscale;
 mod view_nodes;
@@ -588,6 +589,8 @@ struct Conn {
     via: server::Via,
     device: String,
     mode: Mode,
+    /// What its hello asked for and this Mac granted.
+    granted: rich::Granted,
     out: Outbox,
     /// Threads it has open: the item revisions it was last sent.
     open: HashMap<String, Vec<u64>>,
@@ -2083,7 +2086,7 @@ fn qr_rows(text: &str) -> Result<Vec<String>, String> {
 
 fn inbound(inbound: Inbound, cx: &mut App) {
     match inbound {
-        Inbound::Connected { conn, route, device, mode, out } => {
+        Inbound::Connected { conn, route, device, mode, features, out } => {
             // Before anything goes out to it: its path turned off (or
             // restarted) meanwhile, the Tailscale login it came in under
             // isn't the Mac's any more, or its phone was forgotten between
@@ -2096,7 +2099,8 @@ fn inbound(inbound: Inbound, cx: &mut App) {
                 welcome(&out, cx);
             }
             let via = route.via;
-            let entry = Conn { via, device, mode, out, open: HashMap::new() };
+            let granted = rich::Granted::of(&features);
+            let entry = Conn { via, device, mode, granted, out, open: HashMap::new() };
             cx.global_mut::<Remote>().conns.insert(conn, entry);
             if via == server::Via::Tailnet {
                 watch_tailnet(cx);
@@ -2337,21 +2341,10 @@ fn flush(cx: &mut App) {
         }
         for (thread, revs, changed) in &items {
             let Some(sent) = conn.open.get_mut(thread) else { continue };
-            let new: Vec<proto::Item> = changed
-                .iter()
-                .filter(|item| {
-                    let ix = item.ix as usize;
-                    sent.get(ix) != revs.get(ix)
-                })
-                .cloned()
-                .collect();
-            if new.is_empty() && sent.len() == revs.len() {
-                continue;
+            // Each as this connection gets it: meta only if it asked.
+            if let Some(event) = rich::delta(thread, sent, revs, changed, conn.granted.rich) {
+                conn.out.send(&ServerMessage::Event(event));
             }
-            sent.clone_from(revs);
-            let len = revs.len() as u64;
-            let event = proto::Event::Items { thread: thread.clone(), items: new, len };
-            conn.out.send(&ServerMessage::Event(event));
         }
         for event in &events {
             if let proto::Event::ThreadRemoved { thread } = event {
@@ -2363,21 +2356,25 @@ fn flush(cx: &mut App) {
 
 /// For each thread whose items changed and that a connection has open: its
 /// item revisions now, and the items any connection may lack (those whose
-/// revision differs from the oldest a connection was sent).
+/// revision differs from the oldest a connection was sent). Each item is
+/// converted once; its meta only when a connection that has the thread open
+/// asked for it.
 fn item_changes(
     threads: &BTreeSet<String>,
     images: &mut Images,
     cx: &App,
-) -> Vec<(String, Vec<u64>, Vec<proto::Item>)> {
+) -> Vec<(String, Vec<u64>, Vec<rich::Changed>)> {
     let remote = cx.global::<Remote>();
     let state = app_state::get(cx);
     let state = state.read(cx);
     let mut out = Vec::new();
     for id in threads {
-        let sent: Vec<&Vec<u64>> = remote.conns.values().filter_map(|c| c.open.get(id)).collect();
+        let open = || remote.conns.values().filter(|c| c.open.contains_key(id));
+        let sent: Vec<&Vec<u64>> = open().filter_map(|c| c.open.get(id)).collect();
         if sent.is_empty() {
             continue;
         }
+        let rich = open().any(|c| c.granted.rich);
         let Some(thread) = state.thread(id, cx) else { continue };
         let revs = state.item_revs(id).to_vec();
         let thread = thread.read(cx);
@@ -2387,7 +2384,16 @@ fn item_changes(
             .iter()
             .enumerate()
             .filter(|(ix, rev)| sent.iter().any(|s| s.get(*ix) != Some(rev)))
-            .filter_map(|(ix, _)| Some(convert::item(items.get(ix)?, ix, &thread.cwd, images)))
+            .filter_map(|(ix, rev)| {
+                let stored = items.get(ix)?;
+                let cwd = &thread.cwd;
+                Some(if rich {
+                    let (item, meta) = convert::item_with_meta(stored, ix, *rev, cwd, images);
+                    rich::Changed { item, meta: Some(meta) }
+                } else {
+                    rich::Changed { item: convert::item(stored, ix, cwd, images), meta: None }
+                })
+            })
             .collect();
         out.push((id.clone(), revs, changed));
     }
@@ -2696,25 +2702,7 @@ async fn answer(
             let entity = loaded(&thread, cx).await?;
             cx.update(|cx| {
                 allowed(conn, &device, cx)?;
-                let state = app_state::get(cx);
-                let revs = state.read(cx).item_revs(&thread).to_vec();
-                let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
-                let t = entity.read(cx);
-                let items = t.history()?;
-                let start = items.len().saturating_sub(last.min(MAX_ITEMS) as usize);
-                let items: Vec<proto::Item> = items[start..]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, item)| convert::item(item, start + i, &t.cwd, &mut images))
-                    .collect();
-                let remote = cx.global_mut::<Remote>();
-                remote.images = images;
-                if let Some(conn) = remote.conns.get_mut(&conn) {
-                    conn.open.insert(thread.clone(), revs);
-                }
-                // Looking at it on the phone is looking at it.
-                state.update(cx, |s, cx| s.mark_seen(&thread, cx));
-                Ok(Response::Transcript(proto::Transcript { thread, items, earlier: start as u64 }))
+                open_thread(conn, thread, &entity, last, cx)
             })
         }
         Request::CloseThread { thread } => {
@@ -2729,21 +2717,18 @@ async fn answer(
             let entity = loaded(&thread, cx).await?;
             cx.update(|cx| {
                 allowed(conn, &device, cx)?;
-                let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
-                let t = entity.read(cx);
-                let items = t.history()?;
-                let end = items
-                    .iter()
-                    .position(|item| item.id == before)
-                    .ok_or("That item isn't in the thread.")?;
-                let start = end.saturating_sub(count.min(MAX_ITEMS) as usize);
-                let items: Vec<proto::Item> = items[start..end]
-                    .iter()
-                    .enumerate()
-                    .map(|(i, item)| convert::item(item, start + i, &t.cwd, &mut images))
-                    .collect();
-                cx.global_mut::<Remote>().images = images;
-                Ok(Response::Transcript(proto::Transcript { thread, items, earlier: start as u64 }))
+                earlier_items(conn, thread, &entity, before, count, cx)
+            })
+        }
+        Request::MarkSeen { thread } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            mark_seen(conn, &thread, cx)
+        }),
+        Request::ItemDetail(request) => {
+            let entity = loaded(&request.thread, cx).await?;
+            cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                item_detail(conn, &request, &entity, cx)
             })
         }
         Request::NewThread(new) => new_thread(new, conn, &device, cx).await,
@@ -2901,6 +2886,92 @@ async fn answer(
             })
         }
     }
+}
+
+/// What connection `conn` granted (none if it's gone).
+fn granted(conn: u64, cx: &App) -> rich::Granted {
+    cx.global::<Remote>().conns.get(&conn).map(|c| c.granted).unwrap_or_default()
+}
+
+/// [`Request::OpenThread`]: the last `last` items of `thread`, and its
+/// deltas from now on. Marks it seen, unless the connection opens apart
+/// from seeing ([`rich::Granted::seen_apart`]).
+fn open_thread(
+    conn: u64,
+    thread: String,
+    entity: &gpui::Entity<crate::thread::Thread>,
+    last: u32,
+    cx: &mut App,
+) -> Result<Response, String> {
+    let granted = granted(conn, cx);
+    let state = app_state::get(cx);
+    let revs = state.read(cx).item_revs(&thread).to_vec();
+    let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
+    let t = entity.read(cx);
+    let history = t.history()?;
+    let start = history.len().saturating_sub(last.min(MAX_ITEMS) as usize);
+    let items = rich::items(history, &revs, start..history.len(), &t.cwd, &mut images, granted);
+    let remote = cx.global_mut::<Remote>();
+    remote.images = images;
+    if let Some(conn) = remote.conns.get_mut(&conn) {
+        conn.open.insert(thread.clone(), revs);
+    }
+    if granted.open_marks_seen() {
+        state.update(cx, |s, cx| s.mark_seen(&thread, cx));
+    }
+    Ok(Response::Transcript(proto::Transcript { thread, items, earlier: start as u64 }))
+}
+
+/// [`Request::EarlierItems`]: up to `count` items of `thread` before item
+/// `before`.
+fn earlier_items(
+    conn: u64,
+    thread: String,
+    entity: &gpui::Entity<crate::thread::Thread>,
+    before: u64,
+    count: u32,
+    cx: &mut App,
+) -> Result<Response, String> {
+    let granted = granted(conn, cx);
+    let revs = app_state::get(cx).read(cx).item_revs(&thread).to_vec();
+    let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
+    let t = entity.read(cx);
+    let history = t.history()?;
+    let found = history.iter().position(|item| item.id == before);
+    let result = found.ok_or_else(|| "That item isn't in the thread.".to_owned()).map(|end| {
+        let start = end.saturating_sub(count.min(MAX_ITEMS) as usize);
+        let items = rich::items(history, &revs, start..end, &t.cwd, &mut images, granted);
+        Response::Transcript(proto::Transcript { thread, items, earlier: start as u64 })
+    });
+    cx.global_mut::<Remote>().images = images;
+    result
+}
+
+/// [`Request::MarkSeen`]: only for a connection that opens apart from
+/// seeing; others mark seen by opening.
+fn mark_seen(conn: u64, thread: &str, cx: &mut App) -> Result<Response, String> {
+    if !granted(conn, cx).seen_apart {
+        return Err("This connection didn't ask to mark threads seen itself.".into());
+    }
+    find(thread, cx)?;
+    app_state::get(cx).update(cx, |s, cx| s.mark_seen(thread, cx));
+    Ok(Response::Done)
+}
+
+/// [`Request::ItemDetail`]: a chunk of an item's detail, for a connection
+/// that asked for details.
+fn item_detail(
+    conn: u64,
+    request: &proto::DetailRequest,
+    entity: &gpui::Entity<crate::thread::Thread>,
+    cx: &App,
+) -> Result<Response, String> {
+    if !granted(conn, cx).detail {
+        return Err("This connection didn't ask for item details.".into());
+    }
+    let revs = app_state::get(cx).read(cx).item_revs(&request.thread);
+    let history = entity.read(cx).history()?;
+    rich::detail_chunk(history, revs, request).map(Response::ItemDetail)
 }
 
 /// Run `f` on a thread of its own (it may block a while, which mustn't tie
@@ -3471,11 +3542,169 @@ mod tests {
                 mode: Mode::Full,
                 out: outbox,
                 open: HashMap::new(),
+                granted: rich::Granted::default(),
             };
             remote.conns.insert(1, conn);
             cx.set_global(remote);
         });
         (app, rx)
+    }
+
+    /// What connection `rx` was sent, as JSON text, oldest first.
+    fn sent(rx: &std::sync::mpsc::Receiver<server::Out>) -> Vec<String> {
+        rx.try_iter()
+            .filter_map(|out| match out {
+                server::Out::Message(text, _) => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An old phone (its hello asked for nothing) and a new client (it
+    /// asked for everything) on one Mac at once, the client reconnecting in
+    /// the background: each gets what it asked for, the phone exactly what
+    /// phones always got, and only the phone's open marks the thread seen.
+    #[test]
+    fn an_old_phone_and_a_new_client_each_get_what_they_asked_for() {
+        use crate::thread::{ItemKind, ToolCall, ToolOutput};
+        use gpui::AppContext as _;
+        let app = gpui::TestAppContext::single();
+        let dir = std::env::temp_dir().join(format!("hal-remote-rich-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (phone_out, phone_rx, _) = Outbox::detached();
+        let (desk_out, desk_rx, _) = Outbox::detached();
+        let all = rich::Granted::of(&proto::Feature::ALL);
+        let conn = |device: &str, granted, out| Conn {
+            via: server::Via::Lan,
+            device: device.into(),
+            mode: Mode::Full,
+            granted,
+            out,
+            open: HashMap::new(),
+        };
+        let output = "line\n".repeat(4000);
+        let (state, thread) = app.update(|cx| {
+            let state =
+                cx.new(|cx| app_state::AppState::new(None, crate::store::Index::default(), cx));
+            cx.set_global(app_state::AppStateHandle(state.clone()));
+            let thread = state.update(cx, |s, cx| {
+                s.start_thread_with(dir.clone(), None, app_state::NewThread::default(), cx)
+            });
+            thread.update(cx, |t, cx| {
+                t.push_for_test(ItemKind::Notice { text: "Started".into(), error: false });
+                t.push_for_test(ItemKind::Tool(Box::new(ToolCall {
+                    id: "toolu_1".into(),
+                    name: "Bash".into(),
+                    partial_input: String::new(),
+                    input: serde_json::json!({"command": "cargo test"}),
+                    output: Some(ToolOutput { content: output.clone(), is_error: false }),
+                    permission: None,
+                    subagent: Vec::new(),
+                    answers: None,
+                    expanded: false,
+                })));
+                t.set_finished_unseen(true, cx);
+                cx.notify();
+            });
+            let (tx, _rx) = mpsc::unbounded();
+            let mut remote = Remote::new(tx);
+            remote.conns.insert(1, conn("phone", rich::Granted::default(), phone_out));
+            remote.conns.insert(2, conn("desk", all, desk_out));
+            cx.set_global(remote);
+            (state, thread)
+        });
+        let id = app.update(|cx| thread.read(cx).id.clone());
+        let unseen =
+            |app: &gpui::TestAppContext| app.update(|cx| thread.read(cx).finished_unseen());
+        let open = |app: &gpui::TestAppContext, conn: u64| {
+            app.update(|cx| match open_thread(conn, id.clone(), &thread, 60, cx).unwrap() {
+                Response::Transcript(t) => t,
+                other => panic!("{other:?}"),
+            })
+        };
+
+        // The client opens it: it follows the thread, which stays unseen.
+        let desk = open(&app, 2);
+        assert!(unseen(&app), "opening apart from seeing");
+        // The phone opens it: that's looking at it, as it always was.
+        let phone = open(&app, 1);
+        assert!(!unseen(&app));
+        // The phone's items are the plain ones; the client's carry meta.
+        assert!(phone.items.iter().all(|item| item.meta.is_none()));
+        assert!(desk.items.iter().all(|item| item.meta.is_some()));
+        let plain: Vec<_> =
+            desk.items.iter().map(|item| proto::Item { meta: None, ..item.clone() }).collect();
+        assert_eq!(phone.items, plain, "the same items, less the meta");
+        let size = |items: &[proto::Item]| serde_json::to_string(items).unwrap().len();
+        assert!(size(&phone.items) < size(&desk.items));
+        // The long output is cut short in both; the client can fetch it all.
+        let tool = &desk.items[1];
+        let meta = tool.meta.as_ref().unwrap();
+        assert_eq!(meta.tool.as_ref().unwrap().output_bytes, Some(output.len() as u64));
+        let request = proto::DetailRequest {
+            thread: id.clone(),
+            item: tool.id,
+            rev: meta.rev,
+            part: proto::DetailPart::ToolOutput,
+            offset: 0,
+        };
+        let detail = app.update(|cx| item_detail(2, &request, &thread, cx)).unwrap();
+        let Response::ItemDetail(chunk) = detail else { panic!() };
+        assert!(chunk.done() && chunk.text == output);
+        // The phone asked for neither details nor marking seen itself.
+        assert!(app.update(|cx| item_detail(1, &request, &thread, cx)).is_err());
+        assert!(app.update(|cx| mark_seen(1, &id, cx)).is_err());
+
+        // A live delta: each connection gets it as it asked.
+        app.update(|cx| {
+            thread.update(cx, |t, cx| {
+                t.push_for_test(ItemKind::Notice { text: "Done".into(), error: false });
+                cx.notify();
+            });
+        });
+        sent(&phone_rx);
+        sent(&desk_rx);
+        app.update(|cx| {
+            cx.global_mut::<Remote>().dirty.items.insert(id.clone());
+            flush(cx);
+        });
+        let phone_delta = sent(&phone_rx);
+        let desk_delta = sent(&desk_rx);
+        let items = |text: &str| -> Vec<serde_json::Value> {
+            let event: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(event["event"], "items");
+            event["items"].as_array().unwrap().clone()
+        };
+        let [phone_delta] = phone_delta.as_slice() else { panic!("{phone_delta:?}") };
+        let [desk_delta] = desk_delta.as_slice() else { panic!("{desk_delta:?}") };
+        assert!(items(phone_delta).iter().all(|item| item.get("meta").is_none()));
+        assert!(items(desk_delta).iter().all(|item| item.get("meta").is_some()));
+        assert!(phone_delta.len() < desk_delta.len());
+
+        // The client reconnects in the background while a turn finished:
+        // following the thread again leaves it unseen. Only its own word
+        // that the user looked marks it seen.
+        app.update(|cx| {
+            thread.update(cx, |t, cx| t.set_finished_unseen(true, cx));
+            inbound(Inbound::Closed { conn: 2 }, cx);
+            let (out, _rx, _) = Outbox::detached();
+            cx.global_mut::<Remote>().conns.insert(3, conn("desk", all, out));
+        });
+        open(&app, 3);
+        assert!(unseen(&app), "a reconnect's reopen isn't a visit");
+        app.update(|cx| mark_seen(3, &id, cx)).unwrap();
+        assert!(!unseen(&app));
+        // The old phone reconnecting marks it seen on opening, as before.
+        app.update(|cx| {
+            thread.update(cx, |t, cx| t.set_finished_unseen(true, cx));
+            inbound(Inbound::Closed { conn: 1 }, cx);
+            let (out, _rx, _) = Outbox::detached();
+            cx.global_mut::<Remote>().conns.insert(4, conn("phone", rich::Granted::default(), out));
+        });
+        open(&app, 4);
+        assert!(!unseen(&app));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3503,7 +3732,17 @@ mod tests {
             let (out, rx, hung_up) = Outbox::detached();
             let device = "d1".to_owned();
             app.update(|cx| {
-                inbound(Inbound::Connected { conn: 7, route, device, mode: Mode::Full, out }, cx);
+                inbound(
+                    Inbound::Connected {
+                        conn: 7,
+                        route,
+                        device,
+                        mode: Mode::Full,
+                        out,
+                        features: Vec::new(),
+                    },
+                    cx,
+                );
             });
             let queued: Vec<_> = rx.try_iter().collect();
             (hung_up.load(std::sync::atomic::Ordering::SeqCst), queued)
@@ -3607,6 +3846,7 @@ mod tests {
                 mode: Mode::Notifications,
                 out: notif_out,
                 open: HashMap::new(),
+                granted: rich::Granted::default(),
             };
             cx.global_mut::<Remote>().conns.insert(2, notif);
             broadcast_withdraw("t-42", cx);
@@ -3638,6 +3878,7 @@ mod tests {
                 mode: Mode::Full,
                 out: lan_out,
                 open: HashMap::new(),
+                granted: rich::Granted::default(),
             };
             cx.global_mut::<Remote>().conns.insert(2, lan);
             tailnet_unsafe("Funnel makes it public", cx);

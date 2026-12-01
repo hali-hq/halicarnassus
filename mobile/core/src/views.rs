@@ -497,6 +497,31 @@ pub struct TranscriptPatch {
     pub error: Option<String>,
 }
 
+impl TranscriptPatch {
+    /// The client's raw patch as the app's views (parsing markdown), naming
+    /// `plugins` as the Mac does and marking the code blocks `fences` claims.
+    pub(crate) fn from_raw(
+        patch: hal_remote_client::RawPatch,
+        plugins: &[proto::PluginName],
+        fences: &[proto::FenceClaim],
+    ) -> Self {
+        TranscriptPatch {
+            thread: patch.thread,
+            reset: patch.reset,
+            earlier: to_i64(patch.earlier),
+            len: to_i64(patch.len),
+            items: patch
+                .items
+                .iter()
+                .map(|item| item_view(item, item.ix, plugins, fences))
+                .collect(),
+            loaded: patch.loaded,
+            loading_earlier: patch.loading_earlier,
+            error: patch.error,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct ItemView {
     /// Stable for the thread's life: a list key.

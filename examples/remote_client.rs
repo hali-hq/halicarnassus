@@ -15,6 +15,9 @@
 //! cargo run --example remote_client -- answer <thread> <item> "Which one?=The first"
 //! cargo run --example remote_client -- image <ref> /tmp/out.png
 //! cargo run --example remote_client -- --notifications watch 60
+//! cargo run --example remote_client -- --features open <thread> 20
+//! cargo run --example remote_client -- --features seen <thread>
+//! cargo run --example remote_client -- --features detail <thread> <item> <rev> tool_output
 //! ```
 //!
 //! Options: `--state <file>` (default `/tmp/hal-remote-client.json`) keeps the
@@ -85,6 +88,7 @@ fn args() -> Args {
             "--queue" => args.queue = true,
             "--op" => args.op = it.next(),
             "--full" => FULL.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--features" => FEATURES.store(true, std::sync::atomic::Ordering::Relaxed),
             _ => args.words.push(arg),
         }
     }
@@ -191,6 +195,17 @@ fn run() -> Result<(), String> {
             })
         }
         ["stop", thread] => Some(Request::Stop { thread: (*thread).into() }),
+        ["seen", thread] => Some(Request::MarkSeen { thread: (*thread).into() }),
+        ["detail", thread, item, rev, part, rest @ ..] => {
+            Some(Request::ItemDetail(proto::DetailRequest {
+                thread: (*thread).into(),
+                item: item.parse().map_err(|_| "item id")?,
+                rev: rev.parse().map_err(|_| "revision")?,
+                part: serde_json::from_value(json!(part))
+                    .map_err(|_| "tool_input|tool_output|sub_steps")?,
+                offset: rest.first().and_then(|n| n.parse().ok()).unwrap_or(0),
+            }))
+        }
         [verb @ ("allow" | "deny" | "always"), thread, item] => Some(Request::AnswerPermission {
             thread: (*thread).into(),
             item: item.parse().map_err(|_| "item id")?,
@@ -283,7 +298,13 @@ fn handshake(
     }
     socket.channel = Some(channel);
     socket.ws.send(Message::binary(reveal)).map_err(|e| e.to_string())?;
-    let hello = Request::Hello { protocol: PROTOCOL, mode, device_name };
+    // `--features`: ask for everything this build knows, as the desktop will.
+    let features = if FEATURES.load(std::sync::atomic::Ordering::Relaxed) {
+        proto::Feature::ALL.to_vec()
+    } else {
+        Vec::new()
+    };
+    let hello = Request::Hello { protocol: PROTOCOL, mode, device_name, features };
     match request(socket, 1, hello)? {
         Response::Welcome(welcome) => Ok(welcome),
         other => Err(format!("expected a welcome: {other:?}")),
@@ -376,6 +397,8 @@ fn print_message(message: &ServerMessage) {
 
 /// `--full`: print messages whole.
 static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `--features`: the hello asks for every protocol feature.
+static FEATURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn short(text: &str) -> String {
     if FULL.load(std::sync::atomic::Ordering::Relaxed) || text.chars().count() <= 400 {

@@ -1,16 +1,15 @@
-//! One open thread's transcript: the stretch of it the app holds, kept up
-//! with [`Event::Items`](hal_remote_proto::Event::Items) deltas, and what
-//! changed since the app last looked.
+//! One open thread's transcript: the stretch of it the caller holds, kept
+//! up with [`Event::Items`](hal_remote_proto::Event::Items) deltas, and what
+//! changed since the caller last looked, as raw [`proto::Item`]s.
 
 use std::collections::BTreeSet;
 
 use hal_remote_proto as proto;
 
-use crate::views::{TranscriptPatch, item_view, to_i64};
-
 /// The most items held per thread: past it (and some slack), the oldest go
 /// (and can be read again by scrolling back).
-const MAX_HELD: usize = 2_000;
+pub const MAX_HELD_ITEMS: usize = 2_000;
+const MAX_HELD: usize = MAX_HELD_ITEMS;
 /// How far past [`MAX_HELD`] before trimming. Trimming reshapes the app's
 /// list (a full resend), so it happens once per this many items, not on every
 /// delta of a long thread.
@@ -49,48 +48,36 @@ pub(crate) struct Transcript {
     /// The user scrolled back (earlier items were loaded) since it was last
     /// (re)opened.
     scrolled_back: bool,
+    /// Not followed: opening it would mark it seen on this host, so it waits
+    /// for the user to look ([`crate::Session::mark_seen`]).
+    waiting_for_visit: bool,
 }
 
-/// A [`TranscriptPatch`] with its items not yet made into views.
-pub(crate) struct RawPatch {
-    thread: String,
-    reset: bool,
-    earlier: u64,
-    len: u64,
-    /// Items and their places.
-    items: Vec<(proto::Item, u64)>,
-    loaded: bool,
-    loading_earlier: bool,
-    error: Option<String>,
-}
-
-impl RawPatch {
-    pub(crate) fn thread(&self) -> &str {
-        &self.thread
-    }
-
-    /// Make the views (parsing markdown), naming `plugins` as the Mac does
-    /// and marking the code blocks `fences` claims.
-    pub(crate) fn finish(
-        self,
-        plugins: &[proto::PluginName],
-        fences: &[proto::FenceClaim],
-    ) -> TranscriptPatch {
-        TranscriptPatch {
-            thread: self.thread,
-            reset: self.reset,
-            earlier: to_i64(self.earlier),
-            len: to_i64(self.len),
-            items: self
-                .items
-                .iter()
-                .map(|(item, ix)| item_view(item, *ix, plugins, fences))
-                .collect(),
-            loaded: self.loaded,
-            loading_earlier: self.loading_earlier,
-            error: self.error,
-        }
-    }
+/// What changed in an open thread's transcript since the last patch.
+///
+/// The caller keeps a list of items from place `earlier` on. With `reset`,
+/// it replaces the whole list with `items`. Otherwise it replaces each item
+/// at its place (`ix`, from the thread's start), or adds it at the end, then
+/// drops any at or past `len`. Items keep their [`proto::Item::id`] for the
+/// thread's life, so an id can key the caller's own state (a row expanded, a
+/// detail fetched).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawPatch {
+    pub thread: String,
+    pub reset: bool,
+    /// The place of the first item held.
+    pub earlier: u64,
+    /// The place past the last item held.
+    pub len: u64,
+    /// The items, changed or (with `reset`) all; each `ix` is its place.
+    pub items: Vec<proto::Item>,
+    /// A transcript reply has come since it was (re)opened.
+    pub loaded: bool,
+    pub loading_earlier: bool,
+    pub error: Option<String>,
+    /// Not followed until the user looks at it (see
+    /// [`crate::Session::open_thread`]): what's held may be out of date.
+    pub waiting_for_visit: bool,
 }
 
 impl Transcript {
@@ -127,8 +114,32 @@ impl Transcript {
         self.reset = true;
         self.stale = false;
         self.scrolled_back = false;
+        self.waiting_for_visit = false;
         self.changed.clear();
         self.trim();
+    }
+
+    /// Not followed until the user looks (see `waiting_for_visit`).
+    pub(crate) fn wait_for_visit(&mut self) {
+        if !self.waiting_for_visit {
+            self.waiting_for_visit = true;
+            self.touched = true;
+        }
+    }
+
+    /// The user looked: it's opened again, so it's followed once that
+    /// reply comes.
+    pub(crate) fn visited(&mut self) {
+        if self.waiting_for_visit {
+            self.waiting_for_visit = false;
+            self.touched = true;
+        }
+    }
+
+    /// The revision of item `id`, if it's held and has one.
+    pub(crate) fn rev_of(&self, id: u64) -> Option<u64> {
+        let item = self.items.iter().rev().find(|item| item.id == id)?;
+        item.meta.as_ref().map(|meta| meta.rev)
     }
 
     /// Items from before the first one held.
@@ -243,19 +254,11 @@ impl Transcript {
         self.changed.clear();
     }
 
-    /// Mark its `hal` tool calls as changed: the plugin names they show did.
-    pub(crate) fn touch_hal_calls(&mut self) {
+    /// Mark the items `which` picks as changed: they're drawn differently
+    /// now (the plugin names a `hal call` row shows changed, say).
+    pub(crate) fn redraw(&mut self, which: fn(&proto::Item) -> bool) {
         for (i, item) in self.items.iter().enumerate() {
-            if matches!(&item.kind, proto::ItemKind::Tool(tool) if tool.name == hal_call::TOOL) {
-                self.changed.insert(i);
-            }
-        }
-    }
-
-    /// Mark its replies as changed: which code blocks plugins draw did.
-    pub(crate) fn touch_replies(&mut self) {
-        for (i, item) in self.items.iter().enumerate() {
-            if matches!(&item.kind, proto::ItemKind::Assistant { .. }) {
+            if which(item) {
                 self.changed.insert(i);
             }
         }
@@ -268,13 +271,13 @@ impl Transcript {
         }
         let earlier = self.earlier;
         let place = |i: usize| earlier + i as u64;
+        // Each at its place: what the caller follows, whatever `ix` the host
+        // sent.
+        let at = |(i, item): (usize, &proto::Item)| proto::Item { ix: place(i), ..item.clone() };
         let items = if self.reset {
-            self.items.iter().enumerate().map(|(i, item)| (item.clone(), place(i))).collect()
+            self.items.iter().enumerate().map(at).collect()
         } else {
-            self.changed
-                .iter()
-                .filter_map(|&i| Some((self.items.get(i)?.clone(), place(i))))
-                .collect()
+            self.changed.iter().filter_map(|&i| Some(at((i, self.items.get(i)?)))).collect()
         };
         let patch = RawPatch {
             thread: thread.to_owned(),
@@ -285,6 +288,7 @@ impl Transcript {
             loaded: self.loaded,
             loading_earlier: self.loading_earlier,
             error: self.error.clone(),
+            waiting_for_visit: self.waiting_for_visit,
         };
         self.reset = false;
         self.touched = false;
@@ -296,7 +300,6 @@ impl Transcript {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::views::{ItemBody, ItemView};
 
     pub(crate) fn notice(id: u64, ix: u64, text: &str) -> proto::Item {
         proto::Item {
@@ -304,6 +307,7 @@ pub(crate) mod tests {
             ix,
             at: None,
             kind: proto::ItemKind::Notice { text: text.into(), error: false },
+            meta: None,
         }
     }
 
@@ -317,8 +321,8 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// The app's list, kept the way [`TranscriptPatch`]'s docs say.
-    pub(crate) fn follow(list: &mut Vec<ItemView>, patch: TranscriptPatch) {
+    /// The caller's list, kept the way [`RawPatch`]'s docs say.
+    pub(crate) fn follow(list: &mut Vec<proto::Item>, patch: RawPatch) {
         if patch.reset {
             *list = patch.items;
             return;
@@ -336,8 +340,8 @@ pub(crate) mod tests {
     }
 
     impl Transcript {
-        fn patch(&mut self) -> Option<TranscriptPatch> {
-            self.take_patch("t").map(|patch| patch.finish(&[], &[]))
+        fn patch(&mut self) -> Option<RawPatch> {
+            self.take_patch("t")
         }
     }
 
@@ -443,7 +447,7 @@ pub(crate) mod tests {
         let patch = t.patch().unwrap();
         assert!(patch.reset);
         assert_eq!(patch.items.len(), MAX_HELD);
-        assert_eq!(patch.earlier, i64::try_from(over + 1).unwrap() - MAX_HELD as i64);
+        assert_eq!(patch.earlier, over + 1 - MAX_HELD as u64);
         // ...and the next delta is a small patch again.
         assert_eq!(t.apply(vec![notice(over + 1, over + 1, "z")], over + 2), Applied::Ok);
         let patch = t.patch().unwrap();
@@ -479,6 +483,6 @@ pub(crate) mod tests {
         let patch = t.patch().unwrap();
         assert!(patch.reset && !patch.loaded && patch.items.is_empty());
         let patch = opened(0, vec![notice(1, 0, "x")]).patch().unwrap();
-        assert!(matches!(patch.items[0].body, ItemBody::Notice { .. }));
+        assert!(matches!(patch.items[0].kind, proto::ItemKind::Notice { .. }));
     }
 }

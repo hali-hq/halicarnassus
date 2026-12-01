@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Acceptance criteria from the design review (2026-11-30):\n- Keep the old seen behaviour for old clients: a new server still marks a thread seen on an old phone's OpenThread. Only a client that negotiates it gets subscribe-without-seen plus an explicit MarkSeen.\n- A new client on an old server must not passively re-subscribe and clear unseen: fall back to opening only on an actual focused visit.\n- Gate the rich fields and detail requests per connection, for OpenThread, earlier pages and live deltas alike (live-delta conversion is shared today: src/remote/mod.rs:2334,2388,2695,2716; mobile/core/src/session.rs:1442).\n- Test an old phone and a new client connected at once, including a background reconnect, checking side effects (seen) and payload size, not only decoding fixtures.",
       "thread": "Desktop remote session support"
+    },
+    {
+      "at": 1796097685,
+      "by": "Paulius Imbrasas",
+      "text": "Landed: crates/remote-client (connection, framing, handshake, pairing, reconnects, requests, raw transcripts with u64 ids and RawPatch, on-demand details) out of mobile/core, which keeps the phone layer with its UniFFI API unchanged and asks for no features. remote-proto gains per-connection features (rich_items → Item.meta, item_detail → ItemDetail chunks, seen_apart → MarkSeen), granted per hello by the host (src/remote/rich.rs, convert::item_with_meta/item_detail). Old phones keep their payloads and OpenThread-marks-seen; a new client on an old host opens only on mark_seen. Tests: remote-client 77, remote-proto 50, mobile/core 83, host 787, Android unit 140, plus a live test-instance check. See docs/history/2026-11-30.md.",
+      "thread": "T-4iwo: remote client 1/5, neutral client crate"
     }
   ],
   "created": 1796094793,
@@ -15,7 +21,7 @@
   ],
   "priority": 3,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Remote client 1/5: neutral client crate and protocol capabilities",
-  "updated": 1796094883
+  "updated": 1796097685
 }

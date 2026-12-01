@@ -1511,6 +1511,12 @@ impl Thread {
         self.persist_dirty = true;
     }
 
+    /// [`Thread::push`], for tests elsewhere that need items in a thread.
+    #[cfg(test)]
+    pub fn push_for_test(&mut self, kind: ItemKind) -> usize {
+        self.push(kind)
+    }
+
     fn push(&mut self, kind: ItemKind) -> usize {
         debug_assert!(self.deferred.is_none());
         let ix = self.items.len();

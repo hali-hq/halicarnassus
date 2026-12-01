@@ -42,8 +42,8 @@ use std::{
 
 use futures::channel::mpsc::UnboundedSender;
 use hal_remote_proto::{
-    ClientMessage, Mode, PROTOCOL, PluginName, ReplyResult, Request, Response, ServerMessage,
-    WS_PATH, Welcome,
+    ClientMessage, Feature, Mode, PROTOCOL, PluginName, ReplyResult, Request, Response,
+    ServerMessage, WS_PATH, Welcome,
     secure::{self, Auth, Channel, HostOpening, Refusal, RefusalReason},
 };
 use tungstenite::{
@@ -256,7 +256,15 @@ pub struct Route {
 /// From a connection to the main thread.
 pub enum Inbound {
     /// Said a good hello as `device`; now sends requests.
-    Connected { conn: u64, route: Route, device: String, mode: Mode, out: Outbox },
+    Connected {
+        conn: u64,
+        route: Route,
+        device: String,
+        mode: Mode,
+        /// What its hello asked for and this Mac granted.
+        features: Vec<Feature>,
+        out: Outbox,
+    },
     /// A request. `permit` holds its place among the connection's requests
     /// under way ([`MAX_IN_FLIGHT`]) until its reply is written: hand it to
     /// [`Outbox::reply`].
@@ -1150,7 +1158,7 @@ fn serve<S: Socket>(
         return;
     }
     let route = Route { via: gate.via, listener: gate.listener, login };
-    let Some((device, mode)) =
+    let Some((device, mode, features)) =
         handshake(&mut ws, conn, &route, &outbox, &channel, &gate.shared, tx)
     else {
         outbox.close();
@@ -1163,7 +1171,14 @@ fn serve<S: Socket>(
     }
     drop(unauthenticated);
     if tx
-        .unbounded_send(Inbound::Connected { conn, route, device, mode, out: outbox.clone() })
+        .unbounded_send(Inbound::Connected {
+            conn,
+            route,
+            device,
+            mode,
+            features,
+            out: outbox.clone(),
+        })
         .is_err()
     {
         outbox.close();
@@ -1456,7 +1471,7 @@ fn handshake<S: Socket>(
     slot: &OnceLock<Mutex<Channel>>,
     shared: &Shared,
     tx: &UnboundedSender<Inbound>,
-) -> Option<(String, Mode)> {
+) -> Option<(String, Mode, Vec<Feature>)> {
     let refuse = |reason, message: &str| {
         outbox.refuse(reason, message);
         None
@@ -1530,11 +1545,12 @@ fn handshake<S: Socket>(
     outbox.push(Out::Binary(reply));
     // Nothing counts until this: only the app with the secret can seal it.
     let message = next_message(ws, slot)?;
-    let (id, protocol, mode, device_name) = match serde_json::from_slice::<ClientMessage>(&message)
-    {
-        Ok(ClientMessage { id, request: Request::Hello { protocol, mode, device_name } }) => {
-            (id, protocol, mode, device_name)
-        }
+    let hello = serde_json::from_slice::<ClientMessage>(&message);
+    let (id, protocol, mode, device_name, asked) = match hello {
+        Ok(ClientMessage {
+            id,
+            request: Request::Hello { protocol, mode, device_name, features },
+        }) => (id, protocol, mode, device_name, features),
         Ok(ClientMessage { id, .. }) => {
             outbox.reply(id, Err("Say hello first.".into()), None);
             return None;
@@ -1589,6 +1605,9 @@ fn handshake<S: Socket>(
         }
     }
     let paired = token.is_some();
+    // Granted for this connection only: a phone that asked for nothing new
+    // gets exactly what phones always got.
+    let features = Feature::granted(&asked, &Feature::ALL);
     let paths = shared.paths.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let welcome = ServerMessage::Reply {
         id,
@@ -1601,6 +1620,7 @@ fn handshake<S: Socket>(
             tailnet: paths.tailnet,
             lan_port: paths.lan_port,
             plugins: shared.plugins.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            features: features.clone(),
             catalog: Some(shared.catalog.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             token,
         })),
@@ -1623,7 +1643,7 @@ fn handshake<S: Socket>(
         outbox.send(&welcome);
     }
     let _ = tx.unbounded_send(Inbound::DevicesChanged);
-    Some((device, mode))
+    Some((device, mode, features))
 }
 
 /// A pairing, proved by its Hello: ask the user (showing `code`), and on

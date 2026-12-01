@@ -7,5 +7,6 @@ target/
 /.claude/worktrees
 /.hal/worktrees
 __pycache__/
-# A library: the host and mobile/core lockfiles cover it.
+# Libraries: the host and mobile/core lockfiles cover them.
 /crates/remote-proto/Cargo.lock
+/crates/remote-client/Cargo.lock

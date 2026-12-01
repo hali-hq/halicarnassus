@@ -111,6 +111,7 @@ fn replies_link_their_pictures_once_each() {
                 image("/c.png", "f:c"),
             ],
         },
+        meta: None,
     };
     let ItemBody::Assistant { blocks, images, .. } = item_view(&item, 0, &[], &[]).body else {
         panic!("an assistant item")
@@ -267,6 +268,7 @@ fn user_sender_strips_legacy_mobile_app_prefix() {
                 sender: Some("the mobile app · Pixel 9".into()),
                 from_other: None,
             },
+            meta: None,
         },
         0,
         &[],
@@ -293,6 +295,7 @@ fn user_sender_strips_legacy_mobile_app_prefix() {
                 sender: Some("Pixel 9".into()),
                 from_other: Some(false),
             },
+            meta: None,
         },
         1,
         &[],
@@ -319,6 +322,7 @@ fn user_sender_strips_legacy_mobile_app_prefix() {
                 sender: Some("“Worker”".into()),
                 from_other: None,
             },
+            meta: None,
         },
         2,
         &[],
@@ -345,6 +349,7 @@ fn user_sender_strips_legacy_mobile_app_prefix() {
                 sender: Some("Schedules".into()),
                 from_other: Some(true),
             },
+            meta: None,
         },
         3,
         &[],

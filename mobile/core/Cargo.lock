@@ -479,6 +479,7 @@ dependencies = [
  "futures-executor",
  "getrandom 0.4.3",
  "hal-call",
+ "hal-remote-client",
  "hal-remote-proto",
  "html5ever",
  "pulldown-cmark",
@@ -486,6 +487,16 @@ dependencies = [
  "thiserror",
  "tungstenite",
  "uniffi",
+]
+
+[[package]]
+name = "hal-remote-client"
+version = "0.1.0"
+dependencies = [
+ "futures-channel",
+ "hal-remote-proto",
+ "thiserror",
+ "tungstenite",
 ]
 
 [[package]]

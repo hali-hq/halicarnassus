@@ -28,6 +28,7 @@ fn app() -> (gpui::TestAppContext, std::sync::mpsc::Receiver<Out>) {
                 mode: proto::Mode::Full,
                 out: outbox,
                 open: HashMap::new(),
+                granted: Default::default(),
             },
         );
         cx.set_global(remote);

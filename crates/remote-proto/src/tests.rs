@@ -20,6 +20,7 @@ fn requests_carry_their_id_beside_the_kind() {
             protocol: PROTOCOL,
             mode: Mode::Full,
             device_name: Some("Pixel".into()),
+            features: Vec::new(),
         },
     };
     assert_eq!(
@@ -143,6 +144,7 @@ fn items_flatten_their_kind() {
                 ix: 0,
                 at: Some(100),
                 kind: ItemKind::Assistant { text: "hi".into(), streaming: true, images: vec![] },
+                meta: None,
             },
             Item {
                 id: 6,
@@ -158,6 +160,7 @@ fn items_flatten_their_kind() {
                     answers: vec![],
                     images: vec![],
                 }),
+                meta: None,
             },
         ],
     });
@@ -195,6 +198,7 @@ fn reply_image_links_are_optional_both_ways() {
                 image: ImageRef("f:1".into()),
             }],
         },
+        meta: None,
     };
     let wire = round_trip(&linked);
     assert_eq!(wire["images"], json!([{"target": "/tmp/a.png", "image": "f:1"}]));
@@ -406,6 +410,7 @@ fn welcome_debug_hides_the_token() {
         plugins: Vec::new(),
         catalog: None,
         token: Some("SECRETTOKEN".into()),
+        features: Vec::new(),
     };
     let message =
         ServerMessage::Reply { id: 1, result: ReplyResult::Ok(Response::Welcome(welcome)) };
@@ -1199,4 +1204,150 @@ fn links_open_the_panel_the_winning_claim_names() {
     catalog.links.push(offer(pr, "me.pr", None, LinkOrigin::User));
     assert_eq!(catalog.link_for("https://github.com/o/r/pull/7").unwrap().plugin, "me.pr");
     assert_eq!(opens(&catalog, "https://github.com/o/r/pull/7"), None);
+}
+
+// ---------------------------------------------------------------------------
+// Features: an old peer on either side reads the other as it always did.
+
+/// What an app built before features says in its hello, and what a Mac
+/// built before them welcomes with, as they went over the wire.
+const OLD_HELLO: &str = r#"{"id":1,"request":"hello","protocol":2,"mode":"full"}"#;
+const OLD_WELCOME: &str = r#"{"message":"reply","id":1,"ok":{"response":"welcome","protocol":2,
+    "host_name":"Studio","host_version":"0.1.0","device_id":"d1","mac_id":"0123456789abcdef"}}"#;
+
+#[test]
+fn an_old_hello_asks_for_nothing_and_an_old_welcome_grants_nothing() {
+    let hello: ClientMessage = serde_json::from_str(OLD_HELLO).unwrap();
+    let Request::Hello { features, .. } = hello.request else { panic!() };
+    assert!(features.is_empty());
+    let welcome: ServerMessage = serde_json::from_str(OLD_WELCOME).unwrap();
+    let ServerMessage::Reply { result: ReplyResult::Ok(Response::Welcome(welcome)), .. } = welcome
+    else {
+        panic!()
+    };
+    assert!(welcome.features.is_empty());
+}
+
+#[test]
+fn a_new_hello_names_its_features_and_unknown_ones_are_never_granted() {
+    let hello = ClientMessage {
+        id: 1,
+        request: Request::Hello {
+            protocol: PROTOCOL,
+            mode: Mode::Full,
+            device_name: None,
+            features: vec![Feature::RichItems, Feature::SeenApart],
+        },
+    };
+    assert_eq!(
+        round_trip(&hello),
+        json!({"id": 1, "request": "hello", "protocol": 2, "mode": "full",
+               "features": ["rich_items", "seen_apart"]})
+    );
+    // From a newer app: a feature this build doesn't know.
+    let newer: ClientMessage = serde_json::from_value(json!({"id": 1, "request": "hello",
+        "protocol": 2, "mode": "full", "features": ["seen_apart", "telepathy"]}))
+    .unwrap();
+    let Request::Hello { features, .. } = newer.request else { panic!() };
+    assert_eq!(features, [Feature::SeenApart, Feature::Unknown]);
+    assert_eq!(Feature::granted(&features, &Feature::ALL), [Feature::SeenApart]);
+    // A client takes only what it asked for, whatever a welcome says.
+    assert_eq!(Feature::granted(&[Feature::RichItems], &Feature::ALL), [Feature::RichItems]);
+    assert!(Feature::granted(&[], &Feature::ALL).is_empty());
+}
+
+fn tool_item(meta: Option<ItemMeta>) -> Item {
+    Item {
+        id: 6,
+        ix: 1,
+        at: None,
+        kind: ItemKind::Tool(Tool {
+            name: "Bash".into(),
+            summary: "cargo test".into(),
+            input: r#"{"command":"cargo test"}"#.into(),
+            output: None,
+            permission: None,
+            questions: vec![],
+            answers: vec![],
+            images: vec![],
+        }),
+        meta: meta.map(Box::new),
+    }
+}
+
+#[test]
+fn item_meta_is_left_out_unless_there_and_an_old_app_reads_past_it() {
+    // Without it, an item is byte for byte what it was.
+    let plain = serde_json::to_value(tool_item(None)).unwrap();
+    assert!(plain.get("meta").is_none());
+    let meta = ItemMeta {
+        rev: 42,
+        label: "cargo test".into(),
+        status: ItemStatus::Running,
+        tool: Some(ToolMeta { id: "toolu_1".into(), input_bytes: 24, ..ToolMeta::default() }),
+        ..ItemMeta::default()
+    };
+    let rich = round_trip(&tool_item(Some(meta)));
+    assert_eq!(
+        rich["meta"],
+        json!({"rev": 42, "label": "cargo test", "status": "running",
+               "tool": {"id": "toolu_1", "input_bytes": 24}})
+    );
+    // An app that doesn't know `meta` (serde ignores unknown fields) reads
+    // the rest as before; a newer status reads as unknown.
+    let mut newer = rich.clone();
+    newer["meta"]["status"] = json!("pondering");
+    let back: Item = serde_json::from_value(newer).unwrap();
+    assert_eq!(back.meta.unwrap().status, ItemStatus::Unknown);
+    assert_eq!(back.kind, tool_item(None).kind);
+}
+
+#[test]
+fn detail_requests_and_chunks_round_trip() {
+    let request = ClientMessage {
+        id: 9,
+        request: Request::ItemDetail(DetailRequest {
+            thread: "t".into(),
+            item: 6,
+            rev: 42,
+            part: DetailPart::ToolOutput,
+            offset: 0,
+        }),
+    };
+    assert_eq!(
+        round_trip(&request),
+        json!({"id": 9, "request": "item_detail", "thread": "t", "item": 6, "rev": 42,
+               "part": "tool_output", "offset": 0})
+    );
+    let chunk = DetailChunk {
+        item: 6,
+        rev: 42,
+        part: DetailPart::ToolOutput,
+        offset: 3,
+        text: "abc".into(),
+        total: 6,
+        truncated: false,
+    };
+    assert!(chunk.done());
+    assert!(!DetailChunk { offset: 0, ..chunk.clone() }.done());
+    let reply =
+        ServerMessage::Reply { id: 9, result: ReplyResult::Ok(Response::ItemDetail(chunk)) };
+    assert_eq!(round_trip(&reply)["ok"]["response"], "item_detail");
+    let seen = ClientMessage { id: 10, request: Request::MarkSeen { thread: "t".into() } };
+    assert_eq!(round_trip(&seen), json!({"id": 10, "request": "mark_seen", "thread": "t"}));
+    // An old Mac doesn't know them: they read as unknown, and it answers
+    // those with an error.
+    let old: Request = serde_json::from_value(json!({"request": "telepathy"})).unwrap();
+    assert_eq!(old, Request::Unknown);
+}
+
+#[test]
+fn previews_are_one_short_line() {
+    assert_eq!(preview("  Hello\n\n  world  "), "Hello world");
+    let long = "word ".repeat(200);
+    let cut = preview(&long);
+    assert!(cut.len() <= PREVIEW_LIMIT && cut.ends_with('…'));
+    let wide = "é".repeat(PREVIEW_LIMIT);
+    let cut = preview(&wide);
+    assert!(cut.len() <= PREVIEW_LIMIT && cut.ends_with('…'));
 }

@@ -460,6 +460,27 @@ pub fn archived_matches(entry: &ArchivedEntry, query: &str) -> bool {
 
 /// A transcript item, at `ix`.
 pub fn item(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> proto::Item {
+    converted(item, ix, cwd, images).0
+}
+
+/// A transcript item at `ix`, and its meta at revision `rev`
+/// ([`proto::Feature::RichItems`]), made from the same conversion: a tool's
+/// input is parsed and serialized once for both.
+pub fn item_with_meta(
+    item: &Item,
+    ix: usize,
+    rev: u64,
+    cwd: &Path,
+    images: &mut Images,
+) -> (proto::Item, Box<proto::ItemMeta>) {
+    let (out, input_bytes) = converted(item, ix, cwd, images);
+    let meta = item_meta(item, &out, input_bytes, rev);
+    (out, Box::new(meta))
+}
+
+/// [`item`], and a tool's whole input size as JSON before it was cut short.
+fn converted(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> (proto::Item, usize) {
+    let mut input_bytes = 0;
     let kind = match &item.kind {
         ItemKind::User { text, attachments, sender, .. } => proto::ItemKind::User {
             // A phone's message is stored as typed: anything that looks like a
@@ -486,13 +507,9 @@ pub fn item(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> proto::I
             proto::ItemKind::Thinking { text: text.clone(), streaming: *streaming }
         }
         ItemKind::Tool(tool) => {
-            // While it streams in, the input is still partial JSON.
-            let input = if tool.input.is_null() && !tool.partial_input.is_empty() {
-                serde_json::from_str(&tool.partial_input).unwrap_or(Value::Null)
-            } else {
-                tool.input.clone()
-            };
+            let input = tool_input(tool);
             let mut input_text = if input.is_null() { String::new() } else { input.to_string() };
+            input_bytes = input_text.len();
             proto::truncate(&mut input_text);
             let output = tool.output.as_ref().map(|output| {
                 let mut text = output.content.clone();
@@ -543,7 +560,138 @@ pub fn item(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> proto::I
             proto::ItemKind::Notice { text: text.clone(), error: *error }
         }
     };
-    proto::Item { id: item.id, ix: ix as u64, at: item.at, kind }
+    (proto::Item { id: item.id, ix: ix as u64, at: item.at, kind, meta: None }, input_bytes)
+}
+
+/// A tool call's input. While it streams in, it's still partial JSON.
+fn tool_input(tool: &crate::thread::ToolCall) -> Value {
+    if tool.input.is_null() && !tool.partial_input.is_empty() {
+        serde_json::from_str(&tool.partial_input).unwrap_or(Value::Null)
+    } else {
+        tool.input.clone()
+    }
+}
+
+/// What a [`proto::Feature::RichItems`] connection gets with `item`, at
+/// revision `rev` (`AppState::item_revs`): `out` is its conversion, and
+/// `input_bytes` a tool's whole input size.
+fn item_meta(item: &Item, out: &proto::Item, input_bytes: usize, rev: u64) -> proto::ItemMeta {
+    use proto::ItemStatus as S;
+    let mut meta =
+        proto::ItemMeta { rev, turn: item.turn_id.clone(), ..proto::ItemMeta::default() };
+    let first_line =
+        |text: &str| proto::preview(text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""));
+    match &item.kind {
+        ItemKind::User { text, sender, .. } => {
+            let text = match sender {
+                Some(Sender::Mobile { .. }) | None => text.as_str(),
+                Some(_) => Sender::strip_header(text),
+            };
+            meta.label = first_line(text);
+            meta.preview = proto::preview(text);
+            meta.sender = sender.as_ref().map(|sender| proto::SenderInfo {
+                name: phone_label(sender),
+                reference: sender.reference(),
+            });
+        }
+        ItemKind::Assistant { text, streaming } | ItemKind::Thinking { text, streaming, .. } => {
+            meta.label = first_line(text);
+            meta.preview = proto::preview(text);
+            meta.streaming = *streaming;
+            meta.status = if *streaming { S::Running } else { S::Done };
+        }
+        ItemKind::Tool(tool) => {
+            if let proto::ItemKind::Tool(converted) = &out.kind {
+                meta.label.clone_from(&converted.summary);
+            }
+            meta.preview =
+                tool.output.as_ref().map(|o| proto::preview(&o.content)).unwrap_or_default();
+            meta.streaming = tool.input.is_null() && !tool.partial_input.is_empty();
+            let asking =
+                tool.name == QUESTION_TOOL && tool.answers.is_none() && tool.output.is_none();
+            meta.status = match (&tool.permission, &tool.output) {
+                (Some(PermissionState::Pending(_)), _) => S::Waiting,
+                _ if asking => S::Waiting,
+                (Some(PermissionState::Denied), _) => S::Failed,
+                (_, Some(output)) if output.is_error => S::Failed,
+                (_, Some(_)) => S::Done,
+                (_, None) => S::Running,
+            };
+            meta.tool = Some(proto::ToolMeta {
+                id: tool.id.clone(),
+                input_bytes: input_bytes as u64,
+                output_bytes: tool.output.as_ref().map(|o| o.content.len() as u64),
+                sub_steps: u32::try_from(tool.subagent.len()).unwrap_or(u32::MAX),
+                last_step: tool.subagent.last().map(|step| match step {
+                    crate::thread::SubStep::Text(text) => proto::preview(text),
+                    crate::thread::SubStep::Tool { name, summary, .. } => {
+                        proto::preview(&format!("{name} {summary}"))
+                    }
+                }),
+            });
+        }
+        ItemKind::TurnEnd { result, .. } => {
+            let (error, subtype) = turn_outcome(result.is_error, &result.subtype);
+            meta.label = subtype;
+            meta.status = if error { S::Failed } else { S::Done };
+            meta.turn_end = Some(proto::TurnEndMeta {
+                message: result.result.clone(),
+                output_tokens: result.output_tokens,
+            });
+        }
+        ItemKind::Notice { text, error } => {
+            meta.label = first_line(text);
+            meta.preview = proto::preview(text);
+            meta.status = if *error { S::Failed } else { S::Done };
+        }
+    }
+    meta
+}
+
+/// The whole of `part` of `item` ([`proto::Request::ItemDetail`]), before
+/// it's cut into chunks.
+pub fn item_detail(
+    item: &Item,
+    part: proto::DetailPart,
+) -> Result<std::borrow::Cow<'_, str>, String> {
+    let ItemKind::Tool(tool) = &item.kind else {
+        return Err("Only tool calls have details.".into());
+    };
+    match part {
+        proto::DetailPart::ToolInput => {
+            let input = tool_input(tool);
+            Ok(if input.is_null() { String::new() } else { input.to_string() }.into())
+        }
+        // Borrowed: each chunk copies only its own slice of a long output.
+        proto::DetailPart::ToolOutput => {
+            Ok(tool.output.as_ref().map_or("", |o| o.content.as_str()).into())
+        }
+        proto::DetailPart::SubSteps => {
+            let steps: Vec<proto::SubStep> = tool
+                .subagent
+                .iter()
+                .map(|step| match step {
+                    crate::thread::SubStep::Text(text) => {
+                        proto::SubStep::Text { text: text.clone() }
+                    }
+                    crate::thread::SubStep::Tool { id, name, summary, status } => {
+                        proto::SubStep::Tool {
+                            id: id.clone(),
+                            name: name.clone(),
+                            summary: summary.clone(),
+                            status: match status {
+                                crate::thread::SubStatus::Running => proto::SubStepStatus::Running,
+                                crate::thread::SubStatus::Done => proto::SubStepStatus::Done,
+                                crate::thread::SubStatus::Failed => proto::SubStepStatus::Failed,
+                            },
+                        }
+                    }
+                })
+                .collect();
+            serde_json::to_string(&steps).map(Into::into).map_err(|e| e.to_string())
+        }
+        proto::DetailPart::Unknown => Err("The Mac doesn't know that detail: update it.".into()),
+    }
 }
 
 /// The pictures a tool call read or showed, as the desktop's transcript

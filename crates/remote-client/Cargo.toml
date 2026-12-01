@@ -1,0 +1,22 @@
+# The client side of the remote API (`hal-remote-proto`), sans IO: what the
+# mobile core and the desktop's remote client share. Connections and
+# WebSocket framing, the handshake, pairing, reconnects, requests and their
+# replies, and transcripts kept raw (protocol items by their u64 ids).
+[package]
+name = "hal-remote-client"
+version = "0.1.0"
+description = "Halicarnassus's remote API client, sans IO: connections, pairing, reconnects and raw transcripts"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+hal-remote-proto = { path = "../remote-proto" }
+futures-channel = "0.3"
+thiserror = "2"
+# WebSocket framing only (no TLS, no compression), as the host's server uses.
+tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+serde_json = "1"
+futures-executor = "0.3"
