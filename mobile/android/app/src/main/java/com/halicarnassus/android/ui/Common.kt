@@ -371,13 +371,13 @@ fun DottedCircleIcon(
         val stroke = (this.size.minDimension * 0.14f).coerceAtLeast(1.3.dp.toPx())
         val inset = stroke / 2f
         val arcSize = Size(this.size.width - stroke, this.size.height - stroke)
-        val segments = 7
+        val segments = 8
         val step = 360f / segments
-        val sweep = step * 0.48f
+        val sweep = step * 0.30f
         for (i in 0 until segments) {
             drawArc(
                 color = color,
-                startAngle = -90f + i * step,
+                startAngle = -90f - sweep / 2f + i * step,
                 sweepAngle = sweep,
                 useCenter = false,
                 topLeft = Offset(inset, inset),

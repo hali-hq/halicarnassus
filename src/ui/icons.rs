@@ -418,8 +418,8 @@ impl Icon {
         }
     }
 
-    fn body(self) -> &'static str {
-        match self {
+    fn body(self) -> Cow<'static, str> {
+        let body: &'static str = match self {
             Icon::Plus => r#"<path d="M12 5v14M5 12h14"/>"#,
             Icon::ArrowUp => r#"<path d="M12 19V5M5 12l7-7 7 7"/>"#,
             Icon::Stop => r#"<rect x="6" y="6" width="12" height="12" rx="2" fill="black"/>"#,
@@ -535,9 +535,7 @@ impl Icon {
             // smooth and the hue exact, where stacking faint layers rounds
             // each one off and shifts both.
             Icon::Circle => r#"<circle cx="12" cy="12" r="9"/>"#,
-            Icon::CircleDashed => {
-                r#"<path d="M10.1 3.2a9 9 0 0 1 3.8 0M17.6 5a9 9 0 0 1 2.2 3.3M20.8 13.9a9 9 0 0 1-1.5 3.5M15.5 20.3a9 9 0 0 1-3.6.7M8.2 20.2a9 9 0 0 1-3.2-2.3M3.2 13.9a9 9 0 0 1 0-3.8M5 6.4a9 9 0 0 1 3.2-2.4"/>"#
-            }
+            Icon::CircleDashed => return Cow::Owned(circle_dashed_body()),
             Icon::CircleHalf => {
                 r#"<circle cx="12" cy="12" r="9"/><path d="M12 3a9 9 0 0 1 0 18z" fill="black"/>"#
             }
@@ -562,7 +560,8 @@ impl Icon {
             Icon::Glow => {
                 r#"<defs><radialGradient id="g"><stop offset="0" stop-opacity="1"/><stop offset=".2" stop-opacity=".82"/><stop offset=".4" stop-opacity=".5"/><stop offset=".6" stop-opacity=".22"/><stop offset=".8" stop-opacity=".06"/><stop offset="1" stop-opacity="0"/></radialGradient></defs><circle cx="12" cy="12" r="12" fill="url(#g)" stroke="none"/>"#
             }
-        }
+        };
+        Cow::Borrowed(body)
     }
 
     pub fn path(self) -> SharedString {
@@ -643,6 +642,43 @@ impl Icon {
     ];
 }
 
+const CIRCLE_DASHED_SEGMENTS: u8 = 8;
+const CIRCLE_DASHED_CENTER: f64 = 12.0;
+const CIRCLE_DASHED_RADIUS: f64 = 9.0;
+const CIRCLE_DASHED_SWEEP_RATIO: f64 = 0.34;
+
+/// Generates evenly spaced circular arcs on `(12, 12)` with radius `9`, with a
+/// dash centered at 12 o'clock (`-PI / 2`), instead of hand-typed coordinates.
+///
+/// With `stroke-width="2"` and round linecaps, each dash visually extends by
+/// `asin(1 / 9)` (~6.4°) on both ends (~12.8° total). Eight segments (45° step)
+/// with a 34% path sweep (~15.3°) yield ~28.1° visual dashes and ~16.9° uniform
+/// gaps — symmetric across every axis and cleanly separated at 12.5 pt.
+fn circle_dashed_body() -> String {
+    use std::fmt::Write as _;
+
+    let step = std::f64::consts::TAU / f64::from(CIRCLE_DASHED_SEGMENTS);
+    let half_sweep = step * CIRCLE_DASHED_SWEEP_RATIO * 0.5;
+    let r = CIRCLE_DASHED_RADIUS;
+
+    // `<path d=""/>` (12 bytes) + up to ~36 bytes per segment.
+    let mut out = String::with_capacity(12 + usize::from(CIRCLE_DASHED_SEGMENTS) * 36);
+    out.push_str(r#"<path d=""#);
+    for i in 0..CIRCLE_DASHED_SEGMENTS {
+        let center = -std::f64::consts::FRAC_PI_2 + f64::from(i) * step;
+        let a0 = center - half_sweep;
+        let a1 = center + half_sweep;
+        let x0 = CIRCLE_DASHED_CENTER + r * a0.cos();
+        let y0 = CIRCLE_DASHED_CENTER + r * a0.sin();
+        let x1 = CIRCLE_DASHED_CENTER + r * a1.cos();
+        let y1 = CIRCLE_DASHED_CENTER + r * a1.sin();
+        // Writing to a String cannot fail.
+        let _ = write!(out, "M{x0:.3} {y0:.3}A{r} {r} 0 0 1 {x1:.3} {y1:.3}");
+    }
+    out.push_str(r#""/>"#);
+    out
+}
+
 /// Serves the icon set to GPUI's `svg()` element.
 pub struct Assets;
 
@@ -707,5 +743,92 @@ mod tests {
         assert_eq!(AppIcon::seconds_until_next_boundary(17, 0, 0), 3 * 3600);
         assert_eq!(AppIcon::seconds_until_next_boundary(20, 0, 0), 10 * 3600);
         assert_eq!(AppIcon::seconds_until_next_boundary(23, 59, 59), 6 * 3600 + 1);
+    }
+
+    #[test]
+    fn circle_dashed_arcs_are_symmetric_and_separated() {
+        let bytes = Assets
+            .load(Icon::CircleDashed.path().as_ref())
+            .expect("asset load")
+            .expect("circle-dashed svg");
+        let svg = std::str::from_utf8(&bytes).expect("utf-8 svg");
+        let (_, rest) = svg.split_once(r#"<path d=""#).expect("path element");
+        let (d, _) = rest.split_once(r#""/>"#).expect("closing path");
+
+        let parse_xy = |s: &str| -> (f64, f64) {
+            let (x, y) = s.split_once(' ').expect("x y");
+            (x.parse().expect("x"), y.parse().expect("y"))
+        };
+        let arcs: Vec<((f64, f64), (f64, f64))> = d
+            .split('M')
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let (start, end) = part.split_once("A9 9 0 0 1 ").expect("arc command");
+                (parse_xy(start), parse_xy(end))
+            })
+            .collect();
+
+        assert_eq!(arcs.len(), 8);
+
+        let step = std::f64::consts::TAU / 8.0;
+        let expected_sweep = step * CIRCLE_DASHED_SWEEP_RATIO;
+        let expected_gap = step * (1.0 - CIRCLE_DASHED_SWEEP_RATIO);
+        // Round linecaps for stroke-width 2 add asin(1 / r) at each end.
+        let round_cap_overhang = 2.0 * (1.0 / CIRCLE_DASHED_RADIUS).asin();
+
+        let angle = |(x, y): (f64, f64)| -> f64 {
+            let dx = x - CIRCLE_DASHED_CENTER;
+            let dy = y - CIRCLE_DASHED_CENTER;
+            let radius = dx.hypot(dy);
+            assert!(
+                (radius - CIRCLE_DASHED_RADIUS).abs() < 0.002,
+                "point ({x}, {y}) drifted off circle: r={radius}"
+            );
+            dy.atan2(dx)
+        };
+        let cw_delta =
+            |from: f64, to: f64| -> f64 { (to - from).rem_euclid(std::f64::consts::TAU) };
+
+        let angles: Vec<(f64, f64)> = arcs.iter().map(|&(p0, p1)| (angle(p0), angle(p1))).collect();
+        for (i, &(a0, a1)) in angles.iter().enumerate() {
+            let sweep = cw_delta(a0, a1);
+            assert!(
+                (sweep - expected_sweep).abs() < 0.002,
+                "segment {i} sweep {sweep} != {expected_sweep}"
+            );
+
+            let (next_a0, _) = angles[(i + 1) % angles.len()];
+            let gap = cw_delta(a1, next_a0);
+            assert!(
+                (gap - expected_gap).abs() < 0.002,
+                "gap after segment {i} is {gap} != {expected_gap}"
+            );
+            assert!(
+                gap - round_cap_overhang > 0.25,
+                "gap after segment {i} leaves too little visual clearance: {}",
+                gap - round_cap_overhang
+            );
+        }
+
+        // Segment 0 is centered at 12 o'clock (-PI/2), segment 4 at 6 o'clock,
+        // and opposite segments are reflections across (12, 12).
+        let ((x0, y0), (x1, y1)) = arcs[0];
+        assert!(((x0 + x1) * 0.5 - CIRCLE_DASHED_CENTER).abs() < 0.002);
+        assert!((y0 - y1).abs() < 0.002);
+        assert!(y0 < CIRCLE_DASHED_CENTER);
+
+        let ((bx0, by0), (bx1, by1)) = arcs[4];
+        assert!(((bx0 + bx1) * 0.5 - CIRCLE_DASHED_CENTER).abs() < 0.002);
+        assert!((by0 - by1).abs() < 0.002);
+        assert!(by0 > CIRCLE_DASHED_CENTER);
+
+        for i in 0..4 {
+            let ((ax0, ay0), (ax1, ay1)) = arcs[i];
+            let ((ox0, oy0), (ox1, oy1)) = arcs[i + 4];
+            assert!(((ax0 + ox0) * 0.5 - CIRCLE_DASHED_CENTER).abs() < 0.002);
+            assert!(((ay0 + oy0) * 0.5 - CIRCLE_DASHED_CENTER).abs() < 0.002);
+            assert!(((ax1 + ox1) * 0.5 - CIRCLE_DASHED_CENTER).abs() < 0.002);
+            assert!(((ay1 + oy1) * 0.5 - CIRCLE_DASHED_CENTER).abs() < 0.002);
+        }
     }
 }
