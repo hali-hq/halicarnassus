@@ -1,14 +1,14 @@
 {
   "comments": [],
   "created": 1796077022,
-  "description": "Let the desktop app connect to another Halicarnassus (usually a headless Linux VM, T-m53m) the way the phone does, alongside its own local projects.\n\n- Link `hal-mobile-core` into the host. It does no I/O itself, so the host supplies sockets and timers, as the Android app does. A minimal std-thread client worked against a Linux instance on 2026-11-30.\n- Pair from Settings with a pairing link. Keep the device token in the keychain, and allow several instances.\n- Keep each instance's projects, threads and catalog in host state, and reconnect on network changes.\n\nThe desktop pieces that use it: remote threads in the conversation view (T-5myc) and the sidebar section (T-pgrz).",
+  "description": "Pair the desktop with another Halicarnassus (usually a headless Linux server) and show its projects and threads beside the local ones: a sidebar section per server, remote threads in the conversation view, notifications. Includes T-pgrz and T-5myc (decided 2026-11-30: one task).\n\nThe design and every decision are in docs/design/desktop-remote-client.md. Reviewed before implementation.",
   "id": "T-km5m",
   "labels": [
     "remote"
   ],
   "priority": 3,
-  "size": "l",
+  "size": "xl",
   "status": "todo",
-  "title": "Desktop as a remote client: pair with another instance and keep its projects and threads",
-  "updated": 1796077022
+  "title": "Desktop as a remote client: pair with a server, its projects and threads in the sidebar and conversation",
+  "updated": 1796093438
 }

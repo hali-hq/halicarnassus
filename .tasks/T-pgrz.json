@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-km5m"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796093440,
+      "by": "Paulius Imbrasas",
+      "text": "Folded into T-km5m (one branch for pairing, the sidebar section and remote threads; decided with the user 2026-11-30). Close it with T-km5m. Design: docs/design/desktop-remote-client.md.",
+      "thread": "Desktop remote session support"
+    }
+  ],
   "created": 1796077029,
   "description": "Remote projects and threads get their own section in the sidebar, one per paired instance, under the instance's name with its connection state. They don't mix with local projects (decided 2026-11-30; revisit later). New thread, archive and pins work as for local threads, as far as the protocol allows.",
   "id": "T-pgrz",
@@ -13,5 +20,5 @@
   "size": "m",
   "status": "todo",
   "title": "Sidebar: a section per remote instance",
-  "updated": 1796077029
+  "updated": 1796093440
 }
