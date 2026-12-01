@@ -1,6 +1,6 @@
 [package]
 name = "remote"
-description = "Settings → Mobile: remote access for the phone apps over Tailscale, pairing, paired phones"
+description = "Settings → Mobile and Computers: phone access over Tailscale/LAN and pairing with other computers"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true
