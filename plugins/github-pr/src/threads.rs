@@ -635,6 +635,7 @@ mod tests {
             pending_question: false,
             plugin_source: None,
             parent: None,
+            background: false,
         }];
         assert!(unprobed_folders(&[], &threads, &probed).is_empty());
     }

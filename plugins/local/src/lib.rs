@@ -955,6 +955,7 @@ impl Env for HostEnv<'_> {
             instructions: None,
             rules: PermissionRules { allow: vec![], deny: vec![], ask: vec![] },
             parent: Some(sess.thread.clone()),
+            background: false,
         };
         let thread = host::start_thread_with(&sess.cwd, &seed, &options)?;
         host::open(&Ref::thread(&thread).as_string(), Placement::Replace);

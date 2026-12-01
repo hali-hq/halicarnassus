@@ -961,8 +961,14 @@ fn last_user_from_phone(items: &[Item]) -> bool {
 }
 
 /// What to tell a phone about a thread's turn that just ended, or `None`
-/// for one not worth a notification (housekeeping, or stopped).
+/// for one not worth a notification (background, non-user turn,
+/// housekeeping, or stopped).
 pub fn turn_finished(thread: &Thread, project: &str) -> Option<proto::Notification> {
+    // Background threads report to their caller rather than to the user
+    // (matching desktop toasts).
+    if thread.background() {
+        return None;
+    }
     // Housekeeping, or stopped by the user (here or on the phone).
     let stopped = thread
         .turns
@@ -972,10 +978,20 @@ pub fn turn_finished(thread: &Thread, project: &str) -> Option<proto::Notificati
         return None;
     }
     let items = thread.history().ok()?;
-    let turn = items
-        .iter()
-        .rposition(|i| matches!(i.kind, ItemKind::User { .. }))
-        .map_or(items, |start| &items[start..]);
+    let turn = match items.iter().rposition(|i| matches!(i.kind, ItemKind::User { .. })) {
+        Some(start) => {
+            // Sent by a plugin, another thread or external session, not typed
+            // by the user (one typed on their phone is theirs).
+            if let ItemKind::User { sender: Some(sender), .. } = &items[start].kind
+                && !sender.is_user()
+            {
+                return None;
+            }
+            &items[start..]
+        }
+        None if thread.parent.is_some() => return None,
+        None => items,
+    };
     let failed = turn.iter().rev().find_map(|i| match &i.kind {
         ItemKind::TurnEnd { result, .. } if turn_outcome(result.is_error, &result.subtype).0 => {
             Some(result.result.clone().unwrap_or_else(|| result.subtype.clone()))
@@ -1619,5 +1635,115 @@ mod tests {
                 sender: Some("Pixel 9".into()),
             }
         );
+    }
+
+    #[test]
+    fn turn_finished_skips_background_parented_and_non_user_turns_while_needs_input_still_fires() {
+        let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        let mk_item = |id, kind| Item {
+            id,
+            kind,
+            at: None,
+            fork_from: None,
+            message: None,
+            git: None,
+            turn_id: None,
+        };
+        let user_item = |id, sender| {
+            mk_item(
+                id,
+                ItemKind::User {
+                    text: "go".into(),
+                    attachments: Vec::new(),
+                    sender,
+                    meta: Default::default(),
+                },
+            )
+        };
+        let reply_item =
+            |id| mk_item(id, ItemKind::Assistant { text: "All done.".into(), streaming: false });
+        let pending_tool = || {
+            mk_item(
+                3,
+                ItemKind::Tool(Box::new(crate::thread::ToolCall {
+                    id: "tool-1".into(),
+                    name: "Bash".into(),
+                    partial_input: String::new(),
+                    input: serde_json::json!({"command": "rm -rf /tmp/x"}),
+                    output: None,
+                    permission: None,
+                    subagent: Vec::new(),
+                    answers: None,
+                    expanded: false,
+                })),
+            )
+        };
+
+        // Normal foreground parentless thread notifies on finished.
+        let mut snap = serde_json::from_slice::<crate::store::ThreadSnapshot>(
+            &crate::store::encode_thread(&thread.snapshot().unwrap()).unwrap(),
+        )
+        .unwrap();
+        snap.items = vec![user_item(1, None), reply_item(2), pending_tool()];
+        thread = Thread::from_snapshot(snap);
+        assert!(turn_finished(&thread, "repo").is_some());
+        assert!(needs_input(&thread, 3, "repo").is_some());
+
+        // Background thread suppresses `turn_finished`, but still alerts on `needs_input`.
+        thread.init_background(true);
+        assert!(turn_finished(&thread, "repo").is_none());
+        assert!(needs_input(&thread, 3, "repo").is_some());
+        thread.init_background(false);
+
+        // Foreground parented thread (e.g. a fork or promoted subthread) notifies
+        // on turns the user typed, but not on turns with no user message.
+        thread.parent = Some(ThreadParent::Thread("parent-1".into()));
+        assert!(turn_finished(&thread, "repo").is_some());
+        assert!(needs_input(&thread, 3, "repo").is_some());
+
+        // Turn initiated by another thread or plugin suppresses `turn_finished`.
+        let mut snap = serde_json::from_slice::<crate::store::ThreadSnapshot>(
+            &crate::store::encode_thread(&thread.snapshot().unwrap()).unwrap(),
+        )
+        .unwrap();
+        snap.items = vec![
+            user_item(1, Some(Sender::Thread { id: "other".into(), title: None })),
+            reply_item(2),
+        ];
+        thread = Thread::from_snapshot(snap);
+        assert!(turn_finished(&thread, "repo").is_none());
+
+        let mut snap = serde_json::from_slice::<crate::store::ThreadSnapshot>(
+            &crate::store::encode_thread(&thread.snapshot().unwrap()).unwrap(),
+        )
+        .unwrap();
+        snap.items = vec![
+            user_item(1, Some(Sender::Plugin { id: "hal.tasks".into(), name: "Tasks".into() })),
+            reply_item(2),
+        ];
+        thread = Thread::from_snapshot(snap);
+        assert!(turn_finished(&thread, "repo").is_none());
+
+        // Parented thread with no user message suppresses `turn_finished`.
+        let mut snap = serde_json::from_slice::<crate::store::ThreadSnapshot>(
+            &crate::store::encode_thread(&thread.snapshot().unwrap()).unwrap(),
+        )
+        .unwrap();
+        snap.items = vec![reply_item(2)];
+        thread = Thread::from_snapshot(snap);
+        assert!(turn_finished(&thread, "repo").is_none());
+
+        // Turn initiated from the user's phone notifies even on a parented thread
+        // (such as a fork or a Tasks-started thread the user replied to).
+        let mut snap = serde_json::from_slice::<crate::store::ThreadSnapshot>(
+            &crate::store::encode_thread(&thread.snapshot().unwrap()).unwrap(),
+        )
+        .unwrap();
+        snap.items = vec![
+            user_item(1, Some(Sender::Mobile { device: "d1".into(), name: "Phone".into() })),
+            reply_item(2),
+        ];
+        thread = Thread::from_snapshot(snap);
+        assert!(turn_finished(&thread, "repo").is_some());
     }
 }

@@ -13,10 +13,11 @@
 //! Thread notifications, sent from here:
 //! - **needs you** (`thread.needs-input`): a permission prompt or question
 //!   appeared. Withdrawn once it's answered.
-//! - **finished** (`thread.finished`): a turn the user started ended. Not
-//!   for threads another thread started, or turns a plugin or another
-//!   thread started (idle-compact's `/compact`), which the user is not
-//!   waiting on. Withdrawn when the next turn starts.
+//! - **finished** (`thread.finished`): a turn the user started ended in a
+//!   foreground thread. Not for background threads, or turns a plugin or
+//!   another thread started (such as a subthread prompt or idle-compact's
+//!   `/compact`), which the user is not waiting on. Withdrawn when the next
+//!   turn starts or the thread moves into background mode.
 //!
 //! The History panel (`history`, ⇧⌘H) lists every notification seen here,
 //! so one whose toast faded or was withdrawn isn't lost.
@@ -289,12 +290,13 @@ fn finished(thread: &str) {
     let Some(info) = host::thread(thread) else {
         return;
     };
-    // A thread another started reports to it, not to the user.
-    if info.parent.is_some() {
+    // A background thread reports to its caller, not to the user.
+    if info.background {
         return;
     }
     let mut end = None;
     let mut reply = None;
+    let mut saw_user = false;
     for key in host::thread_items(thread).iter().rev().take(MAX_ITEMS_BACK) {
         match host::thread_item(thread, key.id) {
             Some(Item::TurnEnd(turn)) if end.is_none() && reply.is_none() => end = Some(turn),
@@ -302,6 +304,7 @@ fn finished(thread: &str) {
                 reply = Some(text)
             }
             Some(Item::User(_)) => {
+                saw_user = true;
                 // Sent by a plugin or another thread, not typed by the user
                 // (one typed on their phone is theirs).
                 let other = host::item_sender(thread, key.id).is_some_and(|s| !s.is_user());
@@ -312,6 +315,9 @@ fn finished(thread: &str) {
             }
             _ => {}
         }
+    }
+    if !saw_user && info.parent.is_some() {
+        return;
     }
     let title = thread_title(thread);
     let failed = end.as_ref().filter(|e| e.is_error);
@@ -505,6 +511,14 @@ impl Plugin for Notifications {
             }
             HostEvent::TurnStarted(thread) => host::withdraw_notification(&finished_key(&thread)),
             HostEvent::TurnFinished(thread) => finished(&thread),
+            HostEvent::ThreadStatusChanged(ev) => {
+                let key = finished_key(&ev.thread);
+                if host::thread(&ev.thread).is_some_and(|t| t.background)
+                    && host::notifications().iter().any(|n| n.source == ID && n.key == key)
+                {
+                    host::withdraw_notification(&key);
+                }
+            }
             HostEvent::ThreadDeleted(thread) => {
                 host::withdraw_notification(&needs_input_key(&thread));
                 host::withdraw_notification(&finished_key(&thread));

@@ -2792,6 +2792,18 @@ impl Conversation {
             })
             .when(info.needs_input, |d| d.child(thread_input_mark(info.pending_question)))
             .when(running && !info.needs_input, |d| d.child(thread_working_mark()))
+            .when(info.background, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .flex_row()
+                        .items_center()
+                        .tooltip(
+                            "Background thread (finished alerts muted; sending a message moves it to the foreground)",
+                        )
+                        .child(icon("bell-off").size(12.).text_color("text-faint")),
+                )
+            })
             // Narrow header (drawer summaries hidden): quiet background chips.
             .when(bg_agents > 0, |d| d.child(background_agent_chip(bg_agents)))
             .when(bg_commands > 0, |d| d.child(background_command_chip(bg_commands)));

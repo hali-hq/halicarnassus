@@ -816,6 +816,14 @@ impl Plugin for Sidebar {
                 self.menu = None;
                 host::unpin_thread(arg);
             }
+            "background" => {
+                self.menu = None;
+                host::set_thread_background(arg, true);
+            }
+            "foreground" => {
+                self.menu = None;
+                host::set_thread_background(arg, false);
+            }
             "fold-thread" | "unfold-thread" => {
                 self.menu = None;
                 self.set_folded(arg, name == "fold-thread");
@@ -1387,6 +1395,16 @@ impl Sidebar {
                         .child(name.to_owned()),
                 )
             })
+            .when(thread.background && !renaming, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .flex_row()
+                        .items_center()
+                        .tooltip("Background thread (finished alerts and unseen badges muted)")
+                        .child(icon("bell-off").size(11.).text_color("text-faint")),
+                )
+            })
             // Folded: how many subthreads it hides.
             .when(place.row.hidden > 0 && !renaming, |d| {
                 let hidden = place.row.hidden;
@@ -1948,6 +1966,11 @@ fn row_menu(thread: &ThreadSummary, place: Place) -> El {
         } else {
             item("Pin", "", action("pin", id))
         })
+        .child(if thread.background {
+            item("Move to foreground", "", action("foreground", id))
+        } else {
+            item("Move to background", "", action("background", id))
+        })
         .child(item("Move to project…", "", action("move-menu", id)))
         .child(item("Archive", "", action("archive", id)))
 }
@@ -2415,6 +2438,7 @@ mod tests {
             pending_question: false,
             plugin_source: None,
             parent,
+            background: false,
         }
     }
 

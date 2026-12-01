@@ -2444,6 +2444,12 @@ fn notify(event: &AppEvent, cx: &mut App) {
         }
         AppEvent::TurnFinished(id) => (id.as_str(), None),
         AppEvent::ThreadInput(change) => (change.thread.as_str(), Some(change.item)),
+        AppEvent::StatusChanged { thread, needs_input, entered_background, .. }
+            if *entered_background && !needs_input =>
+        {
+            broadcast_withdraw(thread, cx);
+            return;
+        }
         _ => return,
     };
     let state = state.read(cx);

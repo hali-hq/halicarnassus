@@ -1298,6 +1298,9 @@ interface types {
         /// Who started it, if a thread or plugin did (`start-thread-with`), or
         /// the thread it's a fork of.
         parent: option<thread-parent>,
+        /// Running in the background: finished/error alerts and unseen badges
+        /// are muted, while needs-input prompts still alert.
+        background: bool,
     }
 
     /// Who started a thread.
@@ -1337,6 +1340,9 @@ interface types {
         /// a `call`. The new thread keeps that thread's `deny` and `ask`
         /// rules on top of `rules`. None: your plugin is its parent.
         parent: option<string>,
+        /// Start in background mode (mutes finished/error alerts and unseen
+        /// badges; inherited from a background parent thread).
+        background: bool,
     }
 
     /// A thread put away with `archive-thread`: out of its project's list,
@@ -1524,6 +1530,8 @@ interface types {
         /// Its `thread-options.instructions` and `rules`.
         instructions: option<string>,
         rules: permission-rules,
+        /// Running in the background (see `thread-summary.background`).
+        background: bool,
     }
 
     /// Where a thread is working now (`thread-location`).
@@ -2585,6 +2593,9 @@ interface host {
     set-effort: func(thread: string, effort: option<string>);
     /// Retitle a thread. A blank title is ignored.
     rename-thread: func(thread: string, title: string);
+    /// Move a thread into background mode (finished/error alerts and unseen
+    /// badges muted; needs-input prompts still alert) or back to the foreground.
+    set-thread-background: func(thread: string, background: bool);
     set-mode: func(thread: string, mode: permission-mode);
     /// Answer a pending permission prompt on tool `tool-id`.
     answer-permission: func(thread: string, tool-id: string, allow: bool, always: bool);

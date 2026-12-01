@@ -26,7 +26,12 @@ pub const HELP: &str = "\
   hal thread delete <id>            delete an archived thread for good
   hal thread new [options] <prompt…>  start a thread and send it the prompt;
                                     from another thread it opens as a tab in the caller's pane.
-                                    --background skips opening the tab. Options: --cwd <dir> (default: here),
+                                    --background (alias --silent) starts a background thread:
+                                    skips opening a tab (unless --workspace/--pane is given),
+                                    mutes finished/error alerts and unseen badges (needs-input
+                                    prompts still alert), and passes background mode to subthreads
+                                    it starts. Messaging it directly moves it to the foreground.
+                                    Options: --cwd <dir> (default: here),
                                     --worktree <name> (in a new git worktree of that repository,
                                     <main checkout>/.hal/worktrees/<name>, on branch <name>;
                                     the thread stays in the main checkout's project),
@@ -44,6 +49,8 @@ pub const HELP: &str = "\
                                     there in a new tab, as `hal open --tab` does, leaving the
                                     window as it is), --focus (show it in the window and go
                                     there), --wait (until it's done)
+  hal thread background <id> [on|off]  put a thread in background mode (default: on) or move it
+                                    back to the foreground (`off`; alias `silent`)
   hal thread send <id> [--queue] [--wait] <text…>  send a message. While it's working the
                                     message steers (Claude reads it at its next step); --queue
                                     holds it until the turn ends instead. Run by a thread's
@@ -80,6 +87,7 @@ pub(super) fn subcommand(sub: &str) -> &str {
         "rm" => "delete",
         "mv" => "move",
         "stop" => "interrupt",
+        "silent" => "background",
         sub => sub,
     }
 }
@@ -264,6 +272,31 @@ pub async fn run(
                 Err(err) => fail(err),
             })
         }
+        Some("background" | "silent") => {
+            let Some(id) = opts.take_id() else {
+                return fail("Which thread? `hal thread background <id> [on|off]`");
+            };
+            let on = match opts.text().trim() {
+                "" | "on" => true,
+                "off" => false,
+                other => {
+                    return fail(format!(
+                        "Expected `on` or `off`, not `{other}`: `hal thread background <id> [on|off]`"
+                    ));
+                }
+            };
+            cx.update(|cx| match find(&id, cx) {
+                Ok(thread) => thread.update(cx, |t, cx| {
+                    t.set_background(on, cx);
+                    ok(if on {
+                        format!("{} runs in the background now.", t.id)
+                    } else {
+                        format!("{} is in the foreground now.", t.id)
+                    })
+                }),
+                Err(err) => fail(err),
+            })
+        }
         Some("effort") => {
             let Some(id) = opts.take_id() else {
                 return fail("Which thread? `hal thread effort <id> <level>`");
@@ -397,7 +430,7 @@ impl Options {
                 "--workspace" => opts.workspace = Some(value("--workspace")?),
                 "--pane" => opts.pane = Some(value("--pane")?),
                 "--focus" => opts.focus = true,
-                "--background" => opts.background = true,
+                "--background" | "--silent" => opts.background = true,
                 "--wait" => opts.wait = true,
                 "--queue" => opts.queue = true,
                 "--archived" => opts.archived = true,
@@ -708,14 +741,24 @@ async fn new(
     };
     // The calling thread's limits go along whatever the parent is (the
     // parent's own are added by `start_thread_with`): `--parent none` or
-    // naming another thread must not be a way around them.
+    // naming another thread must not be a way around them. A background caller
+    // or parent passes background mode down to subthreads it spawns.
+    let mut caller_background = false;
     if let Some(caller) = &caller {
         cx.update(|cx| {
-            let limits = &caller.read(cx).rules;
+            let caller = caller.read(cx);
+            let limits = &caller.rules;
             app_state::inherit(&mut rules.deny, &limits.deny);
             app_state::inherit(&mut rules.ask, &limits.ask);
+            caller_background = caller.background();
         });
     }
+    let parent_background = parent.as_deref().is_some_and(|id| {
+        cx.update(|cx| {
+            app_state::get(cx).read(cx).thread(id, cx).is_some_and(|t| t.read(cx).background())
+        })
+    });
+    let background = opts.background || caller_background || parent_background;
     let setup = app_state::NewThread {
         model: opts.model.take(),
         effort: opts.effort.take(),
@@ -724,6 +767,7 @@ async fn new(
         instructions,
         rules,
         parent: parent.map(ThreadParent::Thread),
+        background,
     };
     let prompt = opts.text();
     // Where to show it, checked before there's a thread to leave behind.
@@ -735,10 +779,15 @@ async fn new(
         focus: opts.focus,
     };
     let targeted = show.targeted();
-    if opts.background && (opts.focus || targeted) {
-        return fail("Choose --background or a visible destination.");
+    if background && opts.focus {
+        let msg = if opts.background {
+            "Choose --background or --focus."
+        } else {
+            "Can't use --focus from a background thread (its subthreads stay in the background)."
+        };
+        return fail(msg);
     }
-    let near = caller_id.as_deref().filter(|_| !targeted && !opts.background);
+    let near = caller_id.as_deref().filter(|_| !targeted && !background);
     if let Err(err) = cx.update(|cx| super::cli::check_target(&show, cx)) {
         return fail(err);
     }
@@ -765,7 +814,7 @@ async fn new(
                     .update(cx, |state, cx| state.start_thread_with(dir.clone(), None, setup, cx)),
             };
         if !prompt.trim().is_empty() {
-            thread.update(cx, |t, cx| t.send_from(prompt.clone(), Vec::new(), sender, cx));
+            thread.update(cx, |t, cx| t.send_initial(prompt.clone(), Vec::new(), sender, cx));
         }
         // Shown somewhere in particular, `--focus` goes there below.
         if opts.focus && !targeted && near.is_none() {
@@ -960,6 +1009,9 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
         Some(ThreadParent::Thread(id)) => out.push_str(&format!("\nstarted by thread {id}")),
         Some(ThreadParent::Plugin(id)) => out.push_str(&format!("\nstarted by plugin {id}")),
         None => {}
+    }
+    if t.background() {
+        out.push_str("\nbackground thread (finished alerts muted)");
     }
     for (kind, rules) in [("allow", &t.rules.allow), ("deny", &t.rules.deny), ("ask", &t.rules.ask)]
     {
@@ -1230,6 +1282,8 @@ mod tests {
         );
         // Aliases, and both `list` entries.
         assert_eq!(usage(Some("ls")).matches("hal thread list").count(), 2);
+        assert!(usage(Some("background")).starts_with("  hal thread background"));
+        assert!(usage(Some("silent")).starts_with("  hal thread background"));
         assert_eq!(usage(Some("nope")), HELP);
     }
 
@@ -1272,6 +1326,8 @@ mod tests {
         assert!(Options::parse(&args("abcd -- --bogus")).is_ok());
         assert!(Options::parse(&args("--help")).unwrap().help);
         assert!(Options::parse(&args("abcd -h")).unwrap().help);
+        assert!(Options::parse(&args("--background go")).unwrap().background);
+        assert!(Options::parse(&args("--silent go")).unwrap().background);
         assert!(Options::parse(&args("--model")).is_err());
     }
 

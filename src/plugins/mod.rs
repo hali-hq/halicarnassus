@@ -247,7 +247,7 @@ pub fn init(cx: &mut App) {
                 question: change.question,
                 pending: change.pending,
             }),
-            AppEvent::StatusChanged { thread, status, needs_input } => {
+            AppEvent::StatusChanged { thread, status, needs_input, .. } => {
                 H::ThreadStatusChanged(runtime::t::ThreadStatusEvent {
                     thread,
                     status: host_api::status(&status),

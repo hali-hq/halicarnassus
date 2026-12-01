@@ -808,6 +808,7 @@ impl MiniAgent {
                 allow: Vec::new(),
             },
             parent: None,
+            background: false,
         };
         host::start_thread_with(&host::app_info().data_dir, message, &options)
     }

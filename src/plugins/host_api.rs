@@ -773,6 +773,9 @@ impl Host for HostState {
     fn rename_thread(&mut self, thread: String, title: String) {
         self.effects.push(Effect::RenameThread(thread, title));
     }
+    fn set_thread_background(&mut self, thread: String, background: bool) {
+        self.effects.push(Effect::SetThreadBackground(thread, background));
+    }
     fn set_effort(&mut self, thread: String, effort: Option<String>) {
         self.effects.push(Effect::SetEffort(thread, effort));
     }
@@ -2128,6 +2131,7 @@ impl Host for HostState {
             instructions: None,
             rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
             parent: None,
+            background: false,
         };
         self.start_thread_with(cwd, prompt, options).unwrap_or_default()
     }
@@ -2174,6 +2178,7 @@ impl Host for HostState {
                 instructions: options.instructions,
                 rules: from_wit_rules(options.rules),
                 parent: Some(parent),
+                background: options.background,
             }),
         });
         Ok(id)
@@ -2436,6 +2441,7 @@ fn thread_summary(t: &Thread) -> t::ThreadSummary {
         pending_question: t.pending_question(),
         plugin_source: t.plugin_source.clone(),
         parent: t.parent.as_ref().map(to_wit_parent),
+        background: t.background(),
     }
 }
 
@@ -2570,6 +2576,7 @@ fn thread_info(t: &Thread, model: Option<String>) -> t::ThreadInfo {
         parent: t.parent.as_ref().map(to_wit_parent),
         instructions: t.instructions.clone(),
         rules: to_wit_rules(&t.rules),
+        background: t.background(),
     }
 }
 

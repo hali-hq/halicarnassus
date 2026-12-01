@@ -377,6 +377,7 @@ mod tests {
             pending_question: false,
             plugin_source: None,
             parent: None,
+            background: false,
         };
         let threads = [
             t("old", Some("Fix the build"), 1),

@@ -1463,6 +1463,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::SetModel(..)
         | Effect::SetEffort(..)
         | Effect::RenameThread(..)
+        | Effect::SetThreadBackground(..)
         | Effect::SetMode(..)
         | Effect::AnswerPermission { .. }
         | Effect::AnswerQuestion { .. }

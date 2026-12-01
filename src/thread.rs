@@ -265,6 +265,12 @@ const MOBILE_HEADER_START: &str = "[Typed by the user in the Halicarnassus mobil
 const MOBILE_HEADER_END: &str = ", over a remote connection]";
 
 impl Sender {
+    /// Whether the user typed this message (on a paired phone), as opposed to
+    /// another thread, a plugin or an external session.
+    pub fn is_user(&self) -> bool {
+        matches!(self, Self::Mobile { .. })
+    }
+
     /// What it refers to: `thread:<id>`, `plugin:<id>`, `session:<name>` or
     /// `mobile:<device id>` (the user's paired phone).
     pub fn reference(&self) -> String {
@@ -478,6 +484,10 @@ pub struct Thread {
     /// A turn ended that the user hasn't looked at yet (see
     /// [`Thread::set_finished_unseen`]).
     finished_unseen: bool,
+    /// Running in the background: finished/error alerts and unseen badges are
+    /// muted, while needs-input prompts still alert and direct user messages
+    /// move it back to the foreground.
+    background: bool,
     context_poll: ContextPoll,
     /// The Claude config folder the session last ran in (see
     /// `claude::config_dir`).
@@ -772,6 +782,7 @@ impl Thread {
             compactions: 0,
             tasks: Tasks::default(),
             finished_unseen: false,
+            background: false,
             context_poll: ContextPoll::default(),
             claude_config_dir: None,
             restart_after_turn: false,
@@ -1109,7 +1120,8 @@ impl Thread {
         thread.context = snapshot.context;
         thread.compactions = snapshot.compactions;
         thread.tasks = snapshot.tasks;
-        thread.finished_unseen = snapshot.finished_unseen;
+        thread.background = snapshot.background;
+        thread.finished_unseen = snapshot.finished_unseen && !snapshot.background;
         thread.claude_config_dir = snapshot.claude_config_dir;
         if snapshot.work_dir.is_some() {
             thread.work_dir = snapshot.work_dir;
@@ -1255,6 +1267,7 @@ impl Thread {
             worktree: self.worktree.as_deref(),
             tasks: &self.tasks,
             finished_unseen: self.finished_unseen,
+            background: self.background,
             tokens: &self.tokens,
             turns: &self.turns,
             forked_from_item: self.forked_from_item,
@@ -1457,13 +1470,45 @@ impl Thread {
 
     /// Set or clear [`Thread::finished_unseen`] (the app state decides when;
     /// see `AppState::sync_revs` and `AppState::mark_seen`). Saved with the
-    /// thread, so a restart keeps it.
+    /// thread, so a restart keeps it. Background threads are never marked unseen.
     pub fn set_finished_unseen(&mut self, unseen: bool, cx: &mut Context<Self>) {
+        let unseen = unseen && !self.background;
         if self.finished_unseen == unseen {
             return;
         }
         self.finished_unseen = unseen;
         self.persist_dirty = true;
+        cx.notify();
+    }
+
+    /// Whether this thread runs in background mode (finished/error alerts and
+    /// unseen badges muted).
+    pub fn background(&self) -> bool {
+        self.background
+    }
+
+    /// Set the initial background flag before a thread is registered in
+    /// `AppState` (maintains the invariant that background threads are never
+    /// marked unseen).
+    pub(crate) fn init_background(&mut self, background: bool) {
+        self.background = background;
+        if background {
+            self.finished_unseen = false;
+        }
+    }
+
+    /// Put the thread into background mode (or move it back to the foreground).
+    /// Moving into background also clears any pending finished-unseen badge.
+    pub fn set_background(&mut self, background: bool, cx: &mut Context<Self>) {
+        if self.background == background {
+            return;
+        }
+        self.background = background;
+        if background {
+            self.finished_unseen = false;
+        }
+        self.persist_dirty = true;
+        cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
     }
 
@@ -1807,6 +1852,8 @@ impl Thread {
     }
 
     /// [`Thread::send_from`], with everything else that goes with the message.
+    /// A direct user message (desktop or phone, non-quiet) moves a background
+    /// thread back to the foreground.
     pub fn send_with(
         &mut self,
         text: String,
@@ -1814,7 +1861,37 @@ impl Thread {
         envelope: Envelope,
         cx: &mut Context<Self>,
     ) {
+        self.maybe_promote_from_background(&text, &attachments, &envelope, cx);
         self.dispatch_with(text, attachments, envelope, Some(store::now_unix_ms()), cx);
+    }
+
+    /// Initial prompt when starting a new thread (`hal thread new`, plugin
+    /// `start-thread-with`): does not clear `background`, even if invoked from
+    /// outside a thread (`sender: None`).
+    pub fn send_initial(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        sender: Option<Sender>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_with(text, attachments, sender.into(), Some(store::now_unix_ms()), cx);
+    }
+
+    fn maybe_promote_from_background(
+        &mut self,
+        text: &str,
+        attachments: &[Attachment],
+        envelope: &Envelope,
+        cx: &mut Context<Self>,
+    ) {
+        if self.background
+            && (!text.trim().is_empty() || !attachments.is_empty())
+            && !envelope.quiet
+            && envelope.sender.as_ref().is_none_or(Sender::is_user)
+        {
+            self.set_background(false, cx);
+        }
     }
 
     fn dispatch_with(
@@ -1968,6 +2045,7 @@ impl Thread {
         envelope: Envelope,
         cx: &mut Context<Self>,
     ) {
+        self.maybe_promote_from_background(&text, &attachments, &envelope, cx);
         self.queue_with_submitted(text, attachments, envelope, Some(store::now_unix_ms()), cx);
     }
 
@@ -4907,6 +4985,91 @@ mod tests {
                 assert!((snap.input_per_m - 1.75).abs() < 1e-9);
                 assert!((snap.output_per_m - 14.0).abs() < 1e-9);
                 assert_eq!(snap.cache_read_per_m, Some(0.175));
+            });
+        });
+    }
+
+    #[test]
+    fn background_thread_clears_and_suppresses_finished_unseen_and_persists() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                t.set_finished_unseen(true, cx);
+                assert!(t.finished_unseen());
+
+                t.set_background(true, cx);
+                assert!(t.background);
+                assert!(!t.finished_unseen());
+
+                // Background threads stay unseen-free.
+                t.set_finished_unseen(true, cx);
+                assert!(!t.finished_unseen());
+
+                // Snapshot round-trip preserves `background` and clears stale `finished_unseen`.
+                let bytes = store::encode_thread(&t.snapshot().unwrap()).unwrap();
+                let mut snap: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+                assert!(snap.background);
+                snap.finished_unseen = true;
+                let restored = Thread::from_snapshot(snap);
+                assert!(restored.background);
+                assert!(!restored.finished_unseen());
+
+                t.set_background(false, cx);
+                assert!(!t.background);
+                t.set_finished_unseen(true, cx);
+                assert!(t.finished_unseen());
+            });
+        });
+    }
+
+    #[test]
+    fn direct_user_messages_promote_background_thread_while_agent_and_quiet_sends_do_not() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                // Hold outgoing messages in the outbox so no agent process spawns.
+                t.status = ThreadStatus::Running;
+                t.set_background(true, cx);
+
+                // Blank message does not promote.
+                t.queue_with("   ".into(), Vec::new(), Envelope::default(), cx);
+                assert!(t.background);
+
+                // Another thread, plugin, or quiet housekeeping keeps background mode.
+                t.queue_from(
+                    "status?".into(),
+                    Vec::new(),
+                    Some(Sender::Thread { id: "parent".into(), title: None }),
+                    cx,
+                );
+                assert!(t.background);
+                t.queue_with(
+                    "/compact".into(),
+                    Vec::new(),
+                    Envelope { quiet: true, ..Default::default() },
+                    cx,
+                );
+                assert!(t.background);
+
+                // Initial prompt from `hal thread new --background` (even with sender None) stays background.
+                t.send_initial("start task".into(), Vec::new(), None, cx);
+                assert!(t.background);
+
+                // Direct message from the user's phone promotes to foreground.
+                t.queue_from(
+                    "actually do this".into(),
+                    Vec::new(),
+                    Some(Sender::Mobile { device: "d1".into(), name: "Phone".into() }),
+                    cx,
+                );
+                assert!(!t.background);
+
+                // Direct message from the desktop user (`sender: None`) also promotes.
+                t.set_background(true, cx);
+                t.send("take over".into(), Vec::new(), cx);
+                assert!(!t.background);
             });
         });
     }

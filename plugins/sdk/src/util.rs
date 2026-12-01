@@ -433,6 +433,7 @@ mod tests {
             pending_question: false,
             plugin_source: None,
             parent: None,
+            background: false,
         };
         use crate::ThreadStatus::{Idle, Running};
         let threads = [

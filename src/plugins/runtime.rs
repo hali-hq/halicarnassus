@@ -102,6 +102,7 @@ pub enum Effect {
     SetModel(String, Option<String>),
     SetEffort(String, Option<String>),
     RenameThread(String, String),
+    SetThreadBackground(String, bool),
     SetMode(String, t::PermissionMode),
     AnswerPermission {
         thread: String,

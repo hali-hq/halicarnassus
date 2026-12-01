@@ -482,6 +482,8 @@ impl Schedules {
             instructions: Some(run_instructions(s)),
             rules: s.rules(),
             parent: Some(header),
+            // Scheduled runs are unattended; `schedules` posts its own ALERT toast.
+            background: true,
         };
         // In a worktree, the thread has to exist before it moves there, and
         // the prompt goes after the move.
@@ -567,7 +569,12 @@ impl Schedules {
                 continue;
             }
             match host::move_to_new_worktree(&item.thread, &item.prompt) {
-                Ok(_) => host::send(&item.thread, &item.prompt, &[]),
+                Ok(_) => host::send_with(
+                    &item.thread,
+                    &item.prompt,
+                    &[],
+                    &SendOptions { as_plugin: true, ..Default::default() },
+                ),
                 Err(err) => self.run_failed(
                     &item.thread,
                     &format!("Couldn't make its worktree: {err}"),

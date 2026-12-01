@@ -164,11 +164,13 @@ pub enum AppEvent {
     ThreadDeleted(String),
     /// A permission prompt or question appeared (`pending`) or settled.
     ThreadInput(InputChange),
-    /// Running/idle or needs-input changed.
+    /// Running/idle, needs-input, unseen, or background state changed.
     StatusChanged {
         thread: String,
         status: ThreadStatus,
         needs_input: bool,
+        /// True only on the transition into background mode (`false -> true`).
+        entered_background: bool,
     },
     /// Items were added or changed: (thread, item count). Plugins get these
     /// coalesced (`plugins::init`).
@@ -202,6 +204,8 @@ pub struct NewThread {
     pub instructions: Option<String>,
     pub rules: PermissionRules,
     pub parent: Option<ThreadParent>,
+    /// Start in background mode (mutes finished/error alerts and unseen badges).
+    pub background: bool,
 }
 
 /// Per-thread item revisions, so plugin list rows can be cached by key.
@@ -213,6 +217,8 @@ struct Revs {
     pending: Vec<Pending>,
     /// [`Thread::finished_unseen`], as last told to plugins.
     unseen: bool,
+    /// [`Thread::background`], as last told to plugins.
+    background: bool,
 }
 
 pub struct AppState {
@@ -478,16 +484,26 @@ impl AppState {
     /// Whether the thread's items changed.
     fn sync_revs(&mut self, thread: &Entity<Thread>, cx: &mut Context<Self>) -> bool {
         let tracked = |id: &str| self.revs.get(id).is_some_and(|r| r.status.is_some());
-        let (id, dirty, len, status, pending, unseen, tokens) = thread.update(cx, |t, _| {
-            let dirty = t.take_dirty();
-            let tokens = t.take_tokens_changed();
-            // Only a change can add or settle a prompt, but a thread seen for
-            // the first time may already be waiting (handed over by a
-            // restart in place mid-prompt).
-            let pending = (dirty.is_some() || !tracked(&t.id)).then(|| pending_prompts(t));
-            let unseen = t.finished_unseen();
-            (t.id.clone(), dirty, t.item_count(), t.status.clone(), pending, unseen, tokens)
-        });
+        let (id, dirty, len, status, pending, unseen, background, tokens) =
+            thread.update(cx, |t, _| {
+                let dirty = t.take_dirty();
+                let tokens = t.take_tokens_changed();
+                // Only a change can add or settle a prompt, but a thread seen for
+                // the first time may already be waiting (handed over by a
+                // restart in place mid-prompt).
+                let pending = (dirty.is_some() || !tracked(&t.id)).then(|| pending_prompts(t));
+                let unseen = t.finished_unseen();
+                (
+                    t.id.clone(),
+                    dirty,
+                    t.item_count(),
+                    t.status.clone(),
+                    pending,
+                    unseen,
+                    t.background(),
+                    tokens,
+                )
+            });
         let entry = self.revs.entry(id.clone()).or_default();
         let first_sync = entry.status.is_none();
         // Everything from the first touched item on gets a fresh revision.
@@ -531,6 +547,7 @@ impl AppState {
 
         let previous = entry.status.replace(status.clone());
         let had_unseen = std::mem::replace(&mut entry.unseen, unseen);
+        let had_background = std::mem::replace(&mut entry.background, background);
         match (&previous, &status) {
             (Some(ThreadStatus::Idle), ThreadStatus::Running) => {
                 events.push(AppEvent::TurnStarted(id.clone()));
@@ -548,9 +565,15 @@ impl AppState {
         if !first_sync
             && (previous.as_ref() != Some(&status)
                 || had_input != needs_input
-                || had_unseen != unseen)
+                || had_unseen != unseen
+                || had_background != background)
         {
-            events.push(AppEvent::StatusChanged { thread: id.clone(), status, needs_input });
+            events.push(AppEvent::StatusChanged {
+                thread: id.clone(),
+                status,
+                needs_input,
+                entered_background: !had_background && background,
+            });
         }
         if items_changed && !first_sync {
             events.push(AppEvent::ItemsChanged(id, len as u64));
@@ -731,11 +754,13 @@ impl AppState {
 
     /// A turn of thread `id` ended while the user wasn't in it: mark it
     /// finished but unseen until they go to it ([`Thread::finished_unseen`]).
+    /// Background threads are skipped so their turns stay quiet.
     pub fn mark_unseen(&self, id: &str, cx: &mut Context<Self>) {
-        if let Some(thread) = self.thread(id, cx)
-            && !thread.read(cx).is_running()
-        {
-            thread.update(cx, |t, cx| t.set_finished_unseen(true, cx));
+        if let Some(thread) = self.thread(id, cx) {
+            let t = thread.read(cx);
+            if !t.is_running() && !t.background() {
+                thread.update(cx, |t, cx| t.set_finished_unseen(true, cx));
+            }
         }
     }
 
@@ -834,10 +859,11 @@ impl AppState {
             .iter()
             .find(|t| {
                 let t = t.read(cx);
-                // Not one a plugin set up for its own use.
+                // Not one a plugin set up for its own use or a background thread.
                 t.item_count() == 0
                     && t.plugin_source.is_none()
                     && t.parent.is_none()
+                    && !t.background()
                     && t.cwd == path
                     && !skip.contains(&t.id)
             })
@@ -965,12 +991,14 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Entity<Thread> {
         let mut rules = setup.rules;
+        let mut inherited_background = false;
         let mut new = if let Some(ThreadParent::Thread(parent)) = &setup.parent
             && let Some(parent) = self.thread(parent, cx)
         {
             let parent = parent.read(cx);
             inherit(&mut rules.deny, &parent.rules.deny);
             inherit(&mut rules.ask, &parent.rules.ask);
+            inherited_background = parent.background();
             // A provider can be pinned with its default model (no model id).
             // An explicit model chooses its own provider.
             let provider = if setup.model.is_none() { parent.provider.clone() } else { None };
@@ -1002,6 +1030,7 @@ impl AppState {
         new.instructions = setup.instructions.filter(|i| !i.trim().is_empty());
         new.rules = rules;
         new.parent = setup.parent;
+        new.init_background(setup.background || inherited_background);
         // Written out even while it's untouched: a thread a plugin or another
         // thread set up is kept when empty (see `collect_save`), and an
         // index entry with no file is dropped on the next launch.
@@ -1926,6 +1955,7 @@ impl AppState {
                     if thread.item_count() == 0
                         && thread.plugin_source.is_none()
                         && thread.parent.is_none()
+                        && !thread.background()
                         && !keep.contains(&thread.id)
                     {
                         // Saved over a restart (see `save_now`): drop the file now.
@@ -2333,6 +2363,8 @@ fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
     snapshot.fork_pending = true;
     // The original stands for the import; a fork is a thread of its own.
     snapshot.imported = None;
+    snapshot.finished_unseen = false;
+    snapshot.background = false;
     // Shown under the thread it came from.
     snapshot.parent = Some(ThreadParent::Thread(std::mem::take(&mut snapshot.id)));
     snapshot.id = uuid::Uuid::new_v4().to_string();
@@ -2368,6 +2400,7 @@ fn cut_at(snapshot: &mut store::ThreadSnapshot, item: u64) -> Result<(), String>
     snapshot.context = None;
     snapshot.cache = None;
     snapshot.finished_unseen = false;
+    snapshot.background = false;
     snapshot.resume_pending = None;
     Ok(())
 }
@@ -3076,6 +3109,72 @@ mod tests {
         );
         let outside = tmp.join("unrelated");
         assert_eq!(project_root_from_paths(&outside, projects.iter().copied()), outside);
+
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn background_mode_inherits_to_subthreads_skips_unseen_and_clears_on_fork() {
+        let tmp = std::env::temp_dir().join(format!("hal-bg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let state = cx.new(|cx| AppState::new(None, Index::default(), cx));
+            let parent = state.update(cx, |s, cx| {
+                s.start_thread_with(
+                    tmp.clone(),
+                    None,
+                    NewThread { background: true, ..Default::default() },
+                    cx,
+                )
+            });
+            assert!(parent.read(cx).background());
+            let parent_id = parent.read(cx).id.clone();
+
+            // An empty parentless background thread is neither reused by ⌘N
+            // (`new_thread_in`) nor dropped on save (`collect_save`).
+            let project_ix = 0;
+            let reused = state.update(cx, |s, cx| s.new_thread_in(project_ix, None, &[], cx));
+            assert_ne!(reused.read(cx).id, parent_id);
+            assert!(!reused.read(cx).background());
+            let batch = state.update(cx, |s, cx| s.collect_save(false, &[], cx));
+            assert!(
+                batch.threads.iter().any(|w| w.id == parent_id),
+                "empty parentless background thread must be kept on save"
+            );
+
+            // Child inherits background mode from a background parent.
+            let child = state.update(cx, |s, cx| {
+                s.start_thread_with(
+                    tmp.clone(),
+                    None,
+                    NewThread {
+                        parent: Some(ThreadParent::Thread(parent_id.clone())),
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
+            assert!(child.read(cx).background());
+
+            // `mark_unseen` skips background threads and marks foreground ones.
+            let child_id = child.read(cx).id.clone();
+            state.update(cx, |s, cx| s.mark_unseen(&child_id, cx));
+            assert!(!child.read(cx).finished_unseen());
+
+            child.update(cx, |t, cx| t.set_background(false, cx));
+            state.update(cx, |s, cx| s.mark_unseen(&child_id, cx));
+            assert!(child.read(cx).finished_unseen());
+
+            // Forking a background thread produces a foreground fork.
+            let bytes = store::encode_thread(&parent.read(cx).snapshot().unwrap()).unwrap();
+            let mut fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+            assert!(fork.background);
+            as_fork(&mut fork, "Worker", 123);
+            assert!(!fork.background);
+            assert!(!fork.finished_unseen);
+        });
 
         std::fs::remove_dir_all(&tmp).unwrap();
     }

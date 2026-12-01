@@ -23,8 +23,9 @@
 //! A `*` right after a word lets that word go on: `hal(thread se*)` covers
 //! `thread send`, as `Bash(hal thread se*)` does in Claude Code.
 //!
-//! `thread ls`/`rm`/`mv`/`stop` count as `thread list`/`delete`/`move`/`interrupt`, and a
-//! plugin in `call` counts by its full id, so a rule can't be dodged by another spelling.
+//! `thread ls`/`rm`/`mv`/`stop`/`silent` count as
+//! `thread list`/`delete`/`move`/`interrupt`/`background`, and a plugin in `call`
+//! counts by its full id, so a rule can't be dodged by another spelling.
 
 use crate::thread::PermissionRules;
 
@@ -378,6 +379,8 @@ mod tests {
         assert!(matches!(decide_for(&r, "call hal.tasks list"), Some(Decision::Deny(_))));
         let r = rules(&[], &["hal(thread move)"], &[]);
         assert!(matches!(decide_for(&r, "thread mv ab --project x"), Some(Decision::Deny(_))));
+        let r = rules(&[], &["hal(thread background)"], &[]);
+        assert!(matches!(decide_for(&r, "thread silent ab"), Some(Decision::Deny(_))));
     }
 
     #[test]

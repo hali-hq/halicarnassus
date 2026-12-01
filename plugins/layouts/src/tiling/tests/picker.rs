@@ -216,6 +216,7 @@ fn threads_say_when_they_were_last_active() {
         pending_question: false,
         plugin_source: None,
         parent: None,
+        background: false,
     };
     let threads =
         [thread("a", ThreadStatus::Idle, 1_000), thread("b", ThreadStatus::Running, 1_000)];

@@ -300,7 +300,11 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
 - `hal thread …` starts and talks to other threads in the app, which the user sees in
   the sidebar: `hal thread new [--cwd DIR] [--model M] [--mode auto|ask|edits|plan|full]
   [--wait] <prompt…>` opens a new tab in your thread's pane and prints its id.
-  Use `--background` to start it only in the sidebar. It nests under your thread
+  Use `--background` (alias `--silent`) for a quiet background thread: it skips opening a tab
+  (unless `--workspace`/`--pane` is given), mutes finished/error notifications and unseen badges
+  (needs-input prompts still alert), and passes background mode to subthreads it starts.
+  Toggle it later with `hal thread background <id> [on|off]`; messaging it directly moves it to
+  the foreground. It nests under your thread
   (`--parent none` doesn't) and always keeps your thread's deny and ask rules. Set it up with `--title`,
   `--instructions TEXT` or `--instructions-file PATH` (added to its system prompt), and
   `--deny`/`--allow`/`--ask RULE` (repeatable, e.g. `--deny 'Bash(git push:*)'`, `--deny 'hal(thread send)'`).
@@ -706,15 +710,17 @@ built-ins may call `set_keybinding`, `set_plugin_enabled`, `customize_plugin`, `
 input (`hal click`, `keys`, `input`, `mouse`, `run`), built-ins lose these rights and "threads",
 so driving their UI with `hal` can't send messages, answer prompts or loosen a thread's mode.
 
-- `host::start_thread_with(cwd, prompt, &ThreadOptions {{ .. }})` starts a background thread set
-  up before its first message: `model`, `mode`, `effort`, `title`, `instructions` (appended to
+- `host::start_thread_with(cwd, prompt, &ThreadOptions {{ .. }})` starts a thread without opening it,
+  set up before its first message: `model`, `mode`, `effort`, `title`, `instructions` (appended to
   its system prompt, kept with the thread), `rules` (`PermissionRules {{ allow, deny, ask }}` in
   Claude Code's syntax, e.g. `deny: vec!["Bash(git push:*)".into()]`; deny holds in every mode)
   and `parent` (a thread id, e.g. `caller.thread` in `call`; the sidebar nests the new thread
   under it, and it keeps that thread's deny and ask rules; none makes your plugin the parent). It returns the id or why not (`host::open` the
   id to show it). `ThreadOptions::default()` sets nothing. `host::start_thread(cwd, prompt)` is
   the short form. A `cwd` in a git worktree of a known project joins that project.
-- `thread-summary.parent`/`thread-info.parent` say who started a thread.
+- `thread-summary.parent`/`thread-info.parent` say who started a thread;
+  `thread-summary.background`/`thread-info.background` say whether it runs in background mode
+  (`set-thread-background` toggles it, and `thread-options.background` sets it at creation).
 - `host::send_with(thread, text, &[], &SendOptions {{ as_plugin, quiet, meta }})`: `as_plugin`
   sends on your own behalf even as a built-in (the transcript names you; a built-in's lone slash
   command such as `/compact` goes without the sender line, so the CLI still runs it), `quiet`
@@ -725,8 +731,8 @@ so driving their UI with `hal` can't send messages, answer prompts or loosen a t
   `/compact` once it's done. `host::item_time(thread, item)` says when an item entered the
   transcript (unix seconds; none for items from before the app recorded times).
 - Events, so you don't poll `host::threads()`: `HostEvent::ThreadInput` (a permission prompt or
-  question appeared, `pending: true`, or settled), `ThreadStatusChanged` (running/idle or
-  needs-input changed), `ThreadItemsChanged((thread, count))` (items added or changed, at most
+  question appeared, `pending: true`, or settled), `ThreadStatusChanged` (running/idle,
+  needs-input, unseen, or background state changed), `ThreadItemsChanged((thread, count))` (items added or changed, at most
   about once a frame per thread; compare `host::thread_items` revisions), plus `TurnStarted`/
   `TurnFinished`.
 

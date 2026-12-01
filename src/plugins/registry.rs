@@ -2297,7 +2297,10 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::FileViewWrap(..)
         // `set_project_settings` already emits `Topic::Settings`; the handler
         // notifies `Threads` (`list_changed`) only when `project.name` changed.
-        | Effect::SyncProjectName(..) => Reach::Nothing,
+        | Effect::SyncProjectName(..)
+        // `Thread::set_background` notifies `AppState` (`Topic::Threads` for
+        // that thread) only when the flag actually changes.
+        | Effect::SetThreadBackground(..) => Reach::Nothing,
         Effect::RequestRender
         | Effect::SetInputText(..)
         | Effect::ReplaceInputRange(..)
@@ -2531,6 +2534,9 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::SetModel(id, model) => with_thread(&id, cx, |t, cx| t.set_model(model, cx)),
             Effect::SetEffort(id, effort) => with_thread(&id, cx, |t, cx| t.set_effort(effort, cx)),
             Effect::RenameThread(id, title) => with_thread(&id, cx, |t, cx| t.rename(&title, cx)),
+            Effect::SetThreadBackground(id, background) => {
+                with_thread(&id, cx, |t, cx| t.set_background(background, cx))
+            }
             Effect::SetMode(id, mode) => {
                 with_thread(&id, cx, |t, cx| t.set_mode(from_wit_mode(mode), cx))
             }
@@ -3003,7 +3009,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 let thread =
                     state.update(cx, |s, cx| s.start_thread_with(cwd, Some(id), *setup, cx));
                 if !prompt.trim().is_empty() {
-                    thread.update(cx, |t, cx| t.send_from(prompt, Vec::new(), sender, cx));
+                    thread.update(cx, |t, cx| t.send_initial(prompt, Vec::new(), sender, cx));
                 }
             }
             Effect::Visit(key) => super::recent::visit(&key, cx),
