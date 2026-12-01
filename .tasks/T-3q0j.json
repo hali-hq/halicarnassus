@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-4iwo"
+  ],
+  "comments": [],
+  "created": 1796094798,
+  "description": "Stage 2 of T-km5m (docs/design/desktop-remote-client.md, \"Transport and credentials\"). One client per paired server, driven by the host (background sockets with limits, coalesced delivery, no idle frame clock). Device id and token in the Keychain, keyed by profile and server id, with the full lifecycle (locked, re-pair, forget, revoked; an unauthenticated refusal never erases a credential). Settings → Computers: add by pasted link with the digit comparison, state, rename, forget. Bonjour browsing on the Mac and mDNS advertising on Linux. Payload limits against a hostile server; no re-export loops.",
+  "id": "T-3q0j",
+  "labels": [
+    "remote"
+  ],
+  "priority": 3,
+  "size": "l",
+  "status": "todo",
+  "title": "Remote client 2/5: transport, Keychain credentials, Settings → Computers, discovery",
+  "updated": 1796094798
+}

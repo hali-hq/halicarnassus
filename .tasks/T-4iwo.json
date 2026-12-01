@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796094793,
+  "description": "Stage 1 of T-km5m (docs/design/desktop-remote-client.md, \"A neutral client crate\" and \"Stages\"). Move the wire, session and raw-delta machinery from mobile/core into crates/remote-client (stable u64 item ids, raw patches); mobile/core keeps the phone layer on top and Android keeps working. Add the protocol's optional, capability-negotiated fields (eager item fields, on-demand detail requests, seen apart from subscribe), filled by the server (src/remote/convert.rs). Fixtures for an old phone with a new server and a new client with an old server. Nothing user-visible.",
+  "id": "T-4iwo",
+  "labels": [
+    "remote"
+  ],
+  "priority": 3,
+  "size": "l",
+  "status": "todo",
+  "title": "Remote client 1/5: neutral client crate and protocol capabilities",
+  "updated": 1796094793
+}

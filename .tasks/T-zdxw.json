@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-fv8y"
+  ],
+  "comments": [],
+  "created": 1796094803,
+  "description": "Stage 4 of T-km5m (docs/design/desktop-remote-client.md, \"Composer and actions\", \"Pins, unseen and notifications\"). New-thread drafts bound on first send, uploads, held sends with clear states while offline, permission and question answers bound to item ids, server-scoped models and modes, lazy item details, server-owned unseen, and one notification producer with keyed withdrawals and no replays on reconnect.",
+  "id": "T-zdxw",
+  "labels": [
+    "remote"
+  ],
+  "priority": 3,
+  "size": "l",
+  "status": "todo",
+  "title": "Remote client 4/5: acting on remote threads, details, unseen and notifications",
+  "updated": 1796094808
+}

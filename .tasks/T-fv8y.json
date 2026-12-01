@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-3q0j"
+  ],
+  "comments": [],
+  "created": 1796094801,
+  "description": "Stage 3 of T-km5m (docs/design/desktop-remote-client.md, \"Identity and routing\", \"The local-I/O boundary\", \"The WIT\", \"Transcripts\"). Qualified remote ids, routing at the host-read and effect-dispatch seams, active-pane targeting apart from the last local thread, never falling back to local. The boundary keeps every remote path off this Mac's disk (files, changes, git-history, terminal, viewer, conversation images and links, composer context, layouts, watchers, icons), with a test using colliding local and remote paths. Additive WIT: remote-servers, remote-threads, existence lookup, capabilities; threads() and projects() stay local. The sidebar section per server and read-only remote transcripts, with reference-counted subscriptions and a bounded cache.",
+  "id": "T-fv8y",
+  "labels": [
+    "remote"
+  ],
+  "priority": 3,
+  "size": "l",
+  "status": "todo",
+  "title": "Remote client 3/5: qualified routing, local-I/O boundary, read-only sidebar and transcripts",
+  "updated": 1796094807
+}

@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-zdxw"
+  ],
+  "comments": [],
+  "created": 1796094805,
+  "description": "Stage 5 of T-km5m (docs/design/desktop-remote-client.md, \"Stages\"). Two instances end to end and an Android regression pass; two servers with colliding ids and paths; multi-pane reconnect; revoked credentials; cold restore; pending permissions; no remote content persisted; draw and heap measurements with a streaming reply, an idle second server and a hidden pane. Close T-km5m, T-pgrz and T-5myc.",
+  "id": "T-vd01",
+  "labels": [
+    "remote"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Remote client 5/5: end-to-end hardening and measurements",
+  "updated": 1796094808
+}

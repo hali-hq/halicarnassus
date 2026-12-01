@@ -1,7 +1,10 @@
 {
+  "blocked-by": [
+    "T-vd01"
+  ],
   "comments": [],
   "created": 1796077022,
-  "description": "Pair the desktop with another Halicarnassus (usually a headless Linux server) and show its projects and threads beside the local ones: a sidebar section per server, remote threads in the conversation view, notifications. Includes T-pgrz and T-5myc (decided 2026-11-30: one task).\n\nThe design and every decision are in docs/design/desktop-remote-client.md. Reviewed before implementation.",
+  "description": "Pair the desktop with another Halicarnassus (usually a headless Linux server) and show its projects and threads beside the local ones: a sidebar section per server, remote threads in the conversation view, notifications. Includes T-pgrz and T-5myc.\n\nThe design is in docs/design/desktop-remote-client.md (revised after a design review on 2026-11-30). It's built in five stages, each landing on main with a fresh worker: T-4iwo → T-3q0j → T-fv8y → T-zdxw → T-vd01. This task closes with the last one.",
   "id": "T-km5m",
   "labels": [
     "remote"
@@ -10,5 +13,5 @@
   "size": "xl",
   "status": "todo",
   "title": "Desktop as a remote client: pair with a server, its projects and threads in the sidebar and conversation",
-  "updated": 1796093438
+  "updated": 1796094810
 }
