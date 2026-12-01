@@ -14,6 +14,7 @@ use hal_remote_proto::{
 };
 
 use crate::detail::{DetailKey, DetailUpdate, Details};
+use crate::limits;
 use crate::transcript::{Applied, RawPatch, Transcript};
 use crate::{Error, Secret};
 
@@ -69,6 +70,37 @@ fn refusal_text(reason: secure::RefusalReason) -> &'static str {
         secure::RefusalReason::Other => "The Mac turned the connection down.",
     }
 }
+/// Every refusal's text, for checking how they're worded.
+#[cfg(test)]
+pub(crate) fn refusal_texts() -> Vec<&'static str> {
+    use secure::RefusalReason as R;
+    [R::UnknownDevice, R::NoPairing, R::Protocol, R::Unavailable, R::Other]
+        .into_iter()
+        .map(refusal_text)
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn unreachable_text() -> &'static str {
+    UNREACHABLE
+}
+
+/// The session's other fixed texts, for checking how they're worded.
+#[cfg(test)]
+pub(crate) fn other_texts() -> Vec<&'static str> {
+    vec![
+        IMPOSTOR,
+        NOT_UNDERSTOOD,
+        "The Mac closed the connection",
+        "The Mac didn't answer",
+        "The Mac answered the hello with something else",
+        "The Mac sent something unexpected",
+        "The Mac didn't send a token for this device",
+        "The Mac sent earlier items with a gap",
+        "The Mac sent a detail that doesn't fit",
+    ]
+}
+
 /// How long the local-network path may take to open a socket: it's a local
 /// network, and a stale address there shouldn't hold up Tailscale for long.
 const LAN_CONNECT_MS: u64 = 3_000;
@@ -485,6 +517,8 @@ pub struct Session<E = ()> {
     pending: HashMap<u64, Pending>,
     projects: Vec<proto::Project>,
     threads: HashMap<String, proto::ThreadSummary>,
+    /// What `threads` holds, by [`limits::summary_bytes`].
+    thread_bytes: usize,
     /// Threads the app shows, and their transcripts.
     open: HashMap<String, Transcript>,
     notifications: Vec<proto::Notification>,
@@ -550,6 +584,7 @@ impl<E: Extension> Session<E> {
             pending: HashMap::new(),
             projects: Vec::new(),
             threads: HashMap::new(),
+            thread_bytes: 0,
             open: HashMap::new(),
             notifications: Vec::new(),
             withdrawn_notifications: Vec::new(),
@@ -1109,6 +1144,7 @@ impl<E: Extension> Session<E> {
         self.withdrawn_notifications.clear();
         self.projects.clear();
         self.dirty.projects = true;
+        self.thread_bytes = 0;
         for id in self.threads.drain().map(|(id, _)| id) {
             self.dirty.threads.remove(&id);
             self.dirty.removed.insert(id);
@@ -1582,19 +1618,37 @@ impl<E: Extension> Session<E> {
         }
     }
 
+    /// Keep a thread's summary, within [`limits`]: one past them is dropped
+    /// (a new one when there are too many, or any too big), and an earlier
+    /// version of it stays.
+    fn keep_thread(&mut self, summary: proto::ThreadSummary) {
+        if !limits::summary_ok(&summary) {
+            return;
+        }
+        let size = limits::summary_bytes(&summary);
+        let old = self.threads.get(&summary.id).map_or(0, limits::summary_bytes);
+        let new = !self.threads.contains_key(&summary.id);
+        if (new && self.threads.len() >= limits::MAX_THREADS)
+            || self.thread_bytes - old + size > limits::MAX_SUMMARIES_BYTES
+        {
+            return;
+        }
+        self.thread_bytes = self.thread_bytes - old + size;
+        self.dirty.removed.remove(&summary.id);
+        self.dirty.threads.insert(summary.id.clone());
+        self.threads.insert(summary.id.clone(), summary);
+    }
+
     fn event(&mut self, event: Event) {
         match event {
             Event::Projects { projects } => {
-                self.projects = projects;
+                self.projects = limits::projects_kept(projects);
                 self.dirty.projects = true;
             }
-            Event::Thread(summary) => {
-                self.dirty.removed.remove(&summary.id);
-                self.dirty.threads.insert(summary.id.clone());
-                self.threads.insert(summary.id.clone(), summary);
-            }
+            Event::Thread(summary) => self.keep_thread(summary),
             Event::ThreadRemoved { thread } => {
-                if self.threads.remove(&thread).is_some() {
+                if let Some(old) = self.threads.remove(&thread) {
+                    self.thread_bytes -= limits::summary_bytes(&old);
                     self.dirty.threads.remove(&thread);
                     self.dirty.removed.insert(thread);
                 }
@@ -1707,6 +1761,11 @@ impl<E: Extension> Session<E> {
             plugins: dirty.plugins.then(|| self.plugins.clone()),
             details: self.details.take_updates(),
         }
+    }
+
+    /// How many projects and threads the host shares, as kept.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.projects.len(), self.threads.len())
     }
 
     /// The host's plugins, as its transcripts name them (`hal call` rows).

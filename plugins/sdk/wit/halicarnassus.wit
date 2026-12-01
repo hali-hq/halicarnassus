@@ -4158,6 +4158,105 @@ interface host {
     /// Do something with remote access. Built-ins only, and never for `hal`
     /// input: these let phones in, so they're the user's call.
     remote: func(action: remote-action) -> result<_, string>;
+
+    // ---- Computers this one is a client of (Settings → Computers) ---------------
+
+    /// Where a computer stands (`remote-computer`).
+    enum remote-computer-state {
+        /// Connected now.
+        connected,
+        /// Connecting, or reading its key at launch.
+        connecting,
+        /// Pairing: compare `digits` with the ones the other computer shows.
+        pairing,
+        /// Not connected: `note` says why, `retrying` whether it tries again
+        /// by itself.
+        offline,
+        /// Needs pairing (again): `note` says why.
+        unpaired,
+    }
+
+    /// Another computer running Halicarnassus (often a headless server)
+    /// that this one connects to as a client, or a pairing with one under
+    /// way (`remote-computers`).
+    record remote-computer {
+        /// Its own id, 16 hex digits, which never changes: what actions
+        /// take. Pairing a listed computer again lists the pairing too,
+        /// with the same id (`pairing` tells them apart) until it's done.
+        id: string,
+        /// Its name, or the one the user gave it (`rename`).
+        name: string,
+        state: remote-computer-state,
+        /// A pairing under way (or one that stopped, `unpaired`), not yet a
+        /// paired computer.
+        pairing: bool,
+        /// While pairing: six digits ("123 456") the other computer shows
+        /// too, once it answered. `none` for plugins that aren't the app's
+        /// own, and once confirmed.
+        digits: option<string>,
+        /// The user said the digits match: now waiting for the other
+        /// computer to allow it.
+        confirmed: bool,
+        /// Why it's offline or unpaired, in words; or, when it's neither,
+        /// what else is wrong (it couldn't be saved).
+        note: option<string>,
+        /// Offline but trying again by itself.
+        retrying: bool,
+        /// The other computer said it doesn't know this one (removed
+        /// there?). Unverified, so the key stays: offer pairing again.
+        unknown: bool,
+        /// How many projects and threads it shares, as last heard.
+        projects: u32,
+        threads: u32,
+        /// When it was paired (unix seconds); `none` while pairing.
+        paired-at: option<u64>,
+        /// When it last connected (unix seconds), since the app started.
+        last-connected: option<u64>,
+    }
+
+    /// The user compared a pairing's digits (`remote-computer-action::confirm`).
+    record remote-computer-digits {
+        /// The computer's id.
+        computer: string,
+        /// The digits the user was shown (`remote-computer.digits`): the
+        /// answer is refused unless the pairing still shows them.
+        digits: string,
+        matches: bool,
+    }
+
+    /// A new name for a computer (`remote-computer-action::rename`).
+    record remote-computer-name {
+        computer: string,
+        name: string,
+    }
+
+    /// What Settings → Computers does (`remote-computers-act`).
+    variant remote-computer-action {
+        /// Pair with the computer a pairing link names (`HAL-PAIR-3 …`, as
+        /// `hal remote pair` or Settings → Mobile shows it on that
+        /// computer). Returns its id; its entry shows the digits to compare
+        /// once it answers. The link is never kept or logged.
+        add(string),
+        /// The user compared the digits: if they match, pairing goes on
+        /// (the other computer must allow it too); if not, it stops.
+        confirm(remote-computer-digits),
+        /// Stop a pairing, or dismiss one that stopped (by id).
+        cancel(string),
+        rename(remote-computer-name),
+        /// Forget a paired computer (by id): disconnect and delete its key.
+        /// It stays in the other computer's list until removed there.
+        forget(string),
+        /// Connect now rather than when the next try is due (or read its
+        /// key again, after the Keychain was locked).
+        retry(string),
+    }
+
+    /// The computers this one is a client of, and pairings under way.
+    /// Your views are drawn again when this changes (topic `settings`).
+    remote-computers: func() -> list<remote-computer>;
+    /// Act on them. Built-ins only, and never for `hal` input: pairing
+    /// trusts another computer. Returns the computer's id.
+    remote-computers-act: func(action: remote-computer-action) -> result<string, string>;
 }
 
 world plugin {

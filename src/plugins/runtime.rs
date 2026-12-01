@@ -336,6 +336,8 @@ pub enum Effect {
     /// `remote` (Settings → Mobile's actions), or `remote-status` finding
     /// what Tailscale said stale.
     Remote(crate::remote::Action),
+    /// `remote-computers-act` (Settings → Computers' actions).
+    Computers(crate::computers::Action),
 }
 
 /// `*mut App`, valid only while the host is inside a call into the plugin.

@@ -292,10 +292,33 @@ fn socket_path() -> PathBuf {
     std::env::temp_dir().join(format!("hal-remote-{hash:016x}")).join("remote.sock")
 }
 
+pub(crate) use lan::Browser;
+#[cfg(target_os = "macos")]
+pub(crate) use lan::tailscale_up;
+
+/// What this computer is called ("Ada's MacBook Pro", else its host
+/// name): what it tells computers it pairs with. Runs `scutil` the first
+/// time: not on the main thread ([`computer_name_if_known`] is for that).
+pub(crate) fn computer_name() -> String {
+    server::host_name()
+}
+
+/// [`computer_name`], if it was looked up already.
+pub(crate) fn computer_name_if_known() -> Option<String> {
+    server::host_name_if_known()
+}
+
 /// `<data>/remote/`: the paired phones' tokens (and the socket, when its
 /// path fits there). Only the user can enter it.
-fn private_dir() -> PathBuf {
+pub(crate) fn private_dir() -> PathBuf {
     crate::store::data_dir().join("remote")
+}
+
+/// Write `json` to `path` in [`private_dir`], readable by the user alone
+/// from the start, replacing what was there in one step. Blocks on the
+/// disk: not on the main thread.
+pub(crate) fn save_private(path: &std::path::Path, json: &str) -> std::io::Result<()> {
+    devices::save(path, json)
 }
 
 /// The folders plugins mustn't reach into, made if they're missing (so they

@@ -2284,6 +2284,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::LogToDiskChanged
         // Its handler tells Settings itself, once there's news.
         | Effect::Remote(_)
+        | Effect::Computers(_)
         // A frame later, `channel-changed` reaches those who listed the
         // channel; the publisher handled something already.
         | Effect::Publish { .. }
@@ -3021,6 +3022,13 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::Changed(_) => {}
             Effect::LogToDiskChanged => super::log_to_disk_changed(cx),
             Effect::Remote(action) => crate::remote::act(action, cx),
+            Effect::Computers(action) => {
+                // It changed since the host call checked it (rare): say so
+                // in the plugin's log.
+                if let Err(err) = crate::computers::act(action, cx) {
+                    plugin_log!(plugin_id, "[computers] {err}");
+                }
+            }
             Effect::ResetPlugin(id) => {
                 if let Err(err) = manager::reset(&id, cx) {
                     plugin_log!(plugin_id, "[plugins] {err}");

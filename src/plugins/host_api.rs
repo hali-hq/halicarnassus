@@ -2083,6 +2083,90 @@ impl Host for HostState {
         self.effects.push(Effect::Remote(effect));
         Ok(())
     }
+    fn remote_computers(&mut self) -> Vec<h::RemoteComputer> {
+        use crate::computers::State;
+        use h::RemoteComputerState as S;
+        self.reads("remote-computers", &[Topic::Settings], Read::List);
+        // The digits would let a plugin pair this app with a computer of
+        // its choosing: the app's own only, as for `remote-status`.
+        let builtin = self.is_builtin();
+        crate::computers::list(self.app())
+            .into_iter()
+            .map(|c| {
+                let (state, digits, confirmed, note, retrying, unknown) = match c.state {
+                    State::Loading | State::Connecting => {
+                        (S::Connecting, None, false, None, false, false)
+                    }
+                    State::Comparing { digits, confirmed } => {
+                        let shown = (builtin && !confirmed && !digits.is_empty()).then_some(digits);
+                        (S::Pairing, shown, confirmed, None, false, false)
+                    }
+                    State::Connected => (S::Connected, None, false, None, false, false),
+                    State::Offline { note, retrying, unknown } => (
+                        S::Offline,
+                        None,
+                        false,
+                        Some(note).filter(|n| !n.is_empty()),
+                        retrying,
+                        unknown,
+                    ),
+                    State::Unpaired { note } => (
+                        S::Unpaired,
+                        None,
+                        false,
+                        Some(note).filter(|n| !n.is_empty()),
+                        false,
+                        false,
+                    ),
+                };
+                h::RemoteComputer {
+                    id: c.id,
+                    name: c.name,
+                    state,
+                    pairing: c.pairing,
+                    digits,
+                    confirmed,
+                    // Its state's note first; else what else is wrong.
+                    note: note.or(c.problem),
+                    retrying,
+                    unknown,
+                    projects: c.projects,
+                    threads: c.threads,
+                    paired_at: c.paired_at,
+                    last_connected: c.last_connected,
+                }
+            })
+            .collect()
+    }
+    fn remote_computers_act(&mut self, action: h::RemoteComputerAction) -> Result<String, String> {
+        use crate::computers::Action;
+        use h::RemoteComputerAction as A;
+        // Pairing trusts another computer, and the rest change which: the
+        // user's call, in Settings, never `hal` input's. (The link itself
+        // is never logged: these words are all a refusal says.)
+        self.builtin_only(match &action {
+            A::Add(_) | A::Confirm(_) => "pair with other computers",
+            A::Cancel(_) => "stop pairing with other computers",
+            A::Rename(_) => "rename paired computers",
+            A::Forget(_) => "forget paired computers",
+            A::Retry(_) => "reconnect to paired computers",
+        })?;
+        let action = match action {
+            A::Add(link) => Action::Add(link),
+            A::Confirm(h::RemoteComputerDigits { computer, digits, matches }) => {
+                Action::Confirm { server: computer, digits, matches }
+            }
+            A::Cancel(computer) => Action::Cancel(computer),
+            A::Rename(h::RemoteComputerName { computer, name }) => {
+                Action::Rename { server: computer, name }
+            }
+            A::Forget(computer) => Action::Forget(computer),
+            A::Retry(computer) => Action::Retry(computer),
+        };
+        let id = crate::computers::check(&action, self.app())?;
+        self.effects.push(Effect::Computers(action));
+        Ok(id)
+    }
     fn set_log_to_disk(&mut self, minutes: u32) -> Result<(), String> {
         // Writing to disk is the user's call: a built-in's switch they
         // flipped, or the card `hal log --disk` puts up.

@@ -63,6 +63,12 @@ pub const WRITE_WINDOW: usize = 1024 * 1024;
 /// of the largest size.
 const MAX_QUEUED: usize = 2 * secure::MAX_MESSAGE;
 
+/// The fixed texts, for checking how they're worded.
+#[cfg(test)]
+pub(crate) fn texts() -> Vec<&'static str> {
+    vec![TOO_BIG, NOT_WEBSOCKET, EXTENSION, SILENT, NOT_OPEN, TOO_MUCH_WAITING]
+}
+
 /// What the platform must do with its TCP connections.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Io {

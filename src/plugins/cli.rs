@@ -262,6 +262,8 @@ hal: drive the running Halicarnassus app.
   hal remote pair                   pair a phone: shows a QR code to scan, then asks you to
                                     compare the digits the phone shows (a terminal only)
   hal remote forget <device>        unpair a device (its id or name, as `hal remote` lists them)
+  hal computers                     computers this one is a client of (Settings → Computers):
+                                    their state and how many projects and threads they share
   hal project                       the projects: name, folder and how many threads
   hal project add <folder>          open a folder as a project, so clients can start threads in it
   hal project remove <folder|name>  close a project, archiving its threads
@@ -427,6 +429,7 @@ async fn run(
         }
         (Some("whoami"), _) => ok(crate::instance::describe(cx).await),
         (Some("remote"), _) => super::cli_server::remote(&args[1..], thread.as_deref(), cx).await,
+        (Some("computers"), _) => super::cli_server::computers(&args[1..], cx).await,
         (Some("project"), _) => super::cli_server::project(&args[1..], cwd, cx).await,
         (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), progress, cx).await,
         (Some("call"), None | Some("-h" | "--help")) => {

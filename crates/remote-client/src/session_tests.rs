@@ -329,10 +329,11 @@ fn before_the_codes_match_a_pairing_peer_gets_little_room() {
     // Once the welcome counts, the reconnect brings it again.
     let big = ServerMessage::Event(Event::Projects {
         projects: vec![Project {
-            path: "x".repeat(1024 * 1024),
+            path: "/p".into(),
             name: "p".into(),
             icon: None,
-            threads: Vec::new(),
+            // A MiB of thread ids: big, yet within what's kept.
+            threads: (0..16_384).map(|i| format!("{i:064}")).collect(),
             git: None,
         }],
     });
@@ -1510,4 +1511,35 @@ fn a_failed_lan_that_is_the_only_path_is_still_tried() {
     let (t, _) = timer(&effects);
     s.on_timer(t);
     assert_eq!(dialled(&s.take_effects()), LAN_URL);
+}
+
+#[test]
+fn a_host_cant_make_the_client_hold_more_than_the_limits() {
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    for i in 0..limits::MAX_THREADS + 10 {
+        mac.event(&mut s, Event::Thread(summary(&i.to_string(), ThreadStatus::Idle)));
+    }
+    assert_eq!(s.threads.len(), limits::MAX_THREADS, "new ones past the count are dropped");
+    // One already kept still changes.
+    let mut renamed = summary("0", ThreadStatus::Idle);
+    renamed.title = Some("renamed".into());
+    mac.event(&mut s, Event::Thread(renamed));
+    assert_eq!(s.threads["0"].title.as_deref(), Some("renamed"));
+    // Too big, or with an over-long id: dropped, the version kept stays.
+    let mut huge = summary("1", ThreadStatus::Idle);
+    huge.title = Some("x".repeat(limits::MAX_SUMMARY_BYTES));
+    mac.event(&mut s, Event::Thread(huge));
+    assert_ne!(s.threads["1"].title.as_deref().map(str::len), Some(limits::MAX_SUMMARY_BYTES));
+    let long = summary(&"i".repeat(limits::MAX_ID_BYTES + 1), ThreadStatus::Idle);
+    mac.event(&mut s, Event::Thread(long));
+    assert_eq!(s.threads.len(), limits::MAX_THREADS);
+    // Removing frees room, and the bytes are counted back down.
+    let before = s.thread_bytes;
+    mac.event(&mut s, Event::ThreadRemoved { thread: "2".into() });
+    assert!(s.thread_bytes < before);
+    mac.event(&mut s, Event::Thread(summary("new", ThreadStatus::Idle)));
+    assert!(s.threads.contains_key("new"));
+    s.forget();
+    assert_eq!(s.thread_bytes, 0);
 }

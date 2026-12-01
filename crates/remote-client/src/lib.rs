@@ -20,15 +20,17 @@
 //! ([`Options::features`]) decides what the host sends it: a client that
 //! asks for none (the phone) gets what phones always got.
 //!
-//! The user-facing texts still speak of "the Mac" and "this phone", as the
-//! phone app shows them (the desktop's client words them its own way in a
-//! later stage).
+//! The user-facing texts speak of "the Mac" and "this phone", as the phone
+//! app shows them; a desktop client rewords them with [`for_computer`].
+//! What a host can make a client hold is capped ([`limits`]).
 
 mod client;
 mod detail;
+pub mod limits;
 mod session;
 mod transcript;
 mod wire;
+mod words;
 
 pub use client::{Action, Client};
 pub use detail::{DetailKey, DetailState, DetailUpdate, MAX_HELD_BYTES as MAX_DETAIL_BYTES_HELD};
@@ -39,6 +41,7 @@ pub use session::{
     ServerPaths, Session,
 };
 pub use transcript::{MAX_HELD_ITEMS, RawPatch};
+pub use words::for_computer;
 pub use wire::WRITE_WINDOW;
 
 /// A secret (a pairing code, a device's token). Its `Debug` doesn't show it.

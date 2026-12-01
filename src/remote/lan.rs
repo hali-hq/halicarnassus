@@ -118,7 +118,40 @@ pub fn txt_record(entries: &[(&str, &str)]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-pub use bonjour::Advertisement;
+/// The value of `key` in a TXT record (`key=value` strings, each prefixed
+/// with its length). `None` if it's not there, or the record is malformed.
+#[cfg(any(target_os = "macos", test))]
+pub fn txt_value(txt: &[u8], key: &str) -> Option<String> {
+    let mut rest = txt;
+    while let Some((&len, tail)) = rest.split_first() {
+        let entry = tail.get(..usize::from(len))?;
+        rest = &tail[usize::from(len)..];
+        if let Some(value) = entry.strip_prefix(key.as_bytes()).and_then(|v| v.strip_prefix(b"=")) {
+            return String::from_utf8(value.to_vec()).ok();
+        }
+    }
+    None
+}
+
+/// Whether an address is one Tailscale gives this computer: CGNAT IPv4
+/// (`100.64.0.0/10`) or its own IPv6 range, on a tunnel.
+#[cfg(any(target_os = "macos", test))]
+fn tailscale_addr(name: &str, ip: &IpAddr) -> bool {
+    tunnel(name)
+        && match ip {
+            IpAddr::V4(ip) => ip.octets()[0] == 100 && (ip.octets()[1] & 0xc0) == 64,
+            IpAddr::V6(ip) => tailscale_v6(ip),
+        }
+}
+
+/// Whether Tailscale is up here: a tunnel has one of its addresses. (For
+/// the network monitor, which only the Mac has.)
+#[cfg(target_os = "macos")]
+pub fn tailscale_up() -> bool {
+    interfaces().iter().any(|(name, ip)| tailscale_addr(name, ip))
+}
+
+pub use bonjour::{Advertisement, Browser};
 
 /// How long to wait before re-registering after mDNSResponder went away,
 /// for the `tries`-th time; `None` once it has had enough tries.
@@ -150,6 +183,46 @@ mod bonjour {
         context: *mut c_void,
     );
 
+    type BrowseReply = extern "C" fn(
+        sd_ref: DnsServiceRef,
+        flags: u32,
+        interface_index: u32,
+        error: i32,
+        name: *const c_char,
+        regtype: *const c_char,
+        domain: *const c_char,
+        context: *mut c_void,
+    );
+    type ResolveReply = extern "C" fn(
+        sd_ref: DnsServiceRef,
+        flags: u32,
+        interface_index: u32,
+        error: i32,
+        fullname: *const c_char,
+        host_target: *const c_char,
+        port: u16,
+        txt_len: u16,
+        txt: *const u8,
+        context: *mut c_void,
+    );
+    type AddrReply = extern "C" fn(
+        sd_ref: DnsServiceRef,
+        flags: u32,
+        interface_index: u32,
+        error: i32,
+        hostname: *const c_char,
+        address: *const libc::sockaddr,
+        ttl: u32,
+        context: *mut c_void,
+    );
+
+    /// `kDNSServiceFlagsAdd`: an answer that came, not one that went.
+    const FLAG_ADD: u32 = 0x2;
+    /// `kDNSServiceFlagsShareConnection`: on the browser's one connection.
+    const FLAG_SHARE: u32 = 0x4000;
+    /// `kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6`.
+    const BOTH_PROTOCOLS: u32 = 0x3;
+
     unsafe extern "C" {
         fn DNSServiceRegister(
             sd_ref: *mut DnsServiceRef,
@@ -163,6 +236,35 @@ mod bonjour {
             txt_len: u16,
             txt_record: *const c_void,
             callback: Option<RegisterReply>,
+            context: *mut c_void,
+        ) -> i32;
+        fn DNSServiceCreateConnection(sd_ref: *mut DnsServiceRef) -> i32;
+        fn DNSServiceBrowse(
+            sd_ref: *mut DnsServiceRef,
+            flags: u32,
+            interface_index: u32,
+            regtype: *const c_char,
+            domain: *const c_char,
+            callback: Option<BrowseReply>,
+            context: *mut c_void,
+        ) -> i32;
+        fn DNSServiceResolve(
+            sd_ref: *mut DnsServiceRef,
+            flags: u32,
+            interface_index: u32,
+            name: *const c_char,
+            regtype: *const c_char,
+            domain: *const c_char,
+            callback: Option<ResolveReply>,
+            context: *mut c_void,
+        ) -> i32;
+        fn DNSServiceGetAddrInfo(
+            sd_ref: *mut DnsServiceRef,
+            flags: u32,
+            interface_index: u32,
+            protocol: u32,
+            hostname: *const c_char,
+            callback: Option<AddrReply>,
             context: *mut c_void,
         ) -> i32;
         fn DNSServiceRefSockFD(sd_ref: DnsServiceRef) -> c_int;
@@ -203,19 +305,24 @@ mod bonjour {
         thread: Option<JoinHandle<()>>,
     }
 
-    /// The service ref, owned: deallocated (deregistering the service) when
-    /// dropped, exactly once.
+    /// A primary ref, owned: an advertisement's registration, or the
+    /// browser's shared connection. Deallocated (deregistering the service,
+    /// or closing the connection) when dropped, exactly once.
     struct Ref(DnsServiceRef);
 
     // SAFETY: `dns_sd` refs aren't thread-safe but may move between threads:
-    // this one is used by one thread at a time (made on the caller's, then
-    // only processed and dropped by the serving thread, or dropped unused).
+    // each is used by one thread at a time. A registration is made on the
+    // caller's thread, then only processed and dropped by the serving thread
+    // (or dropped unused); the browser's connection never leaves its thread.
     unsafe impl Send for Ref {}
 
     impl Drop for Ref {
         fn drop(&mut self) {
-            // SAFETY: a live ref from a successful `DNSServiceRegister`, owned
-            // by this value alone and freed only here.
+            // SAFETY: a live primary ref from a successful
+            // `DNSServiceRegister` or `DNSServiceCreateConnection`, owned by
+            // this value alone and freed only here. Deallocating a shared
+            // connection frees every subordinate ref made on it too, so no
+            // [`Child`] may outlive it: [`browse`] drops them all first.
             unsafe { DNSServiceRefDeallocate(self.0) };
         }
     }
@@ -395,6 +502,377 @@ mod bonjour {
         }
     }
 
+    /// Browsing for computers that advertise the remote service, until
+    /// dropped: a thread waits on mDNSResponder's socket (one connection
+    /// shared by every query) and on a pipe to be told to stop. Each
+    /// instance found is resolved (its TXT id and port) and its host's
+    /// addresses looked up; `report(id, Some(addr))` says where a computer
+    /// is, `report(id, None)` that it's gone. If the daemon goes away it
+    /// starts again with backoff ([`super::retry_delay`]).
+    pub struct Browser {
+        wake: Option<PipeWriter>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    /// Where answers go: `(computer id, Some(address) or None)`.
+    type Report = std::sync::Arc<dyn Fn(String, Option<String>) + Send + Sync>;
+
+    impl Browser {
+        /// `report` runs on the browser's thread, from inside the daemon's
+        /// callbacks: it mustn't panic (that aborts) or block.
+        pub fn start(
+            report: impl Fn(String, Option<String>) + Send + Sync + 'static,
+        ) -> Result<Self, String> {
+            let report: Report = std::sync::Arc::new(report);
+            let (wake_rx, wake_tx) =
+                std::io::pipe().map_err(|err| format!("Couldn't start Bonjour: {err}"))?;
+            let thread = std::thread::Builder::new()
+                .name("computers-bonjour".into())
+                .spawn(move || browse_until_stopped(&report, &wake_rx))
+                .map_err(|err| format!("Couldn't start Bonjour: {err}"))?;
+            Ok(Browser { wake: Some(wake_tx), thread: Some(thread) })
+        }
+    }
+
+    impl Drop for Browser {
+        fn drop(&mut self) {
+            if let Some(mut wake) = self.wake.take() {
+                let _ = std::io::Write::write_all(&mut wake, &[1]);
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    fn browse_until_stopped(report: &Report, wake: &PipeReader) {
+        let mut tries = 0;
+        loop {
+            match browse(report, wake) {
+                Ok(Woke::Stop) => return,
+                Ok(Woke::Daemon) => tries = 0,
+                Err(err) => log!("[computers] {err}"),
+            }
+            let Some(delay) = super::retry_delay(tries) else {
+                log!("[computers] Bonjour isn't answering: not looking for computers nearby");
+                let _ = wait(None, wake, None);
+                return;
+            };
+            tries += 1;
+            if let Ok(false) = wait(None, wake, Some(delay)) {
+                return;
+            }
+        }
+    }
+
+    /// One query a computer found needs: its own ref on the shared
+    /// connection, deallocated when dropped. Must be dropped before the
+    /// connection ([`browse`]'s order guarantees it).
+    struct Child(DnsServiceRef);
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            // SAFETY: a live subordinate ref of the browser's connection,
+            // which is still alive (children go first), owned by this value
+            // alone. It may be dropped from a callback of the connection
+            // (another query's, or its own): the client library finds each
+            // reply's query by id, so replies for a freed one are dropped and
+            // its context is never reached. Never from an error callback:
+            // those run for every subordinate in turn (see `browsed`).
+            unsafe { DNSServiceRefDeallocate(self.0) };
+        }
+    }
+
+    /// What the browser knows: one per browse session, owned through a
+    /// raw pointer (the browse callback's context) by [`browse`].
+    struct Browsing {
+        report: Report,
+        main: DnsServiceRef,
+        /// By instance name and interface: what's being looked up for each.
+        /// Owned (`Box::into_raw`): each is its own queries' context.
+        found: std::collections::HashMap<(Vec<u8>, u32), *mut Instance>,
+    }
+
+    /// An advertised instance on one interface.
+    struct Instance {
+        report: Report,
+        main: DnsServiceRef,
+        interface: u32,
+        resolve: Option<Child>,
+        addresses: Option<Child>,
+        /// Its TXT id, once resolved (and well formed).
+        id: Option<String>,
+        port: u16,
+        /// The address last reported for it.
+        reported: Option<String>,
+    }
+
+    impl Instance {
+        fn gone(&mut self) {
+            self.addresses = None;
+            self.resolve = None;
+            if let (Some(id), Some(_)) = (&self.id, self.reported.take()) {
+                (self.report)(id.clone(), None);
+            }
+        }
+    }
+
+    /// Browse on a new connection until told to stop or the daemon goes.
+    ///
+    /// The order of what's dropped at the end matters for soundness: the
+    /// browse query, then every instance (each drops its queries), then the
+    /// connection. A query outliving the connection would be freed twice.
+    /// Keep every return after the queries are made going through the end.
+    fn browse(report: &Report, wake: &PipeReader) -> Result<Woke, String> {
+        let mut main: DnsServiceRef = std::ptr::null_mut();
+        // SAFETY: `main` gets a connection ref we own on success.
+        let error = unsafe { DNSServiceCreateConnection(&raw mut main) };
+        if error != 0 || main.is_null() {
+            return Err(format!("Couldn't reach Bonjour ({error})."));
+        }
+        let connection = Ref(main);
+        let browsing = Box::into_raw(Box::new(Browsing {
+            report: report.clone(),
+            main,
+            found: std::collections::HashMap::new(),
+        }));
+        let regtype = CString::new(hal_remote_proto::MDNS_SERVICE).unwrap_or_default();
+        let mut browse_ref = main;
+        // SAFETY: a live connection ref (copied into `browse_ref` as the
+        // shared-connection flag asks); a valid C string the daemon
+        // copies; the callback has `DNSServiceBrowseReply`'s signature and
+        // is called only from `DNSServiceProcessResult` below, on this
+        // thread, while `browsing` (its context) lives.
+        let error = unsafe {
+            DNSServiceBrowse(
+                &raw mut browse_ref,
+                FLAG_SHARE,
+                0,
+                regtype.as_ptr(),
+                std::ptr::null(),
+                Some(browsed),
+                browsing.cast(),
+            )
+        };
+        let result = if error == 0 {
+            let _browse = Child(browse_ref);
+            Ok(answer(&connection, wake))
+        } else {
+            Err(format!("Couldn't browse with Bonjour ({error})."))
+        };
+        // SAFETY: made above with `Box::into_raw` and freed once, here,
+        // after the last `DNSServiceProcessResult` (no callback runs now).
+        let mut browsing = unsafe { Box::from_raw(browsing) };
+        for (_, instance) in browsing.found.drain() {
+            // SAFETY: each made with `Box::into_raw` and owned by the map.
+            let mut instance = unsafe { Box::from_raw(instance) };
+            instance.gone();
+        }
+        // Children are gone: the connection can go.
+        drop(connection);
+        result
+    }
+
+    /// A C string the daemon passed, as bytes (empty if null).
+    fn bytes(text: *const c_char) -> Vec<u8> {
+        if text.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: a non-null NUL-terminated string the daemon passed,
+        // valid for the callback.
+        unsafe { CStr::from_ptr(text) }.to_bytes().to_vec()
+    }
+
+    extern "C" fn browsed(
+        _sd_ref: DnsServiceRef,
+        flags: u32,
+        interface: u32,
+        error: i32,
+        name: *const c_char,
+        regtype: *const c_char,
+        domain: *const c_char,
+        context: *mut c_void,
+    ) {
+        // On an error (the daemon went away) the library calls back for
+        // every query on the connection in turn: this must stay first, as
+        // freeing a query from an error callback would free one it's
+        // about to call.
+        if error != 0 || name.is_null() || context.is_null() {
+            return;
+        }
+        // SAFETY: the context is the `Browsing` [`browse`] owns; callbacks
+        // run one at a time on its thread, inside `DNSServiceProcessResult`,
+        // while nothing else holds a reference to it.
+        let browsing = unsafe { &mut *context.cast::<Browsing>() };
+        let key = (bytes(name), interface);
+        if let Some(old) = browsing.found.remove(&key) {
+            // SAFETY: made with `Box::into_raw`, owned by the map, removed
+            // from it: freed once. Its queries go with it.
+            let mut old = unsafe { Box::from_raw(old) };
+            old.gone();
+        }
+        if flags & FLAG_ADD == 0 {
+            return;
+        }
+        let instance = Box::into_raw(Box::new(Instance {
+            report: browsing.report.clone(),
+            main: browsing.main,
+            interface,
+            resolve: None,
+            addresses: None,
+            id: None,
+            port: 0,
+            reported: None,
+        }));
+        let mut resolve_ref = browsing.main;
+        // SAFETY: the live connection; the name, type and domain are the
+        // daemon's own strings for this call (it copies them); the callback
+        // has `DNSServiceResolveReply`'s signature, and its context (the
+        // instance) lives until its ref is deallocated.
+        let error = unsafe {
+            DNSServiceResolve(
+                &raw mut resolve_ref,
+                FLAG_SHARE,
+                interface,
+                name,
+                regtype,
+                domain,
+                Some(resolved),
+                instance.cast(),
+            )
+        };
+        if error == 0 {
+            // SAFETY: the instance just made, not yet shared with anything
+            // but its resolve query, which can't run until we return.
+            unsafe { (*instance).resolve = Some(Child(resolve_ref)) };
+            browsing.found.insert(key, instance);
+        } else {
+            // SAFETY: made above, never stored: freed once.
+            drop(unsafe { Box::from_raw(instance) });
+        }
+    }
+
+    extern "C" fn resolved(
+        _sd_ref: DnsServiceRef,
+        _flags: u32,
+        _interface: u32,
+        error: i32,
+        _fullname: *const c_char,
+        host_target: *const c_char,
+        port: u16,
+        txt_len: u16,
+        txt: *const u8,
+        context: *mut c_void,
+    ) {
+        // On an error (the daemon went away) the library calls back for
+        // every query on the connection in turn: this must stay first, as
+        // freeing a query from an error callback would free one it's
+        // about to call.
+        if error != 0 || host_target.is_null() || context.is_null() {
+            return;
+        }
+        // SAFETY: the context is a live `Instance` (its queries are dropped
+        // before it is), reached only from callbacks on the browser's
+        // thread, one at a time.
+        let instance = unsafe { &mut *context.cast::<Instance>() };
+        let txt = if txt.is_null() {
+            &[][..]
+        } else {
+            // SAFETY: the daemon's TXT record, `txt_len` bytes, valid for the call.
+            unsafe { std::slice::from_raw_parts(txt, usize::from(txt_len)) }
+        };
+        let id = super::txt_value(txt, hal_remote_proto::MDNS_ID_KEY)
+            .filter(|id| hal_remote_proto::mac_id_ok(id));
+        if id != instance.id {
+            // Another computer (or none) now: the old one's address goes.
+            instance.addresses = None;
+            if let (Some(old), Some(_)) = (&instance.id, instance.reported.take()) {
+                (instance.report)(old.clone(), None);
+            }
+            instance.id = id;
+        }
+        instance.port = u16::from_be(port);
+        if instance.id.is_none() {
+            return;
+        }
+        // Look its host's addresses up afresh.
+        instance.addresses = None;
+        let mut addr_ref = instance.main;
+        // SAFETY: the live connection; the host name is the daemon's string
+        // for this call (it copies it); the callback has
+        // `DNSServiceGetAddrInfoReply`'s signature, and its context (the
+        // instance) lives until this ref is deallocated.
+        let error = unsafe {
+            DNSServiceGetAddrInfo(
+                &raw mut addr_ref,
+                FLAG_SHARE,
+                instance.interface,
+                BOTH_PROTOCOLS,
+                host_target,
+                Some(addressed),
+                context,
+            )
+        };
+        if error == 0 {
+            instance.addresses = Some(Child(addr_ref));
+        }
+    }
+
+    extern "C" fn addressed(
+        _sd_ref: DnsServiceRef,
+        flags: u32,
+        _interface: u32,
+        error: i32,
+        _hostname: *const c_char,
+        address: *const libc::sockaddr,
+        _ttl: u32,
+        context: *mut c_void,
+    ) {
+        // On an error (the daemon went away) the library calls back for
+        // every query on the connection in turn: this must stay first, as
+        // freeing a query from an error callback would free one it's
+        // about to call.
+        if error != 0 || address.is_null() || context.is_null() {
+            return;
+        }
+        // SAFETY: as in `resolved`.
+        let instance = unsafe { &mut *context.cast::<Instance>() };
+        // SAFETY: a non-null `sockaddr` the daemon passed, valid for the
+        // call; its family says which struct it is.
+        let ip = match i32::from(unsafe { (*address).sa_family }) {
+            libc::AF_INET => {
+                // SAFETY: `AF_INET`: a `sockaddr_in`.
+                let sin = unsafe { &*address.cast::<libc::sockaddr_in>() };
+                std::net::IpAddr::from(u32::from_be(sin.sin_addr.s_addr).to_be_bytes())
+            }
+            libc::AF_INET6 => {
+                // SAFETY: `AF_INET6`: a `sockaddr_in6`.
+                let sin6 = unsafe { &*address.cast::<libc::sockaddr_in6>() };
+                std::net::IpAddr::from(sin6.sin6_addr.s6_addr)
+            }
+            _ => return,
+        };
+        let Some(id) = instance.id.clone() else { return };
+        let addr = std::net::SocketAddr::new(ip, instance.port).to_string();
+        if !hal_remote_proto::lan_addr_ok(&addr) {
+            return;
+        }
+        if flags & FLAG_ADD == 0 {
+            if instance.reported.as_deref() == Some(addr.as_str()) {
+                instance.reported = None;
+                (instance.report)(id, None);
+            }
+            return;
+        }
+        // IPv4 first: an IPv6 address doesn't replace one.
+        let have_v4 = instance.reported.as_deref().is_some_and(|r| !r.starts_with('['));
+        if instance.reported.as_deref() == Some(addr.as_str()) || (have_v4 && ip.is_ipv6()) {
+            return;
+        }
+        instance.reported = Some(addr.clone());
+        (instance.report)(id, Some(addr));
+    }
+
     impl Drop for Advertisement {
         fn drop(&mut self) {
             // A byte down the pipe wakes the thread, which deregisters.
@@ -412,9 +890,26 @@ mod bonjour {
 
 #[cfg(not(target_os = "macos"))]
 mod bonjour {
-    /// No Bonjour off the Mac: the link's address is the only way in.
+    /// No browsing off the Mac: a paired computer is reached at the address
+    /// its link (or its last welcome) gave.
+    pub struct Browser;
+
+    impl Browser {
+        pub fn start(
+            _: impl Fn(String, Option<String>) + Send + Sync + 'static,
+        ) -> Result<Self, String> {
+            Ok(Browser)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub use super::mdns::Advertisement;
+
+    /// No Bonjour here: the link's address is the only way in.
+    #[cfg(not(target_os = "linux"))]
     pub struct Advertisement;
 
+    #[cfg(not(target_os = "linux"))]
     impl Advertisement {
         pub fn register(
             _: &str,
@@ -426,6 +921,102 @@ mod bonjour {
             Ok(Advertisement)
         }
     }
+}
+
+/// mDNS advertising where there's no Bonjour daemon to ask (a Linux
+/// server), with `mdns-sd`: its own thread answers queries on port 5353
+/// and announces the service, with every interface's addresses. The Mac
+/// uses mDNSResponder instead (`bonjour`); this builds there for a test.
+#[cfg(any(target_os = "linux", test))]
+mod mdns {
+    use mdns_sd::{ServiceDaemon, ServiceInfo};
+
+    /// How often (seconds) the daemon looks at the interfaces' addresses,
+    /// to announce new ones: its default is 5, which wakes a server that
+    /// should be idle. A move to another address is rare on a server, and
+    /// the link's address (or Tailscale) still works meanwhile.
+    const ADDRESS_CHECK_SECS: u32 = 60;
+
+    /// The service, advertised until dropped.
+    pub struct Advertisement {
+        daemon: ServiceDaemon,
+        fullname: String,
+    }
+
+    impl Advertisement {
+        /// Advertise `name` as `regtype` (`_x._tcp`) on `port`, with `txt`
+        /// (as [`super::txt_record`] makes it). `notify` is never called:
+        /// the daemon is ours, so it can't go away under us.
+        pub fn register(
+            name: &str,
+            regtype: &str,
+            port: u16,
+            txt: &[u8],
+            _notify: impl Fn(Option<String>) + Send + 'static,
+        ) -> Result<Self, String> {
+            let fail =
+                |err: mdns_sd::Error| format!("Couldn't advertise on the local network: {err}");
+            let entries = super::txt_entries(txt);
+            let properties: Vec<(&str, &str)> =
+                entries.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let host = format!("{}.local.", host_label(&super::super::server::host_name()));
+            let info = ServiceInfo::new(
+                &format!("{regtype}.local."),
+                name,
+                &host,
+                (),
+                port,
+                properties.as_slice(),
+            )
+            .map_err(fail)?
+            .enable_addr_auto();
+            let fullname = info.get_fullname().to_owned();
+            let daemon = ServiceDaemon::new().map_err(fail)?;
+            let _ = daemon.set_ip_check_interval(ADDRESS_CHECK_SECS);
+            daemon.register(info).map_err(fail)?;
+            log!("[remote] advertised on the local network as “{name}” (mDNS)");
+            Ok(Advertisement { daemon, fullname })
+        }
+    }
+
+    impl Drop for Advertisement {
+        fn drop(&mut self) {
+            // Says goodbye on the network, then stops the daemon's thread.
+            if let Ok(done) = self.daemon.unregister(&self.fullname) {
+                let _ = done.recv_timeout(std::time::Duration::from_secs(2));
+            }
+            if let Ok(done) = self.daemon.shutdown() {
+                let _ = done.recv_timeout(std::time::Duration::from_secs(2));
+            }
+        }
+    }
+
+    /// A host name as one DNS label: lowercase letters, digits and `-`.
+    pub(super) fn host_label(name: &str) -> String {
+        let label: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+            .collect();
+        let label = label.trim_matches('-');
+        let label: String = label.chars().take(63).collect();
+        if label.is_empty() { "halicarnassus".to_owned() } else { label }
+    }
+}
+
+/// A TXT record's `key=value` entries (as [`txt_record`] makes them).
+#[cfg(any(target_os = "linux", test))]
+fn txt_entries(txt: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = txt;
+    while let Some((&len, tail)) = rest.split_first() {
+        let Some(entry) = tail.get(..usize::from(len)) else { break };
+        rest = &tail[usize::from(len)..];
+        let entry = String::from_utf8_lossy(entry);
+        if let Some((key, value)) = entry.split_once('=') {
+            out.push((key.to_owned(), value.to_owned()));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -483,6 +1074,78 @@ mod tests {
 
     fn proto_ok(ip: &IpAddr) -> bool {
         hal_remote_proto::lan_addr_ok(&std::net::SocketAddr::new(*ip, 47442).to_string())
+    }
+
+    #[test]
+    fn txt_values_are_read_back() {
+        let txt = txt_record(&[("v", "1"), ("id", "0123456789abcdef")]).unwrap();
+        assert_eq!(txt_value(&txt, "id").as_deref(), Some("0123456789abcdef"));
+        assert_eq!(txt_value(&txt, "v").as_deref(), Some("1"));
+        assert_eq!(txt_value(&txt, "x"), None);
+        assert_eq!(txt_value(b"\x09id=01", "id"), None, "a length past the end");
+        assert_eq!(txt_value(b"", "id"), None);
+    }
+
+    #[test]
+    fn mdns_names_and_entries() {
+        assert_eq!(mdns::host_label("Ada's Server"), "ada-s-server");
+        assert_eq!(mdns::host_label("---"), "halicarnassus");
+        let txt = txt_record(&[("id", "0123456789abcdef"), ("v", "1")]).unwrap();
+        assert_eq!(
+            txt_entries(&txt),
+            [("id".to_owned(), "0123456789abcdef".to_owned()), ("v".to_owned(), "1".to_owned())]
+        );
+    }
+
+    /// What `mdns-sd` advertises (as a Linux server does), Bonjour's
+    /// browser finds, with its id and a local address. Ignored: it
+    /// announces a service on the network this machine is on (run it by
+    /// hand: `cargo test --bin halicarnassus a_linux_servers_advertisement
+    /// -- --ignored`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "announces on the local network"]
+    fn a_linux_servers_advertisement_is_found_by_the_browser() {
+        let id = "fedcba9876543210";
+        let txt = txt_record(&[(hal_remote_proto::MDNS_ID_KEY, id)]).unwrap();
+        let ad = mdns::Advertisement::register(
+            "Hali on mdns test",
+            hal_remote_proto::MDNS_SERVICE,
+            47999,
+            &txt,
+            |_| {},
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let browser = Browser::start(move |server, addr| {
+            let _ = tx.send((server, addr));
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut found = None;
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            match rx.recv_timeout(left) {
+                Ok((server, Some(addr))) if server == id => {
+                    found = Some(addr);
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let addr = found.expect("the browser found it");
+        assert!(addr.ends_with(":47999") && hal_remote_proto::lan_addr_ok(&addr), "{addr}");
+        drop(ad);
+        drop(browser);
+    }
+
+    #[test]
+    fn tailscale_addresses_are_told_apart() {
+        assert!(tailscale_addr("utun4", &"100.101.1.2".parse().unwrap()));
+        assert!(tailscale_addr("utun4", &"fd7a:115c:a1e0::9".parse().unwrap()));
+        assert!(!tailscale_addr("en0", &"100.101.1.2".parse().unwrap()));
+        assert!(!tailscale_addr("utun4", &"100.128.0.1".parse().unwrap()));
+        assert!(!tailscale_addr("utun4", &"10.0.0.1".parse().unwrap()));
     }
 
     #[test]

@@ -1863,27 +1863,35 @@ fn write_loop<S: Socket>(
     ws.get_ref().hang_up();
 }
 
+static HOST_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// [`host_name`] if it was looked up already (it runs a process the first
+/// time).
+pub(super) fn host_name_if_known() -> Option<String> {
+    HOST_NAME.get().cloned()
+}
+
 /// The Mac's name as the user knows it ("Ada's MacBook Pro"), else its
 /// host name.
 pub(super) fn host_name() -> String {
-    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    NAME.get_or_init(|| {
-        std::process::Command::new("/usr/sbin/scutil")
-            .args(["--get", "ComputerName"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-            .filter(|name| !name.is_empty())
-            .or_else(|| {
-                std::process::Command::new("/bin/hostname")
-                    .output()
-                    .ok()
-                    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-            })
-            .unwrap_or_else(|| "Mac".to_owned())
-    })
-    .clone()
+    HOST_NAME
+        .get_or_init(|| {
+            std::process::Command::new("/usr/sbin/scutil")
+                .args(["--get", "ComputerName"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                .filter(|name| !name.is_empty())
+                .or_else(|| {
+                    std::process::Command::new("/bin/hostname")
+                        .output()
+                        .ok()
+                        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+                })
+                .unwrap_or_else(|| "Mac".to_owned())
+        })
+        .clone()
 }
 
 #[cfg(test)]

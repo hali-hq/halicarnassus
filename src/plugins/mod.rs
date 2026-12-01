@@ -311,6 +311,7 @@ pub fn init(cx: &mut App) {
     skill::write(cx);
     cli::start(cx);
     crate::remote::init(cx);
+    crate::computers::init(cx);
     manager::start(cx);
 }
 

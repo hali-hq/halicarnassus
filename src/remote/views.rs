@@ -1535,7 +1535,8 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::SubscribeView(..)
         | Effect::Changed(_)
         | Effect::LogToDiskChanged
-        | Effect::Remote(_) => Keep,
+        | Effect::Remote(_)
+        | Effect::Computers(_) => Keep,
     }
 }
 

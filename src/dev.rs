@@ -78,6 +78,13 @@
 //!   (`set-modifier-hint`), so a test instance in the background shows it; hold
 //!   modifiers with `hal modifiers cmd-shift`
 //! - `HAL_GRANT_ALL=1`                 allow every capability a plugin asks for ("process", "read-files", "threads"…)
+//! - `HAL_DEV_COMPUTERS=1`            let `hal computers` pair, confirm, rename and forget computers
+//!   (Settings → Computers' actions), so two test instances pair without the UI:
+//!   `hal computers add <file>` reads the pairing link from a file, so it's never in a command
+//!   or its output; `hal computers` then shows the digits to compare (`src/computers/`)
+//! - `HAL_SECRETS_FILE=1`             keep paired computers' keys in `<data>/remote/computer-keys.json`
+//!   (0600), as off the Mac, instead of the login Keychain: a test instance's debug build would
+//!   otherwise leave items there that a rebuild must ask the user to unlock
 //!   without the approval card, and lets built-ins drive threads for `hal` input too, so
 //!   tests can send messages through the composer (see src/processes/grants.rs)
 //! - `HAL_REMOTE_TCP=47490`            remote access (`remote`) listens on 127.0.0.1 at that

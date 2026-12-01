@@ -170,6 +170,11 @@ pub struct Settings {
     /// Its port. `None`: 47442.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_lan_port: Option<u16>,
+    /// Other computers this one connects to as a client (Settings →
+    /// Computers; `src/computers/`). Their keys are in the Keychain, never
+    /// here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub computers: Vec<crate::computers::Saved>,
 }
 
 /// The app's icons: the same rendered temple in several settings and styles.
@@ -275,6 +280,7 @@ impl Default for Settings {
             remote_tcp_port: None,
             remote_lan: false,
             remote_lan_port: None,
+            computers: Vec::new(),
         }
     }
 }

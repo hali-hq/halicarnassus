@@ -85,9 +85,21 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
 # sync WebSocket server (already in Cargo.lock), the pairing QR code, and
 # random codes and tokens.
 hal-remote-proto = { path = "crates/remote-proto" }
+hal-remote-client = { path = "crates/remote-client" }
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 qrcodegen = "1.8"
 getrandom = "0.3"
+
+# mDNS advertising for a Linux server (`src/remote/lan.rs`), which has no
+# Bonjour daemon to ask. Pure Rust with no async runtime: its own thread on
+# mio, whose deps (mio, socket2) the tree has already. (`zeroconf` wraps
+# Avahi's C library, which a headless box may lack; `libmdns` pulls tokio.)
+[target.'cfg(target_os = "linux")'.dependencies]
+mdns-sd = { version = "0.22", default-features = false }
+
+[dev-dependencies]
+# A test advertises with it on the Mac and browses with Bonjour.
+mdns-sd = { version = "0.22", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The Dock icon when running as a bare binary (e.g. `cargo run`), and frosted
@@ -106,6 +118,9 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = ["
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "objc2-core-graphics"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKNavigationDelegate", "WKNavigation", "WKNavigationAction", "WKUIDelegate", "WKWebsiteDataStore", "WKSnapshotConfiguration", "WKFrameInfo", "WKWindowFeatures", "WKPreferences", "WKFindConfiguration", "WKFindResult", "WKOpenPanelParameters", "WKSecurityOrigin", "WKDownload", "WKDownloadDelegate", "WKNavigationResponse", "objc2-app-kit", "objc2-core-foundation", "block2"] }
 block2 = "0.6"
+# The Keychain (`src/computers/secrets.rs`): already in the tree through gpui.
+objc2-security = { version = "0.3", default-features = false, features = ["std", "SecItem", "SecBase"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFData", "CFDictionary", "CFString", "CFNumber", "CFBase"] }
 raw-window-handle = "0.6"
 # Splitting the app's memory up by VM region for the task manager (`src/usage.rs`).
 mach2 = "0.7"

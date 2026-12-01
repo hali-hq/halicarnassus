@@ -11,6 +11,7 @@ mod app_state;
 mod attachments;
 mod background;
 mod claude;
+mod computers;
 mod data_folder;
 mod dev;
 // Watches AppKit's display link; other platforms have no such stall.
