@@ -153,9 +153,9 @@ The user usually has several threads working on this repo at once.
   - Commit the issues first. A worktree only sees committed `.tasks/` files.
   - Have every worker's branch reviewed by an agent that didn't write it, as "Coordinating
     workers and reviewers" below describes, and merge only once the review signs off.
-  - Workers report by `hal thread send <coordinator> --queue`. That fails while the coordinator
-    waits on a question to the user, so ask questions between reports, and check a quiet
-    worker's thread file before assuming it's still busy.
+  - Workers report by `hal thread send <coordinator> --queue`. While the coordinator waits on
+    a question to the user, the report stays queued until that turn ends (a plain send is
+    refused then). Check a quiet worker's thread file before assuming it's still busy.
   - Coordinator to worker: anything that changes what the worker is doing goes as a plain
     `hal thread send`, which steers its current turn. Use `--queue` only for FYIs: a queued
     message can't be taken back, so it arrives even after plans change.

@@ -4887,6 +4887,112 @@ mod tests {
         });
     }
 
+    /// A question the user hasn't answered, as a turn waiting on it shows.
+    fn pending_question(id: &str) -> ItemKind {
+        ItemKind::Tool(Box::new(ToolCall {
+            id: id.into(),
+            name: "AskUserQuestion".into(),
+            partial_input: String::new(),
+            input: Value::Null,
+            output: None,
+            permission: Some(PermissionState::Pending(
+                serde_json::from_value(serde_json::json!({
+                    "request_id": id,
+                    "tool_name": "AskUserQuestion",
+                    "input": {},
+                }))
+                .unwrap(),
+            )),
+            subagent: Vec::new(),
+            answers: None,
+            expanded: false,
+        }))
+    }
+
+    fn users(t: &Thread) -> Vec<&str> {
+        t.items
+            .iter()
+            .filter_map(|i| match &i.kind {
+                ItemKind::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `hal thread send --queue` to a thread waiting on the user: the message
+    /// waits in the outbox through the prompt, and goes out once the user has
+    /// answered and the turn has ended.
+    #[test]
+    fn a_message_queued_while_a_prompt_waits_goes_after_the_turn() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                // A provider no registry has: the drained message is
+                // dispatched, but no process starts.
+                Thread::with_provider(
+                    "/repo".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some("org.test".into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.set_running(true, cx);
+                let ask = t.push(pending_question("q1"));
+                assert!(t.has_pending_permission());
+
+                let sender = Some(Sender::Thread { id: "w1".into(), title: None });
+                t.queue_from("Report: done".into(), Vec::new(), sender, cx);
+                assert_eq!(t.outbox.len(), 1);
+                assert_eq!(t.outbox[0].state, OutgoingState::Queued);
+                assert!(users(t).is_empty());
+
+                // Answering doesn't end the turn: it still waits.
+                t.answer_permission(ask, true, false, cx);
+                assert!(!t.has_pending_permission());
+                assert_eq!(t.outbox.len(), 1);
+
+                let done = TurnResult { subtype: "success".into(), ..Default::default() };
+                t.handle_event(0, AgentEvent::Result(done), cx);
+                assert!(t.outbox.is_empty());
+                assert_eq!(users(t), ["Report: done"]);
+                let sent = t.items.iter().rev().find(|i| matches!(i.kind, ItemKind::User { .. }));
+                assert!(matches!(
+                    &sent.unwrap().kind,
+                    ItemKind::User { sender: Some(Sender::Thread { id, .. }), .. } if id == "w1"
+                ));
+            });
+        });
+    }
+
+    /// A turn stopped while its prompt waits keeps what was queued, as any
+    /// stopped turn does: the user sends it on, or takes it back.
+    #[test]
+    fn a_message_queued_while_a_prompt_waits_stays_if_the_turn_is_stopped() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                t.set_running(true, cx);
+                t.push(pending_question("q1"));
+                t.queue_from("Later".into(), Vec::new(), None, cx);
+                t.interrupt(cx);
+                assert!(!t.has_pending_permission());
+                let stopped = TurnResult {
+                    subtype: "error_during_execution".into(),
+                    is_error: true,
+                    ..Default::default()
+                };
+                t.handle_event(0, AgentEvent::Result(stopped), cx);
+                assert!(!t.is_running());
+                assert_eq!(t.outbox.len(), 1);
+                assert_eq!(t.outbox[0].state, OutgoingState::Queued);
+                assert!(users(t).is_empty());
+            });
+        });
+    }
+
     /// A process that ends between a turn's usage and its result: the next
     /// turn doesn't get it.
     #[test]

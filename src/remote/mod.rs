@@ -2787,7 +2787,11 @@ async fn answer(
             let entity = loaded(&thread, cx).await?;
             cx.update(|cx| {
                 allowed(conn, &device, cx)?;
-                if entity.read(cx).has_pending_permission() {
+                // Queued, it waits for the turn that asked to end, like any
+                // other. An idle thread's prompt (a background agent's) has
+                // no turn to wait for.
+                let t = entity.read(cx);
+                if t.has_pending_permission() && !(queue && t.is_running()) {
                     return Err("The thread is waiting for an answer to its question first.".into());
                 }
                 if text.trim().is_empty() && images.is_empty() {
