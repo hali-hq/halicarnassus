@@ -1,5 +1,6 @@
 package com.halicarnassus.android.ui
 
+import com.halicarnassus.core.ThreadInfo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -107,5 +108,35 @@ class ProjectTabPrefsTest {
         assertEquals(ThreadSort.RECENT, ThreadSort.of("bogus"))
         assertEquals(ThreadSort.RECENT, ThreadSort.of(null))
         assertEquals(ThreadSort.NEEDS_INPUT, ThreadSort.of("needs-input"))
+    }
+
+    @Test
+    fun foldedThreadsPersistPerMacAndAreCleanedUpWhenUnpaired() {
+        fun t(id: String, parent: String? = null) = ThreadInfo(
+            id = id, title = id, project = "/p", cwd = "/p", branch = null, running = false,
+            needsInput = false, pendingQuestion = false, bgAgents = 0, bgCommands = 0,
+            unseen = false, background = false, updatedAt = 0, parent = parent, model = null,
+            modelId = null, modelName = null, effort = null, effortLevels = emptyList(),
+            mode = null, context = null, outbox = emptyList(),
+        )
+        val threads = listOf(t("a"), t("a1", parent = "a"), t("b")).associateBy { it.id }
+        val backing = mutableMapOf<String, String>()
+        val first = prefs(backing)
+        first.setThreadFolded("mac-1", "a", fold = true, threads = threads)
+        first.setThreadFolded("mac-2", "b", fold = true, threads = threads)
+
+        val again = prefs(backing)
+        assertEquals(setOf("a"), again.foldedThreads(again.values.value, "mac-1"))
+        assertEquals(setOf("b"), again.foldedThreads(again.values.value, "mac-2"))
+
+        // Unfolding a1 also unfolds its ancestor a, and removes the empty key.
+        again.setThreadFolded("mac-1", "a1", fold = false, threads = threads)
+        assertEquals(emptySet<String>(), again.foldedThreads(again.values.value, "mac-1"))
+        assertFalse(backing.keys.any { "mac-1" in it })
+
+        // Unpairing mac-2 drops its folded threads too.
+        again.retainHosts(setOf("mac-1"))
+        assertEquals(emptySet<String>(), again.foldedThreads(again.values.value, "mac-2"))
+        assertTrue(backing.isEmpty())
     }
 }

@@ -42,6 +42,7 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Menu
@@ -92,6 +93,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -201,6 +203,7 @@ fun ProjectHubScreen(
         onTabPicked(tab)
     }
     val sort = tabPrefs.sort(prefValues)
+    val foldedThreads = remember(prefValues, machine.hostId) { tabPrefs.foldedThreads(prefValues, machine.hostId) }
 
     var showMore by rememberSaveable { mutableStateOf(false) }
     var showCustomize by rememberSaveable { mutableStateOf(false) }
@@ -295,6 +298,10 @@ fun ProjectHubScreen(
                                 project = projectInfo,
                                 threads = threads,
                                 sort = sort,
+                                foldedThreads = foldedThreads,
+                                onToggleFold = { id, fold ->
+                                    tabPrefs.setThreadFolded(machine.hostId, id, fold, threads)
+                                },
                                 listState = listState,
                                 bottomRoom = if (barVisible) ThreadsBottomRoomWithBar else ThreadsBottomRoom,
                                 onOpenSort = {
@@ -555,6 +562,8 @@ private fun ThreadsTab(
     project: ProjectInfo,
     threads: Map<String, ThreadInfo>,
     sort: ThreadSort,
+    foldedThreads: Set<String>,
+    onToggleFold: (String, Boolean) -> Unit,
     listState: LazyListState,
     bottomRoom: Dp,
     onOpenSort: () -> Unit,
@@ -573,8 +582,8 @@ private fun ThreadsTab(
     val activeCount = remember(all) { all.count { isActiveThread(it.thread) } }
     // Nothing left to filter to: show everything again.
     LaunchedEffect(all, activeCount) { if (all.isNotEmpty() && activeCount == 0) activeOnly = false }
-    val rows = remember(project, threads, query, sort, activeOnly) {
-        hubThreadRows(project, threads, query, sort, activeOnly)
+    val rows = remember(project, threads, query, sort, activeOnly, foldedThreads, activeThreadId) {
+        hubThreadRows(project, threads, query, sort, activeOnly, foldedThreads, activeThreadId)
     }
     val drafts = remember(newThreadDrafts, query, activeOnly) { hubDraftRows(newThreadDrafts, query, activeOnly) }
     // Under the navigation bar, or the keyboard while searching, whichever is taller.
@@ -631,6 +640,7 @@ private fun ThreadsTab(
                 row = row,
                 draft = threadDrafts[row.thread.id],
                 selected = row.thread.id == activeThreadId,
+                onToggleFold = { onToggleFold(row.thread.id, !row.isFolded) },
             ) { onOpenThread(row.thread.id) }
             HorizontalDivider(color = colors.border)
         }
@@ -753,7 +763,13 @@ private fun HubChip(
  * background chips plus the turn-state icon at the bottom right when active.
  */
 @Composable
-private fun HubThreadRow(row: ThreadRow, draft: String?, selected: Boolean = false, onClick: () -> Unit) {
+private fun HubThreadRow(
+    row: ThreadRow,
+    draft: String?,
+    selected: Boolean = false,
+    onToggleFold: () -> Unit = {},
+    onClick: () -> Unit,
+) {
     val colors = HalTheme.colors
     val view = LocalView.current
     val thread = row.thread
@@ -808,10 +824,11 @@ private fun HubThreadRow(row: ThreadRow, draft: String?, selected: Boolean = fal
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 DraftLine(draft, Modifier.weight(1f))
+                if (row.subthreads > 0) SubthreadFoldButton(row, onToggleFold)
                 if (hasBg) BackgroundStatusChips(thread)
                 if (hasStatus) ThreadStatusIcon(thread, size = 16.dp)
             }
-        } else if (hasMeta || hasStatus || hasBg) {
+        } else if (hasMeta || hasStatus || hasBg || row.subthreads > 0) {
             Row(
                 Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -820,9 +837,57 @@ private fun HubThreadRow(row: ThreadRow, draft: String?, selected: Boolean = fal
                 Box(Modifier.weight(1f)) {
                     if (hasMeta) HubThreadMeta(thread)
                 }
+                if (row.subthreads > 0) SubthreadFoldButton(row, onToggleFold)
                 if (hasBg) BackgroundStatusChips(thread)
                 if (hasStatus) ThreadStatusIcon(thread, size = 16.dp)
             }
+        }
+    }
+}
+
+/** Pill toggle on a parent thread row: collapses its subthreads, or shows how many are hidden. */
+@Composable
+private fun SubthreadFoldButton(
+    row: ThreadRow,
+    onToggleFold: () -> Unit,
+) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    val folded = row.isFolded
+    val cd = if (folded) {
+        pluralStringResource(R.plurals.hub_expand_subthreads, row.hidden, row.hidden)
+    } else {
+        stringResource(R.string.hub_collapse_subthreads)
+    }
+    Row(
+        Modifier
+            .clip(HalTheme.shapes.pill)
+            .background(colors.surfaceRaised)
+            .border(1.dp, colors.border, HalTheme.shapes.pill)
+            .clickable(role = Role.Button, onClickLabel = cd) {
+                HalHaptics.click(view)
+                onToggleFold()
+            }
+            .semantics { contentDescription = cd }
+            .heightIn(min = 28.dp)
+            .widthIn(min = 34.dp)
+            .padding(horizontal = 8.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally),
+    ) {
+        Icon(
+            if (folded) Icons.AutoMirrored.Outlined.KeyboardArrowRight else Icons.Outlined.KeyboardArrowDown,
+            contentDescription = null,
+            tint = colors.textMuted,
+            modifier = Modifier.size(16.dp),
+        )
+        if (folded) {
+            Text(
+                row.hidden.toString(),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.textMuted,
+                maxLines = 1,
+            )
         }
     }
 }

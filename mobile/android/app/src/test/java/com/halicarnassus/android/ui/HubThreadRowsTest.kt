@@ -99,6 +99,122 @@ class HubThreadRowsTest {
         // While an active turn runs, background chips are suppressed.
         assertFalse(hasBackgroundWork(idle.copy(running = true, bgCommands = 1, bgAgents = 1)))
     }
+
+    @Test
+    fun foldedThreadsHideTheirSubthreadsButBusyAndActiveOnes() {
+        val treeThreads = listOf(
+            thread("a", "Parent A", 80),
+            thread("a1", "Child A1", 70, parent = "a"),
+            thread("a2", "Child A2", 60, parent = "a"),
+            thread("a21", "Grandchild A21", 50, parent = "a2"),
+            thread("a22", "Grandchild A22", 40, parent = "a2"),
+            thread("b", "Parent B", 30),
+            thread("b1", "Child B1", 20, parent = "b"),
+        ).associateBy { it.id }
+        val proj = project("/p", "a", "b")
+        fun summary(rows: List<ThreadRow>) = rows.map { Triple(it.thread.id, it.subthreads, it.hidden) }
+
+        // Nothing folded: every row appears, each knowing how many subthreads sit under it.
+        val expanded = hubThreadRows(proj, treeThreads, "", ThreadSort.RECENT, activeOnly = false)
+        assertEquals(Triple("a", 4, 0), summary(expanded)[0])
+        assertEquals(Triple("a2", 2, 0), summary(expanded)[2])
+        assertFalse(expanded[0].isFolded)
+
+        // Folded: whole subtrees hide and are counted.
+        val foldedBoth = hubThreadRows(
+            proj,
+            treeThreads,
+            "",
+            ThreadSort.RECENT,
+            activeOnly = false,
+            folded = setOf("a", "b"),
+        )
+        assertEquals(listOf(Triple("a", 4, 4), Triple("b", 1, 1)), summary(foldedBoth))
+        assertTrue(foldedBoth[0].isFolded)
+
+        // Folded further down: only that thread reports hidden subthreads, not its parent.
+        val foldedNested = hubThreadRows(
+            proj,
+            treeThreads,
+            "",
+            ThreadSort.RECENT,
+            activeOnly = false,
+            folded = setOf("a2"),
+        )
+        assertEquals(Triple("a", 4, 0), summary(foldedNested)[0])
+        assertEquals(Triple("a2", 2, 2), summary(foldedNested)[2])
+
+        // A running, waiting, or currently open grandchild stays visible along with its parent,
+        // and each ancestor counts what the fold above it hid under it.
+        val withRunning = treeThreads + ("a21" to treeThreads.getValue("a21").copy(running = true))
+        val keptRunning = hubThreadRows(
+            proj,
+            withRunning,
+            "",
+            ThreadSort.RECENT,
+            activeOnly = false,
+            folded = setOf("a"),
+        )
+        assertEquals(
+            listOf(
+                Triple("a", 4, 2),
+                Triple("a2", 2, 1),
+                Triple("a21", 0, 0),
+                Triple("b", 1, 0),
+                Triple("b1", 0, 0),
+            ),
+            summary(keptRunning),
+        )
+
+        val keptActive = hubThreadRows(
+            proj,
+            treeThreads,
+            "",
+            ThreadSort.RECENT,
+            activeOnly = false,
+            folded = setOf("a"),
+            activeThreadId = "a21",
+        )
+        assertEquals(summary(keptRunning), summary(keptActive))
+
+        // Search, activeOnly, and other sorts ignore folds and flatten.
+        val searched = hubThreadRows(
+            proj,
+            treeThreads,
+            "Grandchild",
+            ThreadSort.RECENT,
+            activeOnly = false,
+            folded = setOf("a"),
+        )
+        assertEquals(listOf(Triple("a21", 0, 0), Triple("a22", 0, 0)), summary(searched))
+    }
+
+    @Test
+    fun unfoldingAThreadAlsoUnfoldsItsAncestorsAndPrunesGoneThreads() {
+        val treeThreads = listOf(
+            thread("a", "Parent A", 80),
+            thread("a2", "Child A2", 60, parent = "a"),
+            thread("a21", "Grandchild A21", 50, parent = "a2"),
+            thread("b", "Parent B", 30),
+        ).associateBy { it.id }
+
+        val afterFold = updateFoldedThreads(setOf("stale"), "a", fold = true, threads = treeThreads)
+        assertEquals(setOf("a"), afterFold)
+
+        val withBoth = updateFoldedThreads(afterFold, "b", fold = true, threads = treeThreads)
+        assertEquals(setOf("a", "b"), withBoth)
+
+        // Unfolding a2 also clears its folded ancestor a, leaving b alone.
+        val afterUnfold = updateFoldedThreads(withBoth, "a2", fold = false, threads = treeThreads)
+        assertEquals(setOf("b"), afterUnfold)
+
+        // A parent cycle doesn't loop.
+        val cyclic = listOf(
+            thread("x", "X", 10, parent = "y"),
+            thread("y", "Y", 10, parent = "x"),
+        ).associateBy { it.id }
+        assertEquals(emptySet<String>(), updateFoldedThreads(setOf("x", "y"), "x", fold = false, threads = cyclic))
+    }
 }
 
 class ResolveProjectForThreadTest {

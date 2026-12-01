@@ -347,6 +347,11 @@
     <string name="hub_active_filter">Active (%1$d)</string>
     <string name="hub_waiting">Waiting for you</string>
     <string name="hub_running">Running</string>
+    <string name="hub_collapse_subthreads">Collapse subthreads</string>
+    <plurals name="hub_expand_subthreads">
+        <item quantity="one">Expand %d hidden subthread</item>
+        <item quantity="other">Expand %d hidden subthreads</item>
+    </plurals>
     <string name="hub_new_thread">New thread</string>
     <string name="action_back_to_project">Back to project</string>
     <string name="action_back_to_thread">Back to conversation</string>

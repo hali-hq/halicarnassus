@@ -2,6 +2,7 @@ package com.halicarnassus.android.ui
 
 import android.content.Context
 import androidx.core.content.edit
+import com.halicarnassus.core.ThreadInfo
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -88,6 +89,22 @@ class ProjectTabPrefs(
 
     fun setLastProject(hostId: String, project: String?) = put(lastKey(hostId), project)
 
+    /** Thread ids whose subthreads are folded away on [hostId]. */
+    fun foldedThreads(values: Map<String, String>, hostId: String): Set<String> =
+        values[foldedKey(hostId)]?.split('\n')?.filterTo(LinkedHashSet()) { it.isNotEmpty() }.orEmpty()
+
+    /** Fold or unfold [threadId]'s subthreads on [hostId], pruning ids not in [threads]. */
+    fun setThreadFolded(
+        hostId: String,
+        threadId: String,
+        fold: Boolean,
+        threads: Map<String, ThreadInfo>,
+    ) {
+        val current = foldedThreads(_values.value, hostId)
+        val next = updateFoldedThreads(current, threadId, fold, threads)
+        put(foldedKey(hostId), next.takeIf { it.isNotEmpty() }?.joinToString("\n"))
+    }
+
     /** Forget what's saved for Macs that are no longer paired. */
     fun retainHosts(hostIds: Set<String>) {
         _values.value.keys
@@ -107,14 +124,17 @@ class ProjectTabPrefs(
         private const val KEY_SORT = "thread_sort"
         private const val ORDER = "order:"
         private const val LAST = "last:"
+        private const val FOLDED = "folded:"
 
         private fun orderKey(hostId: String, project: String) = "$ORDER$hostId:$project"
         private fun lastKey(hostId: String) = "$LAST$hostId"
+        private fun foldedKey(hostId: String) = "$FOLDED$hostId"
 
         /** The Mac a per-Mac key belongs to; `null` for an app-wide one. */
         private fun hostOf(key: String): String? = when {
             key.startsWith(ORDER) -> key.removePrefix(ORDER).substringBefore(':')
             key.startsWith(LAST) -> key.removePrefix(LAST)
+            key.startsWith(FOLDED) -> key.removePrefix(FOLDED)
             else -> null
         }
 

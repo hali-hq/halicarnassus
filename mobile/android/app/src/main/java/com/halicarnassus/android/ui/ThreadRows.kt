@@ -6,8 +6,20 @@ import com.halicarnassus.core.ThreadInfo
 /**
  * A project's threads ordered by recent activity (including subthread
  * activity), each child indented under its parent.
+ *
+ * [subthreads] is how many threads sit under this row in the tree; [hidden] is
+ * how many of those are currently folded away (by this row's own fold or an
+ * ancestor's).
  */
-data class ThreadRow(val thread: ThreadInfo, val depth: Int)
+data class ThreadRow(
+    val thread: ThreadInfo,
+    val depth: Int,
+    val subthreads: Int = 0,
+    val hidden: Int = 0,
+) {
+    /** Some of this row's subthreads are folded away. */
+    val isFolded: Boolean get() = hidden > 0
+}
 
 fun threadRows(project: ProjectInfo, all: Map<String, ThreadInfo>): List<ThreadRow> {
     // Only what the Mac lists now (and their children): a summary left over
@@ -61,8 +73,92 @@ fun threadMatches(thread: ThreadInfo, query: String): Boolean {
 }
 
 /**
+ * [rows] (from [threadRows]) without what's nested under the [folded] threads,
+ * except for threads where [keep] holds and the ancestors they're under.
+ *
+ * Each returned row records how many [ThreadRow.subthreads] sit under it and
+ * how many of them are [ThreadRow.hidden] by its own fold or one above it.
+ */
+fun foldThreadRows(
+    rows: List<ThreadRow>,
+    folded: Set<String>,
+    keep: (ThreadInfo) -> Boolean,
+): List<ThreadRow> {
+    val n = rows.size
+    if (n == 0) return emptyList()
+    // Where each row's subtree ends: at the next row no deeper than it.
+    val ends = IntArray(n) { n }
+    val open = ArrayList<Int>(n)
+    for (i in 0 until n) {
+        val depth = rows[i].depth
+        while (open.isNotEmpty() && rows[open.last()].depth >= depth) {
+            ends[open.removeAt(open.lastIndex)] = i
+        }
+        open.add(i)
+    }
+    // Prefix sum of kept rows: a subtree contains one when the count grows across it.
+    val kept = IntArray(n + 1)
+    for (i in 0 until n) {
+        kept[i + 1] = kept[i] + if (keep(rows[i].thread)) 1 else 0
+    }
+    val show = BooleanArray(n) { true }
+    // The fold that hid each row: always an ancestor of it.
+    val hiddenBy = IntArray(n) { Int.MAX_VALUE }
+    for (i in 0 until n) {
+        if (show[i] && rows[i].thread.id in folded) {
+            for (k in i + 1 until ends[i]) {
+                val shown = kept[ends[k]] > kept[k]
+                if (!shown && show[k]) {
+                    hiddenBy[k] = i
+                }
+                show[k] = shown
+            }
+        }
+    }
+    val out = ArrayList<ThreadRow>(n)
+    for (i in 0 until n) {
+        if (!show[i]) continue
+        val subthreads = ends[i] - i - 1
+        var hidden = 0
+        for (k in i + 1 until ends[i]) {
+            if (!show[k] && hiddenBy[k] <= i) hidden++
+        }
+        out.add(rows[i].copy(subthreads = subthreads, hidden = hidden))
+    }
+    return out
+}
+
+/**
+ * Fold [id]'s subthreads away, or bring them back: unfolding it also unfolds
+ * any ancestors it's under, since their folds hide its subthreads as well.
+ * Drops ids that are no longer in [threads].
+ */
+fun updateFoldedThreads(
+    folded: Set<String>,
+    id: String,
+    fold: Boolean,
+    threads: Map<String, ThreadInfo>,
+): Set<String> {
+    val next = folded.toMutableSet()
+    if (fold) {
+        next.add(id)
+    } else {
+        var at: String? = id
+        // Guard against parent cycles.
+        repeat(threads.size + 1) {
+            val cur = at ?: return@repeat
+            next.remove(cur)
+            at = threads[cur]?.parent
+        }
+    }
+    next.retainAll(threads.keys)
+    return next
+}
+
+/**
  * The Project Hub's thread list: the Mac's order with children indented
- * under parents when nothing narrows or reorders it, else a flat list of the
+ * under parents (and [folded] subtrees collapsed, keeping active/busy threads
+ * visible) when nothing narrows or reorders it, else a flat list of the
  * threads matching [query] (and only active ones with [activeOnly]) in
  * [sort]'s order.
  */
@@ -72,9 +168,15 @@ fun hubThreadRows(
     query: String,
     sort: ThreadSort,
     activeOnly: Boolean,
+    folded: Set<String> = emptySet(),
+    activeThreadId: String? = null,
 ): List<ThreadRow> {
     val tree = threadRows(project, all)
-    if (query.isBlank() && !activeOnly && sort == ThreadSort.RECENT) return tree
+    if (query.isBlank() && !activeOnly && sort == ThreadSort.RECENT) {
+        return foldThreadRows(tree, folded) { t ->
+            t.id == activeThreadId || t.needsInput || t.running
+        }
+    }
     val flat = tree.map { it.thread }
         .filter { threadMatches(it, query) && (!activeOnly || isActiveThread(it)) }
     val recent = compareByDescending<ThreadInfo> { it.updatedAt }
