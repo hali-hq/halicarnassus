@@ -23,6 +23,9 @@ pub(super) struct Granted {
     /// [`proto::Request::OpenThread`] doesn't mark seen;
     /// [`proto::Request::MarkSeen`] does.
     pub seen_apart: bool,
+    /// Every [`proto::Event::Notify`], whether or not this Mac's user is at
+    /// it ([`Feature::AllAlerts`]): the client has its own audience policy.
+    pub all_alerts: bool,
 }
 
 impl Granted {
@@ -31,6 +34,7 @@ impl Granted {
             rich: features.contains(&Feature::RichItems),
             detail: features.contains(&Feature::ItemDetail),
             seen_apart: features.contains(&Feature::SeenApart),
+            all_alerts: features.contains(&Feature::AllAlerts),
         }
     }
 

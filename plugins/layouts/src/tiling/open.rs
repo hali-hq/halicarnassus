@@ -143,7 +143,25 @@ impl Tiling {
     pub fn fix_threads(&mut self) -> bool {
         let threads = host::threads();
         let active = host::active_thread();
-        self.repair_threads(threads, active, host::thread_presence)
+        // A new remote thread's draft that started its thread: show that.
+        let started = self.move_started_drafts(hal_sdk::remote::draft_thread);
+        self.repair_threads(threads, active, host::thread_presence) || started
+    }
+
+    /// Panes and tabs showing a new remote thread's draft whose first
+    /// message started its thread (`started`) show that thread instead.
+    pub(super) fn move_started_drafts(&mut self, started: impl Fn(&str) -> Option<String>) -> bool {
+        let moved = |show: &str| {
+            let draft = show.strip_prefix("thread:")?;
+            Some(format!("thread:{}", started(draft)?))
+        };
+        let mut changed = false;
+        for id in self.pane_ids() {
+            if let Some(p) = self.root.pane_mut(id) {
+                changed |= p.move_references(moved);
+            }
+        }
+        changed
     }
 
     /// [`Tiling::fix_threads`] with what the host says: this computer's

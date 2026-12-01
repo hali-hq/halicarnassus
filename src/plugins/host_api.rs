@@ -754,7 +754,21 @@ impl Host for HostState {
         self.effects.push(Effect::QueueMessage { thread, text, attachments, envelope });
     }
     fn unqueue_message(&mut self, thread: String, id: u64) -> Option<(String, Vec<t::Attachment>)> {
+        // It takes a message out of a thread's outbox, as sending puts one in.
+        self.drive_threads("send messages to threads").ok()?;
         let cx = self.app();
+        if let Some(remote) = ids::remote(&thread) {
+            // The text, to edit; its pictures stay on that computer.
+            let text = crate::computers::mirror(cx)?
+                .summary(remote)?
+                .outbox
+                .iter()
+                .find(|o| o.id == id && o.state == hal_remote_proto::OutgoingState::Queued)?
+                .text
+                .clone();
+            self.effects.push(Effect::Unqueue(thread, id));
+            return Some((text, Vec::new()));
+        }
         let entity = app_state::get(cx).read(cx).thread(&thread, cx)?;
         let outgoing = entity
             .read(cx)
@@ -2160,6 +2174,38 @@ impl Host for HostState {
         if ids::is_remote(&thread) {
             self.effects.push(Effect::LoadEarlier(thread));
         }
+    }
+
+    fn remote_sends(&mut self, thread: String) -> Vec<h::RemoteSend> {
+        self.reads("remote-sends", &[Topic::Threads], Read::Thread(&thread));
+        crate::computers::actions::sends_of(&thread, self.app())
+    }
+
+    fn remote_send_act(&mut self, id: String, action: h::RemoteSendAction) -> Result<(), String> {
+        self.drive_threads("send messages to threads")?;
+        crate::computers::actions::check_send(&id, action, self.app())?;
+        self.effects.push(Effect::RemoteSend(id, action));
+        Ok(())
+    }
+
+    fn remote_draft(&mut self, id: String) -> Option<h::RemoteNewThread> {
+        self.reads("remote-draft", &[Topic::Threads], Read::Thread(&id));
+        crate::computers::actions::draft(&id, self.app())
+    }
+
+    fn remote_models(&mut self, thread: String) -> Option<Vec<h::RemoteModel>> {
+        self.reads("remote-models", &[Topic::Models], Read::List);
+        crate::computers::actions::models(&thread, self.app())
+    }
+
+    fn remote_item_detail(&mut self, thread: String, item: u64) -> Option<h::RemoteDetail> {
+        self.reads("remote-item-detail", &[Topic::ThreadItems], Read::Thread(&thread));
+        routing::item_detail(ids::remote(&thread)?, item, self.app())
+    }
+
+    fn remote_pinned(&mut self, project: String) -> Vec<String> {
+        self.reads("remote-pinned", &[Topic::Threads], Read::List);
+        crate::computers::actions::pinned(&project, self.app())
     }
 
     fn remote_computers(&mut self) -> Vec<h::RemoteComputer> {

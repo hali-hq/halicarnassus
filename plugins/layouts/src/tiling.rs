@@ -365,6 +365,23 @@ impl Pane {
         true
     }
 
+    /// Show what `moved` says each tab's reference (shown or not) moved to.
+    /// Returns whether any did.
+    fn move_references(&mut self, moved: impl Fn(&str) -> Option<String>) -> bool {
+        let mut changed = false;
+        if let Some(to) = moved(&self.show) {
+            self.show = to;
+            changed = true;
+        }
+        for tab in &mut self.tabs {
+            if let Some(to) = moved(&tab.show) {
+                tab.show = to;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Drop the tabs that aren't shown and whose reference `keep` turns down.
     /// Returns whether any went.
     fn retain_hidden_tabs(&mut self, keep: impl Fn(&str) -> bool) -> bool {

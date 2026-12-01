@@ -2488,9 +2488,14 @@ fn notify(event: &AppEvent, cx: &mut App) {
     };
     let Some(thread) = state.thread(thread_id, cx) else { return };
     let thread = thread.read(cx);
+    // The audience first: a client with its own policy (another computer,
+    // `AllAlerts`) hears of every one; phones only when this Mac's user
+    // isn't at it, or the turn came from a phone.
     let input_age = crate::plugins::screen::mac_input_age(cx);
     let from_phone = convert::last_turn_from_phone(thread);
-    if !should_notify_phone(input_age, from_phone) {
+    let phones = should_notify_phone(input_age, from_phone);
+    let conns = &cx.global::<Remote>().conns;
+    if !conns.values().any(|c| hears_alert(c.granted, phones)) {
         return;
     }
     let notification = match item {
@@ -2499,9 +2504,15 @@ fn notify(event: &AppEvent, cx: &mut App) {
     };
     let Some(notification) = notification else { return };
     let message = ServerMessage::Event(proto::Event::Notify(notification));
-    for conn in cx.global::<Remote>().conns.values() {
+    for conn in conns.values().filter(|c| hears_alert(c.granted, phones)) {
         conn.out.send(&message);
     }
+}
+
+/// Whether a connection granted `granted` gets an alert phones get only if
+/// `phones`: one with its own audience policy always does.
+fn hears_alert(granted: rich::Granted, phones: bool) -> bool {
+    granted.all_alerts || phones
 }
 
 // ---- Requests -------------------------------------------------------------------------------
@@ -2779,11 +2790,12 @@ async fn answer(
                 // Ready first, so a failure doesn't lose the uploads.
                 entity.update(cx, |t, _| t.prepare_history())?;
                 let attachments = take_uploads(&device, &images, cx)?;
+                let envelope = from_device(&device, granted(conn, cx).all_alerts);
                 entity.update(cx, |t, cx| {
                     if queue {
-                        t.queue_with(text, attachments, from_phone(&device), cx);
+                        t.queue_with(text, attachments, envelope, cx);
                     } else {
-                        t.send_with(text, attachments, from_phone(&device), cx);
+                        t.send_with(text, attachments, envelope, cx);
                     }
                     Ok(Response::Done)
                 })
@@ -3091,15 +3103,20 @@ fn allowed(conn: u64, device: &str, cx: &App) -> Result<(), String> {
 /// theirs, from the mobile app on that phone (the label in the transcript,
 /// the line the agent reads), and trusted, so a lone slash command runs as it
 /// would typed here.
-fn from_phone(device: &str) -> Envelope {
+/// What a message typed on paired device `device` comes with. `computer`:
+/// the device is another computer running Halicarnassus (its connection asked for
+/// [`proto::Feature::AllAlerts`], which only computers do), so the agent
+/// reads "Halicarnassus on …" rather than "the mobile app on …".
+fn from_device(device: &str, computer: bool) -> Envelope {
     let name = SHARED.devices.peek().as_ref().and_then(|d| d.name(device));
-    phone_envelope(device, name)
+    device_envelope(device, name, computer)
 }
 
-fn phone_envelope(device: &str, name: Option<String>) -> Envelope {
-    let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| "a phone".to_owned());
+fn device_envelope(device: &str, name: Option<String>, computer: bool) -> Envelope {
+    let fallback = if computer { "another computer" } else { "a phone" };
+    let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| fallback.to_owned());
     Envelope {
-        sender: Some(crate::thread::Sender::Mobile { device: device.to_owned(), name }),
+        sender: Some(crate::thread::Sender::Mobile { device: device.to_owned(), name, computer }),
         trusted: true,
         ..Envelope::default()
     }
@@ -3160,7 +3177,7 @@ fn take_uploads(
     let waiting = &mut cx.global_mut::<Remote>().uploads;
     let known = uploads.iter().all(|u| waiting.iter().any(|(id, d, _)| *id == u.0 && d == device));
     if !known {
-        return Err("An image didn't make it to the Mac: attach it again.".into());
+        return Err(proto::UPLOAD_LOST.into());
     }
     Ok(uploads
         .iter()
@@ -3287,7 +3304,7 @@ async fn new_thread(
             (None, None) => state.update(cx, |s, cx| s.start_thread_with(dir, None, setup, cx)),
         };
         if !prompt.trim().is_empty() || !attachments.is_empty() {
-            let envelope = from_phone(device);
+            let envelope = from_device(device, granted(conn, cx).all_alerts);
             thread.update(cx, |t, cx| t.send_with(prompt, attachments, envelope, cx));
         }
         Ok(Response::ThreadStarted { thread: thread.read(cx).id.clone() })
@@ -3546,14 +3563,24 @@ mod tests {
 
     #[test]
     fn messages_from_the_phone_say_so() {
-        let envelope = phone_envelope("d1", Some("Pixel 9".into()));
-        let Some(crate::thread::Sender::Mobile { device, name }) = &envelope.sender else {
+        let envelope = device_envelope("d1", Some("Pixel 9".into()), false);
+        let Some(crate::thread::Sender::Mobile { device, name, computer }) = &envelope.sender
+        else {
             panic!("from the phone");
         };
-        assert_eq!((device.as_str(), name.as_str()), ("d1", "Pixel 9"));
+        assert_eq!((device.as_str(), name.as_str(), *computer), ("d1", "Pixel 9", false));
         assert!(envelope.trusted && !envelope.quiet);
+        let header = envelope.sender.as_ref().unwrap().header();
+        assert!(header.contains("mobile app on “Pixel 9”"), "{header}");
+        // Another computer's app says so, not the phone's.
+        let other = device_envelope("d3", Some("Studio".into()), true);
+        let sender = other.sender.unwrap();
+        assert!(sender.header().contains("in Halicarnassus on “Studio”"), "{}", sender.header());
+        assert!(!sender.header().contains("mobile"));
+        assert_eq!(sender.name(), "Halicarnassus on “Studio”");
+        assert!(sender.is_user());
         // A phone forgotten meanwhile still reads as one.
-        let unnamed = phone_envelope("d2", None);
+        let unnamed = device_envelope("d2", None, false);
         assert!(matches!(
             unnamed.sender,
             Some(crate::thread::Sender::Mobile { ref name, .. }) if name == "a phone"
@@ -3867,6 +3894,18 @@ mod tests {
         assert!(should_notify_phone(None, false));
         // Turn sent from a phone: always notify, even with someone at the Mac.
         assert!(should_notify_phone(recent, true));
+    }
+
+    #[test]
+    fn a_client_with_its_own_audience_hears_alerts_phones_dont() {
+        let phone = rich::Granted::of(&[proto::Feature::RichItems]);
+        let computer = rich::Granted::of(&proto::Feature::ALL);
+        // Someone at this Mac, a turn not from a phone: the phone's held back,
+        // another computer decides for itself.
+        let phones = should_notify_phone(Some(Duration::from_secs(5)), false);
+        assert!(!hears_alert(phone, phones));
+        assert!(hears_alert(computer, phones));
+        assert!(hears_alert(phone, true) && hears_alert(computer, true));
     }
 
     #[test]

@@ -1537,7 +1537,8 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::LogToDiskChanged
         | Effect::Remote(_)
         | Effect::Computers(_)
-        | Effect::LoadEarlier(_) => Keep,
+        | Effect::LoadEarlier(_)
+        | Effect::RemoteSend(..) => Keep,
     }
 }
 

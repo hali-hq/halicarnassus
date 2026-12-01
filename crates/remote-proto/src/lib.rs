@@ -161,6 +161,11 @@
 //! - [`Feature::SeenApart`]: [`Request::OpenThread`] only subscribes; the
 //!   client says when the user looked with [`Request::MarkSeen`]. Without
 //!   it, opening a thread marks it seen, as it always has.
+//! - [`Feature::AllAlerts`]: [`Event::Notify`] for every finished turn and
+//!   pending prompt, the host's own user at it or not: another computer
+//!   decides itself whether to show one. Without it, the host keeps back
+//!   alerts for turns not sent from that device while its user had input
+//!   in the last two minutes.
 //!
 //! # Compatibility
 //!
@@ -187,6 +192,12 @@ pub use view::{
 
 /// The protocol version both sides must speak. See "Compatibility" above.
 pub const PROTOCOL: u32 = 2;
+
+/// The error a host answers a [`Request::Send`] or [`Request::NewThread`]
+/// with when an [`Upload`] it names is gone (a host drops what a device
+/// uploaded when its connections do): nothing ran, so a client may upload
+/// again and send with a new op. Matched exactly: don't reword it.
+pub const UPLOAD_LOST: &str = "An image didn't make it to the Mac: attach it again.";
 
 /// The most views one connection may mount at once.
 pub const MAX_VIEWS: usize = 64;

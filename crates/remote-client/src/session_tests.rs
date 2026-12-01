@@ -1561,3 +1561,47 @@ fn everything_held_can_be_reported_again() {
     ids.sort_unstable();
     assert_eq!(ids, ["a", "b"]);
 }
+
+#[test]
+fn held_ops_say_when_they_go_out() {
+    use crate::HeldOp;
+    let mut s = session();
+    let mac = connected(&mut s);
+    s.take_changes();
+    let conn = reconnect(&mut s, mac.conn);
+    let (tx, _waiting) = futures_channel::oneshot::channel();
+    s.call(op_send("a"), Some(tx)).unwrap();
+    let held = |sent| Some(vec![HeldOp { op: "a".into(), sent }]);
+    assert_eq!(s.take_changes().held, held(false));
+    // Nothing new: nothing said.
+    assert_eq!(s.take_changes().held, None);
+    // It goes after the welcome: now it can't be cancelled.
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    let sent = mac.read(&effects);
+    assert_eq!(s.take_changes().held, held(true));
+    mac.reply(&mut s, sent[0].0, Response::Done);
+    assert_eq!(s.take_changes().held, Some(vec![]));
+}
+
+#[test]
+fn a_request_answers_its_failure_through_the_responder() {
+    let now = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
+    let mut s = session_at(&now);
+    let mac = connected(&mut s);
+    let conn = reconnect(&mut s, mac.conn);
+    // Not a held kind: refused at once, through the responder.
+    let (tx, mut models) = futures_channel::oneshot::channel();
+    s.request(Request::Models { cwd: None }, tx, None);
+    assert_eq!(models.try_recv().unwrap(), Some(Err(Error::NotConnected)));
+    // Made a while ago (its images uploaded first): its hold counts from then.
+    let (tx, mut old) = futures_channel::oneshot::channel();
+    s.request(op_send("old"), tx, Some(1_000_000 - HOLD_MS + 1_000));
+    let (tx, mut new) = futures_channel::oneshot::channel();
+    s.request(op_send("new"), tx, None);
+    now.fetch_add(1_000, std::sync::atomic::Ordering::Relaxed);
+    s.on_closed(conn, Some("gone".into()));
+    let (t, _) = timer(&s.take_effects());
+    s.on_timer(t);
+    assert_eq!(old.try_recv().unwrap(), Some(Err(Error::Expired)));
+    assert_eq!(new.try_recv().unwrap(), None);
+}

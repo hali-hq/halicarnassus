@@ -175,6 +175,10 @@ pub struct Settings {
     /// here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub computers: Vec<crate::computers::Saved>,
+    /// Threads pinned in other computers' projects, by qualified project
+    /// id, in order (qualified thread ids only: nothing of their content).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub remote_pins: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// The app's icons: the same rendered temple in several settings and styles.
@@ -281,6 +285,7 @@ impl Default for Settings {
             remote_lan: false,
             remote_lan_port: None,
             computers: Vec::new(),
+            remote_pins: std::collections::BTreeMap::new(),
         }
     }
 }

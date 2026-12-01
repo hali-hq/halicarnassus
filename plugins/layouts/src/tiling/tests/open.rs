@@ -423,3 +423,23 @@ fn remote_pane_title_uses_remote_thread_title() {
     // Local thread lookup stays on the catalog.
     assert_eq!(render::title_of_with(&[], "thread:local-uuid", |_| unreachable!()), "Conversation");
 }
+
+#[test]
+fn a_started_draft_shows_its_thread() {
+    const R: &str = "remote:0123456789abcdef:";
+    let draft = format!("{R}new-1");
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    let mut p = Pane::new(10, format!("thread:{draft}"));
+    p.add_tab("thread:l1");
+    p.add_tab(&format!("thread:{draft}"));
+    t.root.insert(3, p, Axis::Horizontal, false, &mut next);
+    // Not started yet: it stays.
+    assert!(!t.move_started_drafts(|_| None));
+    let started = |id: &str| (id == draft).then(|| format!("{R}t9"));
+    assert!(t.move_started_drafts(started));
+    let pane = t.root.pane(10).unwrap();
+    assert_eq!(pane.show, format!("thread:{R}t9"));
+    assert!(pane.tab_shows().iter().all(|s| !s.contains("new-1")), "{:?}", pane.tab_shows());
+    assert!(!t.move_started_drafts(started));
+}

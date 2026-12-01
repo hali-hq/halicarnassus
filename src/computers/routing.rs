@@ -13,8 +13,9 @@
 //!   drive threads, `hal` input) happen before routing, so they hold for
 //!   remote ids too.
 //!
-//! Stage 3 is read-only: reading, selecting, expanding rows and loading
-//! earlier items work on remote threads; acting on them is stage 4.
+//! Stage 3 made reading, selecting, expanding rows and loading earlier
+//! items work; stage 4 acts on them (`actions.rs`): sending, new threads
+//! (drafts), answers, interrupts, settings, pins, details and seen.
 
 use gpui::App;
 use hal_remote_proto as proto;
@@ -64,7 +65,7 @@ const MANY_THREADS: usize = 16;
 
 /// A remote thread's items changed: as for a local one, its views draw
 /// again and `thread-items-changed` goes out (once a frame at most).
-fn items_changed(thread: String, count: u64, cx: &mut App) {
+pub(super) fn items_changed(thread: String, count: u64, cx: &mut App) {
     interests::bump(Change::thread(Topic::ThreadItems, thread.clone()), cx);
     crate::plugins::items_changed(thread, count, cx);
 }
@@ -96,8 +97,17 @@ fn mirror(cx: &App) -> Option<&super::mirror::Mirror> {
     super::mirror(cx)
 }
 
-/// Whether remote thread `thread` is there.
+/// Whether remote thread `thread` (or a draft) is there. A draft is
+/// there while it's kept and its server paired.
 pub fn presence(thread: Remote, cx: &App) -> Presence {
+    if super::sends::is_draft(thread.id) {
+        let paired = mirror(cx).and_then(|m| m.server(thread.server)).is_some();
+        return if paired && super::actions::is_draft(&thread.qualified(), cx) {
+            Presence::Present
+        } else {
+            Presence::Forgotten
+        };
+    }
     mirror(cx).map_or(Presence::PendingSync, |m| m.presence(thread))
 }
 
@@ -129,13 +139,20 @@ const OPERATIONS: &[&str] = &[
     "expand",
     "load-earlier",
     "send",
+    "send-queued",
+    "attach",
     "interrupt",
     "answer",
     "settings",
+    "reset-settings",
+    "rename",
+    "background",
     "organize",
+    "archive",
     "fork",
     "stop-task",
     "mark-seen",
+    "commands",
     "files",
 ];
 
@@ -153,17 +170,30 @@ pub fn support(id: &str, operation: &str, cx: &App) -> h::OperationSupport {
                 S::Unavailable
             }
         }
-        Ok(Target::Remote(remote)) => {
-            if mirror(cx).and_then(|m| m.server(remote.server)).is_none() {
-                return S::Unavailable;
-            }
-            match operation {
-                "read" | "select" | "load-earlier" => S::Supported,
-                "expand" => S::PresentationOnly,
-                _ => S::Unavailable,
-            }
-        }
+        Ok(Target::Remote(remote)) => remote_support(remote, operation, cx),
         Err(_) => S::Unavailable,
+    }
+}
+
+fn remote_support(remote: Remote, operation: &str, cx: &App) -> h::OperationSupport {
+    use h::OperationSupport as S;
+    if mirror(cx).and_then(|m| m.server(remote.server)).is_none() {
+        return S::Unavailable;
+    }
+    if super::sends::is_draft(remote.id) {
+        if !super::actions::is_draft(&remote.qualified(), cx) {
+            return S::Unavailable;
+        }
+        return match operation {
+            "read" | "select" | "send" | "attach" | "settings" => S::Supported,
+            _ => S::Unavailable,
+        };
+    }
+    match operation {
+        "read" | "select" | "load-earlier" | "send" | "attach" | "interrupt" | "answer"
+        | "settings" | "mark-seen" => S::Supported,
+        "expand" | "organize" => S::PresentationOnly,
+        _ => S::Unavailable,
     }
 }
 
@@ -205,10 +235,33 @@ pub fn share(server: &str, cx: &App) -> Option<h::RemoteShare> {
     Some(h::RemoteShare { synced: server.synced, projects, threads })
 }
 
-/// Remote thread `id`, as last heard.
+/// Remote thread `id`, as last heard. A draft is a thread with no title
+/// yet, in its project.
 pub fn thread(id: &str, cx: &App) -> Option<h::RemoteThread> {
     let remote = ids::remote(id)?;
     let server = mirror(cx)?.server(remote.server)?;
+    if let Some(draft) = super::actions::draft(id, cx) {
+        let info = super::actions::draft_info(id, cx)?;
+        return Some(h::RemoteThread {
+            summary: t::ThreadSummary {
+                id: info.id,
+                title: None,
+                cwd: info.cwd,
+                status: t::ThreadStatus::Idle,
+                updated_at: 0,
+                needs_input: false,
+                pending_question: false,
+                plugin_source: None,
+                parent: None,
+                background: false,
+            },
+            server: server.info.id.clone(),
+            project: draft.project,
+            path: draft.path,
+            branch: None,
+            unseen: false,
+        });
+    }
     Some(remote_thread(server, server.threads.get(remote.id)?))
 }
 
@@ -251,6 +304,9 @@ pub fn summary(server: &str, s: &proto::ThreadSummary) -> t::ThreadSummary {
 /// has. What only this computer's own sessions know (cost, the session,
 /// the prompt cache, rules) is empty.
 pub fn info(thread: Remote, cx: &App) -> Option<t::ThreadInfo> {
+    if super::sends::is_draft(thread.id) {
+        return super::actions::draft_info(&thread.qualified(), cx);
+    }
     let s = mirror(cx)?.summary(thread)?;
     let server = thread.server;
     Some(t::ThreadInfo {
@@ -341,10 +397,17 @@ pub fn item_keys(thread: Remote, cx: &App) -> Vec<t::ItemKey> {
         .collect()
 }
 
-/// Item `item` of remote thread `thread`, as a local one's.
+/// Item `item` of remote thread `thread`, as a local one's: with the rest
+/// of it once expanding it fetched that.
 pub fn item(thread: Remote, item: u64, cx: &App) -> Option<t::Item> {
     let held = mirror(cx)?.transcript(thread)?;
-    convert(held.item(item)?, held.expanded(item))
+    convert(thread, held.item(item)?, held)
+}
+
+/// How fetching the rest of item `item` stands, once expanding it asked.
+pub fn item_detail(thread: Remote, item: u64, cx: &App) -> Option<h::RemoteDetail> {
+    let (loading, error, truncated) = mirror(cx)?.transcript(thread)?.detail_state(item)?;
+    Some(h::RemoteDetail { loading, error, truncated })
 }
 
 /// Who sent message `item` of remote thread `thread`, when the user didn't
@@ -372,18 +435,32 @@ pub fn transcript_state(thread: Remote, cx: &App) -> Option<h::RemoteTranscriptS
 }
 
 /// A remote item as plugins read a local one. What would be a local path
-/// isn't one: a message's pictures are the server's (not shown until they
-/// can be fetched, stage 4), so it has no attachments; links in texts stay
-/// text, and the conversation doesn't open them on this computer.
-fn convert(item: &proto::Item, expanded: bool) -> Option<t::Item> {
+/// isn't one: a message's pictures are memory-backed handles
+/// (`images.rs`); links in texts stay text, and the conversation doesn't
+/// open them on this computer.
+fn convert(thread: Remote, item: &proto::Item, held: &super::mirror::Held) -> Option<t::Item> {
     use proto::ItemKind as K;
     let meta = item.meta.as_deref();
+    let expanded = held.expanded(item.id);
+    let detail = |part| held.detail(item, part).filter(|_| expanded);
     Some(match &item.kind {
-        K::User { text, .. } => t::Item::User((text.clone(), Vec::new())),
+        K::User { text, images, .. } => {
+            // Its pictures are its computer's: handles drawn from memory
+            // (`images.rs`), never a path here.
+            let pictures = images
+                .iter()
+                .map(|image| t::Attachment {
+                    path: super::images::handle(thread.server, thread.id, image),
+                    media_type: String::new(),
+                    name: "image".into(),
+                })
+                .collect();
+            t::Item::User((text.clone(), pictures))
+        }
         K::Assistant { text, streaming, .. } => t::Item::Assistant((text.clone(), *streaming)),
         K::Thinking { text, streaming } => t::Item::Thinking((text.clone(), *streaming, expanded)),
         K::Tool(tool) => {
-            let (permission, detail, always) = match &tool.permission {
+            let (permission, prompt, always) = match &tool.permission {
                 None => (t::PermissionState::None, None, false),
                 Some(proto::Permission::Pending { description, can_remember }) => {
                     (t::PermissionState::Pending, description.clone(), *can_remember)
@@ -400,16 +477,22 @@ fn convert(item: &proto::Item, expanded: bool) -> Option<t::Item> {
                     .and_then(|m| m.tool.as_ref())
                     .map_or_else(|| format!("remote-{}", item.id), |tool| tool.id.clone()),
                 name: tool.name.clone(),
-                input: tool.input.clone(),
+                input: detail(proto::DetailPart::ToolInput)
+                    .map_or_else(|| tool.input.clone(), str::to_owned),
                 summary: tool.summary.clone(),
-                output: tool
-                    .output
-                    .as_ref()
-                    .map(|o| t::ToolOutput { content: o.text.clone(), is_error: o.error }),
+                output: tool.output.as_ref().map(|o| t::ToolOutput {
+                    content: detail(proto::DetailPart::ToolOutput)
+                        .map_or_else(|| o.text.clone(), str::to_owned),
+                    is_error: o.error,
+                }),
                 permission,
-                permission_detail: detail,
+                permission_detail: prompt,
                 can_always_allow: always,
-                subagent: Vec::new(),
+                subagent: held
+                    .sub_steps(item)
+                    .filter(|_| expanded)
+                    .map(sub_steps)
+                    .unwrap_or_default(),
                 answers,
                 expanded,
             })
@@ -428,6 +511,32 @@ fn convert(item: &proto::Item, expanded: bool) -> Option<t::Item> {
         K::Notice { text, error } => t::Item::Notice((text.clone(), *error)),
         K::Unknown => return None,
     })
+}
+
+/// A subagent's steps, as parsed when they came: what this app
+/// knows of them.
+fn sub_steps(steps: &[proto::SubStep]) -> Vec<t::SubStep> {
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            proto::SubStep::Text { text } => Some(t::SubStep::Text(text.clone())),
+            proto::SubStep::Tool { id, name, summary, status } => {
+                Some(t::SubStep::Tool(t::SubTool {
+                    id: id.clone(),
+                    name: name.clone(),
+                    summary: summary.clone(),
+                    status: match status {
+                        proto::SubStepStatus::Running => t::SubStatus::Running,
+                        proto::SubStepStatus::Failed => t::SubStatus::Failed,
+                        proto::SubStepStatus::Done | proto::SubStepStatus::Unknown => {
+                            t::SubStatus::Done
+                        }
+                    },
+                }))
+            }
+            proto::SubStep::Unknown => None,
+        })
+        .collect()
 }
 
 // ---- Effects ------------------------------------------------------------------------------
@@ -542,6 +651,16 @@ fn effect_paths(effect: &Effect) -> Vec<&str> {
 /// Where `effect` goes. A remote thread's effect goes to [`apply`]; one
 /// with a remote folder or path, or a malformed remote id, nowhere.
 pub fn route(effect: &Effect) -> Route {
+    // A new thread in a remote project: a draft there.
+    if let Effect::NewThread(Some(cwd)) | Effect::NewPaneThread(Some(cwd)) = effect
+        && ids::is_remote(cwd)
+    {
+        return match ids::target(cwd) {
+            Ok(Target::Remote(_)) => Route::Remote,
+            Ok(Target::Local(_)) => Route::Local,
+            Err(err) => Route::Refused(err),
+        };
+    }
     if let Some(path) = effect_paths(effect).into_iter().find(|p| ids::is_remote(p)) {
         return Route::Refused(ids::refuse_path(path).err().unwrap_or_default());
     }
@@ -552,10 +671,16 @@ pub fn route(effect: &Effect) -> Route {
     }
 }
 
-/// Carry out `plugin`'s effect on a remote thread ([`route`] said so):
-/// select it, expand a row, or drop what stage 3 doesn't do, saying so in
-/// the plugin's log.
+/// Carry out `plugin`'s effect on a remote thread ([`route`] said so), or
+/// drop what isn't available for one, saying so in the plugin's log.
 pub fn apply(plugin: &str, effect: &Effect, cx: &mut App) {
+    use super::actions::{self, Answer, Setting};
+    if let Effect::NewThread(Some(cwd)) | Effect::NewPaneThread(Some(cwd)) = effect {
+        if let Some(folder) = ids::remote(cwd) {
+            actions::new_draft(plugin, folder, cx);
+        }
+        return;
+    }
     let Some(remote) = effect_thread(effect).and_then(ids::remote) else { return };
     let qualified = remote.qualified();
     match effect {
@@ -564,21 +689,52 @@ pub fn apply(plugin: &str, effect: &Effect, cx: &mut App) {
                 plugin_log!(plugin, "[remote] select-thread: no paired computer has {qualified}");
                 return;
             }
-            app_state::get(cx).update(cx, |s, cx| s.select_remote(qualified, cx));
+            app_state::get(cx).update(cx, |s, cx| s.select_remote(qualified.clone(), cx));
+            // Going to it is looking at it, as for a local thread.
+            actions::mark_seen(&qualified, cx);
         }
         Effect::ToggleExpanded(_, item) => {
             let toggled = cx.has_global::<Remotes>()
                 && cx.global_mut::<Remotes>().mirror.toggle_expanded(remote, *item);
             if toggled {
-                let count = mirror(cx).and_then(|m| m.transcript(remote)).map_or(0, |h| h.len());
+                let held = mirror(cx).and_then(|m| m.transcript(remote));
+                let count = held.map_or(0, |h| h.len());
+                let open = held.is_some_and(|h| h.expanded(*item));
+                if open {
+                    actions::expanded(remote, *item, cx);
+                }
                 items_changed(qualified, count as u64, cx);
             }
         }
+        Effect::Send { text, attachments, envelope, .. }
+        | Effect::QueueMessage { text, attachments, envelope, .. } => {
+            let queue = matches!(effect, Effect::QueueMessage { .. });
+            let user = envelope.sender.is_none();
+            actions::send(plugin, remote, text.clone(), attachments, queue, user, cx);
+        }
+        Effect::AnswerPermission { tool, allow, always, .. } => {
+            let answer = Answer::Permission { allow: *allow, always: *always };
+            actions::answer(remote, tool, answer, cx);
+        }
+        Effect::AnswerQuestion { tool, answers, .. } => {
+            actions::answer(remote, tool, Answer::Question(answers.clone()), cx);
+        }
+        Effect::Interrupt(_) => actions::interrupt(remote, cx),
+        Effect::Unqueue(_, message) => actions::unqueue(remote, *message, cx),
+        Effect::SetModel(_, model) => {
+            actions::set(plugin, remote, Setting::Model(model.clone()), cx)
+        }
+        Effect::SetEffort(_, effort) => {
+            actions::set(plugin, remote, Setting::Effort(effort.clone()), cx);
+        }
+        Effect::SetMode(_, mode) => actions::set(plugin, remote, Setting::Mode(*mode), cx),
+        Effect::PinThread(_, to) => actions::pin(remote, *to, false, cx),
+        Effect::UnpinThread(_) => actions::pin(remote, None, true, cx),
         other => {
             let what = effect_name(other);
             plugin_log!(
                 plugin,
-                "[remote] {what} isn't available for threads on other computers yet: dropped \
+                "[remote] {what} isn't available for threads on other computers: dropped \
                  ({qualified})"
             );
         }

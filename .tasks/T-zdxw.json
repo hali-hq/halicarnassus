@@ -14,6 +14,12 @@
       "by": "Paulius Imbrasas",
       "text": "Split (2026-12-01, as stages 2 and 3 were): this task is the host and plugin-logic half: new-thread drafts bound on first send (NewThread), uploads and held sends with their states, permission and question answers bound to server/thread/item id, server-scoped models/efforts/modes, lazy item details, server-owned unseen and mark-seen, the one notification producer (keyed withdrawals, no replays on reconnect, the desktop's audience negotiated on the server, local focus suppression), desktop-owned pins/order/collapse keyed by opaque ids, and the WIT and capabilities that expose them (thread-support switching send/answer/settings/organize on). The visible composer, sidebar and card work is T-nj2q (Neon, after this one): keep plugin UI changes to what the logic needs.",
       "thread": "Desktop remote session support"
+    },
+    {
+      "at": 1796144229,
+      "by": "Paulius Imbrasas",
+      "text": "Stage 4 landed (branch remote-client-actions). Remote threads: messages held offline with ops (nine-minute hold, cancel before first send, unconfirmed vs failed), images uploaded from memory on reconnect (re-upload with a new op when the server lost them), new threads from drafts bound on first send, permission/question answers bound to item ids (stale refused), interrupt, server models/efforts/modes, lazy item details, remote pictures as memory-backed handles, server-owned unseen with MarkSeen, one notification producer (hal.remote, keyed per thread, no replays), the desktop's alert audience negotiated on the server (Feature::AllAlerts), desktop pins by id, desktop senders worded as Halicarnassus. WIT: remote-sends, remote-send-act, remote-draft, remote-models, remote-item-detail, remote-pinned, more thread-support operations. Files: src/computers/{sends,alerts,actions,images}.rs, mirror/routing/mod.rs, crates/remote-client session, crates/remote-proto, src/remote/mod.rs, src/thread.rs, plugins composer/layouts/changes/conversation/sdk. Also fixed a frame-rate loop in plugins/changes for remote threads. History: docs/history/2026-12-01.md.",
+      "thread": "T-zdxw: remote client 4/5, acting on remote threads (host)"
     }
   ],
   "created": 1796094803,
@@ -24,7 +30,7 @@
   ],
   "priority": 3,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Remote client 4/5: acting on remote threads, details, unseen and notifications (host)",
-  "updated": 1796139045
+  "updated": 1796144229
 }

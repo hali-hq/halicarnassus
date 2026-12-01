@@ -2288,6 +2288,8 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::Computers(_)
         // What it loads comes back with `thread-items-changed`.
         | Effect::LoadEarlier(_)
+        // Its handler tells the views showing the thread.
+        | Effect::RemoteSend(..)
         // A frame later, `channel-changed` reaches those who listed the
         // channel; the publisher handled something already.
         | Effect::Publish { .. }
@@ -3049,6 +3051,11 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::LogToDiskChanged => super::log_to_disk_changed(cx),
             Effect::Remote(action) => crate::remote::act(action, cx),
             Effect::LoadEarlier(thread) => crate::computers::routing::load_earlier(&thread, cx),
+            Effect::RemoteSend(op, action) => {
+                if let Err(err) = crate::computers::actions::act_on_send(&op, action, cx) {
+                    plugin_log!(plugin_id, "[remote] remote-send-act: {err}");
+                }
+            }
             Effect::Computers(action) => {
                 // It changed since the host call checked it (rare): say so
                 // in the plugin's log.

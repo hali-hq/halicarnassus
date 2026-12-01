@@ -710,7 +710,7 @@ impl Computers {
     /// [`super::mirror::Mirror::apply`]; a pairing's is dropped.
     pub fn drained(&mut self, link: LinkId, drained: Drained) -> Option<(String, Changes)> {
         let i = self.by_link(link)?;
-        let Drained { mut changes, out, counts } = drained;
+        let Drained { changes, out, counts } = drained;
         let entry = &mut self.entries[i];
         let projects = u32::try_from(counts.0).unwrap_or(u32::MAX);
         let threads = u32::try_from(counts.1).unwrap_or(u32::MAX);
@@ -731,8 +731,6 @@ impl Computers {
         if entry.pairing {
             return None;
         }
-        changes.notifications.clear();
-        changes.withdrawn_notifications.clear();
         Some((entry.saved.id.clone(), changes))
     }
 

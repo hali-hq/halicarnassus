@@ -1126,7 +1126,11 @@ impl PluginView {
                     // in block layout, so the picture's own aspect ratio sets it:
                     // a square picture in a wide box came out square and was
                     // cropped rather than fitted.
-                    let image = if let Some(file) = path.strip_prefix("thumbnail:") {
+                    let remote = path.strip_prefix("thumbnail:").unwrap_or(path);
+                    let image = if crate::computers::images::is_handle(remote) {
+                        // Another computer's picture: from memory, never a file.
+                        crate::computers::images::element(remote, cx)
+                    } else if let Some(file) = path.strip_prefix("thumbnail:") {
                         crate::ui::thumbnail::thumbnail(file)
                     } else if let Some(file) = path.strip_prefix("scoped-image:") {
                         crate::ui::thumbnail::scoped_image(file)

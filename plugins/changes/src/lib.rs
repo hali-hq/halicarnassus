@@ -548,6 +548,11 @@ impl Changes {
 impl Changes {
     /// Follow this thread or checkout: scan it soon if it hasn't been.
     fn track(&mut self, subject: &str) {
+        // Another computer's thread has no checkout here: nothing to scan.
+        // (Its scan would drop it, and the next render track it again.)
+        if hal_sdk::is_remote(subject) {
+            return;
+        }
         let state = self.subjects.entry(subject.to_owned()).or_default();
         if state.scan.is_none() && !state.running && !state.dirty {
             state.dirty = true;
@@ -1867,6 +1872,17 @@ export_plugin!(Changes);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A remote thread shown with a changes view (the composer's summary)
+    /// is never tracked: there's no checkout here, and tracking it would
+    /// scan, drop it and track it again on every frame.
+    #[test]
+    fn remote_threads_are_never_tracked() {
+        let mut changes = super::Changes::default();
+        changes.track("remote:0123456789abcdef:11111111-2222-3333-4444-555555555555");
+        assert!(changes.subjects.is_empty());
+        assert!(!changes.timer);
+    }
 
     #[test]
     fn paths_are_taken_from_the_checkouts_top() {

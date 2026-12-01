@@ -28,6 +28,22 @@ pub fn is_remote(id: &str) -> bool {
     id.starts_with(PREFIX)
 }
 
+/// Whether `id` is a new thread on another computer before (or just after)
+/// its first message: a draft (`host::remote-draft`), `remote:<server>:new-…`.
+pub fn is_draft(id: &str) -> bool {
+    id.strip_prefix(PREFIX)
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(_, inner)| inner.starts_with("new-"))
+}
+
+/// The thread a draft's first message started (qualified), once it has.
+pub fn draft_thread(id: &str) -> Option<String> {
+    if !is_draft(id) {
+        return None;
+    }
+    host::remote_draft(id)?.thread
+}
+
 /// Extract the `<server>` id from a qualified remote id or folder
 /// (`remote:<server>:<rest>`). Returns `None` for local or malformed ids.
 pub fn server_id(qualified: &str) -> Option<&str> {

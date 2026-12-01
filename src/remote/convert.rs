@@ -1236,7 +1236,7 @@ mod tests {
             other => panic!("a user item, not {other:?}"),
         };
         let mut images = Images::default();
-        let phone = Sender::Mobile { device: "d1".into(), name: "Pixel 9".into() };
+        let phone = Sender::Mobile { device: "d1".into(), name: "Pixel 9".into(), computer: false };
         let (text, sender, from_other) = user(convert(Some(phone), "Run the tests", &mut images));
         assert_eq!(text, "Run the tests");
         assert_eq!(sender.as_deref(), Some("Pixel 9"));
@@ -1286,7 +1286,7 @@ mod tests {
             git: None,
             turn_id: None,
         };
-        let phone = Sender::Mobile { device: "d1".into(), name: "Fold".into() };
+        let phone = Sender::Mobile { device: "d1".into(), name: "Fold".into(), computer: false };
         assert!(!last_user_from_phone(&[]));
         assert!(last_user_from_phone(&[user_item(1, Some(phone.clone()))]));
         assert!(!last_user_from_phone(&[user_item(1, Some(phone.clone())), user_item(2, None)]));
@@ -1652,7 +1652,12 @@ mod tests {
             }],
             state: crate::thread::OutgoingState::Queued,
             submitted_at_ms: None,
-            envelope: Some(Sender::Mobile { device: "d1".into(), name: "Pixel 9".into() }).into(),
+            envelope: Some(Sender::Mobile {
+                device: "d1".into(),
+                name: "Pixel 9".into(),
+                computer: false,
+            })
+            .into(),
         };
         assert_eq!(
             outgoing(&queued),
@@ -1769,7 +1774,10 @@ mod tests {
         )
         .unwrap();
         snap.items = vec![
-            user_item(1, Some(Sender::Mobile { device: "d1".into(), name: "Phone".into() })),
+            user_item(
+                1,
+                Some(Sender::Mobile { device: "d1".into(), name: "Phone".into(), computer: false }),
+            ),
             reply_item(2),
         ];
         thread = Thread::from_snapshot(snap);
@@ -1787,7 +1795,10 @@ mod tests {
             ..Default::default()
         }];
         snap.items = vec![
-            user_item(1, Some(Sender::Mobile { device: "d1".into(), name: "Phone".into() })),
+            user_item(
+                1,
+                Some(Sender::Mobile { device: "d1".into(), name: "Phone".into(), computer: false }),
+            ),
             user_item(2, Some(Sender::Thread { id: "peer".into(), title: None })),
             reply_item(3),
         ];
@@ -1835,7 +1846,10 @@ mod tests {
         .unwrap();
         snap.turns = Vec::new();
         snap.items = vec![
-            user_item(1, Some(Sender::Mobile { device: "d1".into(), name: "Phone".into() })),
+            user_item(
+                1,
+                Some(Sender::Mobile { device: "d1".into(), name: "Phone".into(), computer: false }),
+            ),
             turn_end_item(2),
             user_item(3, Some(Sender::Thread { id: "peer".into(), title: None })),
         ];

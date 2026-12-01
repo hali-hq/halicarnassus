@@ -242,12 +242,10 @@ impl Inner {
     fn drain(&mut self) {
         self.draining = false;
         // Only what the app uses goes to the main thread: the connection,
-        // the lists and the transcripts views show. Notifications and item
-        // details (stage 4) are dropped here, not there.
+        // the lists, the transcripts views show, notifications, held sends
+        // and the details expanding asked for. The server's plugin names
+        // are dropped here, not there.
         let mut changes = self.client.run(Session::take_changes);
-        changes.notifications.clear();
-        changes.withdrawn_notifications.clear();
-        changes.details.clear();
         changes.plugins = None;
         let counts = self.client.session().counts();
         let out = std::mem::take(&mut self.out);

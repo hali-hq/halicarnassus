@@ -809,6 +809,13 @@ impl AppState {
     /// user did: focus the app moves itself (restoring it after a restart,
     /// an input taking the keyboard) isn't looking.
     pub fn mark_seen(&self, id: &str, cx: &mut Context<Self>) {
+        // A remote thread's unseen mark is its computer's: tell it (after
+        // this update, which reads this state).
+        if crate::computers::ids::is_remote(id) {
+            let id = id.to_owned();
+            cx.defer(move |cx| crate::computers::actions::mark_seen(&id, cx));
+            return;
+        }
         if let Some(thread) = self.thread(id, cx) {
             thread.update(cx, |t, cx| t.set_finished_unseen(false, cx));
         }

@@ -3,7 +3,20 @@
     "T-zdxw",
     "T-nj2q"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796144231,
+      "by": "Paulius Imbrasas",
+      "text": "From the stage 4 review (T-zdxw): (1) the server decides \"is a desktop\" from the AllAlerts feature (src/remote/mod.rs from_device); a dedicated desktop feature or a device kind in the hello would decouple device kind from alert policy. (2) Turns sent from a desktop still count as \"from a phone\" in the server's phone-alert filter (convert::last_user_from_phone), so phones alert while the user works at another computer; Sender::Mobile.desktop now lets that filter leave desktops out if wanted.",
+      "thread": "T-zdxw: remote client 4/5, acting on remote threads (host)"
+    },
+    {
+      "at": 1796144361,
+      "by": "Paulius Imbrasas",
+      "text": "Correction to the comment above (the user's framing: the client is another Halicarnassus machine, windowed or headless, not \"a desktop\"): (1) add a dedicated protocol feature by which a client tells the server it is another Halicarnassus machine, instead of the server inferring it from AllAlerts (src/remote/mod.rs from_device); (2) leave turns sent from those machines out of the server's phone-alert filter (convert::last_user_from_phone), using Sender::Mobile.computer.",
+      "thread": "T-zdxw: remote client 4/5, acting on remote threads (host)"
+    }
+  ],
   "created": 1796094805,
   "description": "Stage 5 of T-km5m (docs/design/desktop-remote-client.md, \"Stages\"). Two instances end to end and an Android regression pass; two servers with colliding ids and paths; multi-pane reconnect; revoked credentials; cold restore; pending permissions; no remote content persisted; draw and heap measurements with a streaming reply, an idle second server and a hidden pane. Close T-km5m, T-pgrz and T-5myc.",
   "id": "T-vd01",
@@ -14,5 +27,5 @@
   "size": "m",
   "status": "todo",
   "title": "Remote client 5/5: end-to-end hardening and measurements",
-  "updated": 1796139045
+  "updated": 1796144361
 }

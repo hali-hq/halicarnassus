@@ -4409,15 +4409,29 @@ interface host {
     /// Whether `operation` works on thread `thread`. Operations: `read`
     /// (`thread`, `thread-items`, `thread-item`), `select`, `expand`
     /// (`toggle-expanded`), `load-earlier`, `send` (`send`, `send-with`,
-    /// `queue-message` and the outbox), `interrupt`, `answer`
-    /// (`answer-permission`, `answer-question`), `settings` (`set-model`,
-    /// `set-effort`, `set-mode`, `rename-thread`, `set-thread-background`),
-    /// `organize` (`pin-thread`, `move-thread`, `archive-thread`,
-    /// `delete-thread`, `move-thread-to-folder`), `fork`, `stop-task`,
-    /// `mark-seen`, and `files` (anything that reads the thread's folder on
-    /// this computer: files, changes, git, terminals, the viewer, `@`
-    /// mentions, attachments by path). An unknown operation, or an unknown
-    /// thread, is `unavailable`.
+    /// `queue-message`, `unqueue-message`), `send-queued`, `attach`
+    /// (images attached to a message: this computer's pictures, uploaded),
+    /// `interrupt`, `answer` (`answer-permission`, `answer-question`),
+    /// `settings` (`set-model`, `set-effort`, `set-mode` to a value),
+    /// `reset-settings` (`set-model` or `set-effort` back to the default),
+    /// `rename` (`rename-thread`), `background` (`set-thread-background`),
+    /// `organize` (`pin-thread`, `unpin-thread`, `move-thread`), `archive`
+    /// (`archive-thread`, `delete-thread`, `move-thread-to-folder`), `fork`,
+    /// `stop-task`, `mark-seen` (going to it or clicking in it clears its
+    /// unseen mark), `commands` (slash commands listed for it), and `files`
+    /// (anything that reads the thread's folder on this computer: files,
+    /// changes, git, terminals, the viewer, `@` mentions, attachments by
+    /// path). An unknown operation, or an unknown thread, is `unavailable`.
+    ///
+    /// On a remote thread: `send`, `attach`, `interrupt`, `answer`,
+    /// `settings` and `mark-seen` go to its computer (see `remote-sends`
+    /// for how a message stands); `organize` is `presentation-only` (pins
+    /// are this computer's own, `remote-pinned`); `send-queued`,
+    /// `reset-settings`, `rename`, `background`, `archive`, `fork`,
+    /// `stop-task`, `commands` and `files` are `unavailable`. A slash
+    /// command typed into a remote thread goes as text: its own computer's
+    /// agent runs it. A new remote thread (`remote-draft`) supports `read`,
+    /// `select`, `send`, `attach` and `settings`.
     thread-support: func(thread: string, operation: string) -> operation-support;
 
     /// How much of a remote thread's transcript is held (`remote-transcript`).
@@ -4445,6 +4459,152 @@ interface host {
     /// The items come with `thread-items-changed`; keep the scroll position
     /// on the item that was first.
     load-earlier: func(thread: string);
+
+    // ---- Acting on remote threads ---------------------------------------------
+    //
+    // - Sending: `send`, `send-with` (as the user only: a plugin can't send
+    //   on its own behalf to another computer) and `queue-message` take a
+    //   remote thread, or a new one's draft. A message goes as one op: it
+    //   waits while the computer is offline (nine minutes from when it was
+    //   made), uploads its images (attachments the app imported, read into
+    //   memory) once connected, and is never run twice. `remote-sends` says
+    //   how each stands until it's done; a done one leaves the list (the
+    //   message shows in the transcript).
+    // - New threads: `new-thread` with a remote project's qualified folder
+    //   opens a draft (`remote-draft`), selected like a thread. Its first
+    //   message starts the thread there; the draft then names it
+    //   (`remote-draft.thread`), the app selects it if the draft was
+    //   selected, and a pane showing the draft should show it instead.
+    //   `set-model`, `set-effort` and `set-mode` on a draft choose what the
+    //   new thread starts with. Drafts live in memory only.
+    // - Answers (`answer-permission`, `answer-question`) go to the item
+    //   (by the tool id `thread-item` gives) only while its prompt is
+    //   pending as last heard; an answered one is refused, with a toast.
+    // - Models, efforts and modes come from that computer: `remote-models`,
+    //   not `models`. `set-model` and `set-effort` to none (the default)
+    //   are `reset-settings`, which remote threads don't support.
+    // - Expanding a tool item (`toggle-expanded`) fetches the rest of its
+    //   input and output when the eager item cut them short;
+    //   `remote-item-detail` says how that stands, and `thread-item` has the
+    //   whole text once it's in.
+    // - Unseen is the computer's own (`remote-thread.unseen`): going to the
+    //   thread or clicking in it marks it seen there, for every device.
+    // - Notifications for remote threads come from the app itself (source
+    //   `hal.remote`, keyed `thread:<qualified id>`), never as
+    //   `thread-input` or `turn-finished` events.
+
+    /// Where a message to another computer stands (`remote-send`).
+    enum remote-send-state {
+        /// Not gone yet: the computer is offline, its images are being
+        /// read, or an earlier message goes first. Can be cancelled.
+        waiting,
+        /// Its images are uploading. Can be cancelled.
+        uploading,
+        /// It went to the computer, and no answer came yet. It can't be
+        /// taken back: after a reconnect it goes again as the same op,
+        /// which the computer won't run twice.
+        sent,
+        /// It never reached the computer's thread (`error` says why).
+        /// `retry` sends it again.
+        failed,
+        /// It went, but no answer came before the wait ran out: it may or
+        /// may not have run. Look at the thread before a `retry`.
+        unconfirmed,
+    }
+
+    /// A message (or a new thread's first one) to another computer, until
+    /// it's done (`remote-sends`).
+    record remote-send {
+        /// Its id, for `remote-send-act`.
+        id: string,
+        /// The qualified thread, or the draft it starts.
+        thread: string,
+        /// It starts a new thread (a draft's first message).
+        new-thread: bool,
+        /// Held by the computer until the running turn ends.
+        queue: bool,
+        text: string,
+        /// How many images go with it.
+        images: u32,
+        state: remote-send-state,
+        error: option<string>,
+        /// When it was made (unix milliseconds).
+        at: u64,
+    }
+
+    /// What to do with a send (`remote-send-act`).
+    enum remote-send-action {
+        /// Take it back: `waiting` or `uploading` (or forget a `failed` or
+        /// `unconfirmed` one). One that went (`sent`) can't be.
+        cancel,
+        /// Send a `failed` or `unconfirmed` one again.
+        retry,
+        /// Forget a `failed` or `unconfirmed` one.
+        dismiss,
+    }
+
+    /// A new thread on another computer, before or after its first message
+    /// (`remote-draft`).
+    record remote-new-thread {
+        /// Its qualified id: `remote:<server>:new-<id>`.
+        id: string,
+        server: string,
+        /// The project's qualified id.
+        project: string,
+        /// The project's folder there: display text only.
+        path: string,
+        /// What it starts with (`set-model`, `set-effort`, `set-mode` on
+        /// the draft); none: the computer's default.
+        model: option<string>,
+        effort: option<string>,
+        mode: option<permission-mode>,
+        /// The thread its first message started (qualified), once the
+        /// computer said so: show that one instead.
+        thread: option<string>,
+    }
+
+    /// A model a thread on another computer can use (`remote-models`).
+    record remote-model {
+        /// What `set-model` takes: `<provider>:<model>` there.
+        value: string,
+        display-name: string,
+        description: string,
+        /// The provider's name, to group them by.
+        provider: string,
+        /// Empty: it takes no effort setting.
+        effort-levels: list<string>,
+        /// What a new thread gets there when it doesn't say.
+        default: bool,
+    }
+
+    /// How fetching the rest of a remote item stands (`remote-item-detail`).
+    record remote-detail {
+        loading: bool,
+        error: option<string>,
+        /// Its computer serves only so much (8 MiB): what's here stops
+        /// there.
+        truncated: bool,
+    }
+
+    /// The messages to remote thread (or draft) `thread` not done yet,
+    /// oldest first. Redrawn by itself when they change.
+    remote-sends: func(thread: string) -> list<remote-send>;
+    /// Cancel, retry or forget send `id`. Needs "threads".
+    remote-send-act: func(id: string, action: remote-send-action) -> result<_, string>;
+    /// Draft `id` (a new remote thread): none if there's no such draft.
+    remote-draft: func(id: string) -> option<remote-new-thread>;
+    /// The models remote thread (or draft) `thread` can use, from its
+    /// computer and for its project, with the default marked: none until
+    /// they've come (they're asked for when a view shows the thread, and
+    /// views drawn with this draw again when they do).
+    remote-models: func(thread: string) -> option<list<remote-model>>;
+    /// How fetching the rest of item `item` of remote thread `thread`
+    /// stands, once expanding it asked: none if nothing was asked.
+    remote-item-detail: func(thread: string, item: u64) -> option<remote-detail>;
+    /// The threads pinned in remote project `project` (its qualified id),
+    /// in order: this computer's own (`pin-thread`, `unpin-thread`), kept
+    /// by id only.
+    remote-pinned: func(project: string) -> list<string>;
 }
 
 world plugin {

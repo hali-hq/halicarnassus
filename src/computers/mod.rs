@@ -17,21 +17,29 @@
 //! - `routing.rs`: the host's two seams for remote ids: reads (for
 //!   `host_api`) and effects (for the dispatcher).
 //!
+//! - `sends.rs`, `alerts.rs`, `actions.rs`: acting on remote threads
+//!   (stage 4): messages and new threads held while offline, answers,
+//!   settings, models, details, seen, the alerts, the pins.
+//!
 //! What another computer shares is never exported again to this app's own
 //! phones or clients: `src/remote/` serves local threads only. Its
-//! notifications, clipboard, link and view effects are dropped (the client
-//! has no extension for views); notifications come in stage 4.
+//! clipboard, link and view effects are dropped (the client has no
+//! extension for views).
 //!
 //! Pairing links and codes stay in memory: never in Settings, the log, or
 //! what `hal` prints.
 
+pub mod actions;
+mod alerts;
 mod driver;
 pub mod ids;
+pub mod images;
 mod mirror;
 mod model;
 mod network;
 pub mod routing;
 mod secrets;
+mod sends;
 
 use std::sync::{Arc, mpsc as std_mpsc};
 
@@ -104,6 +112,8 @@ impl Global for Global_ {}
 #[derive(Default)]
 pub struct Remotes {
     pub mirror: mirror::Mirror,
+    pub acting: actions::Acting,
+    pub pictures: images::Pictures,
 }
 
 impl Global for Remotes {}
@@ -129,7 +139,8 @@ pub fn init(cx: &mut App) {
     .detach();
     let saved = crate::settings::get(|s| s.computers.clone());
     let model = Computers::load(saved);
-    cx.set_global(Remotes::default());
+    let pins = crate::settings::get(|s| s.remote_pins.clone());
+    cx.set_global(Remotes { acting: actions::Acting::load(pins), ..Remotes::default() });
     cx.set_global(Global_ {
         model,
         tx,
@@ -160,8 +171,19 @@ fn handle(msg: Msg, cx: &mut App) {
         Msg::Lan { server, addr } => model.lan(&server, addr.as_deref()),
     }
     settle(cx);
-    if let Some((server, changes)) = shared {
+    if let Some((server, mut changes)) = shared {
+        let extra = actions::Extra {
+            held: changes.held.take(),
+            notifications: std::mem::take(&mut changes.notifications),
+            withdrawn: std::mem::take(&mut changes.withdrawn_notifications),
+            details: std::mem::take(&mut changes.details),
+            connected: matches!(
+                changes.connection,
+                Some(hal_remote_client::Connection::Connected { .. })
+            ),
+        };
         let applied = cx.global_mut::<Remotes>().mirror.apply(&server, changes);
+        actions::drained(&server, extra, &applied, cx);
         routing::tell(applied, cx);
     }
 }
@@ -254,7 +276,15 @@ fn sync_servers(cx: &mut App) {
             name: c.name,
         })
         .collect();
+    let before: Vec<String> =
+        cx.global::<Remotes>().mirror.servers().iter().map(|s| s.info.id.clone()).collect();
+    let now: Vec<String> = servers.iter().map(|s| s.id.clone()).collect();
     if cx.global_mut::<Remotes>().mirror.set_servers(servers) {
+        for gone in before.iter().filter(|id| !now.contains(id)) {
+            actions::forgotten(gone, cx);
+        }
+        // One that came back connected: what waited for it goes.
+        actions::pump(cx);
         routing::servers_changed(cx);
         // A pane may show a thread of a server that just came (or went).
         let shown = crate::plugins::screen::view_references(cx);
@@ -277,15 +307,20 @@ pub fn views_shown<'a>(shown: impl Iterator<Item = &'a str>, cx: &mut App) {
     }
     let subs = cx.global_mut::<Remotes>().mirror.set_consumers(&counts);
     let Some(global) = cx.try_global::<Global_>() else { return };
+    let mut opened = Vec::new();
     for sub in subs {
         match sub {
             mirror::Sub::Open { server, thread } => {
+                opened.push((server.clone(), thread.clone()));
                 global.model.run_on(&server, Box::new(move |s| s.open_thread(thread)))
             }
             mirror::Sub::Close { server, thread } => {
                 global.model.run_on(&server, Box::new(move |s| s.close_thread(&thread)))
             }
         };
+    }
+    for (server, thread) in opened {
+        actions::shown(&server, &thread, cx);
     }
 }
 

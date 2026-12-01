@@ -5,6 +5,7 @@ use gpui::{App, AppContext as _};
 use hal_remote_client::Changes;
 
 use super::*;
+use crate::computers::actions;
 use crate::{
     agent::PermissionMode,
     computers::mirror::{
@@ -53,7 +54,7 @@ fn colliding_app() -> gpui::TestAppContext {
             A,
             Changes { transcripts: vec![patch(SHARED_ID, true, items, 1)], ..Default::default() },
         );
-        cx.set_global(Remotes { mirror });
+        cx.set_global(Remotes { mirror, ..Remotes::default() });
     });
     app
 }
@@ -230,7 +231,9 @@ fn routes_say_where_each_effect_goes() {
     assert_eq!(route(&Effect::Interrupt(SHARED_ID.into())), Route::Local);
     assert_eq!(route(&Effect::Interrupt(remote_id())), Route::Remote);
     assert!(matches!(route(&Effect::Interrupt("remote:nope".into())), Route::Refused(_)));
-    assert!(matches!(route(&Effect::NewPaneThread(Some(remote_path()))), Route::Refused(_)));
+    // A new thread in a remote project: a draft there.
+    assert_eq!(route(&Effect::NewPaneThread(Some(remote_path()))), Route::Remote);
+    assert!(matches!(route(&Effect::NewThread(Some("remote:nope".into()))), Route::Refused(_)));
     assert_eq!(route(&Effect::NewPaneThread(Some(SHARED_PATH.into()))), Route::Local);
     assert_eq!(route(&Effect::OpenFolder), Route::Local);
     // A folder on another computer for a local thread: refused.
@@ -282,8 +285,24 @@ fn presence_and_support_say_what_works() {
         assert_eq!(host.thread_support(SHARED_ID.into(), "send".into()), S::Supported);
         assert_eq!(host.thread_support(remote_id(), "read".into()), S::Supported);
         assert_eq!(host.thread_support(remote_id(), "expand".into()), S::PresentationOnly);
-        for op in ["send", "interrupt", "answer", "files", "organize", "settings", "fork"] {
+        for op in ["send", "attach", "interrupt", "answer", "settings", "mark-seen"] {
+            assert_eq!(host.thread_support(remote_id(), op.into()), S::Supported, "{op}");
+        }
+        // Pins are this computer's own.
+        assert_eq!(host.thread_support(remote_id(), "organize".into()), S::PresentationOnly);
+        for op in [
+            "files",
+            "fork",
+            "rename",
+            "background",
+            "archive",
+            "reset-settings",
+            "send-queued",
+            "stop-task",
+            "commands",
+        ] {
             assert_eq!(host.thread_support(remote_id(), op.into()), S::Unavailable, "{op}");
+            assert_eq!(host.thread_support(SHARED_ID.into(), op.into()), S::Supported, "{op}");
         }
         assert_eq!(host.thread_support(SHARED_ID.into(), "teleport".into()), S::Unavailable);
 
@@ -308,7 +327,7 @@ fn a_cold_restore_shows_servers_pending() {
     app.update(|cx| {
         let mut mirror = Mirror::default();
         mirror.set_servers(vec![info(A, ServerState::Connecting)]);
-        cx.set_global(Remotes { mirror });
+        cx.set_global(Remotes { mirror, ..Remotes::default() });
         let mut host = host(cx);
         assert_eq!(host.thread_presence(remote_id()), h::Existence::PendingSync);
         let share = host.remote_threads(A.into()).unwrap();
@@ -353,5 +372,149 @@ fn a_batch_keeps_its_order_across_remote_and_local_effects() {
             vec![Effect::SelectThread(SHARED_ID.into()), Effect::SelectThread(remote_id())];
         registry::apply_effects("user.probe", effects, cx);
         assert_eq!(app_state::get(cx).read(cx).active_id(cx), Some(remote_id()));
+    });
+}
+
+/// A message to a remote thread from the composer: one send, which says
+/// how it stands. With no link to go on (none here), it fails rather than
+/// vanish, and can be retried or dismissed. A plugin on its own behalf, or
+/// a picture that isn't one the app imported, sends nothing.
+#[test]
+fn a_send_to_a_remote_thread_says_how_it_stands() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let foreign = t::Attachment {
+            path: format!("{SHARED_PATH}/a.png"),
+            media_type: "image/png".into(),
+            name: "a".into(),
+        };
+        let as_plugin = crate::thread::Envelope {
+            sender: Some(crate::thread::Sender::Plugin {
+                id: "user.probe".into(),
+                name: "Probe".into(),
+            }),
+            ..Default::default()
+        };
+        let send = |text: &str, attachments, envelope| Effect::Send {
+            thread: remote_id(),
+            text: text.into(),
+            attachments,
+            envelope,
+        };
+        let effects = vec![
+            send("picture", vec![foreign], Default::default()),
+            send("on my own behalf", Vec::new(), as_plugin),
+            send("hello", Vec::new(), Default::default()),
+        ];
+        registry::apply_effects("hal.composer", effects, cx);
+    });
+    app.run_until_parked();
+    app.update(|cx| {
+        let mut host = host(cx);
+        let sends = host.remote_sends(remote_id());
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        assert_eq!(sends[0].text, "hello");
+        assert_eq!(sends[0].state, h::RemoteSendState::Failed);
+        assert!(sends[0].error.is_some());
+        // Retried, it goes again (and fails again, with no link).
+        let id = sends[0].id.clone();
+        host.remote_send_act(id, h::RemoteSendAction::Retry).unwrap();
+        let effects = std::mem::take(&mut host.effects);
+        registry::apply_effects("hal.composer", effects, cx);
+    });
+    app.run_until_parked();
+    app.update(|cx| {
+        let mut host = host(cx);
+        let id = host.remote_sends(remote_id())[0].id.clone();
+        host.remote_send_act(id, h::RemoteSendAction::Dismiss).unwrap();
+        let effects = std::mem::take(&mut host.effects);
+        registry::apply_effects("hal.composer", effects, cx);
+        assert!(host.remote_sends(remote_id()).is_empty());
+        // The local thread with the same id got nothing.
+        let local = app_state::get(cx).read(cx).thread(SHARED_ID, cx).unwrap();
+        assert!(local.read(cx).outbox.is_empty());
+    });
+}
+
+/// A new thread in a remote project is a draft, selected, that reads as a
+/// thread in that project until its first message starts it.
+#[test]
+fn a_new_remote_thread_is_a_draft_until_it_starts() {
+    let app = colliding_app();
+    app.update(|cx| {
+        registry::apply_effects("hal.sidebar", vec![Effect::NewThread(Some(remote_path()))], cx);
+        let state = app_state::get(cx);
+        let draft = state.read(cx).active_id(cx).unwrap();
+        assert!(draft.starts_with(&format!("remote:{A}:new-")), "{draft}");
+        let mut host = host(cx);
+        use h::OperationSupport as S;
+        assert_eq!(host.thread_presence(draft.clone()), h::Existence::Present);
+        assert_eq!(host.thread_support(draft.clone(), "send".into()), S::Supported);
+        assert_eq!(host.thread_support(draft.clone(), "interrupt".into()), S::Unavailable);
+        let info = host.thread(draft.clone()).unwrap();
+        assert_eq!(info.cwd, remote_path());
+        assert!(host.thread_items(draft.clone()).is_empty());
+        let described = host.remote_draft(draft.clone()).unwrap();
+        assert_eq!(described.path, SHARED_PATH);
+        assert_eq!(described.project, remote_path());
+        assert!(described.thread.is_none());
+        assert_eq!(host.remote_thread_info(draft.clone()).unwrap().path, SHARED_PATH);
+        // Settings on a draft are what the thread will start with.
+        let effects = vec![
+            Effect::SetModel(draft.clone(), Some("hal.claude:opus".into())),
+            Effect::SetMode(draft.clone(), t::PermissionMode::Plan),
+        ];
+        registry::apply_effects("hal.composer", effects, cx);
+        let described = host.remote_draft(draft.clone()).unwrap();
+        assert_eq!(described.model.as_deref(), Some("hal.claude:opus"));
+        assert_eq!(described.mode, Some(t::PermissionMode::Plan));
+        // Its first message starts it: one new-thread send.
+        let send = Effect::Send {
+            thread: draft.clone(),
+            text: "start here".into(),
+            attachments: Vec::new(),
+            envelope: Default::default(),
+        };
+        registry::apply_effects("hal.composer", vec![send], cx);
+        let sends = host.remote_sends(draft.clone());
+        assert_eq!(sends.len(), 1);
+        assert!(sends[0].new_thread);
+        // A folder of a server that isn't paired makes no draft.
+        registry::apply_effects("hal.sidebar", vec![Effect::NewThread(Some(qualify(B, "/x")))], cx);
+        assert_eq!(state.read(cx).active_id(cx), Some(draft));
+    });
+}
+
+/// An answer goes only to a prompt still pending as last heard: a stale one
+/// is refused here, with a toast, and nothing is asked of the server.
+#[test]
+fn a_stale_answer_is_refused() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let answer = Effect::AnswerPermission {
+            thread: remote_id(),
+            tool: "remote-7".into(),
+            allow: true,
+            always: false,
+        };
+        registry::apply_effects("hal.conversation", vec![answer], cx);
+        let toasts = cx.global::<crate::plugins::notifications::Notifications>().items();
+        assert!(toasts.iter().any(|n| n.source == actions::SOURCE && n.title.contains("waiting")));
+    });
+}
+
+/// Pins of remote threads are this computer's, by qualified id.
+#[test]
+fn remote_pins_are_kept_here_by_id() {
+    let app = colliding_app();
+    app.update(|cx| {
+        registry::apply_effects("hal.sidebar", vec![Effect::PinThread(remote_id(), None)], cx);
+        let mut host = host(cx);
+        assert_eq!(host.remote_pinned(remote_path()), [remote_id()]);
+        assert!(
+            host.projects().iter().all(|p| p.pinned.is_empty() || !p.pinned.contains(&remote_id()))
+        );
+        registry::apply_effects("hal.sidebar", vec![Effect::UnpinThread(remote_id())], cx);
+        assert!(host.remote_pinned(remote_path()).is_empty());
     });
 }

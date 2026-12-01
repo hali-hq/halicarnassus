@@ -315,3 +315,55 @@ fn a_removal_without_a_new_list_is_confirmed() {
     assert_eq!(mirror.presence(r(A, "t2")), Presence::Present);
     assert_eq!(mirror.server(A).unwrap().projects[0].threads, ["t2"]);
 }
+
+#[test]
+fn details_belong_to_the_item_as_it_was_asked_for() {
+    use hal_remote_client::{DetailKey, DetailState, DetailUpdate};
+    use proto::DetailPart::ToolOutput;
+    let mut m = Mirror::default();
+    m.set_servers(vec![info(A, ServerState::Connected)]);
+    m.apply(A, synced(vec![project("/p", &["t"])], vec![summary("t", "/p")]));
+    m.set_consumers(&shown(&[(A, "t", 1)]));
+    let with_rev = |rev| {
+        let mut item = notice(1, 0, "x");
+        item.meta = Some(Box::new(proto::ItemMeta { rev, ..Default::default() }));
+        item
+    };
+    let held_rev = |m: &Mirror| m.transcript(r(A, "t")).unwrap().keys().next().unwrap().1;
+    m.apply(
+        A,
+        Changes { transcripts: vec![patch("t", true, vec![with_rev(5)], 1)], ..Default::default() },
+    );
+    // Asked once per revision: a second ask while it loads starts nothing.
+    assert!(m.detail_asked(r(A, "t"), 1, &[ToolOutput]));
+    assert!(!m.detail_asked(r(A, "t"), 1, &[ToolOutput]));
+    assert_eq!(m.transcript(r(A, "t")).unwrap().detail_state(1), Some((true, None, false)));
+    let before = held_rev(&m);
+    let key = DetailKey { thread: "t".into(), item: 1, part: ToolOutput };
+    let ready = DetailState::Ready { text: "the whole output".into(), truncated: true };
+    let update = DetailUpdate { key: key.clone(), rev: 5, state: ready };
+    assert_eq!(m.detail(A, update), Some(1));
+    // Its row draws again, with the whole of it.
+    assert_ne!(held_rev(&m), before);
+    let held = m.transcript(r(A, "t")).unwrap();
+    assert_eq!(held.detail(held.item(1).unwrap(), ToolOutput), Some("the whole output"));
+    assert_eq!(held.detail_state(1), Some((false, None, true)));
+    // The item changed: what came was for the one before, and it's asked again.
+    m.apply(
+        A,
+        Changes {
+            transcripts: vec![patch("t", false, vec![with_rev(6)], 1)],
+            ..Default::default()
+        },
+    );
+    let held = m.transcript(r(A, "t")).unwrap();
+    assert_eq!(held.detail(held.item(1).unwrap(), ToolOutput), None);
+    assert!(m.detail_asked(r(A, "t"), 1, &[ToolOutput]));
+    // A detail for a thread nobody holds changes nothing.
+    let stray = DetailUpdate {
+        key: DetailKey { thread: "other".into(), ..key },
+        rev: 1,
+        state: DetailState::Loading,
+    };
+    assert_eq!(m.detail(A, stray), None);
+}

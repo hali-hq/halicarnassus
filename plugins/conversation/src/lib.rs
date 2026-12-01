@@ -1952,7 +1952,7 @@ fn fold_button(thread: &str, item: u64, folded: bool) -> El {
 
 /// "From “<thread title>”" (which opens that thread), "From Tasks" (a
 /// plugin) or "From Claude session “<name>”", above a message the user didn't
-/// type; "From <phone>" above one they typed on their phone.
+/// type; "From <device>" above one they typed on a paired phone or computer.
 fn sender_label(thread: &str, item: u64, sender: &MessageSender) -> El {
     let (kind, id) = sender.reference.split_once(':').unwrap_or(("", &sender.reference));
     let (glyph, name, tip) = match kind {
@@ -1961,11 +1961,9 @@ fn sender_label(thread: &str, item: u64, sender: &MessageSender) -> El {
         }
         "thread" => ("bot", format!("“{}”", sender.name), "Sent by another thread"),
         "plugin" => ("puzzle", sender.name.clone(), "Sent by a plugin"),
-        "mobile" => (
-            "globe",
-            sender.name.clone(),
-            "You sent it from the Halicarnassus mobile app, over remote access",
-        ),
+        "mobile" => {
+            ("globe", sender.name.clone(), "You typed it on another device, over remote access")
+        }
         _ => ("bot", format!("Session “{}”", sender.name), "Sent by a session outside the app"),
     };
     let name_el = div().text_color("text-muted").child(text(name).nowrap());

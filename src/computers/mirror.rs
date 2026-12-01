@@ -20,7 +20,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use hal_remote_client::{Changes, Connection, RawPatch};
+use hal_remote_client::{Changes, Connection, DetailState, DetailUpdate, RawPatch};
 use hal_remote_proto as proto;
 
 use super::ids::{Remote, qualify};
@@ -118,6 +118,9 @@ pub struct Held {
     /// Items the user expanded here (a tool's output, thinking): this
     /// app's own, never sent.
     expanded: HashSet<u64>,
+    /// What expanding items fetched of them, by item and part, for the
+    /// item's revision ([`proto::ItemMeta::rev`]) it was asked at.
+    details: HashMap<(u64, proto::DetailPart), Detail>,
     /// Views showing it.
     consumers: u32,
     /// What it holds, by [`item_bytes`].
@@ -126,7 +129,73 @@ pub struct Held {
     shown_at: u64,
 }
 
+/// The rest of an item, fetched when it was expanded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Detail {
+    /// The item's revision it's for.
+    pub rev: u64,
+    pub state: DetailState,
+    /// A subagent's steps ([`proto::DetailPart::SubSteps`]), parsed once
+    /// when they came rather than on every read.
+    pub steps: Vec<proto::SubStep>,
+}
+
+impl Detail {
+    fn new(rev: u64, state: DetailState) -> Self {
+        Detail { rev, state, steps: Vec::new() }
+    }
+}
+
 impl Held {
+    /// The rest of `item`'s `part`, if it came for the item as it is now.
+    pub fn detail(&self, item: &proto::Item, part: proto::DetailPart) -> Option<&str> {
+        let rev = item.meta.as_ref()?.rev;
+        match self.details.get(&(item.id, part))? {
+            Detail { rev: at, state: DetailState::Ready { text, .. }, .. } if *at == rev => {
+                Some(text)
+            }
+            _ => None,
+        }
+    }
+
+    /// A subagent's steps of `item`, if they came for the item as it is now.
+    pub fn sub_steps(&self, item: &proto::Item) -> Option<&[proto::SubStep]> {
+        let rev = item.meta.as_ref()?.rev;
+        let detail = self.details.get(&(item.id, proto::DetailPart::SubSteps))?;
+        let ready = matches!(detail.state, DetailState::Ready { .. });
+        (detail.rev == rev && ready).then_some(detail.steps.as_slice())
+    }
+
+    /// How fetching the rest of item `item` stands: (loading, error,
+    /// truncated); none if nothing was asked.
+    pub fn detail_state(&self, item: u64) -> Option<(bool, Option<String>, bool)> {
+        let mut found = None;
+        for ((id, _), detail) in &self.details {
+            if *id != item {
+                continue;
+            }
+            let (loading, error, truncated) = found.get_or_insert((false, None, false));
+            match &detail.state {
+                DetailState::Loading => *loading = true,
+                DetailState::Failed(why) => *error = Some(why.clone()),
+                DetailState::Ready { truncated: cut, .. } => *truncated |= *cut,
+                DetailState::Outdated => {}
+            }
+        }
+        found
+    }
+
+    fn detail_bytes(&self) -> usize {
+        self.details
+            .values()
+            .map(|d| match &d.state {
+                DetailState::Ready { text, .. } => text.len(),
+                DetailState::Failed(why) => why.len(),
+                DetailState::Loading | DetailState::Outdated => 0,
+            })
+            .sum()
+    }
+
     /// (item id, revision), oldest first.
     #[cfg(test)]
     pub fn keys(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
@@ -217,7 +286,8 @@ impl Held {
         }
         self.places = self.items.iter().enumerate().map(|(i, item)| (item.id, i)).collect();
         self.expanded.retain(|id| self.places.contains_key(id));
-        self.bytes = self.items.iter().map(item_bytes).sum();
+        self.details.retain(|(id, _), _| self.places.contains_key(id));
+        self.bytes = self.items.iter().map(item_bytes).sum::<usize>() + self.detail_bytes();
         changed
     }
 }
@@ -438,6 +508,57 @@ impl Mirror {
 
     pub fn transcript(&self, thread: Remote) -> Option<&Held> {
         self.transcripts.get(&(thread.server.to_owned(), thread.id.to_owned()))
+    }
+
+    /// Parts `parts` of item `item` of `thread` are to be fetched: whether
+    /// any isn't already, for the item as it is now (failed ones are asked
+    /// again).
+    pub fn detail_asked(&mut self, thread: Remote, item: u64, parts: &[proto::DetailPart]) -> bool {
+        let key = (thread.server.to_owned(), thread.id.to_owned());
+        let Some(held) = self.transcripts.get_mut(&key) else { return false };
+        let Some(rev) = held.item(item).and_then(|i| i.meta.as_ref()).map(|m| m.rev) else {
+            return false;
+        };
+        let mut new = false;
+        for part in parts {
+            let detail = held
+                .details
+                .entry((item, *part))
+                .or_insert_with(|| Detail::new(0, DetailState::Outdated));
+            let asked = detail.rev == rev
+                && !matches!(detail.state, DetailState::Failed(_) | DetailState::Outdated);
+            if !asked {
+                *detail = Detail::new(rev, DetailState::Loading);
+                new = true;
+            }
+        }
+        new
+    }
+
+    /// A detail of `server`'s came, failed or went out of date: the item's
+    /// count of its thread if it's held (its row draws again).
+    pub fn detail(&mut self, server: &str, update: DetailUpdate) -> Option<u64> {
+        let key = (server.to_owned(), update.key.thread.clone());
+        let held = self.transcripts.get_mut(&key)?;
+        let place = *held.places.get(&update.key.item)?;
+        let rev = held.items[place].meta.as_ref().map_or(0, |m| m.rev);
+        // A refusal says rev 0: it's for the item as it is.
+        let rev = if update.rev == 0 { rev } else { update.rev };
+        let mut detail = Detail::new(rev, update.state);
+        if let (proto::DetailPart::SubSteps, DetailState::Ready { text, truncated }) =
+            (update.key.part, &detail.state)
+        {
+            detail.steps = serde_json::from_str(text).unwrap_or_default();
+            // Held once, parsed: the text isn't read again.
+            detail.state = DetailState::Ready { text: String::new(), truncated: *truncated };
+        }
+        held.details.insert((update.key.item, update.key.part), detail);
+        held.bytes = held.items.iter().map(item_bytes).sum::<usize>() + held.detail_bytes();
+        self.next_rev += 1;
+        held.revs[place] = self.next_rev;
+        let len = held.len() as u64;
+        self.evict();
+        Some(len)
     }
 
     /// Expand an item, or fold it again. Whether the item is held.

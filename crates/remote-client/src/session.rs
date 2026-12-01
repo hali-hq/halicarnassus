@@ -339,6 +339,21 @@ pub struct Changes {
     /// Item details asked for ([`Session::request_detail`]) that loaded,
     /// failed or went out of date.
     pub details: Vec<DetailUpdate>,
+    /// The messages and new threads not answered yet (by their ops, in
+    /// op order), when that list or whether one went out changed: see
+    /// [`HeldOp`].
+    pub held: Option<Vec<HeldOp>>,
+}
+
+/// A message or new thread with an op ([`Session::call`]) not answered yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldOp {
+    pub op: String,
+    /// It went out at least once: the host may have run it, so it can't be
+    /// cancelled ([`Session::cancel_held`]) and, past [`HOLD_MS`], it ends
+    /// [`crate::Error::Unconfirmed`] rather than
+    /// [`crate::Error::Expired`].
+    pub sent: bool,
 }
 
 /// Where the connection stands, for the caller to show.
@@ -530,6 +545,8 @@ pub struct Session<E = ()> {
     /// What the client does beyond this.
     ext: E,
     dirty: Dirty,
+    /// The held ops last reported ([`Changes::held`]).
+    reported_held: Vec<HeldOp>,
     /// A [`Effect::Wake`] is out that the app hasn't answered.
     woken: bool,
     effects: Vec<Effect>,
@@ -590,6 +607,7 @@ impl<E: Extension> Session<E> {
             withdrawn_notifications: Vec::new(),
             plugins: Arc::default(),
             dirty: Dirty { connection: true, ..Dirty::default() },
+            reported_held: Vec::new(),
             woken: false,
             effects: Vec::new(),
         }
@@ -1161,23 +1179,44 @@ impl<E: Extension> Session<E> {
     /// [`MAX_HELD`]. Anything else fails at once when not connected: the
     /// user should see that.
     pub fn call(&mut self, request: Request, responder: Option<Responder>) -> Result<(), Error> {
+        self.call_made(request, responder, None).map_err(|(error, _)| error)
+    }
+
+    /// [`Session::call`], answering a failure through `responder` too, so
+    /// whoever waits on it hears of every outcome in one place. A held
+    /// message or new thread counts its [`HOLD_MS`] from `made_ms` (the
+    /// [`Clock`]'s time when the user made it: it may have waited for its
+    /// images to upload first) rather than from now.
+    pub fn request(&mut self, request: Request, responder: Responder, made_ms: Option<u64>) {
+        if let Err((error, Some(responder))) = self.call_made(request, Some(responder), made_ms) {
+            let _ = responder.send(Err(error));
+        }
+    }
+
+    fn call_made(
+        &mut self,
+        request: Request,
+        responder: Option<Responder>,
+        made_ms: Option<u64>,
+    ) -> Result<(), (Error, Option<Responder>)> {
         let (op, responder) = match (op_of(&request).map(str::to_owned), responder) {
             (Some(op), Some(responder)) => (op, responder),
             (_, responder) => {
                 if !self.ready() {
-                    return Err(Error::NotConnected);
+                    return Err((Error::NotConnected, responder));
                 }
                 self.send(request, Pending::Call(responder));
                 return Ok(());
             }
         };
         if !self.ready() && !self.can_hold() {
-            return Err(Error::NotConnected);
+            return Err((Error::NotConnected, Some(responder)));
         }
         if self.held_count() >= MAX_HELD {
-            return Err(Error::TooManyWaiting);
+            return Err((Error::TooManyWaiting, Some(responder)));
         }
-        let held = Held { op, request, responder, since_ms: self.clock.now(), sent: false };
+        let since_ms = made_ms.unwrap_or_else(|| self.clock.now());
+        let held = Held { op, request, responder, since_ms, sent: false };
         if self.ready() {
             self.send(held.request.clone(), Pending::Retry(Box::new(held)));
         } else {
@@ -1186,6 +1225,8 @@ impl<E: Extension> Session<E> {
                 self.arm_hold_check();
             }
         }
+        // Whoever shows held ops hears of this one ([`Changes::held`]).
+        self.wake();
         Ok(())
     }
 
@@ -1760,7 +1801,27 @@ impl<E: Extension> Session<E> {
             withdrawn_notifications: std::mem::take(&mut self.withdrawn_notifications),
             plugins: dirty.plugins.then(|| self.plugins.clone()),
             details: self.details.take_updates(),
+            held: self.held_changes(),
         }
+    }
+
+    /// The held ops now, if they aren't what was last reported.
+    fn held_changes(&mut self) -> Option<Vec<HeldOp>> {
+        let waiting = self.resend.iter();
+        let pending = self.pending.values().filter_map(|p| match p {
+            Pending::Retry(held) => Some(&**held),
+            _ => None,
+        });
+        let mut now: Vec<HeldOp> = waiting
+            .chain(pending)
+            .map(|held| HeldOp { op: held.op.clone(), sent: held.sent })
+            .collect();
+        now.sort_by(|a, b| a.op.cmp(&b.op));
+        if now == self.reported_held {
+            return None;
+        }
+        self.reported_held = now.clone();
+        Some(now)
     }
 
     /// Report everything held again with the next changes: the projects,

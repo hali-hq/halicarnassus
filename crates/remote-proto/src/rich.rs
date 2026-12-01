@@ -21,6 +21,12 @@ pub enum Feature {
     /// Opening a thread doesn't mark it seen; [`crate::Request::MarkSeen`]
     /// does.
     SeenApart,
+    /// Every turn-finished and needs-input [`crate::Event::Notify`], even
+    /// when the host's own user is at it: the client (another computer
+    /// rather than a phone) applies its own focus policy. Without it the
+    /// host holds back alerts for turns not sent from the client while its
+    /// user had input in the last two minutes, as it does for phones.
+    AllAlerts,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -28,7 +34,8 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 3] = [Feature::RichItems, Feature::ItemDetail, Feature::SeenApart];
+    pub const ALL: [Feature; 4] =
+        [Feature::RichItems, Feature::ItemDetail, Feature::SeenApart, Feature::AllAlerts];
 
     /// The features of `asked` that `known` has too, once each, in
     /// [`Feature::ALL`]'s order: what a host grants, and what a client takes

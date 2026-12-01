@@ -54,7 +54,7 @@ impl Composer {
             return;
         }
         let Some(info) = host::thread(thread) else { return };
-        let models = all_models();
+        let models = models_for(&info);
         let (current, _) = model_name(&info, &models);
         let initial = current
             .and_then(|id| listed(&info, &models).iter().position(|m| model_id(m) == id))
@@ -74,7 +74,7 @@ impl Composer {
     /// effort, Escape closes.
     pub(crate) fn model_key(&mut self, state: &InputState, thread: &str, key: &str) {
         let Some(info) = host::thread(thread) else { return };
-        let models = all_models();
+        let models = models_for(&info);
         let listed = listed(&info, &models);
         let rows = matching(&listed, self.model_menu.query());
         match self.model_menu.on_key(state, key, rows.len()) {
@@ -106,10 +106,12 @@ impl Composer {
 
     /// Switch `thread` to model `id` (if it isn't on it) and close the menu.
     pub(crate) fn pick_model(&mut self, thread: &str, info: &ThreadInfo, id: &str) {
-        let (current, _) = model_name(info, &all_models());
+        let (current, _) = model_name(info, &models_for(info));
         if current.as_deref() != Some(id) {
             host::set_model(thread, Some(id));
-            pin_effort(thread);
+            if !hal_sdk::is_remote(thread) {
+                pin_effort(thread);
+            }
             if let Some(info) = host::thread(thread) {
                 notify_model(&info, Some(id));
             }
@@ -120,7 +122,7 @@ impl Composer {
     /// The menu, drawn above the model chip: the filter, the effort levels
     /// (always in view), then the matching models, one compact line each.
     pub(crate) fn model_menu(&self, info: &ThreadInfo) -> El {
-        let models = all_models();
+        let models = models_for(info);
         let (current, _) = model_name(info, &models);
         let listed = listed(info, &models);
         let rows = matching(&listed, self.model_menu.query());

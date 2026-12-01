@@ -302,6 +302,9 @@ pub enum Effect {
     Watch(PathBuf, bool),
     /// `load-earlier`: read further back in a remote thread.
     LoadEarlier(String),
+    /// `remote-send-act`: cancel, retry or forget a send to another
+    /// computer, by its id.
+    RemoteSend(String, wit::hal::plugin::host::RemoteSendAction),
     /// `move-to-new-worktree`: move an untouched thread into a new worktree
     /// named after its title, the one `text` (its first message) gets.
     MoveToWorktree {

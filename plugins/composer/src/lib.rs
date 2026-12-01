@@ -970,7 +970,7 @@ impl Composer {
                         self.submit(thread, queue);
                     }
                 } else if let Some(thread) = id.strip_prefix("composer:")
-                    && !hal_sdk::is_remote(thread)
+                    && (!hal_sdk::is_remote(thread) || hal_sdk::remote::supports(thread, "attach"))
                 {
                     let st = self.threads.entry(thread.to_owned()).or_default();
                     st.attachments.extend(attachments.into_iter().map(Att::from));
@@ -1261,8 +1261,12 @@ impl Composer {
         }
     }
 
+    /// Saved: never another computer's threads' drafts (Welcome doesn't
+    /// make those, but nothing of them is kept on disk either way).
     fn save_setup_drafts(&self) {
-        host::kv_set("setup-drafts", util::save(&self.setup_drafts).as_deref());
+        let mut kept = self.setup_drafts.clone();
+        kept.retain(|thread, _| !hal_sdk::is_remote(thread));
+        host::kv_set("setup-drafts", util::save(&kept).as_deref());
     }
 
     /// What's kept of it (over a reload, and in the session store): nothing
@@ -1288,8 +1292,16 @@ impl Composer {
         }
         // A thread on another computer that can't take messages (yet): keep
         // the draft rather than send it nowhere.
-        if hal_sdk::is_remote(thread) && !hal_sdk::remote::supports(thread, "send") {
-            host::log("not sending: threads on other computers are read-only for now");
+        let remote = hal_sdk::is_remote(thread);
+        if remote && !hal_sdk::remote::supports(thread, "send") {
+            host::log("not sending: this thread on another computer can't take messages");
+            return;
+        }
+        // A new remote thread takes one message to start: the next waits
+        // until it has, or (unconfirmed) until the first is retried or
+        // dismissed, which can't start it twice.
+        if remote && host::remote_sends(thread).iter().any(|s| s.new_thread && starting(s)) {
+            host::log("not sending: the new thread on the other computer is still starting");
             return;
         }
         let st = self.threads.entry(thread.to_owned()).or_default();
@@ -1304,12 +1316,20 @@ impl Composer {
         }
         let mut text = std::mem::take(&mut st.text);
         let mentions = std::mem::take(&mut st.mentions);
-        let mut contexts: Vec<String> = mentioned_threads(&text, &mentions, thread)
-            .iter()
-            .filter_map(|id| thread_context(id))
-            .collect();
+        // Nothing of this computer goes to another one's thread with it:
+        // no mentioned thread's context, no file's.
+        let mut contexts: Vec<String> = if remote {
+            Vec::new()
+        } else {
+            mentioned_threads(&text, &mentions, thread)
+                .iter()
+                .filter_map(|id| thread_context(id))
+                .collect()
+        };
         let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
-        contexts.extend(mention_contexts(&text, &cwd));
+        if !remote {
+            contexts.extend(mention_contexts(&text, &cwd));
+        }
         for context in contexts {
             text.push_str("\n\n");
             text.push_str(&context);
@@ -1319,6 +1339,7 @@ impl Composer {
         // title is in and git is done). A thread moved to an existing worktree
         // sends directly there without creating another one.
         if self.worktree.default_new
+            && !remote
             && let Some(info) = host::thread(thread)
             && can_start_new_worktree(&info)
             && let Err(err) = host::move_to_new_worktree(thread, &text)
@@ -1331,7 +1352,9 @@ impl Composer {
         st.completion = None;
         st.dismissed = None;
         st.hovered_attachment = None;
-        pin_effort(thread);
+        if !remote {
+            pin_effort(thread);
+        }
         if queue {
             host::queue_message(thread, &text, &attachments);
         } else {
@@ -1351,13 +1374,18 @@ impl Composer {
     /// downscaled); they arrive as `input-attachments` for
     /// "import:<n>:<thread>", and show as pending until then.
     fn attach_paths(&mut self, thread: &str, paths: Vec<String>) {
-        // This computer's files mean nothing to another computer's thread,
-        // and nothing here picks bytes to upload to one (yet).
-        if hal_sdk::is_remote(thread) && !hal_sdk::remote::supports(thread, "files") {
+        // This computer's files mean nothing to another computer's thread:
+        // only pictures go there, imported here and uploaded with the
+        // message (`attach`), never mentions of local files.
+        let remote = hal_sdk::is_remote(thread) && !hal_sdk::remote::supports(thread, "files");
+        if remote && !hal_sdk::remote::supports(thread, "attach") {
             return;
         }
-        let (images, others): (Vec<String>, Vec<String>) =
+        let (images, mut others): (Vec<String>, Vec<String>) =
             paths.into_iter().partition(|path| is_image(path));
+        if remote {
+            others.clear();
+        }
         if !images.is_empty() {
             let n = self.next_import;
             self.next_import += 1;
@@ -2047,7 +2075,7 @@ impl Composer {
         }
         let intercept: Vec<&str> = intercept.iter().map(String::as_str).collect();
 
-        let models = all_models();
+        let models = models_for(info);
         let (_, model_label) = model_name(info, &models);
         // Shown whole however narrow the pane: the model's name gives way.
         let effort = pinned_effort(info, &models).map(|e| effort_label(&e));
@@ -3360,6 +3388,30 @@ thread_local! {
     static PROVIDERS: std::cell::RefCell<models::Providers> = std::cell::RefCell::new(models::Providers::default());
     /// [`KNOWN_MODELS_KEY`], read on first use.
     static KNOWN: std::cell::RefCell<Option<Known>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether a send to another computer may yet start what it's for: on its
+/// way, or unconfirmed (it may have).
+fn starting(send: &hal_sdk::host::RemoteSend) -> bool {
+    !matches!(send.state, hal_sdk::host::RemoteSendState::Failed)
+}
+
+/// The models thread `info` can pick: another computer's own for its
+/// threads (and its new ones), this one's for the rest.
+fn models_for(info: &ThreadInfo) -> Vec<ModelInfo> {
+    if !hal_sdk::is_remote(&info.id) {
+        return all_models();
+    }
+    host::remote_models(&info.id)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| ModelInfo {
+            value: m.value,
+            display_name: m.display_name,
+            description: m.description,
+            effort_levels: m.effort_levels,
+        })
+        .collect()
 }
 
 /// Every provider's models (see `host::models`), noting who provides what.
