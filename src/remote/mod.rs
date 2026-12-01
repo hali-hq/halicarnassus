@@ -1174,6 +1174,10 @@ fn check_tailscale(repair: bool, cx: &mut App) {
                     verdict
                 }
                 Err(err) => {
+                    // Once per failure, not on every look while it lasts.
+                    if ts.status.as_ref().is_none_or(|old| old.as_ref().err() != Some(&err)) {
+                        log!("[remote] couldn't look at Tailscale: {err}");
+                    }
                     ts.status = Some(Err(err.clone()));
                     ts.serve = None;
                     Err(err)

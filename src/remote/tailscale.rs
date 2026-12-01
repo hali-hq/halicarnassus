@@ -135,6 +135,11 @@ pub fn serve_at(json: &str, dns_name: &str, port: u16, target: &str) -> Result<S
 fn run(cli: &Path, args: &[&str]) -> Result<String, String> {
     let mut child = Command::new(cli)
         .args(args)
+        // The Mac app's binary is the CLI only when it thinks a terminal
+        // started it (it looks at `TERM`): an app opened from the Dock or
+        // Spotlight has none, and without this every call failed with "The
+        // Tailscale GUI failed to start". Homebrew's `tailscale` ignores it.
+        .env("TAILSCALE_BE_CLI", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
