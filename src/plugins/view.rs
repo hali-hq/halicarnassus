@@ -639,7 +639,7 @@ fn nesting_refused(
 
 /// Whether a view mounted with `reference` and `props` shows a thread on
 /// another computer.
-fn shows_remote_thread(reference: &str, props: &str) -> bool {
+pub(crate) fn shows_remote_thread(reference: &str, props: &str) -> bool {
     use crate::computers::ids::is_remote;
     if reference.strip_prefix("thread:").is_some_and(is_remote) {
         return true;

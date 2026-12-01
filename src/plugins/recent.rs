@@ -87,6 +87,23 @@ pub fn visit(key: &str, cx: &mut App) {
     if !bump(&mut recent.keys, key) {
         return;
     }
+    changed(cx);
+}
+
+/// Drop the keys `gone` says went with what they named (a computer that was
+/// forgotten), and save if any did.
+pub fn forget(gone: impl Fn(&str) -> bool, cx: &mut App) {
+    let Some(recent) = cx.try_global::<Recent>() else { return };
+    if !recent.keys.iter().any(|k| gone(k)) {
+        return;
+    }
+    cx.global_mut::<Recent>().keys.retain(|k| !gone(k));
+    changed(cx);
+}
+
+/// The list changed: tell pickers, and schedule a save.
+fn changed(cx: &mut App) {
+    let recent = cx.default_global::<Recent>();
     recent.generation += 1;
     let saving = std::mem::replace(&mut recent.saving, true);
     // Pickers and ⌘K list what's recent first.

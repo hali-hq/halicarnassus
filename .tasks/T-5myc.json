@@ -8,6 +8,12 @@
       "by": "Paulius Imbrasas",
       "text": "Folded into T-km5m (one branch for pairing, the sidebar section and remote threads; decided with the user 2026-11-30). Close it with T-km5m. Design: docs/design/desktop-remote-client.md.",
       "thread": "Desktop remote session support"
+    },
+    {
+      "at": 1796156715,
+      "by": "Paulius Imbrasas",
+      "text": "Done with the remote client (T-km5m). Remote threads in the conversation view (read-only in T-iwvq; sending, pictures, approvals, interrupt, models and lazy details in T-zdxw and T-nj2q) were checked end to end in T-vd01: reconnect, cold restore, forgotten computers, and nothing remote written to disk.",
+      "thread": "T-vd01: remote client 5/5, end-to-end hardening"
     }
   ],
   "created": 1796077027,
@@ -18,7 +24,7 @@
   ],
   "priority": 3,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Remote threads in the conversation view, through the same host thread API",
-  "updated": 1796093439
+  "updated": 1796156715
 }

@@ -540,7 +540,7 @@ impl Plugin for Composer {
                 return Err("Usage: draft <thread> <text> [<path> <media type> <name>]…".into());
             };
             if !hal_sdk::remote::supports(thread, "send") {
-                return Err("Sending to this thread isn't available yet.".into());
+                return Err("This thread can't take messages.".into());
             }
             let st = self.threads.entry(thread.clone()).or_default();
             let (attachments, _) = attachments.as_chunks::<3>();
@@ -569,7 +569,7 @@ impl Plugin for Composer {
         }
         let thread = host::active_thread().ok_or("There's no active thread to write in.")?;
         if matches!(method, "insert" | "mention") && !hal_sdk::remote::supports(&thread, "send") {
-            return Err("Sending to this thread isn't available yet.".into());
+            return Err("This thread can't take messages.".into());
         }
         match method {
             "insert" => {
@@ -590,6 +590,13 @@ impl Plugin for Composer {
             "mention" => {
                 if args.is_empty() {
                     return Err("Usage: mention <path>…".into());
+                }
+                // This computer's files mean nothing to another's thread.
+                if hal_sdk::is_remote(&thread) && !hal_sdk::remote::supports(&thread, "files") {
+                    return Err(
+                        "Files on this computer can't be mentioned in another computer's thread."
+                            .into(),
+                    );
                 }
                 self.mention_paths(&thread, &args);
             }
@@ -634,8 +641,18 @@ impl Plugin for Composer {
         self.subscribe(thread.as_deref().filter(|_| view.surface == COMPOSER_PANEL));
         let Some(thread) = thread else { return div() };
         if !can_send {
-            // Driven by `thread-support("send")`: show plainly that sending
-            // isn't available yet rather than an input that drops messages.
+            // A remote thread whose computer was forgotten, or which its
+            // computer removed: the conversation says so already, once.
+            if hal_sdk::is_remote(&thread)
+                && matches!(
+                    host::thread_presence(&thread),
+                    host::Existence::Forgotten | host::Existence::Removed
+                )
+            {
+                return div();
+            }
+            // Driven by `thread-support("send")`: show plainly that this
+            // thread can't take messages rather than an input that drops them.
             if info.is_some() || hal_sdk::is_remote(&thread) {
                 return div()
                     .w_full()
@@ -1517,7 +1534,8 @@ impl Composer {
             let n = self.next_import;
             self.next_import += 1;
             self.threads.entry(thread.to_owned()).or_default().imports.start(n);
-            host::import_attachments(&format!("import:{n}:{thread}"), &images);
+            // For another computer's thread, held in memory only.
+            host::import_attachments_for(thread, &format!("import:{n}:{thread}"), &images);
         }
         self.mention_paths(thread, &others);
         host::focus_input(&input_id(thread));
@@ -2250,12 +2268,18 @@ impl Composer {
             Some(effort) => format!("{model_label} · {effort}"),
             None => model_label.clone(),
         };
-        let model_glyph = selected_model
-            .as_deref()
-            .and_then(|id| {
-                PROVIDERS.with(|p| p.borrow().provider_id(id).map(models::provider_icon))
-            })
-            .unwrap_or_else(|| model_icon(info));
+        let model_glyph = if is_remote {
+            // The server's model, by the provider its id names; nothing of
+            // this computer's providers.
+            remote::model_glyph(selected_model.as_deref())
+        } else {
+            selected_model
+                .as_deref()
+                .and_then(|id| {
+                    PROVIDERS.with(|p| p.borrow().provider_id(id).map(models::provider_icon))
+                })
+                .unwrap_or_else(|| model_icon(info))
+        };
         let (_, mode_label, _) =
             MODES.iter().find(|(m, _, _)| *m == info.mode).unwrap_or(&MODES[0]);
         let mode_color = match info.mode {
@@ -2527,14 +2551,16 @@ fn mode_menu(info: &ThreadInfo) -> El {
 }
 
 /// Plain text shown in the read-only composer card when `send` isn't supported.
+/// For a remote thread that's when its computer was forgotten (no name to
+/// show any more), or a new thread's draft that's gone.
 fn readonly_message(is_remote: bool, server_name: Option<&str>) -> String {
     match (is_remote, server_name) {
         (true, Some(name)) => {
-            format!("Read-only — sending messages to {name} isn't available yet.")
+            format!("Read-only — this thread can't take messages on {name} any more.")
         }
-        (true, None) => {
-            "Read-only — sending messages to remote threads isn't available yet.".to_owned()
-        }
+        (true, None) => "Read-only — that computer isn't paired any more. \
+                         Pair it again in Settings → Computers to send."
+            .to_owned(),
         (false, _) => "Read-only — sending messages isn't available for this thread.".to_owned(),
     }
 }
@@ -3364,11 +3390,12 @@ mod tests {
     fn readonly_message_names_server_when_known() {
         assert_eq!(
             readonly_message(true, Some("Linux box")),
-            "Read-only — sending messages to Linux box isn't available yet."
+            "Read-only — this thread can't take messages on Linux box any more."
         );
         assert_eq!(
             readonly_message(true, None),
-            "Read-only — sending messages to remote threads isn't available yet."
+            "Read-only — that computer isn't paired any more. \
+             Pair it again in Settings → Computers to send."
         );
         assert_eq!(
             readonly_message(false, None),

@@ -59,6 +59,20 @@ impl HostState {
     }
 }
 
+impl HostState {
+    /// `import-attachments(-for)`: this computer's image files `paths`,
+    /// imported for input `input`; `memory` when they're for another
+    /// computer's thread (held in memory only).
+    fn import_attachments_to(&mut self, input: String, paths: Vec<String>, memory: bool) {
+        let paths = paths
+            .into_iter()
+            .filter(|p| !ids::is_remote(p) && !crate::remote::is_secret(Path::new(p)))
+            .collect();
+        let name = self.plugin_name.clone();
+        self.effects.push(Effect::ImportAttachments(input, paths, name, memory));
+    }
+}
+
 impl Host for HostState {
     fn log(&mut self, message: String) {
         // In order with what it printed, and kept until it has an id.
@@ -863,11 +877,10 @@ impl Host for HostState {
             .map_err(|e| format!("{e:#}"))
     }
     fn import_attachments(&mut self, input: String, paths: Vec<String>) {
-        let paths = paths
-            .into_iter()
-            .filter(|p| !ids::is_remote(p) && !crate::remote::is_secret(Path::new(p)))
-            .collect();
-        self.effects.push(Effect::ImportAttachments(input, paths, self.plugin_name.clone()));
+        self.import_attachments_to(input, paths, false);
+    }
+    fn import_attachments_for(&mut self, thread: String, input: String, paths: Vec<String>) {
+        self.import_attachments_to(input, paths, ids::is_remote(&thread));
     }
 
     // ---- UI ----------------------------------------------------------------------

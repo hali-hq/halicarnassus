@@ -2421,12 +2421,16 @@ fn item_changes(
 /// it, which keeps phone alerts back for turns not sent from the phone.
 const MAC_ACTIVE_WINDOW: Duration = Duration::from_secs(120);
 
-fn should_notify_phone(mac_input_age: Option<Duration>, from_phone: bool) -> bool {
-    if from_phone {
-        return true;
+fn should_notify_phone(mac_input_age: Option<Duration>, from: convert::TurnFrom) -> bool {
+    match from {
+        convert::TurnFrom::Phone => true,
+        // The user is at that computer, which hears of it itself.
+        convert::TurnFrom::Computer => false,
+        convert::TurnFrom::Here => {
+            let at_mac = mac_input_age.is_some_and(|age| age < MAC_ACTIVE_WINDOW);
+            !at_mac
+        }
     }
-    let at_mac = mac_input_age.is_some_and(|age| age < MAC_ACTIVE_WINDOW);
-    !at_mac
 }
 
 fn broadcast_withdraw(thread_id: &str, cx: &App) {
@@ -2489,11 +2493,11 @@ fn notify(event: &AppEvent, cx: &mut App) {
     let Some(thread) = state.thread(thread_id, cx) else { return };
     let thread = thread.read(cx);
     // The audience first: a client with its own policy (another computer,
-    // `AllAlerts`) hears of every one; phones only when this Mac's user
-    // isn't at it, or the turn came from a phone.
+    // `AllAlerts`) hears of every one; phones only when the turn came from a
+    // phone, or from here while this Mac's user isn't at it (never one sent
+    // from another computer: the user is there).
     let input_age = crate::plugins::screen::mac_input_age(cx);
-    let from_phone = convert::last_turn_from_phone(thread);
-    let phones = should_notify_phone(input_age, from_phone);
+    let phones = should_notify_phone(input_age, convert::last_turn_from(thread));
     let conns = &cx.global::<Remote>().conns;
     if !conns.values().any(|c| hears_alert(c.granted, phones)) {
         return;
@@ -2792,7 +2796,7 @@ async fn answer(
                 // Ready first, so a failure doesn't lose the uploads.
                 entity.update(cx, |t, _| t.prepare_history())?;
                 let attachments = take_uploads(&device, &images, cx)?;
-                let envelope = from_device(&device, granted(conn, cx).all_alerts);
+                let envelope = from_device(&device, granted(conn, cx).computer);
                 entity.update(cx, |t, cx| {
                     if queue {
                         t.queue_with(text, attachments, envelope, cx);
@@ -3101,14 +3105,12 @@ fn allowed(conn: u64, device: &str, cx: &App) -> Result<(), String> {
     }
 }
 
-/// How a message the user typed on paired phone `device` is sent: marked as
-/// theirs, from the mobile app on that phone (the label in the transcript,
-/// the line the agent reads), and trusted, so a lone slash command runs as it
-/// would typed here.
-/// What a message typed on paired device `device` comes with. `computer`:
-/// the device is another computer running Halicarnassus (its connection asked for
-/// [`proto::Feature::AllAlerts`], which only computers do), so the agent
-/// reads "Halicarnassus on …" rather than "the mobile app on …".
+/// How a message the user typed on paired device `device` is sent: marked
+/// as theirs, from that device (the label in the transcript, the line the
+/// agent reads), and trusted, so a lone slash command runs as it would typed
+/// here. `computer`: the device said it is another computer running
+/// Halicarnassus ([`proto::Feature::Computer`]), so the agent reads
+/// "Halicarnassus on …" rather than "the mobile app on …".
 fn from_device(device: &str, computer: bool) -> Envelope {
     let name = SHARED.devices.peek().as_ref().and_then(|d| d.name(device));
     device_envelope(device, name, computer)
@@ -3307,7 +3309,7 @@ async fn new_thread(
             (None, None) => state.update(cx, |s, cx| s.start_thread_with(dir, None, setup, cx)),
         };
         if !prompt.trim().is_empty() || !attachments.is_empty() {
-            let envelope = from_device(device, granted(conn, cx).all_alerts);
+            let envelope = from_device(device, granted(conn, cx).computer);
             thread.update(cx, |t, cx| t.send_with(prompt, attachments, envelope, cx));
         }
         Ok(Response::ThreadStarted { thread: thread.read(cx).id.clone() })
@@ -3889,14 +3891,20 @@ mod tests {
     fn phone_notifications_suppress_only_active_mac_turns() {
         let recent = Some(Duration::from_secs(30));
         let stale = Some(MAC_ACTIVE_WINDOW);
+        use convert::TurnFrom::{Computer, Here, Phone};
         // Input anywhere on the Mac lately, for a Mac-originated turn: suppressed.
-        assert!(!should_notify_phone(recent, false));
+        assert!(!should_notify_phone(recent, Here));
         // The Mac idle past the window: notify.
-        assert!(should_notify_phone(stale, false));
+        assert!(should_notify_phone(stale, Here));
         // No idle time to go on: notify rather than lose the alert.
-        assert!(should_notify_phone(None, false));
+        assert!(should_notify_phone(None, Here));
         // Turn sent from a phone: always notify, even with someone at the Mac.
-        assert!(should_notify_phone(recent, true));
+        assert!(should_notify_phone(recent, Phone));
+        // Sent from another computer: the user's there, so never, even on a
+        // headless server with no input to go on.
+        for age in [recent, stale, None] {
+            assert!(!should_notify_phone(age, Computer));
+        }
     }
 
     #[test]
@@ -3905,7 +3913,7 @@ mod tests {
         let computer = rich::Granted::of(&proto::Feature::ALL);
         // Someone at this Mac, a turn not from a phone: the phone's held back,
         // another computer decides for itself.
-        let phones = should_notify_phone(Some(Duration::from_secs(5)), false);
+        let phones = should_notify_phone(Some(Duration::from_secs(5)), convert::TurnFrom::Here);
         assert!(!hears_alert(phone, phones));
         assert!(hears_alert(computer, phones));
         assert!(hears_alert(phone, true) && hears_alert(computer, true));

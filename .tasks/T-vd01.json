@@ -21,6 +21,12 @@
       "by": "Paulius Imbrasas",
       "text": "From the T-nj2q review (2026-12-01): attaching an image to a remote thread still goes through host::import_attachments -> store_bytes, so the picture is written to this machine's data folder before upload. Decide whether remote attachments should stay strictly in memory, and verify it either way.",
       "thread": "Desktop remote session support"
+    },
+    {
+      "at": 1796156711,
+      "by": "Paulius Imbrasas",
+      "text": "Stage 5 landed (branch remote-client-hardening, squash-merged to main). New `Feature::Computer` in the protocol, compatible both ways. Phones aren't alerted for turns typed at another computer. Pictures attached to remote threads are held in memory only (src/computers/outgoing.rs, WIT `import-attachments-for`). The persistence audit found and fixed remote content saved in the notification history and in conversation question drafts, recent keys left after forget, schedules accepting remote folders, and composer `mention` into remote threads. Read-only remote panes are reworded, and the model chip draws the server's provider. Checked end to end with two colliding headless servers and a background client; Android core, remote-client and JVM tests pass. Idle, streaming, hidden-tab and heap numbers are in docs/history/2026-12-01.md. Follow-ups: T-7tnq (smoke test typing), T-8erz (long replies kept in memory), T-ldl2 (gaps in long text).",
+      "thread": "T-vd01: remote client 5/5, end-to-end hardening"
     }
   ],
   "created": 1796094805,
@@ -31,7 +37,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Remote client 5/5: end-to-end hardening and measurements",
-  "updated": 1796148220
+  "updated": 1796156711
 }

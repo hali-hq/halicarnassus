@@ -131,6 +131,11 @@ impl Pictures {
 /// here, nothing until then. Never reads a file.
 pub fn element(path: &str, cx: &mut App) -> Img {
     let nothing = || img(ImageSource::Custom(Arc::new(|_, _| None)));
+    // One the user attached here for another computer, not yet sent.
+    if super::outgoing::is_handle(path) {
+        return super::outgoing::image(path, cx)
+            .map_or_else(nothing, |i| img(ImageSource::Image(i)));
+    }
     let Some((server, thread, image)) = parse(path) else { return nothing() };
     if !cx.has_global::<Remotes>() {
         return nothing();

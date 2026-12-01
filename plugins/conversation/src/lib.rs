@@ -198,7 +198,7 @@ impl Plugin for Conversation {
     }
 
     fn save_state(&self) -> Option<String> {
-        util::save(self)
+        Some(saved(self))
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -776,6 +776,19 @@ fn group_key(
     };
     let state = if folded { "f" } else { "o" };
     format!("{thread}|g:{first}:{}:{count}:{status}:{state}:{}", last.id, last.rev)
+}
+
+/// What's kept of the conversation's state (over a reload, and in the
+/// session store): no half-written answers to another computer's questions,
+/// which stay in memory only.
+fn saved(conversation: &Conversation) -> String {
+    let mut saved = hal_sdk::json::Persist::to_json(conversation);
+    if let hal_sdk::json::Value::Object(map) = &mut saved
+        && let Some(hal_sdk::json::Value::Object(drafts)) = map.get_mut("drafts")
+    {
+        drafts.retain(|slot, _| !slot_thread(slot).is_some_and(hal_sdk::is_remote));
+    }
+    saved.to_string()
 }
 
 /// The thread of a "<thread>|<item>" slot.
@@ -1613,7 +1626,7 @@ impl Conversation {
                     .text_xs()
                     .text_color("text-muted")
                     .child(icon("info").size(12.).text_color("text-faint"))
-                    .child("Answering questions on another computer isn't available yet."),
+                    .child("Can't answer: that computer isn't paired any more."),
             );
         }
         let ready = self.answers(&slot, &questions).is_some();
@@ -2646,7 +2659,7 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
                 .text_xs()
                 .text_color("text-muted")
                 .child(icon("info").size(12.).text_color("text-faint"))
-                .child("Approving prompts on another computer isn't available yet.")
+                .child("Can't answer: that computer isn't paired any more.")
         })
 }
 
@@ -3611,6 +3624,17 @@ export_plugin!(Conversation);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_to_other_computers_questions_are_never_saved() {
+        let mut conversation = Conversation::default();
+        let draft = || Draft { other: vec!["my half-written answer".into()], ..Draft::default() };
+        conversation.drafts.insert("remote:s1:t1|7".into(), draft());
+        conversation.drafts.insert("5d2c-local|7".into(), draft());
+        let saved = saved(&conversation);
+        assert!(saved.contains("5d2c-local|7"), "{saved}");
+        assert!(!saved.contains("remote:s1:t1"), "{saved}");
+    }
 
     #[test]
     fn a_pane_and_its_header_share_a_dock_answer_and_two_panes_dont() {

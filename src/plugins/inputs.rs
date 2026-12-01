@@ -183,12 +183,27 @@ fn on_input_event(
                 return;
             };
             let bytes = image.bytes.clone();
-            let task = cx.background_spawn(async move {
-                attachments::store_bytes(bytes, media_type, "Pasted image".into())
-                    .inspect_err(|err| log!("[inputs] couldn't store pasted image: {err:#}"))
-                    .into_iter()
-                    .collect()
-            });
+            let name = "Pasted image".to_owned();
+            let task = if for_remote_thread(plugin, input_id, cx) {
+                cx.background_spawn(async move {
+                    let prepared = attachments::prepare_bytes(bytes, media_type)
+                        .inspect_err(|err| log!("[inputs] couldn't take pasted image: {err:#}"));
+                    Imported::Held(
+                        prepared.into_iter().map(|(b, t)| (b, t, name.clone())).collect(),
+                    )
+                })
+            } else {
+                cx.background_spawn(async move {
+                    Imported::Stored(
+                        attachments::store_bytes(bytes, media_type, name)
+                            .inspect_err(|err| {
+                                log!("[inputs] couldn't store pasted image: {err:#}")
+                            })
+                            .into_iter()
+                            .collect(),
+                    )
+                })
+            };
             return deliver_attachments(plugin, input_id, task, false, cx);
         }
         TextInputEvent::PastePaths(paths) => {
@@ -204,7 +219,8 @@ fn on_input_event(
                 );
             }
             if !images.is_empty() {
-                import_in_background(plugin, input_id, images, None, cx);
+                let memory = for_remote_thread(plugin, input_id, cx);
+                import_in_background(plugin, input_id, images, None, memory, cx);
             }
             return;
         }
@@ -231,27 +247,43 @@ fn dispatch_to_input(plugin: &str, input_id: &str, event: t::UiEvent, cx: &mut A
 /// hears back even if none made it, and the user is told about the ones
 /// that didn't. `None` for image files pasted into an input: only what
 /// made it is sent, and failures are just logged.
+///
+/// `memory`: they're for a thread on another computer, so they're held in
+/// memory only (`computers::outgoing`), never copied to the data folder.
 pub fn import_in_background(
     plugin: &str,
     input_id: &str,
     paths: Vec<PathBuf>,
     called: Option<String>,
+    memory: bool,
     cx: &mut App,
 ) {
     let task = cx.background_spawn(async move {
         let mut failed = Vec::new();
-        let imported = paths
-            .iter()
-            .filter_map(|path| {
-                attachments::import_file(path)
-                    .inspect_err(|err| {
-                        log!("[inputs] couldn't attach {}: {err:#}", path.display());
-                        let name = path.file_name().unwrap_or(path.as_os_str());
-                        failed.push((name.to_string_lossy().into_owned(), format!("{err:#}")));
+        let mut fail = |path: &PathBuf, err: anyhow::Error| {
+            log!("[inputs] couldn't attach {}: {err:#}", path.display());
+            let name = path.file_name().unwrap_or(path.as_os_str());
+            failed.push((name.to_string_lossy().into_owned(), format!("{err:#}")));
+        };
+        let imported = if memory {
+            Imported::Held(
+                paths
+                    .iter()
+                    .filter_map(|path| {
+                        attachments::prepare_file(path).map_err(|err| fail(path, err)).ok()
                     })
-                    .ok()
-            })
-            .collect();
+                    .collect(),
+            )
+        } else {
+            Imported::Stored(
+                paths
+                    .iter()
+                    .filter_map(|path| {
+                        attachments::import_file(path).map_err(|err| fail(path, err)).ok()
+                    })
+                    .collect(),
+            )
+        };
         (imported, failed)
     });
     let always = called.is_some();
@@ -267,6 +299,34 @@ pub fn import_in_background(
         imported
     });
     deliver_attachments(plugin, input_id, task, always, cx);
+}
+
+/// Whether `plugin`'s input `input_id` was last drawn in a view showing a
+/// thread on another computer (its composer): pictures pasted into it are
+/// for that computer, and held in memory only.
+fn for_remote_thread(plugin: &str, input_id: &str, cx: &App) -> bool {
+    drawn_for_remote(
+        cx.try_global::<Inputs>()
+            .and_then(|inputs| inputs.map.get(plugin, input_id))
+            .and_then(|entry| entry.view.as_ref()),
+    )
+}
+
+/// Whether an input drawn in `view` (none: not drawn yet) is in a view of
+/// a thread on another computer.
+fn drawn_for_remote(view: Option<&DrawnView>) -> bool {
+    view.is_some_and(|view| {
+        super::view::shows_remote_thread(&view.record.reference, &view.record.props)
+    })
+}
+
+/// Pictures imported for an input.
+enum Imported {
+    /// Copied into the data folder (`attachments::store_bytes`).
+    Stored(Vec<attachments::Attachment>),
+    /// Fit for sending and still to be held in memory, on the main thread
+    /// (bytes, type, name): for another computer's thread.
+    Held(Vec<(Vec<u8>, String, String)>),
 }
 
 /// What to tell the user about images that couldn't be attached (name,
@@ -295,18 +355,22 @@ fn failure_notice(failed: &[(String, String)]) -> Option<t::NotificationSpec> {
 fn deliver_attachments(
     plugin: &str,
     input_id: &str,
-    task: gpui::Task<Vec<attachments::Attachment>>,
+    task: gpui::Task<Imported>,
     always: bool,
     cx: &mut App,
 ) {
     let (plugin, input_id) = (plugin.to_owned(), input_id.to_owned());
     cx.spawn(async move |cx| {
         let imported = task.await;
-        if imported.is_empty() && !always {
-            return;
-        }
-        let imported = imported.iter().map(to_wit_attachment).collect();
         cx.update(|cx| {
+            let imported = match imported {
+                Imported::Stored(stored) => stored,
+                Imported::Held(prepared) => crate::computers::outgoing::hold_all(prepared, cx),
+            };
+            if imported.is_empty() && !always {
+                return;
+            }
+            let imported = imported.iter().map(to_wit_attachment).collect();
             let event = t::UiEvent::InputAttachments((input_id.clone(), imported));
             dispatch_to_input(&plugin, &input_id, event, cx);
         });
@@ -432,5 +496,72 @@ mod tests {
         let two = two.unwrap();
         assert_eq!(two.title, "Couldn't attach 2 images");
         assert_eq!(two.body.as_deref(), Some("a.png: x\nb.gif: y"));
+    }
+
+    /// A paste goes to memory when its input is in a view of a remote
+    /// thread (the composer under it, by its `thread` prop), to disk when
+    /// it's a local thread's, or the input wasn't drawn yet.
+    #[test]
+    fn pastes_into_a_remote_threads_composer_stay_in_memory() {
+        let drawn = |reference: &str, props: &str| DrawnView {
+            record: super::super::screen::ViewRecord {
+                id: 1,
+                plugin: "hal.composer".into(),
+                surface: "composer".into(),
+                reference: reference.to_owned().into(),
+                props: props.to_owned().into(),
+                parent: None,
+                slot: "".into(),
+            },
+            size: (100., 100.),
+        };
+        let remote = r#"{"thread":"remote:0123456789abcdef:t1"}"#;
+        assert!(drawn_for_remote(Some(&drawn("", remote))));
+        assert!(drawn_for_remote(Some(&drawn("thread:remote:0123456789abcdef:t1", "{}"))));
+        assert!(!drawn_for_remote(Some(&drawn("", r#"{"thread":"5d2c-uuid"}"#))));
+        assert!(!drawn_for_remote(None));
+    }
+
+    /// Pictures imported for another computer's thread are held in memory:
+    /// nothing is written to the data folder's attachments.
+    #[test]
+    fn imports_for_another_computer_stay_in_memory() {
+        let dir = std::env::temp_dir().join(format!("hal-import-mem-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("shot.png");
+        // A 1x1 PNG.
+        std::fs::write(
+            &png,
+            [
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44,
+                0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0x0a,
+                0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0, 1, 0, 0, 5, 0, 1, 0x0d, 0x0a, 0x2d,
+                0xb4, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+            ],
+        )
+        .unwrap();
+        let stored = || {
+            std::fs::read_dir(crate::store::attachments_dir())
+                .map(|d| d.filter_map(Result::ok).map(|e| e.path()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        let before = stored();
+        let app = registry::tests::bare_app();
+        app.update(|cx| {
+            import_in_background("hal.composer", "import:1:t", vec![png.clone()], None, true, cx);
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            let held = cx.global::<crate::computers::outgoing::Outgoing>();
+            assert!(held.bytes() > 0, "held in memory");
+        });
+        // No file of this import (others' tests may store their own).
+        let new: Vec<_> = stored().into_iter().filter(|p| !before.contains(p)).collect();
+        assert!(
+            new.iter()
+                .all(|p| std::fs::read(p).ok().as_deref() != std::fs::read(&png).ok().as_deref()),
+            "{new:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

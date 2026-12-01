@@ -26,6 +26,9 @@ pub(super) struct Granted {
     /// Every [`proto::Event::Notify`], whether or not this Mac's user is at
     /// it ([`Feature::AllAlerts`]): the client has its own audience policy.
     pub all_alerts: bool,
+    /// The client is another computer running Halicarnassus, not a phone
+    /// ([`Feature::Computer`]).
+    pub computer: bool,
 }
 
 impl Granted {
@@ -35,6 +38,7 @@ impl Granted {
             detail: features.contains(&Feature::ItemDetail),
             seen_apart: features.contains(&Feature::SeenApart),
             all_alerts: features.contains(&Feature::AllAlerts),
+            computer: features.contains(&Feature::Computer),
         }
     }
 

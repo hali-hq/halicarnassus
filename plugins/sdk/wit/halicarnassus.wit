@@ -2623,6 +2623,12 @@ interface host {
     /// any order). Files that can't be imported are left out, and the host
     /// tells the user why in a notification from you.
     import-attachments: func(input: string, paths: list<string>);
+    /// `import-attachments`, for a message to `thread`. For a thread on
+    /// another computer the pictures are held in memory only, never copied
+    /// to this computer's disk: their `attachment.path` is a handle an
+    /// `image` node draws and `send` takes, which every call that takes a
+    /// path refuses. For a local thread it's `import-attachments`.
+    import-attachments-for: func(thread: string, input: string, paths: list<string>);
 
     // ---- UI ------------------------------------------------------------------
     focus-input: func(id: string);

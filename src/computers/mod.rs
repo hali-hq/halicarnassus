@@ -37,6 +37,7 @@ pub mod images;
 mod mirror;
 mod model;
 mod network;
+pub mod outgoing;
 pub mod routing;
 mod secrets;
 mod sends;

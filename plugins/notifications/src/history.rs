@@ -56,6 +56,19 @@ pub struct Entry {
 
 persist!(Entry { id, source, source_name, kind, level, title, body, open, at, closed, read });
 
+/// Who posts about other computers' threads (the host's remote client).
+const REMOTE_SOURCE: &str = "hal.remote";
+
+impl Entry {
+    /// About another computer: posted by the remote client, or opening one
+    /// of its threads.
+    fn is_remote(&self) -> bool {
+        self.source == REMOTE_SOURCE
+            || self.open.strip_prefix("thread:").is_some_and(hal_sdk::is_remote)
+            || hal_sdk::is_remote(&self.open)
+    }
+}
+
 /// Per-pane selection state for Notification history, keyed by layout slot.
 #[derive(Default)]
 struct PaneUi {
@@ -94,8 +107,12 @@ impl History {
         History { entries, ..History::default() }
     }
 
+    /// Save the list, without what's about another computer: its alerts
+    /// (a thread's title, the start of a reply) stay in memory only, as
+    /// everything remote does.
     fn save(&self) {
-        host::kv_set(KV, util::save(&self.entries).as_deref());
+        let kept: Vec<Entry> = self.entries.iter().filter(|e| !e.is_remote()).cloned().collect();
+        host::kv_set(KV, util::save(&kept).as_deref());
     }
 
     /// Bring the list up to date with the host's: add new notifications,
@@ -491,4 +508,24 @@ fn row(e: &Entry, selected: bool, toast: bool, now_ms: u64) -> El {
                     )
                 }),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alerts_about_other_computers_are_never_saved() {
+        let entry = |source: &str, open: &str| Entry {
+            source: source.into(),
+            open: open.into(),
+            title: "Fix the build".into(),
+            ..Entry::default()
+        };
+        assert!(entry("hal.remote", "thread:remote:s1:t1").is_remote());
+        assert!(entry("hal.remote", "").is_remote());
+        assert!(entry("user.other", "thread:remote:s1:t1").is_remote());
+        assert!(!entry("hal.notifications", "thread:5d2c").is_remote());
+        assert!(!entry("hal.changes", "").is_remote());
+    }
 }

@@ -321,6 +321,16 @@ pub(crate) fn sends_view(
     }))
 }
 
+/// The icon of a remote thread's model (`resolve_model`'s id): its
+/// provider's, as the id names it (`hal.local:…`). An id without a provider
+/// is Claude's, as `resolve_model` matches it (a Claude thread's own model,
+/// `claude-opus-5-5`); none, the neutral one while the server's catalog
+/// hasn't come.
+pub(crate) fn model_glyph(id: Option<&str>) -> &'static str {
+    let provider = id.map(|id| id.split_once(':').map_or(hal_sdk::models::CLAUDE, |(p, _)| p));
+    provider.map_or("bot", hal_sdk::models::provider_icon)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,6 +449,32 @@ mod tests {
             hal_sdk::remote::effort(&picked, &choice.effort_levels).as_deref(),
             Some("medium")
         );
+    }
+
+    #[test]
+    fn a_draft_shows_only_what_its_server_says() {
+        // Before the server's catalog comes: "Default", the neutral icon,
+        // whatever this computer's own default is.
+        let draft = info(None, None, &[]);
+        let choice = hal_sdk::remote::resolve_model(&draft, None);
+        assert_eq!((choice.id.as_deref(), choice.name.as_str()), (None, "Default"));
+        assert_eq!(model_glyph(choice.id.as_deref()), "bot");
+        // A server without Claude: its default, drawn as its provider.
+        let local_only = vec![hal_sdk::host::RemoteModel {
+            value: "hal.local:qwen3-coder-32b".into(),
+            display_name: "Qwen3-coder-32b".into(),
+            description: String::new(),
+            provider: "Local models".into(),
+            effort_levels: Vec::new(),
+            default: true,
+        }];
+        let choice = hal_sdk::remote::resolve_model(&draft, Some(&local_only));
+        assert_eq!(choice.name, "Qwen3-coder-32b");
+        assert_eq!(model_glyph(choice.id.as_deref()), "cpu");
+        // Claude only where the server's default is Claude's.
+        assert_eq!(model_glyph(Some("hal.claude:default")), "claude");
+        // A Claude thread's own model, before the catalog: bare.
+        assert_eq!(model_glyph(Some("claude-opus-5-5")), "claude");
     }
 
     #[test]

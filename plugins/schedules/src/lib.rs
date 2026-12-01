@@ -881,6 +881,9 @@ fn check(s: &mut Schedule, now: u64, offset: i32) -> Result<(), String> {
     if s.cwd.trim().is_empty() {
         return Err("Say which folder it runs in.".into());
     }
+    if hal_sdk::is_remote(&s.cwd) {
+        return Err("Schedules run in this computer's folders, not another computer's.".into());
+    }
     let when = cron::parse_when(&s.when, now, offset)?;
     s.when = when.canonical(&s.when);
     if !s.enabled || !when.is_once() {
@@ -1075,6 +1078,8 @@ mod tests {
         assert!(check(Schedule { name: " ".into(), ..ok.clone() }).is_err());
         assert!(check(Schedule { when: "sometimes".into(), ..ok.clone() }).is_err());
         assert!(check(Schedule { prompt: String::new(), ..ok.clone() }).is_err());
+        // Another computer's folder (from a remote thread): never.
+        assert!(check(Schedule { cwd: "remote:s1:/srv/app".into(), ..ok.clone() }).is_err());
         // A one-off gets its year, and must be to come if it's on.
         let mut once = Schedule { when: "jan 20 9:00".into(), enabled: true, ..ok.clone() };
         assert!(super::check(&mut once, now, 0).is_ok());

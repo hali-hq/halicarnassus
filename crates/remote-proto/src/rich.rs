@@ -27,6 +27,13 @@ pub enum Feature {
     /// host holds back alerts for turns not sent from the client while its
     /// user had input in the last two minutes, as it does for phones.
     AllAlerts,
+    /// Not something to grant so much as something the client says: it is
+    /// another computer running Halicarnassus (windowed or headless), not a
+    /// phone. The host words what it sends as coming from Halicarnassus on
+    /// that computer, and a turn sent from it doesn't make phones alert: the
+    /// user is at that computer. Separate from [`Feature::AllAlerts`], which
+    /// is only about which alerts the client hears.
+    Computer,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -34,8 +41,13 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 4] =
-        [Feature::RichItems, Feature::ItemDetail, Feature::SeenApart, Feature::AllAlerts];
+    pub const ALL: [Feature; 5] = [
+        Feature::RichItems,
+        Feature::ItemDetail,
+        Feature::SeenApart,
+        Feature::AllAlerts,
+        Feature::Computer,
+    ];
 
     /// The features of `asked` that `known` has too, once each, in
     /// [`Feature::ALL`]'s order: what a host grants, and what a client takes

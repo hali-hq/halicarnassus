@@ -945,24 +945,39 @@ pub fn questions(input: &Value) -> Vec<proto::Question> {
         .collect()
 }
 
-/// Whether the latest human user message in the current/latest turn was sent
-/// from a paired phone.
-pub fn last_turn_from_phone(thread: &Thread) -> bool {
-    let Ok(items) = thread.history() else { return false };
-    last_user_from_phone(latest_turn_items(thread, items))
+/// Where the user typed a turn's message, for whether phones hear of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnFrom {
+    /// On this Mac (or not by the user's hand on a paired device).
+    Here,
+    /// On a paired phone.
+    Phone,
+    /// On another computer running Halicarnassus, paired with this one.
+    Computer,
 }
 
-fn last_user_from_phone(items: &[Item]) -> bool {
+/// Where the latest human user message in the current/latest turn was
+/// typed.
+pub fn last_turn_from(thread: &Thread) -> TurnFrom {
+    let Ok(items) = thread.history() else { return TurnFrom::Here };
+    last_user_from(latest_turn_items(thread, items))
+}
+
+fn last_user_from(items: &[Item]) -> TurnFrom {
     items
         .iter()
         .rev()
         .find_map(|item| match &item.kind {
             ItemKind::User { sender, .. } if sender.as_ref().is_none_or(Sender::is_user) => {
-                Some(matches!(sender, Some(crate::thread::Sender::Mobile { .. })))
+                Some(match sender {
+                    Some(Sender::Mobile { computer: true, .. }) => TurnFrom::Computer,
+                    Some(Sender::Mobile { .. }) => TurnFrom::Phone,
+                    _ => TurnFrom::Here,
+                })
             }
             _ => None,
         })
-        .unwrap_or(false)
+        .unwrap_or(TurnFrom::Here)
 }
 
 /// Items belonging to the current or most recently completed turn: from the
@@ -1273,7 +1288,7 @@ mod tests {
     }
 
     #[test]
-    fn last_user_from_phone_checks_only_the_latest_user_turn() {
+    fn last_user_from_checks_only_the_latest_user_turn() {
         let user_item = |id: u64, sender: Option<Sender>| Item {
             id,
             kind: ItemKind::User {
@@ -1289,10 +1304,24 @@ mod tests {
             turn_id: None,
         };
         let phone = Sender::Mobile { device: "d1".into(), name: "Fold".into(), computer: false };
-        assert!(!last_user_from_phone(&[]));
-        assert!(last_user_from_phone(&[user_item(1, Some(phone.clone()))]));
-        assert!(!last_user_from_phone(&[user_item(1, Some(phone.clone())), user_item(2, None)]));
-        assert!(last_user_from_phone(&[user_item(1, None), user_item(2, Some(phone))]));
+        let computer =
+            Sender::Mobile { device: "d2".into(), name: "Studio".into(), computer: true };
+        assert_eq!(last_user_from(&[]), TurnFrom::Here);
+        assert_eq!(last_user_from(&[user_item(1, Some(phone.clone()))]), TurnFrom::Phone);
+        assert_eq!(
+            last_user_from(&[user_item(1, Some(phone.clone())), user_item(2, None)]),
+            TurnFrom::Here
+        );
+        assert_eq!(
+            last_user_from(&[user_item(1, None), user_item(2, Some(phone.clone()))]),
+            TurnFrom::Phone
+        );
+        // Typed at another computer: never counted as the phone's.
+        assert_eq!(last_user_from(&[user_item(1, Some(computer.clone()))]), TurnFrom::Computer);
+        assert_eq!(
+            last_user_from(&[user_item(1, Some(phone)), user_item(2, Some(computer))]),
+            TurnFrom::Computer
+        );
     }
 
     #[test]
@@ -1805,7 +1834,7 @@ mod tests {
             reply_item(3),
         ];
         thread = Thread::from_snapshot(snap);
-        assert!(last_turn_from_phone(&thread));
+        assert_eq!(last_turn_from(&thread), TurnFrom::Phone);
         assert!(turn_finished(&thread, "repo").is_some());
 
         // A user steering mid-turn on an agent-started turn makes the user eligible
@@ -1827,7 +1856,7 @@ mod tests {
         thread = Thread::from_snapshot(snap);
         assert!(turn_finished(&thread, "repo").is_some());
 
-        // `last_turn_from_phone` stays within the latest turn: a phone Turn 1
+        // `last_turn_from` stays within the latest turn: a phone Turn 1
         // followed by an agent-initiated Turn 2 must not report phone provenance
         // (with or without TurnRecords).
         let turn_end_item = |id| {
@@ -1856,7 +1885,7 @@ mod tests {
             user_item(3, Some(Sender::Thread { id: "peer".into(), title: None })),
         ];
         let without_turns = Thread::from_snapshot(snap);
-        assert!(!last_turn_from_phone(&without_turns));
+        assert_eq!(last_turn_from(&without_turns), TurnFrom::Here);
 
         let mut snap = serde_json::from_slice::<crate::store::ThreadSnapshot>(
             &crate::store::encode_thread(&without_turns.snapshot().unwrap()).unwrap(),
@@ -1867,6 +1896,6 @@ mod tests {
             crate::tokens::TurnRecord { id: "t2".into(), user_item: Some(3), ..Default::default() },
         ];
         let with_turns = Thread::from_snapshot(snap);
-        assert!(!last_turn_from_phone(&with_turns));
+        assert_eq!(last_turn_from(&with_turns), TurnFrom::Here);
     }
 }

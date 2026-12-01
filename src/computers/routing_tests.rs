@@ -157,12 +157,35 @@ fn nothing_remote_reaches_the_local_disk_or_processes() {
         // Nothing went on its way: no index, no watch, no files picked up.
         for effect in &host.effects {
             match effect {
-                Effect::ImportAttachments(_, paths, _) => assert!(paths.is_empty()),
+                Effect::ImportAttachments(_, paths, ..) => assert!(paths.is_empty()),
                 Effect::EnsureProject(_) | Effect::Watch(..) => panic!("{effect:?}"),
                 _ => {}
             }
         }
         assert!(crate::processes::list(&mut host).is_empty(), "nothing started");
+    });
+}
+
+/// Pictures imported for a remote thread are held in memory; for a local
+/// one (the same id), copied to disk as ever.
+#[test]
+fn imports_for_a_remote_thread_ask_for_memory() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let mut host = host(cx);
+        let file = "/tmp/hal-remote-boundary/shot.png".to_owned();
+        host.import_attachments_for(remote_id(), "import:1".into(), vec![file.clone()]);
+        host.import_attachments_for(SHARED_ID.into(), "import:2".into(), vec![file.clone()]);
+        host.import_attachments("import:3".into(), vec![file]);
+        let memory: Vec<(&str, bool)> = host
+            .effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::ImportAttachments(input, _, _, memory) => Some((input.as_str(), *memory)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(memory, [("import:1", true), ("import:2", false), ("import:3", false)]);
     });
 }
 
@@ -239,6 +262,61 @@ fn routes_say_where_each_effect_goes() {
     // A folder on another computer for a local thread: refused.
     let moved = Effect::MoveThreadToFolder(SHARED_ID.into(), PathBuf::from(remote_path()));
     assert!(matches!(route(&moved), Route::Refused(_)));
+    // A picture held in memory goes with a message to another computer,
+    // never to a local thread.
+    let held = crate::computers::outgoing::Outgoing::default()
+        .hold(vec![1], "image/png".into(), "a.png".into())
+        .unwrap();
+    let held = t::Attachment {
+        path: held.path.to_string_lossy().into_owned(),
+        media_type: held.media_type,
+        name: held.name,
+    };
+    let send = |thread: String| Effect::Send {
+        thread,
+        text: "look".into(),
+        attachments: vec![held.clone()],
+        envelope: Default::default(),
+    };
+    assert_eq!(route(&send(remote_id())), Route::Remote);
+    assert!(matches!(route(&send(SHARED_ID.into())), Route::Refused(_)));
+}
+
+/// A picture attached for another computer stays in memory: the send takes
+/// it from there, and the composer's copy goes.
+#[test]
+fn a_held_picture_goes_with_the_send_from_memory() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let held = crate::computers::outgoing::hold_all(
+            vec![(vec![0x89, b'P', b'N', b'G'], "image/png".into(), "shot.png".into())],
+            cx,
+        );
+        let attachment = t::Attachment {
+            path: held[0].path.to_string_lossy().into_owned(),
+            media_type: held[0].media_type.clone(),
+            name: held[0].name.clone(),
+        };
+        let gone = t::Attachment { path: format!("{}x", attachment.path), ..attachment.clone() };
+        let send = |text: &str, attachments| Effect::Send {
+            thread: remote_id(),
+            text: text.into(),
+            attachments,
+            envelope: Default::default(),
+        };
+        let effects = vec![send("gone", vec![gone]), send("look", vec![attachment])];
+        registry::apply_effects("hal.composer", effects, cx);
+    });
+    app.run_until_parked();
+    app.update(|cx| {
+        let mut host = host(cx);
+        let sends = host.remote_sends(remote_id());
+        // The one whose picture is no longer held never became a send.
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        assert_eq!((sends[0].text.as_str(), sends[0].images), ("look", 1));
+        // The send holds it now; the composer's copy went.
+        assert_eq!(cx.global::<crate::computers::outgoing::Outgoing>().bytes(), 0);
+    });
 }
 
 /// Selecting a remote thread makes it the active one (so the composer and
@@ -542,6 +620,28 @@ fn remote_pins_are_kept_here_by_id() {
         );
         registry::apply_effects("hal.sidebar", vec![Effect::UnpinThread(remote_id())], cx);
         assert!(host.remote_pinned(remote_path()).is_empty());
+    });
+}
+
+/// Forgetting a computer takes its threads and projects out of the recent
+/// list (saved to disk) too; another computer's and local ones stay.
+#[test]
+fn forgetting_a_computer_drops_it_from_the_recent_list() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let other = format!("thread:{}", qualify("server-b", SHARED_ID));
+        let keys = [
+            format!("thread:{}", remote_id()),
+            format!("project:{}", remote_path()),
+            other.clone(),
+            format!("thread:{SHARED_ID}"),
+        ];
+        for key in keys.iter().rev() {
+            crate::plugins::recent::visit(key, cx);
+        }
+        crate::computers::actions::forgotten(A, cx);
+        let left = crate::plugins::recent::keys(cx);
+        assert_eq!(left, [other, format!("thread:{SHARED_ID}")]);
     });
 }
 

@@ -166,6 +166,10 @@
 //!   decides itself whether to show one. Without it, the host keeps back
 //!   alerts for turns not sent from that device while its user had input
 //!   in the last two minutes.
+//! - [`Feature::Computer`]: the client says it is another computer running
+//!   Halicarnassus, not a phone. Messages it sends are labelled as coming
+//!   from Halicarnassus on it, and turns it sent don't alert phones. An
+//!   older host doesn't know it and treats the client as a phone.
 //!
 //! # Compatibility
 //!

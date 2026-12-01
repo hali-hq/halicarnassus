@@ -8,6 +8,12 @@
       "by": "Paulius Imbrasas",
       "text": "Folded into T-km5m (one branch for pairing, the sidebar section and remote threads; decided with the user 2026-11-30). Close it with T-km5m. Design: docs/design/desktop-remote-client.md.",
       "thread": "Desktop remote session support"
+    },
+    {
+      "at": 1796156714,
+      "by": "Paulius Imbrasas",
+      "text": "Done with the remote client (T-km5m). A section per paired computer below the local projects, with its state, projects and threads, offline and not-recognised states, pins and new threads, landed in T-iwvq and T-nj2q. Checked end to end in T-vd01 with two servers whose thread ids and folders collide.",
+      "thread": "T-vd01: remote client 5/5, end-to-end hardening"
     }
   ],
   "created": 1796077029,
@@ -18,7 +24,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Sidebar: a section per remote instance",
-  "updated": 1796093440
+  "updated": 1796156714
 }

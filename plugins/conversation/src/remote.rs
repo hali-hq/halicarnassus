@@ -130,7 +130,7 @@ pub fn status_banner(server_name: &str, kind: &BannerKind) -> El {
             "warning",
             "warning-soft",
             faded("warning", 0.35),
-            "This computer was forgotten.".to_owned(),
+            "That computer was forgotten: pair it again to see this thread.".to_owned(),
             true,
         ),
         BannerKind::Error(err) => (
@@ -198,7 +198,7 @@ pub fn empty_state(
             false,
             "cpu",
             "Computer forgotten".to_owned(),
-            "Pair this computer again in Settings → Computers to view its threads.".to_owned(),
+            "Pair that computer again in Settings → Computers to see its threads.".to_owned(),
             true,
         ),
         Some(BannerKind::Removed) => (

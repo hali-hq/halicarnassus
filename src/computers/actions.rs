@@ -36,6 +36,7 @@ use super::{
     alerts::{self, Alert, Alerts},
     ids::{self, Remote, qualify},
     mirror::Applied,
+    outgoing,
     sends::{self, Do, Image, Sends, State},
 };
 use crate::{
@@ -196,8 +197,10 @@ pub fn send(
         plugin_log!(plugin, "[remote] send: no paired computer has {qualified}");
         return;
     }
-    // Only the app's own imported pictures: never a path a server gave.
-    let images = match images_to_read(attachments) {
+    // Only pictures attached here: held in memory, or (attached before the
+    // composer knew the thread) the app's own imported files. Never a path
+    // a server gave.
+    let images = match images_to_send(attachments, cx) {
         Ok(images) => images,
         Err(why) => return toast(thread.server, "Couldn't send that".into(), Some(why), cx),
     };
@@ -207,6 +210,10 @@ pub fn send(
         Ok(op) => op,
         Err(why) => return toast(thread.server, "Couldn't send that".into(), Some(why), cx),
     };
+    // The send holds the pictures now: the composer's copies go.
+    for a in attachments {
+        cx.default_global::<outgoing::Outgoing>().remove(&a.path);
+    }
     if !images.is_empty() {
         cx.spawn(async move |cx| {
             let read = cx.background_executor().spawn(async move { read_images(&images) }).await;
@@ -227,16 +234,33 @@ pub fn send(
     pump(cx);
 }
 
-/// An attachment to read: its path, type and name.
-type ToRead = (std::path::PathBuf, String, String);
+/// A picture a message takes, in the order it was attached.
+enum ToSend {
+    /// Held in memory (`outgoing`): its bytes are copied for the send off
+    /// the main thread.
+    Held { image: std::sync::Arc<gpui::Image>, media_type: String, name: String },
+    /// The app's own imported file: its path, type and name.
+    File { path: std::path::PathBuf, media_type: String, name: String },
+}
 
-/// The attachments' files, if they're all images the app imported (in its
+/// The attachments' pictures, in order: those held in memory, and the
+/// files of the others if they're all images the app imported (in its
 /// attachments folder). No disk access: a path check only.
-fn images_to_read(attachments: &[t::Attachment]) -> Result<Vec<ToRead>, String> {
+fn images_to_send(attachments: &[t::Attachment], cx: &App) -> Result<Vec<ToSend>, String> {
     let dir = crate::store::attachments_dir();
     attachments
         .iter()
         .map(|a| {
+            if outgoing::is_handle(&a.path) {
+                let gone = || format!("{} is no longer held: attach it again.", a.name);
+                let held = cx.try_global::<outgoing::Outgoing>().and_then(|o| o.get(&a.path));
+                let held = held.ok_or_else(gone)?;
+                return Ok(ToSend::Held {
+                    image: held.image.clone(),
+                    media_type: held.media_type.clone(),
+                    name: held.name.clone(),
+                });
+            }
             let path = std::path::PathBuf::from(&a.path);
             let ours = path.parent() == Some(dir.as_path())
                 && path.file_name().is_some_and(|n| n != "..")
@@ -244,28 +268,39 @@ fn images_to_read(attachments: &[t::Attachment]) -> Result<Vec<ToRead>, String> 
             if !ours {
                 return Err("Only pictures attached in the composer go to another computer.".into());
             }
-            Ok((path, a.media_type.clone(), a.name.clone()))
+            Ok(ToSend::File { path, media_type: a.media_type.clone(), name: a.name.clone() })
         })
         .collect()
 }
 
-/// Read attachments into memory (off the main thread), each at most
-/// [`sends::MAX_IMAGE_BYTES`].
-fn read_images(images: &[ToRead]) -> Result<Vec<Image>, String> {
+/// The pictures' bytes (off the main thread): held ones copied, files read,
+/// each at most [`sends::MAX_IMAGE_BYTES`].
+fn read_images(images: &[ToSend]) -> Result<Vec<Image>, String> {
     use std::io::Read as _;
     images
         .iter()
-        .map(|(path, media_type, name)| {
-            let (file, meta) = crate::plugins::fs::open_regular_file(path)
-                .map_err(|err| format!("Couldn't read {name}: {err}"))?;
-            if meta.len() > sends::MAX_IMAGE_BYTES as u64 {
-                return Err(format!("{name} is too big to send to another computer."));
+        .map(|picture| match picture {
+            ToSend::Held { image, media_type, name } => Ok(Image {
+                name: name.clone(),
+                media_type: media_type.clone(),
+                bytes: image.bytes.as_slice().into(),
+            }),
+            ToSend::File { path, media_type, name } => {
+                let (file, meta) = crate::plugins::fs::open_regular_file(path)
+                    .map_err(|err| format!("Couldn't read {name}: {err}"))?;
+                if meta.len() > sends::MAX_IMAGE_BYTES as u64 {
+                    return Err(format!("{name} is too big to send to another computer."));
+                }
+                let mut bytes = Vec::new();
+                file.take(sends::MAX_IMAGE_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|err| format!("Couldn't read {name}: {err}"))?;
+                Ok(Image {
+                    name: name.clone(),
+                    media_type: media_type.clone(),
+                    bytes: bytes.into(),
+                })
             }
-            let mut bytes = Vec::new();
-            file.take(sends::MAX_IMAGE_BYTES as u64 + 1)
-                .read_to_end(&mut bytes)
-                .map_err(|err| format!("Couldn't read {name}: {err}"))?;
-            Ok(Image { name: name.clone(), media_type: media_type.clone(), bytes: bytes.into() })
         })
         .collect()
 }
@@ -927,12 +962,17 @@ fn post(server: &str, alert: Alert, cx: &mut App) {
     }
 }
 
-/// Server `server` was forgotten: its sends, drafts, alerts, models and
-/// pins go.
+/// Server `server` was forgotten: its sends, drafts, alerts, models, pins
+/// and the places of it in the recent list go.
 pub fn forgotten(server: &str, cx: &mut App) {
     if cx.has_global::<Remotes>() {
         cx.global_mut::<Remotes>().pictures.forget_server(server);
     }
+    let qualified = qualify(server, "");
+    // `thread:remote:<server>:…`, `project:remote:<server>:…`.
+    let names_it =
+        |key: &str| key.split_once(':').is_some_and(|(_, rest)| rest.starts_with(&qualified));
+    crate::plugins::recent::forget(names_it, cx);
     let Some(acting) = acting_of(cx) else { return };
     acting.sends.forget_server(server);
     acting.models.retain(|(s, _), _| s != server);

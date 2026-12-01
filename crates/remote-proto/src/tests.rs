@@ -1259,6 +1259,39 @@ fn a_new_hello_names_its_features_and_unknown_ones_are_never_granted() {
     assert!(Feature::granted(&[], &Feature::ALL).is_empty());
 }
 
+#[test]
+fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
+    // A computer's hello names it on the wire.
+    let hello = ClientMessage {
+        id: 1,
+        request: Request::Hello {
+            protocol: PROTOCOL,
+            mode: Mode::Full,
+            device_name: None,
+            features: Feature::ALL.to_vec(),
+        },
+    };
+    let wire = round_trip(&hello);
+    assert_eq!(
+        wire["features"],
+        json!(["rich_items", "item_detail", "seen_apart", "all_alerts", "computer"])
+    );
+    // An older host reads it as a feature it doesn't know, and grants it
+    // nothing: it takes the client for a phone, as before.
+    let older_host = [Feature::RichItems, Feature::ItemDetail, Feature::SeenApart];
+    let asked: Vec<Feature> = serde_json::from_value(json!(["seen_apart", "computer"])).unwrap();
+    assert_eq!(asked, [Feature::SeenApart, Feature::Computer]);
+    assert_eq!(Feature::granted(&asked, &older_host), [Feature::SeenApart]);
+    // A host with it grants it only to a client that says so: a phone's
+    // hello (no features, or only alerts) never does.
+    assert_eq!(Feature::granted(&asked, &Feature::ALL), [Feature::SeenApart, Feature::Computer]);
+    assert!(!Feature::granted(&[Feature::AllAlerts], &Feature::ALL).contains(&Feature::Computer));
+    // A newer client's welcome from an older host: no `computer`, so the
+    // client knows it's labelled as a phone there.
+    let welcome = Feature::granted(&Feature::ALL, &older_host);
+    assert!(!welcome.contains(&Feature::Computer));
+}
+
 fn tool_item(meta: Option<ItemMeta>) -> Item {
     Item {
         id: 6,

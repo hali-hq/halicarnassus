@@ -117,9 +117,11 @@ pub enum Effect {
     },
     ToggleExpanded(String, u64),
     PickFiles(String, bool),
-    /// `import-attachments`: input id, paths, and the plugin's name (for
-    /// telling the user about images that couldn't be attached).
-    ImportAttachments(String, Vec<String>, String),
+    /// `import-attachments`: input id, paths, the plugin's name (for
+    /// telling the user about images that couldn't be attached), and
+    /// whether they're for another computer's thread (held in memory only,
+    /// `import-attachments-for`).
+    ImportAttachments(String, Vec<String>, String, bool),
     /// `pick-folder`: token, prompt.
     PickFolder(String, String),
     InstallToolchain,

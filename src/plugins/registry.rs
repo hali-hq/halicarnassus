@@ -2615,9 +2615,10 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 })
                 .detach();
             }
-            Effect::ImportAttachments(input, paths, name) => {
+            Effect::ImportAttachments(input, paths, name, memory) => {
                 let paths = paths.into_iter().map(std::path::PathBuf::from).collect();
-                super::inputs::import_in_background(plugin_id, &input, paths, Some(name), cx);
+                let called = Some(name);
+                super::inputs::import_in_background(plugin_id, &input, paths, called, memory, cx);
             }
             Effect::PickFolder(token, prompt) => {
                 let paths = cx.prompt_for_paths(gpui::PathPromptOptions {

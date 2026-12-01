@@ -41,7 +41,7 @@ pub fn is_image(path: &Path) -> bool {
     media_type_for(path).is_some()
 }
 
-fn extension_for(media_type: &str) -> &'static str {
+pub(crate) fn extension_for(media_type: &str) -> &'static str {
     match media_type {
         "image/jpeg" => "jpg",
         "image/gif" => "gif",
@@ -52,6 +52,26 @@ fn extension_for(media_type: &str) -> &'static str {
 
 /// Copy an image file into the attachment store.
 pub fn import_file(path: &Path) -> Result<Attachment> {
+    let (bytes, media_type, name) = read_file(path)?;
+    store_bytes(bytes, media_type, name)
+}
+
+/// An image file's bytes, type and name, fit for sending (downscaled when
+/// too large), without storing it: for a picture held in memory only
+/// (`computers::outgoing`).
+pub fn prepare_file(path: &Path) -> Result<(Vec<u8>, String, String)> {
+    let (bytes, media_type, name) = read_file(path)?;
+    let (bytes, media_type) = fit_for_api(bytes, media_type)?;
+    Ok((bytes, media_type, name))
+}
+
+/// Raw image bytes (a paste), fit for sending, without storing them.
+pub fn prepare_bytes(bytes: Vec<u8>, media_type: &str) -> Result<(Vec<u8>, String)> {
+    fit_for_api(bytes, media_type)
+}
+
+/// An image file's bytes, type and display name.
+fn read_file(path: &Path) -> Result<(Vec<u8>, &'static str, String)> {
     use std::io::Read as _;
     let media_type = media_type_for(path).context("unsupported image type")?;
     let (mut file, meta) = crate::plugins::fs::open_regular_file(path)
@@ -66,7 +86,7 @@ pub fn import_file(path: &Path) -> Result<Attachment> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "image".into());
-    store_bytes(bytes, media_type, name)
+    Ok((bytes, media_type, name))
 }
 
 /// Store raw image bytes (e.g. pasted from the clipboard).

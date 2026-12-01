@@ -5,9 +5,11 @@ The desktop app pairs with another Halicarnassus, usually a headless Linux serve
 threads beside its own: in the sidebar, in the conversation view, with notifications. It's
 what the phone app does, inside the desktop. Local projects and threads don't change.
 
-Status: revised after a design review (2026-11-30, `hal.codex:gpt-6.2-astra`, thread
-"Design review: desktop as a remote client"), built in five stages that each land on their
-own (see Stages).
+Status: built. All five stages landed on `main` by 2026-12-01 (T-4iwo, T-3q0j, T-inue, T-fv8y,
+T-iwvq, T-zdxw, T-nj2q, T-vd01; see the history files). Revised after a design review
+(2026-11-30, `hal.codex:gpt-6.2-astra`, thread "Design review: desktop as a remote client").
+Stage 5 added `Feature::Computer` (a client says it's another Halicarnassus computer) and
+keeps pictures attached to remote threads in memory only (`src/computers/outgoing.rs`).
 
 ## Decisions (with the user, 2026-11-30)
 

@@ -24,6 +24,7 @@ use super::{
     Presence, Remotes, SERVERS_CHANNEL, ServerState,
     ids::{self, Remote, Target, qualify},
     mirror::{Applied, Server},
+    outgoing,
 };
 use crate::{
     app_state,
@@ -663,7 +664,7 @@ fn effect_paths(effect: &Effect) -> Vec<&str> {
             paths
         }
         Effect::NewThread(Some(cwd)) | Effect::NewPaneThread(Some(cwd)) => vec![cwd],
-        Effect::ImportAttachments(_, paths, _) => paths.iter().map(String::as_str).collect(),
+        Effect::ImportAttachments(_, paths, ..) => paths.iter().map(String::as_str).collect(),
         Effect::StartThread { cwd, .. } => vec![path(cwd)],
         Effect::Send { attachments, .. } | Effect::QueueMessage { attachments, .. } => {
             attachments.iter().map(|a| a.path.as_str()).collect()
@@ -685,10 +686,14 @@ pub fn route(effect: &Effect) -> Route {
             Err(err) => Route::Refused(err),
         };
     }
-    if let Some(path) = effect_paths(effect).into_iter().find(|p| ids::is_remote(p)) {
+    let target = effect_thread(effect).map(ids::target);
+    // Pictures held in memory for sending go only to another computer.
+    let to_remote = matches!(target, Some(Ok(Target::Remote(_))));
+    let refused = |p: &&str| ids::is_remote(p) && !(to_remote && outgoing::is_handle(p));
+    if let Some(path) = effect_paths(effect).into_iter().find(refused) {
         return Route::Refused(ids::refuse_path(path).err().unwrap_or_default());
     }
-    match effect_thread(effect).map(ids::target) {
+    match target {
         None | Some(Ok(Target::Local(_))) => Route::Local,
         Some(Ok(Target::Remote(_))) => Route::Remote,
         Some(Err(err)) => Route::Refused(err),
