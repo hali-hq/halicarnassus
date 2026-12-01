@@ -1,13 +1,18 @@
 {
   "blocked-by": [
-    "T-3q0j",
-    "T-inue"
+    "T-3q0j"
   ],
   "comments": [
     {
       "at": 1796094886,
       "by": "Paulius Imbrasas",
       "text": "Acceptance criteria from the design review (2026-11-30):\n- Change layout repair explicitly (plugins/layouts/src/tiling/open.rs:140-177). It uses threads() as proof a thread exists, so it would replace remote panes even with threads() kept local. Use the new existence lookup for visible panes and hidden tabs alike; keep pending-sync and offline panes; repair only on a confirmed removal.\n- Specify what the legacy thread-info.cwd holds for a remote id, and how a plugin gets the display path separately.\n- Tests: a previously compiled plugin; an empty remote project (needs a project record independent of thread rows, crates/remote-proto/src/lib.rs:758); a cold restore before the first sync.\n- Enforce cache eviction and non-persistence here, for the content this stage first exposes (stage 5 only verifies them).",
+      "thread": "Desktop remote session support"
+    },
+    {
+      "at": 1796129831,
+      "by": "Paulius Imbrasas",
+      "text": "Split (2026-12-01, as stage 2 was): this task is the host and plugin-logic half: qualified ids, the two seams, active-pane targeting, the local-I/O boundary in every plugin it lists plus its test, the additive WIT (remote-servers, remote-threads, existence lookup, capabilities, servers-changed event), layout repair, reference-counted transcript subscriptions with a byte-bounded memory-only cache, and routing thread-item reads so the conversation plugin can render a remote thread. The sidebar section and the look of a read-only remote pane are T-iwvq (Neon, after this one).",
       "thread": "Desktop remote session support"
     }
   ],
@@ -20,6 +25,6 @@
   "priority": 3,
   "size": "l",
   "status": "todo",
-  "title": "Remote client 3/5: qualified routing, local-I/O boundary, read-only sidebar and transcripts",
-  "updated": 1796097848
+  "title": "Remote client 3/5: qualified routing, local-I/O boundary, remote threads in the WIT (host)",
+  "updated": 1796129831
 }

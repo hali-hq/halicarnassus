@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-fv8y"
+  ],
+  "comments": [],
+  "created": 1796129827,
+  "description": "The UI half of stage 3 of T-km5m (docs/design/desktop-remote-client.md, \"The WIT\", \"Transcripts, memory and offline\", Decisions): built on the host calls T-fv8y adds (remote-servers, remote-threads, the existence lookup, capabilities, the servers-changed event).\n\n- The sidebar: one section per paired server below the local projects, with the server's name and state; its projects and threads inside. Offline keeps the last list greyed. Unpaired/not recognised says so and points to Settings → Computers. Pins, order and collapse stay stage 4.\n- Opening a remote thread shows its transcript read-only in a pane: the composer and actions say \"not available\" for what stage 4 adds, earlier pages load with the scroll anchor kept, offline and pending-sync states are shown.\n- Keyboard-first like the rest of the sidebar; ⌘K finds remote threads only if that fits the design (say which).\n\nGoes to a Gemini 4 Neon (high) thread that runs a --headless server and a background desktop and sees what it builds. Screenshots (sidebar connected and offline, a remote thread open, the overflow case) go to the user before merging.",
+  "id": "T-iwvq",
+  "labels": [
+    "remote",
+    "ui"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Remote client 3b/5: remote threads in the sidebar and the read-only transcript (UI)",
+  "updated": 1796129827
+}
