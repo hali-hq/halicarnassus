@@ -129,6 +129,9 @@ enum Target {
     Layout(String),
     /// A Settings section or subsection (`<plugin>/<panel>`).
     Settings(String),
+    /// Start a new thread in a remote project (qualified project id).
+    /// Never recorded in `host::visit` so remote folder paths stay off disk.
+    NewRemoteThread(String),
 }
 
 impl Target {
@@ -147,6 +150,7 @@ impl Target {
             }
             Target::Layout(id) => format!("layout:{id}"),
             Target::Settings(panel) => format!("settings:{panel}"),
+            Target::NewRemoteThread(project) => format!("new-remote:{project}"),
         }
     }
 
@@ -158,7 +162,11 @@ impl Target {
             Target::Thread(_) | Target::Open(_) => Some(self.key()),
             Target::Launch { reference, .. } => Some(reference.clone()),
             Target::Command(id) if id == NEW_THREAD_COMMAND => Some(NEW_THREAD.to_owned()),
-            Target::Command(_) | Target::Mode(_) | Target::Layout(_) | Target::Settings(_) => None,
+            Target::Command(_)
+            | Target::Mode(_)
+            | Target::Layout(_)
+            | Target::Settings(_)
+            | Target::NewRemoteThread(_) => None,
         }
     }
 
@@ -167,7 +175,10 @@ impl Target {
         match self {
             Target::Thread(_) | Target::Open(_) | Target::Launch { .. } => true,
             Target::Command(id) => id == NEW_THREAD_COMMAND,
-            Target::Mode(_) | Target::Layout(_) | Target::Settings(_) => false,
+            Target::Mode(_)
+            | Target::Layout(_)
+            | Target::Settings(_)
+            | Target::NewRemoteThread(_) => false,
         }
     }
 
@@ -190,6 +201,9 @@ impl Target {
             }
             Target::Layout(id) => key.strip_prefix("layout:") == Some(id.as_str()),
             Target::Settings(panel) => key.strip_prefix("settings:") == Some(panel.as_str()),
+            Target::NewRemoteThread(project) => {
+                key.strip_prefix("new-remote:") == Some(project.as_str())
+            }
         }
     }
 }
@@ -366,6 +380,7 @@ impl Palette {
                 .filter_map(|s| Some((s.id.clone(), host::remote_threads(&s.id)?)))
                 .collect();
             all.extend(remote_thread_entries(&servers, &computers, &shares));
+            all.extend(remote_project_entries(&servers, &computers, &shares));
         }
         // Everything else a pane can show. Parts of a conversation pane
         // aren't worth opening on their own, and files only appear in root ⌘K
@@ -626,7 +641,9 @@ impl Palette {
         }
         let Some(target) = self.shown.get(ix).cloned() else { return };
         let key = target.key();
-        host::visit(&key);
+        if !matches!(target, Target::NewRemoteThread(_)) {
+            host::visit(&key);
+        }
         match target {
             Target::Mode(mode) => self.enter_mode(mode),
             target => {
@@ -646,6 +663,17 @@ impl Palette {
                     }
                     Target::Layout(id) => host::set_layout(id),
                     Target::Settings(panel) => open_settings(Some(panel)),
+                    Target::NewRemoteThread(project) => {
+                        if host::current_layout() == "hal.layouts/tiling" {
+                            host::call_plugin(
+                                "hal.layouts",
+                                "new-thread-pane",
+                                std::slice::from_ref(project),
+                            );
+                        } else {
+                            host::new_thread(Some(project));
+                        }
+                    }
                     Target::Mode(_) => unreachable!(),
                 }
             }
@@ -871,6 +899,39 @@ fn remote_thread_entries(
                 None
             };
             entry.keywords = format!("{} {} remote", server.name, project);
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// Build ⌘K entries to start a new thread on each paired computer's projects.
+fn remote_project_entries(
+    servers: &[host::RemoteServer],
+    computers: &[host::RemoteComputer],
+    shares: &[(String, host::RemoteShare)],
+) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for server in servers {
+        let unknown = computers.iter().any(|c| c.id == server.id && c.unknown);
+        if server.state == host::RemoteServerState::Unpaired || unknown {
+            continue;
+        }
+        let Some((_, share)) = shares.iter().find(|(id, _)| *id == server.id) else { continue };
+        let state_suffix = (!(server.state == host::RemoteServerState::Connected && server.synced))
+            .then(|| hal_sdk::remote::state_label(server, false));
+        let detail = match state_suffix {
+            Some(suffix) => format!("{} · {suffix}", server.name),
+            None => server.name.clone(),
+        };
+        for project in &share.projects {
+            let mut entry = Entry::new(
+                Target::NewRemoteThread(project.id.clone()),
+                format!("New thread in {}", project.name),
+                detail.clone(),
+                "plus",
+            );
+            entry.keywords = format!("new thread {} {} remote", project.name, server.name);
             out.push(entry);
         }
     }
@@ -1434,7 +1495,20 @@ mod tests {
             paired_at: None,
             last_connected: None,
         };
-        let entries_unknown = remote_thread_entries(&servers, &[unknown_computer], &shares);
+        let entries_unknown =
+            remote_thread_entries(&servers, std::slice::from_ref(&unknown_computer), &shares);
         assert_eq!(entries_unknown[1].look.detail, "Office Mac · ui · Not recognised");
+
+        let new_entries = remote_project_entries(&servers, &[], &shares);
+        assert_eq!(new_entries.len(), 2);
+        assert_eq!(new_entries[0].look.title, "New thread in api");
+        assert_eq!(new_entries[0].look.detail, "Linux box");
+        assert_eq!(new_entries[1].look.title, "New thread in ui");
+        assert_eq!(new_entries[1].look.detail, "Office Mac · Offline");
+
+        // Unrecognised computers are excluded from "New thread in …".
+        let filtered = remote_project_entries(&servers, &[unknown_computer], &shares);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].look.title, "New thread in api");
     }
 }

@@ -76,6 +76,9 @@ enum Kind {
 
 impl Kind {
     fn of(path: &str) -> Self {
+        if hal_sdk::is_remote(path) {
+            return Kind::Image;
+        }
         let ext = extension(path);
         let is = |list: &[&str]| list.contains(&ext.as_str());
         if is(IMAGE_EXTENSIONS) {
@@ -165,6 +168,30 @@ impl Plugin for Preview {
     }
 
     fn save_state(&self) -> Option<String> {
+        if self.items.iter().any(|p| hal_sdk::is_remote(p)) {
+            let current = self.items.get(self.index).map(String::as_str);
+            // If the shown image itself is remote, save an empty preview so
+            // reload doesn't jump to an unrelated local file.
+            if current.is_some_and(hal_sdk::is_remote) {
+                let clean = Preview {
+                    page: self.page.clone(),
+                    seen_open: self.seen_open,
+                    ..Preview::default()
+                };
+                return util::save(&clean);
+            }
+            let local_items: Vec<String> =
+                self.items.iter().filter(|p| !hal_sdk::is_remote(p)).cloned().collect();
+            let index = current.and_then(|c| local_items.iter().position(|p| p == c)).unwrap_or(0);
+            let clean = Preview {
+                items: local_items,
+                index,
+                page: self.page.clone(),
+                seen_open: self.seen_open,
+                ..Preview::default()
+            };
+            return util::save(&clean);
+        }
         util::save(self)
     }
 
@@ -180,6 +207,7 @@ impl Plugin for Preview {
         }
         let Some(path) = self.items.get(self.index).cloned() else {
             self.close_page();
+            subscribe_for(None);
             return backdrop().child(
                 div()
                     .flex_1()
@@ -190,6 +218,7 @@ impl Plugin for Preview {
                     .child(text("Nothing to preview")),
             );
         };
+        subscribe_for(remote_image_thread(&path).as_deref());
         let kind = Kind::of(&path);
         if kind.in_page() {
             self.open_page(&path);
@@ -284,6 +313,7 @@ impl Plugin for Preview {
                 } else if std::mem::take(&mut self.seen_open) {
                     self.focused = None;
                     self.close_page();
+                    subscribe_for(None);
                 }
             }
             HostEvent::KeybindingsChanged => {
@@ -370,15 +400,15 @@ impl Preview {
             ("close", _) => host::close_modal(),
             ("prev", _) => self.go(self.index.saturating_sub(1)),
             ("next", _) => self.go(self.index + 1),
-            ("open", Some(path)) => {
+            ("open", Some(path)) if !hal_sdk::is_remote(&path) => {
                 host::open_url(&file_url(&path));
                 self.say("Opened in its app");
             }
-            ("reveal", Some(path)) => {
+            ("reveal", Some(path)) if !hal_sdk::is_remote(&path) => {
                 host::open_url(&file_url(parent(&path)));
                 self.say("Shown in Finder");
             }
-            ("copy-path", Some(path)) => {
+            ("copy-path", Some(path)) if !hal_sdk::is_remote(&path) => {
                 host::copy_to_clipboard(&path);
                 self.say("Path copied");
             }
@@ -432,6 +462,14 @@ impl Preview {
 
     fn top_bar(&self, path: &str) -> El {
         let total = self.items.len();
+        let remote = hal_sdk::is_remote(path);
+        let title = if remote { "Image".to_owned() } else { file_name(path).to_owned() };
+        let subtitle = if remote {
+            hal_sdk::remote::server_of(path)
+                .map_or_else(|| "On another computer".to_owned(), |s| format!("On {}", s.name))
+        } else {
+            parent(path).to_owned()
+        };
         div()
             .flex_none()
             .flex_row()
@@ -453,12 +491,7 @@ impl Preview {
                             .gap(8.)
                             .items_baseline()
                             .min_w_0()
-                            .child(
-                                text(file_name(path))
-                                    .text_color(rgba(0xffffffff))
-                                    .semibold()
-                                    .truncate(),
-                            )
+                            .child(text(title).text_color(rgba(0xffffffff)).semibold().truncate())
                             .when(total > 1, |d| {
                                 d.child(
                                     text(format!("{} of {total}", self.index + 1))
@@ -468,7 +501,7 @@ impl Preview {
                                 )
                             }),
                     )
-                    .child(text(parent(path)).text_color(rgba(0xffffff77)).text_xs().truncate()),
+                    .child(text(subtitle).text_color(rgba(0xffffff77)).text_xs().truncate()),
             )
             .child(
                 div()
@@ -496,21 +529,23 @@ impl Preview {
                                 .child(text(what.clone())),
                         )
                     })
-                    .child(bar_button(
-                        "copy",
-                        "copy-path",
-                        &self.tip("Copy path", "preview-copy-path"),
-                    ))
-                    .child(bar_button(
-                        "folder-open",
-                        "reveal",
-                        &self.tip("Show in Finder", "preview-reveal"),
-                    ))
-                    .child(bar_button(
-                        "arrow-up",
-                        "open",
-                        &self.tip("Open in its app", "preview-open"),
-                    ))
+                    .when(!remote, |d| {
+                        d.child(bar_button(
+                            "copy",
+                            "copy-path",
+                            &self.tip("Copy path", "preview-copy-path"),
+                        ))
+                        .child(bar_button(
+                            "folder-open",
+                            "reveal",
+                            &self.tip("Show in Finder", "preview-reveal"),
+                        ))
+                        .child(bar_button(
+                            "arrow-up",
+                            "open",
+                            &self.tip("Open in its app", "preview-open"),
+                        ))
+                    })
                     .child(bar_button("x", "close", "Close (Esc)")),
             )
     }
@@ -533,7 +568,7 @@ impl Preview {
                         .bg(rgba(0xffffff14))
                         .opacity(if current { 1. } else { 0.6 })
                         .hover(|s| s.opacity(1.))
-                        .tooltip(file_name(path))
+                        .tooltip(if hal_sdk::is_remote(path) { "Image" } else { file_name(path) })
                         .on_click(format!("go:{ix}"));
                     if kind == Kind::Image {
                         thumb.child(thumbnail(path).size_full().object_cover())
@@ -555,14 +590,17 @@ impl Preview {
         let key = |name: &str| {
             self.keys_of(name).first().map(|k| util::pretty_keys(k)).unwrap_or_default()
         };
+        let remote = self.items.get(self.index).is_some_and(|p| hal_sdk::is_remote(p));
         let mut parts = Vec::new();
         if self.items.len() > 1 {
             parts.push(format!("{} {} step", key("preview-prev"), key("preview-next")));
         }
         parts.push(format!("{} or Esc close", key("preview-close")));
-        parts.push(format!("{} open", key("preview-open")));
-        parts.push(format!("{} Finder", key("preview-reveal")));
-        parts.push(format!("{} copy path", key("preview-copy-path")));
+        if !remote {
+            parts.push(format!("{} open", key("preview-open")));
+            parts.push(format!("{} Finder", key("preview-reveal")));
+            parts.push(format!("{} copy path", key("preview-copy-path")));
+        }
         div()
             .flex_none()
             .flex_row()
@@ -691,9 +729,29 @@ fn side_button(action: &str, glyph: &str, side: &str, enabled: bool) -> El {
     )
 }
 
+/// Views and keybindings, plus the items of the remote thread whose picture is
+/// shown.
+fn subscribe_for(remote_thread: Option<&str>) {
+    let mut list = vec![Interest::all(Topic::Views), Interest::all(Topic::Keybindings)];
+    if let Some(thread) = remote_thread {
+        list.push(Interest::threads(Topic::ThreadItems, [thread]));
+    }
+    interests::subscribe(&list);
+}
+
+/// Extract the qualified remote thread id (`remote:<server>:<thread>`) from a
+/// remote picture handle (`remote:<server>:image/<thread>/<ref>`).
+fn remote_image_thread(handle: &str) -> Option<String> {
+    let rest = handle.strip_prefix(hal_sdk::remote::PREFIX)?;
+    let (server, inner) = rest.split_once(':')?;
+    let (thread, _) = inner.strip_prefix("image/")?.split_once('/')?;
+    (!server.is_empty() && !thread.is_empty()).then(|| format!("remote:{server}:{thread}"))
+}
+
 /// `path` as an absolute path: relative ones are taken from `cwd`.
+/// Remote picture handles stay untouched.
 fn absolute(path: &str, cwd: &str) -> String {
-    if path.starts_with('/') || cwd.is_empty() {
+    if hal_sdk::is_remote(path) || path.starts_with('/') || cwd.is_empty() {
         path.to_owned()
     } else {
         format!("{}/{}", cwd.trim_end_matches('/'), path.trim_start_matches("./"))
@@ -759,5 +817,14 @@ mod tests {
         assert_eq!(parent("/a.png"), "/");
         assert_eq!(parent("/x/y/a.png"), "/x/y");
         assert_eq!(file_name("/x/y/a.png"), "a.png");
+    }
+
+    #[test]
+    fn remote_image_handles_classify_as_images_and_stay_untouched() {
+        let handle = "remote:0123456789abcdef:image/t1/att-0";
+        assert_eq!(Kind::of(handle), Kind::Image);
+        assert_eq!(absolute(handle, "/Users/me/proj"), handle);
+        assert_eq!(remote_image_thread(handle).as_deref(), Some("remote:0123456789abcdef:t1"));
+        assert_eq!(remote_image_thread("/tmp/a.png"), None);
     }
 }

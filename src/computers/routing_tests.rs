@@ -481,7 +481,33 @@ fn a_new_remote_thread_is_a_draft_until_it_starts() {
         assert!(sends[0].new_thread);
         // A folder of a server that isn't paired makes no draft.
         registry::apply_effects("hal.sidebar", vec![Effect::NewThread(Some(qualify(B, "/x")))], cx);
-        assert_eq!(state.read(cx).active_id(cx), Some(draft));
+        assert_eq!(state.read(cx).active_id(cx), Some(draft.clone()));
+        // Before the server's Threads snapshot includes the started thread,
+        // thread_presence reports PendingSync rather than Removed so the pane
+        // isn't kicked back to a local thread on hand-off.
+        cx.global_mut::<crate::computers::Remotes>()
+            .acting
+            .sends
+            .draft_mut(&draft)
+            .unwrap()
+            .thread = Some("just-started".into());
+        assert_eq!(host.thread_presence(qualify(A, "just-started")), h::Existence::PendingSync);
+        // Once the server lists it, it's Present — and if a later update drops
+        // it, thread_presence reports Removed rather than staying PendingSync.
+        let listed = cx.global_mut::<Remotes>().mirror.apply(
+            A,
+            synced(
+                vec![project(SHARED_PATH, &[SHARED_ID, "just-started"])],
+                vec![summary("just-started", SHARED_PATH)],
+            ),
+        );
+        tell(listed, cx);
+        assert_eq!(host.thread_presence(qualify(A, "just-started")), h::Existence::Present);
+        let removed =
+            Changes { removed_threads: vec!["just-started".into()], ..Changes::default() };
+        let applied = cx.global_mut::<Remotes>().mirror.apply(A, removed);
+        tell(applied, cx);
+        assert_eq!(host.thread_presence(qualify(A, "just-started")), h::Existence::Removed);
     });
 }
 
@@ -516,5 +542,49 @@ fn remote_pins_are_kept_here_by_id() {
         );
         registry::apply_effects("hal.sidebar", vec![Effect::UnpinThread(remote_id())], cx);
         assert!(host.remote_pinned(remote_path()).is_empty());
+    });
+}
+
+/// Messages this machine itself sent (`mobile:<our device id>`) omit the
+/// "From <computer>" sender; messages from other devices or threads keep theirs.
+#[test]
+fn self_sent_messages_omit_sender_while_other_devices_keep_theirs() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let mut srv = info(A, ServerState::Connected);
+        srv.device_id = Some("dev-self".into());
+        let mirror = &mut cx.global_mut::<Remotes>().mirror;
+        mirror.set_servers(vec![srv]);
+        let user_item = |id: u64, ix: u64, reference: &str, name: &str| proto::Item {
+            id,
+            ix,
+            at: Some(0),
+            kind: proto::ItemKind::User {
+                text: "hi".into(),
+                images: Vec::new(),
+                sender: Some(name.into()),
+                from_other: Some(false),
+            },
+            meta: Some(Box::new(proto::ItemMeta {
+                sender: Some(proto::SenderInfo { reference: reference.into(), name: name.into() }),
+                ..Default::default()
+            })),
+        };
+        let items = vec![
+            user_item(10, 0, "mobile:dev-self", "My Mac"),
+            user_item(11, 1, "mobile:dev-phone", "Pixel 9"),
+            user_item(12, 2, "thread:other-thread", "Helper"),
+        ];
+        mirror.apply(
+            A,
+            Changes { transcripts: vec![patch(SHARED_ID, true, items, 3)], ..Default::default() },
+        );
+        let mut host = host(cx);
+        assert!(host.item_sender(remote_id(), 10).is_none());
+        let phone = host.item_sender(remote_id(), 11).expect("other device keeps sender");
+        assert_eq!(phone.reference, "mobile:dev-phone");
+        assert_eq!(phone.name, "Pixel 9");
+        let peer = host.item_sender(remote_id(), 12).expect("peer thread keeps sender");
+        assert_eq!(peer.reference, format!("thread:{}", qualify(A, "other-thread")));
     });
 }

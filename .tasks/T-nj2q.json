@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-zdxw"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796153871,
+      "by": "Paulius Imbrasas",
+      "text": "Implemented stage 4b remote actions UI across host, hal-sdk, composer, conversation, preview, sidebar, palette, and layouts: remote send states (waiting/uploading/sent/unconfirmed/failed with Cancel, Edit restoring text+images, Retry, Dismiss), remote new-thread drafts (+, Cmd+K, keys, server model picker, in-place draft hand-off + input migration), self-sent From label omission, sidebar pins/unseen/opaque collapse/folded pruning/thread-support context menu, on-demand tool detail loading/error/truncated states, memory-only remote picture preview, pane header badge overflow fix, and computer-neutral remote server error wording. Live-verified and signed off by independent rust-review.",
+      "thread": "T-nj2q: acting on remote threads in the UI (remote client 4b/5)"
+    }
+  ],
   "created": 1796139039,
   "description": "The UI half of stage 4 of T-km5m (docs/design/desktop-remote-client.md, \"Composer and actions\", \"Pins, unseen and notifications\"), on the host calls T-zdxw adds.\n\n- The composer on a remote thread: sends, attaches images, picks the server's models, efforts and modes; held, unconfirmed and failed sends shown plainly, cancellable only while that's possible; drafts not saved.\n- New threads on a remote project (the sidebar's +, ⌘K or the keyboard): a draft scoped to server and project until the first send.\n- Permission and question cards answerable on remote threads; stale answers say so.\n- The sidebar's remote rows: unseen dots (the server's), pins, order and collapse (the desktop's own), and the context-menu actions the host supports.\n- Expanding a tool item loads its detail on demand, with a loading state.\n\nGoes to a Gemini 4 Neon (high) thread that runs a --headless server and a background desktop and sees what it builds. Screenshots go to the user before merging.",
   "id": "T-nj2q",
@@ -12,7 +19,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Remote client 4b/5: acting on remote threads in the UI (composer, sidebar, cards)",
-  "updated": 1796139039
+  "updated": 1796153871
 }

@@ -257,9 +257,8 @@ fn settle(cx: &mut App) {
 /// isn't one (pairing a paired one again lists it twice; the paired one
 /// counts).
 fn sync_servers(cx: &mut App) {
-    let servers: Vec<mirror::ServerInfo> = cx
-        .global::<Global_>()
-        .model
+    let model = &cx.global::<Global_>().model;
+    let servers: Vec<mirror::ServerInfo> = model
         .list()
         .into_iter()
         .filter(|c| !c.pairing)
@@ -272,6 +271,7 @@ fn sync_servers(cx: &mut App) {
                 State::Offline { .. } => ServerState::Offline,
                 State::Unpaired { .. } => ServerState::Unpaired,
             },
+            device_id: model.device_id(&c.id).map(str::to_owned),
             id: c.id,
             name: c.name,
         })

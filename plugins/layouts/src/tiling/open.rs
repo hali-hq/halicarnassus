@@ -150,7 +150,7 @@ impl Tiling {
 
     /// Panes and tabs showing a new remote thread's draft whose first
     /// message started its thread (`started`) show that thread instead.
-    pub(super) fn move_started_drafts(&mut self, started: impl Fn(&str) -> Option<String>) -> bool {
+    pub fn move_started_drafts(&mut self, started: impl Fn(&str) -> Option<String>) -> bool {
         let moved = |show: &str| {
             let draft = show.strip_prefix("thread:")?;
             Some(format!("thread:{}", started(draft)?))
@@ -237,7 +237,13 @@ impl Tiling {
                     .pane(beside)
                     .and_then(|p| p.show.strip_prefix("thread:"))
                     .filter(|t| !t.is_empty())
-                    .and_then(|t| project_holding(&host::projects(), t))
+                    .and_then(|t| {
+                        if hal_sdk::is_remote(t) {
+                            host::remote_thread_info(t).map(|rt| rt.project)
+                        } else {
+                            project_holding(&host::projects(), t)
+                        }
+                    })
             })
             .or_else(|| self.project.clone());
         let pane = Pane::new(self.next_id, "");

@@ -212,7 +212,9 @@ impl Login {
             Ok(now) => {
                 let changed = before.is_some_and(|was| !was.eq_ignore_ascii_case(&now));
                 self.user = Some(now);
-                changed.then(|| "The Mac is signed in to Tailscale as another user now.".to_owned())
+                changed.then(|| {
+                    "The remote computer is signed in to Tailscale as another user now.".to_owned()
+                })
             }
             Err(why) => Some(why),
         }
@@ -1258,11 +1260,11 @@ fn check_request(
         Some(ours) if ours.eq_ignore_ascii_case(&login) => Ok(Checked::Connect(Some(ours))),
         Some(_) => Err(refuse(
             StatusCode::FORBIDDEN,
-            "This device is signed in to Tailscale as another user than the Mac.",
+            "This device is signed in to Tailscale as another user than the remote computer.",
         )),
         None => Err(refuse(
             StatusCode::SERVICE_UNAVAILABLE,
-            "The Mac doesn't know its Tailscale user yet: is Tailscale running on it?",
+            "The remote computer doesn't know its Tailscale user yet: is Tailscale running on it?",
         )),
     }
 }
@@ -1479,11 +1481,12 @@ fn handshake<S: Socket>(
     let frame = next_binary(ws).filter(|f| f.len() <= secure::MAX_OPENING)?;
     let opening = HostOpening::read(&frame).ok()?;
     let Some(auth) = opening.auth.clone().filter(|_| opening.protocol == PROTOCOL) else {
-        let newer = if opening.protocol > PROTOCOL { "the Mac's app" } else { "this app" };
+        let newer =
+            if opening.protocol > PROTOCOL { "the remote computer's app" } else { "this app" };
         return refuse(
             RefusalReason::Protocol,
             &format!(
-                "This app and the Mac's speak different versions of the protocol: update {newer}."
+                "This app and the remote computer's speak different versions of the protocol: update {newer}."
             ),
         );
     };
@@ -1505,16 +1508,15 @@ fn handshake<S: Socket>(
         Err(RefusalReason::UnknownDevice) => {
             return refuse(
                 RefusalReason::UnknownDevice,
-                "This Mac doesn't know this phone any more: pair it again from the Mac's \
-                 Settings → Mobile.",
+                "The remote computer doesn't know this device any more: pair it again from the \
+                 remote computer.",
             );
         }
         Err(reason) => {
             return refuse(
                 reason,
-                "There's no pairing code on offer (it was used, taken back or expired): show a \
-                 new QR code in the Mac's Settings → \
-                 Mobile and scan it.",
+                "There's no pairing code on offer (it was used, taken back or expired): start a \
+                 new pairing on the remote computer and try again.",
             );
         }
     };
@@ -1561,7 +1563,11 @@ fn handshake<S: Socket>(
         }
     };
     if protocol != PROTOCOL {
-        outbox.reply(id, Err("This app and the Mac's speak different protocols.".into()), None);
+        outbox.reply(
+            id,
+            Err("This app and the remote computer's speak different protocols.".into()),
+            None,
+        );
         return None;
     }
     // Known to both sides once the app's first frame is in.
@@ -1600,7 +1606,11 @@ fn handshake<S: Socket>(
             if let Some(devices) = shared.devices.lock().as_mut() {
                 devices.revoke(&device);
             }
-            outbox.reply(id, Err(format!("The Mac couldn't save the pairing: {err}")), None);
+            outbox.reply(
+                id,
+                Err(format!("The remote computer couldn't save the pairing: {err}")),
+                None,
+            );
             return None;
         }
     }
@@ -1671,16 +1681,16 @@ fn pair<S: Socket>(
         answer,
     };
     if tx.unbounded_send(asked).is_err() {
-        return Err("The Mac is closing.".into());
+        return Err("The remote computer is closing.".into());
     }
-    // Wait for the answer, reading the socket meanwhile to notice the phone
+    // Wait for the answer, reading the socket meanwhile to notice the client
     // going (a Close, the end of the stream, an error): the prompt goes with
-    // it, so an Allow can't add a phone that isn't there. Its pings are
+    // it, so an Allow can't add a device that isn't there. Its pings are
     // answered; anything else is refused, as nothing comes before the
     // Welcome.
     if ws.get_mut().waiting().is_err() {
         let _ = tx.unbounded_send(Inbound::PairDone { conn, allowed: false });
-        return Err("The Mac couldn't wait for the answer: try again.".into());
+        return Err("The remote computer couldn't wait for the answer: try again.".into());
     }
     let deadline = Instant::now() + PAIR_TIMEOUT;
     let answer = loop {
@@ -1704,14 +1714,14 @@ fn pair<S: Socket>(
     };
     let _ = tx.unbounded_send(Inbound::PairDone { conn, allowed: answer == Ok(true) });
     if !answer? {
-        return Err("The Mac didn't allow pairing.".into());
+        return Err("The remote computer didn't allow pairing.".into());
     }
     let device = shared
         .devices
         .lock()
         .as_mut()
         .map(|devices| devices.add(&name, crate::store::now_unix()))
-        .ok_or("The Mac's paired devices aren't readable.")?;
+        .ok_or("The remote computer's paired devices aren't readable.")?;
     Ok((device.id, Some(device.token)))
 }
 
@@ -1734,7 +1744,11 @@ fn parse(text: &[u8], outbox: &Outbox) -> Option<(u64, Request)> {
                 .and_then(|value| value["id"].as_u64());
             match id {
                 Some(id) => {
-                    outbox.reply(id, Err(format!("The Mac doesn't understand: {err}")), None);
+                    outbox.reply(
+                        id,
+                        Err(format!("The remote computer doesn't understand: {err}")),
+                        None,
+                    );
                 }
                 None => log!("[remote] ignored a message without an id: {err}"),
             }

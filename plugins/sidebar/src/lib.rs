@@ -30,6 +30,9 @@ const EXPANDED_KEY: &str = "expanded";
 /// `host::kv_*`: the threads whose subthreads the user folded away, one id
 /// a line. Kept across restarts.
 const FOLDED_KEY: &str = "folded-threads";
+/// `host::kv_*`: collapsed remote servers and projects, one opaque key per
+/// line (`s:<server id>`, `p:<server id>:<hash>`). Never stores remote paths.
+const REMOTE_COLLAPSED_KEY: &str = "remote-collapsed";
 /// The thread list's scrolling box, for `scroll_to_child`.
 const LIST: &str = "sidebar-scroll";
 /// Where plugins add sections of their own above the projects (`extend`),
@@ -107,6 +110,8 @@ struct Sidebar {
     hovered: Option<String>,
     /// Projects the user folded away.
     collapsed: Vec<String>,
+    /// Collapsed remote server/project opaque keys ([`REMOTE_COLLAPSED_KEY`]).
+    remote_collapsed: Vec<String>,
     /// What the header's search field holds: the list shows only the
     /// threads it matches (empty: all of them).
     filter: String,
@@ -121,6 +126,8 @@ struct Sidebar {
     menu: Option<String>,
     /// The project whose right-click menu is open.
     project_menu: Option<ProjectMenu>,
+    /// The remote project (qualified id) whose right-click menu is open.
+    remote_project_menu: Option<String>,
     /// Choosing a project to move a thread to.
     moving: Option<Moving>,
     /// The thread whose title is being edited.
@@ -223,6 +230,9 @@ impl Plugin for Sidebar {
         self.limit = parse_limit(host::kv_get(LIMIT_KEY).as_deref());
         self.folded = host::kv_get(FOLDED_KEY)
             .map(|f| f.lines().map(str::to_owned).collect())
+            .unwrap_or_default();
+        self.remote_collapsed = host::kv_get(REMOTE_COLLAPSED_KEY)
+            .map(|f| f.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect())
             .unwrap_or_default();
         self.scope.load();
         self.expanded = session::load(EXPANDED_KEY).unwrap_or_default();
@@ -510,82 +520,164 @@ impl Plugin for Sidebar {
                     let server_entry = Entry::RemoteServer(server.id.clone());
                     let server_on = on(&server_entry);
                     let server_node_id = server_entry.node_id();
+                    let srv_collapse_key = remote::server_collapse_key(&server.id);
+                    let srv_collapsed =
+                        !searching && self.remote_collapsed.contains(&srv_collapse_key);
                     entries.push((server_entry, group_ix));
                     let mut section = div().flex_col().gap(6.).child(remote::server_header(
                         server_node_id,
                         server,
                         &status,
+                        srv_collapsed,
                         server_on,
                         has_above,
                     ));
                     if status.needs_settings && !searching {
                         section = section.child(remote::settings_callout(&server.id, &status));
                     }
-                    if !matched_projects.is_empty() {
-                        let mut body =
-                            div().flex_col().gap(8.).when(status.greyed, |d| d.opacity(0.55));
-                        for (project, rows) in matched_projects {
-                            let proj_entry = Entry::RemoteProject(project.id.clone());
-                            let proj_on = on(&proj_entry);
-                            let proj_node_id = proj_entry.node_id();
-                            entries.push((proj_entry, group_ix));
-                            let mut group = div().flex_col().gap(1.).child(
-                                div()
-                                    .id(proj_node_id)
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(6.)
-                                    .px(8.)
-                                    .py(4.)
-                                    .rounded(6.)
-                                    .text_xs()
-                                    .medium()
-                                    .text_color("text-faint")
-                                    .when(proj_on, |d| d.bg("selection").text_color("text"))
-                                    .tooltip(project.path.clone())
-                                    .child(project_icon_with_initials(
-                                        &project.name,
-                                        None,
-                                        None,
-                                        16.,
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .child(project.name.clone()),
-                                    ),
-                            );
-                            for rt in rows {
-                                let thread = &rt.summary;
-                                let is_active = active.as_deref() == Some(&thread.id);
-                                let shown = Shown::of(&thread.id, &open, &elsewhere);
-                                let entry = Entry::RemoteThread(thread.id.clone());
-                                let row_id = entry.node_id();
-                                group = group.child(self.remote_thread_row(
-                                    row_id,
-                                    rt,
-                                    &server.name,
-                                    is_active,
-                                    shown,
-                                    on(&entry),
-                                    now,
-                                ));
-                                entries.push((entry, group_ix));
+                    if !srv_collapsed {
+                        if !matched_projects.is_empty() {
+                            let mut body =
+                                div().flex_col().gap(8.).when(status.greyed, |d| d.opacity(0.55));
+                            for (project, rows) in matched_projects {
+                                let proj_key =
+                                    remote::project_collapse_key(&server.id, &project.id);
+                                let proj_collapsed =
+                                    !searching && self.remote_collapsed.contains(&proj_key);
+                                let proj_entry = Entry::RemoteProject(project.id.clone());
+                                let proj_on = on(&proj_entry);
+                                let proj_node_id = proj_entry.node_id();
+                                entries.push((proj_entry, group_ix));
+                                let mut group = div().flex_col().gap(1.).child(
+                                    div()
+                                        .id(proj_node_id)
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(6.)
+                                        .px(8.)
+                                        .py(4.)
+                                        .rounded(6.)
+                                        .text_xs()
+                                        .medium()
+                                        .text_color("text-faint")
+                                        .hover(|s| s.text_color("text-muted"))
+                                        .when(proj_on, |d| d.bg("selection").text_color("text"))
+                                        .on_click(action("toggle-remote-collapse", &proj_key))
+                                        .when(!status.needs_settings, |d| {
+                                            d.on_right_click(action(
+                                                "remote-project-menu",
+                                                &project.id,
+                                            ))
+                                        })
+                                        .reference_drop_target(action("thread-to-top", &project.id))
+                                        .tooltip(project.path.clone())
+                                        .child(project_icon_with_initials(
+                                            &project.name,
+                                            None,
+                                            None,
+                                            16.,
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(project.name.clone()),
+                                        )
+                                        .when(!status.needs_settings, |d| {
+                                            d.child(
+                                                icon_button("plus")
+                                                    .size(18.)
+                                                    .tooltip(format!(
+                                                        "New thread in {} on {}",
+                                                        project.name, server.name
+                                                    ))
+                                                    .on_click(action("new-in", &project.id)),
+                                            )
+                                        })
+                                        .when(
+                                            self.remote_project_menu.as_deref()
+                                                == Some(project.id.as_str()),
+                                            |d| d.child(remote::project_menu(&project.id)),
+                                        ),
+                                );
+                                if !proj_collapsed {
+                                    let pinned_ids = host::remote_pinned(&project.id);
+                                    let summaries: Vec<&ThreadSummary> =
+                                        rows.iter().map(|rt| &rt.summary).collect();
+                                    let expanded = self.expanded.contains(&proj_key);
+                                    let keep = |t: &ThreadSummary| {
+                                        active.as_deref() == Some(&t.id)
+                                            || t.needs_input
+                                            || t.status == ThreadStatus::Running
+                                    };
+                                    let limit =
+                                        if expanded || searching { None } else { self.limit };
+                                    let (nested, pinned) = nest(&summaries, &pinned_ids);
+                                    let folded: &[String] =
+                                        if searching { &[] } else { &self.folded };
+                                    let (nested, pinned) = fold(nested, pinned, folded, keep);
+                                    let (shown_rows, hidden) =
+                                        limit_rows(nested.clone(), pinned, limit, keep);
+                                    if pinned > 0 {
+                                        group = group.child(section_label(&project.id, true));
+                                    }
+                                    for (ix, row) in shown_rows.into_iter().enumerate() {
+                                        let thread = row.thread;
+                                        if ix == pinned && pinned > 0 {
+                                            group = group.child(section_label(&project.id, false));
+                                        }
+                                        let Some(&rt) = by_id.get(thread.id.as_str()) else {
+                                            continue;
+                                        };
+                                        let is_active = active.as_deref() == Some(&thread.id);
+                                        let shown = Shown::of(&thread.id, &open, &elsewhere);
+                                        let entry = Entry::RemoteThread(thread.id.clone());
+                                        let row_id = entry.node_id();
+                                        let place =
+                                            Place { row, pinned: pinned_ids.contains(&thread.id) };
+                                        if row.subthreads > 0 {
+                                            thread_folds.push((thread.id.clone(), place.folded()));
+                                        }
+                                        group = group.child(self.remote_thread_row(
+                                            row_id,
+                                            rt,
+                                            place,
+                                            &server.name,
+                                            is_active,
+                                            shown,
+                                            on(&entry),
+                                            now,
+                                        ));
+                                        entries.push((entry, group_ix));
+                                    }
+                                    let fewer = expanded
+                                        && limit_rows(nested, pinned, self.limit, keep).1 > 0;
+                                    if hidden > 0 || fewer {
+                                        let entry = Entry::More(proj_key.clone());
+                                        let entry_id = entry.node_id();
+                                        group = group.child(more_row(
+                                            entry_id,
+                                            &proj_key,
+                                            hidden,
+                                            on(&entry),
+                                        ));
+                                        entries.push((entry, group_ix));
+                                    }
+                                }
+                                body = body.child(group);
                             }
-                            body = body.child(group);
+                            section = section.child(body);
+                        } else if !searching && !status.empty_note.is_empty() {
+                            section = section.child(
+                                div()
+                                    .px(8.)
+                                    .py(2.)
+                                    .text_xs()
+                                    .text_color("text-faint")
+                                    .child(status.empty_note),
+                            );
                         }
-                        section = section.child(body);
-                    } else if !searching && !status.empty_note.is_empty() {
-                        section = section.child(
-                            div()
-                                .px(8.)
-                                .py(2.)
-                                .text_xs()
-                                .text_color("text-faint")
-                                .child(status.empty_note),
-                        );
                     }
                     list = list.child(section);
                     group_ix += 1;
@@ -602,6 +694,9 @@ impl Plugin for Sidebar {
         // A chooser whose row disappeared must no longer take the list's keys.
         self.project_menu.take_if(|menu| {
             !entries.iter().any(|(e, _)| matches!(e, Entry::Project(p) if *p == menu.path))
+        });
+        self.remote_project_menu.take_if(|path| {
+            !entries.iter().any(|(e, _)| matches!(e, Entry::RemoteProject(p) if p == path))
         });
         self.moving.take_if(|moving| {
             !entries.iter().any(|(e, _)| matches!(e, Entry::Thread(t) if *t == moving.thread))
@@ -639,9 +734,20 @@ impl Plugin for Sidebar {
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
-        // Read them again on the next render.
-        if let HostEvent::KeybindingsChanged = event {
-            self.keys = None;
+        match event {
+            // Read them again on the next render.
+            HostEvent::KeybindingsChanged => self.keys = None,
+            HostEvent::ChannelChanged(ch) if ch == hal_sdk::remote::SERVERS_CHANNEL => {
+                let servers = host::remote_servers();
+                if remote::prune_collapse_keys(&mut self.remote_collapsed, &servers) {
+                    self.save_remote_collapsed();
+                }
+                if remote::prune_folded_keys(&mut self.folded, &servers) {
+                    let saved = (!self.folded.is_empty()).then(|| self.folded.join("\n"));
+                    host::kv_set(FOLDED_KEY, saved.as_deref());
+                }
+            }
+            _ => {}
         }
     }
 
@@ -673,9 +779,24 @@ impl Plugin for Sidebar {
             UiEvent::ReferenceDropped(drop) => {
                 if let Some(dragged) =
                     Ref::parse(&drop.payload).as_ref().and_then(|r| r.id_of(Ref::THREAD))
-                    && !hal_sdk::is_remote(dragged)
                 {
-                    if let Some(target) = drop.action.strip_prefix("drop-on-thread:") {
+                    if hal_sdk::is_remote(dragged) {
+                        if let Some(target) = drop.action.strip_prefix("drop-on-thread:") {
+                            drop_remote_thread(dragged, target, drop.edge);
+                        } else if let Some(project) = drop.action.strip_prefix("pin-last:") {
+                            if in_remote_project(project, dragged) {
+                                host::pin_thread(dragged, None);
+                            }
+                        } else if let Some(project) = drop.action.strip_prefix("unpin-on:") {
+                            if in_remote_project(project, dragged) {
+                                host::unpin_thread(dragged);
+                            }
+                        } else if let Some(project) = drop.action.strip_prefix("thread-to-top:")
+                            && in_remote_project(project, dragged)
+                        {
+                            host::pin_thread(dragged, Some(0));
+                        }
+                    } else if let Some(target) = drop.action.strip_prefix("drop-on-thread:") {
                         drop_thread(dragged, target, drop.edge);
                     } else if let Some(project) = drop.action.strip_prefix("pin-last:") {
                         if in_project(project, dragged) {
@@ -821,9 +942,13 @@ impl Plugin for Sidebar {
             "sidebar-new-thread" | "new-thread" => host::new_thread(None),
             "open-folder" => host::open_folder(),
             "new-in" if host::current_layout() == "hal.layouts/tiling" => {
+                self.remote_project_menu = None;
                 host::call_plugin("hal.layouts", "new-thread-pane", &[arg.to_owned()]);
             }
-            "new-in" => host::new_thread(Some(arg)),
+            "new-in" => {
+                self.remote_project_menu = None;
+                host::new_thread(Some(arg));
+            }
             // Where it's shown already (another workspace too), else here;
             // ⌥-click: here, even if another workspace shows it.
             "select" => {
@@ -905,6 +1030,14 @@ impl Plugin for Sidebar {
                 }
             }
             "close-project-menu" => self.project_menu = None,
+            "remote-project-menu" => {
+                self.menu = None;
+                self.moving = None;
+                self.project_menu = None;
+                let same = self.remote_project_menu.as_deref() == Some(arg);
+                self.remote_project_menu = (!same).then(|| arg.to_owned());
+            }
+            "close-remote-project-menu" => self.remote_project_menu = None,
             "project-settings" => {
                 self.project_menu = None;
                 open_project_settings(arg);
@@ -1043,6 +1176,14 @@ impl Plugin for Sidebar {
                     self.collapsed.push(arg.to_owned());
                 }
             }
+            "toggle-remote-collapse" => {
+                if let Some(ix) = self.remote_collapsed.iter().position(|p| p == arg) {
+                    self.remote_collapsed.remove(ix);
+                } else if !arg.is_empty() {
+                    self.remote_collapsed.push(arg.to_owned());
+                }
+                self.save_remote_collapsed();
+            }
             "hover" => {
                 // "hover:<id>:in" / "hover:<id>:out"
                 if let Some((id, edge)) = arg.rsplit_once(':') {
@@ -1054,7 +1195,9 @@ impl Plugin for Sidebar {
                 }
             }
             "thread-up" | "thread-down" => {
-                if let Some(id) = host::active_thread().filter(|id| !hal_sdk::is_remote(id)) {
+                if let Some(id) = host::active_thread().filter(|id| {
+                    host::thread_support(id, "organize") != host::OperationSupport::Unavailable
+                }) {
                     step_thread(&id, name == "thread-down");
                 }
             }
@@ -1197,7 +1340,23 @@ impl Sidebar {
                 })
             })
             .flatten();
+        let remote_project = matches!(entry, Entry::RemoteProject(_) | Entry::RemoteThread(_))
+            .then(|| {
+                rows[..=at].iter().rev().find_map(|e| match e {
+                    Entry::RemoteProject(id) => Some(id.clone()),
+                    _ => None,
+                })
+            })
+            .flatten();
         let folded = |path: &str| self.collapsed.iter().any(|p| p == path);
+        let remote_folded = |key: &str| self.remote_collapsed.iter().any(|p| p == key);
+        let remote_proj_key = |id: &str| {
+            hal_sdk::remote::server_id(id).map(|srv| remote::project_collapse_key(srv, id))
+        };
+        let remote_can_new = |proj_id: &str| {
+            hal_sdk::remote::server_id(proj_id)
+                .is_some_and(|srv| !self.remote_needs_settings.iter().any(|s| s == srv))
+        };
         let act = match (name, &entry) {
             ("next", _) => return self.move_cursor(rows.get(at + 1).map(|e| (*e).clone())),
             ("prev", _) => return self.move_cursor(at.checked_sub(1).map(|ix| rows[ix].clone())),
@@ -1211,13 +1370,22 @@ impl Sidebar {
             {
                 "open-computers".to_owned()
             }
+            ("open", Entry::RemoteServer(id)) => {
+                action("toggle-remote-collapse", remote::server_collapse_key(id))
+            }
+            ("open", Entry::RemoteProject(id)) => match remote_proj_key(id) {
+                Some(key) => action("toggle-remote-collapse", key),
+                None => return,
+            },
             ("open", Entry::Project(path)) => action("toggle-project", path),
             ("open", Entry::More(path)) => action("show-more", path),
             ("open-choosing", Entry::Thread(id) | Entry::RemoteThread(id)) => {
                 action("open-choosing", id)
             }
             ("fold", Entry::Project(path)) if !folded(path) => action("toggle-project", path),
-            ("fold", Entry::Thread(id)) if self.thread_fold(id) == Some(false) => {
+            ("fold", Entry::Thread(id) | Entry::RemoteThread(id))
+                if self.thread_fold(id) == Some(false) =>
+            {
                 action("fold-thread", id)
             }
             ("fold", Entry::RemoteThread(_)) => {
@@ -1227,22 +1395,49 @@ impl Sidebar {
                 });
                 return self.move_cursor(parent);
             }
-            ("fold", Entry::RemoteProject(_)) => {
-                let parent = rows[..at].iter().rev().find_map(|e| match e {
-                    Entry::RemoteServer(_) => Some((*e).clone()),
-                    _ => None,
-                });
-                return self.move_cursor(parent);
+            ("fold", Entry::RemoteProject(id)) => match remote_proj_key(id) {
+                Some(key) if !remote_folded(&key) => action("toggle-remote-collapse", key),
+                _ => {
+                    let parent = rows[..at].iter().rev().find_map(|e| match e {
+                        Entry::RemoteServer(_) => Some((*e).clone()),
+                        _ => None,
+                    });
+                    return self.move_cursor(parent);
+                }
+            },
+            ("fold", Entry::RemoteServer(id)) => {
+                let key = remote::server_collapse_key(id);
+                if !remote_folded(&key) {
+                    action("toggle-remote-collapse", key)
+                } else {
+                    return;
+                }
             }
-            ("fold", Entry::RemoteServer(_)) => return,
             ("fold", _) => return self.move_cursor(project.map(Entry::Project)),
             ("unfold", Entry::Project(path)) if folded(path) => action("toggle-project", path),
-            ("unfold", Entry::Thread(id)) if self.thread_fold(id) == Some(true) => {
+            ("unfold", Entry::RemoteServer(id)) => {
+                let key = remote::server_collapse_key(id);
+                if remote_folded(&key) {
+                    action("toggle-remote-collapse", key)
+                } else {
+                    return;
+                }
+            }
+            ("unfold", Entry::RemoteProject(id)) => match remote_proj_key(id) {
+                Some(key) if remote_folded(&key) => action("toggle-remote-collapse", key),
+                _ => return,
+            },
+            ("unfold", Entry::Thread(id) | Entry::RemoteThread(id))
+                if self.thread_fold(id) == Some(true) =>
+            {
                 action("unfold-thread", id)
             }
             ("new-in", _) => match project {
                 Some(path) => action("new-in", &path),
-                None => return,
+                None => match remote_project.filter(|p| remote_can_new(p)) {
+                    Some(id) => action("new-in", &id),
+                    None => return,
+                },
             },
             ("rename", Entry::Thread(id)) => action("rename", id),
             ("fork", Entry::Thread(id)) => action("fork", id),
@@ -1273,12 +1468,19 @@ impl Sidebar {
                     format!("{} Settings → Computers", key("open")),
                 ]
             }
-            Some(Entry::RemoteServer(_) | Entry::RemoteProject(_)) => {
-                vec![format!("{}{} move", key("prev"), key("next"))]
-            }
+            Some(Entry::RemoteServer(_)) => vec![
+                format!("{}{} move", key("prev"), key("next")),
+                format!("{}{} fold", key("fold"), key("unfold")),
+            ],
+            Some(Entry::RemoteProject(_)) => vec![
+                format!("{}{} move", key("prev"), key("next")),
+                format!("{}{} fold", key("fold"), key("unfold")),
+                format!("{} new", key("new-in")),
+            ],
             Some(Entry::RemoteThread(_)) => vec![
                 format!("{}{} move", key("prev"), key("next")),
                 format!("{} open", key("open")),
+                format!("{} new", key("new-in")),
             ],
             _ => vec![
                 format!("{}{} move", key("prev"), key("next")),
@@ -1363,7 +1565,14 @@ impl Sidebar {
                 });
             }
         }
-        self.folded.retain(|f| threads.iter().any(|t| &t.id == f));
+        let live_servers = host::remote_servers();
+        self.folded.retain(|f| {
+            if let Some(server) = hal_sdk::remote::server_id(f) {
+                live_servers.iter().any(|s| s.id == server)
+            } else {
+                threads.iter().any(|t| &t.id == f)
+            }
+        });
         let saved = (!self.folded.is_empty()).then(|| self.folded.join("\n"));
         host::kv_set(FOLDED_KEY, saved.as_deref());
     }
@@ -1694,8 +1903,14 @@ impl Sidebar {
             })
     }
 
-    /// A remote thread row: matches local rows' look, without pins,
-    /// reordering, unseen dots, or thread-mutating hover/context actions.
+    fn save_remote_collapsed(&self) {
+        let saved = (!self.remote_collapsed.is_empty()).then(|| self.remote_collapsed.join("\n"));
+        host::kv_set(REMOTE_COLLAPSED_KEY, saved.as_deref());
+    }
+
+    /// A remote thread row: matches local rows' look, with server unseen dots,
+    /// this computer's own pins, subthread folding, and context menu driven by
+    /// `thread-support`.
     #[expect(
         clippy::too_many_arguments,
         reason = "a row's own facts, each worked out once per render by the caller"
@@ -1704,6 +1919,7 @@ impl Sidebar {
         &self,
         node_id: String,
         rt: &RemoteThread,
+        place: Place<'_>,
         server_name: &str,
         active: bool,
         shown: Shown,
@@ -1714,6 +1930,8 @@ impl Sidebar {
         let open = shown == Shown::Here;
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
         let running = thread.status == ThreadStatus::Running;
+        let unseen = !running && !thread.needs_input && !thread.background && rt.unseen;
+        let indent = INDENT * place.row.depth.min(MAX_DEPTH) as f32;
         let tip = if rt.path.is_empty() {
             format!("On {server_name}")
         } else {
@@ -1725,7 +1943,7 @@ impl Sidebar {
             .flex_row()
             .items_center()
             .gap(8.)
-            .pl(28.)
+            .pl(28. + indent)
             .pr(6.)
             .py(5.)
             .rounded(6.)
@@ -1756,14 +1974,62 @@ impl Sidebar {
                     ),
                 )
             })
+            .when(place.row.subthreads > 0, |d| {
+                let folded = place.folded();
+                let glyph = if folded { "chevron-right" } else { "chevron-down" };
+                let label = if folded { "Expand subthreads" } else { "Collapse subthreads" };
+                d.child(
+                    div()
+                        .absolute()
+                        .left(12. + indent)
+                        .top(0.)
+                        .bottom(0.)
+                        .flex_row()
+                        .items_center()
+                        .child(
+                            div()
+                                .id(format!("fold-{}", thread.id))
+                                .size(14.)
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .rounded(4.)
+                                .text_color("text-faint")
+                                .hover(|s| s.bg("surface-hover").text_color("text"))
+                                .tooltip(label)
+                                .on_click(place.fold_action(&thread.id))
+                                .child(icon(glyph).size(10.)),
+                        ),
+                )
+            })
             .hover(|s| s.bg("surface-hover").text_color("text"))
             .when(cursor, |d| d.bg("selection").text_color("text"))
             .on_click(action("select", &thread.id))
             .on_cmd_click(action("open-choosing", &thread.id))
             .on_right_click(action("row-menu", &thread.id))
             .draggable_reference(Ref::thread(thread.id.clone()))
+            .reference_drop_target(action("drop-on-thread", &thread.id))
             .tooltip(title.clone())
             .child(div().flex_1().min_w_0().truncate().tooltip(tip).child(title))
+            .when(place.row.hidden > 0, |d| {
+                let hidden = place.row.hidden;
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(4.)
+                        .py(1.)
+                        .rounded(4.)
+                        .bg("surface-raised")
+                        .text_xs()
+                        .text_color("text-faint")
+                        .tooltip(if hidden == 1 {
+                            "1 subthread hidden".to_owned()
+                        } else {
+                            format!("{hidden} subthreads hidden")
+                        })
+                        .child(hidden.to_string()),
+                )
+            })
             .when_some(rt.branch.clone(), |d, branch| {
                 d.child(
                     div()
@@ -1792,13 +2058,23 @@ impl Sidebar {
                 thread_input_mark(thread.pending_question)
             } else if running {
                 thread_working_mark()
+            } else if unseen {
+                thread_done_mark()
             } else {
-                text(util::short_age(now.saturating_sub(thread.updated_at)))
+                text(util::short_age(now.saturating_sub(place.row.latest)))
                     .text_xs()
                     .text_color("text-faint")
             })
             .when(self.menu.as_deref() == Some(thread.id.as_str()), |d| {
-                d.child(remote::row_menu(&thread.id, shown == Shown::Elsewhere))
+                let caps = remote::MenuCaps::for_thread(&thread.id);
+                d.child(remote::row_menu(
+                    thread,
+                    shown == Shown::Elsewhere,
+                    place.pinned,
+                    place.row.subthreads,
+                    place.folded(),
+                    caps,
+                ))
             })
     }
 }
@@ -1904,6 +2180,41 @@ fn in_project(path: &str, id: &str) -> bool {
     host::projects().iter().any(|p| p.path == path && p.threads.iter().any(|t| t == id))
 }
 
+/// Whether remote thread `id` belongs to remote project `project` (qualified).
+fn in_remote_project(project: &str, id: &str) -> bool {
+    host::remote_thread_info(id).is_some_and(|rt| rt.project == project)
+}
+
+/// Remote thread `dragged` was dropped on `target`'s row in the same remote
+/// project: pin beside a pinned row, or unpin onto an unpinned row.
+fn drop_remote_thread(dragged: &str, target: &str, edge: DropEdge) {
+    if dragged == target || !hal_sdk::is_remote(target) {
+        return;
+    }
+    let Some(dragged_info) = host::remote_thread_info(dragged) else { return };
+    let Some(target_info) = host::remote_thread_info(target) else { return };
+    if dragged_info.project != target_info.project || dragged_info.server != target_info.server {
+        return;
+    }
+    let Some(share) = host::remote_threads(&dragged_info.server) else { return };
+    let rows: Vec<&ThreadSummary> = share
+        .threads
+        .iter()
+        .filter(|rt| rt.project == dragged_info.project)
+        .map(|rt| &rt.summary)
+        .collect();
+    let pinned = host::remote_pinned(&dragged_info.project);
+    match pin_landing(&rows, &pinned, dragged, target, edge) {
+        Some(to) => host::pin_thread(dragged, Some(position(to))),
+        None if pinned.iter().any(|p| p == dragged)
+            && pinned_root(&rows, &pinned, target).is_none() =>
+        {
+            host::unpin_thread(dragged)
+        }
+        None => {}
+    }
+}
+
 /// Thread `dragged` was dropped on `target`'s row. On a pinned thread (or
 /// one under it) in its own project, `dragged` is pinned beside it; on one
 /// that isn't, `dragged` is unpinned, and goes back to its place by activity.
@@ -2006,11 +2317,16 @@ fn step_project(thread: &str, down: bool) {
 /// Up from the unpinned ones pins it last; down from the last pinned one
 /// unpins it.
 fn step_thread(id: &str, down: bool) {
-    let projects = host::projects();
-    let Some(project) = projects.iter().find(|p| p.threads.iter().any(|t| t == id)) else {
-        return;
+    let pinned = if hal_sdk::is_remote(id) {
+        let Some(rt) = host::remote_thread_info(id) else { return };
+        host::remote_pinned(&rt.project)
+    } else {
+        let projects = host::projects();
+        let Some(project) = projects.iter().find(|p| p.threads.iter().any(|t| t == id)) else {
+            return;
+        };
+        project.pinned.clone()
     };
-    let pinned = &project.pinned;
     match (pinned.iter().position(|p| p == id), down) {
         (None, false) => host::pin_thread(id, None),
         (Some(at), false) if at > 0 => host::pin_thread(id, Some(position(at - 1))),

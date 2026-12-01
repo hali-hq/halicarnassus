@@ -40,6 +40,14 @@ use crate::{
 
 /// A link's changes reached the mirror: tell the plugins they concern.
 pub fn tell(applied: Applied, cx: &mut App) {
+    if cx.has_global::<super::Remotes>() {
+        let remotes = cx.global_mut::<super::Remotes>();
+        let mirror = &remotes.mirror;
+        remotes
+            .acting
+            .sends
+            .note_listed(|server, id| mirror.presence(Remote { server, id }) == Presence::Present);
+    }
     if applied.list {
         servers_changed(cx);
     }
@@ -108,7 +116,11 @@ pub fn presence(thread: Remote, cx: &App) -> Presence {
             Presence::Forgotten
         };
     }
-    mirror(cx).map_or(Presence::PendingSync, |m| m.presence(thread))
+    let state = mirror(cx).map_or(Presence::PendingSync, |m| m.presence(thread));
+    if state == Presence::Removed && super::actions::is_unlisted_started_draft(thread, cx) {
+        return Presence::PendingSync;
+    }
+    state
 }
 
 /// Whether thread `id` (local or remote) is there.
@@ -411,11 +423,23 @@ pub fn item_detail(thread: Remote, item: u64, cx: &App) -> Option<h::RemoteDetai
 }
 
 /// Who sent message `item` of remote thread `thread`, when the user didn't
-/// type it there. A thread it names is qualified with the same server.
+/// type it here or directly on the remote computer. Messages this machine
+/// itself sent (`mobile:<our device id>`) return `None`, as locally typed
+/// messages do; messages from phones or other computers keep theirs.
+/// A thread it names is qualified with the same server.
 pub fn sender(thread: Remote, item: u64, cx: &App) -> Option<t::MessageSender> {
-    let held = mirror(cx)?.transcript(thread)?;
+    let mirror = mirror(cx)?;
+    let held = mirror.transcript(thread)?;
     let item = held.item(item)?;
     let sender = item.meta.as_ref()?.sender.as_ref()?;
+    if let Some(device) = sender.reference.strip_prefix("mobile:")
+        && mirror
+            .server(thread.server)
+            .and_then(|s| s.info.device_id.as_deref())
+            .is_some_and(|ours| ours == device)
+    {
+        return None;
+    }
     let reference = match sender.reference.strip_prefix("thread:") {
         Some(id) => format!("thread:{}", qualify(thread.server, id)),
         None => sender.reference.clone(),

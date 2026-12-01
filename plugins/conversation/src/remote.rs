@@ -1,7 +1,11 @@
-//! Read-only remote conversation helpers: server lookup, header badge,
-//! offline/pending-sync/error states, "Load earlier" row and scroll anchor.
+//! Remote conversation helpers: server lookup, header badge, draft greeting,
+//! offline/pending-sync/error states, lazy tool detail indicators,
+//! "Load earlier" row and scroll anchor.
 
-use hal_sdk::host::{Existence, RemoteServer, RemoteServerState, RemoteTranscriptState};
+use hal_sdk::host::{
+    Existence, RemoteDetail, RemoteNewThread, RemoteServer, RemoteServerState,
+    RemoteTranscriptState,
+};
 use hal_sdk::*;
 
 use crate::groups::Row;
@@ -12,11 +16,15 @@ pub fn server_name(thread: &str) -> String {
 }
 
 /// Compact server badge shown in the pane header beside the thread's title.
-pub fn header_badge(server: &RemoteServer, unknown: bool) -> El {
+/// When `shrinkable` is true (e.g. an untitled header where the layout already
+/// truncated the title), the badge text itself can truncate on very narrow
+/// panes so the drawer button beside it is never clipped.
+pub fn header_badge(server: &RemoteServer, unknown: bool, shrinkable: bool) -> El {
     let dot = hal_sdk::remote::state_dot(server, unknown);
     let state_tip = hal_sdk::remote::state_label(server, unknown);
     div()
-        .flex_none()
+        .when(shrinkable, |d| d.min_w_0())
+        .when(!shrinkable, |d| d.flex_none())
         .flex_row()
         .items_center()
         .gap(5.)
@@ -30,7 +38,7 @@ pub fn header_badge(server: &RemoteServer, unknown: bool) -> El {
         .text_color("text-muted")
         .tooltip(format!("On {} · {state_tip}", server.name))
         .child(icon("cpu").size(11.).flex_none().text_color("text-faint"))
-        .child(div().max_w(140.).truncate().child(server.name.clone()))
+        .child(div().min_w_0().max_w(140.).truncate().child(server.name.clone()))
         .child(div().flex_none().size(5.).rounded_full().bg(dot))
 }
 
@@ -256,6 +264,240 @@ pub fn empty_state(
                 div().mt(4.).child(button("Open Settings → Computers").on_click("open-computers")),
             )
         })
+}
+
+/// Optional status note shown under a new remote thread's greeting when its
+/// computer is offline, connecting, not recognised, or unpaired.
+pub fn draft_notice(
+    server_name: &str,
+    server: Option<&RemoteServer>,
+    unknown: bool,
+) -> Option<(String, &'static str, &'static str, bool)> {
+    let srv = server?;
+    match srv.state {
+        RemoteServerState::Connected => None,
+        RemoteServerState::Connecting => Some((
+            format!(
+                "Connecting to {server_name} — your first message will wait and send once connected."
+            ),
+            "info",
+            "surface",
+            false,
+        )),
+        RemoteServerState::Offline if unknown => Some((
+            format!("{server_name} isn't recognised — pair again in Settings → Computers."),
+            "warning",
+            "warning-soft",
+            true,
+        )),
+        RemoteServerState::Offline => Some((
+            format!(
+                "{server_name} is offline — your first message will wait and send on reconnect."
+            ),
+            "text-muted",
+            "surface",
+            false,
+        )),
+        RemoteServerState::Unpaired => Some((
+            format!("{server_name} needs pairing again in Settings → Computers."),
+            "danger",
+            "danger-soft",
+            true,
+        )),
+    }
+}
+
+/// Centered greeting for a new remote thread draft, showing which computer and
+/// project it will start on.
+pub fn draft_greeting(
+    draft: &RemoteNewThread,
+    server: Option<&RemoteServer>,
+    unknown: bool,
+    project_name: &str,
+) -> El {
+    let srv_name = server.map_or_else(|| "another computer".to_owned(), |s| s.name.clone());
+    let dot = server.map_or("text-faint", |s| hal_sdk::remote::state_dot(s, unknown));
+    let state_tip = server.map_or("Offline", |s| hal_sdk::remote::state_label(s, unknown));
+    let notice = draft_notice(&srv_name, server, unknown);
+    div()
+        .relative()
+        .flex_col()
+        .items_center()
+        .gap(8.)
+        .child(crate::aura())
+        .child(icon("halicarnassus").size(88.))
+        .child(div().text_xl().semibold().text_color("text").child("Let's build"))
+        .child(
+            div()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_center()
+                .gap(5.)
+                .text_sm()
+                .text_color("text-muted")
+                .child("Working in")
+                .child(
+                    div()
+                        .medium()
+                        .text_color("text")
+                        .tooltip(draft.path.clone())
+                        .child(project_name.to_owned()),
+                )
+                .child("on")
+                .child(
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(5.)
+                        .px(7.)
+                        .py(2.)
+                        .rounded(6.)
+                        .bg("surface")
+                        .border_1()
+                        .border_color("border")
+                        .text_xs()
+                        .text_color("text")
+                        .tooltip(format!("{srv_name} · {state_tip}"))
+                        .child(icon("cpu").size(12.).flex_none().text_color("text-faint"))
+                        .child(srv_name.clone())
+                        .child(div().flex_none().size(6.).rounded_full().bg(dot)),
+                ),
+        )
+        .when(!draft.path.is_empty(), |d| {
+            d.child(
+                div()
+                    .max_w(460.)
+                    .truncate()
+                    .mono()
+                    .text_xs()
+                    .text_color("text-faint")
+                    .child(draft.path.clone()),
+            )
+        })
+        .when_some(notice, |d, (msg, fg, bg, show_settings)| {
+            let border = match fg {
+                "danger" => faded("danger", 0.35),
+                "warning" => faded("warning", 0.35),
+                _ => Color::from("border"),
+            };
+            d.child(
+                div()
+                    .mt(4.)
+                    .max_w(460.)
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .px(10.)
+                    .py(6.)
+                    .rounded(8.)
+                    .border_1()
+                    .border_color(border)
+                    .bg(bg)
+                    .text_xs()
+                    .child(icon("alert").size(12.).flex_none().text_color(fg))
+                    .child(div().flex_1().min_w_0().text_color("text-muted").child(msg))
+                    .when(show_settings, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(6.)
+                                .py(2.)
+                                .rounded(5.)
+                                .medium()
+                                .text_color("accent")
+                                .hover(|s| s.bg("surface-hover"))
+                                .cursor_pointer()
+                                .on_click("open-computers")
+                                .child("Settings → Computers"),
+                        )
+                    }),
+            )
+        })
+}
+
+/// Loading or error indicator inside an expanded remote tool item while its
+/// full input/output/substeps are fetched on demand.
+pub fn detail_status(slot: &str, detail: &RemoteDetail) -> Option<El> {
+    if detail.loading {
+        return Some(
+            div()
+                .id(format!("detail-loading-{slot}"))
+                .flex_row()
+                .items_center()
+                .gap(8.)
+                .px(10.)
+                .py(6.)
+                .rounded(6.)
+                .bg("surface")
+                .border_1()
+                .border_color("border")
+                .text_xs()
+                .text_color("text-muted")
+                .child(spinner())
+                .child("Loading full details…"),
+        );
+    }
+    let err = detail.error.as_deref().map(str::trim).filter(|e| !e.is_empty())?;
+    Some(
+        div()
+            .id(format!("detail-error-{slot}"))
+            .flex_row()
+            .items_center()
+            .gap(8.)
+            .px(10.)
+            .py(6.)
+            .rounded(6.)
+            .bg("danger-soft")
+            .border_1()
+            .border_color(faded("danger", 0.35))
+            .text_xs()
+            .child(icon("alert").size(12.).flex_none().text_color("danger"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color("text")
+                    .child(format!("Couldn't load full details: {err}")),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px(6.)
+                    .py(2.)
+                    .rounded(5.)
+                    .medium()
+                    .text_color("text-muted")
+                    .hover(|s| s.bg("surface-hover").text_color("text"))
+                    .cursor_pointer()
+                    .on_click(action("retry-detail", slot))
+                    .child("Retry"),
+            ),
+    )
+}
+
+/// Note shown at the bottom of an expanded remote tool item when the server
+/// capped the transferred detail at its size limit (8 MiB).
+pub fn detail_truncated_note(detail: &RemoteDetail) -> Option<El> {
+    if detail.loading || !detail.truncated {
+        return None;
+    }
+    Some(
+        div()
+            .flex_row()
+            .items_center()
+            .gap(6.)
+            .px(10.)
+            .py(5.)
+            .rounded(6.)
+            .bg("surface")
+            .border_1()
+            .border_color("border")
+            .text_xs()
+            .text_color("text-faint")
+            .child(icon("info").size(12.).flex_none())
+            .child("Truncated — output exceeds the remote transfer limit."),
+    )
 }
 
 /// Whether `thread`'s transcript list currently includes a leading
@@ -577,5 +819,45 @@ mod tests {
             ),
             AnchorStep::ScrollTo(4)
         );
+    }
+
+    #[test]
+    fn draft_notice_covers_connected_offline_unknown_and_unpaired() {
+        let online = srv(RemoteServerState::Connected, true);
+        let offline = srv(RemoteServerState::Offline, false);
+        let unpaired = srv(RemoteServerState::Unpaired, false);
+
+        assert!(draft_notice("Build box", Some(&online), false).is_none());
+        let (msg, _, _, settings) = draft_notice("Build box", Some(&offline), false).unwrap();
+        assert!(msg.contains("offline"));
+        assert!(!settings);
+        let (msg, fg, _, settings) = draft_notice("Build box", Some(&offline), true).unwrap();
+        assert!(msg.contains("recognised"));
+        assert_eq!(fg, "warning");
+        assert!(settings);
+        let (_, fg, _, settings) = draft_notice("Build box", Some(&unpaired), false).unwrap();
+        assert_eq!(fg, "danger");
+        assert!(settings);
+    }
+
+    #[test]
+    fn detail_indicators_cover_loading_error_and_truncated() {
+        let slot = "remote:s:t|5";
+        let loading = RemoteDetail { loading: true, error: None, truncated: false };
+        assert!(detail_status(slot, &loading).is_some());
+        assert!(detail_truncated_note(&loading).is_none());
+
+        let failed =
+            RemoteDetail { loading: false, error: Some("timed out".into()), truncated: false };
+        assert!(detail_status(slot, &failed).is_some());
+        assert!(detail_truncated_note(&failed).is_none());
+
+        let truncated = RemoteDetail { loading: false, error: None, truncated: true };
+        assert!(detail_status(slot, &truncated).is_none());
+        assert!(detail_truncated_note(&truncated).is_some());
+
+        let clean = RemoteDetail { loading: false, error: None, truncated: false };
+        assert!(detail_status(slot, &clean).is_none());
+        assert!(detail_truncated_note(&clean).is_none());
     }
 }

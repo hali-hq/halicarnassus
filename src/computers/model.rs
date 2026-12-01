@@ -238,6 +238,9 @@ struct Entry {
     /// The key was kept and the entry is being saved: it can't be
     /// cancelled any more.
     saving: bool,
+    /// This machine's own device id on this server, once loaded or paired.
+    /// Memory only: used to tell messages this machine sent from other devices'.
+    device_id: Option<String>,
     link: Option<(LinkId, Box<dyn Link>)>,
     state: State,
     /// What its link last said.
@@ -293,6 +296,7 @@ impl Computers {
                 saved,
                 pairing: false,
                 saving: false,
+                device_id: None,
                 link: None,
                 state: State::Loading,
                 connection: None,
@@ -353,6 +357,12 @@ impl Computers {
                 problem: e.problem.clone(),
             })
             .collect()
+    }
+
+    /// This machine's own device id on paired computer `server`, once loaded
+    /// or paired.
+    pub fn device_id(&self, server: &str) -> Option<&str> {
+        self.paired(server).and_then(|i| self.entries[i].device_id.as_deref())
     }
 
     fn paired(&self, server: &str) -> Option<usize> {
@@ -504,6 +514,7 @@ impl Computers {
             },
             pairing: true,
             saving: false,
+            device_id: None,
             link: Some(link),
             state: State::Connecting,
             connection: None,
@@ -639,9 +650,11 @@ impl Computers {
             tailnet: saved.tailnet.clone(),
             lan: saved.lan.clone(),
         };
+        let device_id = key.device_id.clone();
         let credentials = Credentials::Device { device_id: key.device_id, token: key.token };
         let link = self.new_link(new_link, &paths, &credentials);
         let entry = &mut self.entries[i];
+        entry.device_id = Some(device_id);
         entry.link = Some(link);
         entry.state = State::Connecting;
         self.relinked.push(server.to_owned());
@@ -824,6 +837,7 @@ impl Computers {
                 entry.saved.lan = paths.lan;
                 entry.saved.paired_at = crate::store::now_unix();
                 entry.saving = true;
+                entry.device_id = Some(device_id.clone());
                 let key = Key { device_id, token };
                 self.jobs.push(Job::Pair { link, key, saved: entry.saved.clone() });
                 self.changed = true;

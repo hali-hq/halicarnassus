@@ -10,7 +10,8 @@
 //! the host's refusal or fall back to another folder (the home folder, the
 //! last local thread's).
 
-use crate::host::{self, RemoteServer, RemoteServerState};
+use crate::host::{self, RemoteModel, RemoteServer, RemoteServerState, ThreadInfo};
+use crate::models;
 
 /// What qualified ids and folders start with.
 pub const PREFIX: &str = "remote:";
@@ -118,6 +119,88 @@ pub fn display_folder(thread: &str, cwd: &str) -> String {
         .map_or_else(|| cwd.to_owned(), |(_, path)| path.to_owned())
 }
 
+/// Short display name for a remote folder path: the last non-empty path
+/// segment (falls back to `path` itself when there are no segments).
+pub fn project_name(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').find(|s| !s.is_empty()).unwrap_or(path)
+}
+
+/// Resolved model selection for a remote thread or draft.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelChoice {
+    /// Qualified model value as the remote computer names it, if resolved.
+    pub id: Option<String>,
+    /// Display name to show in the UI.
+    pub name: String,
+    /// Effort levels accepted by this model (empty when the model takes none).
+    pub effort_levels: Vec<String>,
+}
+
+/// Resolve a remote thread's (or draft's) current model id, display name, and
+/// supported effort levels against the server's `remote_models` catalog.
+///
+/// Unlike local models, a remote model whose `effort_levels` is empty truly
+/// takes no effort setting (never falls back to Claude's 5 levels).
+pub fn resolve_model(info: &ThreadInfo, remote_models: Option<&[RemoteModel]>) -> ModelChoice {
+    let selected = info
+        .model
+        .as_deref()
+        .filter(|m| !m.is_empty() && *m != "default" && !m.ends_with(":default"));
+    let list = remote_models.unwrap_or(&[]);
+    if let Some(sel) = selected {
+        let bare = sel.split('[').next().unwrap_or(sel);
+        let matched = list.iter().find(|m| {
+            m.value == sel
+                || m.value == bare
+                || m.value.strip_prefix("hal.claude:") == Some(bare)
+                || bare.strip_prefix("hal.claude:") == Some(m.value.as_str())
+        });
+        if let Some(m) = matched {
+            return ModelChoice {
+                id: Some(m.value.clone()),
+                name: m.display_name.clone(),
+                effort_levels: m.effort_levels.clone(),
+            };
+        }
+        let name = if !info.model_label.trim().is_empty() {
+            info.model_label.clone()
+        } else if let Some((_, name)) = bare.split_once(':') {
+            name.to_owned()
+        } else {
+            models::pretty_model_id(bare)
+        };
+        return ModelChoice {
+            id: Some(bare.to_owned()),
+            name,
+            effort_levels: info.effort_levels.clone(),
+        };
+    }
+    // No explicit model chosen (e.g. a new remote draft): show the server's
+    // default model if the catalog has arrived.
+    if let Some(def) = list.iter().find(|m| m.default).or_else(|| list.first()) {
+        return ModelChoice {
+            id: Some(def.value.clone()),
+            name: def.display_name.clone(),
+            effort_levels: def.effort_levels.clone(),
+        };
+    }
+    let name = if !info.model_label.trim().is_empty() {
+        info.model_label.clone()
+    } else {
+        "Default".to_owned()
+    };
+    ModelChoice { id: None, name, effort_levels: info.effort_levels.clone() }
+}
+
+/// Chosen effort for a remote thread or draft: only what's explicitly set and
+/// accepted by the model's `levels` (never invents a local default).
+pub fn effort(info: &ThreadInfo, levels: &[String]) -> Option<String> {
+    if levels.is_empty() {
+        return None;
+    }
+    info.effort.as_ref().filter(|e| levels.contains(e)).cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +245,12 @@ mod tests {
         assert_eq!(state_dot(&offline, true), "warning");
         assert_eq!(state_label(&unpaired, false), "Needs pairing");
         assert_eq!(state_dot(&unpaired, false), "danger");
+    }
+
+    #[test]
+    fn project_name_uses_last_non_empty_segment() {
+        assert_eq!(project_name("/srv/work/api"), "api");
+        assert_eq!(project_name("/srv/work/api/"), "api");
+        assert_eq!(project_name("/"), "/");
     }
 }

@@ -1082,7 +1082,10 @@ fn a_phone_cant_mount_a_view_as_the_macs() {
             ..mounting("panel:me.tasks/tasks", Some("/site"))
         };
         let err = super::mount(1, 1, m, cx).unwrap_err();
-        assert!(matches!(&err, Refused::Error(e) if e.contains("as the Mac's")), "{err:?}");
+        assert!(
+            matches!(&err, Refused::Error(e) if e.contains("as the host computer's")),
+            "{err:?}"
+        );
         let slots = [("usage", "panel:a.card/card", "")];
         let outer = slotted("a.outer", "outer", None, &slots);
         cx.global_mut::<RemoteViews>().views.insert((1, 1), outer);
@@ -1091,7 +1094,10 @@ fn a_phone_cant_mount_a_view_as_the_macs() {
             ..into_slot("panel:a.card/card", "", 1, "usage")
         };
         let err = super::mount(1, 2, m, cx).unwrap_err();
-        assert!(matches!(&err, Refused::Error(e) if e.contains("as the Mac's")), "{err:?}");
+        assert!(
+            matches!(&err, Refused::Error(e) if e.contains("as the host computer's")),
+            "{err:?}"
+        );
     });
 }
 

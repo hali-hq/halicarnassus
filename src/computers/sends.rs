@@ -153,6 +153,10 @@ pub struct Draft {
     /// The thread its first message started (the server's id), once the
     /// server said.
     pub thread: Option<String>,
+    /// Whether the started thread has appeared in the server's listing yet.
+    /// Once true, a later removal is reported as `Removed` rather than
+    /// `PendingSync`.
+    pub listed: bool,
     /// For dropping the oldest.
     made: u64,
 }
@@ -245,6 +249,27 @@ impl Sends {
 
     pub fn draft_mut(&mut self, id: &str) -> Option<&mut Draft> {
         self.drafts.get_mut(id)
+    }
+
+    /// Whether a draft on `server` started remote thread `thread` and `server`'s
+    /// listing hasn't included it yet.
+    pub fn has_unlisted_started(&self, server: &str, thread: &str) -> bool {
+        self.drafts
+            .values()
+            .any(|d| !d.listed && d.server == server && d.thread.as_deref() == Some(thread))
+    }
+
+    /// Mark any started draft whose thread is now present in its server's
+    /// listing, so a later removal isn't mistaken for the initial hand-off gap.
+    pub fn note_listed(&mut self, is_listed: impl Fn(&str, &str) -> bool) {
+        for draft in self.drafts.values_mut() {
+            if !draft.listed
+                && let Some(thread) = draft.thread.as_deref()
+                && is_listed(&draft.server, thread)
+            {
+                draft.listed = true;
+            }
+        }
     }
 
     // ---- Sends ----

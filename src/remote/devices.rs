@@ -124,12 +124,12 @@ impl Devices {
             Some(code) if now < code.expires => Ok(code.code.clone()),
             Some(_) => {
                 self.code = None;
-                Err("That pairing code has expired: show a new QR code in the Mac's Settings → \
-                     Mobile and scan it."
+                Err("That pairing code has expired: show a new pairing code on the remote \
+                     computer and try again."
                     .into())
             }
-            None => Err("There's no pairing code on offer: show a QR code in the Mac's \
-                         Settings → Mobile and scan it."
+            None => Err("There's no pairing code on offer: show a pairing code on the remote \
+                         computer and try again."
                 .into()),
         }
     }

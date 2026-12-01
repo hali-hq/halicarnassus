@@ -200,7 +200,12 @@ pub const SESSION_POINT: &str = "hal.conversation/session";
 pub fn session(info: &ThreadInfo) -> El {
     let is_remote = hal_sdk::is_remote(&info.id);
     let provider = host::thread_provider(&info.id);
-    let (id, model) = models::model_name(info, &host::models(), &models::Providers::load());
+    let (id, model) = if is_remote {
+        let choice = hal_sdk::remote::resolve_model(info, host::remote_models(&info.id).as_deref());
+        (choice.id, choice.name)
+    } else {
+        models::model_name(info, &host::models(), &models::Providers::load())
+    };
     let model_id = id.or_else(|| info.resolved_model.clone()).filter(|m| !m.is_empty());
     let row = |label: &str, value: El| {
         div()

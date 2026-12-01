@@ -23,6 +23,7 @@ use hal_sdk::{
 
 mod model_menu;
 mod project;
+mod remote;
 mod worktree;
 
 const ID: &str = "hal.composer";
@@ -125,6 +126,9 @@ struct Composer {
     next_import: u64,
     /// Setup threads start in the background and may first be opened on a later launch.
     setup_drafts: BTreeMap<String, String>,
+    /// In-memory attachments remembered for outgoing remote sends so a failed
+    /// send can restore both text and images into the composer. Never persisted.
+    sent_images: remote::SentImageCache,
 }
 persist!(Composer { threads, next_import });
 
@@ -318,7 +322,7 @@ impl Imports {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 struct Att {
     path: String,
     media_type: String,
@@ -620,6 +624,7 @@ impl Plugin for Composer {
             self.worktree.synced = true;
             self.sync_worktree_to_conversation();
         }
+        self.migrate_started_drafts();
         let thread = view_thread(view);
         let can_send = thread.as_deref().is_some_and(|t| hal_sdk::remote::supports(t, "send"));
         let info = thread.as_deref().and_then(host::thread);
@@ -673,13 +678,20 @@ impl Plugin for Composer {
         {
             match which {
                 Menu::Model => self.model_menu.take_focus(),
-                Menu::Project if is_fresh(&info) => self.project_menu.take_focus(),
-                Menu::Worktree if is_fresh(&info) && can_pick_worktree(&info) => {
+                Menu::Project if can_change_project(&info) => self.project_menu.take_focus(),
+                Menu::Worktree if can_pick_worktree(&info) => {
                     self.worktree.menu.take_focus();
                 }
                 _ => {}
             }
         }
+        let remote_sends = if hal_sdk::is_remote(&thread) {
+            let sends = host::remote_sends(&thread);
+            self.sent_images.sync(&thread, &sends);
+            sends
+        } else {
+            Vec::new()
+        };
         div()
             .w_full()
             .flex_row()
@@ -687,7 +699,7 @@ impl Plugin for Composer {
             .px(side_padding(view.width))
             .pb(20.)
             .pt(4.)
-            .child(self.composer(&thread, &info, view.width, pane_focused))
+            .child(self.composer(&thread, &info, &remote_sends, view.width, pane_focused))
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
@@ -729,6 +741,7 @@ impl Plugin for Composer {
             HostEvent::ActiveThreadChanged(id) => {
                 // Composers with no thread of their own follow the active one.
                 self.note_views();
+                self.migrate_started_drafts();
                 // "New thread" reuses an empty thread instead of creating one:
                 // focus it too (never for a thread that doesn't support send).
                 if let Some(id) = id
@@ -740,6 +753,7 @@ impl Plugin for Composer {
             }
             HostEvent::ThreadDeleted(id) => {
                 self.threads.remove(&id);
+                self.sent_images.remove_thread(&id);
                 if self.setup_drafts.remove(&id).is_some() {
                     self.save_setup_drafts();
                 }
@@ -757,6 +771,46 @@ impl Plugin for Composer {
 }
 
 impl Composer {
+    /// Move any text or attachments typed into a remote draft while its first
+    /// message was starting over to the real thread once the draft resolves, so
+    /// nothing the user typed is lost on hand-off.
+    fn migrate_started_drafts(&mut self) {
+        let started: Vec<(String, String)> = self
+            .threads
+            .keys()
+            .filter(|id| hal_sdk::remote::is_draft(id))
+            .filter_map(|draft| {
+                hal_sdk::remote::draft_thread(draft).map(|real| (draft.clone(), real))
+            })
+            .collect();
+        for (draft, real) in started {
+            let Some(old) = self.threads.remove(&draft) else { continue };
+            self.sent_images.remove_thread(&draft);
+            if self.menu.as_ref().is_some_and(|(t, _)| *t == draft) {
+                self.close_menus();
+            }
+            let has_text = !old.text.is_empty();
+            if !has_text && old.attachments.is_empty() && !old.focus_pending {
+                continue;
+            }
+            let drawn = self.threads.get(&real).is_some_and(|s| s.drawn);
+            let dst = self.threads.entry(real.clone()).or_default();
+            if !old.attachments.is_empty() {
+                dst.attachments.extend(old.attachments);
+            }
+            if has_text {
+                if drawn {
+                    self.insert_at_cursor(&real, &old.text);
+                } else {
+                    dst.queued.push(old.text);
+                    dst.focus_pending = true;
+                }
+            } else if old.focus_pending {
+                dst.focus_pending = true;
+            }
+        }
+    }
+
     /// Note the threads our composers on screen show (`on_screen`) and the
     /// panes our views are in (`panes`). Called when that can change: views
     /// come and go, or the active thread changes (a composer with no thread
@@ -816,11 +870,11 @@ impl Composer {
     }
 }
 
-/// Whether a composer reads its thread's transcript: when the thread hasn't
+/// Whether a composer reads its thread's transcript: when a local thread hasn't
 /// started (`is_fresh`, `is_starting`) or waits for the user
-/// (`waiting_on_question`). Not while it streams a reply.
+/// (`waiting_on_question`). Not while a thread (local or remote) streams a reply.
 fn reads_items(info: &ThreadInfo) -> bool {
-    info.session_id.is_none() || info.needs_input
+    (!hal_sdk::is_remote(&info.id) && info.session_id.is_none()) || info.needs_input
 }
 
 /// The thread a view of ours on screen shows (as `view_thread`).
@@ -1097,6 +1151,9 @@ impl Composer {
                 let then = parts.next().unwrap_or("");
                 // Sent as is, still from whoever wrote it.
                 if then == "send" {
+                    if !hal_sdk::remote::supports(thread, "send-queued") {
+                        return;
+                    }
                     host::send_queued(thread, id);
                     host::call_plugin("hal.conversation", "follow", &[thread.to_owned()]);
                     return;
@@ -1114,9 +1171,73 @@ impl Composer {
                     host::focus_input(&input_id(thread));
                 }
             }
-            "stop" => host::interrupt(arg),
+            // "remote-send:cancel:<id>" | "remote-send:retry:<id>" |
+            // "remote-send:dismiss:<id>" | "remote-send:edit:<id>:<thread>"
+            "remote-send" => {
+                let Some((verb, rest)) = arg.split_once(':') else { return };
+                match verb {
+                    "cancel" => {
+                        if let Err(err) =
+                            host::remote_send_act(rest, host::RemoteSendAction::Cancel)
+                        {
+                            host::log(&format!("couldn't cancel remote send {rest}: {err}"));
+                        }
+                    }
+                    "retry" => {
+                        if let Err(err) = host::remote_send_act(rest, host::RemoteSendAction::Retry)
+                        {
+                            host::log(&format!("couldn't retry remote send {rest}: {err}"));
+                        }
+                    }
+                    "dismiss" => {
+                        if let Err(err) =
+                            host::remote_send_act(rest, host::RemoteSendAction::Dismiss)
+                        {
+                            host::log(&format!("couldn't dismiss remote send {rest}: {err}"));
+                        }
+                    }
+                    "edit" => {
+                        let Some((id, thread)) = rest.split_once(':') else { return };
+                        let sends = host::remote_sends(thread);
+                        self.sent_images.sync(thread, &sends);
+                        let Some(send) = sends
+                            .into_iter()
+                            .find(|s| s.id == id && s.state == host::RemoteSendState::Failed)
+                        else {
+                            return;
+                        };
+                        if let Err(err) = host::remote_send_act(id, host::RemoteSendAction::Dismiss)
+                        {
+                            host::log(&format!("couldn't dismiss failed send {id}: {err}"));
+                            return;
+                        }
+                        let restored = self.sent_images.take_for(thread, &send);
+                        let st = self.threads.entry(thread.to_owned()).or_default();
+                        if !send.text.is_empty() {
+                            let joined = if st.text.trim().is_empty() {
+                                send.text
+                            } else {
+                                format!("{}\n\n{}", send.text, st.text)
+                            };
+                            host::set_input_text(&input_id(thread), &joined);
+                        }
+                        st.attachments.extend(restored);
+                        host::focus_input(&input_id(thread));
+                    }
+                    _ => {}
+                }
+            }
+            "stop" => {
+                if hal_sdk::remote::supports(arg, "interrupt") {
+                    host::interrupt(arg);
+                }
+            }
             "focus" => host::focus_input(&input_id(arg)),
-            "attach" => host::pick_files(&format!("attach:{arg}"), true),
+            "attach" => {
+                if hal_sdk::remote::supports(arg, "attach") {
+                    host::pick_files(&format!("attach:{arg}"), true);
+                }
+            }
             "menu" => {
                 // "menu:<which>:<thread>"
                 let Some((which, thread)) = arg.split_once(':') else { return };
@@ -1125,6 +1246,7 @@ impl Composer {
                     Menu::Project => return self.toggle_project_menu(thread),
                     Menu::Worktree => return self.toggle_worktree_menu(thread),
                     Menu::Model => return self.toggle_model_menu(thread),
+                    Menu::Mode if !hal_sdk::remote::supports(thread, "settings") => return,
                     _ => {}
                 }
                 let same = self.menu.as_ref().is_some_and(|(t, m)| t == thread && *m == menu);
@@ -1221,6 +1343,9 @@ impl Composer {
             // Full access isn't in the cycle (as in Claude Code): it's picked
             // from the menu on purpose, never landed on by pressing again.
             Switch::Mode => {
+                if !hal_sdk::remote::supports(thread, "settings") {
+                    return;
+                }
                 let cycle: Vec<PermissionMode> = MODES
                     .iter()
                     .map(|(m, _, _)| *m)
@@ -1346,13 +1471,15 @@ impl Composer {
         {
             host::log(&format!("couldn't start in a worktree: {err}"));
         }
-        let attachments: Vec<Attachment> =
-            st.attachments.drain(..).map(|a| Attachment::from(&a)).collect();
+        let sent_atts: Vec<Att> = std::mem::take(&mut st.attachments);
+        let attachments: Vec<Attachment> = sent_atts.iter().map(Attachment::from).collect();
         st.cursor = 0;
         st.completion = None;
         st.dismissed = None;
         st.hovered_attachment = None;
-        if !remote {
+        if remote {
+            self.sent_images.record(thread, text.clone(), queue, sent_atts);
+        } else {
             pin_effort(thread);
         }
         if queue {
@@ -1440,6 +1567,17 @@ impl Composer {
             st.retries = 0;
             return;
         };
+        let allowed = match kind {
+            CompletionKind::File => hal_sdk::remote::supports(thread, "files"),
+            CompletionKind::Command | CompletionKind::Skill => {
+                hal_sdk::remote::supports(thread, "commands")
+            }
+        };
+        if !allowed {
+            st.completion = None;
+            st.retries = 0;
+            return;
+        }
         if st.dismissed == Some(start) {
             return;
         }
@@ -1486,6 +1624,9 @@ impl Composer {
     /// picked or found by title (shown by their title). The mention being
     /// typed (its popup is open) waits until it's finished.
     fn update_spans(&mut self, thread: &str) {
+        if !hal_sdk::remote::supports(thread, "files") {
+            return;
+        }
         let Some(st) = self.threads.get(thread) else { return };
         let typing = st.completion.as_ref().map(|c| c.start);
         let found: Vec<(usize, usize, Result<String, String>)> = mention::parse(&st.text)
@@ -2046,15 +2187,33 @@ fn is_image(path: &str) -> bool {
 impl Composer {
     /// `width`: the view's width (0 before the first layout). `pane_focused`:
     /// the pane it's in has focus (the card is outlined in the accent).
-    fn composer(&self, thread: &str, info: &ThreadInfo, width: f32, pane_focused: bool) -> El {
+    fn composer(
+        &self,
+        thread: &str,
+        info: &ThreadInfo,
+        remote_sends: &[host::RemoteSend],
+        width: f32,
+        pane_focused: bool,
+    ) -> El {
         let empty = ThreadState::default();
         let st = self.threads.get(thread).unwrap_or(&empty);
         let open = self.menu.as_ref().filter(|(t, _)| t == thread).map(|(_, m)| *m);
         let running = info.status == ThreadStatus::Running;
+        let is_remote = hal_sdk::is_remote(thread);
+        let is_remote_draft = hal_sdk::remote::is_draft(thread);
+        let can_attach = hal_sdk::remote::supports(thread, "attach");
+        let can_settings = hal_sdk::remote::supports(thread, "settings");
+        let can_interrupt = hal_sdk::remote::supports(thread, "interrupt");
+        let can_files = hal_sdk::remote::supports(thread, "files");
+        let can_commands = hal_sdk::remote::supports(thread, "commands");
+        let draft_starting = is_remote && remote_sends.iter().any(|s| s.new_thread && starting(s));
         let has_content =
             !st.text.trim().is_empty() || !st.attachments.is_empty() || !st.imports.is_empty();
+        let can_submit = has_content && !draft_starting;
         let fresh = is_fresh(info);
-        let worktree_ok = fresh && can_pick_worktree(info);
+        let project_ok = can_change_project(info);
+        let worktree_ok = can_pick_worktree(info);
+        let show_hints = fresh || is_remote_draft;
         // The first message of a thread waiting for its worktree shows in the
         // transcript already (the conversation draws it), not as queued.
         let starting = is_starting(thread, info);
@@ -2075,14 +2234,28 @@ impl Composer {
         }
         let intercept: Vec<&str> = intercept.iter().map(String::as_str).collect();
 
-        let models = models_for(info);
-        let (_, model_label) = model_name(info, &models);
-        // Shown whole however narrow the pane: the model's name gives way.
-        let effort = pinned_effort(info, &models).map(|e| effort_label(&e));
+        let (selected_model, model_label, effort) = if is_remote {
+            let fetched = host::remote_models(thread);
+            let choice = hal_sdk::remote::resolve_model(info, fetched.as_deref());
+            let eff =
+                hal_sdk::remote::effort(info, &choice.effort_levels).map(|e| effort_label(&e));
+            (choice.id, choice.name, eff)
+        } else {
+            let models = all_models();
+            let (id, label) = model_name(info, &models);
+            let eff = pinned_effort(info, &models).map(|e| effort_label(&e));
+            (id, label, eff)
+        };
         let model = match &effort {
             Some(effort) => format!("{model_label} · {effort}"),
             None => model_label.clone(),
         };
+        let model_glyph = selected_model
+            .as_deref()
+            .and_then(|id| {
+                PROVIDERS.with(|p| p.borrow().provider_id(id).map(models::provider_icon))
+            })
+            .unwrap_or_else(|| model_icon(info));
         let (_, mode_label, _) =
             MODES.iter().find(|(m, _, _)| *m == info.mode).unwrap_or(&MODES[0]);
         let mode_color = match info.mode {
@@ -2091,7 +2264,7 @@ impl Composer {
             _ => "text-muted",
         };
 
-        let stop = running.then(|| {
+        let stop = (running && can_interrupt).then(|| {
             div()
                 .size(32.)
                 .flex_none()
@@ -2108,6 +2281,15 @@ impl Composer {
                 .child(icon("stop").size(14.).text_color("text"))
         });
         let send = (!running || has_content).then(|| {
+            let tip = if draft_starting {
+                Some("Waiting for the first message to start this thread")
+            } else if running {
+                Some(
+                    "Send now: the agent reads it at its next step (⏎). ⌘⏎ queues it for after this turn.",
+                )
+            } else {
+                None
+            };
             div()
                 .size(32.)
                 .flex_none()
@@ -2115,14 +2297,18 @@ impl Composer {
                 .items_center()
                 .justify_center()
                 .rounded_full()
-                .when(has_content, |d| {
+                .when(can_submit, |d| {
                     d.bg_gradient(180., "accent-hover", "accent")
                         .hover(|s| s.bg("accent-hover"))
                         .on_click(action("send", thread))
                 })
-                .when(!has_content, |d| d.bg("surface-hover"))
-                .when(running, |d| d.tooltip("Send now: the agent reads it at its next step (⏎). ⌘⏎ queues it for after this turn."))
-                .child(icon("arrow-up").size(16.).text_color(if has_content { "app-bg" } else { "text-faint" }))
+                .when(!can_submit, |d| d.bg("surface-hover"))
+                .when_some(tip, |d, tip| d.tooltip(tip))
+                .child(icon("arrow-up").size(16.).text_color(if can_submit {
+                    "app-bg"
+                } else {
+                    "text-faint"
+                }))
         });
 
         // The card's inner width: the view, less its padding, the card's (12)
@@ -2144,7 +2330,7 @@ impl Composer {
             .gap(4.)
             .min_w_0()
             // Too narrow for everything: images still come by paste or drop.
-            .when(!icons_only, |d| {
+            .when(can_attach && !icons_only, |d| {
                 d.child(
                     div()
                         .flex_none()
@@ -2158,35 +2344,37 @@ impl Composer {
                 )
             })
             // Shrinks down to about "Opus…".
-            .child(
-                ui::menu_trigger(if icons_only { String::new() } else { model_label })
-                    .icon(model_icon(info))
-                    .suffix(
-                        effort
-                            .map(|e| if icons_only { e } else { format!("· {e}") })
-                            .unwrap_or_default(),
-                    )
-                    .on_click(format!("menu:model:{thread}"))
-                    .tooltip(match self.keys.label(Switch::Model) {
-                        Some(key) => format!("{model} ({key})"),
-                        None => model,
-                    })
-                    .menu_opt((open == Some(Menu::Model)).then(|| self.model_menu(info)))
-                    .into_el()
-                    .when(icons_only, |d| d.flex_none())
-                    .when(!icons_only, |d| d.min_w(84.)),
-            )
-            .child(
-                ui::menu_trigger(if tight { String::new() } else { (*mode_label).to_owned() })
-                    .icon("shield")
-                    .color(mode_color)
-                    .on_click(format!("menu:mode:{thread}"))
-                    .menu_opt((open == Some(Menu::Mode)).then(|| mode_menu(info)))
-                    .into_el()
-                    .when(tight, |d| d.tooltip(format!("Permissions: {mode_label}")))
-                    // Short and worth reading whole (Full access is a warning).
-                    .flex_none(),
-            )
+            .when(can_settings, |d| {
+                d.child(
+                    ui::menu_trigger(if icons_only { String::new() } else { model_label })
+                        .icon(model_glyph)
+                        .suffix(
+                            effort
+                                .map(|e| if icons_only { e } else { format!("· {e}") })
+                                .unwrap_or_default(),
+                        )
+                        .on_click(format!("menu:model:{thread}"))
+                        .tooltip(match self.keys.label(Switch::Model) {
+                            Some(key) => format!("{model} ({key})"),
+                            None => model,
+                        })
+                        .menu_opt((open == Some(Menu::Model)).then(|| self.model_menu(info)))
+                        .into_el()
+                        .when(icons_only, |d| d.flex_none())
+                        .when(!icons_only, |d| d.min_w(84.)),
+                )
+                .child(
+                    ui::menu_trigger(if tight { String::new() } else { (*mode_label).to_owned() })
+                        .icon("shield")
+                        .color(mode_color)
+                        .on_click(format!("menu:mode:{thread}"))
+                        .menu_opt((open == Some(Menu::Mode)).then(|| mode_menu(info)))
+                        .into_el()
+                        .when(tight, |d| d.tooltip(format!("Permissions: {mode_label}")))
+                        // Short and worth reading whole (Full access is a warning).
+                        .flex_none(),
+                )
+            })
             .child(div().flex_1().min_w(4.))
             .when_some(cache.as_ref().filter(|_| !compact || info.context.is_none()), |d, c| {
                 d.child(cache_indicator(c))
@@ -2203,6 +2391,7 @@ impl Composer {
             .when_some(send, |d, send| d.child(send))
             .when_some(stop, |d, stop| d.child(stop));
 
+        let placeholder = remote::placeholder(thread, can_files, can_commands);
         let card_id = format!("composer-card-{thread}");
         let card = div()
             .id(card_id.clone())
@@ -2215,15 +2404,15 @@ impl Composer {
             .border_color(if !pane_focused && st.focused { "border-strong" } else { "border" })
             .when(!pane_focused, |d| d.hover(|s| s.border_color("border-strong")))
             .shadow()
-            .on_drop(action("drop", thread))
-            .mention_drop_target(action("insert", thread))
+            .when(can_attach || can_files, |d| d.on_drop(action("drop", thread)))
+            .when(can_files, |d| d.mention_drop_target(action("insert", thread)))
             .on_click(action("focus", thread))
             .cursor_text()
             .when(!st.attachments.is_empty() || !st.imports.is_empty(), |d| {
                 d.child(attachments(thread, st))
             })
             .child(div().px(4.).text_color("text").line_height(1.5).child(
-                text_input(input_id(thread), PLACEHOLDER).intercept(&intercept).max_lines(12),
+                text_input(input_id(thread), placeholder).intercept(&intercept).max_lines(12),
             ))
             .child(toolbar);
 
@@ -2235,6 +2424,14 @@ impl Composer {
             .when(running, |d| d.child(status_line(thread, info)))
             .when(starting, |d| d.child(starting_line()))
             .when(!waiting.is_empty(), |d| d.child(outbox(thread, waiting)))
+            .when(!remote_sends.is_empty(), |d| {
+                d.child(remote::sends_view(
+                    thread,
+                    remote_sends,
+                    &remote::server_name(thread),
+                    remote::server_connected(thread),
+                ))
+            })
             .child(
                 // Zero-height strip at the card's top edge: the completion
                 // popup hangs above it at the card's full width, and a new
@@ -2244,7 +2441,7 @@ impl Composer {
                     .h(0.)
                     .relative()
                     .when_some(st.completion.as_ref(), |d, c| d.child(completion_popup(thread, c)))
-                    .when(fresh && open == Some(Menu::Project), |d| {
+                    .when(project_ok && open == Some(Menu::Project), |d| {
                         d.child(
                             div().w_full().h(0.).flex_row().justify_center().child(
                                 div()
@@ -2280,18 +2477,21 @@ impl Composer {
                 }))
             })
             // A new thread: what the keys do, so nothing needs the mouse.
-            .when(fresh, |d| d.child(self.key_hints(worktree_ok)))
+            .when(show_hints, |d| d.child(self.key_hints(can_settings, project_ok, worktree_ok)))
     }
 
     /// "↩ send · ⇧⇥ mode · ⌥P model · ⌥O project · ⌥W worktree", as bound.
-    fn key_hints(&self, worktree: bool) -> El {
+    fn key_hints(&self, settings: bool, project: bool, worktree: bool) -> El {
         let mut hints: Vec<String> = Vec::new();
         if let Some(send) = self.keys.send.first() {
             hints.push(format!("{} send", util::pretty_keys(send)));
         }
         for switch in Switch::ALL {
-            if switch == Switch::Worktree && !worktree {
-                continue;
+            match switch {
+                Switch::Model | Switch::Mode if !settings => continue,
+                Switch::Project if !project => continue,
+                Switch::Worktree if !worktree => continue,
+                _ => {}
             }
             if let Some(key) = self.keys.label(switch) {
                 hints.push(format!("{key} {}", switch.hint()));
@@ -2649,6 +2849,7 @@ fn format_tokens(tokens: u64) -> String {
 /// Messages on their way: steered ones Claude hasn't read yet, and queued ones
 /// waiting for the turn to end (which can be edited, sent now or dropped).
 fn outbox(thread: &str, outgoing: &[Outgoing]) -> El {
+    let can_send_queued = hal_sdk::remote::supports(thread, "send-queued");
     div().flex_col().gap(4.).px(4.).pb(8.).children(outgoing.iter().map(|o| {
         let queued = o.state == OutgoingState::Queued;
         let preview = o.text.lines().next().unwrap_or("").to_owned();
@@ -2703,11 +2904,13 @@ fn outbox(thread: &str, outgoing: &[Outgoing]) -> El {
             }))
             .when(queued, |d| {
                 let id = format!("{thread}:{}", o.id);
-                d.child(small(
-                    "Send now",
-                    action("unqueue", format!("{id}:send")),
-                    "Send now for the agent to read at its next step",
-                ))
+                d.when(can_send_queued, |d| {
+                    d.child(small(
+                        "Send now",
+                        action("unqueue", format!("{id}:send")),
+                        "Send now for the agent to read at its next step",
+                    ))
+                })
                 .child(small(
                     "Edit",
                     action("unqueue", format!("{id}:edit")),
@@ -2987,25 +3190,37 @@ fn pinned_effort(info: &ThreadInfo, models: &[ModelInfo]) -> Option<String> {
     levels.last().cloned()
 }
 
-/// A thread that hasn't started: nothing sent, nothing waiting.
+/// A local thread that hasn't started: nothing sent, nothing waiting.
 fn is_fresh(info: &ThreadInfo) -> bool {
-    info.session_id.is_none() && info.outbox.is_empty() && host::thread_items(&info.id).is_empty()
+    !hal_sdk::is_remote(&info.id)
+        && info.session_id.is_none()
+        && info.outbox.is_empty()
+        && host::thread_items(&info.id).is_empty()
+}
+
+/// Whether `info`'s thread can be moved to another local project before its
+/// first message.
+fn can_change_project(info: &ThreadInfo) -> bool {
+    is_fresh(info)
 }
 
 /// The thread hasn't started, but its first message is on its way: it waits
 /// for the thread's worktree (and the title it's named after). Nothing else
 /// leaves a message in the outbox of a thread with an empty transcript.
 fn is_starting(thread: &str, info: &ThreadInfo) -> bool {
-    info.session_id.is_none()
+    !hal_sdk::is_remote(thread)
+        && info.session_id.is_none()
         && info.status != ThreadStatus::Running
         && !info.outbox.is_empty()
         && host::thread_items(thread).is_empty()
 }
 
 /// The thread can open the worktree selector: it hasn't started and it's in
-/// a git repository (main checkout or an existing linked worktree).
+/// a local git repository (main checkout or an existing linked worktree).
 fn can_pick_worktree(info: &ThreadInfo) -> bool {
-    is_fresh(info) && host::thread_location(&info.id).is_some_and(|l| l.checkout.is_some())
+    is_fresh(info)
+        && hal_sdk::remote::supports(&info.id, "files")
+        && host::thread_location(&info.id).is_some_and(|l| l.checkout.is_some())
 }
 
 /// The thread should create a new worktree on send: it hasn't started and it's
@@ -3396,24 +3611,6 @@ fn starting(send: &hal_sdk::host::RemoteSend) -> bool {
     !matches!(send.state, hal_sdk::host::RemoteSendState::Failed)
 }
 
-/// The models thread `info` can pick: another computer's own for its
-/// threads (and its new ones), this one's for the rest.
-fn models_for(info: &ThreadInfo) -> Vec<ModelInfo> {
-    if !hal_sdk::is_remote(&info.id) {
-        return all_models();
-    }
-    host::remote_models(&info.id)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|m| ModelInfo {
-            value: m.value,
-            display_name: m.display_name,
-            description: m.description,
-            effort_levels: m.effort_levels,
-        })
-        .collect()
-}
-
 /// Every provider's models (see `host::models`), noting who provides what.
 /// Models seen for the first time are announced.
 fn all_models() -> Vec<ModelInfo> {
@@ -3504,7 +3701,13 @@ fn notify_model(info: &ThreadInfo, model: Option<&str>) {
     if info.model.as_deref() == model {
         return;
     }
-    let name = PROVIDERS.with(|p| models::selected_model_name(model, &all_models(), &p.borrow()).1);
+    let name = if hal_sdk::is_remote(&info.id) {
+        let mut updated = info.clone();
+        updated.model = model.map(str::to_owned);
+        hal_sdk::remote::resolve_model(&updated, host::remote_models(&info.id).as_deref()).name
+    } else {
+        PROVIDERS.with(|p| models::selected_model_name(model, &all_models(), &p.borrow()).1)
+    };
     notify_switch(info, format!("Model: {name}"));
 }
 
@@ -3519,7 +3722,7 @@ fn notify_mode(info: &ThreadInfo, mode: PermissionMode) {
 
 /// One notice per thread, each change replacing the last.
 fn notify_switch(info: &ThreadInfo, title: String) {
-    if is_fresh(info) {
+    if is_fresh(info) || hal_sdk::remote::is_draft(&info.id) {
         return;
     }
     let spec = NotificationSpec {

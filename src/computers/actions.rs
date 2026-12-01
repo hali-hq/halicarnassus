@@ -523,6 +523,13 @@ pub fn is_draft(id: &str, cx: &App) -> bool {
     cx.try_global::<Remotes>().is_some_and(|r| r.acting.sends.draft(id).is_some())
 }
 
+/// Whether a draft just started remote thread `thread` and the server's
+/// listing hasn't included it yet.
+pub fn is_unlisted_started_draft(thread: Remote, cx: &App) -> bool {
+    cx.try_global::<Remotes>()
+        .is_some_and(|r| r.acting.sends.has_unlisted_started(thread.server, thread.id))
+}
+
 /// Draft `id` as a thread's info: what plugins showing a thread read.
 pub fn draft_info(id: &str, cx: &App) -> Option<t::ThreadInfo> {
     let d = draft(id, cx)?;

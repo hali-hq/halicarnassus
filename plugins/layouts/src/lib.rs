@@ -649,8 +649,14 @@ impl Plugin for Layouts {
             // show it, unless a pane already does (in another workspace too).
             HostEvent::ActiveThreadChanged(Some(thread)) => {
                 self.active = Some(thread.clone());
+                let mut draft_moved = false;
+                if hal_sdk::is_remote(&thread) {
+                    for tiling in self.ws.all_mut() {
+                        draft_moved |= tiling.move_started_drafts(hal_sdk::remote::draft_thread);
+                    }
+                }
                 let reference = Ref::thread(&thread).as_string();
-                if std::mem::take(&mut self.closed_active)
+                let activated = if std::mem::take(&mut self.closed_active)
                     && !self.ws.tiling().shows_thread(&thread)
                 {
                     // The host's pick after the archive: activate what the
@@ -666,7 +672,8 @@ impl Plugin for Layouts {
                     self.ws.reveal_in(ix, &reference)
                 } else {
                     self.tiling().thread_activated(&thread)
-                }
+                };
+                draft_moved || activated
             }
             // Archived or deleted: close its panes, in every workspace (the
             // last one stays).

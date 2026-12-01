@@ -46,6 +46,8 @@ pub struct ServerInfo {
     pub id: String,
     pub name: String,
     pub state: ServerState,
+    /// This machine's own device id on this server, once loaded or paired.
+    pub device_id: Option<String>,
 }
 
 /// Whether a thread is there, as far as the app knows.

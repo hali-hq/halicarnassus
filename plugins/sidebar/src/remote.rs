@@ -1,15 +1,52 @@
 //! Paired computers' sections in the sidebar, below the local projects.
 //!
 //! Each paired server shows its name, connection state, its projects (empty
-//! ones included) and their threads in the server's order. Offline keeps the
-//! last list greyed; unpaired or unrecognised servers point to Settings →
-//! Computers. Remote rows are read-only here: no pins, reordering, collapse
-//! state, unseen dots, or thread-mutating actions.
+//! ones included) and their threads. Offline keeps the last list greyed;
+//! unpaired or unrecognised servers point to Settings → Computers.
+//!
+//! Unseen marks come from the server; pins (`host::remote_pinned`) and
+//! collapse memory (opaque keys only, never remote paths) are this computer's
+//! own; context-menu actions are driven by `host::thread_support`.
 
 use std::collections::HashMap;
 
-use hal_sdk::host::{RemoteComputer, RemoteProject, RemoteServer, RemoteServerState, RemoteThread};
+use hal_sdk::host::{
+    OperationSupport, RemoteComputer, RemoteProject, RemoteServer, RemoteServerState, RemoteThread,
+};
 use hal_sdk::*;
+
+/// Opaque collapse key for a remote server section (`server.id` is 16 hex digits).
+pub(crate) fn server_collapse_key(server_id: &str) -> String {
+    format!("s:{server_id}")
+}
+
+/// Opaque collapse key for a remote project: server id + 64-bit FNV-1a hash of
+/// the qualified project id, so no remote folder path is ever persisted to disk.
+pub(crate) fn project_collapse_key(server_id: &str, project_id: &str) -> String {
+    format!("p:{server_id}:{:016x}", fnv1a_64(project_id.as_bytes()))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Drop collapse keys whose server is no longer paired. Returns whether any
+/// key was removed.
+pub(crate) fn prune_collapse_keys(keys: &mut Vec<String>, servers: &[RemoteServer]) -> bool {
+    let before = keys.len();
+    keys.retain(|key| {
+        let server_id = key.strip_prefix("s:").or_else(|| {
+            key.strip_prefix("p:").and_then(|rest| rest.split_once(':').map(|(s, _)| s))
+        });
+        server_id.is_some_and(|id| servers.iter().any(|s| s.id == id))
+    });
+    keys.len() != before
+}
 
 /// Visual status for one paired server section.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,7 +67,7 @@ pub(crate) struct ServerStatus {
 
 /// Derive the sidebar status display from `server` and its matching entry in
 /// `remote_computers()` (which carries `unknown` when the server no longer
-/// recognises this desktop).
+/// recognises this computer).
 pub(crate) fn server_status(
     server: &RemoteServer,
     computer: Option<&RemoteComputer>,
@@ -90,8 +127,8 @@ pub(crate) fn server_status(
     }
 }
 
-/// Order `project.threads` in the server's order, resolving each qualified id
-/// against `by_id` and applying the sidebar search `words` (empty = all).
+/// Resolve `project.threads` against `by_id` and apply sidebar search `words`
+/// (empty = all).
 pub(crate) fn project_threads<'a>(
     server_name: &str,
     project: &RemoteProject,
@@ -120,10 +157,61 @@ pub(crate) fn project_threads<'a>(
         .collect()
 }
 
-/// Right-click menu for a remote thread: view placement only (no thread-mutating
-/// actions).
-pub(crate) fn row_menu(id: &str, offscreen: bool) -> El {
+/// Remove remote thread ids from `folded` whose server is no longer in
+/// `live_servers`. Local thread ids are untouched. Returns whether anything
+/// changed.
+pub(crate) fn prune_folded_keys(folded: &mut Vec<String>, live_servers: &[RemoteServer]) -> bool {
+    let before = folded.len();
+    folded.retain(|id| {
+        let Some(server) = hal_sdk::remote::server_id(id) else {
+            return true;
+        };
+        live_servers.iter().any(|s| s.id == server)
+    });
+    folded.len() != before
+}
+
+/// Capabilities read from `host::thread_support` for a thread's context menu.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MenuCaps {
+    pub organize: bool,
+    pub fork: bool,
+    pub background: bool,
+    pub archive: bool,
+}
+
+impl MenuCaps {
+    pub(crate) fn for_thread(id: &str) -> Self {
+        Self {
+            organize: host::thread_support(id, "organize") != OperationSupport::Unavailable,
+            fork: hal_sdk::remote::supports(id, "fork"),
+            background: hal_sdk::remote::supports(id, "background"),
+            archive: hal_sdk::remote::supports(id, "archive"),
+        }
+    }
+
+    pub(crate) fn any_extra(self, has_subthreads: bool, has_title: bool) -> bool {
+        self.organize
+            || has_subthreads
+            || (self.fork && has_title)
+            || self.background
+            || self.archive
+    }
+}
+
+/// Right-click menu for a remote thread, driven by `thread-support`.
+pub(crate) fn row_menu(
+    thread: &ThreadSummary,
+    offscreen: bool,
+    pinned: bool,
+    subthreads: usize,
+    folded: bool,
+    caps: MenuCaps,
+) -> El {
     let item = |label: &str, hint: &str, act: String| ui::menu_item(label).hint(hint).on_click(act);
+    let id = &thread.id;
+    let has_title = thread.title.is_some();
+    let has_extra = caps.any_extra(subthreads > 0, has_title);
     ui::menu_frame(OverlayAnchor::BelowLeft, "close-menu")
         .id(format!("thread-menu-{id}"))
         .mt(2.)
@@ -132,13 +220,49 @@ pub(crate) fn row_menu(id: &str, offscreen: bool) -> El {
         .when(offscreen, |d| d.child(item("Open here", "⌥-click", action("open-here", id))))
         .child(item("Open in a new pane", "⌘-click", action("open-choosing", id)))
         .child(item("Open in a new tab", "⌘⇧-click", action("open-in-tab", id)))
+        .when(has_extra, |d| d.child(ui::menu_separator()))
+        .when(caps.fork && has_title, |d| d.child(item("Fork", "", action("fork", id))))
+        .when(subthreads > 0, |d| {
+            let (label, act) = if folded {
+                ("Expand subthreads", action("unfold-thread", id))
+            } else {
+                ("Collapse subthreads", action("fold-thread", id))
+            };
+            d.child(item(label, "", act))
+        })
+        .when(caps.organize, |d| {
+            d.child(if pinned {
+                item("Unpin", "", action("unpin", id))
+            } else {
+                item("Pin", "", action("pin", id))
+            })
+        })
+        .when(caps.background, |d| {
+            d.child(if thread.background {
+                item("Move to foreground", "", action("foreground", id))
+            } else {
+                item("Move to background", "", action("background", id))
+            })
+        })
+        .when(caps.archive, |d| d.child(item("Archive", "", action("archive", id))))
 }
 
-/// Server section header row: cpu icon, server name, status dot and label.
+/// Right-click menu for a remote project header.
+pub(crate) fn project_menu(project_id: &str) -> El {
+    ui::menu_frame(OverlayAnchor::BelowLeft, "close-remote-project-menu")
+        .id(format!("remote-project-menu-{project_id}"))
+        .mt(2.)
+        .w(200.)
+        .child(ui::menu_item("New thread").on_click(action("new-in", project_id)))
+}
+
+/// Server section header row: collapse chevron, cpu icon, server name, status
+/// dot and label.
 pub(crate) fn server_header(
     node_id: String,
     server: &RemoteServer,
     status: &ServerStatus,
+    collapsed: bool,
     cursor: bool,
     has_divider: bool,
 ) -> El {
@@ -147,6 +271,11 @@ pub(crate) fn server_header(
         None => format!("{} · {}", server.name, status.label),
     };
     let label_color = if status.needs_settings { status.dot } else { "text-faint" };
+    let click = if status.needs_settings {
+        "open-computers".to_owned()
+    } else {
+        action("toggle-remote-collapse", server_collapse_key(&server.id))
+    };
     div()
         .id(node_id)
         .when(has_divider, |d| d.mt(4.).pt(10.).border_t(1.).border_color("border"))
@@ -154,18 +283,23 @@ pub(crate) fn server_header(
             div()
                 .flex_row()
                 .items_center()
-                .gap(6.)
+                .gap(5.)
                 .px(8.)
                 .py(4.)
                 .rounded(6.)
                 .text_xs()
                 .medium()
                 .text_color("text-muted")
+                .hover(|s| s.bg("surface-hover").text_color("text"))
                 .when(cursor, |d| d.bg("selection").text_color("text"))
-                .when(status.needs_settings, |d| {
-                    d.hover(|s| s.bg("surface-hover").text_color("text")).on_click("open-computers")
-                })
+                .on_click(click)
                 .tooltip(tip)
+                .child(
+                    icon(if collapsed { "chevron-right" } else { "chevron-down" })
+                        .size(11.)
+                        .flex_none()
+                        .text_color("text-faint"),
+                )
                 .child(icon("cpu").size(12.).flex_none().text_color("text-faint"))
                 .child(div().flex_1().min_w_0().truncate().child(server.name.clone()))
                 .child(
@@ -299,6 +433,42 @@ mod tests {
     }
 
     #[test]
+    fn collapse_keys_are_opaque_and_pruned_when_server_is_forgotten() {
+        let s_key = server_collapse_key("0123456789abcdef");
+        let p_key =
+            project_collapse_key("0123456789abcdef", "remote:0123456789abcdef:/home/alice/secret");
+        assert_eq!(s_key, "s:0123456789abcdef");
+        assert!(p_key.starts_with("p:0123456789abcdef:"));
+        assert!(!p_key.contains("alice"));
+        assert!(!p_key.contains("secret"));
+
+        let other_p = project_collapse_key("fedcba9876543210", "remote:fedcba9876543210:/srv/b");
+        let mut keys = vec![s_key.clone(), p_key.clone(), other_p];
+        let keep = vec![server(RemoteServerState::Connected, true)];
+        assert!(prune_collapse_keys(&mut keys, &keep));
+        assert_eq!(keys, [s_key, p_key]);
+        assert!(!prune_collapse_keys(&mut keys, &keep));
+
+        let mut folded = vec![
+            "local-thread-1".to_owned(),
+            "remote:0123456789abcdef:t1".to_owned(),
+            "remote:fedcba9876543210:t9".to_owned(),
+        ];
+        assert!(prune_folded_keys(&mut folded, &keep));
+        assert_eq!(folded, ["local-thread-1", "remote:0123456789abcdef:t1"]);
+        assert!(!prune_folded_keys(&mut folded, &keep));
+    }
+
+    #[test]
+    fn menu_caps_reflects_remote_support() {
+        let remote_caps = MenuCaps { organize: true, ..MenuCaps::default() };
+        assert!(remote_caps.any_extra(false, false));
+        let none = MenuCaps::default();
+        assert!(!none.any_extra(false, true));
+        assert!(none.any_extra(true, false));
+    }
+
+    #[test]
     fn project_threads_preserves_server_order_and_filters() {
         let t1 = remote_thread("remote:s:t1", Some("Fix login"));
         let t2 = remote_thread("remote:s:t2", Some("Add tests"));
@@ -311,7 +481,6 @@ mod tests {
             id: "remote:s:/srv/app".into(),
             path: "/srv/app".into(),
             name: "backend".into(),
-            // Server order: t2 first, then t1, then a missing id, then t3.
             threads: vec![
                 "remote:s:t2".into(),
                 "remote:s:t1".into(),
@@ -326,7 +495,6 @@ mod tests {
             .collect();
         assert_eq!(all, ["remote:s:t2", "remote:s:t1", "remote:s:t3"]);
 
-        // Search matches thread title, project name, or server name.
         let by_title: Vec<&str> = project_threads("Linux box", &project, &by_id, &["login".into()])
             .into_iter()
             .map(|t| t.summary.id.as_str())

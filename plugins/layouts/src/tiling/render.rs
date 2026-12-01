@@ -45,6 +45,11 @@ pub(super) struct Ctx {
 }
 
 impl Ctx {
+    /// Pane `id`'s width in px, once the layout has measured it.
+    pub(super) fn width(&self, id: u32) -> Option<f32> {
+        self.widths.iter().find_map(|(p, w)| (*p == id).then_some(*w))
+    }
+
     /// Whether pane `id` is too narrow for its split buttons: then its header
     /// keeps only the title (as much as fits) and ✕.
     pub(super) fn cramped(&self, id: u32) -> bool {
@@ -82,6 +87,41 @@ impl Ctx {
     pub(super) fn title(&self, reference: &str) -> String {
         title_of(&self.catalog, reference)
     }
+}
+
+/// Room (px) to reserve for the mounted conversation header beside the pane's
+/// title. For remote threads this includes the computer badge so the title
+/// truncates instead of pushing the drawer icon off the right edge.
+fn header_controls_min_w(thread: &str, pane_w: Option<f32>, cramped: bool, finished: bool) -> f32 {
+    if !hal_sdk::is_remote(thread) {
+        return CONVERSATION_CONTROLS_MIN_W;
+    }
+    let server_name = hal_sdk::remote::server_of(thread).map(|s| s.name);
+    remote_header_min_w(server_name.as_deref(), pane_w, cramped, finished)
+}
+
+fn remote_header_min_w(
+    server_name: Option<&str>,
+    pane_w: Option<f32>,
+    cramped: bool,
+    finished: bool,
+) -> f32 {
+    let Some(name) = server_name else {
+        return CONVERSATION_CONTROLS_MIN_W;
+    };
+    // Badge: 14px horizontal padding + 11px icon + 10px gaps + 5px dot + 2px
+    // border + ~7.2px/char up to its 140px text cap, plus 12px slack/gap.
+    let text_w = (name.chars().count() as f32 * 7.2).min(140.);
+    let desired = CONVERSATION_CONTROLS_MIN_W + 54. + text_w;
+    let Some(pane_w) = pane_w else {
+        return desired;
+    };
+    let tools_w = if cramped { 36. } else { 116. };
+    let finished_w = if finished { 88. } else { 0. };
+    // Keep room for left/right padding, gap, right-side pane tools, optional
+    // Finished pill, and at least 60px for the truncated title.
+    let chrome_w = 16. + 8. + 12. + tools_w + finished_w + 60.;
+    desired.min((pane_w - chrome_w).max(CONVERSATION_CONTROLS_MIN_W))
 }
 
 /// What a pane showing `reference` is called: its catalog title, else (for a
@@ -643,8 +683,13 @@ impl Tiling {
                         // (`seen_at`); a stable id keeps GPUI from dropping the click.
                         .id("header-view")
                         .flex_1()
-                        // The drawer's button stays in reach: the title gives way.
-                        .min_w(if cx.sliver(id) { 0. } else { CONVERSATION_CONTROLS_MIN_W })
+                        // The drawer's button (and remote computer badge) stay
+                        // in reach: the title gives way first.
+                        .min_w(if cx.sliver(id) {
+                            0.
+                        } else {
+                            header_controls_min_w(thread, cx.width(id), cx.cramped(id), finished)
+                        })
                         .min_h(height)
                         .flex_row()
                         .items_center()
@@ -1104,4 +1149,29 @@ fn current_tab(title: &str) -> El {
         .border_color("border")
         .text_color("text")
         .child(div().min_w_0().truncate().child(title.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_header_reserves_badge_room_and_clamps_on_narrow_panes() {
+        let wide = remote_header_min_w(Some("Linux Build Box"), Some(520.), false, false);
+        assert!(wide > CONVERSATION_CONTROLS_MIN_W + 100., "wide={wide}");
+        // Narrow pane clamps down so pane tools and truncated title keep room.
+        let narrow = remote_header_min_w(Some("Linux Build Box"), Some(250.), false, false);
+        assert!(narrow >= CONVERSATION_CONTROLS_MIN_W);
+        assert!(narrow < wide);
+        // Finished badge leaves room for itself too.
+        let with_finished = remote_header_min_w(Some("Linux Build Box"), Some(360.), false, true);
+        let without_finished =
+            remote_header_min_w(Some("Linux Build Box"), Some(360.), false, false);
+        assert!(with_finished <= without_finished);
+        // Unknown server falls back to local controls minimum.
+        assert_eq!(
+            remote_header_min_w(None, Some(520.), false, false),
+            CONVERSATION_CONTROLS_MIN_W
+        );
+    }
 }

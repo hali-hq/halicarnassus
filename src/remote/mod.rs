@@ -2607,7 +2607,9 @@ async fn answer(
         .ok_or("This connection is closing.")?;
     match request {
         Request::Hello { .. } => Err("This connection said hello already.".into()),
-        Request::Unknown => Err("The Mac's app doesn't know that request: update it.".into()),
+        Request::Unknown => {
+            Err("The remote computer's app doesn't know that request: update it.".into())
+        }
         Request::MountView {
             view,
             show,
@@ -2905,7 +2907,7 @@ async fn answer(
                         "image/png" | "image/jpeg" | "image/gif" | "image/webp"
                     ) {
                         return Err(format!(
-                            "The Mac takes PNG, JPEG, GIF or WebP images, not {media_type}."
+                            "The remote computer takes PNG, JPEG, GIF or WebP images, not {media_type}."
                         ));
                     }
                     let bytes = base64::engine::general_purpose::STANDARD
@@ -3031,8 +3033,8 @@ async fn on_own_thread(
         .spawn(move || {
             let _ = tx.send(f());
         })
-        .map_err(|err| format!("The Mac couldn't start reading it: {err}"))?;
-    rx.await.unwrap_or_else(|_| Err("The Mac couldn't read it.".into()))
+        .map_err(|err| format!("The remote computer couldn't start reading it: {err}"))?;
+    rx.await.unwrap_or_else(|_| Err("The remote computer couldn't read it.".into()))
 }
 
 /// An image file for [`Request::Image`]: room for its reply reserved first
@@ -3095,7 +3097,7 @@ fn allowed(conn: u64, device: &str, cx: &App) -> Result<(), String> {
     if cx.global::<Remote>().conns.contains_key(&conn) && still_paired(device) {
         Ok(())
     } else {
-        Err("This phone isn't paired with the Mac any more.".into())
+        Err("This device isn't paired with the remote computer any more.".into())
     }
 }
 
@@ -3162,9 +3164,10 @@ fn pending_tool(
     if let Some(can_remember) = waiting {
         Ok((ix, can_remember))
     } else if question {
-        Err("No question waits there (it may have been answered on the Mac).".into())
+        Err("No question waits there (it may have been answered on the remote computer).".into())
     } else {
-        Err("No permission prompt waits there (it may have been answered on the Mac).".into())
+        Err("No permission prompt waits there (it may have been answered on the remote computer)."
+            .into())
     }
 }
 
@@ -3329,7 +3332,7 @@ fn models_dir(cwd: &str, projects: &[PathBuf]) -> Option<PathBuf> {
 fn project_folder(cwd: &str, projects: &[PathBuf]) -> Result<PathBuf, String> {
     let dir = match PathBuf::from(cwd).canonicalize() {
         Ok(dir) if dir.is_dir() => dir,
-        _ => return Err(format!("{cwd} isn't a folder on the Mac.")),
+        _ => return Err(format!("{cwd} isn't a folder on the remote computer.")),
     };
     let roots: Vec<PathBuf> = projects.iter().filter_map(|p| p.canonicalize().ok()).collect();
     let inside = |dir: &std::path::Path| roots.iter().any(|root| dir.starts_with(root));
@@ -3339,19 +3342,19 @@ fn project_folder(cwd: &str, projects: &[PathBuf]) -> Result<PathBuf, String> {
     if inside(&dir) || main().is_some_and(|main| inside(&main)) {
         Ok(dir)
     } else {
-        Err(format!("{cwd} isn't in one of the Mac's projects."))
+        Err(format!("{cwd} isn't in one of the remote computer's projects."))
     }
 }
 
-/// A new thread's mode, if the phone chose one: an error for one this Mac
-/// doesn't know.
+/// A new thread's mode, if the client chose one: an error for one this
+/// computer doesn't know.
 fn new_thread_mode(
     mode: Option<proto::PermissionMode>,
 ) -> Result<Option<crate::agent::PermissionMode>, String> {
     mode.map(|m| permission_mode(m).ok_or_else(|| UNKNOWN_MODE.to_owned())).transpose()
 }
 
-const UNKNOWN_MODE: &str = "The Mac's app doesn't know that mode: update it.";
+const UNKNOWN_MODE: &str = "The remote computer's app doesn't know that mode: update it.";
 
 /// The host's mode for a phone's; `None` for one from a newer app.
 fn permission_mode(mode: proto::PermissionMode) -> Option<crate::agent::PermissionMode> {
@@ -3396,7 +3399,7 @@ fn model_switch(
         .find(|(raw, m)| {
             raw == model || convert::model_id(raw, &m.display_name, &m.description) == model
         })
-        .ok_or("That model isn't on the Mac now (its provider may be off).")?;
+        .ok_or("That model isn't on the remote computer now (its provider may be off).")?;
     let provider = crate::agent::plugins::provider_of(raw);
     if let Some(started) = started
         && provider.as_deref() != Some(started)

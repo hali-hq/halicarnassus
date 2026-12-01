@@ -62,7 +62,7 @@ impl Composer {
             self.close_project_menu(thread);
             return;
         }
-        if !host::thread(thread).is_some_and(|info| is_fresh(&info)) {
+        if !host::thread(thread).is_some_and(|info| can_change_project(&info)) {
             return;
         }
         let projects = host::projects();

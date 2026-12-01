@@ -23,8 +23,80 @@ fn listed(info: &ThreadInfo, models: &[ModelInfo]) -> Vec<ModelInfo> {
         .collect()
 }
 
+/// One row in the model menu (local or remote).
+struct MenuModel {
+    id: String,
+    display_name: String,
+    provider_id: String,
+    provider_name: String,
+}
+
+/// Models offered in `info`'s model menu, whether local or remote, plus
+/// whether a remote server's catalog is still loading.
+fn menu_models(
+    info: &ThreadInfo,
+) -> (Option<String>, Vec<MenuModel>, Vec<String>, Option<String>, bool) {
+    if hal_sdk::is_remote(&info.id) {
+        let fetched = host::remote_models(&info.id);
+        let loading = fetched.is_none();
+        let choice = hal_sdk::remote::resolve_model(info, fetched.as_deref());
+        let current = choice.id;
+        let levels = choice.effort_levels;
+        let effort = hal_sdk::remote::effort(info, &levels);
+        let rows = fetched
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| {
+                let provider_id = provider_of(&m.value);
+                let provider_name =
+                    if m.provider.is_empty() { provider_id.clone() } else { m.provider };
+                MenuModel { id: m.value, display_name: m.display_name, provider_id, provider_name }
+            })
+            .collect();
+        return (current, rows, levels, effort, loading);
+    }
+    let models = all_models();
+    let (current, _) = model_name(info, &models);
+    let levels = effort_levels(info, &models);
+    let effort = pinned_effort(info, &models);
+    let rows = listed(info, &models)
+        .into_iter()
+        .map(|m| {
+            let id = model_id(&m);
+            let provider_id = provider_of(&m.value);
+            let provider_name = plugin_provider(&m.value)
+                .map(|(_, name)| name)
+                .unwrap_or_else(|| provider_id.clone());
+            MenuModel { id, display_name: m.display_name, provider_id, provider_name }
+        })
+        .collect();
+    (current, rows, levels, effort, false)
+}
+
 /// Indices into `models` of those matching `query`, best first (all of them,
 /// in order, when nothing's typed). The name counts for more than the id.
+fn matching_menu(models: &[MenuModel], query: &str) -> Vec<usize> {
+    let query = query.trim();
+    if query.is_empty() {
+        return (0..models.len()).collect();
+    }
+    let mut scored: Vec<(i32, usize)> = models
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            let score = util::fuzzy_score(query, &m.display_name)
+                .map(|s| s + 1000)
+                .or_else(|| util::fuzzy_score(query, &m.id))?;
+            Some((score, i))
+        })
+        .collect();
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    scored.into_iter().map(|(_, i)| i).collect()
+}
+
+/// Indices into `models` of those matching `query`, best first (all of them,
+/// in order, when nothing's typed). The name counts for more than the id.
+#[cfg(test)]
 pub(crate) fn matching(models: &[ModelInfo], query: &str) -> Vec<usize> {
     let query = query.trim();
     if query.is_empty() {
@@ -53,12 +125,12 @@ impl Composer {
             self.close_model_menu(thread);
             return;
         }
+        if !hal_sdk::remote::supports(thread, "settings") {
+            return;
+        }
         let Some(info) = host::thread(thread) else { return };
-        let models = models_for(&info);
-        let (current, _) = model_name(&info, &models);
-        let initial = current
-            .and_then(|id| listed(&info, &models).iter().position(|m| model_id(m) == id))
-            .unwrap_or(0);
+        let (current, rows, _, _, _) = menu_models(&info);
+        let initial = current.and_then(|id| rows.iter().position(|m| m.id == id)).unwrap_or(0);
         self.close_menus();
         self.model_menu.open(filter_id(thread), initial);
         self.menu = Some((thread.to_owned(), Menu::Model));
@@ -74,25 +146,22 @@ impl Composer {
     /// effort, Escape closes.
     pub(crate) fn model_key(&mut self, state: &InputState, thread: &str, key: &str) {
         let Some(info) = host::thread(thread) else { return };
-        let models = models_for(&info);
-        let listed = listed(&info, &models);
-        let rows = matching(&listed, self.model_menu.query());
+        let (_, listed, levels, current_effort, _) = menu_models(&info);
+        let rows = matching_menu(&listed, self.model_menu.query());
         match self.model_menu.on_key(state, key, rows.len()) {
             FilterAction::Submit(ix) => {
                 if let Some(m) = rows.get(ix).and_then(|&i| listed.get(i)) {
-                    self.pick_model(thread, &info, &model_id(m));
+                    self.pick_model(thread, &info, &m.id);
                 } else {
                     self.close_model_menu(thread);
                 }
             }
             FilterAction::SubmitEmpty | FilterAction::Close => self.close_model_menu(thread),
             FilterAction::Extra if matches!(key, "left" | "right") => {
-                let levels = effort_levels(&info, &models);
                 if levels.is_empty() {
                     return;
                 }
-                let current = pinned_effort(&info, &models);
-                let at = levels.iter().position(|l| current.as_deref() == Some(l.as_str()));
+                let at = levels.iter().position(|l| current_effort.as_deref() == Some(l.as_str()));
                 let next = match (at, key) {
                     (None, _) => 0,
                     (Some(i), "left") => i.saturating_sub(1),
@@ -106,7 +175,11 @@ impl Composer {
 
     /// Switch `thread` to model `id` (if it isn't on it) and close the menu.
     pub(crate) fn pick_model(&mut self, thread: &str, info: &ThreadInfo, id: &str) {
-        let (current, _) = model_name(info, &models_for(info));
+        let current = if hal_sdk::is_remote(thread) {
+            hal_sdk::remote::resolve_model(info, host::remote_models(thread).as_deref()).id
+        } else {
+            model_name(info, &all_models()).0
+        };
         if current.as_deref() != Some(id) {
             host::set_model(thread, Some(id));
             if !hal_sdk::is_remote(thread) {
@@ -122,38 +195,34 @@ impl Composer {
     /// The menu, drawn above the model chip: the filter, the effort levels
     /// (always in view), then the matching models, one compact line each.
     pub(crate) fn model_menu(&self, info: &ThreadInfo) -> El {
-        let models = models_for(info);
-        let (current, _) = model_name(info, &models);
-        let listed = listed(info, &models);
-        let rows = matching(&listed, self.model_menu.query());
+        let (current, listed, levels, effort, loading) = menu_models(info);
+        let rows = matching_menu(&listed, self.model_menu.query());
         // With more than one provider, each model says whose it is.
-        let provider = |m: &ModelInfo| plugin_provider(&m.value).map(|(_, name)| name);
-        let mixed = listed.iter().any(|m| provider(m) != listed.first().and_then(&provider));
+        let mixed = listed.iter().any(|m| {
+            Some(m.provider_name.as_str()) != listed.first().map(|f| f.provider_name.as_str())
+        });
         let picked = self.model_menu.picked();
 
-        let empty = if listed.is_empty() {
-            "No models are available for this thread"
+        let empty = if loading {
+            format!("Loading models from {}…", remote::server_name(&info.id))
+        } else if listed.is_empty() {
+            "No models are available for this thread".to_owned()
         } else {
-            "No model matches"
+            "No model matches".to_owned()
         };
 
         let items =
             rows.iter().enumerate().filter_map(|(ix, &i)| listed.get(i).map(|m| (ix, m))).map(
                 |(ix, m)| {
-                    let id = model_id(m);
-                    let selected = current.as_deref() == Some(id.as_str());
-                    let whose = if mixed {
-                        provider(m).unwrap_or_else(|| provider_of(&m.value))
-                    } else {
-                        String::new()
-                    };
-                    let glyph = models::provider_icon(&provider_of(&m.value));
+                    let selected = current.as_deref() == Some(m.id.as_str());
+                    let whose = if mixed { m.provider_name.clone() } else { String::new() };
+                    let glyph = models::provider_icon(&m.provider_id);
                     ui::menu_item(m.display_name.clone())
                         .icon(glyph)
                         .hint(whose)
                         .selected(selected)
                         .highlighted(ix == picked)
-                        .on_click(action("model", &id))
+                        .on_click(action("model", &m.id))
                 },
             );
 
@@ -162,7 +231,7 @@ impl Composer {
             .width(320.)
             .max_height(280.)
             .extra_keys(&["left", "right"])
-            .header(effort_row(info, &models))
+            .header(effort_row(&levels, effort.as_deref()))
             .header(ui::menu_separator())
             .empty(empty)
             .rows(items)
@@ -172,16 +241,14 @@ impl Composer {
 
 /// The effort levels the thread's model takes, as a row of small chips,
 /// the current one lit (or a note when it takes none).
-fn effort_row(info: &ThreadInfo, models: &[ModelInfo]) -> El {
-    let levels = effort_levels(info, models);
-    let effort = pinned_effort(info, models);
+fn effort_row(levels: &[String], effort: Option<&str>) -> El {
     let row = div().flex_row().items_center().gap(4.).px(6.).pb(2.).text_xs();
     if levels.is_empty() {
         return row.text_color("text-muted").child("No effort levels for this model");
     }
     row.child(text("Effort").text_color("text-faint").flex_none().mr(2.)).children(
         levels.iter().map(|level| {
-            let selected = effort.as_deref() == Some(level.as_str());
+            let selected = effort == Some(level.as_str());
             div()
                 .px(6.)
                 .py(2.)

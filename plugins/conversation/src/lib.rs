@@ -264,6 +264,31 @@ impl Plugin for Conversation {
                         .child(div().px(24.).child(greeting(Some(&info), self.worktree_new())))
                         .child(div().w_full().max_w(760.).child(composer));
                 }
+                // A new remote thread before its first message starts the
+                // thread on the remote machine: centered greeting naming the
+                // computer and project, with the composer underneath.
+                if let Some(t) = thread.as_deref().filter(|t| hal_sdk::remote::is_draft(t))
+                    && let Some(draft) = host::remote_draft(t)
+                {
+                    let server = hal_sdk::remote::server_of(t);
+                    let unknown =
+                        server.as_ref().is_some_and(|s| hal_sdk::remote::is_unknown(&s.id));
+                    let project = hal_sdk::remote::project_name(&draft.path);
+                    return div()
+                        .size_full()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(20.)
+                        .pb(48.)
+                        .child(div().px(24.).child(remote::draft_greeting(
+                            &draft,
+                            server.as_ref(),
+                            unknown,
+                            &project,
+                        )))
+                        .child(div().w_full().max_w(760.).child(composer));
+                }
                 // No project at all: nothing to write in, so no composer.
                 if thread.is_none() && host::projects().is_empty() {
                     return no_project_state();
@@ -1041,6 +1066,12 @@ impl Conversation {
         let slot = format!("{thread}|{id}");
         match name {
             "toggle" => host::toggle_expanded(thread, id),
+            // Collapse and immediately re-expand so the host re-requests a failed
+            // lazy detail fetch without adding a separate WIT call.
+            "retry-detail" => {
+                host::toggle_expanded(thread, id);
+                host::toggle_expanded(thread, id);
+            }
             // "group:<thread>|<first item>|<1 if folded now>"
             "group" => {
                 self.folded_groups.insert(slot, parts.next() != Some("1"));
@@ -2502,13 +2533,19 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
     // A picture Read showed on another computer isn't on this one.
     let shown_image =
         read_image(&tool.name, &input, tool.output.as_ref()).filter(|_| !hal_sdk::is_remote(&slot));
+    let remote_detail = (tool.expanded && hal_sdk::is_remote(thread))
+        .then(|| host::remote_item_detail(thread, id))
+        .flatten();
     let details = (tool.expanded || pending).then(|| {
         let is_agent = matches!(tool.name.as_str(), "Agent" | "Task");
+        let detail_banner = remote_detail.as_ref().and_then(|d| remote::detail_status(&slot, d));
+        let truncated_note = remote_detail.as_ref().and_then(remote::detail_truncated_note);
         div()
             .flex_col()
             .gap(8.)
             .ml(28.)
             .mt(4.)
+            .when_some(detail_banner, |d, el| d.child(el))
             .when_some(tool_input(&tool.name, &input), |d, el| d.child(el))
             .when_some(tool.output.as_ref(), |d, output| {
                 d.child(if let Some(path) = &shown_image {
@@ -2540,6 +2577,7 @@ fn tool_call(thread: &str, id: u64, tool: &ToolItem, thread_running: bool) -> El
                     tool_output(&output.content, output.is_error)
                 })
             })
+            .when_some(truncated_note, |d, el| d.child(el))
     });
 
     // Long details get a second collapse control at their end, so you don't
@@ -2959,14 +2997,14 @@ impl Conversation {
         titled: bool,
         docked: Option<bool>,
     ) -> El {
-        let row = div().h_full().w_full().flex_row().items_center().gap(12.);
+        let row = div().h_full().w_full().flex_row().items_center().gap(8.);
         let remote_server =
             thread.filter(|t| hal_sdk::is_remote(t)).and_then(hal_sdk::remote::server_of);
         let remote_unknown =
             remote_server.as_ref().is_some_and(|s| hal_sdk::remote::is_unknown(&s.id));
         let Some(info) = thread.and_then(host::thread) else {
             return row.when_some(remote_server.as_ref(), |d, srv| {
-                d.child(remote::header_badge(srv, remote_unknown))
+                d.child(remote::header_badge(srv, remote_unknown, true))
             });
         };
         let title = info.title.clone().unwrap_or_else(|| "New thread".into());
@@ -2983,18 +3021,24 @@ impl Conversation {
         // layout shows it, and keeps room for the button), there's always
         // room for the drawer's button.
         let tiny = titled && width > 0. && width < TINY_HEADER_BELOW;
-        let summaries = width <= 0. || width >= SUMMARIES_BELOW;
+        let summaries_min =
+            if remote_server.is_some() { SUMMARIES_BELOW + 160. } else { SUMMARIES_BELOW };
+        let summaries = width <= 0. || width >= summaries_min;
         let (bg_agents, bg_commands) = if running || info.needs_input || summaries {
             (0, 0)
         } else {
             count_background_tasks(&host::thread_tasks(&info.id))
         };
-        let row = row
-            .on_right_click(session)
+        let left = div()
+            .flex_1()
+            .min_w_0()
+            .flex_row()
+            .items_center()
+            .gap(8.)
             .when(titled, |d| {
                 d.child(
                     div()
-                        .min_w(if tiny { 0. } else { 56. })
+                        .min_w(if tiny { 0. } else { 48. })
                         .truncate()
                         .text_sm()
                         .medium()
@@ -3003,7 +3047,7 @@ impl Conversation {
                 )
             })
             .when_some(remote_server.as_ref().filter(|_| !tiny), |d, srv| {
-                d.child(remote::header_badge(srv, remote_unknown))
+                d.child(remote::header_badge(srv, remote_unknown, !titled))
             })
             .when(info.needs_input, |d| d.child(thread_input_mark(info.pending_question)))
             .when(running && !info.needs_input, |d| d.child(thread_working_mark()))
@@ -3022,6 +3066,7 @@ impl Conversation {
             // Narrow header (drawer summaries hidden): quiet background chips.
             .when(bg_agents > 0, |d| d.child(background_agent_chip(bg_agents)))
             .when(bg_commands > 0, |d| d.child(background_command_chip(bg_commands)));
+        let row = row.on_right_click(session).child(left);
         // No room for the drawer's button: it's a right-click away, and
         // hangs from the end of the row.
         if tiny {
@@ -3036,7 +3081,7 @@ impl Conversation {
             .flex_none()
             .child(drawer::header_controls(&info.id, drawer_open.is_some(), line, summaries))
             .when_some(floating, |d, floating| d.child(floating));
-        row.child(div().flex_1()).child(controls)
+        row.child(controls)
     }
 }
 

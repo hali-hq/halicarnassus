@@ -26,10 +26,28 @@ enum Row {
 
 impl Gallery {
     pub(super) fn note(&mut self, slot: &str, item: Option<&Item>) {
-        // A slot is "<thread>|<item>": another computer's pictures and the
-        // paths its replies link to aren't files on this one.
+        // A slot is "<thread>|<item>": another computer's markdown links and
+        // Read tool paths aren't files on this one, so only memory-backed
+        // remote image handles attached to user messages join the gallery.
         if hal_sdk::is_remote(slot) {
-            self.rows.remove(slot);
+            match item {
+                Some(Item::User((_, files))) if !files.is_empty() => {
+                    let pics: Vec<(usize, String)> = files
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, f)| hal_sdk::is_remote(&f.path))
+                        .map(|(i, f)| (i, f.path.clone()))
+                        .collect();
+                    if pics.is_empty() {
+                        self.rows.remove(slot);
+                    } else {
+                        self.rows.insert(slot.to_owned(), Row::Pictures(pics));
+                    }
+                }
+                _ => {
+                    self.rows.remove(slot);
+                }
+            }
             return;
         }
         let row = match item {

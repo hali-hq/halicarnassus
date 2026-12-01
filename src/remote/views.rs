@@ -228,7 +228,7 @@ pub(super) fn set_catalog(catalog: proto::Catalog, cx: &mut App) {
     for key in gone {
         let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
         ended(key, view.view_id, cx);
-        let reason = "The Mac doesn't offer this panel to the phone any more.";
+        let reason = "The remote computer doesn't offer this panel any more.";
         send_gone(key, reason, true, cx);
         end_children(key, Some(true), cx);
     }
@@ -253,15 +253,15 @@ pub(super) fn projects_changed(cx: &mut App) {
     let gone =
         |v: &RemoteView| v.project.as_ref().is_some_and(|p| !projects.iter().any(|s| s.path == *p));
     let gone = views_where(gone, cx);
-    end(gone, "Its project was removed from the Mac.", cx);
+    end(gone, "Its project was removed from the remote computer.", cx);
 }
 
-/// The threads the phone was sent changed: views mounted for one that's
+/// The threads the client was sent changed: views mounted for one that's
 /// gone end (`Event::ViewGone`).
 pub(super) fn threads_changed(cx: &mut App) {
     let threads = &cx.global::<Remote>().sent_threads;
     let gone = views_where(|v| v.thread.as_ref().is_some_and(|t| !threads.contains_key(t)), cx);
-    end(gone, "Its conversation was removed from the Mac.", cx);
+    end(gone, "Its conversation was removed from the remote computer.", cx);
 }
 
 fn views_where(pick: impl Fn(&RemoteView) -> bool, cx: &App) -> Vec<(u64, u64)> {
@@ -384,7 +384,9 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
     // A phone's view gets a phone's layout: never one meant for the Mac's
     // window, which may take what a phone shouldn't.
     if m.form_factor == proto::FormFactor::Desktop {
-        return Err(Refused::Error("A phone can't mount a view as the Mac's.".into()));
+        return Err(Refused::Error(
+            "A remote device can't mount a view as the host computer's.".into(),
+        ));
     }
     if let Some(slot) = m.slot.take() {
         let child = mount_slot(conn, &mut m, &slot, cx)?;
@@ -710,7 +712,7 @@ pub(super) struct Input {
 pub(super) fn input(conn: u64, handle: u64, input: Input, cx: &mut App) -> Result<(), String> {
     let Input { id, text, cursor, seq, reset, event } = input;
     if event == wire::InputEvent::Unknown {
-        return Err("The Mac doesn't know that input event.".into());
+        return Err("The remote computer doesn't know that input event.".into());
     }
     let view =
         cx.global_mut::<RemoteViews>().views.get_mut(&(conn, handle)).ok_or("No such view.")?;
@@ -846,7 +848,7 @@ impl Serving {
             .get_or_insert_with(HashSet::new)
             .insert(key.clone());
         if !new {
-            return Err("The Mac is still answering the last request for that.".into());
+            return Err("The remote computer is still answering the last request for that.".into());
         }
         Ok(Serving(key))
     }
@@ -1021,7 +1023,8 @@ fn with_view(
 /// `message` as the JSON the outbox sends, encoded once: what's measured
 /// against the limits is what goes out.
 fn encode(message: &ServerMessage) -> Result<String, String> {
-    serde_json::to_string(message).map_err(|err| format!("The Mac couldn't encode it: {err}"))
+    serde_json::to_string(message)
+        .map_err(|err| format!("The remote computer couldn't encode it: {err}"))
 }
 
 /// What to send for `view` (the phone's `handle`) now, as JSON; an error

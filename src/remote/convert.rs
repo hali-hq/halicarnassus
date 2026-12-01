@@ -692,7 +692,9 @@ pub fn item_detail(
                 .collect();
             serde_json::to_string(&steps).map(Into::into).map_err(|e| e.to_string())
         }
-        proto::DetailPart::Unknown => Err("The Mac doesn't know that detail: update it.".into()),
+        proto::DetailPart::Unknown => {
+            Err("The remote computer doesn't know that detail: update it.".into())
+        }
     }
 }
 
