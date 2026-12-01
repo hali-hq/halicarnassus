@@ -21,11 +21,11 @@ piece of guidance they all read. Claude's skills and memory don't reach the othe
   provider support, compare it end to end with the Claude path, and look for Claude-only text
   or commands left in shared UI.
 - **Reviews without a Skill tool.** `rust-lint` (`lint.py`) is not the review, and reading the
-  skill yourself isn't either. Start a reviewer thread (`hal thread new`) whose brief is
-  `.claude/skills/rust-review/SKILL.md` over your branch's diff, and fix what it finds. Every
-  Rust change that reaches `main` gets a review by an agent that didn't write it, plugin-only
-  commits made straight on `main` included. A subagent of your own counts when its brief is
-  that skill. No change is too small for it, and a coordinator reading the diff isn't the
+  skill yourself isn't either. Start a reviewer thread (`hal thread new --background`, unless
+  the user asks otherwise) whose brief is `.claude/skills/rust-review/SKILL.md` over your
+  branch's diff, and fix what it finds. Every Rust change that reaches `main` gets a review by
+  an agent that didn't write it, plugin-only commits made straight on `main` included. A
+  subagent of your own counts when its brief is that skill. No change is too small for it, and a coordinator reading the diff isn't the
   review either. A review covers the diff it saw: after fixing its must or should findings,
   or resolving a merge conflict in reviewed code, get the reviewer's sign-off on the new
   commit, and read its result, before merging. That goes for coordinators too.
@@ -189,7 +189,9 @@ thread:
   function in its own file) for the other to fill. Each builder and reviewer gets its own test
   resources: data dir, simulator or emulator device, ports.
 - **Reviews.** When a builder reports, start the code reviewer and, for anything visible, the
-  visual reviewer, in parallel, on the builder's worktree. Reviewers don't edit the branch.
+  visual reviewer, in parallel, on the builder's worktree. Start reviewer subthreads with
+  `--background` by default unless the user asks otherwise, so they report back without opening
+  extra tabs or badges. Reviewers don't edit the branch.
   Findings are ranked must fix, should fix and nit, each with a concrete failure. Visual
   findings name the screen and element, include a screenshot and say what it should be (a
   value, a theme token, the Mac or Android screen to match), so the builder can act on them
