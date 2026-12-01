@@ -22,7 +22,7 @@ class HubThreadRowsTest {
     ) = ThreadInfo(
         id = id, title = title, project = project, cwd = project, branch = branch, running = running,
         needsInput = needsInput, pendingQuestion = false, bgAgents = 0, bgCommands = 0,
-        unseen = unseen, updatedAt = updatedAt, parent = parent, model = null,
+        unseen = unseen, background = false, updatedAt = updatedAt, parent = parent, model = null,
         modelId = null, modelName = modelName, effort = null, effortLevels = emptyList(),
         mode = null, context = null, outbox = emptyList(),
     )
@@ -105,7 +105,7 @@ class ResolveProjectForThreadTest {
     private fun thread(project: String, cwd: String) = ThreadInfo(
         id = "t", title = null, project = project, cwd = cwd, branch = null, running = false,
         needsInput = false, pendingQuestion = false, bgAgents = 0, bgCommands = 0, unseen = false,
-        updatedAt = 0, parent = null, model = null,
+        background = false, updatedAt = 0, parent = null, model = null,
         modelId = null, modelName = null, effort = null, effortLevels = emptyList(),
         mode = null, context = null, outbox = emptyList(),
     )

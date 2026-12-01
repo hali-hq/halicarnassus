@@ -335,6 +335,24 @@ fn is_compact_command(text: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
+/// Whether an accepted message should move a background thread back to the
+/// foreground (`Promote`) or preserve its current background state (`Keep`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Foreground {
+    Keep,
+    Promote,
+}
+
+/// Whether a message with `envelope` represents a direct user turn that should
+/// move a background thread back to the foreground once accepted.
+fn promotes_from_background(envelope: &Envelope) -> Foreground {
+    if !envelope.quiet && envelope.sender.as_ref().is_none_or(Sender::is_user) {
+        Foreground::Promote
+    } else {
+        Foreground::Keep
+    }
+}
+
 /// What Claude reads for a message: its text, under its sender's header
 /// (left off a trusted sender's lone slash command).
 fn wire_text(text: &str, envelope: &Envelope) -> String {
@@ -1853,7 +1871,7 @@ impl Thread {
 
     /// [`Thread::send_from`], with everything else that goes with the message.
     /// A direct user message (desktop or phone, non-quiet) moves a background
-    /// thread back to the foreground.
+    /// thread back to the foreground once accepted.
     pub fn send_with(
         &mut self,
         text: String,
@@ -1861,8 +1879,8 @@ impl Thread {
         envelope: Envelope,
         cx: &mut Context<Self>,
     ) {
-        self.maybe_promote_from_background(&text, &attachments, &envelope, cx);
-        self.dispatch_with(text, attachments, envelope, Some(store::now_unix_ms()), cx);
+        let foreground = promotes_from_background(&envelope);
+        self.dispatch_with(text, attachments, envelope, Some(store::now_unix_ms()), foreground, cx);
     }
 
     /// Initial prompt when starting a new thread (`hal thread new`, plugin
@@ -1875,23 +1893,14 @@ impl Thread {
         sender: Option<Sender>,
         cx: &mut Context<Self>,
     ) {
-        self.dispatch_with(text, attachments, sender.into(), Some(store::now_unix_ms()), cx);
-    }
-
-    fn maybe_promote_from_background(
-        &mut self,
-        text: &str,
-        attachments: &[Attachment],
-        envelope: &Envelope,
-        cx: &mut Context<Self>,
-    ) {
-        if self.background
-            && (!text.trim().is_empty() || !attachments.is_empty())
-            && !envelope.quiet
-            && envelope.sender.as_ref().is_none_or(Sender::is_user)
-        {
-            self.set_background(false, cx);
-        }
+        self.dispatch_with(
+            text,
+            attachments,
+            sender.into(),
+            Some(store::now_unix_ms()),
+            Foreground::Keep,
+            cx,
+        );
     }
 
     fn dispatch_with(
@@ -1900,6 +1909,7 @@ impl Thread {
         attachments: Vec<Attachment>,
         envelope: Envelope,
         submitted_at_ms: Option<u64>,
+        foreground: Foreground,
         cx: &mut Context<Self>,
     ) {
         let text = text.trim().to_owned();
@@ -1911,17 +1921,17 @@ impl Thread {
             return;
         }
         if self.worktree_pending.is_some() || self.resume_pending.is_some() {
-            self.hold(text, attachments, envelope, submitted_at_ms, cx);
+            self.hold(text, attachments, envelope, submitted_at_ms, foreground, cx);
             return;
         }
         if self.is_running() {
-            self.steer(text, attachments, envelope, submitted_at_ms, cx);
+            self.steer(text, attachments, envelope, submitted_at_ms, foreground, cx);
             return;
         }
         if self.session.is_none()
             && let Some(session_id) = self.resume_to_prepare()
         {
-            let id = self.hold(text, attachments, envelope, submitted_at_ms, cx);
+            let id = self.hold(text, attachments, envelope, submitted_at_ms, foreground, cx);
             return self.prepare_resume(session_id, id, cx);
         }
         if self.title.is_none() {
@@ -1945,6 +1955,9 @@ impl Thread {
                 return;
             }
         };
+        if foreground == Foreground::Promote {
+            self.set_background(false, cx);
+        }
         let user_ix = self.push(ItemKind::User {
             text,
             attachments,
@@ -1994,10 +2007,18 @@ impl Thread {
         attachments: Vec<Attachment>,
         envelope: Envelope,
         submitted_at_ms: Option<u64>,
+        foreground: Foreground,
         cx: &mut Context<Self>,
     ) {
         let Some(session) = &self.session else {
-            return self.queue_with_submitted(text, attachments, envelope, submitted_at_ms, cx);
+            return self.queue_with_submitted(
+                text,
+                attachments,
+                envelope,
+                submitted_at_ms,
+                foreground,
+                cx,
+            );
         };
         let wire = wire_text(&text, &envelope);
         let written = message_content(&wire, &attachments).and_then(|content| {
@@ -2007,6 +2028,9 @@ impl Thread {
             self.notice(format!("Failed to send message: {err}"), true);
             cx.notify();
             return;
+        }
+        if foreground == Foreground::Promote {
+            self.set_background(false, cx);
         }
         self.quiet_turn &= envelope.quiet;
         let id = self.next_outgoing_id;
@@ -2045,8 +2069,15 @@ impl Thread {
         envelope: Envelope,
         cx: &mut Context<Self>,
     ) {
-        self.maybe_promote_from_background(&text, &attachments, &envelope, cx);
-        self.queue_with_submitted(text, attachments, envelope, Some(store::now_unix_ms()), cx);
+        let foreground = promotes_from_background(&envelope);
+        self.queue_with_submitted(
+            text,
+            attachments,
+            envelope,
+            Some(store::now_unix_ms()),
+            foreground,
+            cx,
+        );
     }
 
     fn queue_with_submitted(
@@ -2055,6 +2086,7 @@ impl Thread {
         attachments: Vec<Attachment>,
         envelope: Envelope,
         submitted_at_ms: Option<u64>,
+        foreground: Foreground,
         cx: &mut Context<Self>,
     ) {
         let text = text.trim().to_owned();
@@ -2062,9 +2094,16 @@ impl Thread {
             return;
         }
         if !self.is_running() && self.worktree_pending.is_none() {
-            return self.dispatch_with(text, attachments, envelope, submitted_at_ms, cx);
+            return self.dispatch_with(
+                text,
+                attachments,
+                envelope,
+                submitted_at_ms,
+                foreground,
+                cx,
+            );
         }
-        self.hold(text, attachments, envelope, submitted_at_ms, cx);
+        self.hold(text, attachments, envelope, submitted_at_ms, foreground, cx);
     }
 
     /// Put a message in the outbox as queued, to go out later. Its outbox id.
@@ -2074,8 +2113,12 @@ impl Thread {
         attachments: Vec<Attachment>,
         envelope: Envelope,
         submitted_at_ms: Option<u64>,
+        foreground: Foreground,
         cx: &mut Context<Self>,
     ) -> u64 {
+        if foreground == Foreground::Promote {
+            self.set_background(false, cx);
+        }
         let id = self.next_outgoing_id;
         self.next_outgoing_id += 1;
         self.outbox.push(Outgoing {
@@ -2161,6 +2204,7 @@ impl Thread {
                 next.attachments,
                 next.envelope,
                 next.submitted_at_ms,
+                Foreground::Keep,
                 cx,
             );
         }
@@ -2373,6 +2417,7 @@ impl Thread {
                 next.attachments,
                 next.envelope,
                 next.submitted_at_ms,
+                Foreground::Keep,
                 cx,
             );
         }
@@ -2423,6 +2468,7 @@ impl Thread {
             outgoing.attachments,
             outgoing.envelope,
             outgoing.submitted_at_ms,
+            Foreground::Keep,
             cx,
         );
     }
@@ -3411,6 +3457,7 @@ impl Thread {
                         next.attachments,
                         next.envelope,
                         next.submitted_at_ms,
+                        Foreground::Keep,
                         cx,
                     );
                 }
@@ -5070,6 +5117,20 @@ mod tests {
                 t.set_background(true, cx);
                 t.send("take over".into(), Vec::new(), cx);
                 assert!(!t.background);
+
+                // A failed send (e.g. missing attachment file while idle) does NOT promote.
+                t.status = ThreadStatus::Idle;
+                t.set_background(true, cx);
+                t.send(
+                    "with missing file".into(),
+                    vec![crate::attachments::Attachment {
+                        path: PathBuf::from("/nonexistent-hal-test-attachment.png"),
+                        media_type: "image/png".into(),
+                        name: "missing.png".into(),
+                    }],
+                    cx,
+                );
+                assert!(t.background, "failed send must not promote a background thread");
             });
         });
     }

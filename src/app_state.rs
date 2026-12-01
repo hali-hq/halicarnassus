@@ -860,12 +860,7 @@ impl AppState {
             .find(|t| {
                 let t = t.read(cx);
                 // Not one a plugin set up for its own use or a background thread.
-                t.item_count() == 0
-                    && t.plugin_source.is_none()
-                    && t.parent.is_none()
-                    && !t.background()
-                    && t.cwd == path
-                    && !skip.contains(&t.id)
+                is_disposable_empty(t) && t.cwd == path && !skip.contains(&t.id)
             })
             .cloned()
         {
@@ -1207,7 +1202,7 @@ impl AppState {
         let thread = self.thread(id, cx).ok_or_else(|| format!("No thread {id}."))?;
         let entry = {
             let t = thread.read(cx);
-            if t.item_count() == 0 && t.plugin_source.is_none() {
+            if is_disposable_empty(t) {
                 None
             } else {
                 let snapshot = t.snapshot()?;
@@ -1952,12 +1947,7 @@ impl AppState {
                     // Untouched threads aren't worth keeping, except plugin
                     // threads (they're how you get back to a plugin's source)
                     // and threads a plugin started and set up.
-                    if thread.item_count() == 0
-                        && thread.plugin_source.is_none()
-                        && thread.parent.is_none()
-                        && !thread.background()
-                        && !keep.contains(&thread.id)
-                    {
+                    if is_disposable_empty(thread) && !keep.contains(&thread.id) {
                         // Saved over a restart (see `save_now`): drop the file now.
                         orphan =
                             std::mem::take(&mut thread.persisted_empty).then(|| thread.id.clone());
@@ -2344,6 +2334,15 @@ fn worktree_project_candidates(path: &Path) -> Vec<PathBuf> {
     }
     candidates.push(main);
     candidates
+}
+
+/// An untouched empty foreground thread with no parent or plugin source: safe
+/// to reuse on ⌘N, drop without an archive entry, and skip when saving.
+fn is_disposable_empty(thread: &Thread) -> bool {
+    thread.item_count() == 0
+        && thread.plugin_source.is_none()
+        && thread.parent.is_none()
+        && !thread.background()
 }
 
 /// Make a thread's saved state a fork of it: a thread of its own, from now
@@ -3174,6 +3173,32 @@ mod tests {
             as_fork(&mut fork, "Worker", 123);
             assert!(!fork.background);
             assert!(!fork.finished_unseen);
+
+            // Archiving an empty background thread keeps an archive entry so it can be restored.
+            let empty_bg = state.update(cx, |s, cx| {
+                s.start_thread_with(
+                    tmp.clone(),
+                    None,
+                    NewThread {
+                        title: Some("Standby worker".into()),
+                        instructions: Some("Stay quiet".into()),
+                        background: true,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
+            let empty_bg_id = empty_bg.read(cx).id.clone();
+            state.update(cx, |s, cx| s.archive_thread(&empty_bg_id, cx)).unwrap();
+            assert!(
+                state.read(cx).archived.iter().any(|a| a.id == empty_bg_id),
+                "empty background thread must create an archive entry"
+            );
+            let restored = state.update(cx, |s, cx| s.unarchive_thread(&empty_bg_id, cx)).unwrap();
+            assert_eq!(restored.read(cx).id, empty_bg_id);
+            assert_eq!(restored.read(cx).title.as_deref(), Some("Standby worker"));
+            assert_eq!(restored.read(cx).instructions.as_deref(), Some("Stay quiet"));
+            assert!(restored.read(cx).background());
         });
 
         std::fs::remove_dir_all(&tmp).unwrap();

@@ -94,6 +94,7 @@ pub struct ThreadInfo {
     pub bg_agents: i32,
     pub bg_commands: i32,
     pub unseen: bool,
+    pub background: bool,
     /// Unix seconds.
     pub updated_at: i64,
     pub parent: Option<String>,
@@ -187,6 +188,7 @@ impl From<proto::ThreadSummary> for ThreadInfo {
             bg_agents: i32::try_from(t.bg_agents).unwrap_or(i32::MAX),
             bg_commands: i32::try_from(t.bg_commands).unwrap_or(i32::MAX),
             unseen: t.unseen,
+            background: t.background,
             updated_at: to_i64(t.updated_at),
             parent: t.parent,
             model: t.model,

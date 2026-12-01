@@ -459,6 +459,7 @@ fn plain_summary() -> ThreadSummary {
         bg_agents: 0,
         bg_commands: 0,
         unseen: false,
+        background: false,
         updated_at: 1,
         parent: None,
         model: None,
@@ -491,12 +492,14 @@ fn summaries_carry_pending_question_and_background_counts() {
         pending_question: true,
         bg_agents: 2,
         bg_commands: 1,
+        background: true,
         ..plain_summary()
     };
     let wire = round_trip(&summary);
     assert_eq!(wire["pending_question"], true);
     assert_eq!(wire["bg_agents"], 2);
     assert_eq!(wire["bg_commands"], 1);
+    assert_eq!(wire["background"], true);
     let back: ThreadSummary = serde_json::from_value(wire).unwrap();
     assert_eq!(back, summary);
 }

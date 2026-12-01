@@ -35,6 +35,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.NotificationsOff
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.SmartToy
@@ -481,6 +482,20 @@ fun ThreadStatusIcon(thread: ThreadInfo, modifier: Modifier = Modifier, size: Dp
             )
         }
     }
+}
+
+/**
+ * Quiet muted-bell indicator for threads running in background mode,
+ * matching desktop `plugins/sidebar` and `plugins/conversation`.
+ */
+@Composable
+fun BackgroundThreadIcon(modifier: Modifier = Modifier, size: Dp = 14.dp) {
+    Icon(
+        imageVector = Icons.Outlined.NotificationsOff,
+        contentDescription = stringResource(R.string.cd_background_thread),
+        tint = HalTheme.colors.textFaint,
+        modifier = modifier.size(size),
+    )
 }
 
 /**

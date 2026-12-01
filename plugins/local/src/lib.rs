@@ -958,7 +958,9 @@ impl Env for HostEnv<'_> {
             background: false,
         };
         let thread = host::start_thread_with(&sess.cwd, &seed, &options)?;
-        host::open(&Ref::thread(&thread).as_string(), Placement::Replace);
+        if !host::thread(&sess.thread).is_some_and(|t| t.background) {
+            host::open(&Ref::thread(&thread).as_string(), Placement::Replace);
+        }
         let to = self.hand_over_name();
         Ok(format!("Started a thread on {to} ({thread}) with the conversation and the reason."))
     }

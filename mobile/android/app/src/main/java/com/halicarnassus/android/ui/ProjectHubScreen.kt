@@ -779,7 +779,7 @@ private fun HubThreadRow(row: ThreadRow, draft: String?, selected: Boolean = fal
             .padding(start = (16 + row.depth * 18).dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(
                 thread.title ?: stringResource(R.string.untitled_thread),
                 style = MaterialTheme.typography.bodyLarge,
@@ -789,6 +789,9 @@ private fun HubThreadRow(row: ThreadRow, draft: String?, selected: Boolean = fal
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
+            if (thread.background) {
+                BackgroundThreadIcon(Modifier.padding(top = 3.dp), size = 14.dp)
+            }
             Text(
                 shortRelativeTime(thread.updatedAt),
                 style = MaterialTheme.typography.labelMedium,

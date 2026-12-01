@@ -424,12 +424,21 @@ fun ThreadScreen(
                         colors = halTopAppBarColors(),
                         title = {
                             Column {
-                                Text(
-                                    thread?.title ?: stringResource(R.string.untitled_thread),
-                                    style = MaterialTheme.typography.titleLarge,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        thread?.title ?: stringResource(R.string.untitled_thread),
+                                        style = MaterialTheme.typography.titleLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (thread?.background == true) {
+                                        BackgroundThreadIcon(size = 15.dp)
+                                    }
+                                }
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(5.dp),

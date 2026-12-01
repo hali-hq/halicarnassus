@@ -284,6 +284,63 @@ fn first_question(input: &str) -> Option<String> {
     first.get("question")?.as_str().map(str::to_owned)
 }
 
+/// What a reverse scan of a finished turn found, if the user is waiting on it.
+struct FinishedSummary {
+    end: Option<TurnEnd>,
+    reply: Option<String>,
+}
+
+/// Inspect the completed turn (newest-first `recent`, bounded by `MAX_ITEMS_BACK`)
+/// together with its recorded `turn_user_item` (and whether that initiator was
+/// human). Returns `None` when the user isn't waiting on this turn.
+fn summarize_finished_turn(
+    turn_user_item: Option<(u64, bool)>,
+    has_parent: bool,
+    recent: impl IntoIterator<Item = (u64, Item, bool)>,
+) -> Option<FinishedSummary> {
+    let mut saw_user = turn_user_item.is_some();
+    let mut any_human_user = turn_user_item.is_some_and(|(_, is_human)| is_human);
+    let turn_user_id = turn_user_item.map(|(id, _)| id);
+    let mut end = None;
+    let mut reply = None;
+    let mut saw_body = false;
+
+    for (id, item, is_human_sender) in recent {
+        match item {
+            Item::TurnEnd(turn) => {
+                if end.is_none() && !saw_body {
+                    end = Some(turn);
+                } else {
+                    // Reached the previous turn's boundary.
+                    break;
+                }
+            }
+            Item::Assistant((text, _)) => {
+                saw_body = true;
+                if reply.is_none() && !text.trim().is_empty() {
+                    reply = Some(text);
+                }
+            }
+            Item::User(_) => {
+                saw_body = true;
+                saw_user = true;
+                if is_human_sender {
+                    any_human_user = true;
+                }
+                if turn_user_id == Some(id) {
+                    break;
+                }
+            }
+            Item::Tool(_) | Item::Thinking(_) => saw_body = true,
+            _ => {}
+        }
+    }
+    if (saw_user && !any_human_user) || (!saw_user && has_parent) {
+        return None;
+    }
+    Some(FinishedSummary { end, reply })
+}
+
 /// A turn of `thread` ended: say so, if the user is waiting on it.
 fn finished(thread: &str) {
     host::withdraw_notification(&needs_input_key(thread));
@@ -294,31 +351,23 @@ fn finished(thread: &str) {
     if info.background {
         return;
     }
-    let mut end = None;
-    let mut reply = None;
-    let mut saw_user = false;
-    for key in host::thread_items(thread).iter().rev().take(MAX_ITEMS_BACK) {
-        match host::thread_item(thread, key.id) {
-            Some(Item::TurnEnd(turn)) if end.is_none() && reply.is_none() => end = Some(turn),
-            Some(Item::Assistant((text, _))) if reply.is_none() && !text.trim().is_empty() => {
-                reply = Some(text)
-            }
-            Some(Item::User(_)) => {
-                saw_user = true;
-                // Sent by a plugin or another thread, not typed by the user
-                // (one typed on their phone is theirs).
-                let other = host::item_sender(thread, key.id).is_some_and(|s| !s.is_user());
-                if other {
-                    return;
-                }
-                break;
-            }
-            _ => {}
-        }
-    }
-    if !saw_user && info.parent.is_some() {
+    let is_human = |id| host::item_sender(thread, id).is_none_or(|s| s.is_user());
+    let turn_user_item = host::thread_turns(thread)
+        .turns
+        .last()
+        .and_then(|t| t.user_item)
+        .map(|id| (id, is_human(id)));
+    let recent =
+        host::thread_items(thread).into_iter().rev().take(MAX_ITEMS_BACK).filter_map(|key| {
+            let item = host::thread_item(thread, key.id)?;
+            let human = matches!(item, Item::User(_)) && is_human(key.id);
+            Some((key.id, item, human))
+        });
+    let Some(FinishedSummary { end, reply }) =
+        summarize_finished_turn(turn_user_item, info.parent.is_some(), recent)
+    else {
         return;
-    }
+    };
     let title = thread_title(thread);
     let failed = end.as_ref().filter(|e| e.is_error);
     let (level, title, body) = match failed {
@@ -556,5 +605,58 @@ mod tests {
             r#"{"questions":[{"question":"Which one?","options":[]},{"question":"Second"}]}"#;
         assert_eq!(first_question(input).as_deref(), Some("Which one?"));
         assert_eq!(first_question("{}"), None);
+    }
+
+    #[test]
+    fn finished_turn_attribution_respects_turn_boundaries_peer_messages_and_long_turns() {
+        let user = |id, human| (id, Item::User(("hi".into(), Vec::new())), human);
+        let reply = |id, text: &str| (id, Item::Assistant((text.into(), false)), false);
+        let end = |id| {
+            (
+                id,
+                Item::TurnEnd(TurnEnd {
+                    subtype: "success".into(),
+                    cost: Some(0.),
+                    duration_ms: Some(0),
+                    output_tokens: None,
+                    is_error: false,
+                    message: None,
+                }),
+                false,
+            )
+        };
+
+        // Mid-turn peer message does not suppress a human-started turn.
+        let summary = summarize_finished_turn(
+            Some((1, true)),
+            false,
+            [end(4), reply(3, "Done"), user(2, false), user(1, true)],
+        )
+        .unwrap();
+        assert_eq!(summary.reply.as_deref(), Some("Done"));
+
+        // Human mid-turn steer notifies even when a peer started the turn.
+        let summary = summarize_finished_turn(
+            Some((1, false)),
+            true,
+            [end(4), reply(3, "Updated"), user(2, true), user(1, false)],
+        )
+        .unwrap();
+        assert_eq!(summary.reply.as_deref(), Some("Updated"));
+
+        // Long turn (> MAX_ITEMS_BACK): initiator isn't in `recent`, still notifies via `turn_user_item`.
+        let summary =
+            summarize_finished_turn(Some((1, true)), true, [end(500), reply(499, "All set")])
+                .unwrap();
+        assert_eq!(summary.reply.as_deref(), Some("All set"));
+
+        // Untracked peer turn with no trailing TurnEnd/Assistant must stop at
+        // Turn 1's TurnEnd rather than leaking Turn 1's human message & reply.
+        let leaked = summarize_finished_turn(
+            None,
+            false,
+            [user(4, false), end(3), reply(2, "Old reply"), user(1, true)],
+        );
+        assert!(leaked.is_none());
     }
 }

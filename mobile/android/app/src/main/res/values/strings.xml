@@ -151,6 +151,7 @@
     <string name="cd_waiting_answer">Waiting for your answer</string>
     <string name="cd_working">Working</string>
     <string name="cd_unseen">Finished</string>
+    <string name="cd_background_thread">Background thread</string>
     <plurals name="cd_bg_agents">
         <item quantity="one">%1$d background subagent</item>
         <item quantity="other">%1$d background subagents</item>

@@ -648,14 +648,23 @@ private fun NeedsInputRow(thread: ThreadInfo, project: ProjectInfo, onClick: () 
     ) {
         ThreadStatusIcon(thread, size = 16.dp)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text(
-                thread.title ?: stringResource(R.string.untitled_thread),
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = colors.text,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text(
+                    thread.title ?: stringResource(R.string.untitled_thread),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.text,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (thread.background) {
+                    BackgroundThreadIcon(size = 13.dp)
+                }
+            }
             Text(
                 "${project.name} · ${shortRelativeTime(thread.updatedAt)}",
                 style = MaterialTheme.typography.labelSmall,

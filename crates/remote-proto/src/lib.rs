@@ -848,6 +848,10 @@ pub struct ThreadSummary {
     pub bg_commands: u32,
     /// Finished since the user last looked at it (on any device).
     pub unseen: bool,
+    /// Running in background mode: finished/error alerts and unseen badges are
+    /// muted. False from an older Mac.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
     /// Unix seconds.
     pub updated_at: u64,
     /// The thread that started it or that it's a fork of: the app nests it

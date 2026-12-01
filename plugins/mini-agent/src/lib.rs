@@ -744,7 +744,16 @@ impl MiniAgent {
                         host::set_effort(&thread, effort.as_deref());
                     }
                 }
-                host::send(&thread, message, &[]);
+                if escalated {
+                    host::send_with(
+                        &thread,
+                        message,
+                        &[],
+                        &SendOptions { as_plugin: true, ..Default::default() },
+                    );
+                } else {
+                    host::send(&thread, message, &[]);
+                }
                 thread
             }
             None => {

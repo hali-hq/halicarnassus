@@ -774,6 +774,9 @@ impl Host for HostState {
         self.effects.push(Effect::RenameThread(thread, title));
     }
     fn set_thread_background(&mut self, thread: String, background: bool) {
+        if self.drive_threads("change whether threads run in the background").is_err() {
+            return;
+        }
         self.effects.push(Effect::SetThreadBackground(thread, background));
     }
     fn set_effort(&mut self, thread: String, effort: Option<String>) {

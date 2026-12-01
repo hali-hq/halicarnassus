@@ -643,14 +643,7 @@ pub fn init(cx: &mut App) {
     .detach();
     let state = app_state::get(cx);
     cx.subscribe(&state, |_, event: &AppEvent, cx| {
-        let wanted = matches!(
-            event,
-            AppEvent::TurnFinished(_)
-                | AppEvent::TurnStarted(_)
-                | AppEvent::ThreadDeleted(_)
-                | AppEvent::ThreadInput(_)
-        );
-        if !wanted || cx.global::<Remote>().conns.is_empty() {
+        if !wants_notify_event(event) || cx.global::<Remote>().conns.is_empty() {
             return;
         }
         let event = event.clone();
@@ -2443,6 +2436,18 @@ fn broadcast_withdraw(thread_id: &str, cx: &App) {
     }
 }
 
+/// Which [`AppEvent`]s may post or withdraw a phone notification.
+fn wants_notify_event(event: &AppEvent) -> bool {
+    matches!(
+        event,
+        AppEvent::TurnFinished(_)
+            | AppEvent::TurnStarted(_)
+            | AppEvent::ThreadDeleted(_)
+            | AppEvent::ThreadInput(_)
+            | AppEvent::StatusChanged { entered_background: true, needs_input: false, .. }
+    )
+}
+
 /// A turn ended, a prompt appeared/settled, a new turn started, or a thread
 /// went away: notify or withdraw on every connected phone.
 fn notify(event: &AppEvent, cx: &mut App) {
@@ -3887,6 +3892,69 @@ mod tests {
         };
         assert_eq!(take_msg(rx), expected);
         assert_eq!(take_msg(notif_rx), expected);
+    }
+
+    #[test]
+    fn entering_background_withdraws_phone_notification_unless_needs_input() {
+        use gpui::AppContext as _;
+        let (app, rx) = app_with(server::Via::Tailnet);
+        let (notif_out, notif_rx, _) = Outbox::detached();
+        app.update(|cx| {
+            let state = cx.new(|cx| crate::app_state::AppState::new(None, Default::default(), cx));
+            cx.set_global(crate::app_state::AppStateHandle(state));
+            let notif = Conn {
+                via: server::Via::Lan,
+                device: "d2".into(),
+                mode: Mode::Notifications,
+                out: notif_out,
+                open: HashMap::new(),
+                granted: rich::Granted::default(),
+            };
+            cx.global_mut::<Remote>().conns.insert(2, notif);
+
+            let events = [
+                // Transition into background while idle and not waiting for input: withdraws on both.
+                AppEvent::StatusChanged {
+                    thread: "t-bg".into(),
+                    status: crate::thread::ThreadStatus::Idle,
+                    needs_input: false,
+                    entered_background: true,
+                },
+                // Transition into background while waiting for input: keeps the needs-input alert.
+                AppEvent::StatusChanged {
+                    thread: "t-wait".into(),
+                    status: crate::thread::ThreadStatus::Idle,
+                    needs_input: true,
+                    entered_background: true,
+                },
+                // Ordinary status change (not entering background): filtered out by subscription.
+                AppEvent::StatusChanged {
+                    thread: "t-other".into(),
+                    status: crate::thread::ThreadStatus::Idle,
+                    needs_input: false,
+                    entered_background: false,
+                },
+            ];
+            assert!(wants_notify_event(&events[0]));
+            assert!(!wants_notify_event(&events[1]));
+            assert!(!wants_notify_event(&events[2]));
+            for event in &events {
+                if wants_notify_event(event) {
+                    notify(event, cx);
+                }
+            }
+            // Direct call to `notify` with `needs_input: true` also keeps the alert.
+            notify(&events[1], cx);
+        });
+        let expected = ServerMessage::Event(proto::Event::WithdrawNotify { thread: "t-bg".into() });
+        let take_msg = |rx: &std::sync::mpsc::Receiver<server::Out>| match rx.try_recv().unwrap() {
+            server::Out::Message(text, _) => serde_json::from_str::<ServerMessage>(&text).unwrap(),
+            _ => panic!("expected server::Out::Message"),
+        };
+        assert_eq!(take_msg(&rx), expected);
+        assert_eq!(take_msg(&notif_rx), expected);
+        assert!(rx.try_recv().is_err(), "no withdraw for needs_input or non-entering transitions");
+        assert!(notif_rx.try_recv().is_err());
     }
 
     #[test]

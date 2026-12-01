@@ -232,6 +232,7 @@ fn summary(
         bg_agents: t.background_agent_count(),
         bg_commands: t.background_command_count(),
         unseen: t.finished_unseen(),
+        background: t.background(),
         updated_at: t.updated_at,
         parent: match &t.parent {
             Some(ThreadParent::Thread(id)) => Some(id.clone()),
@@ -432,6 +433,7 @@ pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
         bg_agents: 0,
         bg_commands: 0,
         unseen: false,
+        background: false,
         updated_at: entry.updated_at,
         parent: None,
         model: None,
@@ -941,10 +943,11 @@ pub fn questions(input: &Value) -> Vec<proto::Question> {
         .collect()
 }
 
-/// Whether the latest user message in `thread` was sent from a paired phone.
+/// Whether the latest human user message in the current/latest turn was sent
+/// from a paired phone.
 pub fn last_turn_from_phone(thread: &Thread) -> bool {
     let Ok(items) = thread.history() else { return false };
-    last_user_from_phone(items)
+    last_user_from_phone(latest_turn_items(thread, items))
 }
 
 fn last_user_from_phone(items: &[Item]) -> bool {
@@ -952,12 +955,48 @@ fn last_user_from_phone(items: &[Item]) -> bool {
         .iter()
         .rev()
         .find_map(|item| match &item.kind {
-            ItemKind::User { sender, .. } => {
+            ItemKind::User { sender, .. } if sender.as_ref().is_none_or(Sender::is_user) => {
                 Some(matches!(sender, Some(crate::thread::Sender::Mobile { .. })))
             }
             _ => None,
         })
         .unwrap_or(false)
+}
+
+/// Items belonging to the current or most recently completed turn: from the
+/// latest turn record's `user_item` when available, else after the previous
+/// `TurnEnd`.
+fn latest_turn_items<'a>(thread: &Thread, items: &'a [Item]) -> &'a [Item] {
+    if let Some(user_item) = thread.turns.last().and_then(|t| t.user_item)
+        && let Some(start) = items.iter().rposition(|i| i.id == user_item)
+    {
+        return &items[start..];
+    }
+    let before_trailing_end =
+        match items.iter().rposition(|i| !matches!(i.kind, ItemKind::TurnEnd { .. })) {
+            Some(ix) => ix + 1,
+            None => 0,
+        };
+    let start = items[..before_trailing_end]
+        .iter()
+        .rposition(|i| matches!(i.kind, ItemKind::TurnEnd { .. }))
+        .map_or(0, |ix| ix + 1);
+    &items[start..]
+}
+
+/// Whether the user is waiting on `turn` (at least one human-typed user
+/// message in the turn, or no user messages at all in a parentless thread).
+fn turn_for_user(turn: &[Item], has_parent: bool) -> bool {
+    let mut saw_user = false;
+    for item in turn {
+        if let ItemKind::User { sender, .. } = &item.kind {
+            saw_user = true;
+            if sender.as_ref().is_none_or(Sender::is_user) {
+                return true;
+            }
+        }
+    }
+    !saw_user && !has_parent
 }
 
 /// What to tell a phone about a thread's turn that just ended, or `None`
@@ -978,20 +1017,10 @@ pub fn turn_finished(thread: &Thread, project: &str) -> Option<proto::Notificati
         return None;
     }
     let items = thread.history().ok()?;
-    let turn = match items.iter().rposition(|i| matches!(i.kind, ItemKind::User { .. })) {
-        Some(start) => {
-            // Sent by a plugin, another thread or external session, not typed
-            // by the user (one typed on their phone is theirs).
-            if let ItemKind::User { sender: Some(sender), .. } = &items[start].kind
-                && !sender.is_user()
-            {
-                return None;
-            }
-            &items[start..]
-        }
-        None if thread.parent.is_some() => return None,
-        None => items,
-    };
+    let turn = latest_turn_items(thread, items);
+    if !turn_for_user(turn, thread.parent.is_some()) {
+        return None;
+    }
     let failed = turn.iter().rev().find_map(|i| match &i.kind {
         ItemKind::TurnEnd { result, .. } if turn_outcome(result.is_error, &result.subtype).0 => {
             Some(result.result.clone().unwrap_or_else(|| result.subtype.clone()))
@@ -1745,5 +1774,83 @@ mod tests {
         ];
         thread = Thread::from_snapshot(snap);
         assert!(turn_finished(&thread, "repo").is_some());
+
+        // A mid-turn peer message (`Sender::Thread`) does not cancel completion
+        // alerts for a turn the user started from their phone (nor hide phone provenance).
+        let mut snap = serde_json::from_slice::<crate::store::ThreadSnapshot>(
+            &crate::store::encode_thread(&thread.snapshot().unwrap()).unwrap(),
+        )
+        .unwrap();
+        snap.turns = vec![crate::tokens::TurnRecord {
+            id: "turn-1".into(),
+            user_item: Some(1),
+            ..Default::default()
+        }];
+        snap.items = vec![
+            user_item(1, Some(Sender::Mobile { device: "d1".into(), name: "Phone".into() })),
+            user_item(2, Some(Sender::Thread { id: "peer".into(), title: None })),
+            reply_item(3),
+        ];
+        thread = Thread::from_snapshot(snap);
+        assert!(last_turn_from_phone(&thread));
+        assert!(turn_finished(&thread, "repo").is_some());
+
+        // A user steering mid-turn on an agent-started turn makes the user eligible
+        // for that turn's completion notification.
+        let mut snap = serde_json::from_slice::<crate::store::ThreadSnapshot>(
+            &crate::store::encode_thread(&thread.snapshot().unwrap()).unwrap(),
+        )
+        .unwrap();
+        snap.turns = vec![crate::tokens::TurnRecord {
+            id: "turn-2".into(),
+            user_item: Some(1),
+            ..Default::default()
+        }];
+        snap.items = vec![
+            user_item(1, Some(Sender::Thread { id: "coord".into(), title: None })),
+            user_item(2, None),
+            reply_item(3),
+        ];
+        thread = Thread::from_snapshot(snap);
+        assert!(turn_finished(&thread, "repo").is_some());
+
+        // `last_turn_from_phone` stays within the latest turn: a phone Turn 1
+        // followed by an agent-initiated Turn 2 must not report phone provenance
+        // (with or without TurnRecords).
+        let turn_end_item = |id| {
+            mk_item(
+                id,
+                ItemKind::TurnEnd {
+                    result: crate::agent::TurnResult {
+                        subtype: "success".into(),
+                        ..Default::default()
+                    },
+                    turn_cost: None,
+                },
+            )
+        };
+        let mut snap = serde_json::from_slice::<crate::store::ThreadSnapshot>(
+            &crate::store::encode_thread(&thread.snapshot().unwrap()).unwrap(),
+        )
+        .unwrap();
+        snap.turns = Vec::new();
+        snap.items = vec![
+            user_item(1, Some(Sender::Mobile { device: "d1".into(), name: "Phone".into() })),
+            turn_end_item(2),
+            user_item(3, Some(Sender::Thread { id: "peer".into(), title: None })),
+        ];
+        let without_turns = Thread::from_snapshot(snap);
+        assert!(!last_turn_from_phone(&without_turns));
+
+        let mut snap = serde_json::from_slice::<crate::store::ThreadSnapshot>(
+            &crate::store::encode_thread(&without_turns.snapshot().unwrap()).unwrap(),
+        )
+        .unwrap();
+        snap.turns = vec![
+            crate::tokens::TurnRecord { id: "t1".into(), user_item: Some(1), ..Default::default() },
+            crate::tokens::TurnRecord { id: "t2".into(), user_item: Some(3), ..Default::default() },
+        ];
+        let with_turns = Thread::from_snapshot(snap);
+        assert!(!last_turn_from_phone(&with_turns));
     }
 }
