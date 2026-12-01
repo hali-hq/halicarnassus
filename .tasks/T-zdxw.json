@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-fv8y"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796094889,
+      "by": "Paulius Imbrasas",
+      "text": "Acceptance criteria from the design review (2026-11-30):\n- Offline sends follow the core's actual contract: held for nine minutes, cancellable only before the first transmission; one that expires after being transmitted is \"unconfirmed\", not failed (mobile/core/src/session.rs:84,952-972).\n- Uploads aren't held, and upload handles can disappear on a route change (src/remote/mod.rs:977-992,3050). An image sent while offline keeps bounded bytes in RAM, uploads on reconnect, and recovers without sending a message twice. Test a disconnect between upload and send, and between send and ack.\n- Notification audience: the server suppresses alerts before it iterates connections (src/remote/mod.rs:2402,2452-2463), so the desktop can't recover a suppressed one. Negotiate the desktop's audience on the server before the phone's filtering, then apply the desktop's own focus suppression.\n- Enforce non-persistence for what this stage adds (composer drafts and attachments: plugins/composer/src/lib.rs:269,684).",
+      "thread": "Desktop remote session support"
+    }
+  ],
   "created": 1796094803,
   "description": "Stage 4 of T-km5m (docs/design/desktop-remote-client.md, \"Composer and actions\", \"Pins, unseen and notifications\"). New-thread drafts bound on first send, uploads, held sends with clear states while offline, permission and question answers bound to item ids, server-scoped models and modes, lazy item details, server-owned unseen, and one notification producer with keyed withdrawals and no replays on reconnect.",
   "id": "T-zdxw",
@@ -13,5 +20,5 @@
   "size": "l",
   "status": "todo",
   "title": "Remote client 4/5: acting on remote threads, details, unseen and notifications",
-  "updated": 1796094808
+  "updated": 1796094889
 }

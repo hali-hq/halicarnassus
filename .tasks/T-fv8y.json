@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-3q0j"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796094886,
+      "by": "Paulius Imbrasas",
+      "text": "Acceptance criteria from the design review (2026-11-30):\n- Change layout repair explicitly (plugins/layouts/src/tiling/open.rs:140-177). It uses threads() as proof a thread exists, so it would replace remote panes even with threads() kept local. Use the new existence lookup for visible panes and hidden tabs alike; keep pending-sync and offline panes; repair only on a confirmed removal.\n- Specify what the legacy thread-info.cwd holds for a remote id, and how a plugin gets the display path separately.\n- Tests: a previously compiled plugin; an empty remote project (needs a project record independent of thread rows, crates/remote-proto/src/lib.rs:758); a cold restore before the first sync.\n- Enforce cache eviction and non-persistence here, for the content this stage first exposes (stage 5 only verifies them).",
+      "thread": "Desktop remote session support"
+    }
+  ],
   "created": 1796094801,
   "description": "Stage 3 of T-km5m (docs/design/desktop-remote-client.md, \"Identity and routing\", \"The local-I/O boundary\", \"The WIT\", \"Transcripts\"). Qualified remote ids, routing at the host-read and effect-dispatch seams, active-pane targeting apart from the last local thread, never falling back to local. The boundary keeps every remote path off this Mac's disk (files, changes, git-history, terminal, viewer, conversation images and links, composer context, layouts, watchers, icons), with a test using colliding local and remote paths. Additive WIT: remote-servers, remote-threads, existence lookup, capabilities; threads() and projects() stay local. The sidebar section per server and read-only remote transcripts, with reference-counted subscriptions and a bounded cache.",
   "id": "T-fv8y",
@@ -13,5 +20,5 @@
   "size": "l",
   "status": "todo",
   "title": "Remote client 3/5: qualified routing, local-I/O boundary, read-only sidebar and transcripts",
-  "updated": 1796094807
+  "updated": 1796094886
 }

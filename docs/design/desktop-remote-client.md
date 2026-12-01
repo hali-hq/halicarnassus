@@ -223,6 +223,26 @@ Each stage is one task, lands on `main` once reviewed, and gets a fresh worker:
    servers with colliding ids and paths; multi-pane reconnect; revoked credentials; cold
    restore; pending permissions; no remote content persisted; draw and heap measurements.
 
+## Acceptance notes from the second review pass
+
+Each stage's task carries these in a comment, with file references:
+
+- **Stage 1:** old clients keep today's seen behaviour (an old phone's `OpenThread` still marks
+  seen); only a negotiating client gets subscribe-without-seen and an explicit mark-seen. A
+  new client on an old server opens a thread only on a focused visit. Rich fields and detail
+  requests are gated per connection, live deltas included. Test an old phone and a new client
+  connected at once, with a reconnect, for side effects and payload size.
+- **Stage 3:** layout repair uses the existence lookup, not `threads()`, for visible panes and
+  hidden tabs, and repairs only on a confirmed removal. Say what `thread-info.cwd` holds for a
+  remote id and where the display path comes from. Test a previously compiled plugin, an empty
+  remote project and a cold restore before the first sync.
+- **Stage 4:** held sends follow the core's contract (nine minutes, cancellable only before
+  the first transmission; after that, unconfirmed). Offline images keep bounded bytes in RAM
+  and upload on reconnect without sending a message twice. The server picks the desktop's
+  notification audience before the phone's filtering.
+- **Every stage** enforces eviction and non-persistence for the content it first exposes;
+  stage 5 verifies them.
+
 ## Testing (every stage)
 
 - Unit tests for what the stage adds; protocol fixtures both ways from stage 1.
