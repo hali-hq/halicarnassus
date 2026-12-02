@@ -20,6 +20,14 @@ piece of guidance they all read. Claude's skills and memory don't reach the othe
   provider-specific renderer for something a shared view already shows. When you add or fix
   provider support, compare it end to end with the Claude path, and look for Claude-only text
   or commands left in shared UI.
+- **Keep the WIT small and domain-agnostic.** Before adding anything to the WIT
+  (`plugins/sdk/wit/halicarnassus.wit`), ask whether it is truly fundamental to Halicarnassus
+  or can be a plugin instead. Only host primitives that plugins genuinely cannot build
+  themselves (OS/window/process/file/watcher/network access, thread lifecycle, cross-plugin
+  plumbing) belong in the WIT. Domain tools and shared services (git, GitHub, tasks, usage,
+  providers) belong in plugins, sharing data with other plugins over versioned channels
+  (`sdk::channels`) and `call_plugin` — zero WIT churn, hot-swappable, and never locking
+  tool-specific semantics into the host contract.
 - **Reviews without a Skill tool.** `rust-lint` (`lint.py`) is not the review, and reading the
   skill yourself isn't either. Start a reviewer thread (`hal thread new --background`, unless
   the user asks otherwise) whose brief is `.claude/skills/rust-review/SKILL.md` over your

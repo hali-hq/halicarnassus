@@ -1,7 +1,7 @@
 {
   "comments": [],
   "created": 1796246813,
-  "description": "Follow-up from T-llm6 profiling of Wasm plugin git subprocesses on the Halicarnassus checkout:\n\n- `plugins/changes` (`SCAN` shell script): ~279 ms median, 10+ subprocesses per 1.2 s edit settle (including running `git worktree list --porcelain` twice)\n- `plugins/files` (`CHANGES` shell script): ~195 ms median, 7–8 subprocesses on feature-branch file/git changes\n- `plugins/composer` (`worktree list`, ~43 ms, rare menu click) and `plugins/git-history` (`git log`, ~34 ms, on-demand + complex `--topo-order`/`--grep`/diffs) do not justify a WIT API.\n\nDecided in T-llm6 to keep git CLI for Wasm plugins for now and revisit typed async cached host git queries (or smaller non-WIT wins like deduplicating `git worktree list` in `changes::SCAN`) separately, since a WIT host git API is a contract change requiring a design doc and optional design-challenger review.",
+  "description": "Replace duplicate plugin git subprocesses (`hal.composer`, `hal.files`, `hal.changes`) with a headless built-in `hal.git` service plugin publishing worktree lists and checkout change scans over `sdk::channels` — zero WIT changes.\n\nSee `docs/design/plugin-git-queries.md` for full design:\n- Worker-based `.git` reader for zero-subprocess worktree lists (~1–2 ms, no Xcode CLT needed)\n- Coalesced fast CLI scanner shared between `hal.files` and `hal.changes`\n- Chunked, LRU-bounded channel publishing (`hal.git.worktrees/v1`, `hal.git.changes/v1`)\n- `hal.composer` and `hal.files` drop `\"process\"` capability completely; `hal.changes` keeps `\"process\"` only for single-file diffs.",
   "id": "T-xi2b",
   "labels": [
     "performance",
@@ -10,6 +10,6 @@
   "priority": 4,
   "size": "l",
   "status": "backlog",
-  "title": "Evaluate typed async host git queries for Changes and Files plugins",
-  "updated": 1796246813
+  "title": "Shared hal.git built-in plugin over channels for Composer, Files, and Changes",
+  "updated": 1796254917
 }
