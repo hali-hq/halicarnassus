@@ -212,43 +212,45 @@ class PaneStateTest {
     }
 
     @Test
-    fun pullingRightPastTheOpenDrawerCountsAsOverswipe() {
+    fun pullingRightPastTheOpenDrawerFollowsTheFinger() {
         val s = state(drawerOpen = true)
         s.beginDrag()
-        assertEquals(0f, s.dragBy(50f), 0.01f)
-        assertFalse(s.overswiped(velocity = 0f, thresholdPx = 72f, flingPx = 400f))
-        assertTrue(s.overswiped(velocity = 500f, thresholdPx = 72f, flingPx = 400f))
-        s.dragBy(30f)
-        assertTrue(s.overswiped(velocity = 0f, thresholdPx = 72f, flingPx = 400f))
+        s.dragBy(50f, overswipeMax = 300f)
+        assertEquals(50f, s.overswipe, 0.01f)
+        s.dragBy(400f, overswipeMax = 300f)
+        assertEquals(300f, s.overswipe, 0.01f)
         assertEquals(360f, s.drawerOffset, 0.01f)
+        // Back left: the pull gives way first, then the drawer closes.
+        s.dragBy(-350f, overswipeMax = 300f)
+        assertEquals(0f, s.overswipe, 0.01f)
+        assertEquals(310f, s.drawerOffset, 0.01f)
+        s.settle(0f, 400f)
+        assertEquals(0f, s.overswipe, 0.01f)
     }
 
     @Test
-    fun overswipeCountsWhenTheDrawerFillsTheScreen() {
+    fun pullingWorksWhenTheDrawerFillsTheScreen() {
         val s = PaneState(true, false, CoroutineScope(SupervisorJob() + Dispatchers.Unconfined))
         s.setGeometry(360f, 360f, sideBySide = false, canOpenPanels = false, hasContent = false)
         s.beginDrag()
-        assertEquals(0f, s.dragBy(100f), 0.01f)
-        assertTrue(s.overswiped(velocity = 0f, thresholdPx = 72f, flingPx = 400f))
+        s.dragBy(100f, overswipeMax = 300f)
+        assertEquals(100f, s.overswipe, 0.01f)
     }
 
     @Test
-    fun noOverswipeWhenTheDragOpensTheDrawer() {
+    fun noPullWhenTheDragOpensTheDrawer() {
         val s = state(drawerOpen = false)
         s.beginDrag()
-        s.dragBy(300f)
-        assertFalse(s.overswiped(velocity = 1000f, thresholdPx = 72f, flingPx = 400f))
-        // Started closed: pulling past the edge still doesn't count.
-        s.dragBy(200f)
-        assertFalse(s.overswiped(velocity = 1000f, thresholdPx = 72f, flingPx = 400f))
+        s.dragBy(500f, overswipeMax = 300f)
+        assertEquals(360f, s.drawerOffset, 0.01f)
+        assertEquals(0f, s.overswipe, 0.01f)
     }
 
     @Test
-    fun closingTheDrawerIsNotAnOverswipe() {
+    fun noPullWithoutASheetLeftOfTheDrawer() {
         val s = state(drawerOpen = true)
         s.beginDrag()
-        s.dragBy(-100f)
-        s.dragBy(40f)
-        assertFalse(s.overswiped(velocity = 1000f, thresholdPx = 72f, flingPx = 400f))
+        s.dragBy(100f)
+        assertEquals(0f, s.overswipe, 0.01f)
     }
 }

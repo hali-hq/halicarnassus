@@ -94,6 +94,27 @@ final class HalUITests: XCTestCase {
         back.tap()
         XCTAssertTrue(waitUntil { !back.exists && title.isHittable }, "Back didn't show the hub")
 
+        // A swipe right on the hub pulls the drawer out under the finger: let
+        // go early, it slides back; pulled past halfway, it opens. Started on
+        // a thread's row, it doesn't open the thread.
+        let window = app.windows.firstMatch
+        let switcher = app.buttons["drawer.switcher"]
+        func pull(to x: CGFloat) {
+            window.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.6)).press(
+                forDuration: 0.05,
+                thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: x, dy: 0.6)),
+                withVelocity: .slow, thenHoldForDuration: 0.3)
+        }
+        XCTAssertFalse(switcher.isHittable, "the shut drawer can be reached")
+        pull(to: 0.25)
+        XCTAssertTrue(waitUntil { !switcher.isHittable }, "a short pull opened the drawer")
+        XCTAssertTrue(waitUntil { title.isHittable }, "a short pull left the hub covered")
+        XCTAssertFalse(back.exists, "the pull opened the thread it started on")
+        pull(to: 0.9)
+        XCTAssertTrue(switcher.waitForExistence(timeout: 5) && waitUntil { switcher.isHittable }, "pulling didn't open the drawer")
+        window.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
+        XCTAssertTrue(waitUntil { title.isHittable && !switcher.isHittable }, "the scrim didn't close the drawer")
+
         // Started again: the same hub, its fold kept, both Macs connected.
         app.terminate()
         app.launchArguments = []

@@ -1,7 +1,15 @@
 package com.halicarnassus.android.ui
 
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.layout.offset
+import androidx.compose.runtime.Stable
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
@@ -266,6 +274,7 @@ private fun PairedNav(
     var foregroundCode by rememberSaveable { mutableStateOf<String?>(null) }
     val foreground = remember(foregroundCode) { decodeForeground(foregroundCode) }
     var showProjects by rememberSaveable { mutableStateOf(lastProject == null) }
+    val projectsReveal = remember(scope) { ProjectsReveal(scope) { showProjects = it } }
     // Whether the open new-thread draft has nothing in it (`null`: not known yet).
     // Whether the open new thread holds what its saved draft can't (photos, a
     // start under way), so it stays open beside the hub (`null`: not known yet).
@@ -552,6 +561,7 @@ private fun PairedNav(
                                         draftStore = draftStore,
                                         tabPrefs = tabPrefs,
                                         onOpenProjects = { showProjects = true },
+                                        projectsPull = projectsReveal,
                                         onOpenThread = showThread,
                                         onOpenForeground = openForeground,
                                         onDiscardDraft = discardDraft,
@@ -563,7 +573,7 @@ private fun PairedNav(
                                 }
                             }
                         }
-                        ProjectsOverlay(visible = showProjects, onDismiss = { showProjects = false }) {
+                        ProjectsOverlay(visible = showProjects, reveal = projectsReveal, onDismiss = { showProjects = false }) {
                             MachinesDrawer(
                                 machines = machines,
                                 active = active,
@@ -637,6 +647,7 @@ private fun HomePane(
     draftStore: DraftStore,
     tabPrefs: ProjectTabPrefs,
     onOpenProjects: () -> Unit,
+    projectsPull: PastDrawer,
     onOpenThread: (OpenThread, String?) -> Unit,
     onOpenForeground: (OpenForeground) -> Unit,
     onDiscardDraft: (String) -> Unit,
@@ -680,7 +691,7 @@ private fun HomePane(
         canOpenPanels = threadPanels?.panels?.isNotEmpty() == true,
         hasContent = hasContent,
         fullWidthDrawer = true,
-        onSwipePastDrawer = onOpenProjects,
+        pastDrawer = projectsPull,
         showContentLabel = stringResource(
             if (foreground is OpenForeground.NewThread) R.string.action_back_to_draft else R.string.action_back_to_thread,
         ),
@@ -822,11 +833,17 @@ private fun rememberThreadPanels(machine: Machine, threadId: String, onProject: 
  * scrim, Back or a swipe left closes it.
  */
 @Composable
-private fun ProjectsOverlay(visible: Boolean, onDismiss: () -> Unit, content: @Composable () -> Unit) {
+private fun ProjectsOverlay(
+    visible: Boolean,
+    reveal: ProjectsReveal,
+    onDismiss: () -> Unit,
+    content: @Composable () -> Unit,
+) {
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    LaunchedEffect(visible) {
-        if (visible) {
+    val shown by remember(reveal) { derivedStateOf { reveal.offset > 0f } }
+    LaunchedEffect(shown) {
+        if (shown) {
             focusManager.clearFocus()
             keyboard?.hide()
         }
@@ -836,15 +853,18 @@ private fun ProjectsOverlay(visible: Boolean, onDismiss: () -> Unit, content: @C
     val drawerTitle = stringResource(R.string.projects_drawer_title)
     val density = LocalDensity.current
     val onDismissNow by rememberUpdatedState(onDismiss)
-    var dragged by remember { mutableFloatStateOf(0f) }
-    val dragState = rememberDraggableState { dragged += it }
+    val dragState = rememberDraggableState { reveal.pull(reveal.offset + it) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val width = min((maxWidth - OVERLAY_PEEK).coerceAtLeast(0.dp), MAX_OVERLAY)
-        AnimatedVisibility(visible, enter = fadeIn(tween(220)), exit = fadeOut(tween(200))) {
+        val widthPx = with(density) { width.toPx() }
+        reveal.flingPx = with(density) { OVERLAY_FLING.toPx() }
+        SideEffect { reveal.layout(widthPx, visible) }
+        LaunchedEffect(visible) { reveal.animateTo(visible) }
+        if (shown) {
             Box(
                 Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = OVERLAY_SCRIM))
+                    .drawBehind { drawRect(Color.Black.copy(alpha = OVERLAY_SCRIM * reveal.fraction)) }
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -860,27 +880,85 @@ private fun ProjectsOverlay(visible: Boolean, onDismiss: () -> Unit, content: @C
                     },
             )
         }
-        AnimatedVisibility(
-            visible,
-            enter = slideInHorizontally(slideSpec(PUSH_MS)) { -it },
-            exit = slideOutHorizontally(slideSpec(POP_MS)) { -it },
-        ) {
-            Box(
-                Modifier
-                    .width(width)
-                    .fillMaxHeight()
-                    .shadow(16.dp)
-                    .semantics { paneTitle = drawerTitle }
-                    .draggable(
-                        state = dragState,
-                        orientation = Orientation.Horizontal,
-                        onDragStarted = { dragged = 0f },
-                        onDragStopped = { velocity ->
-                            val far = with(density) { -dragged > 72.dp.toPx() || velocity < -400.dp.toPx() }
-                            if (far) onDismissNow()
-                        },
-                    ),
-            ) { content() }
+        // Composed while shut too, so a pull only moves it: building it as the
+        // finger starts would stall the first frames.
+        Box(
+            Modifier
+                .offset { IntOffset((reveal.offset - reveal.width).roundToInt(), 0) }
+                .then(if (shown) Modifier else Hidden)
+                .drawWithContent { if (reveal.offset > 0f) drawContent() }
+                .width(width)
+                .fillMaxHeight()
+                .shadow(16.dp)
+                .semantics { paneTitle = drawerTitle }
+                .draggable(
+                    state = dragState,
+                    orientation = Orientation.Horizontal,
+                    onDragStopped = { velocity -> reveal.release(velocity) },
+                ),
+        ) { content() }
+    }
+}
+
+/**
+ * Where the Projects drawer sits: [offset] px out of [width], following the
+ * finger while it's pulled (from the Project Hub, or pushed back on the
+ * drawer itself) and springing to open or shut when let go.
+ */
+@Stable
+private class ProjectsReveal(
+    private val scope: CoroutineScope,
+    /** A let-go pull decided the drawer's state. */
+    private val onSettle: (open: Boolean) -> Unit,
+) : PastDrawer {
+    override var width by mutableFloatStateOf(0f)
+        private set
+    var offset by mutableFloatStateOf(0f)
+        private set
+    override var pulling = false
+        private set
+    var flingPx = 0f
+    private var anim: Job? = null
+    private var goal = 0f
+
+    /** How far out: 0 shut, 1 open. */
+    val fraction: Float get() = if (width > 0f) (offset / width).coerceIn(0f, 1f) else 0f
+
+    fun layout(widthPx: Float, open: Boolean) {
+        if (widthPx == width) return
+        width = widthPx
+        if (!pulling && anim?.isActive != true) offset = if (open) widthPx else 0f
+    }
+
+    override fun pull(px: Float) {
+        anim?.cancel()
+        pulling = true
+        offset = px.coerceIn(0f, width)
+    }
+
+    override fun release(velocity: Float) {
+        pulling = false
+        val open = when {
+            velocity > flingPx -> true
+            velocity < -flingPx -> false
+            else -> offset > width / 2f
+        }
+        animateTo(open, velocity)
+        onSettle(open)
+    }
+
+    fun animateTo(open: Boolean, velocity: Float = 0f) {
+        if (pulling) return
+        val target = if (open) width else 0f
+        // Already springing there (from a fling): keep its speed.
+        if (anim?.isActive == true && goal == target) return
+        anim?.cancel()
+        goal = target
+        if (offset == target) return
+        anim = scope.launch {
+            animate(offset, target, velocity, spring(dampingRatio = 1f, stiffness = 600f)) { value, _ ->
+                offset = value
+            }
         }
     }
 }
@@ -888,6 +966,7 @@ private fun ProjectsOverlay(visible: Boolean, onDismiss: () -> Unit, content: @C
 private val OVERLAY_PEEK = 52.dp
 private val MAX_OVERLAY = 360.dp
 private const val OVERLAY_SCRIM = 0.45f
+private val OVERLAY_FLING = 400.dp
 
 /** The Keystore didn't answer at start: the pairing is kept, try again. */
 @Composable

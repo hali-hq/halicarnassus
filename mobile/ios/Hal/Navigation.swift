@@ -148,6 +148,32 @@ final class PaneState {
     }
 }
 
+/// How far a swipe right on the hub has pulled the Projects drawer out, so
+/// it follows the finger. Its own object so a pull redraws only the drawer
+/// (`ProjectsOverlay`), not the screens.
+@MainActor
+@Observable
+final class ProjectsPull {
+    /// Points pulled out, from 0 to [width].
+    fileprivate(set) var dx: CGFloat = 0
+    /// The drawer's width: how far it can be pulled.
+    fileprivate(set) var width: CGFloat = 360
+    /// The drag's first move was across (it pulls), or not (the hub's list
+    /// scrolls); nil until it moves.
+    @ObservationIgnored fileprivate var horizontal: Bool?
+    /// When the last pull let go (or was cancelled).
+    @ObservationIgnored fileprivate var endedAt = Date.distantPast
+
+    /// A tap on a hub row that is really the end of a pull: the row's button
+    /// fires when the finger lifts inside it, however far it went across.
+    var swallowsTap: Bool { horizontal == true || Date().timeIntervalSince(endedAt) < 0.35 }
+
+    static func drawerWidth(screen: CGFloat) -> CGFloat { min(max(screen - 52, 0), 360) }
+
+    /// How far out: 0 shut, 1 open.
+    var fraction: CGFloat { width > 0 ? min(max(dx / width, 0), 1) : 0 }
+}
+
 /// Whether the open conversation has panels, whether they show, and how to
 /// show or hide them: for the conversation's top bar button.
 struct PanelsToggle {
@@ -190,6 +216,10 @@ struct PairedNav: View {
     @State private var appPanel: OpenAppPanel?
 
     @State private var showProjects = false
+    @State private var projectsPull = ProjectsPull()
+    /// A swipe on the hub is under way: resets on its own when the system
+    /// cancels it, which `onEnded` never hears about.
+    @GestureState private var pullingProjects = false
     @State private var sheet: Sheet?
     @State private var pane = PaneState()
     /// The hub tab picked last (Threads or a panel), carried to the next project.
@@ -227,7 +257,7 @@ struct PairedNav: View {
                         .accessibilityHidden(showProjects || pane.out)
                     }
                 }
-                ProjectsOverlay(visible: showProjects, width: geometry.size.width) {
+                ProjectsOverlay(visible: showProjects, pull: projectsPull, width: geometry.size.width) {
                     MachinesDrawer(
                         hub: hub,
                         currentProject: appPanel == nil ? openProject : nil,
@@ -246,8 +276,21 @@ struct PairedNav: View {
                     showProjects = false
                 }
             }
-            .onAppear { pane.width = geometry.size.width }
-            .onChange(of: geometry.size.width) { _, width in pane.width = width }
+            .onChange(of: pullingProjects) { _, pulling in
+                // Cancelled mid-pull: slide back.
+                guard !pulling else { return }
+                if projectsPull.horizontal == true { projectsPull.endedAt = Date() }
+                projectsPull.horizontal = nil
+                if projectsPull.dx > 0 { withAnimation(slide) { projectsPull.dx = 0 } }
+            }
+            .onAppear {
+                pane.width = geometry.size.width
+                projectsPull.width = ProjectsPull.drawerWidth(screen: geometry.size.width)
+            }
+            .onChange(of: geometry.size.width) { _, width in
+                pane.width = width
+                projectsPull.width = ProjectsPull.drawerWidth(screen: width)
+            }
         }
         // Swiped away while pairing: that pairing goes too.
         .sheet(item: $sheet, onDismiss: hub.cancelPairing) { sheet in
@@ -354,9 +397,11 @@ struct PairedNav: View {
                 onTabPicked: { hubTab = $0 },
                 onOpenDrawer: { showProjects = true },
                 onOpenThread: { thread in
+                    guard !projectsPull.swallowsTap else { return }
                     showThread(hostId: machine.hostId, threadId: thread, project: open.path)
                 },
                 onNewThread: {
+                    guard !projectsPull.swallowsTap else { return }
                     openForeground(
                         .newThread(hostId: machine.hostId, project: open.path, draftId: UUID()), project: open.path)
                 },
@@ -366,7 +411,7 @@ struct PairedNav: View {
                     if foreground == nil { showProjects = true }
                 },
                 onOpenDraft: { id in
-                    guard let draftId = UUID(uuidString: id) else { return }
+                    guard !projectsPull.swallowsTap, let draftId = UUID(uuidString: id) else { return }
                     openForeground(
                         .newThread(hostId: machine.hostId, project: open.path, draftId: draftId), project: open.path)
                 }
@@ -380,13 +425,31 @@ struct PairedNav: View {
         }
     }
 
-    /// A swipe right on the hub opens the drawer, as a swipe right on the
-    /// conversation shows the hub.
+    /// A swipe right on the hub pulls the drawer out under the finger, as a
+    /// swipe right on the conversation shows the hub. Let go past halfway,
+    /// or flung right, it opens; else it slides back.
     private var openDrawerSwipe: some Gesture {
-        DragGesture(minimumDistance: 24)
-            .onEnded { drag in
-                let dx = drag.translation.width
-                if dx > 72 && dx > abs(drag.translation.height) * 2 { showProjects = true }
+        DragGesture(minimumDistance: 16)
+            .updating($pullingProjects) { _, state, _ in state = true }
+            .onChanged { value in
+                let pull = projectsPull
+                if pull.horizontal == nil {
+                    pull.horizontal = value.translation.width > abs(value.translation.height) * 1.2
+                }
+                guard pull.horizontal == true, !showProjects else { return }
+                pull.dx = min(max(value.translation.width, 0), pull.width)
+            }
+            .onEnded { value in
+                let pull = projectsPull
+                let across = pull.horizontal == true
+                pull.horizontal = nil
+                if across { pull.endedAt = Date() }
+                guard across, !showProjects else { return }
+                let open = pull.dx > pull.width / 2 || value.velocity.width > 400
+                withAnimation(slide) {
+                    if open { showProjects = true }
+                    pull.dx = 0
+                }
             }
     }
 
@@ -660,38 +723,43 @@ private struct SlidingForeground: ViewModifier {
 /// A tap on the scrim, or a swipe left, closes it.
 private struct ProjectsOverlay<Content: View>: View {
     let visible: Bool
+    let pull: ProjectsPull
     let width: CGFloat
     @ViewBuilder let content: () -> Content
     let onDismiss: () -> Void
 
     var body: some View {
-        let drawerWidth = min(max(width - 52, 0), 360)
+        let drawerWidth = ProjectsPull.drawerWidth(screen: width)
+        // Open, or as far as a swipe on the hub has pulled it.
+        let fraction = visible ? 1 : pull.fraction
+        // Kept while shut, off the leading edge, so a pull only moves it:
+        // building it as the finger starts would stall the first frames.
         ZStack(alignment: .leading) {
-            if visible {
-                Color.black.opacity(0.45)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture(perform: onDismiss)
-                    .accessibilityElement()
-                    .accessibilityLabel(Strings.closeDrawer)
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityAction { onDismiss() }
-                    .accessibilityIdentifier("drawer.scrim")
-                    .transition(.opacity)
-                content()
-                    .frame(width: drawerWidth)
-                    .frame(maxHeight: .infinity)
-                    .background(HalColors.appBg.ignoresSafeArea())
-                    .compositingGroup()
-                    .shadow(color: .black.opacity(0.3), radius: 16)
-                    .modifier(DrawerSwipe(onDismiss: onDismiss))
-                    .transition(.move(edge: .leading))
-                    .accessibilityAddTraits(.isModal)
-            }
+            Color.black.opacity(0.45 * fraction)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture(perform: onDismiss)
+                .allowsHitTesting(visible)
+                .accessibilityElement()
+                .accessibilityLabel(Strings.closeDrawer)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { onDismiss() }
+                .accessibilityIdentifier("drawer.scrim")
+                .accessibilityHidden(!visible)
+            content()
+                .frame(width: drawerWidth)
+                .frame(maxHeight: .infinity)
+                .background(HalColors.appBg.ignoresSafeArea())
+                .compositingGroup()
+                .shadow(color: .black.opacity(0.3 * fraction), radius: 16)
+                .modifier(DrawerSwipe(onDismiss: onDismiss))
+                .offset(x: visible ? 0 : pull.dx - drawerWidth - (pull.dx > 0 ? 0 : 32))
+                .allowsHitTesting(visible)
+                .accessibilityAddTraits(visible ? .isModal : [])
+                .accessibilityHidden(!visible)
         }
         .animation(slide, value: visible)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .allowsHitTesting(visible)
     }
 }
 

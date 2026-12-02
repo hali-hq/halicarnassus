@@ -64,6 +64,24 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
+/**
+ * A sheet left of [SlidingPane]'s drawer (the Projects drawer), pulled out
+ * by dragging right on the fully shown drawer. It follows the finger.
+ */
+interface PastDrawer {
+    /** The sheet's width in px: how far it can be pulled. */
+    val width: Float
+
+    /** A pull is moving it ([pull] since the drag began). */
+    val pulling: Boolean
+
+    /** The drag has pulled the sheet [px] out (`0`: back in). */
+    fun pull(px: Float)
+
+    /** The pulling drag let go at [velocity] px/s (positive: right). */
+    fun release(velocity: Float)
+}
+
 /** Which pane a drag gesture in progress is moving; locked per drag to prevent cross-over. */
 internal enum class DragAxis { None, Drawer, Panels }
 
@@ -143,7 +161,7 @@ class PaneState internal constructor(
     /** This drag began with the drawer fully shown (or filling the screen). */
     private var dragFromOpenDrawer = false
 
-    /** How far this drag has pulled right past the fully shown drawer, in px. */
+    /** How far this drag has pulled right past the fully shown drawer, in px (see [PastDrawer]). */
     internal var overswipe = 0f
         private set
 
@@ -257,19 +275,18 @@ class PaneState internal constructor(
      * Follow a finger across the conversation: `delta` px right (negative: left).
      * Returns how much horizontal movement was consumed.
      */
-    fun dragBy(delta: Float): Float {
-        val used = moveBy(delta)
-        if (dragFromOpenDrawer) overswipe = (overswipe + delta - used).coerceAtLeast(0f)
-        return used
+    fun dragBy(delta: Float, overswipeMax: Float = 0f): Float {
+        if (!dragFromOpenDrawer || overswipeMax <= 0f) return moveBy(delta)
+        // Pulled past the drawer: the pull gives way first, then the drawer moves.
+        if (overswipe > 0f || (delta > 0f && drawerOffset >= drawerWidth)) {
+            val before = overswipe
+            overswipe = (overswipe + delta).coerceIn(0f, overswipeMax)
+            val taken = overswipe - before
+            val rest = delta - taken
+            return taken + if (rest < 0f && overswipe == 0f) moveBy(rest) else 0f
+        }
+        return moveBy(delta)
     }
-
-    /**
-     * Whether the drag being released at `velocity` px/s pulled right past the
-     * fully shown drawer: by [thresholdPx], or flung right. It asks for
-     * whatever lies further left (the Projects drawer).
-     */
-    internal fun overswiped(velocity: Float, thresholdPx: Float, flingPx: Float): Boolean =
-        dragFromOpenDrawer && (overswipe >= thresholdPx || (overswipe > 0f && velocity > flingPx))
 
     private fun moveBy(delta: Float): Float {
         if (delta == 0f || hasContent == false) return 0f
@@ -331,6 +348,8 @@ class PaneState internal constructor(
             else -> DragAxis.None
         }
         dragAxis = DragAxis.None
+        dragFromOpenDrawer = false
+        overswipe = 0f
         when (axis) {
             DragAxis.Drawer -> {
                 val targetOpen = when {
@@ -462,11 +481,8 @@ fun SlidingPane(
     fullWidthDrawer: Boolean = false,
     /** What tapping the foreground's peeking edge does, for the screen reader. */
     showContentLabel: String? = null,
-    /**
-     * A swipe right on the fully shown drawer, pulling past its edge: opens
-     * what lies further left. `null`: nothing does.
-     */
-    onSwipePastDrawer: (() -> Unit)? = null,
+    /** What a swipe right on the fully shown drawer pulls out from the left. `null`: nothing. */
+    pastDrawer: PastDrawer? = null,
     drawer: @Composable () -> Unit = {},
     panels: @Composable () -> Unit = {},
     content: @Composable () -> Unit,
@@ -474,8 +490,7 @@ fun SlidingPane(
     val colors = HalTheme.colors
     val density = LocalDensity.current
     val flingPx = with(density) { FLING_SPEED.toPx() }
-    val overswipePx = with(density) { OVERSWIPE.toPx() }
-    val swipePastDrawer by rememberUpdatedState(onSwipePastDrawer)
+    val past by rememberUpdatedState(pastDrawer)
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
 
@@ -567,7 +582,11 @@ fun SlidingPane(
         }
     }
 
-    val rootDragState = rememberDraggableState { state.dragBy(it) }
+    val rootDragState = rememberDraggableState { delta ->
+        val pull = past
+        state.dragBy(delta, pull?.width ?: 0f)
+        if (pull != null && (state.overswipe > 0f || pull.pulling)) pull.pull(state.overswipe)
+    }
     val panelsDragState = rememberDraggableState { state.dragPanelsBy(it) }
 
     BoxWithConstraints(
@@ -577,12 +596,13 @@ fun SlidingPane(
             .draggable(
                 state = rootDragState,
                 orientation = Orientation.Horizontal,
-                enabled = hasContent || onSwipePastDrawer != null,
+                enabled = hasContent || pastDrawer != null,
                 onDragStarted = { state.beginDrag() },
                 onDragStopped = { velocity ->
-                    val past = state.overswiped(velocity, overswipePx, flingPx)
-                    state.settle(velocity, flingPx)
-                    if (past) swipePastDrawer?.invoke()
+                    // Still pulled out: the drawer stays put and the sheet takes the fling.
+                    val pulled = state.overswipe > 0f
+                    state.settle(if (pulled) 0f else velocity, flingPx)
+                    past?.takeIf { it.pulling }?.release(if (pulled) velocity else 0f)
                 },
             ),
     ) {
@@ -773,7 +793,4 @@ private val MIN_DOCKED_PANELS = 300.dp
 private val MAX_DOCKED_PANELS = 420.dp
 private val EDGE = 14.dp
 private val FLING_SPEED = 400.dp
-
-/** How far past the fully shown drawer a swipe right must pull to open what's left of it (as on iOS). */
-private val OVERSWIPE = 72.dp
 private const val SCRIM = 0.45f
