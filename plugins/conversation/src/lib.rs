@@ -173,6 +173,9 @@ impl Plugin for Conversation {
             .panel("thread", "Conversation")
             .panel(drawer::SESSION, "Session")
             .panel(subthreads::SECTION, "Subthreads")
+            // Beside a conversation on the phone, as a Panels tab.
+            .on_phone_in(subthreads::SECTION, PanelScope::Thread)
+            .panel_icon(subthreads::SECTION, "fork")
             .panel(subthreads::SUMMARY, "Subthreads: summary")
             .viewer(Ref::THREAD, "thread")
             .command("interrupt", "Interrupt the agent", Some("escape"))
@@ -210,6 +213,19 @@ impl Plugin for Conversation {
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
+        // A phone's Subthreads tab: its own thread (never the Mac's active
+        // one) and its own touch layout, and no keyboard to claim.
+        if view.surface == subthreads::SECTION && subthreads::is_touch(view.form_factor) {
+            let el = match subthreads::phone_thread(view) {
+                Some(t) => self.subthreads.render_phone(view, &t),
+                None => {
+                    interests::subscribe_view(view.id, &[]);
+                    div()
+                }
+            };
+            self.subscribe(None);
+            return el;
+        }
         let thread = view_thread(view);
         // The drawer's Session section. Before the bookkeeping below: it
         // isn't a conversation, so it mustn't take a question's keys when
@@ -454,6 +470,17 @@ impl Plugin for Conversation {
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        if let Some(v) = view
+            && v.surface == subthreads::SECTION
+            && subthreads::is_touch(v.form_factor)
+        {
+            if let UiEvent::Action(a) = event
+                && let Some(thread) = subthreads::phone_thread(v)
+            {
+                self.subthreads.handle_phone_action(v.id, &thread, &a);
+            }
+            return;
+        }
         match event {
             UiEvent::Command(c) if c == "fork" => {
                 if let Some(thread) = host::active_thread()
@@ -556,6 +583,12 @@ impl Plugin for Conversation {
                 self.subthreads.on_views_changed(&on_screen);
                 self.note_views(&views);
                 self.sync_keyboard();
+            }
+            // A phone closed a Subthreads tab: stop watching its family.
+            HostEvent::PhoneViewsChanged => {
+                if self.subthreads.on_phone_views_changed() {
+                    self.subscribe(None);
+                }
             }
             // Views with no thread of their own follow the active one.
             HostEvent::ActiveThreadChanged(_) => self.note_views(&host::views()),

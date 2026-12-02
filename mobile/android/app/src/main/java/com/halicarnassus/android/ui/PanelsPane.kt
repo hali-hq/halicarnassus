@@ -23,6 +23,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -689,35 +691,43 @@ private fun MultiPanelHeader(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 for (panel in panels) {
-                    val isSelected = panel.show == selectedShow
-                    Box(
-                        Modifier
-                            .width(IntrinsicSize.Max)
-                            .heightIn(min = 44.dp)
-                            .clip(HalTheme.shapes.tabTop)
-                            .clickable(role = Role.Tab) { onSelect(panel) }
-                            .semantics { selected = isSelected },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = panel.title,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (isSelected) colors.text else colors.textMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                        )
-                        if (isSelected) {
-                            Box(
-                                Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .fillMaxWidth()
-                                    .padding(horizontal = 10.dp)
-                                    .height(2.dp)
-                                    .clip(HalTheme.shapes.pill)
-                                    .background(colors.accent),
+                    // Keyed by panel: the Subthreads tab comes and goes, shifting positions.
+                    key(panel.show) {
+                        val isSelected = panel.show == selectedShow
+                        // A tab picked from elsewhere (the header's Subthreads pill) may sit past
+                        // the strip's edge: scroll it into view.
+                        val bringIntoView = remember { BringIntoViewRequester() }
+                        LaunchedEffect(isSelected) { if (isSelected) bringIntoView.bringIntoView() }
+                        Box(
+                            Modifier
+                                .bringIntoViewRequester(bringIntoView)
+                                .width(IntrinsicSize.Max)
+                                .heightIn(min = 44.dp)
+                                .clip(HalTheme.shapes.tabTop)
+                                .clickable(role = Role.Tab) { onSelect(panel) }
+                                .semantics { selected = isSelected },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = panel.title,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isSelected) colors.text else colors.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                             )
+                            if (isSelected) {
+                                Box(
+                                    Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp)
+                                        .height(2.dp)
+                                        .clip(HalTheme.shapes.pill)
+                                        .background(colors.accent),
+                                )
+                            }
                         }
                     }
                 }

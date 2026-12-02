@@ -745,8 +745,7 @@ private fun HomePane(
                         LocalViewModelStoreOwner provides fgStore,
                         LocalHostId provides fgMachine.hostId,
                     ) {
-                        val panelsKey = "${fgMachine.hostId}:${fgMachine.instanceId}:${tp.projectPath}"
-                        val panelsVm = viewModel(key = "panels:$panelsKey") { PanelsViewModel(fgMachine, tp.projectPath) }
+                        val panelsVm = threadPanelsViewModel(fgMachine, tp.projectPath)
                         PanelsPane(
                             machine = fgMachine,
                             projectName = tp.projectName,
@@ -772,7 +771,13 @@ private fun HomePane(
                 ) {
                     when (foreground) {
                         is OpenForeground.Thread -> {
-                            val available = threadPanels?.panels?.isNotEmpty() == true
+                            val tp = threadPanels
+                            val available = tp?.panels?.isNotEmpty() == true
+                            // The same per-project panels state the Panels pane draws from,
+                            // so the header can pick its Subthreads tab.
+                            val panelsHost = tp?.projectPath?.takeIf { it.isNotEmpty() }
+                                ?.let { threadPanelsViewModel(fgMachine, it).host }
+                            val hasSubthreadsTab = tp?.panels?.any { it.show == SUBTHREADS_PANEL } == true
                             ThreadScreen(
                                 fgMachine,
                                 foreground.threadId,
@@ -781,6 +786,18 @@ private fun HomePane(
                                 panelsAvailable = available,
                                 panelsOpen = pane.panelsOpen,
                                 onTogglePanels = if (available) pane::togglePanels else null,
+                                onOpenThread = { id ->
+                                    val project = resolveProjectForThread(fgMachine.threads.value[id], fgMachine.projects.value)
+                                    onOpenThread(OpenThread(fgMachine.hostId, id), project)
+                                },
+                                onOpenSubthreads = if (panelsHost != null && hasSubthreadsTab) {
+                                    {
+                                        panelsHost.selectedShow = SUBTHREADS_PANEL
+                                        pane.animatePanels(true)
+                                    }
+                                } else {
+                                    null
+                                },
                             )
                         }
                         is OpenForeground.NewThread -> NewThreadScreen(
@@ -799,6 +816,15 @@ private fun HomePane(
         }
     }
 }
+
+/**
+ * The panels state (mounted views, selected tab) beside a conversation in
+ * [projectPath]: one per Mac and project, in the foreground's store, shared by
+ * the Panels pane and the thread header that picks its tab.
+ */
+@Composable
+private fun threadPanelsViewModel(machine: Machine, projectPath: String): PanelsViewModel =
+    viewModel(key = "panels:${machine.hostId}:${machine.instanceId}:$projectPath") { PanelsViewModel(machine, projectPath) }
 
 /** A conversation's project and the thread panels (Agents, Background…) shown beside it. */
 private class ThreadPanels(
@@ -823,7 +849,11 @@ private fun rememberThreadPanels(machine: Machine, threadId: String, onProject: 
     val projectName = projectInfo?.name
         ?: projectPath.trimEnd('/').substringAfterLast('/').ifBlank { projectPath }
     val allPanels by remember(machine, projectPath) { machine.panelsFor(projectPath) }.collectAsStateWithLifecycle()
-    val threadPanels = remember(allPanels) { allPanels.filter { it.scope == PanelScope.THREAD } }
+    // Subthreads only for a thread with a parent or subthreads: anything else has nothing to show there.
+    val family = remember(threads, threadId) { hasSubthreadFamily(threads, threadId) }
+    val threadPanels = remember(allPanels, family) {
+        allPanels.filter { it.scope == PanelScope.THREAD && (family || it.show != SUBTHREADS_PANEL) }
+    }
     return ThreadPanels(projectPath, projectName, projectInfo, threadPanels, catalogLoaded)
 }
 

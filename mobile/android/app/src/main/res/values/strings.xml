@@ -196,6 +196,21 @@
     <string name="thread_running">Working</string>
     <string name="thread_idle">Idle</string>
 
+    <!-- Subthreads in a thread's header -->
+    <string name="subthreads_parent_cd">Go to parent thread: %1$s</string>
+    <string name="subthreads_parent_unlisted">Parent</string>
+    <string name="subthreads_parent_unlisted_cd">Parent thread, archived or deleted. Open Subthreads</string>
+    <plurals name="subthreads_pill_cd">
+        <item quantity="one">%1$d subthread. Open Subthreads</item>
+        <item quantity="other">%1$d subthreads. Open Subthreads</item>
+    </plurals>
+    <plurals name="subthreads_pill_needs_input_cd">
+        <item quantity="one">%1$d needs input</item>
+        <item quantity="other">%1$d need input</item>
+    </plurals>
+    <string name="subthreads_pill_working_cd">%1$d working</string>
+    <string name="subthreads_pill_unseen_cd">%1$d finished</string>
+
     <!-- A thread -->
     <string name="thread_cant_open">Couldn\'t open this thread</string>
     <string name="thread_empty">No messages yet</string>

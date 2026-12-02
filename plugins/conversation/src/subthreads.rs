@@ -13,6 +13,10 @@ use hal_sdk::{
     *,
 };
 
+mod phone;
+
+pub(crate) use phone::{is_touch, phone_thread};
+
 /// Drawer section panel name (`hal.conversation/subthreads`).
 pub const SECTION: &str = "subthreads";
 /// Header summary panel name (`hal.conversation/subthreads-summary`).
@@ -77,6 +81,9 @@ pub struct State {
     /// Mounted `SECTION` view ids, so `Conversation::sync_keyboard` knows when
     /// one holds focus and claims `KEYS` via `set_view_keys`.
     views: HashSet<u64>,
+    /// Phone and tablet views of the section: each one's filter and archived
+    /// toggle, apart from the Mac drawer's (`sections`).
+    phone: HashMap<u64, phone::PhoneSection>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -657,7 +664,9 @@ impl State {
 
     pub fn on_views_changed(&mut self, live_views: &BTreeSet<u64>) {
         self.views.retain(|id| live_views.contains(id));
-        self.family_threads.retain(|id, _| live_views.contains(id));
+        // Phone views come and go with `PhoneViewsChanged` instead.
+        let phone = &self.phone;
+        self.family_threads.retain(|id, _| live_views.contains(id) || phone.contains_key(id));
     }
 
     pub fn on_thread_list_changed(&mut self) {
@@ -1186,15 +1195,12 @@ fn resolved_model_name(
     (!name.trim().is_empty()).then_some(name)
 }
 
-fn render_entry_card(
+/// A row's model name and worktree branch (none for archived threads).
+fn entry_details(
     entry: &Entry,
-    selected: bool,
-    open_ids: &HashSet<String>,
-    now: u64,
     known_models: &[ModelInfo],
     providers: &models::Providers,
-) -> El {
-    let is_open = open_ids.contains(&entry.id);
+) -> (Option<String>, Option<String>) {
     let archived = entry.status == Status::Archived;
     let info = if archived { None } else { host::thread(&entry.id) };
     let model = info.as_ref().and_then(|i| resolved_model_name(i, known_models, providers));
@@ -1207,6 +1213,20 @@ fn render_entry_card(
                 .and_then(|l| l.branch.or(l.commit))
         }
     });
+    (model, branch)
+}
+
+fn render_entry_card(
+    entry: &Entry,
+    selected: bool,
+    open_ids: &HashSet<String>,
+    now: u64,
+    known_models: &[ModelInfo],
+    providers: &models::Providers,
+) -> El {
+    let is_open = open_ids.contains(&entry.id);
+    let archived = entry.status == Status::Archived;
+    let (model, branch) = entry_details(entry, known_models, providers);
     let click =
         if archived { action("sub-unarchive", &entry.id) } else { action("sub-open", &entry.id) };
     let cmd_click = if archived {

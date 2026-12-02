@@ -56,6 +56,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
@@ -717,10 +718,16 @@ private fun DrawerPanelRow(
 
 /**
  * A plugin panel's icon from the Mac (its built-in `icon` name), drawn in
- * [tint]; the grid icon when it has none or it hasn't arrived.
+ * [tint]; [fallback] (the grid icon) when it has none or it hasn't arrived.
  */
 @Composable
-internal fun PanelIcon(machine: Machine, iconName: String?, tint: Color, size: Dp) {
+internal fun PanelIcon(
+    machine: Machine,
+    iconName: String?,
+    tint: Color,
+    size: Dp,
+    fallback: ImageVector = Icons.Outlined.GridView,
+) {
     val name = iconName?.takeIf { it.isNotBlank() }
     val icons by machine.icons.collectAsStateWithLifecycle()
     val connection by machine.connection.collectAsStateWithLifecycle()
@@ -738,7 +745,7 @@ internal fun PanelIcon(machine: Machine, iconName: String?, tint: Color, size: D
         )
     } else {
         Icon(
-            Icons.Outlined.GridView,
+            fallback,
             contentDescription = null,
             tint = tint,
             modifier = Modifier.size(size),

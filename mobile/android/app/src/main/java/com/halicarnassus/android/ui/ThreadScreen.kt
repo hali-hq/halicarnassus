@@ -334,6 +334,10 @@ fun ThreadScreen(
     panelsOpen: Boolean = false,
     /** Toggle the right-hand Panels pane. */
     onTogglePanels: (() -> Unit)? = null,
+    /** Open another thread of this Mac (the header's parent link). */
+    onOpenThread: ((String) -> Unit)? = null,
+    /** Open the Panels pane on the Subthreads tab, when this thread has one. */
+    onOpenSubthreads: (() -> Unit)? = null,
 ) {
     val colors = HalTheme.colors
     // One Mac's thread ids say nothing about another's, and a Mac paired
@@ -345,6 +349,8 @@ fun ThreadScreen(
     val pending by machine.pending.collectAsStateWithLifecycle()
     val thread = threads[threadId]
     val running = thread?.running == true
+    val parentId = parentThreadId(thread)
+    val subthreads = remember(threads, threadId) { subthreadCounts(threads, threadId) }
     val transcript = vm.transcript
     val items = transcript.items
     val snackbar = remember { SnackbarHostState() }
@@ -443,6 +449,18 @@ fun ThreadScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 ) {
+                                    if (parentId != null) {
+                                        val parent = threads[parentId]
+                                        val open = if (parent != null) onOpenThread?.let { openThread -> { openThread(parentId) } } else onOpenSubthreads
+                                        if (open != null) {
+                                            ParentLink(
+                                                title = parent?.let { it.title ?: "" },
+                                                modifier = Modifier.weight(1f, fill = false),
+                                                onClick = open,
+                                            )
+                                            Text("·", style = MaterialTheme.typography.labelMedium, color = colors.textFaint)
+                                        }
+                                    }
                                     thread?.branch?.let { branch ->
                                         Text(
                                             branch,
@@ -469,6 +487,9 @@ fun ThreadScreen(
                             }
                         },
                         actions = {
+                            if (subthreads.live > 0 && onOpenSubthreads != null) {
+                                SubthreadsPill(machine, subthreads, onClick = onOpenSubthreads)
+                            }
                             if (onTogglePanels != null) {
                                 IconButton(
                                     onClick = {

@@ -234,10 +234,7 @@ fn summary(
         unseen: t.finished_unseen(),
         background: t.background(),
         updated_at: t.updated_at,
-        parent: match &t.parent {
-            Some(ThreadParent::Thread(id)) => Some(id.clone()),
-            Some(ThreadParent::Plugin(_)) | None => None,
-        },
+        parent: thread_parent(t.parent.as_ref()),
         model,
         model_id,
         model_name,
@@ -246,6 +243,15 @@ fn summary(
         mode: Some(mode(t.mode)),
         context: t.context.as_ref().map(context),
         outbox: t.outbox.iter().map(outgoing).collect(),
+    }
+}
+
+/// The thread that started a thread, for the phone. A plugin parent isn't
+/// a thread it could open, so it's left out.
+fn thread_parent(parent: Option<&ThreadParent>) -> Option<String> {
+    match parent {
+        Some(ThreadParent::Thread(id)) => Some(id.clone()),
+        Some(ThreadParent::Plugin(_)) | None => None,
     }
 }
 
@@ -435,7 +441,7 @@ pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
         unseen: false,
         background: false,
         updated_at: entry.updated_at,
-        parent: None,
+        parent: thread_parent(entry.parent.as_ref()),
         model: None,
         model_id: None,
         model_name: None,
@@ -1525,6 +1531,9 @@ mod tests {
         assert!(archived_matches(&entry, ""));
         assert!(!archived_matches(&entry, "build android"));
         assert_eq!(archived(&entry).project, "/code/halicarnassus");
+        assert_eq!(archived(&entry).parent, None);
+        let child = ArchivedEntry { parent: Some(ThreadParent::Thread("p-1".into())), ..entry };
+        assert_eq!(archived(&child).parent.as_deref(), Some("p-1"));
     }
 
     fn entry(raw: &str, name: &str, description: &str, levels: &[&str]) -> (String, ModelInfo) {
