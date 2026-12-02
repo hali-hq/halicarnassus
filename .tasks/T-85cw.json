@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1796248016,
+  "description": "Stage 3 of T-xob0. On Android and iOS, a successful `hal call preview show|show-at` tool item draws as the same card as the Mac (title, thumbnails with captions; tap opens that call's set in the full-screen gallery at that picture), and the gallery shows the current picture's caption and title wherever it was opened from. Phone core (`mobile/core/src/views.rs`) carries `Tool.image_captions` (added to the protocol in stage 1) and a preview card view built with the shared `hal_call::preview_show` parser. `mobile/core/fake-host` shows a captioned preview call.\n\nDesign: `docs/design/preview-captions.md` §5. Starts from stage 1's commit with the parser and the protocol field.",
+  "id": "T-85cw",
+  "labels": [
+    "preview",
+    "mobile"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Phone: preview calls as a captioned card, captions in the gallery",
+  "updated": 1796248016
+}

@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796248016,
+  "description": "Stage 2 of T-xob0. A finished, successful `hal call preview show|show-at` in a local thread draws as its own card, lifted out of the folded tool group so it's always visible: \"Preview · <title>\", a wrapping row of thumbnails with each caption under it. Clicking a thumbnail reopens that call's set (title and captions included) at that picture; clicking the header reopens it at its start. Running, failed or remote-thread calls keep the normal tool row. New code in `plugins/conversation/src/preview_card.rs`, thin hooks in `lib.rs`.\n\nDesign: `docs/design/preview-captions.md` §4. Starts from stage 1's shared parser commit (`hal_call::preview_show`).",
+  "id": "T-4t09",
+  "labels": [
+    "preview"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Conversation: preview calls as a card with thumbnails and captions that reopens the preview",
+  "updated": 1796248016
+}
