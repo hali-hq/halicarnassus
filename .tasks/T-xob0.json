@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796247551,
+  "description": "When an agent shows images with `hal call preview show <png>…` (screenshots for review, often several at once), the preview window only shows each file's name (`plugins/preview/src/lib.rs`, the title/subtitle around line 466). The user can't tell what they're looking at or what to check: \"30c-a4c9-narrow-tabs-dark.png\" says little. When the user isn't in the thread, the notification that offers the preview says nothing either.\n\nLet the caller say it: an optional caption for the whole set and/or per image (for example `hal call preview show --caption \"Remote panels: crowded tabs, dark\" a.png --caption \"…\" b.png`, or a caption file), shown in the preview window above or below the image, and used in the notification text. Keep `show` working without captions. Update the `halicarnassus:preview` skill (and AGENTS.md's \"Show visible changes\" guidance) so agents always caption what they show, saying what changed and what to look at.",
+  "id": "T-xob0",
+  "labels": [
+    "preview"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Preview: a caption saying what the user is looking at when an agent shows something",
+  "updated": 1796247551
+}
