@@ -4,7 +4,7 @@
   ],
   "comments": [],
   "created": 1796141492,
-  "description": "Once the iOS stages are in (T-ngqq … T-m88d), a design pass by a Gemini 4 Neon thread that can run the app on the Simulator and see it: make it feel like an iOS app (navigation, sheets, typography, Dynamic Type, dark mode, spacing) while matching the Android app's and the Mac's look. Functional porting stays with the stage workers; this is the look.",
+  "description": "A design pass over the whole iOS app, run as AGENTS.md's \"Coordinating workers and reviewers\" describes: the visual reviewer (Neon, high) audits every screen on the Simulator and writes concrete findings; the builder (Opus, medium) fixes them; the visual reviewer checks the result. Look for what stage-by-stage reviews miss: consistency across screens, iOS feel (navigation, sheets, typography), Dynamic Type, every theme, matching the Android app's and the Mac's look. Stage 5's visual review (T-m88d) already covered the pairing screen, Settings, Appearance and the accessibility-size layouts of the hub and drawer.",
   "id": "T-b5pd",
   "labels": [
     "mobile",
@@ -14,5 +14,5 @@
   "size": "m",
   "status": "todo",
   "title": "iOS: design pass on the Simulator (Neon)",
-  "updated": 1796141492
+  "updated": 1796172810
 }

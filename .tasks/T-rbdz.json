@@ -25,6 +25,12 @@
       "by": "Paulius Imbrasas",
       "text": "Decided with the user (2026-12-01): the iOS app's minimum is iOS 18, raised from 17. iOS 17's scroll APIs made following a streaming reply drift, the Simulator only has iOS 27, and iOS 18 (2024) leaves out few devices. Applied on ios-stage3.",
       "thread": "Building iOS Apps Without iPhone"
+    },
+    {
+      "at": 1796172807,
+      "by": "Paulius Imbrasas",
+      "text": "All five stages are on main: T-ngqq (b1e0d416), T-4pwj (cfdf1f2f), T-5owc (30b65b70), T-1fxf (f7ff10e1), T-m88d (32768c19). Tested on the iOS Simulator only (no device yet): QR scanning, Local Network permission, real haptics and pinch+pan together still need a device. Follow-ups: T-b5pd (design pass), T-d253 (faster smoke test), T-jjx6 (read-back flake), T-pulb (APNs, backlog), T-bavn and T-s3qb (logic shared with Android into the core).",
+      "thread": "Building iOS Apps Without iPhone"
     }
   ],
   "created": 1795800927,
@@ -36,7 +42,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "iOS app (SwiftUI) on the shared mobile core",
-  "updated": 1796158150
+  "updated": 1796172807
 }
