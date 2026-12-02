@@ -157,9 +157,15 @@ pub(crate) fn mode_tabs(active: ModeTab) -> El {
         .child(tab("Allowance", ALLOWANCE, active == ModeTab::Allowance))
 }
 
+/// Pure core of [`followed`]: only a workspace's own thread (never leaking
+/// another workspace's active thread for `Here::Project` or `Here::Nothing`).
+fn followed_in(here: &workspace::Here) -> Option<String> {
+    here.thread().map(str::to_owned)
+}
+
 /// The thread you're in: the one the workspace on screen shows.
 pub fn followed() -> Option<String> {
-    workspace::here().or_active_thread().thread().map(str::to_owned).or_else(host::active_thread)
+    followed_in(&workspace::here().or_active_thread())
 }
 
 /// A pane's own state (keyed by layout slot via `Panes`), so two panes never
@@ -1742,5 +1748,13 @@ mod tests {
     #[test]
     fn the_clock_is_local() {
         assert_eq!(clock(3_600_000 * 13 + 5 * 60_000, -6 * 3600), "07:05");
+    }
+
+    #[test]
+    fn followed_only_returns_workspaces_own_thread() {
+        assert_eq!(followed_in(&workspace::Here::Thread("t1".into())).as_deref(), Some("t1"));
+        assert_eq!(followed_in(&workspace::Here::Project("/repo".into())), None);
+        assert_eq!(followed_in(&workspace::Here::Nothing), None);
+        assert_eq!(followed_in(&workspace::Here::Unknown), None);
     }
 }

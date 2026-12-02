@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
-    *,
+    workspace, *,
 };
 
 const ID: &str = "hal.terminal";
@@ -31,6 +31,10 @@ const STATE_KEY: &str = "tabs";
 const SHELL_KEY: &str = "shell";
 const FONT_KEY: &str = "font-size";
 const SHELL_INPUT: &str = "shell";
+/// Shown when the user tries to open an interactive terminal in a remote
+/// workspace (thread or project on another computer).
+const REMOTE_UNAVAILABLE: &str =
+    "This workspace is on another computer: a terminal there isn't available.";
 /// Font sizes offered in Settings; the host's default is 12.5.
 const FONT_SIZES: [f32; 6] = [11., 12., 12.5, 13., 14., 16.];
 const DEFAULT_FONT_SIZE: f32 = 12.5;
@@ -51,20 +55,64 @@ persist!(Term { id, title, cwd });
 /// A terminal as the catalog lists it: id, title and exit state.
 type Published = (String, String, Option<Option<i32>>);
 
+/// A launcher view (`terminal:new`) waiting for the user to allow running
+/// processes, with the checkout folder captured when it opened and its layout
+/// slot once learned from `host::views()`.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct PendingLaunch {
+    /// Live view id while the launcher is on screen (`None` while its
+    /// workspace or tab is off screen).
+    view: Option<u64>,
+    /// Pane slot (e.g. `"pane-3"`) once learned from `host::views()`.
+    slot: Option<String>,
+    /// Captured working directory when this launcher opened.
+    cwd: String,
+}
+persist!(PendingLaunch { view, slot, cwd });
+
+/// Why spawning a process failed.
+#[derive(Debug, PartialEq, Eq)]
+enum SpawnError {
+    /// Waiting for or declined the `"process"` capability.
+    Permission,
+    /// Real spawn error (already recorded in `self.error`).
+    Failed,
+}
+
+/// How a resolved launcher replaces `terminal:new` with `terminal:<id>`.
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchPlacement {
+    /// Targeted replacement in a known layout slot.
+    ReplaceInPane { slot: String, focus: bool },
+    /// Fallback when no slot was learned yet (e.g. immediate synchronous launch).
+    ShowInstead,
+}
+
 #[derive(Default)]
 struct Terminal {
     /// The terminals, oldest first (saved as `tabs`, their name from when
     /// this plugin drew them as tabs).
     tabs: Vec<Term>,
-    /// The terminal started or shown last: what "Toggle terminal" brings back.
+    /// The terminal interacted with or focused last (never mutated from
+    /// `render` draw order).
     active: Option<String>,
+    /// Most-recently-focused/created terminal ids, oldest first (last = newest).
+    recent: Vec<String>,
     /// Next process number (ids are "term-<n>").
     next: u64,
     /// The last spawn error, shown until dismissed.
     error: Option<String>,
-    /// A new terminal waiting for the user to allow running processes: its
-    /// folder. Retried on `plugins-changed`.
-    pending: Option<String>,
+    /// Per-launcher pending permission requests (each retains the cwd captured
+    /// in its originating workspace and its layout slot once learned).
+    pending_launches: Vec<PendingLaunch>,
+    /// A pending cwd from a command (`new-terminal`, `toggle`, `call("run")`)
+    /// that just opened `terminal:new` and is waiting for that launcher view
+    /// to mount and claim it.
+    pending_opening: Option<String>,
+    /// A command (`new-terminal`, `toggle`) just opened `terminal:new` only to
+    /// show `self.error`: the next mounting launcher view should display the
+    /// error rather than attempting to spawn again.
+    pending_error_opening: bool,
     /// The user declined to let this plugin run processes.
     declined: bool,
     /// Processes closed while still running, forgotten once they exit.
@@ -74,8 +122,8 @@ struct Terminal {
     /// the first publish, which must happen even with no terminals: the catalog always
     /// has the launcher.
     published: Option<Vec<Published>>,
-    /// Views showing the launcher, and the terminal each started ("" while
-    /// it couldn't start one).
+    /// Views showing the launcher, and the terminal each started ("" when it
+    /// failed with a non-permission error).
     launched: BTreeMap<u64, String>,
     /// Settings (see [`SHELL_KEY`]).
     shell: String,
@@ -86,7 +134,7 @@ struct Terminal {
     /// draws it.
     focus_next: Option<String>,
 }
-persist!(Terminal { tabs, active, next, closing, pending });
+persist!(Terminal { tabs, active, recent, next, closing, pending_launches, pending_opening });
 
 fn codex_login_args(args: &[String]) -> bool {
     let Some((title, command)) = args.split_first() else { return false };
@@ -181,12 +229,8 @@ impl Plugin for Terminal {
             .and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned))
             .unwrap_or_default();
         let id = if id == "new" { self.launch(view.id) } else { id };
-        if self.tabs.iter().any(|t| t.id == id) {
-            // In memory only: saved with the next change.
-            self.active = Some(id.clone());
-        }
         self.take_focus(view.id, &id);
-        self.single(&id)
+        self.single(view.id, &id)
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
@@ -225,17 +269,32 @@ impl Plugin for Terminal {
             return Err("Expected a command to run.".into());
         }
         self.attach();
-        let cwd = default_cwd()?;
-        let Some(id) = self.spawn_command(&cwd, cmd.to_vec()) else {
-            if self.pending.is_some() || self.declined {
+        // Provider sign-in and Claude's limit reset run locally on this Mac
+        // (they don't operate on a remote project's files), so fall back to
+        // home_dir() when invoked while viewing a remote workspace.
+        let cwd = run_command_cwd(default_cwd(), home_dir);
+        let id = match self.spawn_command(&cwd, cmd.to_vec()) {
+            Ok(id) => id,
+            Err(SpawnError::Permission) => {
+                self.pending_opening = Some(cwd);
+                self.save_session();
                 // A pane that asks for permission, then starts a shell.
                 host::open(LAUNCHER, Placement::Beside);
+                return Err(self
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Couldn't open a terminal.".into()));
             }
-            return Err(self.error.clone().unwrap_or_else(|| "Couldn't open a terminal.".into()));
+            Err(SpawnError::Failed) => {
+                return Err(self
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Couldn't open a terminal.".into()));
+            }
         };
         let title = (!title.trim().is_empty()).then(|| title.clone());
         self.tabs.push(Term { id: id.clone(), title, cwd, exited: None });
-        self.active = Some(id.clone());
+        self.note_active(&id);
         self.focus_next = Some(id.clone());
         self.save_session();
         self.publish();
@@ -245,8 +304,107 @@ impl Plugin for Terminal {
 }
 
 impl Terminal {
-    fn handle_event(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    /// Record `id` as the most recently focused/used terminal (never called
+    /// from `render` draw order).
+    fn note_active(&mut self, id: &str) {
+        if !self.tabs.iter().any(|t| t.id == id) {
+            return;
+        }
+        self.active = Some(id.to_owned());
+        self.recent.retain(|r| r != id);
+        self.recent.push(id.to_owned());
+    }
+
+    /// Pick a live (`exited.is_none()`) terminal whose launch `cwd` matches
+    /// `target_cwd` exactly (never reusing a sibling worktree or an exited
+    /// terminal), preferring `self.active`, then most recently focused/created.
+    fn pick_toggle_target(&self, target_cwd: &str) -> Option<String> {
+        let matches_live = |id: &str| {
+            self.tabs
+                .iter()
+                .find(|t| t.id == id)
+                .is_some_and(|t| t.exited.is_none() && same_cwd(&t.cwd, target_cwd))
+        };
+        if let Some(active) = self.active.as_deref()
+            && matches_live(active)
+        {
+            return Some(active.to_owned());
+        }
+        if let Some(recent) = self.recent.iter().rev().find(|id| matches_live(id)) {
+            return Some(recent.clone());
+        }
+        self.tabs
+            .iter()
+            .rev()
+            .find(|t| t.exited.is_none() && same_cwd(&t.cwd, target_cwd))
+            .map(|t| t.id.clone())
+    }
+
+    /// Whether `view` currently has a pending permission request.
+    fn is_pending_view(&self, view: u64) -> bool {
+        self.pending_launches.iter().any(|p| p.view == Some(view))
+    }
+
+    /// Reconcile per-launcher pending state against the live `views` and
+    /// `offscreen` references: learn layout slots for mounted launchers,
+    /// rebind returning slots to their new view ids (keeping the earlier
+    /// slot's captured `cwd` if an interim view entry raced with it), and drop
+    /// dead entries.
+    fn sync_pending_views(&mut self, views: &[ViewEntry], offscreen: &[String]) {
+        let launchers: Vec<&ViewEntry> = views
+            .iter()
+            .filter(|v| v.plugin == ID && v.surface == "single" && v.reference == LAUNCHER)
+            .collect();
+        // First pass: clear dead view ids and note which slots already exist
+        // so a newly learned slot never duplicates an existing offscreen slot.
+        let mut known_slots: Vec<String> =
+            self.pending_launches.iter().filter_map(|e| e.slot.clone()).collect();
+        let mut drop_indices = Vec::new();
+        for (ix, entry) in self.pending_launches.iter_mut().enumerate() {
+            if let Some(vid) = entry.view {
+                if let Some(v) = launchers.iter().find(|v| v.id == vid) {
+                    if !v.slot.is_empty() && entry.slot.is_none() {
+                        if known_slots.iter().any(|s| s == &v.slot) {
+                            // An earlier offscreen entry already owns this slot
+                            // with its original captured cwd; drop the interim.
+                            drop_indices.push(ix);
+                            continue;
+                        }
+                        entry.slot = Some(v.slot.clone());
+                        known_slots.push(v.slot.clone());
+                    }
+                } else {
+                    entry.view = None;
+                }
+            }
+        }
+        for ix in drop_indices.into_iter().rev() {
+            self.pending_launches.remove(ix);
+        }
+        // Second pass: rebind offscreen slots whose panes returned on screen.
+        for entry in &mut self.pending_launches {
+            if entry.view.is_none()
+                && let Some(slot) = entry.slot.as_deref()
+                && let Some(v) = launchers.iter().find(|v| v.slot == slot)
+            {
+                entry.view = Some(v.id);
+            }
+        }
+        let has_offscreen_launcher = offscreen.iter().any(|r| r == LAUNCHER);
+        self.pending_launches.retain(|entry| {
+            entry.view.is_some() || (entry.slot.is_some() && has_offscreen_launcher)
+        });
+    }
+
+    fn handle_event(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         self.attach();
+        if let Some(v) = view
+            && v.surface == "single"
+            && let Some(id) = Ref::of(v).and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned))
+            && id != "new"
+        {
+            self.note_active(&id);
+        }
         let action = match event {
             UiEvent::Action(a) | UiEvent::Command(a) => a,
             UiEvent::InputChanged(state) if state.id == SHELL_INPUT => {
@@ -288,8 +446,8 @@ impl Terminal {
             }
             // A new shell in a pane of its own.
             "new-terminal" => self.new_terminal(),
-            // Hide the terminal panes on screen, or bring back the last
-            // terminal (a new one if there's none).
+            // Hide the terminal panes on screen, or bring back a live terminal
+            // for this exact checkout (starting a new one if none matches).
             "toggle" => {
                 let shown: Vec<String> = host::views()
                     .into_iter()
@@ -300,30 +458,74 @@ impl Terminal {
                     for reference in shown {
                         host::close(&reference);
                     }
-                } else if let Some(id) =
-                    self.active.clone().filter(|a| self.tabs.iter().any(|t| &t.id == a))
-                {
-                    self.focus_next = Some(id.clone());
-                    host::open(&Ref::terminal(id).as_string(), Placement::Beside);
                 } else {
-                    self.new_terminal();
+                    match default_cwd() {
+                        Ok(cwd) => {
+                            if let Some(id) = self.pick_toggle_target(&cwd) {
+                                self.note_active(&id);
+                                self.focus_next = Some(id.clone());
+                                host::open(&Ref::terminal(id).as_string(), Placement::Beside);
+                            } else {
+                                self.new_terminal_in(cwd);
+                            }
+                        }
+                        Err(err) => {
+                            self.error = Some(err);
+                            self.pending_error_opening = true;
+                            host::open(LAUNCHER, Placement::Beside);
+                        }
+                    }
                 }
             }
             // A pane whose terminal was closed (or never started): a new
             // one, in that pane.
-            "new-here" => {
-                if let Some(id) = self.start() {
-                    self.focus_next = Some(id.clone());
-                    host::open(&Ref::terminal(id).as_string(), Placement::Replace);
-                }
-            }
+            "new-here" => match default_cwd() {
+                Ok(cwd) => match self.open_term(cwd.clone(), true) {
+                    Ok(id) => {
+                        self.focus_next = Some(id.clone());
+                        host::open(&Ref::terminal(id).as_string(), Placement::Replace);
+                    }
+                    Err(SpawnError::Permission) => {
+                        if let Some(v) = view.filter(|v| v.reference == LAUNCHER) {
+                            let slot = slot_of_view(v.id, &host::views());
+                            self.launched.remove(&v.id);
+                            self.pending_launches.retain(|p| {
+                                p.view != Some(v.id) && (slot.is_none() || p.slot != slot)
+                            });
+                            self.pending_launches.push(PendingLaunch {
+                                view: Some(v.id),
+                                slot,
+                                cwd,
+                            });
+                            self.save_session();
+                        } else {
+                            self.pending_opening = Some(cwd);
+                            self.save_session();
+                            host::open(LAUNCHER, Placement::Replace);
+                        }
+                    }
+                    Err(SpawnError::Failed) => {}
+                },
+                Err(err) => self.error = Some(err),
+            },
             "close" => self.close(arg),
             "restart" => self.restart(arg),
             "dismiss-error" => self.error = None,
             "retry" => self.start_pending(),
             "cancel-pending" => {
-                self.pending = None;
-                self.declined = false;
+                if let Some(v) = view {
+                    let slot = slot_of_view(v.id, &host::views());
+                    self.pending_launches
+                        .retain(|p| p.view != Some(v.id) && (slot.is_none() || p.slot != slot));
+                    // Keep this launcher from immediately re-attempting on the next render.
+                    self.launched.insert(v.id, String::new());
+                } else {
+                    self.pending_launches.clear();
+                }
+                if self.pending_launches.is_empty() {
+                    self.pending_opening = None;
+                    self.declined = false;
+                }
                 self.save_session();
             }
             _ => {}
@@ -333,14 +535,38 @@ impl Terminal {
     fn host_event(&mut self, event: HostEvent) {
         self.attach();
         match event {
+            HostEvent::FocusChanged(Some(view_id)) => {
+                if !self.tabs.is_empty() {
+                    let views = host::views();
+                    if let Some(id) = terminal_id_of_view(view_id, &views) {
+                        self.note_active(&id);
+                    }
+                }
+            }
             HostEvent::ViewsChanged => {
+                // If a command opened LAUNCHER only to display an error and
+                // revealed an existing launcher instead of mounting a new one,
+                // don't leave this flag stuck for the next brand-new launcher.
+                self.pending_error_opening = false;
+                let views = host::views();
                 if !self.launched.is_empty() {
-                    let live: Vec<u64> = host::views().iter().map(|v| v.id).collect();
-                    self.launched.retain(|view, _| live.contains(view));
+                    self.launched.retain(|view, _| views.iter().any(|v| v.id == *view));
+                }
+                if !self.pending_launches.is_empty() {
+                    let offscreen = host::offscreen();
+                    self.sync_pending_views(&views, &offscreen);
+                    // An offscreen launcher whose permission was granted while
+                    // hidden just returned on screen: resolve it now in its
+                    // captured cwd.
+                    if self.pending_launches.iter().any(|p| p.view.is_some())
+                        && host::capability("process") == CapabilityState::Allowed
+                    {
+                        self.start_pending();
+                    }
                 }
                 // Settings → Terminal just appeared: its shell field starts
                 // with what's saved (inputs have no initial text).
-                let settings_open = shown(SETTINGS_PANEL);
+                let settings_open = views.iter().any(|v| v.reference == SETTINGS_PANEL);
                 if settings_open && !self.settings_open {
                     host::set_input_text(SHELL_INPUT, &self.shell);
                 }
@@ -359,8 +585,19 @@ impl Terminal {
             // Sent (among other times) when the user answers the permission
             // question or runs `hal grant`.
             HostEvent::PluginsChanged => {
-                if self.pending.is_some() {
-                    self.start_pending();
+                if !self.pending_launches.is_empty() || self.pending_opening.is_some() {
+                    match host::capability("process") {
+                        CapabilityState::Allowed => self.start_pending(),
+                        CapabilityState::Declined => self.declined = true,
+                        CapabilityState::Waiting | CapabilityState::Unasked => {}
+                        CapabilityState::Unavailable => {
+                            self.pending_launches.clear();
+                            self.pending_opening = None;
+                            self.declined = false;
+                            self.error = Some("Terminal isn't allowed to run programs.".into());
+                            self.save_session();
+                        }
+                    }
                 }
             }
             HostEvent::ProcessTitle((id, title)) => {
@@ -415,69 +652,266 @@ impl Terminal {
     /// "New terminal" (ctrl-`): a shell in a new pane beside. If it can't
     /// start yet, the launcher opens there instead and says why.
     fn new_terminal(&mut self) {
-        match self.start() {
-            Some(id) => {
+        match default_cwd() {
+            Ok(cwd) => self.new_terminal_in(cwd),
+            Err(err) => {
+                self.error = Some(err);
+                self.pending_error_opening = true;
+                host::open(LAUNCHER, Placement::Beside);
+            }
+        }
+    }
+
+    /// Start a new shell in `cwd`, opening it beside or falling back to the
+    /// launcher pane if permission or spawn failed.
+    fn new_terminal_in(&mut self, cwd: String) {
+        match self.open_term(cwd.clone(), true) {
+            Ok(id) => {
                 self.focus_next = Some(id.clone());
                 host::open(&Ref::terminal(id).as_string(), Placement::Beside);
             }
-            None => host::open(LAUNCHER, Placement::Beside),
+            Err(SpawnError::Permission) => {
+                self.pending_opening = Some(cwd);
+                self.save_session();
+                host::open(LAUNCHER, Placement::Beside);
+            }
+            Err(SpawnError::Failed) => {
+                self.pending_error_opening = true;
+                host::open(LAUNCHER, Placement::Beside);
+            }
         }
     }
 
     /// The launcher (`terminal:new`, "New terminal") in view `view`: a new
     /// shell, which the pane then shows instead (once per view). Returns its
-    /// id; "" if it couldn't start, and the pane says why. While a terminal
-    /// waits for permission or an error shows, it doesn't try again.
+    /// id; "" if it couldn't start, and the pane says why. While a launcher
+    /// waits for permission or shows an error, it doesn't try again.
     fn launch(&mut self, view: u64) -> String {
         if let Some(id) = self.launched.get(&view) {
             return id.clone();
         }
-        let id = if self.pending.is_some() || self.error.is_some() { None } else { self.start() };
-        let id = id.unwrap_or_default();
-        self.launched.insert(view, id.clone());
-        if !id.is_empty() {
-            self.show_launched(&id);
+        if self.is_pending_view(view) {
+            return String::new();
+        }
+        let views = host::views();
+        let focused = host::focused_view();
+        let (id, save) = self.launch_with(
+            view,
+            &views,
+            focused,
+            default_cwd,
+            || host::capability("process"),
+            Self::spawn,
+            apply_launch_placement,
+        );
+        if save {
+            self.save_session();
         }
         id
     }
 
-    /// Terminal `id` was started for a launcher: show it in that pane.
-    fn show_launched(&mut self, id: &str) {
-        self.focus_next = Some(id.to_owned());
-        host::call_plugin(
-            "hal.layouts",
-            "show-instead",
-            &[LAUNCHER.to_owned(), Ref::terminal(id).as_string()],
-        );
-    }
-
-    /// Start the terminal that waited for permission, in a launcher still
-    /// waiting for one if there is (else in a pane beside).
-    fn start_pending(&mut self) {
-        let cwd = match self.pending.clone().map_or_else(default_cwd, Ok) {
+    /// Core of [`Self::launch`], parameterized on host queries for unit tests.
+    /// Returns `(terminal_id_or_empty, should_save_session)`.
+    #[allow(clippy::too_many_arguments)]
+    fn launch_with(
+        &mut self,
+        view: u64,
+        views: &[ViewEntry],
+        focused_view: Option<u64>,
+        cwd_fn: impl FnOnce() -> Result<String, String>,
+        mut cap_fn: impl FnMut() -> CapabilityState,
+        mut spawn_fn: impl FnMut(&mut Self, &str) -> Result<String, SpawnError>,
+        mut on_placed: impl FnMut(LaunchPlacement, &str),
+    ) -> (String, bool) {
+        if let Some(id) = self.launched.get(&view) {
+            return (id.clone(), false);
+        }
+        if self.is_pending_view(view) {
+            return (String::new(), false);
+        }
+        let slot = slot_of_view(view, views);
+        // Returning launcher whose slot already holds a pending captured cwd:
+        // keep waiting if permission is still Waiting/Declined, or spawn in its
+        // captured cwd now if permission was granted while offscreen.
+        if let Some(s) = slot.as_deref()
+            && let Some(ix) =
+                self.pending_launches.iter().position(|p| p.slot.as_deref() == Some(s))
+        {
+            if matches!(cap_fn(), CapabilityState::Waiting | CapabilityState::Declined) {
+                self.pending_launches[ix].view = Some(view);
+                return (String::new(), false);
+            }
+            let entry = self.pending_launches.remove(ix);
+            return match spawn_fn(self, &entry.cwd) {
+                Ok(id) => {
+                    let is_focused = focused_view == Some(view);
+                    self.tabs.push(Term {
+                        id: id.clone(),
+                        title: None,
+                        cwd: entry.cwd,
+                        exited: None,
+                    });
+                    if is_focused {
+                        self.note_active(&id);
+                        self.focus_next = Some(id.clone());
+                    }
+                    self.launched.insert(view, id.clone());
+                    on_placed(plan_launch_placement(Some(s), is_focused), &id);
+                    (id, true)
+                }
+                Err(SpawnError::Permission) => {
+                    self.pending_launches.push(PendingLaunch {
+                        view: Some(view),
+                        slot: entry.slot,
+                        cwd: entry.cwd,
+                    });
+                    (String::new(), true)
+                }
+                Err(SpawnError::Failed) => {
+                    self.launched.insert(view, String::new());
+                    (String::new(), true)
+                }
+            };
+        }
+        if let Some(cwd) = self.pending_opening.take() {
+            self.pending_launches.push(PendingLaunch { view: Some(view), slot, cwd });
+            return (String::new(), true);
+        }
+        if std::mem::take(&mut self.pending_error_opening) {
+            self.launched.insert(view, String::new());
+            return (String::new(), false);
+        }
+        // If an offscreen slot is waiting to rebind and this brand-new view
+        // isn't in `views` yet, wait one frame for `ViewsChanged` to reveal its
+        // slot so a returning launcher keeps its captured cwd.
+        if slot.is_none()
+            && !views.iter().any(|v| v.id == view)
+            && self.pending_launches.iter().any(|p| p.view.is_none() && p.slot.is_some())
+        {
+            return (String::new(), false);
+        }
+        let cwd = match cwd_fn() {
             Ok(cwd) => cwd,
             Err(err) => {
                 self.error = Some(err);
-                return;
+                self.launched.insert(view, String::new());
+                return (String::new(), false);
             }
         };
-        let Some(id) = self.open_term(cwd) else { return };
-        match self.launched.iter_mut().find(|(_, launched)| launched.is_empty()) {
-            Some((_, launched)) => {
-                launched.clone_from(&id);
-                self.show_launched(&id);
-            }
-            None => {
+        if !self.pending_launches.is_empty()
+            && matches!(cap_fn(), CapabilityState::Waiting | CapabilityState::Declined)
+        {
+            self.pending_launches.push(PendingLaunch { view: Some(view), slot, cwd });
+            return (String::new(), true);
+        }
+        match spawn_fn(self, &cwd) {
+            Ok(id) => {
+                self.tabs.push(Term { id: id.clone(), title: None, cwd, exited: None });
+                self.note_active(&id);
+                self.launched.insert(view, id.clone());
                 self.focus_next = Some(id.clone());
-                host::open(&Ref::terminal(id).as_string(), Placement::Beside);
+                on_placed(plan_launch_placement(slot.as_deref(), true), &id);
+                (id, true)
+            }
+            Err(SpawnError::Permission) => {
+                self.pending_launches.push(PendingLaunch { view: Some(view), slot, cwd });
+                (String::new(), true)
+            }
+            Err(SpawnError::Failed) => {
+                self.launched.insert(view, String::new());
+                (String::new(), false)
+            }
+        }
+    }
+
+    /// Start currently mounted launchers that waited for permission, each in
+    /// its own captured checkout and targeted pane slot, without stealing
+    /// focus. Offscreen entries stay pending and spawn lazily when their
+    /// workspace returns (avoiding orphan shells for closed panes).
+    fn start_pending(&mut self) {
+        let views = host::views();
+        let offscreen = host::offscreen();
+        let focused = host::focused_view();
+        self.resolve_pending_with(
+            &views,
+            &offscreen,
+            focused,
+            Self::spawn,
+            apply_launch_placement,
+            |id| host::open(&Ref::terminal(id).as_string(), Placement::Beside),
+        );
+        self.save_session();
+    }
+
+    /// Core of [`Self::start_pending`], parameterized on host interactions for
+    /// unit tests.
+    fn resolve_pending_with(
+        &mut self,
+        views: &[ViewEntry],
+        offscreen: &[String],
+        focused_view: Option<u64>,
+        mut spawn_fn: impl FnMut(&mut Self, &str) -> Result<String, SpawnError>,
+        mut on_placed: impl FnMut(LaunchPlacement, &str),
+        mut on_open_beside: impl FnMut(&str),
+    ) {
+        self.sync_pending_views(views, offscreen);
+        let entries = std::mem::take(&mut self.pending_launches);
+        let mut remaining = Vec::new();
+        for entry in entries {
+            // Only spawn launchers currently mounted on screen: offscreen
+            // entries stay pending and spawn when their pane mounts again (so
+            // a closed pane can never leak an orphan shell when another
+            // workspace still has an offscreen launcher).
+            let Some(vid) = entry.view else {
+                remaining.push(entry);
+                continue;
+            };
+            let is_focused = Some(vid) == focused_view;
+            let placement = plan_launch_placement(entry.slot.as_deref(), is_focused);
+            match spawn_fn(self, &entry.cwd) {
+                Ok(id) => {
+                    self.tabs.push(Term {
+                        id: id.clone(),
+                        title: None,
+                        cwd: entry.cwd,
+                        exited: None,
+                    });
+                    if is_focused {
+                        self.note_active(&id);
+                        self.focus_next = Some(id.clone());
+                    }
+                    self.launched.insert(vid, id.clone());
+                    on_placed(placement, &id);
+                }
+                Err(SpawnError::Permission) => remaining.push(entry),
+                Err(SpawnError::Failed) => {
+                    self.launched.insert(vid, String::new());
+                }
+            }
+        }
+        self.pending_launches = remaining;
+
+        if let Some(cwd) = self.pending_opening.take() {
+            match spawn_fn(self, &cwd) {
+                Ok(id) => {
+                    self.tabs.push(Term { id: id.clone(), title: None, cwd, exited: None });
+                    self.note_active(&id);
+                    self.focus_next = Some(id.clone());
+                    on_open_beside(&id);
+                }
+                Err(SpawnError::Permission) => {
+                    self.pending_opening = Some(cwd);
+                }
+                Err(SpawnError::Failed) => {}
             }
         }
     }
 
     /// One terminal (a `terminal:` reference), in a pane of its own. `id` is
     /// "" for a launcher that couldn't start one.
-    fn single(&self, id: &str) -> El {
-        let waiting = self.pending.is_some() || self.declined;
+    fn single(&self, view: u64, id: &str) -> El {
+        let waiting =
+            id.is_empty() && (self.is_pending_view(view) || self.pending_opening.is_some());
         let body = match self.tabs.iter().find(|t| t.id == id) {
             Some(term) => self.terminal_body(term),
             // The permission bar says what's happening.
@@ -519,6 +953,7 @@ impl Terminal {
         {
             self.tabs = saved.tabs;
             self.active = saved.active;
+            self.recent = saved.recent;
             self.next = saved.next;
             self.closing = saved.closing;
         }
@@ -555,8 +990,10 @@ impl Terminal {
         if let Some(n) = highest {
             self.next = self.next.max(n + 1);
         }
+        self.recent.retain(|id| self.tabs.iter().any(|t| &t.id == id));
         if !self.active.as_ref().is_some_and(|a| self.tabs.iter().any(|t| &t.id == a)) {
-            self.active = self.tabs.last().map(|t| t.id.clone());
+            self.active =
+                self.recent.last().cloned().or_else(|| self.tabs.last().map(|t| t.id.clone()));
         }
         self.save_session();
     }
@@ -565,12 +1002,12 @@ impl Terminal {
         host::state_set(STATE_KEY, util::save(self).as_deref());
     }
 
-    fn spawn(&mut self, cwd: &str) -> Option<String> {
+    fn spawn(&mut self, cwd: &str) -> Result<String, SpawnError> {
         let command = self.shell.split_whitespace().map(str::to_owned).collect();
         self.spawn_command(cwd, command)
     }
 
-    fn spawn_command(&mut self, cwd: &str, command: Vec<String>) -> Option<String> {
+    fn spawn_command(&mut self, cwd: &str, command: Vec<String>) -> Result<String, SpawnError> {
         let id = format!("term-{}", self.next);
         self.next += 1;
         let custom = !command.is_empty();
@@ -589,40 +1026,27 @@ impl Terminal {
         match host::process_spawn(&id, &opts) {
             Ok(()) => {
                 self.error = None;
-                self.pending = None;
                 self.declined = false;
-                Some(id)
+                Ok(id)
             }
             Err(err) => {
                 // Permission problems get their own friendly state (the
                 // host's messages are written for developers).
                 match host::capability("process") {
                     CapabilityState::Waiting | CapabilityState::Unasked => {
-                        self.pending = Some(cwd.to_owned());
                         self.declined = false;
+                        Err(SpawnError::Permission)
                     }
                     CapabilityState::Declined => {
-                        self.pending = Some(cwd.to_owned());
                         self.declined = true;
+                        Err(SpawnError::Permission)
                     }
                     CapabilityState::Allowed | CapabilityState::Unavailable => {
                         let what = if custom { "command" } else { "a shell" };
                         self.error = Some(format!("Couldn't start {what}: {err}"));
+                        Err(SpawnError::Failed)
                     }
                 }
-                None
-            }
-        }
-    }
-
-    /// A new shell in the active thread's folder; its id, or `None` if it
-    /// couldn't start (see `error` and `pending`).
-    fn start(&mut self) -> Option<String> {
-        match default_cwd() {
-            Ok(cwd) => self.open_term(cwd),
-            Err(err) => {
-                self.error = Some(err);
-                None
             }
         }
     }
@@ -633,16 +1057,19 @@ impl Terminal {
     fn take_focus(&mut self, view: u64, id: &str) {
         if self.focus_next.as_deref() == Some(id) {
             self.focus_next = None;
+            self.note_active(id);
             host::set_timer(30, &format!("{FOCUS}{view}"));
         }
     }
 
-    fn open_term(&mut self, cwd: String) -> Option<String> {
+    fn open_term(&mut self, cwd: String, activate: bool) -> Result<String, SpawnError> {
         let id = self.spawn(&cwd)?;
         self.tabs.push(Term { id: id.clone(), title: None, cwd, exited: None });
-        self.active = Some(id.clone());
+        if activate {
+            self.note_active(&id);
+        }
         self.save_session();
-        Some(id)
+        Ok(id)
     }
 
     fn close(&mut self, id: &str) {
@@ -655,8 +1082,10 @@ impl Terminal {
             // Forgotten when it exits (see `on_host_event`).
             self.closing.push(id.to_owned());
         }
+        self.recent.retain(|r| r != id);
         if self.active.as_deref() == Some(id) {
-            self.active = self.tabs.last().map(|t| t.id.clone());
+            self.active =
+                self.recent.last().cloned().or_else(|| self.tabs.last().map(|t| t.id.clone()));
         }
         self.save_session();
     }
@@ -666,12 +1095,11 @@ impl Terminal {
     fn restart(&mut self, id: &str) {
         let Some(ix) = self.tabs.iter().position(|t| t.id == id) else { return };
         let cwd = self.tabs[ix].cwd.clone();
-        let Some(new_id) = self.spawn(&cwd) else { return };
+        let Ok(new_id) = self.spawn(&cwd) else { return };
         host::process_forget(id);
         self.tabs[ix] = Term { id: new_id.clone(), title: None, cwd, exited: None };
-        if self.active.as_deref() == Some(id) {
-            self.active = Some(new_id.clone());
-        }
+        self.recent.retain(|r| r != id);
+        self.note_active(&new_id);
         self.save_session();
         self.focus_next = Some(new_id.clone());
         host::call_plugin(
@@ -869,26 +1297,90 @@ fn error_bar(err: &str) -> El {
         .child(icon_button("x").tooltip("Dismiss").on_click("dismiss-error"))
 }
 
-/// The active thread's folder, else the home folder. A thread on another
-/// computer has no folder here, and a terminal for it isn't one in this
-/// computer's home folder either: `Err` says so.
-fn default_cwd() -> Result<String, String> {
-    let thread = host::active_thread();
-    if thread.as_deref().is_some_and(hal_sdk::is_remote) {
-        return Err("The thread you're in is on another computer: a terminal there isn't \
-                    available."
-            .into());
-    }
-    Ok(thread
-        .and_then(|id| host::thread(&id))
-        .map(|t| t.cwd)
-        .filter(|cwd| !cwd.is_empty())
-        .unwrap_or_else(home_dir))
+/// Normalize trailing slashes for exact checkout matching (`/` stays `/`).
+fn normalize_cwd(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() && path.starts_with('/') { "/" } else { trimmed }
 }
 
-/// The sandbox has no environment, so $HOME is usually unset: infer it from
-/// a project path under /Users/<name>, else the filesystem root.
+fn same_cwd(a: &str, b: &str) -> bool {
+    normalize_cwd(a) == normalize_cwd(b)
+}
+
+/// The non-empty layout slot of `view`, if `views` lists it.
+fn slot_of_view(view: u64, views: &[ViewEntry]) -> Option<String> {
+    views.iter().find(|v| v.id == view && !v.slot.is_empty()).map(|v| v.slot.clone())
+}
+
+/// The concrete terminal id shown in `view` (excluding `"new"`), if any.
+fn terminal_id_of_view(view: u64, views: &[ViewEntry]) -> Option<String> {
+    let entry = views.iter().find(|v| v.id == view && v.plugin == ID && v.surface == "single")?;
+    let id = Ref::parse(&entry.reference)?.id_of(Ref::TERMINAL)?.to_owned();
+    (id != "new" && !id.is_empty()).then_some(id)
+}
+
+fn plan_launch_placement(slot: Option<&str>, is_focused: bool) -> LaunchPlacement {
+    if let Some(slot) = slot.filter(|s| !s.is_empty()) {
+        LaunchPlacement::ReplaceInPane { slot: slot.to_owned(), focus: is_focused }
+    } else {
+        LaunchPlacement::ShowInstead
+    }
+}
+
+fn apply_launch_placement(placement: LaunchPlacement, id: &str) {
+    let term_ref = Ref::terminal(id).as_string();
+    match placement {
+        LaunchPlacement::ReplaceInPane { slot, focus } => {
+            let mut args = vec![slot, LAUNCHER.to_owned(), term_ref];
+            if focus {
+                args.push("focus".to_owned());
+            }
+            host::call_plugin("hal.layouts", "replace-in-pane", &args);
+        }
+        LaunchPlacement::ShowInstead => {
+            host::call_plugin("hal.layouts", "show-instead", &[LAUNCHER.to_owned(), term_ref]);
+        }
+    }
+}
+
+/// Resolve the default working directory for an interactive terminal from
+/// workspace context `here`: remote workspaces are rejected rather than
+/// falling back to local `$HOME`.
+fn resolve_cwd(
+    here: &workspace::Here,
+    folder: impl FnOnce(&workspace::Here) -> Option<String>,
+    fallback_home: impl FnOnce() -> String,
+) -> Result<String, String> {
+    if here.remote() {
+        return Err(REMOTE_UNAVAILABLE.into());
+    }
+    Ok(folder(here).filter(|d| !d.is_empty()).unwrap_or_else(fallback_home))
+}
+
+/// Provider sign-in and Claude's limit reset run locally on this Mac, so fall
+/// back to `fallback_home` when invoked from a remote workspace.
+fn run_command_cwd(
+    default: Result<String, String>,
+    fallback_home: impl FnOnce() -> String,
+) -> String {
+    default.unwrap_or_else(|_| fallback_home())
+}
+
+/// The current workspace's checkout folder, else the home folder. A remote
+/// thread or project has no folder here, and a terminal for it isn't one in
+/// this computer's home folder either: `Err` says so.
+fn default_cwd() -> Result<String, String> {
+    let here = workspace::here().or_active_thread();
+    resolve_cwd(&here, workspace::Here::folder, home_dir)
+}
+
+/// The user's home folder (`host::home_dir`), falling back to `$HOME`, a
+/// project path under `/Users/<name>`, or `/`.
 fn home_dir() -> String {
+    let home = host::home_dir();
+    if !home.is_empty() {
+        return home;
+    }
     if let Ok(home) = std::env::var("HOME")
         && !home.is_empty()
     {
@@ -952,5 +1444,469 @@ mod login_tests {
         let mut retitled = vec!["Codex login".to_owned()];
         retitled.extend(["/usr/bin/env", "claude", "/limit-reset"].map(str::to_owned));
         assert!(!claude_limit_reset_args(&retitled));
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    fn term(id: &str, cwd: &str, exited: Option<Option<i32>>) -> Term {
+        Term { id: id.into(), title: None, cwd: cwd.into(), exited }
+    }
+
+    fn view_entry(id: u64, slot: &str, reference: &str) -> ViewEntry {
+        ViewEntry {
+            id,
+            plugin: ID.into(),
+            surface: "single".into(),
+            reference: reference.into(),
+            props: String::new(),
+            parent: None,
+            slot: slot.into(),
+        }
+    }
+
+    #[test]
+    fn default_cwd_rejects_remote_workspaces_and_uses_local_or_home() {
+        let remote_thread = workspace::Here::Thread("remote:srv1:t1".into());
+        assert_eq!(
+            resolve_cwd(
+                &remote_thread,
+                |_| unreachable!("remote never queries folder"),
+                || { "/Users/me".into() }
+            ),
+            Err(REMOTE_UNAVAILABLE.into())
+        );
+
+        let remote_project = workspace::Here::Project("remote:srv1:/srv/app".into());
+        assert_eq!(
+            resolve_cwd(
+                &remote_project,
+                |_| unreachable!("remote never queries folder"),
+                || { "/Users/me".into() }
+            ),
+            Err(REMOTE_UNAVAILABLE.into())
+        );
+
+        let local_wt = workspace::Here::Thread("t-wt".into());
+        assert_eq!(
+            resolve_cwd(
+                &local_wt,
+                |_| Some("/repo/.hal/worktrees/feat".into()),
+                || "/Users/me".into(),
+            ),
+            Ok("/repo/.hal/worktrees/feat".into())
+        );
+
+        let local_project = workspace::Here::Project("/repo".into());
+        assert_eq!(
+            resolve_cwd(&local_project, |_| Some("/repo".into()), || "/Users/me".into()),
+            Ok("/repo".into())
+        );
+
+        let empty = workspace::Here::Nothing;
+        assert_eq!(resolve_cwd(&empty, |_| None, || "/Users/me".into()), Ok("/Users/me".into()));
+    }
+
+    #[test]
+    fn provider_run_command_falls_back_to_home_from_remote_workspace() {
+        assert_eq!(
+            run_command_cwd(Err(REMOTE_UNAVAILABLE.into()), || "/Users/me".into()),
+            "/Users/me"
+        );
+        assert_eq!(run_command_cwd(Ok("/repo".into()), || "/Users/me".into()), "/repo");
+    }
+
+    #[test]
+    fn toggle_reuses_exact_checkout_live_terminal_only() {
+        let mut t = Terminal {
+            tabs: vec![
+                term("term-0", "/repo", None),
+                term("term-1", "/repo/.hal/worktrees/wt1", None),
+                term("term-2", "/repo", Some(Some(0))),
+                term("term-3", "/repo/", None),
+            ],
+            ..Terminal::default()
+        };
+        // Active is a sibling worktree: toggling in `/repo` must NOT reuse it
+        // and must NOT reuse exited `term-2`; picks most recent live `/repo` (`term-3`).
+        t.note_active("term-1");
+        assert_eq!(t.pick_toggle_target("/repo").as_deref(), Some("term-3"));
+
+        // Focusing `term-0` makes it preferred over newer `term-3` for `/repo`.
+        t.note_active("term-0");
+        assert_eq!(t.pick_toggle_target("/repo").as_deref(), Some("term-0"));
+
+        // Switching active to sibling worktree `term-1` still remembers `term-0`
+        // as the most recently focused live terminal for `/repo`.
+        t.note_active("term-1");
+        assert_eq!(t.pick_toggle_target("/repo").as_deref(), Some("term-0"));
+
+        // A second sibling worktree has no matching live terminal -> None (start new).
+        assert_eq!(t.pick_toggle_target("/repo/.hal/worktrees/wt2"), None);
+
+        // If the only matching terminal has exited -> None (start new).
+        t.tabs = vec![term("term-2", "/repo", Some(Some(0)))];
+        t.active = Some("term-2".into());
+        assert_eq!(t.pick_toggle_target("/repo"), None);
+    }
+
+    #[test]
+    fn pending_launch_keeps_captured_cwd_and_avoids_focus_steal_in_background() {
+        let mut t = Terminal::default();
+        t.tabs.push(term("term-ws2", "/ws2/app", None));
+        t.note_active("term-ws2");
+
+        // Launcher A opened in Workspace 1 (`view = 10`, `cwd = "/ws1/repo"`),
+        // then learned its slot `"pane-3"` from `ViewsChanged`.
+        t.pending_launches.push(PendingLaunch {
+            view: Some(10),
+            slot: None,
+            cwd: "/ws1/repo".into(),
+        });
+        t.sync_pending_views(&[view_entry(10, "pane-3", LAUNCHER)], &[]);
+        assert_eq!(t.pending_launches[0].slot.as_deref(), Some("pane-3"));
+
+        // User switches to Workspace 2: view 10 unmounts, `"terminal:new"` is now
+        // offscreen, and Workspace 2 has an unfocused launcher B (`view = 22`,
+        // `slot = "pane-7"`, `cwd = "/ws2/app"`).
+        t.pending_launches.push(PendingLaunch {
+            view: Some(22),
+            slot: Some("pane-7".into()),
+            cwd: "/ws2/app".into(),
+        });
+        let ws2_views =
+            vec![view_entry(20, "pane-6", "terminal:term-ws2"), view_entry(22, "pane-7", LAUNCHER)];
+        let offscreen = vec![LAUNCHER.to_owned()];
+
+        // Permission granted while focused on `view = 20` (NOT launcher B).
+        // Offscreen launcher A stays pending (spawns lazily on return); mounted
+        // launcher B spawns without stealing focus or overwriting `active`.
+        let mut spawned_cwds = Vec::new();
+        let mut placements = Vec::new();
+        let mut beside = Vec::new();
+        let mut next_id = 100u64;
+        t.resolve_pending_with(
+            &ws2_views,
+            &offscreen,
+            Some(20),
+            |_, cwd| {
+                spawned_cwds.push(cwd.to_owned());
+                let id = format!("term-{next_id}");
+                next_id += 1;
+                Ok(id)
+            },
+            |placement, id| placements.push((placement, id.to_owned())),
+            |id| beside.push(id.to_owned()),
+        );
+
+        assert_eq!(spawned_cwds, vec!["/ws2/app"]);
+        assert_eq!(
+            placements,
+            vec![(
+                LaunchPlacement::ReplaceInPane { slot: "pane-7".into(), focus: false },
+                "term-100".into()
+            )]
+        );
+        assert!(beside.is_empty());
+        assert_eq!(t.focus_next, None);
+        assert_eq!(t.active.as_deref(), Some("term-ws2"));
+        assert_eq!(t.pending_launches.len(), 1);
+        assert_eq!(t.pending_launches[0].slot.as_deref(), Some("pane-3"));
+        assert_eq!(t.pending_launches[0].cwd, "/ws1/repo");
+
+        // When user switches back to Workspace 1 (`view = 42` in `"pane-3"`),
+        // `launch_with` spawns launcher A in its captured `"/ws1/repo"` (even
+        // if `default_cwd` would return another folder) and places it in `"pane-3"`.
+        spawned_cwds.clear();
+        placements.clear();
+        let ws1_return = vec![view_entry(42, "pane-3", LAUNCHER)];
+        let (launched_id, save) = t.launch_with(
+            42,
+            &ws1_return,
+            Some(42),
+            || Ok("/should-not-be-used".into()),
+            || CapabilityState::Allowed,
+            |_, cwd| {
+                spawned_cwds.push(cwd.to_owned());
+                let id = format!("term-{next_id}");
+                next_id += 1;
+                Ok(id)
+            },
+            |placement, id| placements.push((placement, id.to_owned())),
+        );
+        assert!(save);
+        assert_eq!(launched_id, "term-101");
+        assert_eq!(spawned_cwds, vec!["/ws1/repo"]);
+        assert_eq!(
+            placements,
+            vec![(
+                LaunchPlacement::ReplaceInPane { slot: "pane-3".into(), focus: true },
+                "term-101".into()
+            )]
+        );
+        assert_eq!(t.focus_next.as_deref(), Some("term-101"));
+        assert_eq!(t.active.as_deref(), Some("term-101"));
+        assert!(t.pending_launches.is_empty());
+
+        // Focused launcher in Workspace 2 gets `"focus"` and `focus_next`.
+        t.pending_launches.push(PendingLaunch {
+            view: Some(30),
+            slot: Some("pane-8".into()),
+            cwd: "/ws2/app".into(),
+        });
+        let ws2_views_focused = vec![view_entry(30, "pane-8", LAUNCHER)];
+        placements.clear();
+        spawned_cwds.clear();
+        t.resolve_pending_with(
+            &ws2_views_focused,
+            &[],
+            Some(30),
+            |_, cwd| {
+                spawned_cwds.push(cwd.to_owned());
+                let id = format!("term-{next_id}");
+                next_id += 1;
+                Ok(id)
+            },
+            |placement, id| placements.push((placement, id.to_owned())),
+            |id| beside.push(id.to_owned()),
+        );
+        assert_eq!(spawned_cwds, vec!["/ws2/app"]);
+        assert_eq!(
+            placements,
+            vec![(
+                LaunchPlacement::ReplaceInPane { slot: "pane-8".into(), focus: true },
+                "term-102".into()
+            )]
+        );
+        assert_eq!(t.focus_next.as_deref(), Some("term-102"));
+        assert_eq!(t.active.as_deref(), Some("term-102"));
+    }
+
+    #[test]
+    fn closed_pane_while_another_launcher_is_offscreen_never_spawns_orphan_shell() {
+        let mut t = Terminal::default();
+        // Launcher A (`pane-3`, `/ws1`) and Launcher B (`pane-7`, `/ws2`) both wait.
+        t.pending_launches.push(PendingLaunch {
+            view: None,
+            slot: Some("pane-3".into()),
+            cwd: "/ws1".into(),
+        });
+        t.pending_launches.push(PendingLaunch {
+            view: None,
+            slot: Some("pane-7".into()),
+            cwd: "/ws2".into(),
+        });
+
+        // User closed pane-3, while pane-7 is still offscreen so `offscreen`
+        // still contains `"terminal:new"`. Permission is granted in Workspace 3.
+        let mut spawned = Vec::new();
+        let mut placements = Vec::new();
+        t.resolve_pending_with(
+            &[],
+            &[LAUNCHER.to_owned()],
+            None,
+            |_, cwd| {
+                spawned.push(cwd.to_owned());
+                Ok("term-orphan".into())
+            },
+            |p, id| placements.push((p, id.to_owned())),
+            |_| unreachable!("no pending_opening"),
+        );
+        // Neither offscreen entry spawns prematurely -> zero orphan shells!
+        assert!(spawned.is_empty());
+        assert!(placements.is_empty());
+        assert!(t.tabs.is_empty());
+
+        // User switches back to Workspace 2: only B (`pane-7`) mounts and spawns.
+        let ws2_views = vec![view_entry(55, "pane-7", LAUNCHER)];
+        let (id, save) = t.launch_with(
+            55,
+            &ws2_views,
+            Some(55),
+            || unreachable!("uses captured cwd"),
+            || CapabilityState::Allowed,
+            |_, cwd| {
+                spawned.push(cwd.to_owned());
+                Ok("term-b".into())
+            },
+            |p, id| placements.push((p, id.to_owned())),
+        );
+        assert!(save);
+        assert_eq!(id, "term-b");
+        assert_eq!(spawned, vec!["/ws2"]);
+        assert_eq!(
+            placements,
+            vec![(
+                LaunchPlacement::ReplaceInPane { slot: "pane-7".into(), focus: true },
+                "term-b".into()
+            )]
+        );
+
+        // Now no launcher remains offscreen; ViewsChanged prunes dead pane-3.
+        t.sync_pending_views(&[], &[]);
+        assert!(t.pending_launches.is_empty());
+        assert_eq!(t.tabs.len(), 1);
+        assert_eq!(t.tabs[0].cwd, "/ws2");
+    }
+
+    #[test]
+    fn launch_with_rebinds_slot_and_respects_waiting_or_declined_capability() {
+        for cap in [CapabilityState::Waiting, CapabilityState::Declined] {
+            let mut t = Terminal::default();
+            t.pending_launches.push(PendingLaunch {
+                view: None,
+                slot: Some("pane-3".into()),
+                cwd: "/ws1".into(),
+            });
+
+            // Returning launcher in `"pane-3"` rebinds view id without spawning.
+            let ws1_views = vec![view_entry(42, "pane-3", LAUNCHER)];
+            let (id, save) = t.launch_with(
+                42,
+                &ws1_views,
+                Some(42),
+                || unreachable!("rebinds existing slot"),
+                || cap,
+                |_, _| unreachable!("must not spawn while Waiting/Declined"),
+                |_, _| unreachable!(),
+            );
+            assert!(id.is_empty());
+            assert!(!save);
+            assert_eq!(t.pending_launches.len(), 1);
+            assert_eq!(t.pending_launches[0].view, Some(42));
+            assert_eq!(t.pending_launches[0].cwd, "/ws1");
+
+            // A brand-new launcher in `"pane-9"` records its own captured cwd
+            // without re-invoking spawn while Waiting/Declined.
+            let ws2_views = vec![view_entry(50, "pane-9", LAUNCHER)];
+            let (id, save) = t.launch_with(
+                50,
+                &ws2_views,
+                Some(50),
+                || Ok("/ws2".into()),
+                || cap,
+                |_, _| unreachable!("must not spawn while Waiting/Declined"),
+                |_, _| unreachable!(),
+            );
+            assert!(id.is_empty());
+            assert!(save);
+            assert_eq!(t.pending_launches.len(), 2);
+            assert_eq!(t.pending_launches[1].slot.as_deref(), Some("pane-9"));
+            assert_eq!(t.pending_launches[1].cwd, "/ws2");
+        }
+
+        // Duplicate interim entry racing with an existing offscreen slot:
+        // `sync_pending_views` preserves the original slot's captured cwd.
+        let mut t = Terminal::default();
+        t.pending_launches.push(PendingLaunch {
+            view: None,
+            slot: Some("pane-3".into()),
+            cwd: "/ws1-original".into(),
+        });
+        t.pending_launches.push(PendingLaunch {
+            view: Some(42),
+            slot: None,
+            cwd: "/ws1-interim".into(),
+        });
+        t.sync_pending_views(&[view_entry(42, "pane-3", LAUNCHER)], &[]);
+        assert_eq!(t.pending_launches.len(), 1);
+        assert_eq!(t.pending_launches[0].view, Some(42));
+        assert_eq!(t.pending_launches[0].cwd, "/ws1-original");
+
+        // `pending_error_opening` prevents an immediate retry on the error view.
+        let mut t = Terminal { pending_error_opening: true, ..Terminal::default() };
+        let (id, save) = t.launch_with(
+            60,
+            &[view_entry(60, "pane-5", LAUNCHER)],
+            Some(60),
+            || unreachable!("error opening must not resolve cwd"),
+            || CapabilityState::Allowed,
+            |_, _| unreachable!("error opening must not spawn"),
+            |_, _| unreachable!(),
+        );
+        assert!(id.is_empty());
+        assert!(!save);
+        assert!(!t.pending_error_opening);
+        assert_eq!(t.launched.get(&60).map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn resolve_pending_with_handles_permission_failed_and_pending_opening() {
+        // Permission still denied/waiting -> keeps both launcher and pending_opening.
+        let mut t = Terminal::default();
+        t.pending_launches.push(PendingLaunch {
+            view: Some(10),
+            slot: Some("pane-3".into()),
+            cwd: "/ws1".into(),
+        });
+        t.pending_opening = Some("/ws2".into());
+        let views = vec![view_entry(10, "pane-3", LAUNCHER)];
+        t.resolve_pending_with(
+            &views,
+            &[],
+            Some(10),
+            |_, _| Err(SpawnError::Permission),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert_eq!(t.pending_launches.len(), 1);
+        assert_eq!(t.pending_opening.as_deref(), Some("/ws2"));
+
+        // Non-permission spawn failure -> drops both and records empty launched for view.
+        t.resolve_pending_with(
+            &views,
+            &[],
+            Some(10),
+            |_, _| Err(SpawnError::Failed),
+            |_, _| unreachable!(),
+            |_| unreachable!(),
+        );
+        assert!(t.pending_launches.is_empty());
+        assert_eq!(t.pending_opening, None);
+        assert_eq!(t.launched.get(&10).map(String::as_str), Some(""));
+
+        // `pending_opening` succeeds -> opens beside and focuses.
+        t.pending_opening = Some("/ws3".into());
+        let mut beside = Vec::new();
+        t.resolve_pending_with(
+            &[],
+            &[],
+            None,
+            |_, cwd| {
+                assert_eq!(cwd, "/ws3");
+                Ok("term-open".into())
+            },
+            |_, _| unreachable!(),
+            |id| beside.push(id.to_owned()),
+        );
+        assert_eq!(t.pending_opening, None);
+        assert_eq!(beside, vec!["term-open"]);
+        assert_eq!(t.active.as_deref(), Some("term-open"));
+        assert_eq!(t.focus_next.as_deref(), Some("term-open"));
+    }
+
+    #[test]
+    fn sync_pending_views_rebinds_returning_slot_and_drops_closed_launchers() {
+        let mut t = Terminal::default();
+        t.pending_launches.push(PendingLaunch {
+            view: Some(10),
+            slot: Some("pane-3".into()),
+            cwd: "/ws1/repo".into(),
+        });
+        // Switch away to Workspace 2 (launcher stays offscreen).
+        t.sync_pending_views(&[], &[LAUNCHER.to_owned()]);
+        assert_eq!(t.pending_launches.len(), 1);
+        assert_eq!(t.pending_launches[0].view, None);
+        assert_eq!(t.pending_launches[0].slot.as_deref(), Some("pane-3"));
+
+        // Switch back to Workspace 1: fresh view id 42 binds to `"pane-3"`.
+        t.sync_pending_views(&[view_entry(42, "pane-3", LAUNCHER)], &[]);
+        assert_eq!(t.pending_launches[0].view, Some(42));
+
+        // Close the launcher pane (neither on screen nor offscreen): pruned.
+        t.sync_pending_views(&[], &[]);
+        assert!(t.pending_launches.is_empty());
     }
 }

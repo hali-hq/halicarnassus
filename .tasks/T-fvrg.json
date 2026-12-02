@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-trs5"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796233478,
+      "by": "Paulius Imbrasas",
+      "text": "Landed Stage 2a (`ws-aware-stage2a` @ `3efb3130`, squash-merged to `main`): made `hal.terminal` resolve `default_cwd()` from `workspace::here().or_active_thread()` (rejecting remote workspaces with clear terminal messaging while keeping local provider sign-in working), match live exact-checkout terminals in `toggle` without mutating `self.active` in `render()`, and track per-launcher pending cwd + mounted-only permission grants with targeted `replace-in-pane`; made `hal.palette` snapshot workspace `cwd` once on `open_with()` (dropping `Topic::Views`) and fall back `self.current` from focused place to workspace thread; dropped cross-workspace `active_thread` leak in `hal.usage` `followed()`; and made `hal.git-history` distinguish remote threads/projects from empty workspaces and retry unresolved launchers with proper first-render keyboard focus. Approved by Opus 5.5 high code review on `3efb3130`.",
+      "thread": "Make Plugins Workspace Aware"
+    }
+  ],
   "created": 1796226403,
   "description": "Stage 2a (disjoint plugin directories; runs in parallel with 2b and 3 after T-trs5):\n\n- `plugins/terminal/`:\n  1. Use `workspace::here().or_active_thread()` (rejecting remote, using local checkout `.folder()`) in `default_cwd()` (including provider sign-in `call(\"run\")`).\n  2. In `toggle`, prefer a live terminal matching the exact launch checkout (never sibling worktrees), and stop mutating `self.active` inside `render()` (track last focused/created instead).\n  3. Track per-launcher pending cwd + targeted pane replacement on late capability grant, preserving focus if the user switched away.\n- `plugins/palette/`:\n  1. Switch `active_cwd()` to `workspace::here().or_active_thread().folder()`.\n  2. Keep `focused_place()` first in `open_with()`, falling back to `workspace::here().or_active_thread().thread()`.\n- `plugins/usage/`:\n  1. Drop the trailing `.or_else(host::active_thread)` from `followed()` in `pane.rs` (keeping Overview's All projects default; T-trs5 handles opening Overview in the invoking workspace).\n- `plugins/git-history/`:\n  1. Distinguish remote unavailability (`hal_sdk::remote::NOT_HERE`) from empty workspace instead of showing \"No thread to show the history of\", and allow a launcher view to resolve once a valid workspace context appears instead of sticking empty.",
   "id": "T-fvrg",
@@ -11,7 +18,7 @@
   ],
   "priority": 2,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Workspace-aware plugins 2a/3: Terminal, Palette, Usage, and Git History",
-  "updated": 1796226403
+  "updated": 1796233478
 }

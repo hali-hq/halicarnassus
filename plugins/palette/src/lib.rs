@@ -12,7 +12,7 @@ use std::borrow::Cow;
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
-    *,
+    workspace, *,
 };
 
 const INPUT: &str = "palette";
@@ -101,8 +101,12 @@ struct Palette {
     /// the palette rather than stepping back to root.
     direct: bool,
     /// Where you were when the palette opened (what had focus, else the
-    /// active thread): listed first, with its status.
+    /// workspace's thread): listed first, with its status.
     current: Option<String>,
+    /// The current workspace's local folder snapshotted in `open_with`, used by
+    /// `Mode::Files` (`Open file…`) so `render` doesn't re-query workspace
+    /// context or need `Topic::Views`.
+    cwd: Option<String>,
     /// What each row drawn last does, and whether it's in "Recent": keys
     /// and clicks act on what's on screen without building the list again.
     shown: Vec<Target>,
@@ -571,10 +575,14 @@ impl Palette {
     }
 
     fn open_with(&mut self, mode: Option<Mode>, direct: bool) {
-        // Where you are: what has focus, or the active thread when focus is
-        // in a panel such as the sidebar.
-        self.current = Self::focused_place()
-            .or_else(|| host::active_thread().map(|t| Ref::thread(t).as_string()));
+        // Where you are: what has focus, or the current workspace's thread when
+        // focus is in a panel such as the sidebar (falling back to the active
+        // thread only when the layout has no workspaces). Also snapshot the
+        // workspace's local folder once while opening (the palette is modal so
+        // the workspace cannot change while it stays open).
+        let here = workspace::here().or_active_thread();
+        self.current = resolve_current(Self::focused_place(), &here);
+        self.cwd = resolve_active_cwd(&here, workspace::Here::folder);
         self.modes.clear();
         if let Some(m) = mode {
             self.modes.push(m);
@@ -636,7 +644,7 @@ impl Palette {
     /// other commands and layouts run as usual.
     fn run(&mut self, ix: usize, choose: bool) {
         if self.stale {
-            let cwd = self.mode().and_then(|_| active_cwd());
+            let cwd = self.mode().and_then(|_| self.cwd.clone());
             self.fill(cwd.as_deref());
         }
         let Some(target) = self.shown.get(ix).cloned() else { return };
@@ -722,7 +730,7 @@ impl Plugin for Palette {
 
     fn render(&mut self, _view: &ViewInfo) -> El {
         let mode = self.mode();
-        let cwd = mode.and_then(|_| active_cwd());
+        let cwd = mode.and_then(|_| self.cwd.clone());
         let looks = self.fill(cwd.as_deref());
         self.selected = self.selected.min(looks.len().saturating_sub(1));
         let rest_label = mode.map_or("Everything else", Mode::rest_section_label);
@@ -938,13 +946,18 @@ fn remote_project_entries(
     out
 }
 
-/// The active thread's folder: none for one on another computer, whose
-/// files aren't here to list.
-fn active_cwd() -> Option<String> {
-    host::active_thread()
-        .and_then(|t| host::thread(&t))
-        .map(|t| t.cwd)
-        .filter(|cwd| !hal_sdk::is_remote(cwd))
+/// Resolve `self.current` when opening ⌘K: keep `focused` (file, terminal,
+/// conversation) first, falling back to the current workspace's thread.
+fn resolve_current(focused: Option<String>, here: &workspace::Here) -> Option<String> {
+    focused.or_else(|| here.thread().map(|t| Ref::thread(t).as_string()))
+}
+
+/// Resolve `self.cwd` when opening ⌘K: remote contexts have no local folder here.
+fn resolve_active_cwd(
+    here: &workspace::Here,
+    folder: impl FnOnce(&workspace::Here) -> Option<String>,
+) -> Option<String> {
+    (!here.remote()).then(|| folder(here)).flatten()
 }
 
 fn folder_name(path: &str) -> Option<&str> {
@@ -1512,5 +1525,64 @@ mod tests {
         let filtered = remote_project_entries(&servers, &[unknown_computer], &shares);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].look.title, "New thread in api");
+    }
+
+    #[test]
+    fn open_with_current_keeps_focused_place_and_falls_back_to_workspace_thread() {
+        let local_thread = workspace::Here::Thread("t1".into());
+        // Focused file, terminal, or conversation always wins over workspace thread.
+        assert_eq!(
+            resolve_current(Some("file:/repo/src/lib.rs".into()), &local_thread).as_deref(),
+            Some("file:/repo/src/lib.rs")
+        );
+        assert_eq!(
+            resolve_current(Some("terminal:term-1".into()), &local_thread).as_deref(),
+            Some("terminal:term-1")
+        );
+        assert_eq!(
+            resolve_current(Some("thread:t2".into()), &local_thread).as_deref(),
+            Some("thread:t2")
+        );
+
+        // When focus is in a panel (None), falls back to the workspace's thread.
+        assert_eq!(resolve_current(None, &local_thread).as_deref(), Some("thread:t1"));
+
+        // Remote thread in workspace is preserved as the current place.
+        let remote_thread = workspace::Here::Thread("remote:srv1:r1".into());
+        assert_eq!(resolve_current(None, &remote_thread).as_deref(), Some("thread:remote:srv1:r1"));
+
+        // Project-tagged or empty workspaces return None rather than leaking
+        // another workspace's active thread.
+        assert_eq!(resolve_current(None, &workspace::Here::Project("/repo".into())), None);
+        assert_eq!(resolve_current(None, &workspace::Here::Nothing), None);
+    }
+
+    #[test]
+    fn active_cwd_uses_workspace_folder_and_excludes_remote() {
+        let wt_thread = workspace::Here::Thread("t-wt".into());
+        assert_eq!(
+            resolve_active_cwd(&wt_thread, |_| Some("/repo/.hal/worktrees/feat".into())).as_deref(),
+            Some("/repo/.hal/worktrees/feat")
+        );
+
+        let local_project = workspace::Here::Project("/repo".into());
+        assert_eq!(
+            resolve_active_cwd(&local_project, |_| Some("/repo".into())).as_deref(),
+            Some("/repo")
+        );
+
+        let remote_thread = workspace::Here::Thread("remote:srv1:r1".into());
+        assert_eq!(
+            resolve_active_cwd(&remote_thread, |_| unreachable!("remote has no local folder")),
+            None
+        );
+
+        let remote_project = workspace::Here::Project("remote:srv1:/srv/app".into());
+        assert_eq!(
+            resolve_active_cwd(&remote_project, |_| unreachable!("remote has no local folder")),
+            None
+        );
+
+        assert_eq!(resolve_active_cwd(&workspace::Here::Nothing, |_| None), None);
     }
 }

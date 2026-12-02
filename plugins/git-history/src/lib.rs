@@ -351,9 +351,13 @@ struct History {
     detail_split: Vec<f32>,
     /// What the catalog lists now (`None` before the first publish).
     published: Option<Vec<String>>,
-    /// Views asked to show the launcher: the repository each became ("" if
-    /// there was no thread to take one from).
+    /// Views asked to show the launcher that resolved to a local repository.
+    /// Unresolved (empty or remote) launchers aren't recorded so later renders
+    /// retry once the workspace gets a local thread or project.
     launched: HashMap<u64, String>,
+    /// Launcher views that previously rendered unresolved (empty or remote),
+    /// so a later retry knows not to steal focus if another pane is focused.
+    waiting_launchers: HashSet<u64>,
 }
 
 impl Plugin for History {
@@ -462,17 +466,31 @@ impl Plugin for History {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         self.panes.learn(view.id);
-        if is_launcher(view) && !self.launched.contains_key(&view.id) {
-            self.launch(view.id);
-        }
-        let Some(dir) = self.repo_of(view) else {
-            return message(
-                "No thread to show the history of.",
-                Some(
-                    "Git history shows the repository of the thread this workspace shows, or of its project: \
-                     open a thread here or tag the workspace with a project, then open it again (⌥⌘G).",
-                ),
-            );
+        let dir = if is_launcher(view) {
+            match try_resolve_launcher(&mut self.launched, view.id, active_repo) {
+                LaunchOutcome::AlreadyLaunched(dir) => dir,
+                LaunchOutcome::Resolved(dir) => {
+                    let was_waiting = self.waiting_launchers.remove(&view.id);
+                    self.swap_launcher(view.id, &dir, was_waiting);
+                    dir
+                }
+                LaunchOutcome::Remote(detail) => {
+                    self.waiting_launchers.insert(view.id);
+                    return remote_message(detail);
+                }
+                LaunchOutcome::Empty => {
+                    self.waiting_launchers.insert(view.id);
+                    return empty_workspace_message();
+                }
+            }
+        } else {
+            match self.repo_of(view) {
+                Some(dir) if hal_sdk::is_remote(&dir) => {
+                    return remote_message(REMOTE_PROJECT_NOT_HERE);
+                }
+                Some(dir) => dir,
+                None => return empty_workspace_message(),
+            }
         };
         self.sync_keys();
         if self.focus_next {
@@ -562,8 +580,11 @@ impl Plugin for History {
                 self.run_pending();
             }
             UiEvent::Command(command) if command == "open" => match active_repo() {
-                Some(dir) => self.open(&dir, None),
-                None => notify_info(
+                RepoContext::Local(dir) => self.open(&dir, None),
+                RepoContext::Remote(detail) => {
+                    notify_info("Git history isn't available here", detail);
+                }
+                RepoContext::Empty => notify_info(
                     "No thread to show the history of",
                     "Git history shows the repository of the thread this workspace shows, or of its project.",
                 ),
@@ -688,10 +709,121 @@ fn is_launcher(view: &ViewInfo) -> bool {
     Ref::of(view).is_some_and(|r| r.id_of(ID) == Some(LAUNCHER))
 }
 
+/// Shown when the workspace is tagged with a remote project (no remote thread
+/// in focus, so "This thread" would be inaccurate).
+const REMOTE_PROJECT_NOT_HERE: &str =
+    "This project is on another computer: its files aren't on this one.";
+
+/// What repository the workspace on screen points at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RepoContext {
+    /// A local checkout folder (a thread's checkout or a tagged project's folder).
+    Local(String),
+    /// A remote thread or remote project: its files aren't on this computer
+    /// (carries the matching detail message).
+    Remote(&'static str),
+    /// An untagged workspace showing no thread (or a thread with no local folder).
+    Empty,
+}
+
+/// Result of resolving a launcher view (`hal.git-history:new`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LaunchOutcome {
+    /// Already resolved on an earlier render; keep showing that path.
+    AlreadyLaunched(String),
+    /// Newly resolved to a local repository; caller swaps the launcher pane.
+    Resolved(String),
+    /// Workspace is remote (not recorded in `launched`, so later renders retry).
+    Remote(&'static str),
+    /// Workspace is empty (not recorded in `launched`, so later renders retry).
+    Empty,
+}
+
+/// How [`History::swap_launcher`] replaces `hal.git-history:new` and hands
+/// over keyboard focus.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SwapPlan {
+    ReplaceInPane { slot: String, focus_arg: bool, focus_next: bool },
+    ShowInstead { focus_next: bool },
+}
+
+fn plan_launcher_swap(
+    slot: Option<&str>,
+    focused_view: Option<u64>,
+    view: u64,
+    was_waiting: bool,
+) -> SwapPlan {
+    // On initial first-render resolution, `focused_view()` may still point at
+    // the pane picker that opened this launcher, so hand focus to the new
+    // history view; on a later background retry, only when this launcher itself
+    // is focused so we never steal focus from another pane.
+    let focus_next = !was_waiting || focused_view == Some(view);
+    match slot.filter(|s| !s.is_empty()) {
+        Some(slot) => SwapPlan::ReplaceInPane {
+            slot: slot.to_owned(),
+            // `hal.layouts`' `replace_in_pane_tree` only focuses if this pane
+            // is the active tab of the focused pane in the active workspace.
+            focus_arg: true,
+            focus_next,
+        },
+        None => SwapPlan::ShowInstead { focus_next },
+    }
+}
+
+fn repo_context_for(
+    here: &workspace::Here,
+    folder: impl FnOnce(&workspace::Here) -> Option<String>,
+) -> RepoContext {
+    if here.remote() {
+        let detail = match here {
+            workspace::Here::Project(_) => REMOTE_PROJECT_NOT_HERE,
+            _ => hal_sdk::remote::NOT_HERE,
+        };
+        return RepoContext::Remote(detail);
+    }
+    match folder(here).filter(|d| !d.is_empty()) {
+        Some(dir) => RepoContext::Local(dir),
+        None => RepoContext::Empty,
+    }
+}
+
+fn try_resolve_launcher(
+    launched: &mut HashMap<u64, String>,
+    view: u64,
+    ctx: impl FnOnce() -> RepoContext,
+) -> LaunchOutcome {
+    if let Some(dir) = launched.get(&view).filter(|d| !d.is_empty()) {
+        return LaunchOutcome::AlreadyLaunched(dir.clone());
+    }
+    match ctx() {
+        RepoContext::Local(dir) => {
+            launched.insert(view, dir.clone());
+            LaunchOutcome::Resolved(dir)
+        }
+        RepoContext::Remote(detail) => LaunchOutcome::Remote(detail),
+        RepoContext::Empty => LaunchOutcome::Empty,
+    }
+}
+
 /// The repository of the workspace you're in: its thread's checkout's top
 /// folder, else its project's folder. Never another workspace's thread.
-fn active_repo() -> Option<String> {
-    workspace::here().or_active_thread().folder()
+fn active_repo() -> RepoContext {
+    let here = workspace::here().or_active_thread();
+    repo_context_for(&here, workspace::Here::folder)
+}
+
+fn remote_message(detail: &str) -> El {
+    message("Git history isn't available here.", Some(detail))
+}
+
+fn empty_workspace_message() -> El {
+    message(
+        "No thread to show the history of.",
+        Some(
+            "Git history shows the repository of the thread this workspace shows, or of its project: \
+             open a thread here or tag the workspace with a project, then open it again (⌥⌘G).",
+        ),
+    )
 }
 
 fn notify_info(title: &str, body: &str) {
@@ -720,17 +852,31 @@ impl History {
         Ref::of(view).and_then(|r| r.id_of(ID).map(str::to_owned)).filter(|d| !d.is_empty())
     }
 
-    /// View `view` shows the launcher: have its pane show the history of
-    /// the workspace you're in instead (once per view).
-    fn launch(&mut self, view: u64) {
-        let dir = active_repo().unwrap_or_default();
-        if !dir.is_empty() {
-            let launcher = Ref::new(ID, LAUNCHER).as_string();
-            let history = Ref::new(ID, dir.clone()).as_string();
-            host::call_plugin("hal.layouts", "show-instead", &[launcher, history]);
-            self.focus_next = true;
+    /// Swap a resolved launcher pane (`hal.git-history:new`) to the concrete
+    /// repository reference, using targeted `replace-in-pane` when the pane's
+    /// slot is already known.
+    fn swap_launcher(&mut self, view: u64, dir: &str, was_waiting: bool) {
+        let launcher = Ref::new(ID, LAUNCHER).as_string();
+        let history = Ref::new(ID, dir.to_owned()).as_string();
+        let focused = if was_waiting { host::focused_view() } else { None };
+        match plan_launcher_swap(self.panes.slot(view), focused, view, was_waiting) {
+            SwapPlan::ReplaceInPane { slot, focus_arg, focus_next } => {
+                let mut args = vec![slot, launcher, history];
+                if focus_arg {
+                    args.push("focus".to_owned());
+                }
+                if focus_next {
+                    self.focus_next = true;
+                }
+                host::call_plugin("hal.layouts", "replace-in-pane", &args);
+            }
+            SwapPlan::ShowInstead { focus_next } => {
+                host::call_plugin("hal.layouts", "show-instead", &[launcher, history]);
+                if focus_next {
+                    self.focus_next = true;
+                }
+            }
         }
-        self.launched.insert(view, dir);
     }
 
     fn kick(&mut self, ms: u32) {
@@ -1045,6 +1191,7 @@ impl History {
         let views = host::views();
         self.panes.sync_views(&views, ID);
         self.launched.retain(|id, _| views.iter().any(|v| v.id == *id));
+        self.waiting_launchers.retain(|id| views.iter().any(|v| v.id == *id));
         let offscreen = host::offscreen();
         let before = self.repos.len();
         self.repos.retain(|dir, repo| {
@@ -2204,5 +2351,100 @@ mod tests {
         assert_eq!(parse("[1]"), None);
         assert_eq!(parse("[0.5, -1]"), None);
         assert_eq!(parse("\"abc123\""), None);
+    }
+
+    #[test]
+    fn repo_context_distinguishes_local_remote_and_empty() {
+        let local_thread = workspace::Here::Thread("t1".into());
+        assert_eq!(
+            repo_context_for(&local_thread, |_| Some("/repo/.hal/worktrees/wt".into())),
+            RepoContext::Local("/repo/.hal/worktrees/wt".into())
+        );
+
+        let local_project = workspace::Here::Project("/repo".into());
+        assert_eq!(
+            repo_context_for(&local_project, |_| Some("/repo".into())),
+            RepoContext::Local("/repo".into())
+        );
+
+        let remote_thread = workspace::Here::Thread("remote:srv1:r1".into());
+        assert_eq!(
+            repo_context_for(&remote_thread, |_| unreachable!("remote never queries folder")),
+            RepoContext::Remote(hal_sdk::remote::NOT_HERE)
+        );
+
+        let remote_project = workspace::Here::Project("remote:srv1:/srv/app".into());
+        assert_eq!(
+            repo_context_for(&remote_project, |_| unreachable!("remote never queries folder")),
+            RepoContext::Remote(REMOTE_PROJECT_NOT_HERE)
+        );
+
+        assert_eq!(repo_context_for(&workspace::Here::Nothing, |_| None), RepoContext::Empty);
+        assert_eq!(repo_context_for(&local_project, |_| Some(String::new())), RepoContext::Empty);
+    }
+
+    #[test]
+    fn unresolved_launcher_retries_until_workspace_resolves_locally() {
+        let mut launched = HashMap::new();
+
+        // First render in an empty workspace: returns Empty and does NOT stick in `launched`.
+        assert_eq!(
+            try_resolve_launcher(&mut launched, 7, || RepoContext::Empty),
+            LaunchOutcome::Empty
+        );
+        assert!(!launched.contains_key(&7));
+
+        // Second render in a remote workspace: returns Remote and still does NOT stick.
+        assert_eq!(
+            try_resolve_launcher(&mut launched, 7, || {
+                RepoContext::Remote(hal_sdk::remote::NOT_HERE)
+            }),
+            LaunchOutcome::Remote(hal_sdk::remote::NOT_HERE)
+        );
+        assert!(!launched.contains_key(&7));
+
+        // Third render after tagging the workspace with a local project: resolves & records.
+        assert_eq!(
+            try_resolve_launcher(&mut launched, 7, || RepoContext::Local("/repo".into())),
+            LaunchOutcome::Resolved("/repo".into())
+        );
+        assert_eq!(launched.get(&7).map(String::as_str), Some("/repo"));
+
+        // Fourth render: already launched, doesn't re-invoke ctx or re-swap.
+        assert_eq!(
+            try_resolve_launcher(&mut launched, 7, || unreachable!("already launched")),
+            LaunchOutcome::AlreadyLaunched("/repo".into())
+        );
+    }
+
+    #[test]
+    fn swap_launcher_focus_decision_handles_first_render_and_background_retry() {
+        // Initial first-render resolution with known slot: `focused_view()` may
+        // still point at the pane picker (999), so pass `"focus"` AND set
+        // `focus_next` so the newly opened history pane gets keyboard focus.
+        assert_eq!(
+            plan_launcher_swap(Some("pane-3"), Some(999), 10, false),
+            SwapPlan::ReplaceInPane { slot: "pane-3".into(), focus_arg: true, focus_next: true }
+        );
+
+        // Initial first-render resolution before slot is known: `show-instead` + focus.
+        assert_eq!(
+            plan_launcher_swap(None, Some(999), 10, false),
+            SwapPlan::ShowInstead { focus_next: true }
+        );
+
+        // Later background retry while another pane (20) is focused: still pass
+        // `"focus"` to `replace-in-pane` (layouts only focuses if this pane is
+        // focused), and keep `focus_next` false so we don't steal focus.
+        assert_eq!(
+            plan_launcher_swap(Some("pane-3"), Some(20), 10, true),
+            SwapPlan::ReplaceInPane { slot: "pane-3".into(), focus_arg: true, focus_next: false }
+        );
+
+        // Later retry while this launcher view itself is focused: take focus.
+        assert_eq!(
+            plan_launcher_swap(Some("pane-3"), Some(10), 10, true),
+            SwapPlan::ReplaceInPane { slot: "pane-3".into(), focus_arg: true, focus_next: true }
+        );
     }
 }
