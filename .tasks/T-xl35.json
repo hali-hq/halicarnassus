@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1796230063,
+  "description": "From the iOS design audit (T-b5pd, finding #10 item 5, deferred as its own feature): the thread screen's header should show a subthreads pill (how many subthreads, opening them) and a link to the parent thread for a subthread, as the Android app does. Port it from the Android thread header (`mobile/android/app/src/main/java/com/halicarnassus/android/ui/ThreadScreen.kt`); the audit's spec is in /tmp/ios-design-audit/findings.md #10 while it lasts.",
+  "id": "T-xl35",
+  "labels": [
+    "mobile",
+    "ios"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "iOS thread header: subthreads pill and parent link",
+  "updated": 1796230063
+}
