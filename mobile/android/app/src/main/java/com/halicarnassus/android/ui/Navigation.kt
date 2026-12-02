@@ -680,6 +680,7 @@ private fun HomePane(
         canOpenPanels = threadPanels?.panels?.isNotEmpty() == true,
         hasContent = hasContent,
         fullWidthDrawer = true,
+        onSwipePastDrawer = onOpenProjects,
         showContentLabel = stringResource(
             if (foreground is OpenForeground.NewThread) R.string.action_back_to_draft else R.string.action_back_to_thread,
         ),

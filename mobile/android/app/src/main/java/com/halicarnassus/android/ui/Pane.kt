@@ -27,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -139,6 +140,13 @@ class PaneState internal constructor(
     internal var dragAxis: DragAxis = DragAxis.None
         private set
 
+    /** This drag began with the drawer fully shown (or filling the screen). */
+    private var dragFromOpenDrawer = false
+
+    /** How far this drag has pulled right past the fully shown drawer, in px. */
+    internal var overswipe = 0f
+        private set
+
     /** Drawer reveal fraction: 0 closed, 1 open. */
     val drawerFraction: Float
         get() = if (drawerWidth > 0f) (drawerOffset / drawerWidth).coerceIn(0f, 1f) else if (drawerOpen) 1f else 0f
@@ -235,6 +243,8 @@ class PaneState internal constructor(
     internal fun beginDrag(preferred: DragAxis? = null) {
         drawerAnim?.cancel()
         panelsAnim?.cancel()
+        dragFromOpenDrawer = preferred == null && drawerWidth > 0f && drawerOffset >= drawerWidth
+        overswipe = 0f
         dragAxis = when {
             preferred != null -> preferred
             drawerOffset > 0f -> DragAxis.Drawer
@@ -248,6 +258,20 @@ class PaneState internal constructor(
      * Returns how much horizontal movement was consumed.
      */
     fun dragBy(delta: Float): Float {
+        val used = moveBy(delta)
+        if (dragFromOpenDrawer) overswipe = (overswipe + delta - used).coerceAtLeast(0f)
+        return used
+    }
+
+    /**
+     * Whether the drag being released at `velocity` px/s pulled right past the
+     * fully shown drawer: by [thresholdPx], or flung right. It asks for
+     * whatever lies further left (the Projects drawer).
+     */
+    internal fun overswiped(velocity: Float, thresholdPx: Float, flingPx: Float): Boolean =
+        dragFromOpenDrawer && (overswipe >= thresholdPx || (overswipe > 0f && velocity > flingPx))
+
+    private fun moveBy(delta: Float): Float {
         if (delta == 0f || hasContent == false) return 0f
         if (dragAxis == DragAxis.None) {
             dragAxis = when {
@@ -438,6 +462,11 @@ fun SlidingPane(
     fullWidthDrawer: Boolean = false,
     /** What tapping the foreground's peeking edge does, for the screen reader. */
     showContentLabel: String? = null,
+    /**
+     * A swipe right on the fully shown drawer, pulling past its edge: opens
+     * what lies further left. `null`: nothing does.
+     */
+    onSwipePastDrawer: (() -> Unit)? = null,
     drawer: @Composable () -> Unit = {},
     panels: @Composable () -> Unit = {},
     content: @Composable () -> Unit,
@@ -445,6 +474,8 @@ fun SlidingPane(
     val colors = HalTheme.colors
     val density = LocalDensity.current
     val flingPx = with(density) { FLING_SPEED.toPx() }
+    val overswipePx = with(density) { OVERSWIPE.toPx() }
+    val swipePastDrawer by rememberUpdatedState(onSwipePastDrawer)
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
 
@@ -546,9 +577,13 @@ fun SlidingPane(
             .draggable(
                 state = rootDragState,
                 orientation = Orientation.Horizontal,
-                enabled = hasContent,
+                enabled = hasContent || onSwipePastDrawer != null,
                 onDragStarted = { state.beginDrag() },
-                onDragStopped = { velocity -> state.settle(velocity, flingPx) },
+                onDragStopped = { velocity ->
+                    val past = state.overswiped(velocity, overswipePx, flingPx)
+                    state.settle(velocity, flingPx)
+                    if (past) swipePastDrawer?.invoke()
+                },
             ),
     ) {
         val sideBySide = isSideBySideWidth(maxWidth)
@@ -738,4 +773,7 @@ private val MIN_DOCKED_PANELS = 300.dp
 private val MAX_DOCKED_PANELS = 420.dp
 private val EDGE = 14.dp
 private val FLING_SPEED = 400.dp
+
+/** How far past the fully shown drawer a swipe right must pull to open what's left of it (as on iOS). */
+private val OVERSWIPE = 72.dp
 private const val SCRIM = 0.45f
