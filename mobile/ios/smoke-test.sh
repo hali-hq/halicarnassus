@@ -181,8 +181,21 @@ mkdir -p "$STATE_DIR"
 # process, not one that took over the number since). Two runs may sweep the
 # same folder at once: whatever's gone is done.
 python3 - "$STATE_DIR" <<'PY'
-import json, os, shutil, subprocess, sys
+import json, os, shutil, subprocess, sys, time
 folder = sys.argv[1]
+# ps in the C locale: its dates in English, as strptime reads them.
+C = dict(os.environ, LC_ALL="C")
+
+def started_by(pid, written):
+    """Whether process `pid` started no later than its entry was written
+    (`ps` gives whole seconds), so it isn't one that took the number since."""
+    out = subprocess.run(["ps", "-p", pid, "-o", "lstart="], capture_output=True, text=True, env=C).stdout.strip()
+    try:
+        start = time.mktime(time.strptime(out, "%a %b %d %H:%M:%S %Y"))
+    except ValueError:
+        return False
+    return start <= written
+
 # What each kind of process is (a build step: build-core.sh, sh -c, xcodebuild
 # or simctl's bootstatus).
 COMM = {"lane": {"bash"}, "build": {"bash", "sh", "xcodebuild", "xcrun", "simctl"},
@@ -192,6 +205,15 @@ try:
 except OSError:
     names = []
 for name in names:
+    path = os.path.join(folder, name)
+    # A plain file is an older state format's: nothing reads it, and it
+    # would keep a new run with that pid from making its folder.
+    if not os.path.isdir(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        continue
     try:
         os.kill(int(name), 0)
         continue  # still running (or not ours to judge)
@@ -199,7 +221,6 @@ for name in names:
         pass
     except (ValueError, PermissionError):
         continue
-    path = os.path.join(folder, name)
     try:
         entries = os.listdir(path)
     except OSError:
@@ -208,8 +229,12 @@ for name in names:
     for entry in sorted(entries, key=lambda e: e != "devices" and not e.startswith("lane.")):
         kind, _, pid = entry.partition(".")
         if kind in COMM and pid.isdigit():
-            comm = subprocess.run(["ps", "-p", pid, "-o", "comm="], capture_output=True, text=True).stdout.strip()
-            if os.path.basename(comm) in COMM[kind]:
+            comm = subprocess.run(["ps", "-p", pid, "-o", "comm="], capture_output=True, text=True, env=C).stdout.strip()
+            try:
+                written = os.stat(os.path.join(path, entry)).st_mtime
+            except OSError:
+                continue
+            if os.path.basename(comm) in COMM[kind] and started_by(pid, written):
                 print(f"stopping a killed run's {kind} {pid} ({os.path.basename(comm)})")
                 subprocess.run(["kill", pid], capture_output=True)
     try:

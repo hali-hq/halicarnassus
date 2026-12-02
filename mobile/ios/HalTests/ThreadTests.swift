@@ -104,6 +104,63 @@ final class ThreadTests: XCTestCase {
         XCTAssertEqual(state.boxes.count, 2)
     }
 
+    func testEarlierItemsWaitWhileTheReaderScrolls() {
+        let state = TranscriptState(thread: "t")
+        state.apply(patch([item(5, user), item(6, text)], reset: true, earlier: 5))
+        state.holding = true
+        // A reply growing at the end isn't held.
+        state.apply(patch([item(7, user)], earlier: 5, len: 8))
+        XCTAssertEqual(state.boxes.map(\.id), [105, 106, 107])
+        // Earlier items are, and whatever comes after them, in order.
+        let earlier = (3...7).map { item($0, $0 == 6 ? text : user) }
+        state.apply(patch(earlier, reset: true, earlier: 3))
+        state.apply(patch([item(8, turnEnd)], earlier: 3, len: 9))
+        XCTAssertEqual(state.earlier, 5)
+        XCTAssertEqual(state.boxes.map(\.id), [105, 106, 107])
+        // Once the list rests the earlier items come in alone; the rest waits
+        // until the list has moved for them.
+        state.holding = false
+        XCTAssertEqual(state.earlier, 3)
+        XCTAssertEqual(state.boxes.map(\.id), [103, 104, 105, 106, 107])
+        state.prependSettled()
+        XCTAssertEqual(state.boxes.map(\.id), [103, 104, 105, 106, 107, 108])
+    }
+
+    func testARunningReplyWaitsForThePrependAheadOfIt() {
+        let state = TranscriptState(thread: "t")
+        state.apply(patch([item(5, user), item(6, text)], reset: true, earlier: 5))
+        // In while the list rests: the reply's next item, in the same frame, waits.
+        state.apply(patch((3...6).map { item($0, user) }, reset: true, earlier: 3))
+        state.apply(patch([item(7, text)], earlier: 3, len: 8))
+        XCTAssertTrue(state.settlingPrepend)
+        XCTAssertEqual(state.boxes.map(\.id), [103, 104, 105, 106])
+        state.prependSettled()
+        XCTAssertFalse(state.settlingPrepend)
+        XCTAssertEqual(state.boxes.map(\.id), [103, 104, 105, 106, 107])
+        // Patches after that go straight in.
+        state.apply(patch([item(8, turnEnd)], earlier: 3, len: 9))
+        XCTAssertEqual(state.boxes.count, 6)
+    }
+
+    func testTheReaderStaysPutWhenEarlierItemsComeIn() {
+        let place = HeldPlace()
+        XCTAssertNil(place.update(.init(y: 600, height: 8000), earlier: 290))
+        XCTAssertNil(place.update(.init(y: 300, height: 8000), earlier: 290), "a scroll isn't a prepend")
+        XCTAssertNil(place.update(.init(y: 300, height: 8000), earlier: 230), "not laid out with them yet")
+        XCTAssertEqual(place.update(.init(y: 300, height: 15000), earlier: 230), 7300)
+        XCTAssertNil(place.update(.init(y: 7300, height: 15100), earlier: 230), "a row growing isn't a prepend")
+    }
+
+    func testAPrependThatAddsNoHeightIsntTakenForALaterChange() {
+        let place = HeldPlace()
+        XCTAssertNil(place.update(.init(y: 300, height: 8000), earlier: 290))
+        // Calls joining the folded group at the top: nothing the list sees.
+        XCTAssertNil(place.update(.init(y: 300, height: 8000), earlier: 230))
+        place.settle(earlier: 230)
+        // Unfolding that group later moves nothing.
+        XCTAssertNil(place.update(.init(y: 300, height: 8400), earlier: 230))
+    }
+
     func testRowsKnowTheLastTurn() {
         let state = TranscriptState(thread: "t")
         state.apply(patch([item(0, user), item(1, turnEnd), item(2, user), item(3, tool(output: false))], reset: true))

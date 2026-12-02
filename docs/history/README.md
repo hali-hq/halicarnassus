@@ -3,6 +3,9 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-01](2026-12-01.md): The iOS app, stages 1–5, and its parallel smoke test; desktop
+  remote client stages 2b–5; mobile subthread folding and the finger-following Projects
+  drawer; diagram design and expand; subthreads in the thread header; worker/reviewer roles.
 - [2026-11-30](2026-11-30.md): Interactive Android plugin panels and Tasks phone editing,
   unified corner radii, phone PRs and nested panels; channels and Usage allowance dashboard
   (including CLIProxyAPI); headless Linux server and desktop remote client stages 1–2a (T-4iwo,

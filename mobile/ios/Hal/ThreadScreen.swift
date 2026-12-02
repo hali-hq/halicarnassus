@@ -48,6 +48,8 @@ final class ThreadModel: TranscriptActions {
     @ObservationIgnored let gallery: GalleryState
     /// The views its code blocks a Mac plugin draws have mounted.
     @ObservationIgnored let fences: FenceHost
+    /// Where the transcript's reader is, kept as earlier items come in above.
+    @ObservationIgnored let place = HeldPlace()
     /// The turn end the user's own Stop caused (an "error during execution"
     /// that's no failure), once it's in.
     private(set) var stoppedTurnEnd: Int64?
@@ -408,8 +410,8 @@ private let earlierId = "earlier"
 
 /// The transcript: oldest at the top, opening at its end. It follows what
 /// comes while it's at the end (and the reader isn't scrolling), reads
-/// further back when its top is on screen, and keeps the reader's place when
-/// earlier items come in above.
+/// further back once it settles near its top, and keeps the reader's place
+/// when earlier items come in above.
 private struct TranscriptList: View {
     let model: ThreadModel
     let running: Bool
@@ -418,8 +420,8 @@ private struct TranscriptList: View {
     @State private var atBottom = true
     /// The reader's finger (or a fling) is moving the list.
     @State private var scrolling = false
-    /// The row to keep at the top while earlier items come in above it.
-    @State private var keep: TranscriptRow.ID?
+    /// Only ever moved to put the reader back after earlier items came in.
+    @State private var position = ScrollPosition()
     @State private var viewport: CGFloat = 0
     /// The dot that reads further back is within a screen of the top.
     @State private var earlierInReach = false
@@ -448,12 +450,13 @@ private struct TranscriptList: View {
                                 .onGeometryChange(for: Bool.self) { geometry in
                                     geometry.frame(in: .named(transcriptSpace)).maxY > -viewport
                                 } action: { earlierInReach = $0 }
-                                // Only once it stays there: opening lays the list out from
-                                // its top for a moment before it settles at its end.
-                                .task(id: earlierInReach) {
-                                    guard earlierInReach else { return }
+                                // Only once the list rests there: opening lays it out from
+                                // its top for a moment before it settles at its end, and a
+                                // fling past the top reads on once it stops.
+                                .task(id: earlierInReach && !scrolling) {
+                                    guard earlierInReach && !scrolling else { return }
                                     try? await Task.sleep(for: .milliseconds(300))
-                                    if !Task.isCancelled && earlierInReach { loadEarlier() }
+                                    if !Task.isCancelled && earlierInReach && !scrolling { loadEarlier() }
                                 }
                         }
                         ForEach(transcript.rows) { row in
@@ -491,22 +494,42 @@ private struct TranscriptList: View {
                 // follows it while at the end); following pauses while the reader scrolls.
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
                 .defaultScrollAnchor(.top, for: .sizeChanges)
-                .onScrollPhaseChange { _, phase in scrolling = phase.isScrolling }
+                .scrollPosition($position)
+                // Earlier items came in above (only while the list rests: see
+                // `TranscriptState.holding`): it moves down by what they added, so the
+                // rows on screen stay where they were.
+                .onScrollGeometryChange(for: HeldPlace.Metrics.self) { geometry in
+                    HeldPlace.Metrics(
+                        y: geometry.contentOffset.y + geometry.contentInsets.top, height: geometry.contentSize.height)
+                } action: { _, now in
+                    if let y = model.place.update(now, earlier: transcript.earlier) {
+                        position.scrollTo(y: y)
+                        transcript.prependSettled()
+                    }
+                }
+                // A batch that added no height the list sees (calls joining a folded
+                // group) isn't waited for: a later change isn't its.
+                .task(id: transcript.earlier) {
+                    try? await Task.sleep(for: .seconds(1))
+                    guard !Task.isCancelled else { return }
+                    model.place.settle(earlier: transcript.earlier)
+                    transcript.prependSettled()
+                }
+                .onScrollPhaseChange { _, phase in
+                    scrolling = phase.isScrolling
+                    transcript.holding = phase.isScrolling
+                }
+                .onDisappear {
+                    transcript.holding = false
+                    model.place.settle(earlier: transcript.earlier)
+                    transcript.prependSettled()
+                }
                 .scrollDismissesKeyboard(.interactively)
                 .accessibilityIdentifier("thread.transcript")
                 // A new item (not a reply growing): follow it if at the end.
                 .onChange(of: transcript.rows.last?.id) { _, _ in
                     model.refreshStopped()
                     if atBottom && !scrolling { proxy.scrollTo(bottomId, anchor: .bottom) }
-                }
-                // Earlier items came in above: the reader stays where they were.
-                .onChange(of: transcript.earlier) { _, _ in
-                    guard let held = keep else { return }
-                    keep = nil
-                    proxy.scrollTo(held, anchor: .top)
-                    // Again once the new rows are laid out (a lazy list places them a
-                    // pass later).
-                    Task { @MainActor in proxy.scrollTo(held, anchor: .top) }
                 }
                 .overlay(alignment: .bottomTrailing) {
                     if !atBottom {
@@ -546,10 +569,40 @@ private struct TranscriptList: View {
     private func loadEarlier() {
         let transcript = model.transcript
         guard transcript.earlier > 0, !transcript.loadingEarlier else { return }
-        // The first row under the dot (the reader is within a screen of it):
-        // it stays at the top once they're in.
-        keep = transcript.rows.first?.id
         model.loadEarlier()
+    }
+}
+
+/// Where the transcript's reader is, to keep them there when earlier items
+/// come in above. Not observed: it changes as the list scrolls, and nothing
+/// draws it.
+final class HeldPlace {
+    struct Metrics: Equatable {
+        /// The top of what's on screen, from the top of the content.
+        var y: CGFloat
+        var height: CGFloat
+    }
+
+    private var last: Metrics?
+    private var earlier: Int64 = 0
+
+    /// The list is now at `now` with `earlier` items before it: where to
+    /// scroll, if items came in above since it was last seen.
+    func update(_ now: Metrics, earlier: Int64) -> CGFloat? {
+        defer { last = now }
+        guard let last, earlier < self.earlier else {
+            self.earlier = earlier
+            return nil
+        }
+        // Not laid out with them yet: the next change is.
+        guard now.height != last.height else { return nil }
+        self.earlier = earlier
+        return last.y + now.height - last.height
+    }
+
+    /// No change since `earlier` items came in is theirs any more.
+    func settle(earlier: Int64) {
+        self.earlier = earlier
     }
 }
 

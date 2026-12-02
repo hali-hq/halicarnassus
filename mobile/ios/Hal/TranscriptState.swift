@@ -80,6 +80,18 @@ final class TranscriptState {
 
     @ObservationIgnored var viewers = 0
 
+    /// The reader is moving the list (the list says so). Earlier items that
+    /// come in meanwhile wait, with every patch after them, until it rests:
+    /// rows added above under the finger would move what they're reading.
+    @ObservationIgnored var holding = false {
+        didSet { if !holding && oldValue { applyHeld() } }
+    }
+    /// Earlier items came in and the list hasn't moved for them yet
+    /// (`prependSettled`): patches wait meanwhile, so the height the list
+    /// sees added is theirs alone, not a reply's growing at the end too.
+    @ObservationIgnored private(set) var settlingPrepend = false
+    @ObservationIgnored private var held: [TranscriptPatch] = []
+
     init(thread: String) {
         self.thread = thread
     }
@@ -88,6 +100,34 @@ final class TranscriptState {
     var items: [ItemView] { boxes.map(\.item) }
 
     func apply(_ patch: TranscriptPatch) {
+        held.append(patch)
+        applyHeld()
+    }
+
+    /// The list has moved for the earlier items (or they added nothing it
+    /// could see): what waited behind them comes in.
+    func prependSettled() {
+        guard settlingPrepend else { return }
+        settlingPrepend = false
+        applyHeld()
+    }
+
+    /// Whether `patch` brings earlier items in above.
+    private func prepends(_ patch: TranscriptPatch) -> Bool { loaded && patch.earlier < earlier }
+
+    /// Applies what waits, in order, up to a prepend the list must move for
+    /// first (or, while the reader scrolls, up to any prepend).
+    private func applyHeld() {
+        while !settlingPrepend, let patch = held.first {
+            let prepend = prepends(patch)
+            if prepend && holding { return }
+            held.removeFirst()
+            applyNow(patch)
+            if prepend { settlingPrepend = true }
+        }
+    }
+
+    private func applyNow(_ patch: TranscriptPatch) {
         var next = boxes
         var changed = false
         if patch.reset {

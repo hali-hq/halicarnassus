@@ -17,6 +17,12 @@
       "by": "Paulius Imbrasas",
       "text": "Raised to high (coordinator, 2026-12-01). With the parallel smoke test (T-d253) this fails a full run about 1 in 5. Every failure so far (3 in ~14 parallel Thread runs) followed a ~2 min stall where XCTest reports the app never going idle on opening the long transcript, even with 3 devices. Treat the stall as a likely app bug (main thread or layout kept busy: a layout loop in the LazyVStack, geometry/scroll-anchor feedback, repeated EarlierItems, an animation) before touching the test: profile it (Instruments' Time Profiler / SwiftUI template via xctrace on the Simulator, or sampling the app's main thread during the stall), fix the cause, then see whether the read-back jump remains.",
       "thread": "Building iOS Apps Without iPhone"
+    },
+    {
+      "at": 1796201592,
+      "by": "Paulius Imbrasas",
+      "text": "Fixed on branch ios-jjx6. The stall: opening a thread called removePendingNotificationRequests on the main thread, a synchronous XPC to usernotificationsd that blocks for 30–160 s on a loaded Simulator (sampled). Notification posts and removals now go on a serial background queue, and only delivered notifications are cleared (nothing is ever pending). The read-back jump: the batch came mid-fling and scrollTo(first row) lost to the fling. Now the batch is asked for once the list rests, a prepend that arrives while the reader scrolls waits in TranscriptState until it rests, and HeldPlace moves the list down by exactly the height added, so the rows on screen stay put. SettingsUITests waits up to 120 s for iOS's own alerts, which the daemon's stalls now delay instead of the app. Before: 1 read-back failure and the stall in 5 of 6 runs on 4 devices. After: none in 24 runs plus 2 default full runs. Also smoke-test.sh's sweep: start-time check for pids, plain files removed. Details in docs/history/2026-12-02.md.",
+      "thread": "iOS long-transcript stall and read-back flake (T-jjx6)"
     }
   ],
   "created": 1796165433,
@@ -28,7 +34,7 @@
   ],
   "priority": 2,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "iOS: long transcript keeps the app busy for ~2 min on open, then read-back jumps (ThreadUITests flake)",
-  "updated": 1796184638
+  "updated": 1796201592
 }

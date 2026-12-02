@@ -248,7 +248,12 @@ final class SettingsUITests: XCTestCase {
         let found = expectation(
             for: NSPredicate { _, _ in self.app.alerts.firstMatch.exists || self.springboard.alerts.firstMatch.exists },
             evaluatedWith: nil)
-        guard XCTWaiter.wait(for: [found], timeout: 10) == .completed else {
+        // iOS shows these (SpringBoard, the notification daemon), not the app.
+        // They come in a few seconds, but on a loaded Simulator those services
+        // stall for up to two minutes (usernotificationsd waiting on the
+        // notification settings service), as long as XCTest waits for idle.
+        let asked = Date()
+        guard XCTWaiter.wait(for: [found], timeout: 120) == .completed else {
             // What was on screen instead, for the failure's triage.
             let screen = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
             screen.name = "no-alert"
@@ -259,6 +264,8 @@ final class SettingsUITests: XCTestCase {
                 "no alert to answer with \(buttons) (notifications switch: "
                     + "\(notifications.exists ? String(describing: notifications.value ?? "nil") : "gone"))")
         }
+        let waited = Date().timeIntervalSince(asked)
+        if waited > 10 { print("answerAlert: iOS's alert came after \(Int(waited)) s") }
         let alert = app.alerts.firstMatch.exists ? app.alerts.firstMatch : springboard.alerts.firstMatch
         shot("alert-\(buttons[0].lowercased())")
         for label in buttons where alert.buttons[label].exists {

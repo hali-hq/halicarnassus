@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 import UIKit
-import UserNotifications
+@preconcurrency import UserNotifications
 
 // Thread notifications (Android's `notifications/`, T-z0fe): a thread
 // finished, needs input or failed, as local notifications. They come over a
@@ -74,6 +74,9 @@ final class NotificationPrefs {
         static let finished = "notifications.finished"
     }
 }
+
+/// How long a notification call waits for iOS before the next one goes.
+private let notificationCallTimeout: DispatchTimeInterval = .seconds(30)
 
 /// One thread on one Mac: its notification's identifier.
 func threadTag(hostId: String, threadId: String) -> String { "\(hostId):\(threadId)" }
@@ -171,6 +174,22 @@ final class HalNotifications: NSObject {
     /// Permission requests made: a refresh started before one is dropped.
     @ObservationIgnored private var requests = 0
     @ObservationIgnored private let center = UNUserNotificationCenter.current()
+    /// Where posts and removals go, in order, off the main thread: they're
+    /// calls to iOS's notification daemon, which can take minutes to answer
+    /// when the device is busy. Each waits there for the daemon's answer
+    /// (`inOrder`), so a post is in before a removal queued after it.
+    @ObservationIgnored private let changes = DispatchQueue(label: "com.halicarnassus.notifications", qos: .utility)
+
+    /// Run `call` on `changes`, the next waiting until it calls back: in
+    /// order, without the main thread waiting. A daemon that doesn't answer
+    /// in `notificationCallTimeout` lets the next go anyway.
+    private nonisolated func inOrder(_ call: @escaping @Sendable (_ done: @escaping @Sendable () -> Void) -> Void) {
+        changes.async {
+            let answered = DispatchSemaphore(value: 0)
+            call { answered.signal() }
+            _ = answered.wait(timeout: .now() + notificationCallTimeout)
+        }
+    }
 
     /// One group for every thread, as Android's `GROUP_THREADS`.
     static let group = "com.halicarnassus.threads"
@@ -227,26 +246,38 @@ final class HalNotifications: NSObject {
             case .failed: 0.8
             case .finished, .other: 0.5
             }
-        let id = threadTag(hostId: hostId, threadId: info.thread)
-        center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
+        let request = UNNotificationRequest(
+            identifier: threadTag(hostId: hostId, threadId: info.thread), content: content, trigger: nil)
+        let center = center
+        inOrder { done in center.add(request) { _ in done() } }
     }
 
     /// Clear one thread's notification (withdrawn by the Mac, or opened here).
+    /// Only delivered ones: `post`'s have no trigger, so none waits pending,
+    /// and `removePendingNotificationRequests` waits for the daemon's answer
+    /// while holding the app's connection to it, so a busy daemon held up the
+    /// permission prompt behind it (and, on the main thread, the app).
     func cancelThread(hostId: String, threadId: String) {
         deduper.forget(hostId: hostId, threadId: threadId)
         let id = threadTag(hostId: hostId, threadId: threadId)
-        center.removeDeliveredNotifications(withIdentifiers: [id])
-        center.removePendingNotificationRequests(withIdentifiers: [id])
+        let center = center
+        inOrder { done in
+            center.removeDeliveredNotifications(withIdentifiers: [id])
+            done()
+        }
     }
 
     /// Clear every notification of an unpaired Mac.
     func cancelHost(_ hostId: String) {
         deduper.forgetHost(hostId)
         let prefix = "\(hostId):"
-        Task {
-            let delivered = await center.deliveredNotifications()
-            let ids = delivered.map(\.request.identifier).filter { $0.hasPrefix(prefix) }
-            center.removeDeliveredNotifications(withIdentifiers: ids)
+        let center = center
+        inOrder { done in
+            center.getDeliveredNotifications { delivered in
+                let ids = delivered.map(\.request.identifier).filter { $0.hasPrefix(prefix) }
+                center.removeDeliveredNotifications(withIdentifiers: ids)
+                done()
+            }
         }
     }
 
