@@ -475,7 +475,13 @@ impl World {
         self.seed_hal_calls("t-hal");
         // One worktree in each state, for the branch icons: merged, fresh
         // (nothing done yet) and unmerged.
-        self.add_thread("t-backoff", hal, "Fix the reconnect backoff", Some("reconnect-backoff"), None);
+        self.add_thread(
+            "t-backoff",
+            hal,
+            "Fix the reconnect backoff",
+            Some("reconnect-backoff"),
+            None,
+        );
         self.thread_mut("t-backoff").worktree_status = Some(WorktreeStatus::Merged);
         self.seed_long("t-backoff", 70);
         self.add_thread("t-auth", hal, "Pick an auth method", Some("auth-method"), None);
