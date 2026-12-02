@@ -150,6 +150,10 @@ The user usually has several threads working on this repo at once.
   older worktree, `git merge --ff-only main` before you change anything, and never run
   `cargo fmt` on a base without `rustfmt.toml`.
 - **Handing work to worker threads** (`hal thread new --worktree`):
+  - Start every subthread with `--background`, builders and reviewers alike, unless the user
+    asks otherwise. They report back to you all the same, and needs-input prompts still alert,
+    but they don't open tabs in the user's pane or leave badges. A thread can't be moved to
+    the background once it's started, so get this right on the first call.
   - Commit the issues first. A worktree only sees committed `.tasks/` files.
   - Have every worker's branch reviewed by an agent that didn't write it, as "Coordinating
     workers and reviewers" below describes, and merge only once the review signs off.
@@ -196,9 +200,8 @@ thread:
   function in its own file) for the other to fill. Each builder and reviewer gets its own test
   resources: data dir, simulator or emulator device, ports.
 - **Reviews.** When a builder reports, start the code reviewer and, for anything visible, the
-  visual reviewer, in parallel, on the builder's worktree. Start reviewer subthreads with
-  `--background` by default unless the user asks otherwise, so they report back without opening
-  extra tabs or badges. Reviewers don't edit the branch.
+  visual reviewer, in parallel, on the builder's worktree (with `--background`, as every
+  subthread). Reviewers don't edit the branch.
   Findings are ranked must fix, should fix and nit, each with a concrete failure. Visual
   findings name the screen and element, include a screenshot and say what it should be (a
   value, a theme token, the Mac or Android screen to match), so the builder can act on them
