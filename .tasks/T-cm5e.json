@@ -21,6 +21,12 @@
       "by": "Paulius Imbrasas",
       "text": "Check the Session tab of a thread on B. A keeps hal.conversation's own drawer sections local (1b's sections_and_note), so Session is A's, with A's local Usage summary, which has no data for B's thread. B still offers its session section and Usage's extension at hal.conversation/session. Decide which A should show: probably B's Usage part, mounted remotely.",
       "thread": "Pairing Macs for session sharing"
+    },
+    {
+      "at": 1796248683,
+      "by": "Paulius Imbrasas",
+      "text": "Found by 1b (T-mxmq): B's Files plugin keys its panes by host::views(), which lists only B's own screen. A remote view isn't there, so key_of is None: Files draws an empty div and calls retry_soon() on every render, a polling loop on B for as long as A's Files pane is open. Fix: key a pane by view id when it isn't on B's screen, or have host::views() list remote views (check what else reads host::views() first). Must be fixed (or Files opted out) before stage 1 is called done.",
+      "thread": "Pairing Macs for session sharing"
     }
   ],
   "created": 1796237624,
@@ -33,5 +39,5 @@
   "size": "l",
   "status": "todo",
   "title": "Remote panels 1c/3: Background end to end, and the built-in panels checked",
-  "updated": 1796247692
+  "updated": 1796248683
 }
