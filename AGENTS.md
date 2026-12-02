@@ -152,8 +152,9 @@ The user usually has several threads working on this repo at once.
 - **Handing work to worker threads** (`hal thread new --worktree`):
   - Start every subthread with `--background`, builders and reviewers alike, unless the user
     asks otherwise. They report back to you all the same, and needs-input prompts still alert,
-    but they don't open tabs in the user's pane or leave badges. A thread can't be moved to
-    the background once it's started, so get this right on the first call.
+    but they don't open tabs in the user's pane or leave badges. One started in the foreground
+    can be moved later with `hal thread background <id>` (the sidebar's "Move to background"),
+    with the user's OK: it mutes its alerts and badges, but a tab it already opened stays.
   - Commit the issues first. A worktree only sees committed `.tasks/` files.
   - Have every worker's branch reviewed by an agent that didn't write it, as "Coordinating
     workers and reviewers" below describes, and merge only once the review signs off.
