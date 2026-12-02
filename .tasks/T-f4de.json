@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796236437,
+  "description": "`cargo clippy --all-targets -- -D warnings` at the repo root fails on five diagnostics in files no recent branch touched (found by the T-b5pd review, 2026-12-02): src/computers/mirror_tests.rs:192, src/computers/routing_tests.rs:155 and :156, src/plugins/cli_server.rs:427, src/plugins/registry.rs:3728. Production-target clippy is clean. Fix them so all-target clippy is clean on main.",
+  "id": "T-f4de",
+  "labels": [
+    "lint"
+  ],
+  "priority": 4,
+  "size": "xs",
+  "status": "todo",
+  "title": "Host: all-target clippy fails on five existing test/plugin diagnostics",
+  "updated": 1796236437
+}
