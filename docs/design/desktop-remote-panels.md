@@ -82,7 +82,9 @@ sequenceDiagram
 ### Access (B)
 
 - B records at pairing whether a device is a computer. A computer's connections get
-  `Feature::DesktopViews`; a phone's never do, whatever it asks for.
+  `Feature::DesktopViews`; a phone's never do, whatever it asks for. A device paired before
+  this landed has no kind yet: it learns it once, from its next hello, and keeps it, so a
+  known phone can't later become a computer.
 - Pairing a computer warns, in Settings' pairing prompt and in `hal remote pair` on a headless
   B: the computer will be able to use B's threads and panels as if sitting at it. Unpairing
   ends its connections and mounts.
