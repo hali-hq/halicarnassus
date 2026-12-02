@@ -168,6 +168,17 @@ struct Onboarding {
     /// The view had the keyboard given to it.
     focused: Option<u64>,
     pending: BTreeMap<String, String>,
+    /// Open the setup draft tab once a deferred `call("setup-draft", ...)` can run.
+    pending_open: bool,
+}
+
+/// Result of attempting to materialize a queued setup draft thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DraftOutcome {
+    Created,
+    DeferredRemote,
+    NotReady,
+    Failed(String),
 }
 
 /// Where to get each provider, for those that aren't installed.
@@ -456,7 +467,29 @@ impl Onboarding {
         self.go(Step::Plugins);
     }
 
+    fn subscribe(&self) {
+        let mut interests = vec![
+            // Which providers there are, what they say, and their models
+            // (`providers`, `models`).
+            Interest::all(Topic::Models),
+            // Whether there's a project yet (`projects`).
+            Interest::all(Topic::Threads),
+            // Provider plugins loading after us, to ask them too.
+            Interest::all(Topic::Plugins),
+            // The keys (`keys_for`).
+            Interest::all(Topic::Keybindings),
+        ];
+        // While a setup draft is waiting (e.g. deferred while in a remote
+        // workspace or before a project is open), watch workspace switches so
+        // moving to a local workspace delivers it without waiting for a new thread.
+        if !self.pending.is_empty() {
+            interests.push(Interest::all(Topic::Views));
+        }
+        interests::subscribe(&interests);
+    }
+
     fn remember(&mut self, id: &str, instructions: Option<String>) {
+        let was_empty = self.pending.is_empty();
         match instructions {
             Some(text) => {
                 self.pending.insert(id.to_owned(), text);
@@ -465,7 +498,13 @@ impl Onboarding {
                 self.pending.remove(id);
             }
         }
+        if self.pending.is_empty() {
+            self.pending_open = false;
+        }
         host::kv_set("pending-setup", util::save(&self.pending).as_deref());
+        if was_empty != self.pending.is_empty() {
+            self.subscribe();
+        }
     }
 
     fn choose_plugin(&mut self, p: &PluginStatus, toggle: bool) {
@@ -506,28 +545,26 @@ impl Onboarding {
         );
     }
 
-    fn make_draft(&mut self, open: bool) {
+    fn make_draft(&mut self, open: bool) -> DraftOutcome {
         if self.pending.is_empty() || self.step.is_some() {
-            return;
+            return DraftOutcome::NotReady;
         }
         if !host::plugins().iter().any(|p| p.id == COMPOSER && p.state == PluginState::Loaded) {
-            return;
+            return DraftOutcome::NotReady;
         }
         if host::plugins()
             .iter()
             .any(|p| p.checking_requirements && self.pending.contains_key(&p.id))
         {
-            return;
+            return DraftOutcome::NotReady;
         }
         let projects = host::projects();
         let here = workspace::here().or_active_thread();
-        let project = match here {
-            workspace::Here::Project(path) => projects.iter().find(|p| p.path == path),
-            workspace::Here::Thread(id) => projects.iter().find(|p| p.threads.contains(&id)),
-            _ => None,
-        };
-        let Some(project) = project.or_else(|| projects.first()) else {
-            return;
+        if here.remote() {
+            return DraftOutcome::DeferredRemote;
+        }
+        let Some(project) = draft_project(&here, &projects, workspace::Here::local_project) else {
+            return DraftOutcome::NotReady;
         };
         let existing = host::kv_get("setup-thread").filter(|id| {
             project.threads.contains(id)
@@ -554,8 +591,8 @@ impl Onboarding {
             let thread = match host::start_thread_with(&project.path, "", &options) {
                 Ok(thread) => thread,
                 Err(error) => {
-                    self.error = Some(error);
-                    return;
+                    self.error = Some(error.clone());
+                    return DraftOutcome::Failed(error);
                 }
             };
             let prompt = format!(
@@ -574,11 +611,14 @@ impl Onboarding {
             host::kv_set("setup-included", util::save(&included).as_deref());
         }
         self.pending.clear();
+        self.pending_open = false;
         host::kv_set("pending-setup", None);
+        self.subscribe();
         if open {
             host::close_modal();
             host::open_in_tab(&format!("thread:{thread}"));
         }
+        DraftOutcome::Created
     }
 
     fn plugins_step(&self) -> El {
@@ -936,17 +976,6 @@ impl Plugin for Onboarding {
     }
 
     fn init(&mut self, _previous: Option<String>) {
-        interests::subscribe(&[
-            // Which providers there are, what they say, and their models
-            // (`providers`, `models`).
-            Interest::all(Topic::Models),
-            // Whether there's a project yet (`projects`).
-            Interest::all(Topic::Threads),
-            // Provider plugins loading after us, to ask them too.
-            Interest::all(Topic::Plugins),
-            // The keys (`keys_for`).
-            Interest::all(Topic::Keybindings),
-        ]);
         // Done is remembered here: skipping the folder leaves the app with
         // nothing to save, so it starts as a first run again.
         if host::first_run() && host::kv_get(STEP_KEY).is_none() && host::kv_get(DONE_KEY).is_none()
@@ -956,6 +985,7 @@ impl Plugin for Onboarding {
         self.step = host::kv_get(STEP_KEY).as_deref().and_then(Step::parse);
         self.hidden = load_hidden();
         self.pending = util::restore(host::kv_get("pending-setup")).unwrap_or_default();
+        self.subscribe();
         if self.step.is_some() {
             Self::open();
             self.detect();
@@ -1036,8 +1066,31 @@ impl Plugin for Onboarding {
             .find(|p| p.id == *id && p.setup_error.is_some())
             .ok_or("This plugin has no setup error.")?;
         self.include_plugin(&p);
-        self.make_draft(true);
-        Ok("Prepared setup draft.".into())
+        let outcome = self.make_draft(true);
+        match &outcome {
+            DraftOutcome::DeferredRemote => {
+                self.pending_open = true;
+                let spec = NotificationSpec {
+                    key: format!("{ID}:setup-draft"),
+                    kind: "info".into(),
+                    title: format!("Switch to a local workspace to set up {}", p.name),
+                    body: Some(
+                        "Your setup draft is queued and will open once you switch back to a local \
+                         workspace."
+                            .into(),
+                    ),
+                    ..Default::default()
+                };
+                if let Err(err) = host::notify(&spec) {
+                    host::log(&format!("[onboarding] couldn't notify setup draft deferral: {err}"));
+                }
+            }
+            DraftOutcome::NotReady => {
+                self.pending_open = true;
+            }
+            DraftOutcome::Created | DraftOutcome::Failed(_) => {}
+        }
+        setup_draft_reply(outcome, &p.name)
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
@@ -1047,6 +1100,7 @@ impl Plugin for Onboarding {
                 HostEvent::ThreadCreated(_)
                     | HostEvent::PluginsChanged
                     | HostEvent::ActiveThreadChanged(_)
+                    | HostEvent::ViewsChanged
             )
         {
             for p in host::plugins()
@@ -1062,11 +1116,48 @@ impl Plugin for Onboarding {
                     self.remember(&p.id, None);
                 }
             }
-            self.make_draft(false);
+            let open = self.pending_open;
+            let _ = self.make_draft(open);
         }
         if matches!(event, HostEvent::PluginsChanged) && self.step.is_some() {
             self.detect();
         }
+    }
+}
+
+/// Pick the local project where a setup draft thread should live.
+///
+/// - When the workspace on screen is remote (`here.remote()`), returns `None`
+///   so we never silently create a local setup thread in an unrelated
+///   `projects.first()`. The caller keeps `pending` queued until the user
+///   switches back to a local workspace.
+/// - Otherwise prefers `here.local_project()` when it matches an open local
+///   project, falling back to the first local project only when `!here.remote()`.
+fn draft_project<'a>(
+    here: &workspace::Here,
+    projects: &'a [Project],
+    local_project: impl FnOnce(&workspace::Here) -> Option<String>,
+) -> Option<&'a Project> {
+    if here.remote() {
+        return None;
+    }
+    local_project(here)
+        .as_deref()
+        .and_then(|path| projects.iter().find(|p| p.path == path && !hal_sdk::is_remote(&p.path)))
+        .or_else(|| projects.iter().find(|p| !hal_sdk::is_remote(&p.path)))
+}
+
+/// Map a [`DraftOutcome`] from `call("setup-draft", ...)` to its reply.
+fn setup_draft_reply(outcome: DraftOutcome, plugin_name: &str) -> Result<String, String> {
+    match outcome {
+        DraftOutcome::Created => Ok("Setup draft opened.".into()),
+        DraftOutcome::DeferredRemote => {
+            Ok(format!("Switch to a local workspace to finish setting up {plugin_name}."))
+        }
+        DraftOutcome::NotReady => Ok(format!(
+            "Setup draft for {plugin_name} is queued until a local project and Composer are ready."
+        )),
+        DraftOutcome::Failed(err) => Err(err),
     }
 }
 
@@ -1178,5 +1269,72 @@ mod tests {
             assert_eq!(Step::parse(step.key()), Some(step));
         }
         assert_eq!(Step::parse("done"), None);
+    }
+
+    fn project(path: &str) -> Project {
+        Project {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap_or(path).into(),
+            threads: Vec::new(),
+            pinned: Vec::new(),
+            icon: None,
+            icon_picked: false,
+        }
+    }
+
+    #[test]
+    fn draft_project_uses_local_workspace_and_defers_for_remote_workspaces() {
+        let projects = vec![project("/repo/a"), project("/repo/b")];
+
+        // Tagged local project wins over projects.first().
+        let proj = draft_project(&workspace::Here::Project("/repo/b".into()), &projects, |_| {
+            Some("/repo/b".into())
+        });
+        assert_eq!(proj.map(|p| p.path.as_str()), Some("/repo/b"));
+
+        // Local thread (including a worktree thread) resolves to its owning project.
+        let wt = draft_project(&workspace::Here::Thread("b-wt".into()), &projects, |_| {
+            Some("/repo/b".into())
+        });
+        assert_eq!(wt.map(|p| p.path.as_str()), Some("/repo/b"));
+
+        // Untagged local empty workspace falls back to the first local project.
+        let empty = draft_project(&workspace::Here::Nothing, &projects, |_| None);
+        assert_eq!(empty.map(|p| p.path.as_str()), Some("/repo/a"));
+
+        // Remote workspace (project or thread) never hijacks projects.first().
+        let remote_proj =
+            draft_project(&workspace::Here::Project("remote:srv:/srv/p".into()), &projects, |_| {
+                unreachable!("remote workspace defers without querying local project")
+            });
+        assert!(remote_proj.is_none());
+
+        let remote_thread =
+            draft_project(&workspace::Here::Thread("remote:srv:r1".into()), &projects, |_| {
+                unreachable!("remote workspace defers without querying local project")
+            });
+        assert!(remote_thread.is_none());
+    }
+
+    #[test]
+    fn setup_draft_outcome_maps_to_accurate_replies() {
+        assert_eq!(
+            setup_draft_reply(DraftOutcome::Created, "GitHub PR"),
+            Ok("Setup draft opened.".into())
+        );
+        assert_eq!(
+            setup_draft_reply(DraftOutcome::DeferredRemote, "GitHub PR"),
+            Ok("Switch to a local workspace to finish setting up GitHub PR.".into())
+        );
+        let not_ready = setup_draft_reply(DraftOutcome::NotReady, "GitHub PR").unwrap();
+        assert!(
+            not_ready.contains("local project")
+                && !not_ready.contains("Switch to a local workspace"),
+            "NotReady must not falsely claim remote deferral: {not_ready}"
+        );
+        assert_eq!(
+            setup_draft_reply(DraftOutcome::Failed("disk full".into()), "GitHub PR"),
+            Err("disk full".into())
+        );
     }
 }

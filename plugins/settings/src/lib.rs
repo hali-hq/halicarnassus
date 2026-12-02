@@ -385,7 +385,11 @@ impl Settings {
                 // Opened at one of its settings (say, from a notification).
                 self.highlight = highlighted_setting(view);
             }
-            if let Some(project) = prop(view, "project").filter(|p| !p.is_empty()) {
+            if let Some(project) = initial_project(
+                prop(view, "project"),
+                || workspace::here().or_active_thread().local_project(),
+                host::projects,
+            ) {
                 self.projects_ui.select(project);
             }
             // Restore links and saved tabs from before providers contributed their own sections.
@@ -989,6 +993,22 @@ fn field(input: El) -> El {
         .child(input)
 }
 
+/// Which project Settings → Projects should preselect on a fresh window open:
+/// an explicit `"project"` prop always wins; otherwise the current workspace's
+/// local owning project if it matches one of the open projects.
+fn initial_project(
+    explicit: Option<String>,
+    workspace_local_project: impl FnOnce() -> Option<String>,
+    projects: impl FnOnce() -> Vec<Project>,
+) -> Option<String> {
+    if let Some(project) = explicit.filter(|p| !p.is_empty()) {
+        return Some(project);
+    }
+    let candidate =
+        workspace_local_project().filter(|p| !p.is_empty() && !hal_sdk::is_remote(p))?;
+    projects().into_iter().any(|p| p.path == candidate).then_some(candidate)
+}
+
 export_plugin!(Settings);
 
 #[cfg(test)]
@@ -1119,5 +1139,57 @@ mod tests {
         assert!(title > keyword);
         assert!(match_score("term font", "Terminal font size", "").is_some());
         assert!(match_score("", "Anything", "").is_some());
+    }
+
+    fn project(path: &str) -> hal_sdk::Project {
+        hal_sdk::Project {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap_or(path).into(),
+            threads: Vec::new(),
+            pinned: Vec::new(),
+            icon: None,
+            icon_picked: false,
+        }
+    }
+
+    #[test]
+    fn initial_project_prefers_explicit_prop_then_matching_workspace_project() {
+        use super::initial_project;
+
+        // Explicit prop wins immediately without touching workspace or project list.
+        let explicit = initial_project(
+            Some("/repo/explicit".into()),
+            || unreachable!("explicit prop wins"),
+            || unreachable!("explicit prop wins"),
+        );
+        assert_eq!(explicit.as_deref(), Some("/repo/explicit"));
+
+        // Blank explicit prop falls through to workspace's local project when open.
+        let from_ws = initial_project(
+            Some(String::new()),
+            || Some("/repo/b".into()),
+            || vec![project("/repo/a"), project("/repo/b")],
+        );
+        assert_eq!(from_ws.as_deref(), Some("/repo/b"));
+
+        // Workspace project not in open projects keeps existing selection/fallback.
+        let unmatched = initial_project(
+            None,
+            || Some("/repo/closed".into()),
+            || vec![project("/repo/a"), project("/repo/b")],
+        );
+        assert_eq!(unmatched, None);
+
+        // Remote or empty workspace preserves existing selection/fallback.
+        let remote = initial_project(
+            None,
+            || Some("remote:srv:/repo/b".into()),
+            || unreachable!("remote workspace rejected before listing projects"),
+        );
+        assert_eq!(remote, None);
+
+        let empty =
+            initial_project(None, || None, || unreachable!("empty workspace returns early"));
+        assert_eq!(empty, None);
     }
 }

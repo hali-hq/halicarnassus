@@ -424,15 +424,6 @@ impl Tasks {
         for key in live {
             self.sync_pane_place(&key);
         }
-        let following_remote: Vec<u64> = self
-            .remote_panes
-            .iter()
-            .filter(|(_, rp)| rp.ui.project.is_none())
-            .map(|(&id, _)| id)
-            .collect();
-        for id in following_remote {
-            self.sync_remote_place(id);
-        }
         self.prune_repos();
         self.sync_watches();
         self.offer_mentions();
@@ -794,13 +785,14 @@ impl Tasks {
         evicted
     }
 
-    /// Sync a remote phone/tablet view's repository from `pane.project` (falling
-    /// back to `workspace_folder` if none was supplied), loading its repo if needed.
+    /// Sync a remote phone/tablet view's repository from its explicit
+    /// `project` or `pinned` selection (never falling back to the desktop's
+    /// `workspace_folder`), loading its repo if needed.
     fn sync_remote_place(&mut self, view_id: u64) -> bool {
         let cwd = {
             let Some(rp) = self.remote_panes.get_mut(&view_id) else { return false };
             rp.ui.place_synced = true;
-            pane_folder(rp.ui.project.as_deref(), None, workspace_folder)
+            remote_pane_folder(rp.ui.project.as_deref(), rp.ui.pinned.as_deref())
         };
         let place = cwd.map(|cwd| store::locate(&cwd));
         let mut changed = false;
@@ -2334,26 +2326,55 @@ pub(crate) fn claim_summary(claim: &Claim) -> (String, bool) {
 
 /// The folder a pane shows the tracker of: the project it's shown for
 /// (on the phone), else the one picked, else the workspace's.
+/// Remote paths are never returned because `.tasks/` is read from local disk.
 fn pane_folder(
     project: Option<&str>,
     pinned: Option<&str>,
     workspace: impl FnOnce() -> Option<String>,
 ) -> Option<String> {
-    project.or(pinned).map(str::to_owned).or_else(workspace)
+    project.or(pinned).map(str::to_owned).or_else(workspace).filter(|p| !hal_sdk::is_remote(p))
 }
 
-/// The folder of the workspace you're in: the thread it shows, else the
-/// project it's tagged with, never another workspace's (`workspace::here`).
+/// The local folder a remote phone/tablet view shows: its explicit `view.project`
+/// (or `pinned` if ever set; phones do not currently expose a pin picker), never
+/// falling back to the desktop's `workspace_folder()`, and never a `remote:` path.
+fn remote_pane_folder(project: Option<&str>, pinned: Option<&str>) -> Option<String> {
+    pane_folder(project, pinned, || None)
+}
+
+/// The local folder of the workspace you're in: the thread's checkout
+/// (following linked worktrees), else the local project it's tagged with,
+/// never another workspace's and never a `remote:` path (`workspace::here`).
 fn workspace_folder() -> Option<String> {
-    match workspace::here() {
-        workspace::Here::Thread(id) => host::thread(&id).map(|t| t.cwd),
-        workspace::Here::Project(path) => Some(path),
-        workspace::Here::Nothing => None,
-        // A layout without workspaces: the active thread's.
-        workspace::Here::Unknown => host::active_thread()
-            .and_then(|id| host::thread(&id))
-            .map(|t| t.cwd)
-            .or_else(|| host::projects().into_iter().next().map(|p| p.path)),
+    workspace_folder_with(workspace::here(), host::active_thread, workspace::Here::folder, || {
+        host::projects().into_iter().map(|p| p.path).find(|p| !hal_sdk::is_remote(p))
+    })
+}
+
+/// Pure core of [`workspace_folder`]: uses `here.folder()` for workspace
+/// layouts, and for [`workspace::Here::Unknown`] resolves the active thread's
+/// local checkout or falls back to `first_local_project` only when there is no
+/// active thread (never for [`workspace::Here::Nothing`] or remote contexts).
+fn workspace_folder_with(
+    here: workspace::Here,
+    active_thread: impl FnOnce() -> Option<String>,
+    folder: impl FnOnce(&workspace::Here) -> Option<String>,
+    first_local_project: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    match here {
+        workspace::Here::Unknown => match active_thread() {
+            Some(id) => {
+                let active = workspace::Here::Thread(id);
+                if active.remote() {
+                    None
+                } else {
+                    folder(&active).filter(|p| !hal_sdk::is_remote(p))
+                }
+            }
+            None => first_local_project().filter(|p| !hal_sdk::is_remote(p)),
+        },
+        other if other.remote() => None,
+        other => folder(&other).filter(|p| !hal_sdk::is_remote(p)),
     }
 }
 
@@ -3284,6 +3305,133 @@ mod tests {
         assert_eq!(pane_folder(None, Some("/picked"), ws).as_deref(), Some("/picked"));
         assert_eq!(pane_folder(None, None, ws).as_deref(), Some("/ws"));
         assert_eq!(pane_folder(None, None, || None), None);
+        // Remote paths never pass through and never leak fallback folders.
+        assert_eq!(pane_folder(Some("remote:srv:/site"), Some("/picked"), ws), None);
+        assert_eq!(pane_folder(None, Some("remote:srv:/picked"), ws), None);
+        assert_eq!(pane_folder(None, None, || Some("remote:srv:/ws".into())), None);
+    }
+
+    #[test]
+    fn workspace_folder_guards_remote_and_handles_worktrees_and_unknown_fallback() {
+        // Local thread uses its checkout folder (following worktrees).
+        assert_eq!(
+            workspace_folder_with(
+                workspace::Here::Thread("t-wt".into()),
+                || unreachable!(),
+                |_| Some("/repo/.hal/worktrees/feat".into()),
+                || unreachable!(),
+            )
+            .as_deref(),
+            Some("/repo/.hal/worktrees/feat")
+        );
+
+        // Local tagged project uses its folder.
+        assert_eq!(
+            workspace_folder_with(
+                workspace::Here::Project("/repo".into()),
+                || unreachable!(),
+                |_| Some("/repo".into()),
+                || unreachable!(),
+            )
+            .as_deref(),
+            Some("/repo")
+        );
+
+        // Remote project and remote thread never return a path.
+        assert_eq!(
+            workspace_folder_with(
+                workspace::Here::Project("remote:srv:/srv/p".into()),
+                || unreachable!(),
+                |_| unreachable!("remote project must not resolve folder"),
+                || unreachable!("remote project must not fall back"),
+            ),
+            None
+        );
+        assert_eq!(
+            workspace_folder_with(
+                workspace::Here::Thread("remote:srv:r1".into()),
+                || unreachable!(),
+                |_| unreachable!("remote thread must not resolve folder"),
+                || unreachable!("remote thread must not fall back"),
+            ),
+            None
+        );
+
+        // Empty untagged workspace returns None (never falls back to first project).
+        assert_eq!(
+            workspace_folder_with(
+                workspace::Here::Nothing,
+                || unreachable!(),
+                |_| None,
+                || unreachable!("Here::Nothing must not fall back"),
+            ),
+            None
+        );
+
+        // Non-workspace layout (Unknown) with local active thread uses its checkout.
+        assert_eq!(
+            workspace_folder_with(
+                workspace::Here::Unknown,
+                || Some("t-wt".into()),
+                |h| {
+                    assert_eq!(h, &workspace::Here::Thread("t-wt".into()));
+                    Some("/repo/.hal/worktrees/feat".into())
+                },
+                || unreachable!(),
+            )
+            .as_deref(),
+            Some("/repo/.hal/worktrees/feat")
+        );
+
+        // Non-workspace layout (Unknown) with remote active thread returns None (never falls back).
+        assert_eq!(
+            workspace_folder_with(
+                workspace::Here::Unknown,
+                || Some("remote:srv:r1".into()),
+                |_| unreachable!("remote active thread must not resolve folder"),
+                || unreachable!("remote active thread must not fall back"),
+            ),
+            None
+        );
+
+        // Non-workspace layout (Unknown) with no active thread falls back to first local project.
+        assert_eq!(
+            workspace_folder_with(
+                workspace::Here::Unknown,
+                || None,
+                |_| unreachable!(),
+                || Some("/repo/first".into()),
+            )
+            .as_deref(),
+            Some("/repo/first")
+        );
+        // Even first_local_project is guarded against remote paths.
+        assert_eq!(
+            workspace_folder_with(
+                workspace::Here::Unknown,
+                || None,
+                |_| unreachable!(),
+                || Some("remote:srv:/repo".into()),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn remote_phone_pane_never_leaks_desktop_workspace() {
+        // Explicit project or pin resolves on the phone; unscoped returns None.
+        assert_eq!(remote_pane_folder(Some("/repo/hali"), None).as_deref(), Some("/repo/hali"));
+        assert_eq!(remote_pane_folder(None, Some("/repo/pinned")).as_deref(), Some("/repo/pinned"));
+        assert_eq!(remote_pane_folder(None, None), None);
+        assert_eq!(remote_pane_folder(Some("remote:srv:/repo"), Some("/repo/pinned")), None);
+        assert_eq!(remote_pane_folder(None, Some("remote:srv:/repo")), None);
+
+        // Unscoped remote pane syncing leaves place = None without calling desktop workspace_folder().
+        let mut tasks = Tasks::default();
+        tasks.touch_remote_pane(77);
+        assert!(!tasks.sync_remote_place(77));
+        assert!(tasks.remote_panes[&77].ui.place_synced);
+        assert_eq!(tasks.remote_panes[&77].ui.place, None);
     }
 
     #[test]

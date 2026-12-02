@@ -38,8 +38,13 @@ pub(crate) struct ProjectsUi {
 impl ProjectsUi {
     /// Jump directly to `path` (e.g. from the sidebar's "Project settings…").
     pub(crate) fn select(&mut self, path: String) {
+        self.select_with(path, Self::flush_inputs);
+    }
+
+    /// Switch selection to `path`, running `flush` against the previous project first.
+    fn select_with(&mut self, path: String, flush: impl FnOnce(&mut Self)) {
         if self.selected != path {
-            self.flush_inputs();
+            flush(self);
             self.selected = path;
             self.synced_for = None;
             self.confirm_archive = false;
@@ -953,5 +958,40 @@ mod tests {
         };
         prune_incompatible_effort(&mut s, &all, &providers);
         assert_eq!(s.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn select_flushes_pending_edits_before_switching_projects() {
+        let mut ui = ProjectsUi {
+            selected: "/repo/a".into(),
+            synced_for: Some("/repo/a".into()),
+            name_typed: Some("Repo A Renamed".into()),
+            initials_typed: Some("RA".into()),
+            confirm_archive: true,
+            error: Some("previous error".into()),
+            ..ProjectsUi::default()
+        };
+        let mut flushed_for = None;
+        let mut flushed_name = None;
+        let mut flushed_initials = None;
+
+        ui.select_with("/repo/b".into(), |this| {
+            flushed_for = Some(this.selected.clone());
+            flushed_name = this.name_typed.take();
+            flushed_initials = this.initials_typed.take();
+        });
+
+        assert_eq!(flushed_for.as_deref(), Some("/repo/a"));
+        assert_eq!(flushed_name.as_deref(), Some("Repo A Renamed"));
+        assert_eq!(flushed_initials.as_deref(), Some("RA"));
+        assert_eq!(ui.selected, "/repo/b");
+        assert_eq!(ui.synced_for, None);
+        assert!(!ui.confirm_archive);
+        assert_eq!(ui.error, None);
+
+        // Selecting the already-selected project is a no-op and does not flush or reset.
+        ui.synced_for = Some("/repo/b".into());
+        ui.select_with("/repo/b".into(), |_| panic!("same project should not flush"));
+        assert_eq!(ui.synced_for.as_deref(), Some("/repo/b"));
     }
 }

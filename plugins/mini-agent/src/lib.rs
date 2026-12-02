@@ -131,6 +131,9 @@ struct MiniAgent {
     next_model: Option<String>,
     /// The thread you were in when the window opened.
     focused: Option<String>,
+    /// The local project of the workspace you were in when the window opened
+    /// (for hand-off preselection, including project-only workspaces and worktree threads).
+    focused_project: Option<String>,
     /// Choosing a project to hand off to.
     handoff: Option<Handoff>,
     /// A hand-off's message, waiting for its new thread to be the active one.
@@ -541,10 +544,14 @@ impl MiniAgent {
             host::close_modal();
             return;
         }
-        // Where you were: the thread its question is about, unless it's ours
-        // or on another computer (this computer's agent can't reach it, nor
-        // its folder).
-        self.focused = host::active_thread().filter(|t| !self.is_mine(t) && !hal_sdk::is_remote(t));
+        // Where you were: the thread its question is about (unless it's ours
+        // or on another computer), and the workspace's owning local project for
+        // hand-off preselection.
+        let here = workspace::here().or_active_thread();
+        let (focused, focused_project) =
+            self.capture_workspace(&here, workspace::Here::local_project);
+        self.focused = focused;
+        self.focused_project = focused_project;
         self.shown = 1;
         self.handoff = None;
         self.error = None;
@@ -1017,17 +1024,37 @@ answers about the user's threads.{earlier}",
         };
     }
 
+    /// Snapshot `(focused_thread, focused_project)` from the workspace on screen.
+    /// Excludes the mini-agent's own threads and remote threads/projects.
+    fn capture_workspace(
+        &self,
+        here: &workspace::Here,
+        local_project: impl FnOnce(&workspace::Here) -> Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        if here.thread().is_some_and(|t| self.is_mine(t)) {
+            return (None, None);
+        }
+        let focused = here.thread().filter(|t| !hal_sdk::is_remote(t)).map(str::to_owned);
+        let focused_project = local_project(here).filter(|p| !hal_sdk::is_remote(p));
+        (focused, focused_project)
+    }
+
     // ---- Hand-off ---------------------------------------------------------------
 
     /// ⌘↵: what's typed, else the last question and its answer, to a project
     /// you pick.
     fn start_handoff(&mut self) {
         let Some(text) = self.handoff_text() else { return };
-        // Start on the project of the thread you were in.
-        let here = self.focused.as_deref().and_then(host::thread).map(|t| t.cwd);
-        let cursor = handoff_projects().iter().position(|p| Some(&p.path) == here.as_ref());
+        // Start on the workspace's owning project (or the focused thread's).
+        let projects = handoff_projects();
+        let cursor = handoff_cursor(
+            &projects,
+            self.focused_project.as_deref(),
+            self.focused.as_deref(),
+            |id| host::thread(id).map(|t| t.cwd),
+        );
         let last = self.draft.trim().is_empty() && self.files.is_empty();
-        self.handoff = Some(Handoff { cursor: cursor.unwrap_or(0), text, last });
+        self.handoff = Some(Handoff { cursor, text, last });
     }
 
     /// What a hand-off sends: what's typed and attached, else the last
@@ -2102,6 +2129,26 @@ fn handoff_projects() -> Vec<Project> {
     host::projects().into_iter().filter(|p| p.path != own).collect()
 }
 
+/// Which project the hand-off picker starts on: `focused_project` captured from
+/// the workspace at `toggle()`, falling back to the project holding
+/// `focused_thread` (or its cwd), else `0`.
+fn handoff_cursor(
+    projects: &[Project],
+    focused_project: Option<&str>,
+    focused_thread: Option<&str>,
+    thread_cwd: impl FnOnce(&str) -> Option<String>,
+) -> usize {
+    let target = focused_project.map(str::to_owned).or_else(|| {
+        let id = focused_thread?;
+        projects
+            .iter()
+            .find(|p| p.threads.iter().any(|t| t == id))
+            .map(|p| p.path.clone())
+            .or_else(|| thread_cwd(id))
+    });
+    target.as_deref().and_then(|path| projects.iter().position(|p| p.path == path)).unwrap_or(0)
+}
+
 /// A provider's name over its models in the Settings list.
 fn provider_heading(name: &str) -> El {
     div().px(10.).pt(10.).pb(2.).text_xs().medium().text_color("text-faint").child(name.to_owned())
@@ -2327,5 +2374,83 @@ mod tests {
         }];
         assert_eq!(offered("hal.codex:luna", &available).as_deref(), Some("hal.codex:luna"));
         assert_eq!(offered("hal.gone:x", &available), None);
+    }
+
+    fn project(path: &str, threads: &[&str]) -> Project {
+        Project {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap_or(path).into(),
+            threads: threads.iter().map(|t| (*t).to_owned()).collect(),
+            pinned: Vec::new(),
+            icon: None,
+            icon_picked: false,
+        }
+    }
+
+    #[test]
+    fn toggle_workspace_capture_handles_projects_worktrees_remote_and_own_threads() {
+        let mut agent = MiniAgent::default();
+        agent.days.insert("2026-12-02".into(), "mine-1".into());
+
+        // Project-tagged workspace with no focused thread captures owning project only.
+        let project_only = workspace::Here::Project("/repo/b".into());
+        assert_eq!(
+            agent.capture_workspace(&project_only, |_| Some("/repo/b".into())),
+            (None, Some("/repo/b".into()))
+        );
+
+        // Local thread in a linked worktree captures both thread and owning project.
+        let worktree_thread = workspace::Here::Thread("t-wt".into());
+        assert_eq!(
+            agent.capture_workspace(&worktree_thread, |_| Some("/repo/b".into())),
+            (Some("t-wt".into()), Some("/repo/b".into()))
+        );
+
+        // Mini-agent's own thread is excluded for both focused thread and project.
+        let own_thread = workspace::Here::Thread("mine-1".into());
+        assert_eq!(
+            agent.capture_workspace(&own_thread, |_| unreachable!("own thread skipped")),
+            (None, None)
+        );
+
+        // Remote thread and remote project capture neither.
+        let remote_thread = workspace::Here::Thread("remote:srv1:r1".into());
+        assert_eq!(agent.capture_workspace(&remote_thread, |_| None), (None, None));
+        let remote_project = workspace::Here::Project("remote:srv1:/srv/p".into());
+        assert_eq!(
+            agent.capture_workspace(&remote_project, |_| Some("remote:srv1:/srv/p".into())),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn handoff_cursor_preselects_owning_project_for_project_workspace_and_worktree_thread() {
+        let projects = vec![project("/repo/a", &["a1"]), project("/repo/b", &["b-wt"])];
+
+        // Project-only workspace preselects `/repo/b` without a focused thread.
+        assert_eq!(
+            handoff_cursor(&projects, Some("/repo/b"), None, |_| unreachable!("project matched")),
+            1
+        );
+
+        // Worktree thread whose owning project was captured at toggle() preselects `/repo/b`.
+        assert_eq!(
+            handoff_cursor(&projects, Some("/repo/b"), Some("b-wt"), |_| {
+                Some("/repo/b/.hal/worktrees/feat".into())
+            }),
+            1
+        );
+
+        // Even if focused_project was absent, falls back to project holding focused thread.
+        assert_eq!(
+            handoff_cursor(&projects, None, Some("b-wt"), |_| {
+                Some("/repo/b/.hal/worktrees/feat".into())
+            }),
+            1
+        );
+
+        // Unmatched / empty / remote context falls back to 0.
+        assert_eq!(handoff_cursor(&projects, None, None, |_| None), 0);
+        assert_eq!(handoff_cursor(&projects, Some("/repo/missing"), None, |_| None), 0);
     }
 }

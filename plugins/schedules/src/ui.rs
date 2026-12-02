@@ -113,13 +113,21 @@ impl Draft {
     }
 
     fn new_here() -> Draft {
-        let cwd = match workspace::here() {
-            workspace::Here::Thread(t) => host::thread(&t).map(|t| t.cwd),
-            workspace::Here::Project(p) => Some(p),
-            _ => None,
+        let here = workspace::here().or_active_thread();
+        Self::new_from_here(&here, workspace::Here::folder)
+    }
+
+    fn new_from_here(
+        here: &workspace::Here,
+        folder: impl FnOnce(&workspace::Here) -> Option<String>,
+    ) -> Draft {
+        let cwd = if here.remote() {
+            String::new()
+        } else {
+            folder(here).filter(|p| !hal_sdk::is_remote(p)).unwrap_or_default()
         };
         Draft {
-            cwd: cwd.unwrap_or_default(),
+            cwd,
             when: "weekdays 9:00".into(),
             deny: cli::DEFAULT_DENY.into(),
             keep: store::DEFAULT_KEEP.to_string(),
@@ -928,4 +936,41 @@ fn form(p: &Schedules, d: &Draft) -> El {
                         ),
                 )),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_draft_uses_local_workspace_folder_and_leaves_remote_or_empty_blank() {
+        // Local thread in a linked worktree gets its checkout folder.
+        let wt = Draft::new_from_here(&workspace::Here::Thread("t-wt".into()), |_| {
+            Some("/repo/.hal/worktrees/feat".into())
+        });
+        assert_eq!(wt.cwd, "/repo/.hal/worktrees/feat");
+
+        // Local project-tagged workspace gets the project folder.
+        let proj = Draft::new_from_here(&workspace::Here::Project("/repo".into()), |_| {
+            Some("/repo".into())
+        });
+        assert_eq!(proj.cwd, "/repo");
+
+        // Remote thread and remote project leave cwd blank without calling folder lookup.
+        let remote_t =
+            Draft::new_from_here(&workspace::Here::Thread("remote:srv1:r1".into()), |_| {
+                unreachable!("remote workspace must not look up local folder")
+            });
+        assert_eq!(remote_t.cwd, "");
+
+        let remote_p =
+            Draft::new_from_here(&workspace::Here::Project("remote:srv1:/srv/p".into()), |_| {
+                unreachable!("remote workspace must not look up local folder")
+            });
+        assert_eq!(remote_p.cwd, "");
+
+        // Empty workspace leaves cwd blank.
+        let nothing = Draft::new_from_here(&workspace::Here::Nothing, |_| None);
+        assert_eq!(nothing.cwd, "");
+    }
 }
