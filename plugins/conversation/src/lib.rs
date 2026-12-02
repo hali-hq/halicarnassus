@@ -483,7 +483,7 @@ impl Plugin for Conversation {
         }
         match event {
             UiEvent::Command(c) if c == "fork" => {
-                if let Some(thread) = host::active_thread()
+                if let Some(thread) = command_thread(view)
                     && hal_sdk::remote::supports(&thread, "fork")
                 {
                     host::fork_thread(&thread);
@@ -492,7 +492,7 @@ impl Plugin for Conversation {
             // Works while Claude is still at it: the turn under way stays
             // with the original.
             UiEvent::Command(c) if c == "fork-last-turn" => {
-                let Some(thread) = host::active_thread() else { return };
+                let Some(thread) = command_thread(view) else { return };
                 if !hal_sdk::remote::supports(&thread, "fork") {
                     return;
                 }
@@ -508,12 +508,12 @@ impl Plugin for Conversation {
                 }
             }
             UiEvent::Command(c) if c == "drawer" => {
-                if let Some(thread) = host::active_thread() {
+                if let Some(thread) = command_thread(view) {
                     self.toggle_drawer(&thread);
                 }
             }
             UiEvent::Command(c) if c == "interrupt" => {
-                if let Some(thread) = host::active_thread()
+                if let Some(thread) = command_thread(view)
                     && hal_sdk::remote::supports(&thread, "interrupt")
                     && host::thread(&thread).is_some_and(|t| t.status == ThreadStatus::Running)
                 {
@@ -3783,6 +3783,112 @@ fn permission_verb(name: &str) -> String {
     }
 }
 
+/// The explicit thread a view shows (`thread:<id>` reference or `thread` prop),
+/// without falling back to the globally active thread.
+fn explicit_thread(reference: &str, props: &str) -> Option<String> {
+    Ref::parse(reference)
+        .and_then(|r| r.id_of(Ref::THREAD).map(str::to_owned))
+        .or_else(|| Value::parse(props)?.get("thread")?.as_str().map(str::to_owned))
+        .filter(|t| !t.is_empty())
+}
+
+/// Walk up from the focused view through its mounted parents to find the
+/// thread of the conversation view holding keyboard focus (e.g. its composer,
+/// header, drawer section, or transcript).
+fn focused_view_thread(focused: Option<u64>, views: &[ViewEntry]) -> Option<String> {
+    let mut at = focused;
+    for _ in 0..16 {
+        let id = at?;
+        let entry = views.iter().find(|v| v.id == id)?;
+        if let Some(thread) = explicit_thread(&entry.reference, &entry.props) {
+            return Some(thread);
+        }
+        at = entry.parent;
+    }
+    None
+}
+
+/// Whether `thread` is still alive: remote threads stay alive unless confirmed
+/// removed/forgotten; local threads must still be known to [`host::thread`].
+fn thread_alive(thread: &str) -> bool {
+    if hal_sdk::is_remote(thread) {
+        !matches!(
+            host::thread_presence(thread),
+            host::Existence::Removed | host::Existence::Forgotten
+        )
+    } else {
+        host::thread(thread).is_some()
+    }
+}
+
+/// An alive thread currently shown on screen in `views`, preferring `active`
+/// if it is among the mounted views (never returning an offscreen thread).
+fn onscreen_thread(
+    views: &[ViewEntry],
+    active: Option<&str>,
+    is_alive: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if let Some(active) = active
+        && is_alive(active)
+        && views
+            .iter()
+            .any(|v| Ref::parse(&v.reference).is_some_and(|r| r.id_of(Ref::THREAD) == Some(active)))
+    {
+        return Some(active.to_owned());
+    }
+    views.iter().find_map(|v| {
+        Ref::parse(&v.reference)
+            .and_then(|r| r.id_of(Ref::THREAD).map(str::to_owned))
+            .filter(|t| !t.is_empty() && is_alive(t))
+    })
+}
+
+/// The alive thread visible in the current workspace, even if it belongs to a
+/// different project than the workspace's tag.
+fn shown_workspace_thread() -> Option<String> {
+    host::current_workspace()
+        .and_then(|c| c.thread)
+        .filter(|t| thread_alive(t))
+        .or_else(|| onscreen_thread(&host::views(), host::active_thread().as_deref(), thread_alive))
+}
+
+/// The thread a conversation-scoped command (`fork`, `fork-last-turn`,
+/// `drawer`, `interrupt`) targets: originating `view` first, then the focused
+/// conversation view (when `run_command` dispatches with `view == None`), then
+/// the current workspace's thread (including a foreign thread shown on screen
+/// in a project-tagged workspace), falling back to `host::active_thread()`
+/// only in non-workspace layouts (`Here::Unknown`).
+fn command_thread(view: Option<&ViewInfo>) -> Option<String> {
+    resolve_command_thread(
+        view,
+        || host::focused_view().and_then(|id| focused_view_thread(Some(id), &host::views())),
+        workspace::here,
+        shown_workspace_thread,
+        host::active_thread,
+    )
+}
+
+fn resolve_command_thread(
+    view: Option<&ViewInfo>,
+    focused_thread: impl FnOnce() -> Option<String>,
+    here: impl FnOnce() -> workspace::Here,
+    shown: impl FnOnce() -> Option<String>,
+    active_thread: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some(thread) = view.and_then(|v| explicit_thread(&v.reference, &v.props)) {
+        return Some(thread);
+    }
+    if let Some(thread) = focused_thread() {
+        return Some(thread);
+    }
+    match here() {
+        workspace::Here::Thread(thread) => Some(thread),
+        workspace::Here::Project(_) => shown(),
+        workspace::Here::Nothing => None,
+        workspace::Here::Unknown => active_thread(),
+    }
+}
+
 export_plugin!(Conversation);
 
 #[cfg(test)]
@@ -4023,5 +4129,141 @@ mod tests {
         };
         let (label, accented, _) = worktree_chip_state(&detached, true);
         assert_eq!((label.as_str(), accented), ("detached-wt", true));
+    }
+
+    #[test]
+    fn scoped_commands_prefer_originating_view_then_focused_view_then_workspace() {
+        let view = |id: u64, surface: &str, reference: &str, props: &str| ViewInfo {
+            id,
+            surface: surface.into(),
+            props: props.into(),
+            reference: reference.into(),
+            width: 0.,
+            height: 0.,
+            form_factor: FormFactor::Desktop,
+            project: None,
+            thread: None,
+        };
+        let entry =
+            |id: u64, plugin: &str, reference: &str, props: &str, parent: Option<u64>| ViewEntry {
+                id,
+                plugin: plugin.into(),
+                surface: String::new(),
+                reference: reference.into(),
+                props: props.into(),
+                parent,
+                slot: String::new(),
+            };
+
+        // 1. Originating view with thread: reference wins over workspace & global active thread.
+        let v_ref = view(10, "thread", "thread:t2", "{}");
+        assert_eq!(
+            resolve_command_thread(
+                Some(&v_ref),
+                || unreachable!(),
+                || unreachable!(),
+                || unreachable!(),
+                || unreachable!(),
+            ),
+            Some("t2".into())
+        );
+
+        // Originating view with thread prop (e.g. header / drawer) also wins.
+        let v_prop = view(11, "header", "panel:hal.conversation/header", r#"{"thread":"t3"}"#);
+        assert_eq!(
+            resolve_command_thread(
+                Some(&v_prop),
+                || unreachable!(),
+                || unreachable!(),
+                || unreachable!(),
+                || unreachable!(),
+            ),
+            Some("t3".into())
+        );
+
+        // 2. When `view` is None (global run_command dispatch), walks up from focused_view
+        //    (e.g. a composer child view inside conversation pane t2) over global active t1.
+        let views = vec![
+            entry(1, "hal.layouts", "", "{}", None),
+            entry(2, "hal.conversation", "thread:t1", "{}", Some(1)),
+            entry(3, "hal.conversation", "thread:t2", "{}", Some(1)),
+            entry(4, "hal.composer", "panel:hal.composer/composer", r#"{"thread":"t2"}"#, Some(3)),
+            entry(5, "hal.files", "panel:hal.files/files", "{}", Some(1)),
+            // Child view without its own thread prop inherits parent conversation's reference.
+            entry(6, "hal.tasks", "panel:hal.tasks/drawer", "{}", Some(3)),
+        ];
+        assert_eq!(focused_view_thread(Some(4), &views), Some("t2".into()));
+        assert_eq!(focused_view_thread(Some(6), &views), Some("t2".into()));
+        assert_eq!(focused_view_thread(Some(5), &views), None);
+        assert_eq!(
+            resolve_command_thread(
+                None,
+                || focused_view_thread(Some(4), &views),
+                || workspace::Here::Thread("t1".into()),
+                || None,
+                || Some("t1".into()),
+            ),
+            Some("t2".into())
+        );
+
+        // 3. When neither view nor focused view names a thread, uses workspace thread.
+        assert_eq!(
+            resolve_command_thread(
+                None,
+                || None,
+                || workspace::Here::Thread("t2".into()),
+                || None,
+                || Some("t1".into()),
+            ),
+            Some("t2".into())
+        );
+
+        // 4. S1: Project-tagged workspace showing a foreign thread (b1) targets b1 when
+        //    invoked via ⌘K from a non-conversation pane, and returns None when no thread
+        //    is shown on screen (never reaching for another workspace's active thread).
+        assert_eq!(
+            resolve_command_thread(
+                None,
+                || None,
+                || workspace::Here::Project("/repo-a".into()),
+                || Some("b1".into()),
+                || Some("t1".into()),
+            ),
+            Some("b1".into())
+        );
+        assert_eq!(
+            resolve_command_thread(
+                None,
+                || None,
+                || workspace::Here::Project("/repo-a".into()),
+                || None,
+                || Some("t1".into()),
+            ),
+            None
+        );
+
+        // 5. Empty workspace never reaches for another workspace's active thread.
+        assert_eq!(
+            resolve_command_thread(
+                None,
+                || None,
+                || workspace::Here::Nothing,
+                || None,
+                || Some("t1".into()),
+            ),
+            None
+        );
+
+        // 6. Non-workspace layout (Here::Unknown) falls back to active_thread.
+        assert_eq!(
+            resolve_command_thread(
+                None,
+                || None,
+                || workspace::Here::Unknown,
+                || None,
+                || Some("t1".into()),
+            ),
+            Some("t1".into())
+        );
     }
 }

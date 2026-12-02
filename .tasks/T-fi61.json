@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1796233260,
+  "description": "Follow-up from Stage 3 (T-mmro) code review:\n\nMove the helpers currently duplicated across `sidebar`, `conversation`, `composer`, and `layouts` into `plugins/sdk/src/workspace.rs`:\n- `Here::command_thread()` (covering `thread_alive`, `onscreen_thread`, `shown_workspace_thread`, and `explicit_thread` currently copied in `sidebar`, `conversation`, and `composer`)\n- `NewThreadTarget`, `sole_project_in`, `usable_remote_projects`, and `notify_remote_project_unknown` (currently duplicated between `sidebar` and `layouts`).\n\nAlso noted in Stage 2b review (optional polish): withdraw Onboarding's `hal.onboarding:setup-draft` toast on `DraftOutcome::Created` and avoid closing unrelated modals when a deferred setup draft opens from `on_host_event`.",
+  "id": "T-fi61",
+  "labels": [
+    "sdk",
+    "plugins"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "todo",
+  "title": "Deduplicate workspace command-thread and new-thread target helpers into hal_sdk::workspace",
+  "updated": 1796233260
+}

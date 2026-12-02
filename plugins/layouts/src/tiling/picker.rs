@@ -147,16 +147,46 @@ impl Tiling {
         out
     }
 
-    /// A new thread in `pane` (its picker's "New thread"), in the
-    /// workspace's project, else (no folder given) the host's pick: the
-    /// active thread's project, not the worktree it may be in. It arrives as
-    /// the active thread (`thread_activated`).
+    /// A new thread in `pane` (its picker's "New thread"), following the
+    /// workspace's project precedence: tagged project first, then `pane`'s (or
+    /// the workspace's) thread owning project (local or remote), then the sole
+    /// open project, else the folder chooser. It arrives as the active thread
+    /// (`thread_activated`).
     pub(super) fn new_thread_in(&mut self, pane: u32) -> bool {
+        let target = self.new_thread_target(None, pane);
+        self.apply_new_thread_in(
+            pane,
+            target,
+            |cwd| host::new_pane_thread(Some(cwd)),
+            host::open_folder,
+            open::notify_remote_project_unknown,
+        )
+    }
+
+    /// Pure core of [`Tiling::new_thread_in`], parameterized on host effects
+    /// so tests can verify `awaiting_thread` and focus updates directly.
+    pub(super) fn apply_new_thread_in(
+        &mut self,
+        pane: u32,
+        target: open::NewThreadTarget,
+        on_project: impl FnOnce(&str),
+        on_open_folder: impl FnOnce(),
+        on_none: impl FnOnce(),
+    ) -> bool {
         self.menu = None;
         self.query = None;
         self.focus(pane);
-        self.awaiting_thread = Some(pane);
-        host::new_pane_thread(self.project.as_deref());
+        match target {
+            open::NewThreadTarget::Project(cwd) => {
+                self.awaiting_thread = Some(pane);
+                on_project(&cwd);
+            }
+            open::NewThreadTarget::OpenFolder => {
+                self.awaiting_thread = Some(pane);
+                on_open_folder();
+            }
+            open::NewThreadTarget::None => on_none(),
+        }
         false
     }
 

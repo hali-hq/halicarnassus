@@ -226,34 +226,100 @@ impl Tiling {
         changed
     }
 
-    /// Start a thread beside the pane last used. The sidebar can supply a
-    /// project, otherwise use the pane's thread project or the workspace's.
-    /// The thread arrives through `thread_activated`.
+    /// Start a thread beside the pane last used. Precedence: an explicit
+    /// `project` argument (e.g. clicking `+` on a project in the sidebar),
+    /// then this workspace's tagged project, then `beside`'s (or the
+    /// workspace's) thread owning project (local or remote), then the sole
+    /// open project — else ask for a folder rather than reaching for another
+    /// workspace's active thread. When falling through to `host::open_folder()`,
+    /// no empty pane is split upfront so cancelling the dialog never leaves a
+    /// stray empty pane or dangling `awaiting_thread`. The thread arrives
+    /// through `thread_activated`.
     pub fn new_thread_pane(&mut self, project: Option<String>) {
         let beside = self.command_pane();
-        let cwd = project
-            .or_else(|| {
-                self.root
-                    .pane(beside)
-                    .and_then(|p| p.show.strip_prefix("thread:"))
-                    .filter(|t| !t.is_empty())
-                    .and_then(|t| {
-                        if hal_sdk::is_remote(t) {
-                            host::remote_thread_info(t).map(|rt| rt.project)
-                        } else {
-                            project_holding(&host::projects(), t)
-                        }
-                    })
-            })
-            .or_else(|| self.project.clone());
-        let pane = Pane::new(self.next_id, "");
-        self.next_id += 1;
-        let id = pane.id;
-        if self.add_beside(beside, pane, self.longer_side(beside), false) {
-            self.focus(id);
-            self.awaiting_thread = Some(id);
-            host::new_pane_thread(cwd.as_deref());
+        match self.new_thread_target(project.as_deref(), beside) {
+            NewThreadTarget::Project(cwd) => {
+                let pane = Pane::new(self.next_id, "");
+                self.next_id += 1;
+                let id = pane.id;
+                if self.add_beside(beside, pane, self.longer_side(beside), false) {
+                    self.focus(id);
+                    self.awaiting_thread = Some(id);
+                    host::new_pane_thread(Some(&cwd));
+                }
+            }
+            NewThreadTarget::OpenFolder => host::open_folder(),
+            NewThreadTarget::None => notify_remote_project_unknown(),
         }
+    }
+
+    /// Resolve where an interactive "New thread" (`new_thread_pane`,
+    /// `new_thread_in`) should start its thread.
+    pub(super) fn new_thread_target(
+        &self,
+        explicit: Option<&str>,
+        preferred_pane: u32,
+    ) -> NewThreadTarget {
+        let projects = OnceCell::new();
+        self.resolve_new_thread_target(
+            explicit,
+            preferred_pane,
+            |t| {
+                if hal_sdk::is_remote(t) {
+                    host::remote_thread_info(t).map(|rt| rt.project)
+                } else {
+                    project_holding(projects.get_or_init(host::projects), t)
+                }
+            },
+            || sole_project_in(projects.get_or_init(host::projects), &usable_remote_projects()),
+        )
+    }
+
+    /// Pure core of [`Tiling::new_thread_target`], parameterized on thread →
+    /// owning project lookup and sole-open-project lookup for tests.
+    pub(super) fn resolve_new_thread_target(
+        &self,
+        explicit: Option<&str>,
+        preferred_pane: u32,
+        project_of: impl Fn(&str) -> Option<String>,
+        sole_project: impl FnOnce() -> Option<String>,
+    ) -> NewThreadTarget {
+        if let Some(project) = explicit.filter(|p| !p.is_empty()) {
+            return NewThreadTarget::Project(project.to_owned());
+        }
+        if let Some(project) = self.project.as_deref().filter(|p| !p.is_empty()) {
+            return NewThreadTarget::Project(project.to_owned());
+        }
+        let mut saw_remote = false;
+        let pane_thread = self.root.pane(preferred_pane).and_then(|p| {
+            let reference = if p.show.is_empty() {
+                // ⌘N (`pick_here`) navigates a pane to "" and pushes what it
+                // showed onto `back`; keep that thread's project when Enter
+                // picks "New thread" right after.
+                p.back.last().map(String::as_str).unwrap_or("")
+            } else {
+                p.show.as_str()
+            };
+            reference.strip_prefix("thread:").filter(|t| !t.is_empty())
+        });
+        if let Some(thread) = pane_thread {
+            if let Some(project) = project_of(thread) {
+                return NewThreadTarget::Project(project);
+            }
+            saw_remote |= hal_sdk::is_remote(thread);
+        }
+        if let Some(thread) = self.workspace_thread_with(&project_of)
+            && Some(thread.as_str()) != pane_thread
+        {
+            if let Some(project) = project_of(&thread) {
+                return NewThreadTarget::Project(project);
+            }
+            saw_remote |= hal_sdk::is_remote(&thread);
+        }
+        if saw_remote {
+            return NewThreadTarget::None;
+        }
+        sole_project().map_or(NewThreadTarget::OpenFolder, NewThreadTarget::Project)
     }
 
     /// A thread became active: it fills the pane ⌘⇧N made for it, else the
@@ -692,6 +758,61 @@ pub fn after_replace_in_pane(pane: u32, new: &str) {
     focus_view_soon(pane);
 }
 
+/// Where an interactive "New thread" action (`new_thread_pane`,
+/// `new_thread_in`) should start its thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum NewThreadTarget {
+    /// Start a new thread in this project (local folder path or qualified
+    /// `remote:` project id).
+    Project(String),
+    /// The workspace is untagged, shows no thread, and zero or multiple
+    /// projects exist: ask for a folder rather than reaching for another
+    /// workspace's active thread.
+    OpenFolder,
+    /// The workspace shows a remote thread whose owning project isn't cached
+    /// yet: notify the user rather than opening an unrelated local project.
+    None,
+}
+
+pub(super) fn notify_remote_project_unknown() {
+    let spec = NotificationSpec {
+        key: "new-thread:remote-project-unknown".into(),
+        kind: "info".into(),
+        title: "Can't start a thread here".into(),
+        body: Some("That computer hasn't shared its projects yet.".into()),
+        ..Default::default()
+    };
+    if let Err(err) = host::notify(&spec) {
+        host::log(&format!("couldn't notify about remote project: {err}"));
+    }
+}
+
+/// Qualified project ids of reachable (`Connected` or `Connecting`) paired
+/// computers. Offline and unpaired servers are excluded so they don't hijack
+/// "sole project" or force the folder chooser when one local project is open.
+fn usable_remote_projects() -> Vec<String> {
+    host::remote_servers()
+        .into_iter()
+        .filter(|s| {
+            matches!(
+                s.state,
+                host::RemoteServerState::Connected | host::RemoteServerState::Connecting
+            )
+        })
+        .filter_map(|s| host::remote_threads(&s.id))
+        .flat_map(|share| share.projects.into_iter().map(|p| p.id))
+        .collect()
+}
+
+/// If there is exactly one usable project across local projects and paired
+/// computers, return its path or qualified `remote:` id. Otherwise return
+/// `None` so an untagged empty workspace asks instead of guessing.
+pub(super) fn sole_project_in(projects: &[Project], remote_projects: &[String]) -> Option<String> {
+    let mut iter =
+        projects.iter().map(|p| p.path.as_str()).chain(remote_projects.iter().map(String::as_str));
+    let only = iter.next()?;
+    iter.next().is_none().then(|| only.to_owned())
+}
 /// The folder of the project that holds `thread`: where a thread started
 /// from beside it goes. Not the thread's own folder, which may be a git
 /// worktree made for that thread's work alone.

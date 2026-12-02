@@ -939,7 +939,7 @@ impl Plugin for Sidebar {
             "sidebar-new-thread" if host::current_layout() == "hal.layouts/tiling" => {
                 host::run_command("hal.layouts/new-thread-pane");
             }
-            "sidebar-new-thread" | "new-thread" => host::new_thread(None),
+            "sidebar-new-thread" | "new-thread" => start_new_thread(),
             "open-folder" => host::open_folder(),
             "new-in" if host::current_layout() == "hal.layouts/tiling" => {
                 self.remote_project_menu = None;
@@ -990,10 +990,11 @@ impl Plugin for Sidebar {
                     self.moving = Some(Moving { thread: arg.to_owned(), cursor: 0 });
                 }
             }
-            // The command: the active thread, chosen in the list if it's
-            // showing, else in a folder picker.
+            // The command: the workspace's thread (or active thread in a
+            // non-workspace layout), chosen in the list if it's showing, else
+            // in a folder picker.
             "move-thread" => {
-                let Some(id) = host::active_thread().filter(|id| !hal_sdk::is_remote(id)) else {
+                let Some(id) = workspace_thread().filter(|id| !hal_sdk::is_remote(id)) else {
                     return;
                 };
                 // Its row shows the chooser: unfold its project.
@@ -1003,6 +1004,11 @@ impl Plugin for Sidebar {
                     self.collapsed.retain(|p| *p != project.path);
                 }
                 if self.focus() {
+                    let row = Entry::Thread(id.clone());
+                    if self.entries.iter().any(|(e, _)| *e == row) {
+                        self.cursor = Some(row);
+                        self.scroll_to_cursor();
+                    }
                     self.moving = Some(Moving { thread: id, cursor: 0 });
                 } else {
                     host::pick_folder(&format!("move:{id}"), "Move Here");
@@ -1155,14 +1161,13 @@ impl Plugin for Sidebar {
                 host::set_timer(30, "focus-rename");
             }
             "show-more" if !arg.is_empty() => self.toggle_more(arg),
-            // The command: the active thread's project.
+            // The command: the workspace's local project (else the active
+            // thread's in a non-workspace layout).
             "show-more" => {
-                let active = host::active_thread();
-                if let Some(project) = host::projects()
-                    .into_iter()
-                    .find(|p| active.as_ref().is_some_and(|a| p.threads.contains(a)))
+                if let Some(project) = workspace_local_project()
+                    .filter(|path| host::projects().iter().any(|p| p.path == *path))
                 {
-                    self.toggle_more(&project.path);
+                    self.toggle_more(&project);
                 }
             }
             "limit" => {
@@ -1195,15 +1200,15 @@ impl Plugin for Sidebar {
                 }
             }
             "thread-up" | "thread-down" => {
-                if let Some(id) = host::active_thread().filter(|id| {
+                if let Some(id) = workspace_thread().filter(|id| {
                     host::thread_support(id, "organize") != host::OperationSupport::Unavailable
                 }) {
                     step_thread(&id, name == "thread-down");
                 }
             }
             "project-up" | "project-down" if self.scope.project().is_none() => {
-                if let Some(id) = host::active_thread().filter(|id| !hal_sdk::is_remote(id)) {
-                    step_project(&id, name == "project-down");
+                if let Some(project) = workspace_local_project() {
+                    step_project(&project, name == "project-down");
                 }
             }
             "settings" => open_settings(None),
@@ -1271,7 +1276,7 @@ impl Sidebar {
             return false;
         };
         self.archive = None;
-        self.cursor = host::active_thread()
+        self.cursor = workspace_thread()
             .map(Entry::thread_entry)
             .filter(|active| self.entries.iter().any(|(row, _)| row == active))
             .or_else(|| self.entries.first().map(|(row, _)| row.clone()));
@@ -1324,9 +1329,9 @@ impl Sidebar {
         }
         let rows: Vec<&Entry> = self.entries.iter().map(|(e, _)| e).collect();
         let at = self.cursor.as_ref().and_then(|c| rows.iter().position(|e| *e == c));
-        // No cursor yet (or its row is gone): start on the active thread.
+        // No cursor yet (or its row is gone): start on the workspace's thread.
         let Some(at) = at else {
-            let active = host::active_thread().map(Entry::thread_entry);
+            let active = workspace_thread().map(Entry::thread_entry);
             self.cursor =
                 active.filter(|a| rows.contains(&a)).or_else(|| rows.first().map(|e| (*e).clone()));
             return self.scroll_to_cursor();
@@ -1510,12 +1515,199 @@ impl Sidebar {
     }
 }
 
-/// Hand the keyboard back to the active thread's pane.
+/// Hand the keyboard back to the workspace's thread pane (if shown on screen).
 fn leave() {
-    let Some(active) = host::active_thread() else { return };
+    let Some(active) = workspace_thread() else { return };
     let thread = Ref::thread(active).as_string();
     if let Some(view) = host::views().into_iter().find(|v| v.reference == thread) {
         host::focus_view(view.id);
+    }
+}
+
+/// Where an interactive sidebar "New thread" command should start its thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NewThreadTarget {
+    /// Start a new thread in this project (local folder path or qualified
+    /// `remote:` project id).
+    Project(String),
+    /// Non-workspace layout with no active thread project: let the host pick
+    /// its default.
+    HostDefault,
+    /// Untagged empty workspace with zero or multiple projects: ask for a
+    /// folder rather than reaching for another workspace's active thread.
+    OpenFolder,
+    /// Untagged workspace showing an offline remote thread whose owning
+    /// project isn't cached yet: notify the user rather than opening a local
+    /// folder.
+    None,
+}
+
+fn start_new_thread() {
+    match resolve_new_thread_target(
+        workspace::here(),
+        host::active_thread,
+        |t| workspace::Here::Thread(t.to_owned()).project(),
+        || sole_project_in(&host::projects(), &usable_remote_projects()),
+    ) {
+        NewThreadTarget::Project(project) => host::new_thread(Some(&project)),
+        NewThreadTarget::HostDefault => host::new_thread(None),
+        NewThreadTarget::OpenFolder => host::open_folder(),
+        NewThreadTarget::None => notify_remote_project_unknown(),
+    }
+}
+
+fn notify_remote_project_unknown() {
+    let spec = NotificationSpec {
+        key: "new-thread:remote-project-unknown".into(),
+        kind: "info".into(),
+        title: "Can't start a thread here".into(),
+        body: Some("That computer hasn't shared its projects yet.".into()),
+        ..Default::default()
+    };
+    if let Err(err) = host::notify(&spec) {
+        host::log(&format!("couldn't notify about remote project: {err}"));
+    }
+}
+
+/// Pure core of [`start_new_thread`], parameterized for unit tests.
+fn resolve_new_thread_target(
+    here: workspace::Here,
+    active_thread: impl FnOnce() -> Option<String>,
+    project_of: impl Fn(&str) -> Option<String>,
+    sole_project: impl FnOnce() -> Option<String>,
+) -> NewThreadTarget {
+    match here {
+        workspace::Here::Project(project) => NewThreadTarget::Project(project),
+        workspace::Here::Thread(thread) => {
+            if let Some(project) = project_of(&thread) {
+                return NewThreadTarget::Project(project);
+            }
+            if hal_sdk::is_remote(&thread) {
+                return NewThreadTarget::None;
+            }
+            sole_project().map_or(NewThreadTarget::OpenFolder, NewThreadTarget::Project)
+        }
+        workspace::Here::Nothing => {
+            sole_project().map_or(NewThreadTarget::OpenFolder, NewThreadTarget::Project)
+        }
+        workspace::Here::Unknown => active_thread()
+            .and_then(|t| project_of(&t))
+            .map_or(NewThreadTarget::HostDefault, NewThreadTarget::Project),
+    }
+}
+
+/// Qualified project ids of reachable (`Connected` or `Connecting`) paired
+/// computers. Offline and unpaired servers are excluded so they don't hijack
+/// "sole project" or force the folder chooser when one local project is open.
+fn usable_remote_projects() -> Vec<String> {
+    host::remote_servers()
+        .into_iter()
+        .filter(|s| {
+            matches!(
+                s.state,
+                host::RemoteServerState::Connected | host::RemoteServerState::Connecting
+            )
+        })
+        .filter_map(|s| host::remote_threads(&s.id))
+        .flat_map(|share| share.projects.into_iter().map(|p| p.id))
+        .collect()
+}
+
+/// If there is exactly one usable project across local projects and paired
+/// computers, return its path or qualified `remote:` id.
+fn sole_project_in(projects: &[Project], remote_projects: &[String]) -> Option<String> {
+    let mut iter =
+        projects.iter().map(|p| p.path.as_str()).chain(remote_projects.iter().map(String::as_str));
+    let only = iter.next()?;
+    iter.next().is_none().then(|| only.to_owned())
+}
+
+/// Whether `thread` is still alive: remote threads stay alive unless confirmed
+/// removed/forgotten; local threads must still be known to [`host::thread`].
+fn thread_alive(thread: &str) -> bool {
+    if hal_sdk::is_remote(thread) {
+        !matches!(
+            host::thread_presence(thread),
+            host::Existence::Removed | host::Existence::Forgotten
+        )
+    } else {
+        host::thread(thread).is_some()
+    }
+}
+
+/// An alive thread currently shown on screen in `views`, preferring `active`
+/// if it is among the mounted views (never returning an offscreen thread).
+fn onscreen_thread(
+    views: &[ViewEntry],
+    active: Option<&str>,
+    is_alive: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let thread_of = |v: &ViewEntry| {
+        Ref::parse(&v.reference)
+            .and_then(|r| r.id_of(Ref::THREAD).map(str::to_owned))
+            .filter(|t| !t.is_empty() && is_alive(t))
+    };
+    if let Some(active) = active
+        && is_alive(active)
+        && views
+            .iter()
+            .any(|v| Ref::parse(&v.reference).is_some_and(|r| r.id_of(Ref::THREAD) == Some(active)))
+    {
+        return Some(active.to_owned());
+    }
+    views.iter().find_map(thread_of)
+}
+
+/// The alive thread visible in the current workspace, even if it belongs to a
+/// different project than the workspace's tag.
+fn shown_workspace_thread() -> Option<String> {
+    host::current_workspace()
+        .and_then(|c| c.thread)
+        .filter(|t| thread_alive(t))
+        .or_else(|| onscreen_thread(&host::views(), host::active_thread().as_deref(), thread_alive))
+}
+
+/// The thread a workspace-aware sidebar command acts on.
+fn workspace_thread() -> Option<String> {
+    command_thread_of(workspace::here(), shown_workspace_thread, host::active_thread)
+}
+
+fn command_thread_of(
+    here: workspace::Here,
+    shown: impl FnOnce() -> Option<String>,
+    active_thread: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    match here {
+        workspace::Here::Thread(thread) => Some(thread),
+        workspace::Here::Project(_) => shown(),
+        workspace::Here::Nothing => None,
+        workspace::Here::Unknown => active_thread(),
+    }
+}
+
+/// The local project path a workspace-aware sidebar command acts on
+/// (`show-more`, `project-up`, `project-down`), including a project-tagged
+/// workspace showing no thread.
+fn workspace_local_project() -> Option<String> {
+    command_local_project_of(workspace::here(), host::active_thread, |t| {
+        workspace::Here::Thread(t.to_owned()).local_project()
+    })
+}
+
+fn command_local_project_of(
+    here: workspace::Here,
+    active_thread: impl FnOnce() -> Option<String>,
+    local_project_of: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    match here {
+        workspace::Here::Project(project) => (!hal_sdk::is_remote(&project)).then_some(project),
+        workspace::Here::Thread(thread) => {
+            (!hal_sdk::is_remote(&thread)).then(|| local_project_of(&thread)).flatten()
+        }
+        workspace::Here::Nothing => None,
+        workspace::Here::Unknown => {
+            active_thread().filter(|t| !hal_sdk::is_remote(t)).and_then(|t| local_project_of(&t))
+        }
     }
 }
 
@@ -2290,10 +2482,10 @@ fn drop_project(dragged: &str, target: &str, edge: DropEdge) {
     }
 }
 
-/// The active thread's project, one place up or down.
-fn step_project(thread: &str, down: bool) {
+/// Project `project_path`, one place up or down.
+fn step_project(project_path: &str, down: bool) {
     let projects = host::projects();
-    let Some(from) = projects.iter().position(|p| p.threads.iter().any(|t| t == thread)) else {
+    let Some(from) = projects.iter().position(|p| p.path == project_path) else {
         return;
     };
     // To the next project the list shows: one hidden (its threads all in a
@@ -3327,5 +3519,232 @@ mod tests {
         let rows: Vec<&ThreadSummary> = all.iter().collect();
         assert_eq!(nest(&rows, &[]).0.len(), 2);
         assert_eq!(nest(&rows, &["x".to_owned()]).0.len(), 2);
+    }
+
+    #[test]
+    fn sidebar_new_thread_respects_workspace_tag_remote_threads_and_empty_workspaces() {
+        let project_of = |t: &str| match t {
+            "a1" => Some("/repo-a".into()),
+            "b1" => Some("/repo-b".into()),
+            "remote:srv1:r1" => Some("remote:srv1:/srv/a".into()),
+            // Unknown or offline remote threads have no cached project.
+            _ => None,
+        };
+
+        // T-erhi: tagged workspace collapses foreign threads to Here::Project("/repo-a").
+        assert_eq!(
+            resolve_new_thread_target(
+                workspace::Here::Project("/repo-a".into()),
+                || unreachable!(),
+                project_of,
+                || unreachable!(),
+            ),
+            NewThreadTarget::Project("/repo-a".into())
+        );
+        // Tagged remote workspace preserves its qualified remote project id.
+        assert_eq!(
+            resolve_new_thread_target(
+                workspace::Here::Project("remote:srv1:/srv/a".into()),
+                || unreachable!(),
+                project_of,
+                || unreachable!(),
+            ),
+            NewThreadTarget::Project("remote:srv1:/srv/a".into())
+        );
+        // Untagged workspace with local or remote thread uses its owning project.
+        assert_eq!(
+            resolve_new_thread_target(
+                workspace::Here::Thread("b1".into()),
+                || unreachable!(),
+                project_of,
+                || unreachable!(),
+            ),
+            NewThreadTarget::Project("/repo-b".into())
+        );
+        assert_eq!(
+            resolve_new_thread_target(
+                workspace::Here::Thread("remote:srv1:r1".into()),
+                || unreachable!(),
+                project_of,
+                || unreachable!(),
+            ),
+            NewThreadTarget::Project("remote:srv1:/srv/a".into())
+        );
+        // Offline remote thread whose project isn't cached never falls back to a local project.
+        assert_eq!(
+            resolve_new_thread_target(
+                workspace::Here::Thread("remote:srv1:offline".into()),
+                || Some("a1".into()),
+                project_of,
+                || Some("/repo-a".into()),
+            ),
+            NewThreadTarget::None
+        );
+        // Untagged empty workspace (Here::Nothing) never reaches for another workspace's
+        // active thread: uses sole open project if unambiguous, else opens folder chooser.
+        assert_eq!(
+            resolve_new_thread_target(
+                workspace::Here::Nothing,
+                || Some("a1".into()),
+                project_of,
+                || Some("/only".into()),
+            ),
+            NewThreadTarget::Project("/only".into())
+        );
+        assert_eq!(
+            resolve_new_thread_target(
+                workspace::Here::Nothing,
+                || Some("a1".into()),
+                project_of,
+                || None,
+            ),
+            NewThreadTarget::OpenFolder
+        );
+        // Non-workspace layout (Here::Unknown) falls back to active thread's project,
+        // else host default.
+        assert_eq!(
+            resolve_new_thread_target(
+                workspace::Here::Unknown,
+                || Some("remote:srv1:r1".into()),
+                project_of,
+                || unreachable!(),
+            ),
+            NewThreadTarget::Project("remote:srv1:/srv/a".into())
+        );
+        assert_eq!(
+            resolve_new_thread_target(
+                workspace::Here::Unknown,
+                || None,
+                project_of,
+                || unreachable!(),
+            ),
+            NewThreadTarget::HostDefault
+        );
+    }
+
+    #[test]
+    fn sidebar_workspace_commands_resolve_project_and_thread_without_cross_workspace_leaks() {
+        let local_project_of = |t: &str| match t {
+            "a1" => Some("/repo-a".into()),
+            "b1" => Some("/repo-b".into()),
+            _ => None,
+        };
+
+        // Tagged local workspace with no focused thread still targets its project
+        // for show-more and project-up/down, while thread commands see no thread.
+        assert_eq!(
+            command_local_project_of(
+                workspace::Here::Project("/repo-a".into()),
+                || Some("b1".into()),
+                local_project_of,
+            ),
+            Some("/repo-a".into())
+        );
+        assert_eq!(
+            command_thread_of(
+                workspace::Here::Project("/repo-a".into()),
+                || None,
+                || Some("b1".into()),
+            ),
+            None
+        );
+
+        // M1: Tagged workspace (/repo-a) showing a foreign thread (b1) still targets b1
+        // for thread commands (move-thread, thread-up/down) while project commands stay on /repo-a.
+        assert_eq!(
+            command_thread_of(
+                workspace::Here::Project("/repo-a".into()),
+                || Some("b1".into()),
+                || Some("other".into()),
+            ),
+            Some("b1".into())
+        );
+        let entry = |id: u64, reference: &str| ViewEntry {
+            id,
+            plugin: "hal.conversation".into(),
+            surface: "thread".into(),
+            reference: reference.into(),
+            props: "{}".into(),
+            parent: Some(1),
+            slot: format!("pane-{id}"),
+        };
+        let on_screen = vec![entry(3, "thread:b1"), entry(4, "panel:hal.files/files")];
+        assert_eq!(onscreen_thread(&on_screen, Some("other"), |_| true), Some("b1".into()));
+        assert_eq!(
+            onscreen_thread(&[entry(4, "panel:hal.files/files")], Some("other"), |_| true),
+            None
+        );
+
+        // Tagged remote workspace has no local project.
+        assert_eq!(
+            command_local_project_of(
+                workspace::Here::Project("remote:srv1:/srv/a".into()),
+                || Some("b1".into()),
+                local_project_of,
+            ),
+            None
+        );
+
+        // Untagged workspace with a local thread targets that thread and its project.
+        assert_eq!(
+            command_thread_of(workspace::Here::Thread("a1".into()), || None, || Some("b1".into()),),
+            Some("a1".into())
+        );
+        assert_eq!(
+            command_local_project_of(
+                workspace::Here::Thread("a1".into()),
+                || Some("b1".into()),
+                local_project_of,
+            ),
+            Some("/repo-a".into())
+        );
+
+        // Untagged workspace with a remote thread targets that thread for thread-up/down,
+        // and has no local project.
+        assert_eq!(
+            command_thread_of(
+                workspace::Here::Thread("remote:srv1:r1".into()),
+                || None,
+                || Some("b1".into()),
+            ),
+            Some("remote:srv1:r1".into())
+        );
+        assert_eq!(
+            command_local_project_of(
+                workspace::Here::Thread("remote:srv1:r1".into()),
+                || Some("b1".into()),
+                local_project_of,
+            ),
+            None
+        );
+
+        // Untagged empty workspace (Here::Nothing) never reaches for another workspace's
+        // active thread.
+        assert_eq!(
+            command_thread_of(workspace::Here::Nothing, || None, || Some("b1".into())),
+            None
+        );
+        assert_eq!(
+            command_local_project_of(
+                workspace::Here::Nothing,
+                || Some("b1".into()),
+                local_project_of,
+            ),
+            None
+        );
+
+        // Non-workspace layout (Here::Unknown) falls back to active thread.
+        assert_eq!(
+            command_thread_of(workspace::Here::Unknown, || None, || Some("b1".into())),
+            Some("b1".into())
+        );
+        assert_eq!(
+            command_local_project_of(
+                workspace::Here::Unknown,
+                || Some("b1".into()),
+                local_project_of,
+            ),
+            Some("/repo-b".into())
+        );
     }
 }

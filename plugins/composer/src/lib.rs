@@ -731,7 +731,7 @@ impl Plugin for Composer {
             self.focused_pane = Some(pane);
             self.focus_loaded = true;
         }
-        self.on_event(event);
+        self.on_event(view, event);
         if persist {
             session::set(SESSION_KEY, &self.saved());
         }
@@ -885,6 +885,109 @@ impl Composer {
             Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
         ]);
     }
+
+    /// The thread ⌘L (`focus`) targets: the originating `view`, else the
+    /// focused conversation/composer view, else the focused pane's composer,
+    /// else the current workspace's thread (including a foreign thread shown
+    /// on screen in a project-tagged workspace) — falling back to
+    /// `host::active_thread()` only in non-workspace layouts (`Here::Unknown`).
+    fn focus_command_thread(&self, view: Option<&ViewInfo>) -> Option<String> {
+        resolve_focus_thread(
+            view,
+            self.focused_pane.as_deref(),
+            || (host::focused_view(), host::views()),
+            workspace::here,
+            shown_workspace_thread,
+            host::active_thread,
+        )
+    }
+}
+
+/// Whether `thread` is still alive: remote threads stay alive unless confirmed
+/// removed/forgotten; local threads must still be known to [`host::thread`].
+fn thread_alive(thread: &str) -> bool {
+    if hal_sdk::is_remote(thread) {
+        !matches!(
+            host::thread_presence(thread),
+            host::Existence::Removed | host::Existence::Forgotten
+        )
+    } else {
+        host::thread(thread).is_some()
+    }
+}
+
+/// The alive thread visible in the current workspace, even if it belongs to a
+/// different project than the workspace's tag.
+fn shown_workspace_thread(views: &[ViewEntry]) -> Option<String> {
+    if let Some(thread) =
+        host::current_workspace().and_then(|c| c.thread).filter(|t| thread_alive(t))
+    {
+        return Some(thread);
+    }
+    if let Some(active) = host::active_thread().filter(|t| thread_alive(t))
+        && views.iter().any(|v| {
+            Ref::parse(&v.reference).is_some_and(|r| r.id_of(Ref::THREAD) == Some(active.as_str()))
+        })
+    {
+        return Some(active);
+    }
+    views.iter().find_map(|v| {
+        Ref::parse(&v.reference)
+            .and_then(|r| r.id_of(Ref::THREAD).map(str::to_owned))
+            .filter(|t| !t.is_empty() && thread_alive(t))
+    })
+}
+
+/// The explicit thread a view shows (`thread:<id>` reference or `thread` prop),
+/// without falling back to the globally active thread.
+fn explicit_thread(reference: &str, props: &str) -> Option<String> {
+    Ref::parse(reference)
+        .and_then(|r| r.id_of(Ref::THREAD).map(str::to_owned))
+        .or_else(|| json::Value::parse(props)?.get("thread")?.as_str().map(str::to_owned))
+        .filter(|t| !t.is_empty())
+}
+
+/// Pure core of [`Composer::focus_command_thread`], parameterized for tests.
+fn resolve_focus_thread(
+    view: Option<&ViewInfo>,
+    focused_pane: Option<&str>,
+    screen: impl FnOnce() -> (Option<u64>, Vec<ViewEntry>),
+    here: impl FnOnce() -> workspace::Here,
+    shown: impl FnOnce(&[ViewEntry]) -> Option<String>,
+    active_thread: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if let Some(thread) = view.and_then(|v| explicit_thread(&v.reference, &v.props)) {
+        return Some(thread);
+    }
+    let (focused, views) = screen();
+    // Walk up from the focused view (transcript, header, drawer, composer…).
+    let mut at = focused;
+    for _ in 0..16 {
+        let Some(id) = at else { break };
+        let Some(entry) = views.iter().find(|v| v.id == id) else { break };
+        if let Some(thread) = explicit_thread(&entry.reference, &entry.props) {
+            return Some(thread);
+        }
+        at = entry.parent;
+    }
+    // Focused pane from the tiling layout (e.g. after clicking its header).
+    if let Some(pane) = focused_pane
+        && let Some(thread) = views.iter().find_map(|v| {
+            (v.plugin == ID
+                && v.surface == COMPOSER_PANEL
+                && pane_in(&views, v.id).as_deref() == Some(pane))
+            .then(|| explicit_thread(&v.reference, &v.props))
+            .flatten()
+        })
+    {
+        return Some(thread);
+    }
+    match here() {
+        workspace::Here::Thread(thread) => Some(thread),
+        workspace::Here::Project(_) => shown(&views),
+        workspace::Here::Nothing => None,
+        workspace::Here::Unknown => active_thread(),
+    }
 }
 
 /// Whether a composer reads its thread's transcript: when a local thread hasn't
@@ -921,7 +1024,7 @@ impl Composer {
         self.worktree.menu.close();
     }
 
-    fn on_event(&mut self, event: UiEvent) {
+    fn on_event(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         match event {
             UiEvent::InputChanged(state)
                 if self.project_menu.on_input_changed(&state)
@@ -1083,7 +1186,7 @@ impl Composer {
                 }
             }
             UiEvent::Command(c) if c == "focus" => {
-                if let Some(thread) = host::active_thread()
+                if let Some(thread) = self.focus_command_thread(view)
                     && hal_sdk::remote::supports(&thread, "send")
                 {
                     host::focus_input(&input_id(&thread));
@@ -3622,6 +3725,149 @@ mod tests {
         assert_eq!(format_tokens(21_118), "21.1k");
         assert_eq!(format_tokens(967_000), "967k");
         assert_eq!(format_tokens(1_500_000), "1.5M");
+    }
+
+    #[test]
+    fn focus_shortcut_targets_originating_view_focused_pane_or_workspace_not_offscreen_active() {
+        let view = |id: u64, reference: &str, props: &str| ViewInfo {
+            id,
+            surface: COMPOSER_PANEL.into(),
+            props: props.into(),
+            reference: reference.into(),
+            width: 0.,
+            height: 0.,
+            form_factor: FormFactor::Desktop,
+            project: None,
+            thread: None,
+        };
+        let entry = |id: u64,
+                     plugin: &str,
+                     surface: &str,
+                     reference: &str,
+                     props: &str,
+                     parent: Option<u64>,
+                     slot: &str| ViewEntry {
+            id,
+            plugin: plugin.into(),
+            surface: surface.into(),
+            reference: reference.into(),
+            props: props.into(),
+            parent,
+            slot: slot.into(),
+        };
+
+        let views = vec![
+            entry(1, "hal.layouts", "tiling", "", "{}", None, "layout"),
+            entry(2, "hal.conversation", "thread", "thread:t2", "{}", Some(1), "pane-10"),
+            entry(3, ID, COMPOSER_PANEL, "", r#"{"thread":"t2"}"#, Some(2), "composer"),
+            entry(4, "hal.files", "files", "panel:hal.files/files", "{}", Some(1), "pane-11"),
+        ];
+
+        // 1. Originating view wins immediately.
+        let v = view(3, "", r#"{"thread":"t2"}"#);
+        assert_eq!(
+            resolve_focus_thread(
+                Some(&v),
+                None,
+                || unreachable!(),
+                || unreachable!(),
+                |_| unreachable!(),
+                || unreachable!(),
+            ),
+            Some("t2".into())
+        );
+
+        // 2. Focused view inside pane 10's conversation resolves t2 over global active t1.
+        assert_eq!(
+            resolve_focus_thread(
+                None,
+                None,
+                || (Some(2), views.clone()),
+                || workspace::Here::Thread("t1".into()),
+                |_| None,
+                || Some("t1".into()),
+            ),
+            Some("t2".into())
+        );
+
+        // 3. Focused pane from the tiling layout resolves its composer's thread even when
+        //    focused_view is None (e.g. a layout-drawn header has focus).
+        assert_eq!(
+            resolve_focus_thread(
+                None,
+                Some("pane-10"),
+                || (None, views.clone()),
+                || workspace::Here::Project("/repo-a".into()),
+                |_| None,
+                || Some("t1".into()),
+            ),
+            Some("t2".into())
+        );
+
+        // 4. Focus in a non-conversation pane (Files) uses the workspace's thread (t2),
+        //    not an offscreen workspace's global active thread (t1).
+        assert_eq!(
+            resolve_focus_thread(
+                None,
+                Some("pane-11"),
+                || (Some(4), views.clone()),
+                || workspace::Here::Thread("t2".into()),
+                |_| None,
+                || Some("t1".into()),
+            ),
+            Some("t2".into())
+        );
+
+        // 5. S1: In a project-tagged workspace showing a foreign thread (b1), pressing ⌘L
+        //    from Files/Terminal focuses b1's composer; with no thread shown, returns None.
+        assert_eq!(
+            resolve_focus_thread(
+                None,
+                Some("pane-11"),
+                || (Some(4), views.clone()),
+                || workspace::Here::Project("/repo-a".into()),
+                |_| Some("b1".into()),
+                || Some("t1".into()),
+            ),
+            Some("b1".into())
+        );
+        assert_eq!(
+            resolve_focus_thread(
+                None,
+                Some("pane-11"),
+                || (Some(4), views.clone()),
+                || workspace::Here::Project("/repo-a".into()),
+                |_| None,
+                || Some("t1".into()),
+            ),
+            None
+        );
+
+        // 6. Empty workspace never jumps to another workspace's active thread.
+        assert_eq!(
+            resolve_focus_thread(
+                None,
+                Some("pane-11"),
+                || (Some(4), views.clone()),
+                || workspace::Here::Nothing,
+                |_| None,
+                || Some("t1".into()),
+            ),
+            None
+        );
+
+        // 7. Non-workspace layout (Here::Unknown) falls back to active_thread.
+        assert_eq!(
+            resolve_focus_thread(
+                None,
+                None,
+                || (None, Vec::new()),
+                || workspace::Here::Unknown,
+                |_| None,
+                || Some("t1".into()),
+            ),
+            Some("t1".into())
+        );
     }
 }
 

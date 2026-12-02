@@ -443,3 +443,187 @@ fn a_started_draft_shows_its_thread() {
     assert!(pane.tab_shows().iter().all(|s| !s.contains("new-1")), "{:?}", pane.tab_shows());
     assert!(!t.move_started_drafts(started));
 }
+
+#[test]
+fn new_thread_target_precedence_honors_explicit_then_workspace_tag_then_pane_and_workspace_threads()
+{
+    use crate::tiling::open::NewThreadTarget;
+
+    let project_of = |thread: &str| match thread {
+        "a1" => Some("/repo-a".into()),
+        "b1" => Some("/repo-b".into()),
+        "remote:srv1:r1" => Some("remote:srv1:/srv/a".into()),
+        "remote:srv1:r2" => Some("remote:srv1:/srv/b".into()),
+        // Unknown or offline remote threads have no cached project.
+        _ => None,
+    };
+
+    // Sidebar (2) · 3 (thread:b1) · 10 (panel:hal.files/files).
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.pane_mut(3).unwrap().show = "thread:b1".into();
+    t.root.insert(3, Pane::new(10, FILES), Axis::Horizontal, false, &mut next);
+    t.next_id = next;
+    t.project = Some("/repo-a".into());
+    t.focus(3);
+
+    // 1. Explicit project argument wins over workspace tag and pane thread.
+    assert_eq!(
+        t.resolve_new_thread_target(Some("/repo-c"), 3, project_of, || unreachable!()),
+        NewThreadTarget::Project("/repo-c".into())
+    );
+
+    // 2. T-erhi: workspace tag (/repo-a) wins even when the focused pane shows
+    //    a foreign thread from /repo-b (for both new_thread_pane and new_thread_in).
+    assert_eq!(
+        t.resolve_new_thread_target(None, 3, project_of, || unreachable!()),
+        NewThreadTarget::Project("/repo-a".into())
+    );
+    // Also when ⌘N (`show_picker`) just replaced pane 3 with its empty picker.
+    assert!(t.show_picker(3));
+    assert_eq!(
+        t.resolve_new_thread_target(None, 3, project_of, || unreachable!()),
+        NewThreadTarget::Project("/repo-a".into())
+    );
+
+    // Tagged remote workspace wins over a foreign local or remote thread.
+    t.project = Some("remote:srv1:/srv/a".into());
+    t.root.pane_mut(3).unwrap().show = "thread:remote:srv1:r2".into();
+    assert_eq!(
+        t.resolve_new_thread_target(None, 3, project_of, || unreachable!()),
+        NewThreadTarget::Project("remote:srv1:/srv/a".into())
+    );
+
+    // 3. Untagged workspace: focused pane's thread owning project (local or remote).
+    t.project = None;
+    t.root.pane_mut(3).unwrap().show = "thread:b1".into();
+    assert_eq!(
+        t.resolve_new_thread_target(None, 3, project_of, || unreachable!()),
+        NewThreadTarget::Project("/repo-b".into())
+    );
+    // ⌘N in an untagged single-thread workspace pushes the thread into `back`:
+    // pressing Enter on "New thread" still targets that thread's project.
+    assert!(t.show_picker(3));
+    assert_eq!(
+        t.resolve_new_thread_target(None, 3, project_of, || unreachable!()),
+        NewThreadTarget::Project("/repo-b".into())
+    );
+
+    // Untagged workspace with remote thread preserves qualified remote project id.
+    t.root.pane_mut(3).unwrap().show = "thread:remote:srv1:r1".into();
+    assert_eq!(
+        t.resolve_new_thread_target(None, 3, project_of, || unreachable!()),
+        NewThreadTarget::Project("remote:srv1:/srv/a".into())
+    );
+
+    // 4. Untagged workspace where focused pane is a panel (pane 10) falls back
+    //    to the workspace's most recently focused thread pane (pane 3).
+    t.focus(10);
+    assert_eq!(
+        t.resolve_new_thread_target(None, 10, project_of, || unreachable!()),
+        NewThreadTarget::Project("remote:srv1:/srv/a".into())
+    );
+
+    // Offline remote thread whose project isn't cached yet never falls back to
+    // an unrelated local project, and avoids duplicate project_of lookups when
+    // workspace_thread matches pane_thread.
+    t.root.pane_mut(3).unwrap().show = "thread:remote:srv1:offline".into();
+    let lookups = std::cell::Cell::new(0);
+    assert_eq!(
+        t.resolve_new_thread_target(
+            None,
+            3,
+            |thread| {
+                lookups.set(lookups.get() + 1);
+                project_of(thread)
+            },
+            || Some("/repo-a".into()),
+        ),
+        NewThreadTarget::None
+    );
+    assert_eq!(lookups.get(), 1);
+
+    // 5. Untagged empty workspace (Here::Nothing): uses sole open project if
+    //    unambiguous, otherwise opens the folder chooser instead of reaching
+    //    for another workspace's active thread.
+    let mut empty = Tiling::default();
+    empty.root.pane_mut(3).unwrap().show = String::new();
+    assert_eq!(
+        empty.resolve_new_thread_target(None, 3, project_of, || Some("/only".into())),
+        NewThreadTarget::Project("/only".into())
+    );
+    assert_eq!(
+        empty.resolve_new_thread_target(None, 3, project_of, || None),
+        NewThreadTarget::OpenFolder
+    );
+}
+
+#[test]
+fn new_thread_in_sets_awaiting_thread_for_project_and_open_folder_not_none() {
+    use crate::tiling::open::NewThreadTarget;
+
+    let mut t = Tiling::default();
+    t.root.pane_mut(3).unwrap().show = String::new();
+
+    // OpenFolder: keeps awaiting_thread = Some(3) so the thread created from
+    // the folder chooser lands in pane 3.
+    let mut opened_folder = false;
+    t.apply_new_thread_in(
+        3,
+        NewThreadTarget::OpenFolder,
+        |_| unreachable!(),
+        || opened_folder = true,
+        || unreachable!(),
+    );
+    assert!(opened_folder);
+    assert_eq!(t.awaiting_thread, Some(3));
+    assert_eq!(t.focused, 3);
+
+    // Project: passes the resolved project and sets awaiting_thread = Some(3).
+    t.awaiting_thread = None;
+    let mut started_in = None;
+    t.apply_new_thread_in(
+        3,
+        NewThreadTarget::Project("/repo-a".into()),
+        |cwd| started_in = Some(cwd.to_owned()),
+        || unreachable!(),
+        || unreachable!(),
+    );
+    assert_eq!(started_in.as_deref(), Some("/repo-a"));
+    assert_eq!(t.awaiting_thread, Some(3));
+
+    // None (offline remote thread with unknown project): notifies and does not
+    // arm awaiting_thread.
+    t.awaiting_thread = None;
+    let mut notified = false;
+    t.apply_new_thread_in(
+        3,
+        NewThreadTarget::None,
+        |_| unreachable!(),
+        || unreachable!(),
+        || notified = true,
+    );
+    assert!(notified);
+    assert_eq!(t.awaiting_thread, None);
+}
+
+#[test]
+fn sole_project_only_matches_a_single_usable_project() {
+    use crate::tiling::open::sole_project_in;
+
+    let local = |path: &str| Project {
+        path: path.into(),
+        name: String::new(),
+        threads: Vec::new(),
+        pinned: Vec::new(),
+        icon: None,
+        icon_picked: false,
+    };
+
+    assert_eq!(sole_project_in(&[], &[]), None);
+    assert_eq!(sole_project_in(&[local("/a")], &[]), Some("/a".into()));
+    assert_eq!(sole_project_in(&[local("/a"), local("/b")], &[]), None);
+    assert_eq!(sole_project_in(&[local("/a")], &["remote:srv1:/r".into()]), None);
+    assert_eq!(sole_project_in(&[], &["remote:srv1:/r".into()]), Some("remote:srv1:/r".into()));
+    assert_eq!(sole_project_in(&[], &["remote:srv1:/r1".into(), "remote:srv1:/r2".into()]), None);
+}
