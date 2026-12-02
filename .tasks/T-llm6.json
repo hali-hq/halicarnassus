@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1796217100,
+  "description": "After introducing `gix` for host-side worktree merge-status probing, migrate other read-only host git subprocesses to `gix` and evaluate exposing async cached host git queries for Wasm plugins where profiling shows repeated work.\n\nCandidates identified during the `gix` evaluation (6–20× speedup over CLI on 20 real worktrees, 0/29 parity mismatches):\n- `src/git.rs::snapshot()` (currently spawns `git rev-parse HEAD` + `git status --porcelain` after every agent turn)\n- `src/plugins/build_info.rs` (currently spawns `git status` for plugin build dirty checks and has its own default-branch heuristic)\n- `src/plugins/skill.rs` / `src/git.rs::exclude_worktrees` (check if read-only parts benefit)\n- Evaluate typed async host git queries for Wasm plugins (`changes`, `files`, `git-history`, `composer`) if profiling shows meaningful subprocess overhead\n\nKeep git mutations (`worktree add`, commits, merges, pushes) and hook/credential-sensitive operations on the `git` CLI.",
+  "id": "T-llm6",
+  "labels": [
+    "performance",
+    "git"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Migrate remaining read-only git calls to gix",
+  "updated": 1796217100
+}
