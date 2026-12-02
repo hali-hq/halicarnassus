@@ -27,6 +27,49 @@ struct CodeFence: View {
     }
 }
 
+/// Shared header for code blocks and diagram loading cards: language/label on
+/// the left and a 44 pt Copy button on the right.
+struct CodeCardHeader: View {
+    let label: String
+    let code: String
+    var error = false
+    @State private var copied = false
+
+    var body: some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(error ? HalColors.danger : HalColors.textMuted)
+                .lineLimit(1)
+            Spacer(minLength: 8)
+            Button {
+                Haptics.confirm()
+                UIPasteboard.general.string = code
+                copied = true
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 12))
+                    Text(copied ? Strings.copied : Strings.copy).font(.caption)
+                }
+                .foregroundStyle(copied ? HalColors.success : HalColors.textMuted)
+                .padding(.horizontal, 10)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .task(id: copied) {
+                guard copied else { return }
+                try? await Task.sleep(for: .milliseconds(1500))
+                copied = false
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .frame(minHeight: 44)
+    }
+}
+
 /// Code and tool output: monospaced, bordered, with its language (or
 /// label) and Copy. Lines scroll sideways, or with `wrap` wrap and stop at
 /// `maxLines` (Copy still takes it all).
@@ -40,43 +83,12 @@ struct CodeBlock: View {
     /// A line under the code (why a plugin view isn't drawing it).
     var footnote: String?
 
-    @State private var copied = false
-
     var body: some View {
         let border = error ? HalColors.danger.opacity(0.35) : HalColors.border
         let header = label.flatMap { $0.isBlank ? nil : $0 } ?? Strings.codePlain
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text(header)
-                    .font(.caption)
-                    .foregroundStyle(error ? HalColors.danger : HalColors.textFaint)
-                Spacer()
-                Button {
-                    Haptics.confirm()
-                    UIPasteboard.general.string = code
-                    copied = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 12))
-                        Text(copied ? Strings.copied : Strings.copy).font(.caption)
-                    }
-                    .foregroundStyle(copied ? HalColors.success : HalColors.textFaint)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .task(id: copied) {
-                    guard copied else { return }
-                    try? await Task.sleep(for: .milliseconds(1500))
-                    copied = false
-                }
-            }
-            .padding(.leading, 12)
-            .padding(.trailing, 6)
-            .padding(.vertical, 4)
-            Rectangle().fill(border).frame(height: 1)
+            CodeCardHeader(label: header, code: code, error: error)
+            HalDivider(color: border)
             let text = Text(code)
                 .font(.code(13, typeSize))
                 .lineSpacing(4)
@@ -97,7 +109,7 @@ struct CodeBlock: View {
             .padding(.trailing, wrap ? 12 : 0)
             .padding(.vertical, 10)
             if let footnote {
-                Rectangle().fill(border).frame(height: 1)
+                HalDivider(color: border)
                 Text(footnote)
                     .font(.caption2)
                     .foregroundStyle(HalColors.textFaint)

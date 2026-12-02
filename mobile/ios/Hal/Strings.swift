@@ -69,6 +69,7 @@ enum Strings {
     static let untitledThread = String(localized: "New thread")
     static let newThread = String(localized: "New thread")
     static let searchThreads = String(localized: "Search threads")
+    static let clearSearch = String(localized: "Clear search")
     static let sortRecent = String(localized: "Recent")
     static let sortNeedsInput = String(localized: "Needs input")
     static let sortRunning = String(localized: "Running first")
@@ -79,14 +80,18 @@ enum Strings {
     static let collapseSubthreads = String(localized: "Collapse subthreads")
     static let tabThreads = String(localized: "Threads")
     static let tabMore = String(localized: "More")
+    static let hubThreadsNeedsInput = String(localized: "Threads, some need your input")
+    static let hubThreadsUnseen = String(localized: "Threads, some have finished")
+    static let pendingHeading = String(localized: "Waiting to send")
+    static let pendingWaiting = String(localized: "Waiting to send · kept while the app is open")
+    static let pendingSending = String(localized: "Sending…")
+    static let loading = String(localized: "Loading")
     static let waitingPermission = String(localized: "Waiting for permission")
     static let waitingAnswer = String(localized: "Waiting for your answer")
     static let working = String(localized: "Working")
     static let unseen = String(localized: "Finished")
     static let ageNow = String(localized: "now")
     static let back = String(localized: "Back")
-    static let threadComing = String(localized: "The conversation shows here soon.")
-    static let newThreadComing = String(localized: "Starting a thread from the phone comes soon.")
 
     static func cantReach(_ host: String) -> String { String(localized: "Can't reach \(host)") }
     static func unpairBody(_ host: String) -> String {
@@ -129,4 +134,6 @@ enum Strings {
     static func threads(_ count: Int) -> String {
         count == 1 ? String(localized: "1 thread") : String(localized: "\(count) threads")
     }
+    static func pendingNewThread(_ text: String) -> String { String(localized: "New thread: \(text)") }
+    static func pendingInThread(_ title: String, _ text: String) -> String { String(localized: "\(title): \(text)") }
 }

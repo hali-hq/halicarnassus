@@ -35,22 +35,30 @@ struct HubDraftRows: View {
                     .font(.subheadline)
                     .foregroundStyle(HalColors.textMuted)
                 Spacer()
-                Button(Strings.undo) {
+                Button {
                     Haptics.click()
                     DraftStore.shared.setNewThreadDraft(discarded, revive: true)
                     self.discarded = nil
+                } label: {
+                    Text(Strings.undo)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(HalColors.accent)
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(HalColors.accent)
+                .buttonStyle(.plain)
                 .accessibilityIdentifier("hub.undoDiscard")
             }
-            .padding(.horizontal, 16)
+            .padding(.leading, 16)
+            .padding(.trailing, 8)
             .frame(minHeight: 48)
+            .background(HalColors.surfaceOpaque)
             .task(id: discarded.id) {
                 try? await Task.sleep(for: .seconds(6))
                 if !Task.isCancelled { self.discarded = nil }
             }
-            Divider().overlay(HalColors.border)
+            HalDivider()
         }
         let drafts = hubDraftRows(
             DraftStore.shared.newThreadDrafts(hostId: machine.hostId, project: project), query: query,
@@ -108,7 +116,7 @@ struct HubDraftRows: View {
             .padding(.trailing, 4)
             .padding(.vertical, 8)
             .frame(minHeight: 64)
-            Divider().overlay(HalColors.border)
+            HalDivider()
         }
     }
 }

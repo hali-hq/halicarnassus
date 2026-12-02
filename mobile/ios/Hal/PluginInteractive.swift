@@ -224,7 +224,6 @@ struct OverlayPresenter: ViewModifier {
             if let overlay {
                 OverlayContent(overlay: overlay, ctx: ctx, scope: scope)
                     .presentationCompactAdaptation(.sheet)
-                    .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
                     .presentationBackground(HalColors.menuBg)
             }
@@ -236,6 +235,9 @@ private struct OverlayContent: View {
     let overlay: RNode
     let ctx: TreeContext
     let scope: String
+    /// Measured height of the overlay's items so short menus wrap tightly
+    /// instead of opening to a half-screen `.medium` detent.
+    @State private var measuredHeight: CGFloat = 200
 
     var body: some View {
         // A desktop popover's own card (one plain column) goes: its rows span the sheet.
@@ -257,9 +259,15 @@ private struct OverlayContent: View {
                 }
             }
             .padding(.horizontal, 8)
-            .padding(.vertical, 12)
+            .padding(.top, 16)
+            .padding(.bottom, 16)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if height > 0 { measuredHeight = ceil(height) + 12 }
+            }
         }
+        .scrollBounceBehavior(.basedOnSize)
         .frame(minWidth: 220, idealWidth: 320, maxWidth: 420)
+        .presentationDetents([.height(max(180, min(measuredHeight, 520))), .large])
         .accessibilityIdentifier("plugin.overlay")
     }
 }
@@ -374,9 +382,9 @@ struct PluginSplit: View {
                         }
                         .padding(.horizontal, 6)
                     }
-                    .frame(height: 44)
+                    .frame(minHeight: 44)
                     .background(HalColors.surfaceOpaque)
-                    Divider().overlay(HalColors.border)
+                    HalDivider()
                     pane(panes[current], parent)
                         .padding(.top, 8)
                         .id(panes[current].key)
@@ -474,15 +482,24 @@ struct PluginTerminal: View {
                 } else if failed {
                     VStack(spacing: 6) {
                         Text(PluginStrings.terminalFailed).font(.footnote).foregroundStyle(HalColors.textFaint)
-                        Button(PluginStrings.retry) {
+                        Button {
+                            Haptics.click()
                             failed = false
                             lastFetch = nil
                             retry += 1
+                        } label: {
+                            Text(PluginStrings.retry)
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(HalColors.accent)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    PulsingDot(size: 8).frame(maxWidth: .infinity, maxHeight: .infinity)
+                    PulsingDot(size: 8, label: Strings.loading).frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .frame(minHeight: bounded ? nil : 120, maxHeight: bounded ? .infinity : 260)
@@ -562,10 +579,19 @@ struct PluginFileView: View {
                 if !loaded && failed {
                     VStack(spacing: 6) {
                         Text(PluginStrings.fileFailed).font(.footnote).foregroundStyle(HalColors.textFaint)
-                        Button(PluginStrings.retry) {
+                        Button {
+                            Haptics.click()
                             failed = false
                             retry += 1
+                        } label: {
+                            Text(PluginStrings.retry)
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(HalColors.accent)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if !loaded {
@@ -589,14 +615,14 @@ struct PluginFileView: View {
                                         Text("\(index + 1)")
                                             .font(.code(12, typeSize))
                                             .foregroundStyle(HalColors.textFaint)
-                                            .frame(width: CGFloat(digits * 8), alignment: .trailing)
+                                            .frame(width: CGFloat(digits) * typeSize.scaled(8.5), alignment: .trailing)
                                     }
                                     Text(line ?? " ")
                                         .font(.code(12.5, typeSize))
                                         .foregroundStyle(HalColors.text)
                                         .fixedSize()
                                 }
-                                .frame(height: 18)
+                                .frame(minHeight: typeSize.scaled(18))
                                 .padding(.leading, lineNumbers ? 4 : 10)
                                 .padding(.trailing, 12)
                                 .onAppear {
@@ -656,45 +682,63 @@ struct PluginFileView: View {
 
 // MARK: Panel chrome
 
-/// A panel's ⋮ commands, as a sheet: toggles show a tick.
+/// A panel's ⋮ commands, as a sheet: toggles show a tick, matching `ModelSheet` / `ModeSheet`.
 struct PanelCommandsSheet: View {
     let title: String
     let commands: [UiCommand]
     let onRun: (UiCommand) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var measuredHeight: CGFloat = 240
 
     var body: some View {
-        NavigationStack {
-            List(commands, id: \.name) { command in
-                Button {
-                    Haptics.click()
-                    onRun(command)
-                    dismiss()
-                } label: {
-                    HStack {
-                        Text(displayTitle(command))
-                            .foregroundStyle(HalColors.text)
-                            .fontWeight(command.on == true ? .semibold : .regular)
-                        Spacer()
-                        if command.on == true {
-                            Image(systemName: "checkmark").foregroundStyle(HalColors.accent)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                SheetHeading(text: title)
+                    .padding(.top, 20)
+                    .padding(.bottom, 6)
+                ForEach(commands, id: \.name) { command in
+                    let on = command.on == true
+                    Button {
+                        Haptics.click()
+                        onRun(command)
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Text(displayTitle(command))
+                                .font(.body.weight(on ? .semibold : .regular))
+                                .foregroundStyle(HalColors.text)
+                            Spacer(minLength: 0)
+                            if on {
+                                Image(systemName: "checkmark")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(HalColors.accent)
+                            }
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(minHeight: 48)
+                        .background(
+                            on ? HalColors.selection : .clear,
+                            in: RoundedRectangle(cornerRadius: HalRadii.control)
+                        )
+                        .contentShape(Rectangle())
                     }
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(on ? .isSelected : [])
+                    .accessibilityIdentifier("panel.command")
                 }
-                .buttonStyle(.plain)
-                .listRowBackground(command.on == true ? HalColors.selection : HalColors.menuBg)
-                .accessibilityAddTraits(command.on == true ? .isSelected : [])
-                .accessibilityIdentifier("panel.command")
             }
-            .scrollContentBackground(.hidden)
-            .background(HalColors.menuBg)
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 16)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                if height > 0 { measuredHeight = ceil(height) + 12 }
+            }
         }
-        .presentationDetents([.medium, .large])
+        .scrollBounceBehavior(.basedOnSize)
+        .background(HalColors.menuBg)
+        .presentationDetents([.height(max(200, min(measuredHeight, 520))), .large])
         .presentationDragIndicator(.visible)
+        .presentationBackground(HalColors.menuBg)
     }
 
     /// "Tasks: New issue" in Tasks' menu is "New issue".

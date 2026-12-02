@@ -229,7 +229,7 @@ private struct PanelTreeContent: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
                 .background(HalColors.surfaceOpaque)
-                Divider().overlay(HalColors.border)
+                HalDivider()
             }
             if let view, let notice = view.refused {
                 CapabilityRefusedBanner(notice: notice) { view.refused = nil }
@@ -286,7 +286,18 @@ struct PanelsOfflineState: View {
             Image(systemName: "icloud.slash").font(.system(size: 26)).foregroundStyle(HalColors.textFaint)
             Text(PluginStrings.offline).font(.headline).foregroundStyle(HalColors.textMuted)
             Text(body_).font(.subheadline).foregroundStyle(HalColors.textFaint).multilineTextAlignment(.center)
-            Button(PluginStrings.retry, action: onRetry).foregroundStyle(HalColors.accent)
+            Button {
+                Haptics.click()
+                onRetry()
+            } label: {
+                Text(PluginStrings.retry)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(HalColors.accent)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -305,7 +316,18 @@ private struct PanelsGoneState: View {
                 Text(reason).font(.subheadline).foregroundStyle(HalColors.textFaint).lineLimit(4)
                     .multilineTextAlignment(.center)
             }
-            Button(PluginStrings.retry, action: onRetry).foregroundStyle(HalColors.accent)
+            Button {
+                Haptics.click()
+                onRetry()
+            } label: {
+                Text(PluginStrings.retry)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(HalColors.accent)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -368,12 +390,13 @@ struct PanelsPane: View {
                         .padding(.leading, 16)
                         chromeButtons(commands: commands)
                     }
-                    .frame(height: 64)
+                    .padding(.vertical, 8)
+                    .frame(minHeight: 64)
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
                         if !projectName.isEmpty {
                             Text(projectName).font(.caption2).foregroundStyle(HalColors.textFaint).lineLimit(1)
-                                .padding(.leading, 14).padding(.top, 4)
+                                .padding(.leading, 14).padding(.top, 8)
                         }
                         HStack(spacing: 0) {
                             ScrollView(.horizontal, showsIndicators: false) {
@@ -391,11 +414,11 @@ struct PanelsPane: View {
                             chromeButtons(commands: commands)
                         }
                     }
-                    .frame(height: 64, alignment: .bottom)
+                    .frame(minHeight: 64, alignment: .bottom)
                 }
             }
-            .background(HalColors.sidebarBg)
-            Divider().overlay(HalColors.border)
+            .background(HalColors.sidebarBg, ignoresSafeAreaEdges: .top)
+            HalDivider()
             if let selected {
                 MountedPanelView(
                     machine: machine, host: host, show: selected.show, scope: selected.scope, thread: thread,
@@ -505,13 +528,19 @@ struct AppPanelScreen: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     if open.link != nil {
-                        Button(action: onClose) { Image(systemName: "chevron.backward") }
-                            .accessibilityLabel(Strings.back)
-                            .accessibilityIdentifier("appPanel.back")
+                        Button(action: onClose) {
+                            Image(systemName: "chevron.backward")
+                                .foregroundStyle(HalColors.textMuted)
+                        }
+                        .accessibilityLabel(Strings.back)
+                        .accessibilityIdentifier("appPanel.back")
                     } else {
-                        Button(action: onOpenDrawer) { Image(systemName: "line.3.horizontal") }
-                            .accessibilityLabel(Strings.openDrawer)
-                            .accessibilityIdentifier("appPanel.drawer")
+                        Button(action: onOpenDrawer) {
+                            Image(systemName: "line.3.horizontal")
+                                .foregroundStyle(HalColors.textMuted)
+                        }
+                        .accessibilityLabel(Strings.openDrawer)
+                        .accessibilityIdentifier("appPanel.drawer")
                     }
                 }
                 ToolbarItem(placement: .principal) {
@@ -532,7 +561,6 @@ struct AppPanelScreen: View {
                     }
                 }
             }
-            .toolbarBackground(HalColors.barBg, for: .navigationBar)
         }
         .sheet(isPresented: $showCommands) {
             if let view {

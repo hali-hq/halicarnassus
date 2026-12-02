@@ -151,8 +151,8 @@ struct FenceLoadingCard: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            CodeCardHeader(language: language, code: code)
-            Divider().overlay(HalColors.border)
+            CodeCardHeader(label: language.flatMap { $0.isEmpty ? nil : $0 } ?? PluginStrings.plainCode, code: code)
+            HalDivider()
             HStack(spacing: 8) {
                 PulsingDot(size: 8)
                 Text(PluginStrings.diagramLoading).font(.caption).foregroundStyle(HalColors.textFaint)
@@ -163,42 +163,6 @@ struct FenceLoadingCard: View {
         .background(HalColors.codeBg, in: RoundedRectangle(cornerRadius: HalRadii.card))
         .overlay(RoundedRectangle(cornerRadius: HalRadii.card).strokeBorder(HalColors.border))
         .accessibilityIdentifier("fence.loading")
-    }
-}
-
-/// A code card's header: the language, and Copy (local, at once).
-private struct CodeCardHeader: View {
-    let language: String?
-    let code: String
-    @State private var copied = false
-
-    var body: some View {
-        HStack {
-            Text(language.flatMap { $0.isEmpty ? nil : $0 } ?? PluginStrings.plainCode)
-                .font(.caption2)
-                .foregroundStyle(HalColors.textFaint)
-            Spacer()
-            Button {
-                UIPasteboard.general.string = code
-                Haptics.confirm()
-                copied = true
-            } label: {
-                Label(copied ? PluginStrings.copied : PluginStrings.copy, systemImage: copied ? "checkmark" : "doc.on.doc")
-                    .font(.caption2)
-                    .foregroundStyle(copied ? HalColors.success : HalColors.textFaint)
-                    .padding(.horizontal, 10)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(.leading, 12)
-        .padding(.trailing, 4)
-        .task(id: copied) {
-            guard copied else { return }
-            try? await Task.sleep(for: .seconds(1.5))
-            copied = false
-        }
     }
 }
 

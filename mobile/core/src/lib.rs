@@ -33,7 +33,7 @@ pub use mounted::{
     FenceClaim, InputEvent, LinkPanel, OpenUrl, PanelInfo, PanelScope, PhoneCatalog, UiCommand,
     UiCommands,
 };
-pub use session::{CapabilityNotice, Changes, Credentials, MacPaths, TerminalChanged};
+pub use session::{CapabilityNotice, Changes, Credentials, HeldOp, MacPaths, TerminalChanged};
 pub use ui_tree::*;
 pub use views::*;
 

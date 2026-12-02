@@ -266,5 +266,111 @@ fn hal_call_rows_follow_the_macs_plugin_names() {
     assert!(s.take_phone_changes().transcripts.is_empty());
 }
 
+fn op_send(op: &str, text: String) -> Request {
+    Request::Send {
+        thread: "t".into(),
+        text,
+        images: Vec::new(),
+        queue: false,
+        op: Some(op.into()),
+    }
+}
+
+/// `Changes::held` reports held ops with whether they went out (`None` when
+/// unchanged, `Some([])` when cleared): offline queue -> welcome flush -> reply.
+#[test]
+fn held_ops_track_offline_queue_welcome_flush_and_reply() {
+    let mut s = session();
+    let mac = connected(&mut s);
+    assert_eq!(s.take_phone_changes().held, None);
+
+    // Disconnected: a send waits locally (`sent: false`).
+    let conn = reconnect(&mut s, mac.conn);
+    s.take_phone_changes();
+    let (tx, mut rx) = futures_channel::oneshot::channel();
+    s.call(op_send("op-1", "offline".into()), Some(tx)).unwrap();
+    assert_eq!(s.take_phone_changes().held, Some(vec![HeldOp { op: "op-1".into(), sent: false }]),);
+    // Taking again without change reports `None`, not the same list.
+    assert_eq!(s.take_phone_changes().held, None);
+
+    // Welcome flushes held ops in the same transition (`sent: true`).
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    let sent = mac.read(&effects);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1["op"], "op-1");
+    assert_eq!(s.take_phone_changes().held, Some(vec![HeldOp { op: "op-1".into(), sent: true }]),);
+
+    // If the connection drops before the reply arrives, it stays `sent: true`
+    // (no change in `Changes::held`) and cannot be cancelled.
+    let conn = reconnect(&mut s, mac.conn);
+    assert_eq!(s.take_phone_changes().held, None);
+    assert_eq!(s.cancel_held("op-1"), Err(hal_remote_client::Error::AlreadySent));
+
+    // Reconnect and receive the reply: wakes and clears `held` to `Some([])`.
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    let resent = mac.read(&effects);
+    assert_eq!(resent.len(), 1);
+    s.take_phone_changes();
+    s.take_effects();
+    mac.reply(&mut s, resent[0].0, Response::Done);
+    assert_eq!(rx.try_recv().unwrap(), Some(Ok(Response::Done)));
+    assert!(s.take_effects().contains(&Effect::Wake), "reply to held op wakes caller");
+    assert_eq!(s.take_phone_changes().held, Some(Vec::new()));
+    assert_eq!(s.take_phone_changes().held, None);
+}
+
+/// A seal failure while connected re-holds the op as `sent: false` so the
+/// caller still sees it as cancellable.
+#[test]
+fn held_ops_rehold_unsent_on_seal_failure() {
+    let mut s = session();
+    let _mac = connected(&mut s);
+
+    // Exceeds `MAX_MESSAGE`, so `Channel::seal_json` returns `Err(TooBig)`.
+    let oversized = "x".repeat(hal_remote_proto::secure::MAX_MESSAGE + 1);
+    let (tx, mut rx) = futures_channel::oneshot::channel();
+    s.call(op_send("op-big", oversized), Some(tx)).unwrap();
+    assert_eq!(
+        s.take_phone_changes().held,
+        Some(vec![HeldOp { op: "op-big".into(), sent: false }]),
+    );
+    // Because seal failed, it was never sent and `cancel_held` accepts it.
+    s.take_effects();
+    assert_eq!(s.cancel_held("op-big"), Ok(()));
+    assert_eq!(rx.try_recv().unwrap(), Some(Err(hal_remote_client::Error::Cancelled)));
+    assert!(s.take_effects().contains(&Effect::Wake), "cancelling held op wakes caller");
+    assert_eq!(s.take_phone_changes().held, Some(Vec::new()));
+}
+
+/// Cancelling a held op updates `Changes::held` and wakes the caller.
+#[test]
+fn held_ops_update_and_wake_when_cancelled() {
+    let mut s = session();
+    let mac = connected(&mut s);
+    let _conn = reconnect(&mut s, mac.conn);
+    s.take_phone_changes();
+
+    let (tx_a, mut rx_a) = futures_channel::oneshot::channel();
+    let (tx_b, mut rx_b) = futures_channel::oneshot::channel();
+    s.call(op_send("a", "first".into()), Some(tx_a)).unwrap();
+    s.call(op_send("b", "second".into()), Some(tx_b)).unwrap();
+    assert_eq!(
+        s.take_phone_changes().held,
+        Some(vec![HeldOp { op: "a".into(), sent: false }, HeldOp { op: "b".into(), sent: false },]),
+    );
+
+    s.take_effects();
+    assert_eq!(s.cancel_held("a"), Ok(()));
+    assert_eq!(rx_a.try_recv().unwrap(), Some(Err(hal_remote_client::Error::Cancelled)));
+    assert!(s.take_effects().contains(&Effect::Wake));
+    assert_eq!(s.take_phone_changes().held, Some(vec![HeldOp { op: "b".into(), sent: false }]),);
+
+    s.take_effects();
+    assert_eq!(s.cancel_held("b"), Ok(()));
+    assert_eq!(rx_b.try_recv().unwrap(), Some(Err(hal_remote_client::Error::Cancelled)));
+    assert!(s.take_effects().contains(&Effect::Wake));
+    assert_eq!(s.take_phone_changes().held, Some(Vec::new()));
+}
+
 #[path = "session_views_tests.rs"]
 mod plugin_views;

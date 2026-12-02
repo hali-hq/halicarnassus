@@ -150,7 +150,7 @@ struct ContextRing: View {
                     .minimumScaleFactor(0.7)
             }
             .frame(width: 30, height: 30)
-            .frame(width: 40, height: 40)
+            .frame(width: 44, height: 44)
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
@@ -260,7 +260,17 @@ struct ModelSheet: View {
                             }
                         }
                     } else if error != nil {
-                        Button(Strings.modelsRetry, action: onRetry).foregroundStyle(HalColors.accent)
+                        Button {
+                            Haptics.click()
+                            onRetry()
+                        } label: {
+                            Text(Strings.modelsRetry)
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(HalColors.accent)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     } else {
                         HStack(spacing: 10) {
                             PulsingDot(size: 8, color: HalColors.textFaint).frame(width: 8, height: 8)
@@ -270,8 +280,9 @@ struct ModelSheet: View {
                     }
                 }
             }
+            .scrollIndicators(.visible)
             if showEffort {
-                Divider().padding(.vertical, 4)
+                HalDivider().padding(.vertical, 4)
                 Text(Strings.effortTitle)
                     .font(.headline)
                     .foregroundStyle(HalColors.text)
@@ -376,7 +387,7 @@ struct ContextSheet: View {
                 )
                 .font(.footnote)
                 .foregroundStyle(HalColors.textFaint)
-                Divider()
+                HalDivider()
                 VStack(spacing: 0) {
                     ForEach(Array(used.enumerated()), id: \.offset) { _, entry in
                         ContextRow(swatch: entry.1, name: entry.0.name, tokens: entry.0.tokens, max: window)
@@ -423,7 +434,7 @@ private struct ContextRow: View {
                     .fill(swatch)
                     .frame(width: 12, height: 12)
                     .overlay {
-                        if outlined { RoundedRectangle(cornerRadius: HalRadii.badge).stroke(HalColors.border) }
+                        if outlined { RoundedRectangle(cornerRadius: HalRadii.badge).stroke(HalColors.borderStrong) }
                     }
             }
             Text(name)

@@ -314,3 +314,46 @@ fn failed_sends_give_their_pictures_up_for_new_ones() {
     assert!(sends.held_bytes() <= MAX_HELD_BYTES);
     assert!(sends.retry(&old[0], NOW + HOLD_MS).is_err(), "its picture is gone");
 }
+
+#[test]
+fn held_only_reports_distinct_targets_whose_state_changed() {
+    let mut sends = Sends::default();
+    let a = sends.add(S, "t1", "a".into(), 0, false, NOW).unwrap();
+    let b = sends.add(S, "t2", "b".into(), 0, false, NOW).unwrap();
+    let c = sends.add(S, "t1", "c".into(), 0, false, NOW).unwrap();
+    let done = pump(&mut sends, false);
+    let a_attempt = done
+        .iter()
+        .find_map(|d| match d {
+            Do::Call { op, attempt, .. } if op == &a => Some(*attempt),
+            _ => None,
+        })
+        .unwrap();
+
+    // Reporting the same Held state changes nothing.
+    let same = sends.held(
+        S,
+        &[
+            HeldOp { op: a.clone(), sent: false },
+            HeldOp { op: b.clone(), sent: false },
+            HeldOp { op: c.clone(), sent: false },
+        ],
+    );
+    assert!(same.is_empty());
+
+    // Flipping a, b, c to Sent reports each distinct target once (t1 once for a + c, t2 once for b).
+    let flipped = sends.held(
+        S,
+        &[
+            HeldOp { op: a.clone(), sent: true },
+            HeldOp { op: b.clone(), sent: true },
+            HeldOp { op: c.clone(), sent: true },
+        ],
+    );
+    assert_eq!(flipped, vec![qualify(S, "t1"), qualify(S, "t2")]);
+
+    // Acking A removes A; the follow-up held snapshot with B and C unchanged must not touch B or C.
+    assert_eq!(sends.answered(&a, a_attempt, Ok(Response::Done)), None);
+    let after_ack = sends.held(S, &[HeldOp { op: b, sent: true }, HeldOp { op: c, sent: true }]);
+    assert!(after_ack.is_empty(), "unchanged surviving sends must not be touched");
+}

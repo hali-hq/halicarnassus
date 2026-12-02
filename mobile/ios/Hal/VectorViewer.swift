@@ -54,7 +54,7 @@ struct VectorViewer: View {
                                 .font(.subheadline)
                                 .foregroundStyle(HalColors.text)
                                 .padding(.horizontal, 12)
-                                .frame(minHeight: 40)
+                                .frame(minHeight: 44)
                                 .background(HalColors.menuBg.opacity(0.92), in: Capsule())
                                 .overlay(Capsule().strokeBorder(HalColors.borderStrong))
                         }
@@ -96,6 +96,7 @@ struct VectorViewer: View {
                 .foregroundStyle(tint)
                 .frame(width: 44, height: 44)
                 .background(HalColors.menuBg.opacity(0.92), in: Circle())
+                .overlay(Circle().strokeBorder(HalColors.borderStrong))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)

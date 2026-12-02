@@ -110,12 +110,17 @@ final class Machine: Identifiable {
 
     /// Sent but not yet answered: waiting for the connection, or on the way.
     var pending: [PendingSend] = []
+    /// Held ops as the core last reported them (`Changes.held`), keyed by `op`:
+    /// `false` while waiting locally (cancellable), `true` once sealed and sent.
+    var heldOps: [String: Bool] = [:]
     /// Goes up each time a send's text comes back (`takeDraft`).
     var returnedSeq = 0
     /// Something to tell the user that belongs to no screen in particular.
     var notice: MachineNotice?
     @ObservationIgnored var transcripts: [String: TranscriptState] = [:]
     @ObservationIgnored var returnedDrafts: [String: ReturnedDraft] = [:]
+    /// Active `ThreadModel`s ready to merge returned sends into their composers.
+    @ObservationIgnored var openDraftReceivers: [String: () -> Bool] = [:]
 
     init(owner: MachineOwner, deviceName: String, saved: Pairing?) {
         Self.instances += 1
@@ -165,6 +170,7 @@ final class Machine: Identifiable {
             if state.isConnected { catalogLoaded = true }
             connection = state
         }
+        applyHeldOps(changes.held)
         if let projects = changes.projects { self.projects = projects }
         if changes.catalog != nil {
             catalogChanged()
@@ -318,7 +324,9 @@ final class Machine: Identifiable {
         for thread in transcripts.keys { client.closeThread(thread: thread) }
         transcripts.removeAll()
         returnedDrafts.removeAll()
+        openDraftReceivers.removeAll()
         pending = []
+        heldOps = [:]
         plugins.dispose()
         client.forget()
         platform.detach()

@@ -106,6 +106,7 @@ import com.halicarnassus.android.data.Machine
 import com.halicarnassus.android.data.PendingSend
 import com.halicarnassus.android.data.ReturnedDraft
 import com.halicarnassus.android.data.draftKey
+import com.halicarnassus.android.data.isHeldUnsent
 import com.halicarnassus.core.AnswerInfo
 import com.halicarnassus.core.ClientException
 import com.halicarnassus.core.ConnectionState
@@ -348,6 +349,7 @@ fun ThreadScreen(
     val threads by machine.threads.collectAsStateWithLifecycle()
     val connection by machine.connection.collectAsStateWithLifecycle()
     val pending by machine.pending.collectAsStateWithLifecycle()
+    val heldOps by machine.heldOps.collectAsStateWithLifecycle()
     val thread = threads[threadId]
     val running = thread?.running == true
     val parentId = parentThreadId(thread)
@@ -648,6 +650,7 @@ fun ThreadScreen(
                         vm.stop()
                     },
                     pending = pending.filter { it.thread == threadId },
+                    heldOps = heldOps,
                     offline = connection !is ConnectionState.Connected,
                     onCancel = machine::cancel,
                     onUnqueue = { id ->
@@ -728,6 +731,7 @@ private fun Composer(
     onSend: () -> Unit,
     onStop: () -> Unit,
     pending: List<PendingSend>,
+    heldOps: Map<String, Boolean>,
     offline: Boolean,
     onCancel: (PendingSend) -> Unit,
     onUnqueue: (Long) -> Unit,
@@ -780,11 +784,16 @@ private fun Composer(
                         onCancel = if (item.state == OutgoingState.QUEUED) ({ onUnqueue(item.id) }) else null,
                     )
                 }
-                // Sent but not yet with the Mac: say so while there's no connection.
+                // Held locally or waiting for an acknowledgement after a drop.
                 waiting.forEach { item ->
+                    val cancellable = isHeldUnsent(heldOps, item.op)
                     PendingRow(
                         item.text.ifEmpty { "\uD83D\uDCF7" },
-                        onCancel = { onCancel(item) },
+                        onCancel = if (cancellable) ({ onCancel(item) }) else null,
+                        subtitle = stringResource(
+                            if (cancellable) R.string.pending_waiting else R.string.pending_sending,
+                        ),
+                        icon = if (cancellable) Icons.Outlined.Schedule else Icons.Rounded.ArrowUpward,
                     )
                 }
             }

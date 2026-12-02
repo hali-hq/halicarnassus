@@ -879,12 +879,7 @@ pub fn drained(server: &str, extra: Extra, applied: &Applied, cx: &mut App) {
         cx.global_mut::<Remotes>().pictures.reconnected(server);
     }
     if let Some(held) = extra.held {
-        let targets: Vec<String> = acting_of(cx)
-            .map(|a| {
-                a.sends.held(server, &held);
-                a.sends.of_server(server).map(sends::Send::target).collect()
-            })
-            .unwrap_or_default();
+        let targets = acting_of(cx).map(|a| a.sends.held(server, &held)).unwrap_or_default();
         for target in targets {
             touch(&target, cx);
         }

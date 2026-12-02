@@ -33,6 +33,19 @@ extension ConnectionState {
     }
 }
 
+/// A hairline horizontal divider in the theme's border color, shared across
+/// lists, cards and sheets.
+struct HalDivider: View {
+    var color: Color = HalColors.border
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        Rectangle()
+            .fill(color)
+            .frame(height: 1 / displayScale)
+    }
+}
+
 /// What's wrong with the connection, and what to do about it, under a top
 /// bar. Nothing while connected.
 struct ConnectionBanner: View {
@@ -50,8 +63,8 @@ struct ConnectionBanner: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
                     .padding(.vertical, 8)
-                    .background(HalColors.surface)
-                Divider()
+                    .background(HalColors.surfaceOpaque)
+                HalDivider()
             }
             if case .connecting(0) = state {
                 ProgressView()
@@ -67,32 +80,55 @@ struct ConnectionBanner: View {
                     default: false
                     }
                 let tone = severe ? HalColors.danger : HalColors.warning
-                HStack(spacing: 12) {
-                    Image(systemName: "icloud.slash")
-                        .foregroundStyle(tone)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(Strings.cantReach(hostName))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(HalColors.text)
-                        Text(problem)
-                            .font(.footnote)
-                            .foregroundStyle(HalColors.textMuted)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    // Only on the user's word: a refusal is unauthenticated.
-                    if severe {
-                        Button(Strings.pairAgain) { confirmUnpair = true }
+                VStack(spacing: 0) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "icloud.slash")
                             .foregroundStyle(tone)
-                    } else {
-                        Button(Strings.tryAgain) { machine.retry() }
-                            .foregroundStyle(tone)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(Strings.cantReach(hostName))
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(HalColors.text)
+                            Text(problem)
+                                .font(.footnote)
+                                .foregroundStyle(HalColors.textMuted)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        // Only on the user's word: a refusal is unauthenticated.
+                        if severe {
+                            Button {
+                                Haptics.click()
+                                confirmUnpair = true
+                            } label: {
+                                Text(Strings.pairAgain)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(tone)
+                                    .padding(.horizontal, 4)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Button {
+                                Haptics.click()
+                                machine.retry()
+                            } label: {
+                                Text(Strings.tryAgain)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(tone)
+                                    .padding(.horizontal, 4)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                             .accessibilityIdentifier("banner.retry")
+                        }
                     }
+                    .padding(.leading, 16)
+                    .padding(.trailing, 12)
+                    .padding(.vertical, 6)
+                    Rectangle().fill(tone.opacity(0.35)).frame(height: 1)
                 }
-                .padding(.leading, 16)
-                .padding(.trailing, 12)
-                .padding(.vertical, 10)
-                .background(tone.opacity(0.12))
+                .background(severe ? HalColors.dangerCardBg : HalColors.warningCardBg)
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("banner")
             }
@@ -161,7 +197,7 @@ struct InitialsTile: View {
 
     var body: some View {
         let color = HalColors.series[projectSeriesIndex(name)]
-        let shape = RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: HalRadii.icon(for: size), style: .continuous)
         Text(projectInitials(name))
             .font(.system(size: size * 0.40, weight: .bold))
             .foregroundStyle(color)
@@ -173,12 +209,29 @@ struct InitialsTile: View {
     }
 }
 
-/// A project's tile. Its icon from the Mac comes with images (stage 3).
+/// A project's icon from the Mac (via `HalImage`), or its deterministic
+/// two-letter series tile while loading or when it has no icon.
 struct ProjectAvatar: View {
     let project: ProjectInfo
     var size: CGFloat = 40
 
-    var body: some View { InitialsTile(name: project.name, size: size) }
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: HalRadii.icon(for: size), style: .continuous)
+        if let icon = project.icon, !icon.isEmpty {
+            HalImage(ref: icon, maxPixels: pixels(forPoints: size)) { image in
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(shape)
+                    .accessibilityHidden(true)
+            } placeholder: { _ in
+                InitialsTile(name: project.name, size: size)
+            }
+        } else {
+            InitialsTile(name: project.name, size: size)
+        }
+    }
 }
 
 /// A Mac's tile, with its connection's dot at the corner.

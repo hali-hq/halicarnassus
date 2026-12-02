@@ -21,33 +21,43 @@ struct PairView: View {
     private var parsed: PairingInfo? { pairingInfo(fromText: link) }
 
     var body: some View {
-        // Centred when it fits; scrolling when it doesn't (large text, a small phone).
-        GeometryReader { proxy in
-            ScrollView {
-                content
-                    .frame(maxWidth: 480)
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 32)
-                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+        // Dedicated top bar row for Appearance when first pairing so scrolled
+        // content (especially at AXXXL / iPhone SE) never collides behind it.
+        VStack(spacing: 0) {
+            if firstPairing {
+                HStack {
+                    Spacer()
+                    Button {
+                        Haptics.click()
+                        showAppearance = true
+                    } label: {
+                        Image(systemName: "paintpalette")
+                            .font(.system(size: 18))
+                            .foregroundStyle(HalColors.textMuted)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Strings.appearance)
+                    .accessibilityIdentifier("pair.appearance")
+                }
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
             }
-            .scrollBounceBehavior(.basedOnSize)
+            // Centred when it fits; scrolling when it doesn't (large text, a small phone).
+            GeometryReader { proxy in
+                ScrollView {
+                    content
+                        .frame(maxWidth: 480)
+                        .padding(.horizontal, 24)
+                        .padding(.top, firstPairing ? 8 : 32)
+                        .padding(.bottom, 32)
+                        .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+            }
         }
         .background(HalCanvas())
-        .overlay(alignment: .topTrailing) {
-            if firstPairing {
-                Button {
-                    showAppearance = true
-                } label: {
-                    Image(systemName: "paintpalette")
-                        .font(.system(size: 18))
-                        .foregroundStyle(HalColors.textMuted)
-                        .frame(width: 44, height: 44)
-                }
-                .accessibilityLabel(Strings.appearance)
-                .accessibilityIdentifier("pair.appearance")
-                .padding(8)
-            }
-        }
         .sheet(isPresented: $showAppearance) { AppearanceSheetHost() }
         .fullScreenCover(isPresented: $scanning) {
             QRScannerScreen { text in
@@ -119,6 +129,7 @@ struct PairView: View {
         // Only where there's a camera to scan with (not the Simulator).
         if QRScanner.offered {
             Button {
+                Haptics.click()
                 scanError = nil
                 Task {
                     // The camera is asked for here, the first time.
@@ -165,22 +176,19 @@ struct PairView: View {
                         pastedFrom = UIPasteboard.general.changeCount
                     }
                 }
-                // The system's paste button: no "allow paste" prompt.
-                PasteButton(payloadType: String.self) { texts in
-                    guard let text = texts.first else { return }
-                    Task { @MainActor in
-                        link = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        pastedFrom = UIPasteboard.general.changeCount
-                    }
+                // The system's UIPasteControl with explicit resolved theme colors:
+                // no "allow paste" prompt, and WCAG AA contrast in every theme.
+                HalPasteControl { text in
+                    Haptics.click()
+                    link = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    pastedFrom = UIPasteboard.general.changeCount
                 }
-                .labelStyle(.iconOnly)
-                .buttonBorderShape(.roundedRectangle(radius: HalRadii.item))
-                .tint(HalColors.surfaceHover)
-                .foregroundStyle(HalColors.text)
+                .frame(width: 44, height: 44)
             }
             .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .frame(minHeight: 48)
+            .padding(.trailing, 3)
+            .padding(.vertical, 3)
+            .frame(minHeight: 50)
             .background(HalColors.surface, in: field)
             .overlay(field.strokeBorder(isError ? HalColors.danger : HalColors.border, lineWidth: 1))
             if isError {
@@ -192,7 +200,10 @@ struct PairView: View {
             }
         }
         Button(Strings.pairAction) {
-            if let parsed { pair(parsed) }
+            if let parsed {
+                Haptics.confirm()
+                pair(parsed)
+            }
         }
         .buttonStyle(.halPrimary)
         .disabled(parsed == nil)
@@ -224,7 +235,10 @@ private struct QuietButton: View {
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            Haptics.click()
+            action()
+        } label: {
             Text(title)
                 .font(.body.weight(.medium))
                 .foregroundStyle(tint)
@@ -265,7 +279,9 @@ private struct PairingStatus: View {
         let card = RoundedRectangle(cornerRadius: HalRadii.menu, style: .continuous)
         VStack(alignment: .leading, spacing: 12) {
             if refused == nil {
-                ProgressView().tint(HalColors.textMuted).frame(maxWidth: .infinity)
+                PulsingDot(size: 10, color: HalColors.textMuted)
+                    .frame(width: 10, height: 10)
+                    .frame(maxWidth: .infinity)
             }
             Text(refused != nil ? Strings.refused(host) : Strings.pairing(host))
                 .font(.headline)
@@ -317,15 +333,22 @@ private struct ConfirmCode: View {
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
             if confirmed {
-                ProgressView().tint(HalColors.textMuted)
+                PulsingDot(size: 10, color: HalColors.textMuted)
+                    .frame(width: 10, height: 10)
                 QuietButton(title: Strings.cancel, tint: HalColors.textMuted, action: onCancel)
             } else {
-                Button(Strings.codesMatch) { onConfirm(true) }
-                    .buttonStyle(.halPrimary)
-                    .accessibilityIdentifier("pair.match")
-                Button(Strings.codesDiffer) { onConfirm(false) }
-                    .buttonStyle(.halSecondary)
-                    .accessibilityIdentifier("pair.differ")
+                Button(Strings.codesMatch) {
+                    Haptics.confirm()
+                    onConfirm(true)
+                }
+                .buttonStyle(.halPrimary)
+                .accessibilityIdentifier("pair.match")
+                Button(Strings.codesDiffer) {
+                    Haptics.reject()
+                    onConfirm(false)
+                }
+                .buttonStyle(.halSecondary)
+                .accessibilityIdentifier("pair.differ")
             }
         }
         .padding(20)
@@ -342,5 +365,95 @@ private struct AppearanceSheetHost: View {
 
     var body: some View {
         AppearanceSheet(appearance: appearance, icons: icons)
+    }
+}
+
+/// Wraps UIKit's `UIPasteControl` so the icon-only paste button gets explicit
+/// resolved foreground/background theme colors (SwiftUI's `PasteButton`
+/// ignores `.foregroundStyle` and draws white on `.tint`) while still
+/// avoiding iOS's "Allow Paste" prompt.
+private struct HalPasteControl: UIViewRepresentable {
+    let onPaste: (String) -> Void
+
+    func makeUIView(context: Context) -> Container {
+        Container(onPaste: onPaste)
+    }
+
+    func updateUIView(_ view: Container, context: Context) {
+        view.onPaste = onPaste
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: Container, context: Context) -> CGSize? {
+        CGSize(width: 44, height: 44)
+    }
+
+    /// `UIView` (a `UIResponder` in the active window's responder chain) acts
+    /// directly as `UIPasteControl.target` so UIKit routes `canPaste` and
+    /// `paste(itemProviders:)` reliably on iOS 18–27.
+    final class Container: UIView {
+        var onPaste: (String) -> Void
+        private var control: UIPasteControl?
+        private var applied: (fg: UIColor, bg: UIColor)?
+
+        init(onPaste: @escaping (String) -> Void) {
+            self.onPaste = onPaste
+            super.init(frame: .zero)
+            pasteConfiguration = UIPasteConfiguration(forAccepting: NSString.self)
+            // Keep the icon-only paste glyph within the 44x44 button at
+            // accessibility text sizes (an oversized glyph makes UIPasteControl
+            // draw blank).
+            maximumContentSizeCategory = .large
+            rebuildIfNeeded()
+            registerForTraitChanges([UITraitUserInterfaceStyle.self, HalVariantTrait.self]) { (self: Container, _) in
+                self.rebuildIfNeeded()
+            }
+        }
+
+        required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil { rebuildIfNeeded() }
+        }
+
+        override func canPaste(_ itemProviders: [NSItemProvider]) -> Bool {
+            itemProviders.contains { $0.canLoadObject(ofClass: NSString.self) }
+        }
+
+        override func paste(itemProviders: [NSItemProvider]) {
+            guard let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else {
+                return
+            }
+            _ = provider.loadObject(ofClass: NSString.self) { [weak self] object, _ in
+                guard let text = object as? String else { return }
+                Task { @MainActor [weak self] in self?.onPaste(text) }
+            }
+        }
+
+        private func rebuildIfNeeded() {
+            let fg = UIColor(HalColors.text).resolvedColor(with: traitCollection)
+            let bg = UIColor(HalColors.surfaceHoverOpaque).resolvedColor(with: traitCollection)
+            if let applied, applied.fg == fg, applied.bg == bg { return }
+            applied = (fg, bg)
+            control?.removeFromSuperview()
+            let config = UIPasteControl.Configuration()
+            config.displayMode = .iconOnly
+            config.cornerStyle = .medium
+            config.baseForegroundColor = fg
+            config.baseBackgroundColor = bg
+            let next = UIPasteControl(configuration: config)
+            next.maximumContentSizeCategory = .large
+            next.target = self
+            next.accessibilityIdentifier = "pair.paste"
+            next.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(next)
+            NSLayoutConstraint.activate([
+                next.leadingAnchor.constraint(equalTo: leadingAnchor),
+                next.trailingAnchor.constraint(equalTo: trailingAnchor),
+                next.topAnchor.constraint(equalTo: topAnchor),
+                next.bottomAnchor.constraint(equalTo: bottomAnchor),
+            ])
+            control = next
+        }
     }
 }

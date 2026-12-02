@@ -2,7 +2,7 @@ import Foundation
 import UIKit
 
 /// A message or new thread sent but not yet answered: waiting for the
-/// connection, or on its way. `op` takes it back while it waits.
+/// connection, or on its way. `op` takes it back while the core holds it unsent.
 struct PendingSend: Identifiable, Equatable {
     let op: String
     /// The thread it's for; nil for a new thread.
@@ -28,7 +28,12 @@ struct MachineNotice: Equatable {
 }
 
 /// The key a thread's returned draft goes by.
-func draftKey(_ thread: String) -> String { "thread:\(thread)" }
+func draftKey(_ thread: String) -> String { threadDraftPrefix + thread }
+
+/// The thread id a `draftKey` is for, or nil for another kind of key.
+func threadDraftId(_ key: String) -> String? {
+    key.hasPrefix(threadDraftPrefix) ? String(key.dropFirst(threadDraftPrefix.count)) : nil
+}
 
 /// The key a new thread's returned prompt goes by: its draft's id.
 func newThreadDraftKey(_ draftId: String) -> String { newThreadDraftPrefix + draftId }
@@ -38,6 +43,7 @@ func newThreadDraftId(_ key: String) -> String? {
     key.hasPrefix(newThreadDraftPrefix) ? String(key.dropFirst(newThreadDraftPrefix.count)) : nil
 }
 
+private let threadDraftPrefix = "thread:"
 private let newThreadDraftPrefix = "new:"
 
 /// A random id for one send or new thread (`HalClient.cancelHeld`).
@@ -136,13 +142,55 @@ extension Machine {
                 // out once and may have run: the screen says so.
                 var warning: String?
                 if case ClientError.Unconfirmed(let message) = error { warning = message }
-                returnedDrafts[draft] = ReturnedDraft(text: pending.text, warning: warning)
-                returnedSeq += 1
-                owner?.draftReturned(self, key: draft)
+                recordReturnedDraft(key: draft, text: pending.text, warning: warning)
                 if case ClientError.Cancelled = error {} else { tell(clientMessage(error)) }
                 throw error
             }
         }
+    }
+
+    /// Update `heldOps` from `Changes.held` (`nil` = no change, `[]` = clear).
+    func applyHeldOps(_ held: [HeldOp]?) {
+        guard let held else { return }
+        var next: [String: Bool] = [:]
+        for item in held { next[item.op] = item.sent }
+        heldOps = next
+    }
+
+    /// Whether the core currently reports `item` as held locally and not yet sent.
+    func canCancel(_ item: PendingSend) -> Bool {
+        heldOps[item.op] == false
+    }
+
+    /// Register an open `ThreadModel` to receive returned sends directly.
+    func registerDraftReceiver(for thread: String, _ receiver: @escaping () -> Bool) {
+        openDraftReceivers[thread] = receiver
+    }
+
+    func unregisterDraftReceiver(for thread: String) {
+        openDraftReceivers[thread] = nil
+    }
+
+    /// Deliver a returned draft to an open `ThreadModel` if one is still alive.
+    func deliverReturnedDraft(to thread: String) -> Bool {
+        guard let receiver = openDraftReceivers[thread] else { return false }
+        if receiver() { return true }
+        openDraftReceivers[thread] = nil
+        return false
+    }
+
+    /// Store a returned send's text (appending to any earlier unconsumed return
+    /// in order) and notify `owner`.
+    func recordReturnedDraft(key: String, text: String, warning: String?) {
+        if let existing = returnedDrafts[key] {
+            returnedDrafts[key] = ReturnedDraft(
+                text: appendReturned(existing.text, text),
+                warning: warning ?? existing.warning)
+        } else {
+            returnedDrafts[key] = ReturnedDraft(text: text, warning: warning)
+        }
+        returnedSeq += 1
+        owner?.draftReturned(self, key: key)
     }
 
     /// Take back a message or new thread still waiting for the connection.
@@ -150,6 +198,13 @@ extension Machine {
         do {
             try live()
             try client.cancelHeld(op: pending.op)
+        } catch let error as ClientError {
+            if case .AlreadySent = error, self.pending.contains(where: { $0.op == pending.op }) {
+                // Reconnected and sent between render and tap: keep the draft
+                // untouched and show it as sent until the next snapshot.
+                heldOps[pending.op] = true
+            }
+            tell(clientMessage(error))
         } catch {
             tell(clientMessage(error))
         }
@@ -214,6 +269,27 @@ extension Machine {
             return jpeg
         }.value
         return try await client.upload(name: "photo.jpg", mediaType: "image/jpeg", bytes: jpeg)
+    }
+}
+
+/// Route a returned draft: new-thread drafts revive in `drafts`; open threads
+/// merge into their active composer once; closed threads append and persist
+/// immediately into `drafts` (in order) so multiple cancellations or an app
+/// restart never lose text.
+@MainActor
+func handleReturnedDraft(machine: Machine, key: String, drafts: DraftStore) {
+    if let id = newThreadDraftId(key) {
+        guard let returned = machine.takeDraft(key) else { return }
+        drafts.reviveNewThreadDraft(id: id, text: returned.text)
+        return
+    }
+    guard let threadId = threadDraftId(key) else { return }
+    if machine.deliverReturnedDraft(to: threadId) { return }
+    guard let returned = machine.takeDraft(key) else { return }
+    drafts.appendReturnedThreadDraft(hostId: machine.hostId, threadId: threadId, text: returned.text)
+    if let warning = returned.warning {
+        // Keep any unconfirmed warning for this run without duplicating text.
+        machine.returnedDrafts[key] = ReturnedDraft(text: "", warning: warning)
     }
 }
 

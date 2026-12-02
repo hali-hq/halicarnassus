@@ -1585,6 +1585,32 @@ fn held_ops_say_when_they_go_out() {
 }
 
 #[test]
+fn report_all_emits_held_snapshot_both_non_empty_and_empty() {
+    use crate::HeldOp;
+    let mut s = session();
+    let mac = connected(&mut s);
+    s.take_changes();
+    let _conn = reconnect(&mut s, mac.conn);
+    let (tx, _rx) = futures_channel::oneshot::channel();
+    s.call(op_send("a"), Some(tx)).unwrap();
+    let held_a = Some(vec![HeldOp { op: "a".into(), sent: false }]);
+    assert_eq!(s.take_changes().held, held_a);
+    assert_eq!(s.take_changes().held, None);
+
+    // Non-empty snapshot forced by report_all, then deltas resume.
+    s.report_all();
+    assert_eq!(s.take_changes().held, held_a);
+    assert_eq!(s.take_changes().held, None);
+
+    // Cancel the last op, then call report_all before taking: must still emit
+    // Some([]) so a caller that saw [a] clears it, then resume deltas.
+    assert_eq!(s.cancel_held("a"), Ok(()));
+    s.report_all();
+    assert_eq!(s.take_changes().held, Some(vec![]));
+    assert_eq!(s.take_changes().held, None);
+}
+
+#[test]
 fn a_request_answers_its_failure_through_the_responder() {
     let now = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
     let mut s = session_at(&now);

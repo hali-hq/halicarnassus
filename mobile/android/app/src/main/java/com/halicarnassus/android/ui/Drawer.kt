@@ -30,7 +30,9 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -516,6 +518,7 @@ private fun MachineProjectsBody(
     val projects by machine.projects.collectAsStateWithLifecycle()
     val threads by machine.threads.collectAsStateWithLifecycle()
     val pending by machine.pending.collectAsStateWithLifecycle()
+    val heldOps by machine.heldOps.collectAsStateWithLifecycle()
     val rows = remember(projects, threads) { projects.associate { it.path to threadRows(it, threads) } }
     val waiting = remember(projects, threads) { needsInputThreads(projects, threads) }
     Column(Modifier.fillMaxSize()) {
@@ -536,7 +539,15 @@ private fun MachineProjectsBody(
                         val title = threads[item.thread]?.title ?: stringResource(R.string.untitled_thread)
                         stringResource(R.string.pending_in_thread, title, said)
                     }
-                    PendingRow(text, onCancel = { machine.cancel(item) })
+                    val cancellable = com.halicarnassus.android.data.isHeldUnsent(heldOps, item.op)
+                    PendingRow(
+                        text,
+                        onCancel = if (cancellable) ({ machine.cancel(item) }) else null,
+                        subtitle = stringResource(
+                            if (cancellable) R.string.pending_waiting else R.string.pending_sending,
+                        ),
+                        icon = if (cancellable) Icons.Outlined.Schedule else Icons.Rounded.ArrowUpward,
+                    )
                 }
             }
             HorizontalDivider(color = colors.border)

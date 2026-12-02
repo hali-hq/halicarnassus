@@ -22,6 +22,7 @@ import com.halicarnassus.core.ConnectionState
 import com.halicarnassus.core.Credentials
 import com.halicarnassus.core.FileLines
 import com.halicarnassus.core.HalClient
+import com.halicarnassus.core.HeldOp
 import com.halicarnassus.core.ImageData
 import com.halicarnassus.core.InputEvent
 import com.halicarnassus.core.LinkPanel
@@ -282,6 +283,7 @@ class Machine internal constructor(
             }
         }
         changes.projects?.let { _projects.value = it }
+        changes.held?.let { _heldOps.value = applyHeldOps(_heldOps.value, it) }
         changes.catalog?.let {
             refreshPanels()
             _catalogLoaded.value = true
@@ -481,6 +483,7 @@ class Machine internal constructor(
         transport.closeAll()
         returnedDrafts.clear()
         _pending.value = emptyList()
+        _heldOps.value = emptyMap()
         client.close()
     }
 
@@ -720,6 +723,11 @@ class Machine internal constructor(
     private val _pending = MutableStateFlow<List<PendingSend>>(emptyList())
     val pending: StateFlow<List<PendingSend>> = _pending.asStateFlow()
 
+    /** Held ops as the core last reported them (`Changes.held`), keyed by `op`:
+     * `false` while waiting locally (cancellable), `true` once sealed and sent. */
+    private val _heldOps = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val heldOps: StateFlow<Map<String, Boolean>> = _heldOps.asStateFlow()
+
     /** Texts put back after a send failed, by [draftKey], for their screen to take. */
     private val returnedDrafts = HashMap<String, ReturnedDraft>()
     private val _draftReturned = MutableSharedFlow<String>(extraBufferCapacity = 16)
@@ -770,6 +778,11 @@ class Machine internal constructor(
         try {
             live { client.cancelHeld(pending.op) }
         } catch (e: ClientException) {
+            if (e is ClientException.AlreadySent && _pending.value.any { it.op == pending.op }) {
+                // Reconnected and sent between render and tap: keep the draft
+                // untouched and show it as sent until the next snapshot.
+                _heldOps.value = _heldOps.value + (pending.op to true)
+            }
             _notices.tryEmit(e.message.orEmpty())
         }
     }

@@ -357,4 +357,128 @@ final class ThreadTests: XCTestCase {
         XCTAssertNil(MarkdownLink.web("javascript:alert(1)"))
         XCTAssertNotNil(MarkdownLink.web("HTTPS://example.com"))
     }
+
+    // Returned drafts & pending send state
+
+    @MainActor
+    private final class DraftOwner: MachineOwner {
+        let drafts: DraftStore
+        init(drafts: DraftStore) { self.drafts = drafts }
+        func paired(_ machine: Machine, pairing: Pairing) {}
+        func pathsChanged(_ machine: Machine, paths: MacPaths) {}
+        func unpair(_ machine: Machine) {}
+        func draftReturned(_ machine: Machine, key: String) {
+            handleReturnedDraft(machine: machine, key: key, drafts: drafts)
+        }
+    }
+
+    private func testMachine(owner: MachineOwner, hostId: String = "mac-1") -> Machine {
+        let pairing = Pairing(
+            paths: MacPaths(macId: hostId, tailnet: nil, lan: "127.0.0.1:1"),
+            deviceId: "dev-1", token: "tok-1", hostName: "Test Mac")
+        return Machine(owner: owner, deviceName: "test", saved: pairing)
+    }
+
+    func testTwoReturnsToAClosedThreadPersistInOrderWithoutDuplicates() {
+        let (drafts, saved) = store()
+        let owner = DraftOwner(drafts: drafts)
+        let machine = testMachine(owner: owner)
+        defer { machine.dispose() }
+
+        machine.recordReturnedDraft(key: draftKey("t-a"), text: "first message", warning: nil)
+        machine.recordReturnedDraft(key: draftKey("t-a"), text: "second message", warning: "may have sent")
+
+        XCTAssertEqual(drafts.threadDraft(hostId: "mac-1", threadId: "t-a"), "first message\nsecond message")
+        XCTAssertEqual(saved()["t:mac-1:t-a"], "first message\nsecond message")
+
+        // Opening the thread loads the persisted draft once and surfaces the warning without duplicating text.
+        let model = ThreadModel(machine: machine, thread: "t-a", drafts: drafts)
+        defer { model.close() }
+        XCTAssertEqual(model.draft, "first message\nsecond message")
+        XCTAssertEqual(model.warning, "may have sent")
+        // Taking again is a no-op.
+        model.takeReturned()
+        XCTAssertEqual(model.draft, "first message\nsecond message")
+    }
+
+    func testReturnToAnOpenThreadMergesIntoComposerOnce() {
+        let (drafts, _) = store()
+        let owner = DraftOwner(drafts: drafts)
+        let machine = testMachine(owner: owner)
+        defer { machine.dispose() }
+
+        let model = ThreadModel(machine: machine, thread: "t-open", drafts: drafts)
+        defer { model.close() }
+        model.draft = "typing something new"
+
+        machine.recordReturnedDraft(key: draftKey("t-open"), text: "earlier offline send", warning: nil)
+
+        XCTAssertEqual(model.draft, "earlier offline send\ntyping something new")
+        XCTAssertEqual(drafts.threadDraft(hostId: "mac-1", threadId: "t-open"), "earlier offline send\ntyping something new")
+        // A second takeReturned (e.g. from SwiftUI's onChange) never inserts twice.
+        model.takeReturned()
+        XCTAssertEqual(model.draft, "earlier offline send\ntyping something new")
+    }
+
+    func testReturnedDraftsToAClosedThreadSurviveRestartBeforeReopening() {
+        let (firstDrafts, saved) = store()
+        let firstOwner = DraftOwner(drafts: firstDrafts)
+        let firstMachine = testMachine(owner: firstOwner)
+
+        firstMachine.recordReturnedDraft(key: draftKey("t-restart"), text: "one", warning: nil)
+        firstMachine.recordReturnedDraft(key: draftKey("t-restart"), text: "two", warning: nil)
+        firstMachine.dispose()
+
+        // Simulate a cold restart: fresh DraftStore parsed from persisted values and a new Machine.
+        let (restartedDrafts, _) = store(saved())
+        let secondOwner = DraftOwner(drafts: restartedDrafts)
+        let secondMachine = testMachine(owner: secondOwner)
+        defer { secondMachine.dispose() }
+
+        let model = ThreadModel(machine: secondMachine, thread: "t-restart", drafts: restartedDrafts)
+        defer { model.close() }
+        XCTAssertEqual(model.draft, "one\ntwo")
+    }
+
+    func testCanCancelFollowsCoreHeldOpsAndHandlesAlreadySent() {
+        let (drafts, _) = store()
+        let owner = DraftOwner(drafts: drafts)
+        let machine = testMachine(owner: owner)
+        defer { machine.dispose() }
+
+        let heldItem = PendingSend(op: "op-held", thread: "t-1", project: nil, text: "held")
+        let sentItem = PendingSend(op: "op-sent", thread: "t-1", project: nil, text: "already sent")
+        let unknownItem = PendingSend(op: "op-new", thread: nil, project: "/p", text: "not yet in core")
+        machine.pending = [heldItem, sentItem, unknownItem]
+
+        // Unknown op is not cancellable until the core reports it as held & unsent.
+        XCTAssertFalse(machine.canCancel(heldItem))
+        XCTAssertFalse(machine.canCancel(unknownItem))
+
+        // Core reports op-held unsent and op-sent sent.
+        machine.applyHeldOps([
+            HeldOp(op: "op-held", sent: false),
+            HeldOp(op: "op-sent", sent: true),
+        ])
+        XCTAssertTrue(machine.canCancel(heldItem))
+        XCTAssertFalse(machine.canCancel(sentItem))
+        XCTAssertFalse(machine.canCancel(unknownItem))
+
+        // nil means no change.
+        machine.applyHeldOps(nil)
+        XCTAssertTrue(machine.canCancel(heldItem))
+        XCTAssertFalse(machine.canCancel(sentItem))
+
+        // Racing cancel against core when op was already sent (not in resend):
+        // core returns AlreadySent -> draft untouched, op marked sent in heldOps.
+        machine.cancel(heldItem)
+        XCTAssertFalse(machine.canCancel(heldItem))
+        XCTAssertNil(machine.takeDraft(draftKey("t-1")))
+        XCTAssertNil(drafts.threadDraft(hostId: "mac-1", threadId: "t-1"))
+
+        // Empty list clears all held ops.
+        machine.applyHeldOps([])
+        XCTAssertTrue(machine.heldOps.isEmpty)
+        XCTAssertFalse(machine.canCancel(heldItem))
+    }
 }

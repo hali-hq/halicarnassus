@@ -76,9 +76,7 @@ private struct SettingsCard<Content: View>: View {
 }
 
 private struct CardDivider: View {
-    var body: some View {
-        Rectangle().fill(HalColors.border.opacity(0.6)).frame(height: 1)
-    }
+    var body: some View { HalDivider() }
 }
 
 /// An icon on a square tile, leading a card's row.

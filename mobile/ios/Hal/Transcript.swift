@@ -208,11 +208,13 @@ private struct UserMessage: View {
             if !images.isEmpty { ThumbnailStrip(images: images).padding(.bottom, 2) }
             if !text.isBlank {
                 let bubble = fromOther ? HalColors.surface : HalColors.userBubble
-                Text(text)
+                let fade = fromOther ? HalColors.surfaceOpaque : HalColors.userBubble
+                let canTapExpand = folded && overflows
+                let shape = RoundedRectangle(cornerRadius: HalRadii.sheet)
+                let label = Text(text)
                     .font(.body)
                     .foregroundStyle(HalColors.text)
                     .lineLimit(folded ? foldedMessageLines : nil)
-                    .textSelection(.enabled)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                         if folded { heights.folded = height }
                     }
@@ -229,12 +231,31 @@ private struct UserMessage: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .background(bubble, in: RoundedRectangle(cornerRadius: HalRadii.sheet))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: HalRadii.sheet)
-                            .stroke(fromOther ? HalColors.accentSoft : HalColors.border)
-                    )
-                    .accessibilityIdentifier("transcript.user")
+                    .overlay(alignment: .bottom) {
+                        if canTapExpand {
+                            LinearGradient(
+                                colors: [fade.opacity(0), fade], startPoint: .top, endPoint: .bottom
+                            )
+                            .frame(height: 24)
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .background(bubble, in: shape)
+                    .clipShape(shape)
+                    .overlay(shape.stroke(fromOther ? HalColors.accentSoft : HalColors.border))
+                if canTapExpand {
+                    label
+                        .contentShape(shape)
+                        .onTapGesture {
+                            Haptics.click()
+                            withAnimation(.easeOut(duration: 0.2)) { expanded = true }
+                        }
+                        .accessibilityIdentifier("transcript.user")
+                } else {
+                    label
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("transcript.user")
+                }
                 if overflows || (fromOther && expanded) {
                     Button {
                         Haptics.click()
@@ -246,7 +267,8 @@ private struct UserMessage: View {
                         }
                         .foregroundStyle(HalColors.textFaint)
                         .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("transcript.showAll")
@@ -267,6 +289,7 @@ private struct ThinkingRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Button {
+                Haptics.click()
                 open.toggle()
             } label: {
                 HStack(spacing: 6) {
@@ -279,7 +302,7 @@ private struct ThinkingRow: View {
                     if streaming { PulsingDot(size: 7, color: HalColors.accent).frame(width: 7, height: 7) }
                 }
                 .foregroundStyle(HalColors.textFaint)
-                .frame(minHeight: 40)
+                .frame(minHeight: 44)
                 .padding(.horizontal, 4)
                 .contentShape(Rectangle())
             }
@@ -353,6 +376,7 @@ private struct ToolRow: View {
         let inFlight = tool.output == nil && inRunningTurn && !denied && !pending
         return VStack(alignment: .leading, spacing: 4) {
             Button {
+                Haptics.click()
                 withAnimation(.easeOut(duration: 0.18)) { open.toggle() }
             } label: {
                 HStack(spacing: 8) {
@@ -447,40 +471,49 @@ private struct PermissionButtons: View {
     }
 
     @ViewBuilder private func buttons(_ answered: Bool) -> some View {
-        Button(Strings.permissionDeny) {
+        Button {
             Haptics.reject()
             answer(false, false)
+        } label: {
+            Text(Strings.permissionDeny)
+                .foregroundStyle(HalColors.textMuted)
+                .padding(.horizontal, 12)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .foregroundStyle(HalColors.textMuted)
-        .padding(.horizontal, 12)
-        .frame(minHeight: 40)
         .accessibilityIdentifier("permission.deny")
         if canRemember {
-            Button(Strings.permissionAlways) {
+            Button {
                 Haptics.confirm()
                 answer(true, true)
+            } label: {
+                Text(Strings.permissionAlways)
+                    .foregroundStyle(HalColors.text)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(HalColors.menuBg, in: RoundedRectangle(cornerRadius: HalRadii.control))
+                    .overlay(RoundedRectangle(cornerRadius: HalRadii.control).stroke(HalColors.borderStrong))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(HalColors.text)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 40)
-            .background(HalColors.menuBg, in: RoundedRectangle(cornerRadius: HalRadii.control))
-            .overlay(RoundedRectangle(cornerRadius: HalRadii.control).stroke(HalColors.borderStrong))
             .accessibilityIdentifier("permission.always")
         }
-        Button(Strings.permissionAllow) {
+        Button {
             Haptics.confirm()
             answer(true, false)
+        } label: {
+            let shape = RoundedRectangle(cornerRadius: HalRadii.control, style: .continuous)
+            Text(Strings.permissionAllow)
+                .fontWeight(.semibold)
+                .foregroundStyle(answered ? HalColors.textFaint : HalColors.onAccent)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                .background(answered ? .clear : HalColors.accent, in: shape)
+                .overlay(shape.strokeBorder(answered ? HalColors.border : .clear, lineWidth: 1))
+                .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .fontWeight(.semibold)
-        .foregroundStyle(answered ? HalColors.textFaint : HalColors.onAccent)
-        .padding(.horizontal, 16)
-        .frame(minHeight: 40)
-        .background(
-            answered ? HalColors.surfaceHover : HalColors.accent, in: RoundedRectangle(cornerRadius: HalRadii.control)
-        )
         .accessibilityIdentifier("permission.allow")
     }
 
@@ -593,17 +626,22 @@ private struct QuestionCard: View {
             let ready = !sent && answers.allSatisfy { !$0.answer.isEmpty }
             HStack {
                 Spacer()
-                Button(Strings.questionSubmit) {
+                Button {
                     Haptics.confirm()
                     sentAt = actions.failures
                     actions.answerQuestion(item: id, answers: answers)
+                } label: {
+                    let shape = RoundedRectangle(cornerRadius: HalRadii.control, style: .continuous)
+                    Text(Strings.questionSubmit)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(ready ? HalColors.onAccent : HalColors.textFaint)
+                        .padding(.horizontal, 16)
+                        .frame(minHeight: 44)
+                        .background(ready ? HalColors.accent : .clear, in: shape)
+                        .overlay(shape.strokeBorder(ready ? .clear : HalColors.border, lineWidth: 1))
+                        .contentShape(shape)
                 }
                 .buttonStyle(.plain)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(ready ? HalColors.onAccent : HalColors.textFaint)
-                .padding(.horizontal, 16)
-                .frame(minHeight: 40)
-                .background(ready ? HalColors.accent : HalColors.surfaceHover, in: RoundedRectangle(cornerRadius: HalRadii.control))
                 .disabled(!ready)
                 .accessibilityIdentifier("question.submit")
             }
@@ -668,7 +706,10 @@ private struct AnsweredQuestions: View {
         let hasDetails = !tool.input.isBlank || tool.output != nil
         VStack(alignment: .leading, spacing: 4) {
             Button {
-                if hasDetails { withAnimation(.easeOut(duration: 0.18)) { openDetails.toggle() } }
+                if hasDetails {
+                    Haptics.click()
+                    withAnimation(.easeOut(duration: 0.18)) { openDetails.toggle() }
+                }
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: "questionmark.circle").font(.system(size: 12))
@@ -682,7 +723,7 @@ private struct AnsweredQuestions: View {
                             .foregroundStyle(HalColors.textFaint)
                     }
                 }
-                .frame(minHeight: 36)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

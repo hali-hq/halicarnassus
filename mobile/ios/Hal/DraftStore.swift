@@ -75,6 +75,13 @@ final class DraftStore {
         setThreadDraft(hostId: hostId, threadId: threadId, text: "")
     }
 
+    /// Append a returned send's text onto a closed thread's persisted draft, in order.
+    func appendReturnedThreadDraft(hostId: String, threadId: String, text: String) {
+        guard !text.isBlank else { return }
+        let existing = threadDraft(hostId: hostId, threadId: threadId) ?? ""
+        setThreadDraft(hostId: hostId, threadId: threadId, text: appendReturned(existing, text))
+    }
+
     func newThreadDraft(_ id: String) -> NewThreadDraft? { newThreads[id] }
 
     /// `project`'s new-thread drafts on `hostId`, newest first.
@@ -238,6 +245,14 @@ func decodeNewThreadDraft(_ s: String) -> NewThreadDraft? {
     return NewThreadDraft(
         id: id, hostId: host, project: project, text: text, model: fields["model"], effort: fields["effort"],
         mode: fields["mode"], newWorktree: worktree, updatedAt: fields["at"].flatMap { Int64($0) } ?? 0)
+}
+
+/// Append a returned send onto an existing saved draft for a closed thread,
+/// preserving send/cancel order.
+func appendReturned(_ existing: String, _ returned: String) -> String {
+    if returned.isBlank { return existing }
+    if existing.isBlank { return returned }
+    return "\(existing)\n\(returned)"
 }
 
 /// `now` with a returned prompt put back: just it when `now` is blank or

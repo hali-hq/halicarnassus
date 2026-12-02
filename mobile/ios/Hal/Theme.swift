@@ -183,7 +183,7 @@ struct HalPalette: Sendable {
         selection: rgb(0xD8BC8C, 0x3D), success: rgb(0x4ADE80), danger: rgb(0xF87171),
         dangerSoft: rgb(0xF87171, 0x20), warning: rgb(0xFBBF24), warningSoft: rgb(0xFBBF24, 0x18),
         info: rgb(0x7DD3FC), diffAddBg: rgb(0x4ADE80, 0x18), diffDelBg: rgb(0xF87171, 0x18),
-        series: [0x6EA8FE, 0xA3E635, 0xC084FC, 0xFBBF24, 0x4ADE80, 0xF472B6, 0x2DD4BF, 0x94A3B8].map { rgb($0) })
+        series: [0x5B92F5, 0xCFA43E, 0xC494F7, 0xE07A3D, 0x52AD6C, 0xE06B92, 0x36AB9A, 0x949CA8].map { rgb($0) })
 
     /// Warm parchment and cream with a bronze-sand accent (`plugins/themes` LIGHT).
     static let light = HalPalette(
@@ -196,7 +196,7 @@ struct HalPalette: Sendable {
         selection: rgb(0x8B6B3D, 0x33), success: rgb(0x16A34A), danger: rgb(0xDC2626),
         dangerSoft: rgb(0xDC2626, 0x14), warning: rgb(0xB45309), warningSoft: rgb(0xF59E0B, 0x1F),
         info: rgb(0x0369A1), diffAddBg: rgb(0x16A34A, 0x1C), diffDelBg: rgb(0xDC2626, 0x1C),
-        series: [0x2563EB, 0x65A30D, 0x9333EA, 0xD97706, 0x16A34A, 0xDB2777, 0x0D9488, 0x64748B].map { rgb($0) })
+        series: [0x2563EB, 0x9E6B0B, 0x7E22CE, 0xC8521A, 0x1B8744, 0xCC2968, 0x0D8278, 0x606B7B].map { rgb($0) })
 
     /// Pure black backgrounds for OLED screens (`plugins/themes` OLED).
     static let oled: HalPalette = {
@@ -262,6 +262,10 @@ struct HalPalette: Sendable {
     var warningCardBg: UInt32 { Self.composite(warningSoft, over: appBg) }
     var dangerCardBg: UInt32 { Self.composite(dangerSoft, over: appBg) }
     var surfaceOpaque: UInt32 { Self.composite(surface, over: appBg) }
+    /// Opaque `surfaceHover` over `surfaceOpaque`, for UIKit controls (like `UIPasteControl`) that need an opaque fill.
+    var surfaceHoverOpaque: UInt32 { Self.composite(surfaceHover, over: surfaceOpaque) }
+    /// Opaque `selection` over `sidebarBg`, for cutout rings on selected sidebar rows.
+    var selectionOverSidebar: UInt32 { Self.composite(selection, over: sidebarBg) }
     /// A code card's backdrop on the canvas (the vector viewer's).
     var codeCanvas: UInt32 { Self.composite(codeBg, over: appBg) }
     /// Top bars: the canvas's top, so a bar meets Glass's gradient seamlessly.
@@ -334,6 +338,8 @@ enum HalColors {
     static let warningCardBg = token(\.warningCardBg)
     static let dangerCardBg = token(\.dangerCardBg)
     static let surfaceOpaque = token(\.surfaceOpaque)
+    static let surfaceHoverOpaque = token(\.surfaceHoverOpaque)
+    static let selectionOverSidebar = token(\.selectionOverSidebar)
     static let codeCanvas = token(\.codeCanvas)
     static let barBg = token(\.barBg)
     static let canvasBottom = token(\.canvasBottom)

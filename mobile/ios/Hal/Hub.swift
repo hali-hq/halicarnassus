@@ -327,11 +327,11 @@ final class Hub: MachineOwner {
         storeQueue.async { store.remove(hostId) }
     }
 
-    /// A new thread that didn't start: its prompt is listed as its draft
-    /// again (an open screen still has it in its composer).
+    /// A send or new thread that didn't go: revive a new-thread draft, deliver
+    /// to an open conversation's composer, or persist into a closed thread's
+    /// saved draft so nothing is lost across multiple returns or a restart.
     func draftReturned(_ machine: Machine, key: String) {
-        guard let id = newThreadDraftId(key), let returned = machine.takeDraft(key) else { return }
-        DraftStore.shared.reviveNewThreadDraft(id: id, text: returned.text)
+        handleReturnedDraft(machine: machine, key: key, drafts: .shared)
     }
 
     // The app on and off screen

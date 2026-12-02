@@ -279,11 +279,6 @@ impl Sends {
         self.sends.iter().filter(move |s| s.target() == target)
     }
 
-    /// The sends to server `server`.
-    pub fn of_server<'a>(&'a self, server: &'a str) -> impl Iterator<Item = &'a Send> {
-        self.sends.iter().filter(move |s| s.server == server)
-    }
-
     pub fn get(&self, op: &str) -> Option<&Send> {
         self.sends.iter().find(|s| s.op == op)
     }
@@ -544,14 +539,24 @@ impl Sends {
     }
 
     /// The link's ops not answered yet, for server `server`: which went out.
-    pub fn held(&mut self, server: &str, held: &[HeldOp]) {
+    /// Returns the distinct targets whose displayed state changed.
+    pub fn held(&mut self, server: &str, held: &[HeldOp]) -> Vec<String> {
+        let mut changed = Vec::new();
         for send in self.sends.iter_mut().filter(|s| s.server == server) {
             if let Some(h) = held.iter().find(|h| h.op == send.op)
                 && matches!(send.state, State::Held | State::Sent)
             {
-                send.state = if h.sent { State::Sent } else { State::Held };
+                let next = if h.sent { State::Sent } else { State::Held };
+                if send.state != next {
+                    send.state = next;
+                    let target = send.target();
+                    if !changed.contains(&target) {
+                        changed.push(target);
+                    }
+                }
             }
         }
+        changed
     }
 
     /// Op `op` (its `attempt`) was answered. A draft whose thread started

@@ -150,7 +150,7 @@ private struct ZoomablePage: View {
                         Text(Strings.imageFailed)
                             .foregroundStyle(.white.opacity(0.7))
                     } else {
-                        PulsingDot(size: 10, color: .white.opacity(0.6)).frame(width: 10, height: 10)
+                        PulsingDot(size: 10, color: .white.opacity(0.6), label: Strings.loading).frame(width: 10, height: 10)
                     }
                 }
                 .frame(width: size.width, height: size.height)

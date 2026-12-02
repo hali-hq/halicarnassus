@@ -155,6 +155,25 @@ pub struct Changes {
     /// Terminals in views with new output: fetch the shown ones' screens
     /// again ([`crate::HalClient::terminal_screen`]).
     pub terminals: Vec<TerminalChanged>,
+    /// The messages and new threads not answered yet (by their ops, in op
+    /// order), when that list or whether one went out changed: `None` means no
+    /// change, `Some([])` means none remain.
+    pub held: Option<Vec<HeldOp>>,
+}
+
+/// A message or new thread not answered yet ([`Changes::held`]).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct HeldOp {
+    pub op: String,
+    /// It went out at least once: the Mac may have run it, so it can't be
+    /// cancelled ([`crate::HalClient::cancel_held`]).
+    pub sent: bool,
+}
+
+impl From<client::HeldOp> for HeldOp {
+    fn from(h: client::HeldOp) -> Self {
+        HeldOp { op: h.op, sent: h.sent }
+    }
 }
 
 /// A tap on a plugin view needed a capability the user hasn't given the
@@ -483,6 +502,7 @@ impl PhoneSession for Session {
             open_thread: phone.open_thread.take(),
             open_url,
             terminals: std::mem::take(&mut phone.terminals),
+            held: changes.held.map(|ops| ops.into_iter().map(HeldOp::from).collect()),
         };
         RawChanges {
             changes: phone_changes,

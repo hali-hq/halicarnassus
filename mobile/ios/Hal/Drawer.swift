@@ -24,7 +24,7 @@ struct MachinesDrawer: View {
             MacSwitcherHeader(
                 machines: hub.machines, active: machine, expanded: $expanded,
                 onSelectMac: { hub.select($0) }, onAddMac: onAddMac, onOpenSettings: onOpenSettings)
-            Divider().overlay(HalColors.border)
+            HalDivider()
             if let machine {
                 MachineProjectsBody(
                     machine: machine,
@@ -35,6 +35,7 @@ struct MachinesDrawer: View {
                     onOpenPanel: { onOpenPanel(OpenAppPanel(hostId: machine.hostId, show: $0.show, title: $0.title)) },
                     onOpenThread: { onOpenThread(machine.hostId, $0, $1) }
                 )
+                .environment(\.halMachine, machine)
                 .id(machine.instanceId)
             }
             Spacer(minLength: 0)
@@ -64,10 +65,11 @@ private struct MacSwitcherHeader: View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 Button {
+                    Haptics.click()
                     withAnimation(.snappy) { expanded.toggle() }
                 } label: {
                     HStack(spacing: 10) {
-                        MacBadge(name: name, connection: connection, size: 32, background: HalColors.appBg)
+                        MacBadge(name: name, connection: connection, size: 32, background: HalColors.barBg)
                         VStack(alignment: .leading, spacing: 1) {
                             HStack(spacing: 5) {
                                 Text(name)
@@ -114,15 +116,18 @@ private struct MacSwitcherHeader: View {
             .padding(.trailing, 6)
             .padding(.vertical, 8)
             if expanded {
+                HalDivider()
                 VStack(spacing: 2) {
                     ForEach(machines) { machine in
                         DropdownMacRow(machine: machine, selected: machine === active) {
+                            Haptics.click()
                             withAnimation(.snappy) { expanded = false }
                             onSelectMac(machine.hostId)
                         }
                     }
-                    Divider().overlay(HalColors.border).padding(.horizontal, 6).padding(.vertical, 4)
+                    HalDivider().padding(.horizontal, 6).padding(.vertical, 4)
                     Button {
+                        Haptics.click()
                         expanded = false
                         onAddMac()
                     } label: {
@@ -168,7 +173,7 @@ private struct DropdownMacRow: View {
             HStack(spacing: 10) {
                 MacBadge(
                     name: name, connection: machine.connection, size: 28,
-                    background: selected ? HalColors.surfaceHover : HalColors.sidebarBg)
+                    background: selected ? HalColors.selectionOverSidebar : HalColors.sidebarBg)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(name)
                         .font(.subheadline.weight(selected ? .semibold : .regular))
@@ -220,18 +225,19 @@ private struct MachineProjectsBody: View {
         let appPanels = machine.appPanels()
         VStack(spacing: 0) {
             ConnectionBanner(machine: machine)
-            if projects.isEmpty {
-                // App-wide panels stay in reach with no projects.
-                panelsSection(appPanels)
+            if projects.isEmpty && appPanels.isEmpty && machine.pending.isEmpty {
                 if connected {
                     EmptyState(title: Strings.projectsEmpty)
                 } else {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    PulsingDot(size: 10, color: HalColors.textFaint, label: Strings.loading)
+                        .frame(width: 10, height: 10)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             } else {
                 let waiting = needsInputThreads(projects, threads)
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
+                        pendingSection(threads: threads)
                         // Gone entirely (no heading or divider) once nothing waits.
                         if !waiting.isEmpty {
                             DrawerHeading(
@@ -239,18 +245,33 @@ private struct MachineProjectsBody: View {
                                 color: HalColors.warning)
                             ForEach(waiting, id: \.0.id) { thread, project in
                                 NeedsInputRow(thread: thread, project: project) {
+                                    Haptics.click()
                                     onOpenThread(thread.id, project.path)
                                 }
                             }
-                            Divider().overlay(HalColors.border).padding(.horizontal, 12).padding(.vertical, 6)
+                            HalDivider().padding(.horizontal, 12).padding(.vertical, 6)
                         }
                         panelsSection(appPanels)
-                        DrawerHeading(text: Strings.drawerProjects.uppercased())
-                        ForEach(projects, id: \.path) { project in
-                            DrawerProjectRow(
-                                project: project, rows: threadRows(project, threads),
-                                selected: project.path == currentProject
-                            ) { onOpenProject(project.path) }
+                        if projects.isEmpty {
+                            if connected {
+                                EmptyState(title: Strings.projectsEmpty)
+                            } else {
+                                PulsingDot(size: 10, color: HalColors.textFaint, label: Strings.loading)
+                                    .frame(width: 10, height: 10)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 32)
+                            }
+                        } else {
+                            DrawerHeading(text: Strings.drawerProjects.uppercased())
+                            ForEach(projects, id: \.path) { project in
+                                DrawerProjectRow(
+                                    project: project, rows: threadRows(project, threads),
+                                    selected: project.path == currentProject
+                                ) {
+                                    Haptics.click()
+                                    onOpenProject(project.path)
+                                }
+                            }
                         }
                     }
                     .padding(.bottom, 12)
@@ -261,6 +282,38 @@ private struct MachineProjectsBody: View {
 }
 
 extension MachineProjectsBody {
+    /// Held offline sends and in-flight sends inside the drawer's scroll view,
+    /// showing Cancel only when the core reports the op as held and unsent.
+    @ViewBuilder fileprivate func pendingSection(threads: [String: ThreadInfo]) -> some View {
+        if !machine.pending.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(Strings.pendingHeading)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(HalColors.accent)
+                ForEach(machine.pending) { item in
+                    let said = item.text.isEmpty ? "📷" : item.text
+                    let text: String =
+                        if let threadId = item.thread {
+                            Strings.pendingInThread(threads[threadId]?.title ?? Strings.untitledThread, said)
+                        } else {
+                            Strings.pendingNewThread(said)
+                        }
+                    let cancellable = machine.canCancel(item)
+                    DrawerPendingRow(
+                        text: text, sent: !cancellable,
+                        onCancel: cancellable
+                            ? {
+                                Haptics.click()
+                                machine.cancel(item)
+                            } : nil)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            HalDivider()
+        }
+    }
+
     /// The Mac's app-wide panels (T-2o14), above its projects; nothing at
     /// all while it has none.
     @ViewBuilder fileprivate func panelsSection(_ panels: [PanelInfo]) -> some View {
@@ -273,9 +326,48 @@ extension MachineProjectsBody {
                         onOpenPanel(panel)
                     }
                 }
-                Divider().overlay(HalColors.border).padding(.horizontal, 12).padding(.vertical, 6)
+                HalDivider().padding(.horizontal, 12).padding(.vertical, 6)
             }
         }
+    }
+}
+
+/// An offline send (cancellable while held) or in-flight send awaiting ack.
+private struct DrawerPendingRow: View {
+    let text: String
+    let sent: Bool
+    let onCancel: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: sent ? "arrow.up" : "clock")
+                .font(.system(size: 14))
+                .foregroundStyle(HalColors.textFaint)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(text)
+                    .font(.subheadline)
+                    .foregroundStyle(HalColors.text)
+                    .lineLimit(1)
+                Text(sent ? Strings.pendingSending : Strings.pendingWaiting)
+                    .font(.caption2)
+                    .foregroundStyle(HalColors.textMuted)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let onCancel {
+                Button(action: onCancel) {
+                    Text(Strings.cancel)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(HalColors.accent)
+                        .padding(.horizontal, 6)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("drawer.pendingCancel")
+            }
+        }
+        .frame(minHeight: 44)
     }
 }
 
@@ -340,10 +432,18 @@ private struct NeedsInputRow: View {
             HStack(spacing: 10) {
                 ThreadStatusIcon(thread: thread)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(thread.title ?? Strings.untitledThread)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(HalColors.text)
-                        .lineLimit(1)
+                    HStack(spacing: 5) {
+                        Text(thread.title ?? Strings.untitledThread)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(HalColors.text)
+                            .lineLimit(1)
+                        if thread.background {
+                            Image(systemName: "bell.slash")
+                                .font(.caption2)
+                                .foregroundStyle(HalColors.textFaint)
+                                .accessibilityLabel(Strings.backgroundThread)
+                        }
+                    }
                     Text("\(project.name) · \(shortRelativeTime(thread.updatedAt))")
                         .font(.caption2)
                         .foregroundStyle(HalColors.textMuted)

@@ -253,7 +253,7 @@ struct NodeView: View, Equatable {
         case .vector(let key):
             VectorNode(ctx: ctx, sceneKey: key, style: style)
         case .spinner:
-            PulsingDot(size: 8).frame(maxWidth: .infinity, maxHeight: .infinity)
+            PulsingDot(size: 8, label: Strings.loading).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .textInput(let id, let value, let placeholder, let maxLines, let multiline):
             PluginTextInput(
                 ctx: ctx, id: id, value: value, placeholder: placeholder, maxLines: Int(maxLines),
@@ -736,7 +736,7 @@ private struct VectorNode: View {
             .accessibilityAddTraits(.isImage)
             .accessibilityIdentifier("vector:\(sceneName(sceneKey) ?? sceneKey)")
         } else {
-            PulsingDot(size: 6).frame(maxWidth: .infinity, maxHeight: .infinity)
+            PulsingDot(size: 6, label: Strings.loading).frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 }
@@ -804,11 +804,14 @@ private enum PluginImageCache {
 struct PulsingDot: UIViewRepresentable {
     var size: CGFloat = 8
     var color: Color = HalColors.accent
+    /// When set (for standalone loading states without adjacent text), exposes
+    /// the dot as a VoiceOver element with this label.
+    var label: String? = nil
 
     func makeUIView(context: Context) -> PulseView { PulseView() }
 
     func updateUIView(_ view: PulseView, context: Context) {
-        view.update(size: size, color: UIColor(color).resolvedColor(with: view.traitCollection))
+        view.update(size: size, color: UIColor(color), label: label)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: PulseView, context: Context) -> CGSize? {
@@ -818,14 +821,62 @@ struct PulsingDot: UIViewRepresentable {
     final class PulseView: UIView {
         private let dot = CALayer()
         private var size: CGFloat = 8
+        private var dynamicColor: UIColor = UIColor(HalColors.accent)
+        private var reduceMotionObserver: NSObjectProtocol?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
             isAccessibilityElement = false
             isUserInteractionEnabled = false
             layer.addSublayer(dot)
-            // Held still under the UI tests: nothing they check, and endless.
-            if UITestMode.active { return }
+            registerForTraitChanges([UITraitUserInterfaceStyle.self, HalVariantTrait.self]) { (self: PulseView, _) in
+                self.applyColor()
+            }
+            reduceMotionObserver = NotificationCenter.default.addObserver(
+                forName: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.applyAnimation() }
+            }
+            applyAnimation()
+        }
+
+        deinit {
+            if let reduceMotionObserver { NotificationCenter.default.removeObserver(reduceMotionObserver) }
+        }
+
+        required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+        func update(size: CGFloat, color: UIColor, label: String?) {
+            self.size = size
+            dynamicColor = color
+            isAccessibilityElement = label != nil
+            accessibilityLabel = label
+            applyColor()
+            applyAnimation()
+            setNeedsLayout()
+        }
+
+        private func applyColor() {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            dot.backgroundColor = dynamicColor.resolvedColor(with: traitCollection).cgColor
+            CATransaction.commit()
+        }
+
+        private func applyAnimation() {
+            // Held still under UI tests or Reduce Motion (solid at 0.85 opacity).
+            if UITestMode.active {
+                dot.removeAnimation(forKey: "pulse")
+                dot.opacity = 1
+                return
+            }
+            if UIAccessibility.isReduceMotionEnabled {
+                dot.removeAnimation(forKey: "pulse")
+                dot.opacity = 0.85
+                return
+            }
+            dot.opacity = 1
+            guard dot.animation(forKey: "pulse") == nil else { return }
             let pulse = CABasicAnimation(keyPath: "opacity")
             pulse.fromValue = 1
             pulse.toValue = 0.35
@@ -836,14 +887,6 @@ struct PulsingDot: UIViewRepresentable {
             // Kept when the layer leaves the window or the app the screen.
             pulse.isRemovedOnCompletion = false
             dot.add(pulse, forKey: "pulse")
-        }
-
-        required init?(coder: NSCoder) { fatalError("not from a nib") }
-
-        func update(size: CGFloat, color: UIColor) {
-            self.size = size
-            dot.backgroundColor = color.cgColor
-            setNeedsLayout()
         }
 
         override func layoutSubviews() {

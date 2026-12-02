@@ -40,20 +40,34 @@ struct CustomizeTabsSheet: View {
         let overflows = order.count > tabBarSlots
         let inBar = overflows ? tabBarSlots - 1 : order.count
         NavigationStack {
-            List {
-                Section {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
                     Text(overflows ? PluginStrings.customizeBodyMore : PluginStrings.customizeBody)
                         .font(.subheadline)
                         .foregroundStyle(HalColors.textMuted)
-                        .listRowBackground(Color.clear)
-                }
-                ForEach(overflows ? [0..<inBar, inBar..<order.count] : [0..<order.count], id: \.lowerBound) { range in
-                    Section(overflows ? (range.lowerBound == 0 ? PluginStrings.inBar : PluginStrings.inMore) : "") {
-                        ForEach(range, id: \.self) { index in row(index) }
+                        .fixedSize(horizontal: false, vertical: true)
+                    let ranges = overflows ? [0..<inBar, inBar..<order.count] : [0..<order.count]
+                    ForEach(ranges, id: \.lowerBound) { range in
+                        if overflows {
+                            SectionHeading(range.lowerBound == 0 ? PluginStrings.inBar : PluginStrings.inMore)
+                                .padding(.top, 6)
+                        }
+                        VStack(spacing: 0) {
+                            ForEach(range, id: \.self) { index in
+                                if index > range.lowerBound { HalDivider() }
+                                row(index)
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .background(HalColors.surfaceOpaque, in: RoundedRectangle(cornerRadius: HalRadii.card))
+                        .overlay(RoundedRectangle(cornerRadius: HalRadii.card).strokeBorder(HalColors.border))
                     }
                 }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 14)
+                .frame(maxWidth: 640)
+                .frame(maxWidth: .infinity)
             }
-            .scrollContentBackground(.hidden)
             .background(HalColors.menuBg)
             .navigationTitle(PluginStrings.customizeTabs)
             .navigationBarTitleDisplayMode(.inline)
@@ -73,6 +87,8 @@ struct CustomizeTabsSheet: View {
             }
         }
         .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+        .presentationBackground(HalColors.menuBg)
     }
 
     private func row(_ index: Int) -> some View {
@@ -97,8 +113,10 @@ struct CustomizeTabsSheet: View {
                 onChange(moveTab(order, index, by: 1))
             }
         }
-        .frame(minHeight: 52)
-        .listRowBackground(HalColors.surfaceHover.opacity(0.5))
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .padding(.vertical, 6)
+        .frame(minHeight: 56)
     }
 
     private func moveButton(up: Bool, title: String, enabled: Bool, action: @escaping () -> Void) -> some View {

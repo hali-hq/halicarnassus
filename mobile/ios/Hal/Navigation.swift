@@ -43,7 +43,7 @@ struct RootView: View {
         Group {
             switch hub.phase {
             case .loading:
-                ProgressView()
+                PulsingDot(size: 10, color: HalColors.textFaint, label: Strings.loading).frame(width: 10, height: 10)
             case .unreadable(let locked):
                 // Scrolls at large text sizes, so both buttons stay reachable.
                 GeometryReader { proxy in
@@ -749,7 +749,6 @@ private struct ProjectsOverlay<Content: View>: View {
             content()
                 .frame(width: drawerWidth)
                 .frame(maxHeight: .infinity)
-                .background(HalColors.appBg.ignoresSafeArea())
                 .compositingGroup()
                 .shadow(color: .black.opacity(0.3 * fraction), radius: 16)
                 .modifier(DrawerSwipe(onDismiss: onDismiss))
@@ -819,6 +818,7 @@ struct NoProjectPane: View {
                     ToolbarItem(placement: .topBarLeading) {
                         Button(action: onOpenDrawer) {
                             Image(systemName: "line.3.horizontal")
+                                .foregroundStyle(HalColors.textMuted)
                         }
                         .accessibilityLabel(Strings.openDrawer)
                         .accessibilityIdentifier("hub.drawer")

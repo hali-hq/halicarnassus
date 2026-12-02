@@ -171,12 +171,20 @@ final class SettingsTests: XCTestCase {
     func testPluginTokensComeInTheThemesColors() {
         let glass = pluginThemeTokens(.glass)
         let dark = pluginThemeTokens(.dark)
+        let light = pluginThemeTokens(.light)
         XCTAssertEqual(glass["accent"], 0xDFC6_9AFF)
         XCTAssertEqual(dark["accent"], 0xD8BC_8CFF)
-        XCTAssertEqual(pluginThemeTokens(.light)["app-bg"], 0xF6F1_E4FF)
+        XCTAssertEqual(light["app-bg"], 0xF6F1_E4FF)
+        XCTAssertEqual(dark["series-1"], 0x5B92_F5FF)
+        XCTAssertEqual(dark["series-2"], 0xCFA4_3EFF)
+        XCTAssertEqual(light["series-2"], 0x9E6B_0BFF)
+        XCTAssertEqual(light["series-8"], 0x606B_7BFF)
         XCTAssertNotNil(glass["series-8"])
         XCTAssertNotNil(glass["ansi-15"])
         XCTAssertNotNil(glass["syntax-keyword"])
+        // Opaque composites stay fully opaque on Glass too.
+        XCTAssertEqual(HalPalette.glass.selectionOverSidebar & 0xFF, 0xFF)
+        XCTAssertEqual(HalPalette.glass.surfaceHoverOpaque & 0xFF, 0xFF)
     }
 
     // App icons

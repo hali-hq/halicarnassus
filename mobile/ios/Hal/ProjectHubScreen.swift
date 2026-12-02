@@ -56,14 +56,31 @@ struct ProjectHubScreen: View {
                             activeThreadId: activeThreadId, bottomRoom: barVisible ? 150 : 96,
                             onOpenThread: onOpenThread, onOpenDraft: onOpenDraft)
                     } else if projects.isEmpty && !machine.connection.isConnected {
-                        ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                        PulsingDot(size: 10, color: HalColors.textFaint, label: Strings.loading)
+                            .frame(width: 10, height: 10)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         EmptyState(title: Strings.threadsEmpty)
                     }
+                    if barVisible || (selectedPanel == nil && info != nil) {
+                        VStack(spacing: 0) {
+                            LinearGradient(
+                                colors: [HalColors.canvasBottom.opacity(0), HalColors.canvasBottom],
+                                startPoint: .top, endPoint: .bottom
+                            )
+                            .frame(height: 36)
+                            HalColors.canvasBottom.frame(height: 52)
+                        }
+                        .ignoresSafeArea(.container, edges: .bottom)
+                        .allowsHitTesting(false)
+                    }
                     VStack(alignment: .trailing, spacing: 12) {
                         if selectedPanel == nil && info != nil {
-                            NewThreadButton(action: onNewThread)
-                                .padding(.trailing, 16)
+                            NewThreadButton {
+                                Haptics.click()
+                                onNewThread()
+                            }
+                            .padding(.trailing, 16)
                         }
                         if barVisible {
                             FloatingTabBar(
@@ -89,9 +106,12 @@ struct ProjectHubScreen: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button(action: onOpenDrawer) { Image(systemName: "line.3.horizontal") }
-                        .accessibilityLabel(Strings.openDrawer)
-                        .accessibilityIdentifier("hub.drawer")
+                    Button(action: onOpenDrawer) {
+                        Image(systemName: "line.3.horizontal")
+                            .foregroundStyle(HalColors.textMuted)
+                    }
+                    .accessibilityLabel(Strings.openDrawer)
+                    .accessibilityIdentifier("hub.drawer")
                 }
                 ToolbarItem(placement: .principal) {
                     Button(action: onOpenDrawer) {
@@ -131,14 +151,15 @@ struct ProjectHubScreen: View {
                             showCustomize = true
                         } label: {
                             Image(systemName: "slider.horizontal.3")
+                                .foregroundStyle(HalColors.textMuted)
                         }
                         .accessibilityLabel(PluginStrings.customizeTabs)
                         .accessibilityIdentifier("hub.customize")
                     }
                 }
             }
-            .toolbarBackground(HalColors.barBg, for: .navigationBar)
         }
+        .environment(\.halMachine, machine)
         .sheet(isPresented: $showCustomize) {
             CustomizeTabsSheet(
                 machine: machine, order: order, defaultOrder: defaultOrder, panels: panels
@@ -200,6 +221,7 @@ private struct ThreadsTab: View {
                         .accessibilityIdentifier("hub.sort")
                         if activeCount > 0 {
                             Button {
+                                Haptics.click()
                                 activeOnly.toggle()
                             } label: {
                                 HubChip(label: Strings.activeFilter(activeCount), selected: activeOnly)
@@ -212,20 +234,25 @@ private struct ThreadsTab: View {
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
                 }
-                Divider().overlay(HalColors.border)
+                HalDivider()
                 HubDraftRows(
                     machine: machine, project: project.path, query: query, activeOnly: activeOnly && activeCount > 0,
                     onOpen: onOpenDraft)
                 ForEach(rows, id: \.thread.id) { row in
                     HubThreadRow(
                         row: row, selected: row.thread.id == activeThreadId,
+                        draft: DraftStore.shared.threadDraft(hostId: machine.hostId, threadId: row.thread.id),
                         onToggleFold: {
+                            Haptics.click()
                             tabPrefs.setThreadExpanded(
                                 hostId: machine.hostId, threadId: row.thread.id, expand: row.isFolded,
                                 threads: threads)
                         },
-                        onOpen: { onOpenThread(row.thread.id) })
-                    Divider().overlay(HalColors.border)
+                        onOpen: {
+                            Haptics.click()
+                            onOpenThread(row.thread.id)
+                        })
+                    HalDivider()
                 }
                 if rows.isEmpty {
                     Text(all.isEmpty ? Strings.threadsEmpty : Strings.noMatches)
@@ -256,14 +283,20 @@ private struct SearchField: View {
                 .accessibilityIdentifier("hub.search")
             if !query.isEmpty {
                 Button {
+                    Haptics.click()
                     query = ""
                 } label: {
-                    Image(systemName: "xmark.circle.fill").foregroundStyle(HalColors.textFaint)
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(HalColors.textFaint)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
-                .accessibilityLabel(Strings.cancel)
+                .buttonStyle(.plain)
+                .accessibilityLabel(Strings.clearSearch)
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.leading, 14)
+        .padding(.trailing, query.isEmpty ? 14 : 2)
         .frame(minHeight: 44)
         .background(HalColors.surface, in: RoundedRectangle(cornerRadius: HalRadii.control))
         .overlay(RoundedRectangle(cornerRadius: HalRadii.control).strokeBorder(HalColors.border))
@@ -290,54 +323,98 @@ private struct HubChip: View {
         .overlay(
             RoundedRectangle(cornerRadius: HalRadii.control)
                 .strokeBorder(selected ? HalColors.accent.opacity(0.45) : HalColors.border))
+        // Expand interactive hit target to 44 pt without inflating visual height.
+        .padding(.vertical, 5)
+        .contentShape(Rectangle())
+        .padding(.vertical, -5)
     }
 }
 
-/// A thread in the hub: its title and how long ago, then its state, branch
-/// and model, its background work and turn state, and the fold of its
-/// subthreads at the bottom right.
+/// A thread in the hub: its title and how long ago full-width on row 1, then
+/// its state, branch and model (plus any unsent draft preview), its background
+/// work, the fold of its subthreads, and its turn state on the trailing edge.
 private struct HubThreadRow: View {
     let row: ThreadRow
     let selected: Bool
+    let draft: String?
     let onToggleFold: () -> Void
     let onOpen: () -> Void
 
     var body: some View {
         let thread = row.thread
-        HStack(alignment: .bottom, spacing: 8) {
-            Button(action: onOpen) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(thread.title ?? Strings.untitledThread)
-                            .font(.body.weight(thread.unseen || thread.needsInput ? .semibold : .medium))
-                            .foregroundStyle(HalColors.text)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        if thread.background {
-                            Image(systemName: "bell.slash")
-                                .font(.caption)
-                                .foregroundStyle(HalColors.textFaint)
-                        }
-                        Text(shortRelativeTime(thread.updatedAt))
+        let hasBg = hasBackgroundWork(thread)
+        let hasStatus = isActiveThread(thread)
+        let hasMeta =
+            thread.needsInput || thread.running
+            || !(thread.branch?.isEmpty ?? true) || !(thread.modelName?.isEmpty ?? true)
+        let hasBottom = draft != nil || hasMeta || hasBg || hasStatus || row.subthreads > 0
+        Button(action: onOpen) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(thread.title ?? Strings.untitledThread)
+                        .font(.body.weight(thread.unseen || thread.needsInput ? .semibold : .medium))
+                        .foregroundStyle(HalColors.text)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if thread.background {
+                        Image(systemName: "bell.slash")
                             .font(.caption)
                             .foregroundStyle(HalColors.textFaint)
+                            .accessibilityLabel(Strings.backgroundThread)
                     }
-                    HStack(spacing: 8) {
+                    Text(shortRelativeTime(thread.updatedAt))
+                        .font(.caption)
+                        .foregroundStyle(HalColors.textFaint)
+                }
+                if let draft {
+                    if hasMeta {
                         ThreadMeta(thread: thread)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        if hasBackgroundWork(thread) { BackgroundStatusChips(thread: thread) }
-                        if isActiveThread(thread) { ThreadStatusIcon(thread: thread) }
+                    }
+                    HStack(alignment: .bottom, spacing: 8) {
+                        HubDraftLine(text: draft)
+                            .frame(maxWidth: .infinity, minHeight: row.subthreads > 0 ? 28 : 0, alignment: .leading)
+                        if hasBg { BackgroundStatusChips(thread: thread).frame(minHeight: row.subthreads > 0 ? 28 : 0) }
+                        if row.subthreads > 0 {
+                            SubthreadFoldPill(row: row).hidden().accessibilityHidden(true)
+                        }
+                        if hasStatus { ThreadStatusIcon(thread: thread).frame(minHeight: row.subthreads > 0 ? 28 : 0) }
+                    }
+                } else if hasBottom {
+                    HStack(alignment: .bottom, spacing: 8) {
+                        Group {
+                            if hasMeta { ThreadMeta(thread: thread) } else { Color.clear.frame(height: 0) }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: row.subthreads > 0 ? 28 : 0, alignment: .leading)
+                        if hasBg { BackgroundStatusChips(thread: thread).frame(minHeight: row.subthreads > 0 ? 28 : 0) }
+                        if row.subthreads > 0 {
+                            SubthreadFoldPill(row: row).hidden().accessibilityHidden(true)
+                        }
+                        if hasStatus { ThreadStatusIcon(thread: thread).frame(minHeight: row.subthreads > 0 ? 28 : 0) }
                     }
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .accessibilityIdentifier("hub.thread")
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("hub.thread")
+        // Sibling button overlaid onto its exact reserved slot in row 2, so
+        // tapping it toggles fold without nesting a Button inside a Button.
+        .overlay(alignment: .bottomTrailing) {
             if row.subthreads > 0 {
-                SubthreadFoldButton(row: row, action: onToggleFold)
+                HStack(alignment: .center, spacing: 8) {
+                    SubthreadFoldButton(row: row, action: onToggleFold)
+                    if hasStatus {
+                        ThreadStatusIcon(thread: thread)
+                            .frame(minHeight: 28)
+                            .hidden()
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    }
+                }
             }
         }
         .padding(.leading, 16 + CGFloat(row.depth) * 18)
@@ -348,6 +425,39 @@ private struct HubThreadRow: View {
     }
 }
 
+/// `Draft` badge and one-line preview under a thread with unsent composer text.
+private struct HubDraftLine: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            HalPill(text: Strings.draft, fg: HalColors.accent, bg: HalColors.accentSoft)
+            Text(draftPreview(text))
+                .font(.footnote)
+                .foregroundStyle(HalColors.textMuted)
+                .lineLimit(1)
+        }
+    }
+}
+
+/// Visual pill of `SubthreadFoldButton`, also used to reserve its exact width in row 2.
+private struct SubthreadFoldPill: View {
+    let row: ThreadRow
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Image(systemName: row.isFolded ? "chevron.right" : "chevron.down")
+                .font(.caption.weight(.semibold))
+            if row.isFolded { Text("\(row.hidden)").font(.caption) }
+        }
+        .foregroundStyle(HalColors.textMuted)
+        .padding(.horizontal, 8)
+        .frame(minWidth: 34, minHeight: 28)
+        .background(HalColors.surfaceRaised, in: Capsule())
+        .overlay(Capsule().strokeBorder(HalColors.border))
+    }
+}
+
 /// The pill on a parent thread: folds its subthreads, or shows how many are hidden.
 private struct SubthreadFoldButton: View {
     let row: ThreadRow
@@ -355,20 +465,11 @@ private struct SubthreadFoldButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 2) {
-                Image(systemName: row.isFolded ? "chevron.right" : "chevron.down")
-                    .font(.caption.weight(.semibold))
-                if row.isFolded { Text("\(row.hidden)").font(.caption) }
-            }
-            .foregroundStyle(HalColors.textMuted)
-            .padding(.horizontal, 8)
-            .frame(minWidth: 34, minHeight: 28)
-            .background(HalColors.surfaceRaised, in: Capsule())
-            .overlay(Capsule().strokeBorder(HalColors.border))
-            // A bigger target than it looks.
-            .padding(8)
-            .contentShape(Rectangle())
-            .padding(-8)
+            SubthreadFoldPill(row: row)
+                // A bigger target than it looks (44 pt).
+                .padding(8)
+                .contentShape(Rectangle())
+                .padding(-8)
         }
         .buttonStyle(.plain)
         .accessibilityLabel(row.isFolded ? Strings.expandSubthreads(row.hidden) : Strings.collapseSubthreads)
@@ -441,12 +542,98 @@ private struct NewThreadButton: View {
                 .foregroundStyle(HalColors.onAccent)
                 .padding(.leading, 18)
                 .padding(.trailing, 22)
-                .frame(height: 52)
+                .padding(.vertical, 10)
+                .frame(minHeight: 52)
                 .background(HalColors.accent, in: Capsule())
                 .shadow(color: .black.opacity(0.2), radius: 8, y: 3)
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("hub.newThread")
+    }
+}
+
+private enum TabAttention { case none, needsInput, unseen }
+
+/// Subtle press feedback for slots in `FloatingTabBar`.
+private struct TabSlotPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.72 : 1)
+            .scaleEffect(configuration.isPressed ? 0.96 : 1)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// One tab slot button: tap selects, long-press opens Customize without selecting.
+private struct TabSlotButton<Icon: View>: View {
+    let title: String
+    let selected: Bool
+    let labelTint: Color
+    let iconTint: Color
+    let accessibilityLabel: String?
+    let onSelect: () -> Void
+    let onCustomize: () -> Void
+    @ViewBuilder let icon: () -> Icon
+    @State private var longPressed = false
+
+    var body: some View {
+        Button {
+            if longPressed {
+                longPressed = false
+                return
+            }
+            onSelect()
+        } label: {
+            FloatingTabSlotLabel(
+                title: title, selected: selected, labelTint: labelTint, iconTint: iconTint, icon: icon)
+        }
+        .buttonStyle(TabSlotPressStyle())
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.5).onEnded { _ in
+                longPressed = true
+                onCustomize()
+            }
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityLabel ?? title)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(named: PluginStrings.customizeTabs, onCustomize)
+        .accessibilityIdentifier("hub.tab")
+    }
+}
+
+private struct FloatingTabSlotLabel<Icon: View>: View {
+    let title: String
+    let selected: Bool
+    let labelTint: Color
+    let iconTint: Color
+    @ViewBuilder let icon: () -> Icon
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(spacing: 2) {
+            icon()
+                .font(.system(size: 17))
+                .foregroundStyle(iconTint)
+                .frame(width: 22, height: 22)
+            // Capped, as UITabBar's are: the slots share the bar width. A long
+            // press shows the label large (the large content viewer).
+            Text(title)
+                .font(.caption2.weight(selected ? .semibold : .medium))
+                .foregroundStyle(labelTint)
+                .lineLimit(1)
+                .dynamicTypeSize(...DynamicTypeSize.xLarge)
+                .padding(.horizontal, 4)
+        }
+        .accessibilityShowsLargeContentViewer()
+        .frame(maxWidth: .infinity, minHeight: 48)
+        .background(selected ? HalColors.accentSoft : .clear, in: Capsule())
+        .overlay {
+            if selected && scheme == .light {
+                Capsule().strokeBorder(HalColors.accent.opacity(0.5), lineWidth: 1)
+            }
+        }
+        .contentShape(Capsule())
     }
 }
 
@@ -461,22 +648,41 @@ private struct FloatingTabBar: View {
     let onSelect: (String) -> Void
     /// A long press on any tab: Customize tabs.
     let onCustomize: () -> Void
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.halVariant) private var variant
 
     var body: some View {
+        let threadsAttention: TabAttention = {
+            guard selected != threadsTab, let project else { return .none }
+            let mine = threadRows(project, machine.threads)
+            if mine.contains(where: { $0.thread.needsInput }) { return .needsInput }
+            if mine.contains(where: { $0.thread.unseen }) { return .unseen }
+            return .none
+        }()
+        let isGlass = scheme == .dark && variant == .glass
         HStack(spacing: 2) {
             ForEach(tabs.bar, id: \.self) { tab in
-                // A tap picks it; a long press opens Customize and doesn't pick it.
-                slot(title: title(tab), selected: tab == selected) { icon(tab, selected: tab == selected) }
-                    .onTapGesture { onSelect(tab) }
-                    .onLongPressGesture(minimumDuration: 0.5, perform: onCustomize)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityAction { onSelect(tab) }
-                .accessibilityAddTraits(tab == selected ? .isSelected : [])
-                .accessibilityAction(named: PluginStrings.customizeTabs, onCustomize)
-                .accessibilityIdentifier("hub.tab")
+                let isSelected = tab == selected
+                let labelTint = slotLabelTint(selected: isSelected)
+                let iconTint = slotIconTint(selected: isSelected)
+                let attention: TabAttention = tab == threadsTab ? threadsAttention : .none
+                let news: String? =
+                    switch attention {
+                    case .needsInput: Strings.hubThreadsNeedsInput
+                    case .unseen: Strings.hubThreadsUnseen
+                    case .none: nil
+                    }
+                TabSlotButton(
+                    title: title(tab), selected: isSelected, labelTint: labelTint, iconTint: iconTint,
+                    accessibilityLabel: news, onSelect: { onSelect(tab) }, onCustomize: onCustomize
+                ) {
+                    tabIcon(tab, tint: iconTint, attention: attention)
+                }
             }
             if !tabs.overflow.isEmpty {
+                let moreSelected = tabs.overflow.contains(selected)
+                let moreLabelTint = slotLabelTint(selected: moreSelected)
+                let moreIconTint = slotIconTint(selected: moreSelected)
                 Menu {
                     ForEach(tabs.overflow, id: \.self) { tab in
                         Button {
@@ -485,7 +691,7 @@ private struct FloatingTabBar: View {
                             Label {
                                 Text(title(tab))
                             } icon: {
-                                icon(tab, selected: false)
+                                tabIcon(tab, tint: HalColors.textMuted, attention: .none)
                             }
                         }
                     }
@@ -494,7 +700,10 @@ private struct FloatingTabBar: View {
                         Label(PluginStrings.customizeTabs, systemImage: "slider.horizontal.3")
                     }
                 } label: {
-                    slot(title: Strings.tabMore, selected: tabs.overflow.contains(selected)) {
+                    FloatingTabSlotLabel(
+                        title: Strings.tabMore, selected: moreSelected,
+                        labelTint: moreLabelTint, iconTint: moreIconTint
+                    ) {
                         Image(systemName: "ellipsis")
                     }
                 }
@@ -502,39 +711,49 @@ private struct FloatingTabBar: View {
             }
         }
         .padding(4)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(Capsule().strokeBorder(HalColors.border))
+        .frame(maxWidth: 460)
+        .background {
+            if isGlass {
+                Capsule().fill(.ultraThinMaterial)
+                    .overlay(Capsule().fill(HalColors.menuBg.opacity(0.85)))
+            } else {
+                Capsule().fill(HalColors.menuBg)
+            }
+        }
+        .overlay(Capsule().strokeBorder(scheme == .light ? HalColors.border : HalColors.borderStrong))
         .shadow(color: .black.opacity(0.15), radius: 10, y: 4)
+        .padding(.horizontal, 16)
+    }
+
+    private func slotLabelTint(selected: Bool) -> Color {
+        guard selected else { return HalColors.textMuted }
+        return scheme == .light ? HalColors.text : HalColors.accent
+    }
+
+    private func slotIconTint(selected: Bool) -> Color {
+        guard selected else { return HalColors.textMuted }
+        return scheme == .light ? HalColors.accentHover : HalColors.accent
     }
 
     private func title(_ tab: String) -> String {
         tab == threadsTab ? Strings.tabThreads : panels.first { $0.show == tab }?.title ?? tab
     }
 
-    @ViewBuilder private func icon(_ tab: String, selected: Bool) -> some View {
-        if tab == threadsTab {
-            Image(systemName: "bubble.left.and.bubble.right")
-        } else {
-            PanelIcon(
-                machine: machine, panel: panels.first { $0.show == tab }, size: 19,
-                tint: selected ? HalColors.accent : HalColors.textMuted)
+    @ViewBuilder private func tabIcon(_ tab: String, tint: Color, attention: TabAttention) -> some View {
+        ZStack(alignment: .topTrailing) {
+            if tab == threadsTab {
+                Image(systemName: "bubble.left.and.bubble.right")
+            } else {
+                PanelIcon(machine: machine, panel: panels.first { $0.show == tab }, size: 19, tint: tint)
+            }
+            if attention != .none {
+                Circle()
+                    .fill(attention == .needsInput ? HalColors.warning : HalColors.success)
+                    .frame(width: 8, height: 8)
+                    .padding(1.5)
+                    .background(HalColors.menuBg, in: Circle())
+                    .offset(x: 5, y: -3)
+            }
         }
-    }
-
-    private func slot(title: String, selected: Bool, @ViewBuilder icon: () -> some View) -> some View {
-        VStack(spacing: 2) {
-            icon().font(.system(size: 17))
-            // Capped, as UITabBar's are: the slots are a fixed width. A long
-            // press shows the label large (the large content viewer).
-            Text(title)
-                .font(.caption2.weight(selected ? .semibold : .regular))
-                .lineLimit(1)
-                .dynamicTypeSize(...DynamicTypeSize.xLarge)
-        }
-        .accessibilityShowsLargeContentViewer()
-        .foregroundStyle(selected ? HalColors.accent : HalColors.textMuted)
-        .frame(width: 72, height: 48)
-        .background(selected ? HalColors.accentSoft : .clear, in: Capsule())
-        .contentShape(Capsule())
     }
 }

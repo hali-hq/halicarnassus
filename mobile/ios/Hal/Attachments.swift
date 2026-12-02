@@ -97,6 +97,7 @@ struct AttachmentRow: View {
                             if attachment.ref == nil { PulsingDot(size: 11, color: HalColors.textFaint).frame(width: 11, height: 11) }
                         }
                         Button {
+                            Haptics.click()
                             attachments.remove(attachment)
                         } label: {
                             Image(systemName: "xmark")
@@ -105,7 +106,10 @@ struct AttachmentRow: View {
                                 .frame(width: 24, height: 24)
                                 .background(HalColors.menuBg.opacity(0.9), in: Circle())
                                 .padding(4)
+                                .frame(width: 44, height: 44, alignment: .topTrailing)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
                         .accessibilityLabel(Strings.removePhoto)
                     }
                 }

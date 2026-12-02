@@ -71,6 +71,11 @@ final class ThreadModel: TranscriptActions {
         attachments = Attachments(machine: machine)
         if let saved = drafts.threadDraft(hostId: machine.hostId, threadId: thread) { draft = saved }
         attachments.onError = { [weak self] in self?.say($0) }
+        machine.registerDraftReceiver(for: thread) { [weak self] in
+            guard let self, !self.closed else { return false }
+            self.takeReturned()
+            return true
+        }
         takeReturned()
     }
 
@@ -221,6 +226,7 @@ final class ThreadModel: TranscriptActions {
         saving?.cancel()
         saveDraft()
         closed = true
+        machine.unregisterDraftReceiver(for: thread)
         fences.dispose()
         machine.closeThread(thread)
     }
@@ -310,19 +316,19 @@ private struct ThreadContent: View {
                             if let toast = model.toast { ToastView(toast: toast) { model.toast = nil } }
                             Composer(model: model, onAttach: { picking = true })
                         }
+                        .padding(.top, 8)
                         .background {
-                            // Lines peeking out under the composer fade out at the
-                            // screen's edge, or the keyboard's: the container's safe
-                            // area only, so with the keyboard up the opaque part stays
-                            // above it rather than going behind it.
+                            // Scrolled transcript lines fade cleanly above the composer, and solid
+                            // `canvasBottom` fills everything behind and below it to the physical
+                            // screen edge (or keyboard edge).
                             VStack(spacing: 0) {
-                                Spacer(minLength: 0)
                                 LinearGradient(
                                     colors: [HalColors.canvasBottom.opacity(0), HalColors.canvasBottom],
                                     startPoint: .top, endPoint: .bottom
                                 )
-                                .frame(height: 48)
-                                HalColors.canvasBottom.frame(height: 24)
+                                .frame(height: 28)
+                                HalColors.canvasBottom
+                                    .frame(maxHeight: .infinity)
                             }
                             .ignoresSafeArea(.container, edges: .bottom)
                             .allowsHitTesting(false)
@@ -333,16 +339,18 @@ private struct ThreadContent: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button(action: onBack) { Image(systemName: "chevron.backward") }
-                        .accessibilityLabel(Strings.backToProject)
-                        .accessibilityIdentifier("thread.back")
+                    Button(action: onBack) {
+                        Image(systemName: "chevron.backward")
+                            .foregroundStyle(HalColors.textMuted)
+                    }
+                    .accessibilityLabel(Strings.backToProject)
+                    .accessibilityIdentifier("thread.back")
                 }
                 ToolbarItem(placement: .principal) { TitleView(machine: machine, threadId: model.thread) }
                 if panels.available {
                     ToolbarItem(placement: .topBarTrailing) { PanelsButton(toggle: panels) }
                 }
             }
-            .toolbarBackground(HalColors.barBg, for: .navigationBar)
         }
         .environment(\.halMachine, machine)
         // An object, not a closure: it stays equal, so nothing reading it redraws for it.
@@ -431,7 +439,9 @@ private struct TranscriptList: View {
         if let error = transcript.error, transcript.boxes.isEmpty {
             EmptyState(title: Strings.threadCantOpen, message: error)
         } else if !transcript.loaded {
-            PulsingDot(size: 10, color: HalColors.textFaint).frame(width: 10, height: 10).frame(maxWidth: .infinity, maxHeight: .infinity)
+            PulsingDot(size: 10, color: HalColors.textFaint, label: Strings.loading)
+                .frame(width: 10, height: 10)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if transcript.boxes.isEmpty {
             EmptyState(title: Strings.threadEmpty)
         } else {
@@ -439,7 +449,8 @@ private struct TranscriptList: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         if transcript.earlier > 0 {
-                            PulsingDot(size: 8, color: HalColors.textFaint).frame(width: 8, height: 8)
+                            PulsingDot(size: 8, color: HalColors.textFaint, label: Strings.loading)
+                                .frame(width: 8, height: 8)
                                 .frame(maxWidth: .infinity)
                                 .padding(16)
                                 .id(earlierId)
@@ -549,7 +560,7 @@ private struct TranscriptList: View {
                             Image(systemName: "chevron.down")
                                 .font(.body.weight(.semibold))
                                 .foregroundStyle(HalColors.text)
-                                .frame(width: 40, height: 40)
+                                .frame(width: 44, height: 44)
                                 .background(HalColors.menuBg, in: Circle())
                                 .overlay(Circle().stroke(HalColors.borderStrong))
                                 .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
@@ -639,9 +650,8 @@ private struct PanelsButton: View {
                     if !toggle.open {
                         Circle()
                             .fill(HalColors.accent)
-                            .frame(width: 7, height: 7)
-                            .overlay(Circle().stroke(HalColors.appBg, lineWidth: 1.5))
-                            .offset(x: 4, y: -3)
+                            .frame(width: 6.5, height: 6.5)
+                            .offset(x: 2, y: -2)
                     }
                 }
         }
@@ -766,11 +776,18 @@ private struct Composer: View {
                                     model.unqueue(item.id)
                                 } : nil)
                     }
-                    // Sent but not yet with the Mac: say so while there's no connection.
+                    // Held locally or waiting for an acknowledgement after a drop.
                     ForEach(waiting) { item in
+                        let cancellable = machine.canCancel(item)
                         PendingRow(
-                            text: item.text.isEmpty ? "📷" : item.text, subtitle: Strings.waitingToSend, icon: "clock"
-                        ) { machine.cancel(item) }
+                            text: item.text.isEmpty ? "📷" : item.text,
+                            subtitle: cancellable ? Strings.waitingToSend : Strings.pendingSending,
+                            icon: cancellable ? "clock" : "arrow.up",
+                            onCancel: cancellable
+                                ? {
+                                    Haptics.click()
+                                    machine.cancel(item)
+                                } : nil)
                     }
                 }
                 .padding(.horizontal, 10)
@@ -805,7 +822,8 @@ private struct Composer: View {
                         Image(systemName: "photo.badge.plus")
                             .font(.system(size: 17))
                             .foregroundStyle(HalColors.textMuted)
-                            .frame(width: 40, height: 40)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .accessibilityLabel(Strings.attachPhotos)
                     .accessibilityIdentifier("composer.attach")
@@ -875,7 +893,7 @@ private struct Composer: View {
 
 /// A circle button in the composer's toolbar (Send, Stop, Start).
 struct RoundButton: View {
-    let icon: String
+    let icon: String?
     let iconSize: CGFloat
     let fill: Color
     let tint: Color
@@ -886,14 +904,18 @@ struct RoundButton: View {
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: iconSize, weight: .bold))
-                .foregroundStyle(tint)
-                .frame(width: 32, height: 32)
-                .background(fill, in: Circle())
-                .overlay { if let border { Circle().stroke(border) } }
-                .frame(width: 40, height: 40)
-                .contentShape(Circle())
+            ZStack {
+                Circle().fill(fill)
+                if let border { Circle().stroke(border) }
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: iconSize, weight: .bold))
+                        .foregroundStyle(tint)
+                }
+            }
+            .frame(width: 32, height: 32)
+            .frame(width: 44, height: 44)
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
@@ -922,8 +944,10 @@ private struct PendingRow: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(HalColors.textMuted)
-                        .frame(width: 32, height: 32)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
                 .accessibilityLabel(Strings.cancel)
                 .accessibilityIdentifier("outbox.cancel")
             }

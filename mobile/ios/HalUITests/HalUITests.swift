@@ -37,7 +37,23 @@ final class HalUITests: XCTestCase {
         XCTAssertFalse(pairButton.isEnabled, "Pair is enabled for a bad code")
         field.clearText()
         shot("pair")
-        pair(first, codesShot: "codes")
+        // Verify the Paste button actually fills `pair.link` from the pasteboard
+        // and enables Pair without a system "Allow Paste" prompt.
+        UIPasteboard.general.string = first
+        let paste = app.buttons["pair.paste"]
+        XCTAssertTrue(paste.waitForExistence(timeout: 5), "no Paste button")
+        paste.tap()
+        XCTAssertTrue(waitUntil { (field.value as? String) == first }, "Paste didn't fill pair.link")
+        XCTAssertTrue(pairButton.isEnabled, "Pair isn't enabled after pasting")
+        pairButton.tap()
+        let code = app.staticTexts["pair.code"]
+        XCTAssertTrue(code.waitForExistence(timeout: timeout), "no pairing code shown")
+        XCTAssertNotNil(
+            code.label.range(of: #"^\d( \d)*(, \d( \d)*)*$"#, options: .regularExpression),
+            "the code reads \(code.label)")
+        shot("codes")
+        app.buttons["pair.match"].tap()
+        XCTAssertTrue(app.buttons["drawer.switcher"].waitForExistence(timeout: timeout), "no drawer after pairing")
 
         // Paired: the drawer, with the Mac's projects.
         let status = app.buttons["drawer.switcher"]

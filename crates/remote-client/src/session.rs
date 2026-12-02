@@ -545,8 +545,9 @@ pub struct Session<E = ()> {
     /// What the client does beyond this.
     ext: E,
     dirty: Dirty,
-    /// The held ops last reported ([`Changes::held`]).
-    reported_held: Vec<HeldOp>,
+    /// The held ops last reported ([`Changes::held`]); `None` forces the next
+    /// take to emit a full snapshot (empty included), then resumes deltas.
+    reported_held: Option<Vec<HeldOp>>,
     /// A [`Effect::Wake`] is out that the app hasn't answered.
     woken: bool,
     effects: Vec<Effect>,
@@ -607,7 +608,7 @@ impl<E: Extension> Session<E> {
             withdrawn_notifications: Vec::new(),
             plugins: Arc::default(),
             dirty: Dirty { connection: true, ..Dirty::default() },
-            reported_held: Vec::new(),
+            reported_held: Some(Vec::new()),
             woken: false,
             effects: Vec::new(),
         }
@@ -1129,10 +1130,14 @@ impl<E: Extension> Session<E> {
             .into_iter()
             .partition(|held| now.saturating_sub(held.since_ms) >= HOLD_MS);
         self.resend = keep;
+        let expired = !old.is_empty();
         for held in old {
             // One that went out may have run: say so rather than "not sent".
             let error = if held.sent { Error::Unconfirmed } else { Error::Expired };
             let _ = held.responder.send(Err(error));
+        }
+        if expired {
+            self.wake();
         }
     }
 
@@ -1143,6 +1148,7 @@ impl<E: Extension> Session<E> {
         let at = self.resend.iter().position(|held| held.op == op && !held.sent);
         let held = at.map(|at| self.resend.remove(at)).ok_or(Error::AlreadySent)?;
         let _ = held.responder.send(Err(Error::Cancelled));
+        self.wake();
         Ok(())
     }
 
@@ -1529,6 +1535,7 @@ impl<E: Extension> Session<E> {
                     ReplyResult::Error(reason) => Err(Error::Host { reason }),
                 };
                 let _ = held.responder.send(result);
+                self.wake();
             }
             (Pending::Call(responder), result) => {
                 if let Some(responder) = responder {
@@ -1817,10 +1824,10 @@ impl<E: Extension> Session<E> {
             .map(|held| HeldOp { op: held.op.clone(), sent: held.sent })
             .collect();
         now.sort_by(|a, b| a.op.cmp(&b.op));
-        if now == self.reported_held {
+        if self.reported_held.as_deref() == Some(now.as_slice()) {
             return None;
         }
-        self.reported_held = now.clone();
+        self.reported_held = Some(now.clone());
         Some(now)
     }
 
@@ -1831,6 +1838,7 @@ impl<E: Extension> Session<E> {
     pub fn report_all(&mut self) {
         self.dirty.projects = true;
         self.dirty.threads.extend(self.threads.keys().cloned());
+        self.reported_held = None;
         for transcript in self.open.values_mut() {
             transcript.report_all();
         }

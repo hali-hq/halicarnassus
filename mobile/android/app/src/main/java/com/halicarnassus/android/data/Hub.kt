@@ -47,6 +47,13 @@ import kotlinx.coroutines.withContext
  */
 data class PendingSend(val op: String, val thread: String?, val project: String?, val text: String)
 
+/** Apply `Changes.held` (`null` = no change, empty = clear) to the map of op -> sent. */
+fun applyHeldOps(current: Map<String, Boolean>, held: List<com.halicarnassus.core.HeldOp>?): Map<String, Boolean> =
+    held?.associate { it.op to it.sent } ?: current
+
+/** Whether the core currently reports [op] as held locally and not yet sent. */
+fun isHeldUnsent(heldOps: Map<String, Boolean>, op: String): Boolean = heldOps[op] == false
+
 /**
  * A send's text, back as a draft. `warning`: it may have been sent anyway
  * (it went out, then its reply was lost), to show above the composer.

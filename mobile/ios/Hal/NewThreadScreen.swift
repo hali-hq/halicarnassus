@@ -279,7 +279,7 @@ private struct NewThreadContent: View {
                     if isGit { worktreeChip }
                     composer(isGit: isGit)
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 14)
                 .padding(.bottom, 10)
             }
             .background(HalCanvas())
@@ -287,9 +287,12 @@ private struct NewThreadContent: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button(action: onBack) { Image(systemName: "chevron.backward") }
-                        .accessibilityLabel(Strings.backToProject)
-                        .accessibilityIdentifier("newThread.back")
+                    Button(action: onBack) {
+                        Image(systemName: "chevron.backward")
+                            .foregroundStyle(HalColors.textMuted)
+                    }
+                    .accessibilityLabel(Strings.backToProject)
+                    .accessibilityIdentifier("newThread.back")
                 }
                 if !model.isEmpty {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -305,7 +308,6 @@ private struct NewThreadContent: View {
                     }
                 }
             }
-            .toolbarBackground(HalColors.barBg, for: .navigationBar)
         }
         .environment(\.halMachine, machine)
         .sheet(item: $model.sheet) { sheet in
@@ -360,7 +362,18 @@ private struct NewThreadContent: View {
                     .font(.footnote)
                     .foregroundStyle(HalColors.danger)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Button(Strings.retry, action: model.loadModels).foregroundStyle(HalColors.accent)
+                Button {
+                    Haptics.click()
+                    model.loadModels()
+                } label: {
+                    Text(Strings.retry)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(HalColors.accent)
+                        .padding(.horizontal, 4)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 4)
         }
@@ -435,7 +448,8 @@ private struct NewThreadContent: View {
                     Image(systemName: "photo.badge.plus")
                         .font(.system(size: 17))
                         .foregroundStyle(HalColors.textMuted)
-                        .frame(width: 40, height: 40)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel(Strings.attachPhotos)
                 .accessibilityIdentifier("newThread.attach")
@@ -455,7 +469,7 @@ private struct NewThreadContent: View {
                 }
                 .frame(maxWidth: .infinity)
                 RoundButton(
-                    icon: "arrow.up", iconSize: 15,
+                    icon: model.starting ? nil : "arrow.up", iconSize: 15,
                     fill: model.canStart || model.starting ? HalColors.accent : HalColors.surfaceHover,
                     tint: model.canStart ? HalColors.onAccent : HalColors.textFaint, border: nil, label: Strings.start,
                     id: "newThread.start"

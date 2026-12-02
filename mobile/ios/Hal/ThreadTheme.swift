@@ -47,7 +47,7 @@ struct ToolbarChip<Label: View>: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 3) { label() }
-                .frame(minHeight: 40)
+                .frame(minHeight: 44)
                 .padding(.leading, 6)
                 .padding(.trailing, 2)
                 .contentShape(Rectangle())
@@ -70,8 +70,9 @@ struct HalPrimaryButtonStyle: ButtonStyle {
         configuration.label
             .font(.body.weight(.semibold))
             .foregroundStyle(isEnabled ? HalColors.onAccent : HalColors.textFaint)
-            .frame(maxWidth: .infinity, minHeight: 48)
             .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 48)
             .background(isEnabled ? HalColors.accent : .clear, in: shape)
             .overlay(shape.strokeBorder(isEnabled ? .clear : HalColors.border, lineWidth: 1))
             .opacity(configuration.isPressed ? 0.8 : 1)
@@ -88,8 +89,9 @@ struct HalSecondaryButtonStyle: ButtonStyle {
         configuration.label
             .font(.body.weight(.medium))
             .foregroundStyle(tint)
-            .frame(maxWidth: .infinity, minHeight: 48)
             .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: 48)
             .background(configuration.isPressed ? HalColors.surfaceHover : HalColors.surface, in: shape)
             .overlay(shape.strokeBorder(HalColors.border, lineWidth: 1))
             .contentShape(shape)

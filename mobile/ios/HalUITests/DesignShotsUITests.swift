@@ -42,14 +42,19 @@ final class DesignShotsUITests: XCTestCase {
         field.tap()
         field.typeText("HAL-PAIR-3 nonsense")
         shot("pair-error")
-        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: 40))
+        clearField(field)
         app.buttons["pair.appearance"].tap()
         XCTAssertTrue(app.buttons["appearance.done"].waitForExistence(timeout: 5))
         shot("appearance-sheet")
         app.swipeUp()
         shot("appearance-sheet-icons")
         app.buttons["appearance.done"].tap()
-        field.tap()
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        // Dismissing the sheet may restore focus (and the keyboard) to `field`;
+        // tapping `field` again while it sits right above the keyboard on SE at
+        // AXXXL can hit a key on the keyboard's top row.
+        if app.keyboards.count == 0 { field.tap() }
+        clearField(field)
         field.typeText(link)
         shot("pair-ready")
         // Return pairs: at large sizes the button can sit under the keyboard.
@@ -108,6 +113,15 @@ final class DesignShotsUITests: XCTestCase {
         if addMac.waitForExistence(timeout: 3) {
             addMac.tap()
             if app.buttons["addMac.cancel"].waitForExistence(timeout: 5) { shot("add-mac") }
+        }
+    }
+
+    private func clearField(_ field: XCUIElement) {
+        for _ in 0..<4 {
+            let current = field.value as? String ?? ""
+            if current.isEmpty || current == field.placeholderValue { return }
+            if app.keyboards.count == 0 { field.tap() }
+            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: current.count + 4))
         }
     }
 
