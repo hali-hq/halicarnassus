@@ -14,7 +14,7 @@ final class PluginViewsUITests: XCTestCase {
 
     override func setUp() {
         continueAfterFailure = false
-        app = XCUIApplication()
+        app = XCUIApplication.underTest()
     }
 
     func testPluginViews() throws {

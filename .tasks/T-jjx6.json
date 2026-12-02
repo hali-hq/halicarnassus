@@ -7,6 +7,12 @@
       "thread": "iOS 5/5: settings, appearance, icon, notifications, QR (T-m88d)"
     },
     {
+      "at": 1796181405,
+      "by": "Paulius Imbrasas",
+      "text": "Seen during T-d253 (branch ios-smoke-speed, ThreadUITests in parallel runs on cloned devices): 2 failures at ThreadUITests.swift:61 \"nothing earlier was read\" in about 11 ThreadUITests runs. One of them came right after the app's main loop didn't go idle for ~2 min on opening the long transcript, so a busy app may make it likelier. Not fixed there.",
+      "thread": "iOS smoke test speedup (T-d253)"
+    },
+    {
       "at": 1796184638,
       "by": "Paulius Imbrasas",
       "text": "Raised to high (coordinator, 2026-12-01). With the parallel smoke test (T-d253) this fails a full run about 1 in 5. Every failure so far (3 in ~14 parallel Thread runs) followed a ~2 min stall where XCTest reports the app never going idle on opening the long transcript, even with 3 devices. Treat the stall as a likely app bug (main thread or layout kept busy: a layout loop in the LazyVStack, geometry/scroll-anchor feedback, repeated EarlierItems, an animation) before touching the test: profile it (Instruments' Time Profiler / SwiftUI template via xctrace on the Simulator, or sampling the app's main thread during the stall), fix the cause, then see whether the read-back jump remains.",

@@ -16,7 +16,7 @@ final class SettingsUITests: XCTestCase {
 
     override func setUp() {
         continueAfterFailure = false
-        app = XCUIApplication()
+        app = XCUIApplication.underTest()
     }
 
     func testSettingsAppearanceIconAndNotifications() throws {
@@ -199,8 +199,7 @@ final class SettingsUITests: XCTestCase {
     }
 
     private func send(_ text: String) {
-        let view = app.textViews["composer.text"]
-        let field = view.waitForExistence(timeout: 2) ? view : app.textFields["composer.text"]
+        let field = app.textFields["composer.text"]
         XCTAssertTrue(field.waitForExistence(timeout: 5), "no composer")
         field.tap()
         field.typeText(text)
@@ -250,7 +249,15 @@ final class SettingsUITests: XCTestCase {
             for: NSPredicate { _, _ in self.app.alerts.firstMatch.exists || self.springboard.alerts.firstMatch.exists },
             evaluatedWith: nil)
         guard XCTWaiter.wait(for: [found], timeout: 10) == .completed else {
-            return XCTFail("no alert to answer with \(buttons)")
+            // What was on screen instead, for the failure's triage.
+            let screen = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            screen.name = "no-alert"
+            screen.lifetime = .keepAlways
+            add(screen)
+            let notifications = app.switches["settings.notifications"]
+            return XCTFail(
+                "no alert to answer with \(buttons) (notifications switch: "
+                    + "\(notifications.exists ? String(describing: notifications.value ?? "nil") : "gone"))")
         }
         let alert = app.alerts.firstMatch.exists ? app.alerts.firstMatch : springboard.alerts.firstMatch
         shot("alert-\(buttons[0].lowercased())")

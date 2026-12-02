@@ -14,7 +14,7 @@ final class ThreadUITests: XCTestCase {
 
     override func setUp() {
         continueAfterFailure = false
-        app = XCUIApplication()
+        app = XCUIApplication.underTest()
     }
 
     func testConversation() throws {
@@ -113,6 +113,7 @@ final class ThreadUITests: XCTestCase {
 
         // A draft outlives the app.
         let field = composerField()
+        XCTAssertTrue(field.waitForExistence(timeout: 5), "no composer")
         field.tap()
         field.typeText("A draft to keep")
         back()
@@ -304,15 +305,10 @@ final class ThreadUITests: XCTestCase {
         XCTAssertTrue(waitUntil { !back.exists }, "Back didn't show the hub")
     }
 
-    private func composerField() -> XCUIElement {
-        let view = app.textViews["composer.text"]
-        return view.waitForExistence(timeout: 2) ? view : app.textFields["composer.text"]
-    }
+    // Both are SwiftUI TextFields (vertical ones), text fields to XCUITest.
+    private func composerField() -> XCUIElement { app.textFields["composer.text"] }
 
-    private func promptField() -> XCUIElement {
-        let view = app.textViews["newThread.prompt"]
-        return view.waitForExistence(timeout: 2) ? view : app.textFields["newThread.prompt"]
-    }
+    private func promptField() -> XCUIElement { app.textFields["newThread.prompt"] }
 
     private func send(_ text: String) {
         let field = composerField()

@@ -13,7 +13,7 @@ final class HalUITests: XCTestCase {
 
     override func setUp() {
         continueAfterFailure = false
-        app = XCUIApplication()
+        app = XCUIApplication.underTest()
     }
 
     /// Pairing (a bad code refused, the codes compared), the drawer, a

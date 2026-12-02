@@ -94,16 +94,20 @@ on a device; the Simulator has none, and the Scan button is hidden there.
   - `Notifications.swift`: thread notifications (finished, needs input,
     failed), their settings, de-duplication, and opening a tapped one's thread.
   - `Common.swift`, `ThreadTheme.swift`: shared pieces.
+  - `UITestMode.swift`: debug builds launched by the UI tests (`HAL_UI_TEST=1`):
+    test-only accessibility values, and the pulsing dots held still.
 - `HalTests/`: unit tests (the credential store, a disposed connection
   letting go of its core, tool groups, transcript patches, drafts, the
   composer's labels, pairing text, appearance and notification settings,
   notification text and de-duplication, the palettes and the icons).
-- `HalUITests/`: the UI tests `smoke-test.sh` runs. `DesignShotsUITests`
+- `HalUITests/`: the UI tests `smoke-test.sh` runs, each launching the app
+  through `UITestApp.swift` (in its UI-test mode). `DesignShotsUITests`
   isn't a test: it screenshots the screens a design pass looks at (pairing,
-  the codes, Appearance, the drawer, a hub, a thread with the keyboard and
+  the codes, Appearance, the drawer, a hub and a panel tab, a thread with the keyboard and
   its model sheet, Settings, Add Mac, the unreadable store), and is skipped
-  unless `HAL_DESIGN_SHOTS` names a folder. Its environment is the smoke
-  test's (`TEST_RUNNER_HAL_PAIR_LINK_5`), plus `HAL_DESIGN_ARGS` for launch
+  unless `HAL_DESIGN_SHOTS` names a folder; `smoke-test.sh --shots` runs it
+  in light and dark. Its environment is the smoke test's
+  (`TEST_RUNNER_HAL_PAIR_LINK_6`, else `_5`), plus `HAL_DESIGN_ARGS` for launch
   arguments: `-appearance.theme glass -appearance.fontScale xl` pick the
   theme and text size. `HAL_DESIGN_TAG` names the set. Set the Simulator's
   own text size with `simctl ui <device> content_size …`.
@@ -200,14 +204,37 @@ headless (no Simulator window): the steps below pair it with a test host.
 ## Smoke test
 
 ```sh
-mobile/ios/smoke-test.sh                  # PASS, or FAIL with the logs in /tmp/hal-ios-smoke
-mobile/ios/smoke-test.sh --shots <dir>    # also screenshots of each step, light and dark
+mobile/ios/smoke-test.sh                       # PASS, or FAIL with the logs in /tmp/hal-ios-smoke-<pid>
+mobile/ios/smoke-test.sh --only ThreadUITests  # some classes (comma-separated)
+mobile/ios/smoke-test.sh --shots <dir>         # also screenshots: each step in light, each screen in light and dark
+mobile/ios/smoke-test.sh --dark-full           # the full suite in dark too (appearance work)
 ```
 
+**Which to run:** while building, run the classes your change touches
+(`--only SettingsUITests,HalTests`), and the full smoke test once before
+reporting. A reviewer runs the classes a fix touched. The classes are
+`HalUITests` (pairing, several Macs, the drawer and hub), `PluginViewsUITests`,
+`ThreadUITests`, `SettingsUITests`, `HalTests` (unit tests) and
+`DesignShotsUITests` (screenshots, needs `--shots`).
+
+**How it's fast:** the full suite runs once, in light; dark gets a short
+pass that visits each main screen once (`DesignShotsUITests`, with
+`--shots`). The classes run in parallel, each against fake hosts of its own,
+on clones of one Simulator device (`HAL_IOS_WORKERS` at once, by default a
+quarter of the cores, 2 to 3: ThreadUITests alone takes as long as the
+rest on two, and more devices only load the machine), booted while the app
+builds. A template an older smoke test installed the app on is erased first:
+uninstalling it from a just-booted clone leaves iOS's notification
+permission behind, and SettingsUITests then gets no prompt. Only a
+template named `hal-…` is erased; the script refuses any other with the app
+on it. Most of the
+remaining time is XCTest's own per-step cost and the streamed replies the
+tests wait for.
+
 It builds the core, the fake host and the app, then uses a Simulator device
-of its own, `hal-ios-smoke` (made the first time on the newest iOS runtime;
-`HAL_IOS_DEVICE` names another, for runs side by side),
-booted headless. It starts two fake hosts on free ports ("Fake Mac" and
+of its own, cloned from `hal-ios-smoke` (made the first time on the newest
+iOS runtime; `HAL_IOS_DEVICE` names another template), booted headless. It
+starts two fake hosts on free ports ("Fake Mac" and
 "Studio Mac") and runs the unit tests (Bonjour discovery among them: it
 advertises a service through the Mac's mDNS) and the UI tests: a bad code is
 refused, pairing compares the codes, the drawer shows the Mac's projects, the
@@ -236,10 +263,16 @@ thread that finishes while the app is in the background, tapped to open it,
 and another found in Notification Center. The app is uninstalled before each
 run, so iOS asks for notifications again.
 It also checks the screen for a store that can't be read (`-hal-unreadable`,
-debug builds). It shuts the device down and stops the fake hosts when it's
+debug builds). It deletes its devices and stops the fake hosts when it's
 done.
 
-The device stays between runs, shut down. To remove it:
+`hal-ios-smoke` (or `HAL_IOS_DEVICE`) is a template that's never booted.
+Each run clones it once per worker (`hal-ios-smoke-run-<pid>-<n>`) and
+deletes the clones when it ends, also on failure or Ctrl-C, so runs from
+different worktrees don't collide. A run killed outright (SIGKILL) can't;
+the next run deletes its devices and stops its fake hosts and xcodebuilds
+(`/tmp/hal-ios-smoke-runs/<pid>/` lists what each run has going). Each class's log is `$OUT/<pass>-<class>.log`. To remove
+the template:
 
 ```sh
 xcrun simctl delete hal-ios-smoke

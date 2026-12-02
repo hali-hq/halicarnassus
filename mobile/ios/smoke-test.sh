@@ -1,36 +1,56 @@
 #!/usr/bin/env bash
-# An end-to-end smoke test of the iOS app on the Simulator, against two fake
-# hosts (mobile/core/fake-host): refuse a bad pairing code, pair with one
-# (comparing the codes) and see the drawer with its projects, pair the
-# second from the drawer and switch between them, open a project's hub and
-# unfold a subthread, slide a thread over it and drag it away, start again
-# (reconnecting with the tokens kept in the Keychain, the fold kept), and
-# unpair each Mac. Against a third, plugin views (PluginViewsUITests): a
-# project panel tab and Customize tabs, an interactive panel's input, list,
-# split, menu, refused capability and commands, a conversation's panels
-# pane, an app panel from the drawer and its chart full screen, and nested
-# slots. Against a fourth, the conversation (ThreadUITests): a long
-# transcript read further back, a message sent and streamed, Stop, the
-# model and context sheets, a thread's and a new thread's drafts kept
-# across a restart, tool groups, plugin-drawn code blocks, an approval and
-# questions answered, and a new thread started from its draft. Against a
-# fifth, Settings (SettingsUITests): the theme and text size from the
-# pairing screen, kept across a restart, Settings with its Mac,
-# notifications and Appearance, themes on the hub and a thread, an
-# alternate app icon, and a notification for a thread finishing while the
-# app is in the background, tapped to open it. The Swift side's unit tests
-# run too (HalTests).
+# An end-to-end smoke test of the iOS app on the Simulator, against fake
+# hosts (mobile/core/fake-host), each test class pairing with fake hosts of
+# its own, the classes running side by side on Simulator devices of their
+# own:
 #
-#   mobile/ios/smoke-test.sh                  # light appearance
-#   mobile/ios/smoke-test.sh --shots <dir>    # also light and dark screenshots of each step
+# - HalUITests, against two: refuse a bad pairing code, pair with one
+#   (comparing the codes) and see the drawer with its projects, pair the
+#   second from the drawer and switch between them, open a project's hub and
+#   unfold a subthread, slide a thread over it and drag it away, start again
+#   (reconnecting with the tokens kept in the Keychain, the fold kept), and
+#   unpair each Mac.
+# - PluginViewsUITests: a project panel tab and Customize tabs, an
+#   interactive panel's input, list, split, menu, refused capability and
+#   commands, a conversation's panels pane, an app panel from the drawer and
+#   its chart full screen, and nested slots.
+# - ThreadUITests: a long transcript read further back, a message sent and
+#   streamed, Stop, the model and context sheets, a thread's and a new
+#   thread's drafts kept across a restart, tool groups, plugin-drawn code
+#   blocks, an approval and questions answered, and a new thread started
+#   from its draft.
+# - SettingsUITests: the theme and text size from the pairing screen, kept
+#   across a restart, Settings with its Mac, notifications and Appearance,
+#   themes on the hub and a thread, an alternate app icon, and a
+#   notification for a thread finishing while the app is in the background,
+#   tapped to open it.
+# - HalTests: the Swift side's unit tests.
 #
-# It runs on a Simulator device of its own, `hal-ios-smoke` (or
-# $HAL_IOS_DEVICE, so parallel runs keep apart; made the first
-# time, on the newest iOS runtime installed), booted headless: no Simulator
-# window comes up. It shuts the device down if it booted it, and leaves no
-# fake host running. The xcodebuild log and result bundle of a failed run are
-# kept in $OUT (default /tmp/hal-ios-smoke; it must be under /tmp, since the
-# script empties it). `xcrun simctl delete hal-ios-smoke` removes the device.
+# The full suite runs once, in light. With --shots, every step's screenshot
+# is saved in light, and DesignShotsUITests visits each main screen once in
+# light and dark (`<dir>/screens`): the dark pass.
+#
+#   mobile/ios/smoke-test.sh                       # the full suite, in light
+#   mobile/ios/smoke-test.sh --only ThreadUITests  # some classes (comma-separated)
+#   mobile/ios/smoke-test.sh --shots <dir>         # screenshots too, light and dark
+#   mobile/ios/smoke-test.sh --dark-full           # the full suite in dark as well
+#
+# Devices: $HAL_IOS_DEVICE (default `hal-ios-smoke`) is a template, made
+# the first time on the newest iOS runtime and never booted (erased if an
+# older smoke test installed the app on it, and only if its name starts
+# with `hal-`). Each run clones it once per
+# worker (`<template>-run-<pid>-<n>`, so runs from different worktrees don't
+# collide) and boots the clones headless (no Simulator window) while the app
+# builds. $HAL_IOS_WORKERS sets how many (default: a quarter of the cores, 2
+# to 3, and no more than there are classes). The run deletes them when it
+# ends, also on failure or Ctrl-C, and stops its fake hosts. A run killed
+# outright (SIGKILL) can't: the next run deletes its devices and stops its
+# fake hosts and xcodebuilds (/tmp/hal-ios-smoke-runs/<pid> lists what each
+# run has going). Each class's xcodebuild log and result bundle go in $OUT
+# (default /tmp/hal-ios-smoke-<pid>, printed at the start; it must be a
+# folder of its own under /tmp, since the script empties it), kept when the
+# run fails, or always with KEEP_LOGS=1. --shots must be outside it.
+# `xcrun simctl delete hal-ios-smoke` removes the template.
 #
 # Needs: Xcode with an iOS Simulator runtime, xcodegen, rustup's
 # aarch64-apple-ios and aarch64-apple-ios-sim targets (see README.md).
@@ -39,44 +59,219 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 CORE=$HERE/../core
-OUT=${OUT:-/tmp/hal-ios-smoke}
-# HAL_IOS_DEVICE: another scratch device, for runs side by side. Never a
-# device you use: the tests reset the app's pairings and its appearance.
+# Each run's own, so runs side by side don't empty each other's.
+OUT=${OUT:-/tmp/hal-ios-smoke-$$}
+# HAL_IOS_DEVICE: another template, for a runtime or device type of its own.
+# Never a device you use: runs clone it, and the tests reset the app.
 DEVICE_NAME=${HAL_IOS_DEVICE:-hal-ios-smoke}
 DERIVED=$HERE/build/DerivedData
+# The full suite's classes, longest first (DesignShotsUITests is the
+# screenshot pass, run with --shots).
+ALL_CLASSES="ThreadUITests SettingsUITests PluginViewsUITests HalUITests HalTests"
+
+usage() {
+  echo "usage: $0 [--only <Class>[,<Class>…]] [--shots <dir>] [--dark-full]" >&2
+  echo "  classes: $ALL_CLASSES DesignShotsUITests" >&2
+  exit 2
+}
+
 SHOTS=""
-case "${1:-}" in
-  "") ;;
-  --shots)
-    [ -n "${2:-}" ] || { echo "usage: $0 [--shots <dir>]" >&2; exit 2; }
-    SHOTS=$(mkdir -p "$2" && cd "$2" && pwd)
-    ;;
-  *) echo "usage: $0 [--shots <dir>]" >&2; exit 2 ;;
-esac
-# It's emptied: only ever a folder of its own under /tmp.
+ONLY=""
+DARK_FULL=false
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --shots)
+      [ -n "${2:-}" ] || usage
+      SHOTS=$(mkdir -p "$2" && cd "$2" && pwd)
+      shift 2
+      ;;
+    --only)
+      [ -n "${2:-}" ] || usage
+      ONLY=$(echo "$2" | tr ',' ' ')
+      shift 2
+      ;;
+    --dark-full) DARK_FULL=true; shift ;;
+    *) usage ;;
+  esac
+done
+for class in $ONLY; do
+  case " $ALL_CLASSES DesignShotsUITests " in
+    *" $class "*) ;;
+    *) echo "no test class $class" >&2; usage ;;
+  esac
+done
+
+# Whether a class runs: every one of the full suite's, unless --only names some.
+runs() {
+  if [ -z "$ONLY" ]; then
+    case " $ALL_CLASSES " in *" $1 "*) return 0 ;; esac
+    return 1
+  fi
+  case " $ONLY " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
+# The passes: the full suite (or --only's classes) in light, again in dark
+# with --dark-full; with --shots, the design shots in both.
+light="" dark=""
+for class in $ALL_CLASSES; do
+  runs "$class" || continue
+  light="$light $class"
+  if $DARK_FULL && [ "$class" != HalTests ]; then dark="$dark $class"; fi
+done
+if [ -n "$SHOTS" ] && { [ -z "$ONLY" ] || runs DesignShotsUITests; }; then
+  light="$light DesignShotsUITests"
+  dark="$dark DesignShotsUITests"
+elif runs DesignShotsUITests; then
+  echo "DesignShotsUITests saves screenshots: give it --shots <dir>" >&2
+  exit 2
+fi
+
+count() { set -- $1; echo $#; }
+# Workers: a quarter of the cores, 2 to 3, and no more than a pass has
+# classes. Each is a booted Simulator (hundreds of processes, about 1.5 GB).
+# Three is as fast as more: ThreadUITests alone takes as long as the rest on
+# two devices, and a fourth only loads the machine (the app then stalls
+# for minutes at a time and tests time out).
+if [ -n "${HAL_IOS_WORKERS:-}" ]; then
+  case "$HAL_IOS_WORKERS" in
+    *[!0-9]* | 0*) echo "HAL_IOS_WORKERS must be a positive number, not $HAL_IOS_WORKERS" >&2; exit 2 ;;
+  esac
+  workers=$HAL_IOS_WORKERS
+else
+  workers=$(( $(sysctl -n hw.ncpu) / 4 ))
+  [ "$workers" -lt 2 ] && workers=2
+  [ "$workers" -gt 3 ] && workers=3
+fi
+most=$(count "$light")
+[ "$(count "$dark")" -gt "$most" ] && most=$(count "$dark")
+[ "$workers" -gt "$most" ] && workers=$most
+[ "$workers" -ge 1 ] || workers=1
+
+# It's emptied: only ever a folder of its own under /tmp, not the runs'
+# state (below).
+STATE_DIR=/tmp/hal-ios-smoke-runs
 case "$OUT" in
-  /tmp/?*|/private/tmp/?*) ;;
+  /tmp/[!/]*|/private/tmp/[!/]*) ;;
   *) echo "OUT must be a folder under /tmp, not $OUT" >&2; exit 2 ;;
 esac
 case "$OUT" in
-  *..*) echo "OUT must not contain ..: $OUT" >&2; exit 2 ;;
+  *..* | */ | */./* | */. | */hal-ios-smoke-runs | */hal-ios-smoke-runs/*)
+    echo "OUT must be a plain folder of its own under /tmp, not $OUT" >&2; exit 2 ;;
 esac
+# The screenshots outlive the run: not in the folder it empties.
+if [ -n "$SHOTS" ]; then
+  case "$(python3 -c 'import os, sys; s, o = map(os.path.realpath, sys.argv[1:]); print("in" if s == o or s.startswith(o + "/") else "out")' "$SHOTS" "$OUT")" in
+    in) echo "--shots must be outside OUT ($OUT): it gets emptied" >&2; exit 2 ;;
+  esac
+fi
 rm -rf "$OUT"
 mkdir -p "$OUT"
+echo "== logs: $OUT"
 
+RUN_NAME="$DEVICE_NAME-run-$$"
+# What this run has going, for the next run to clean up if this one is
+# killed outright (SIGKILL): a folder per run, holding `devices` (the name
+# prefix of its devices) and an empty file per process still running,
+# `<kind>.<pid>` (kind: lane, build, xcodebuild, host), removed once it ends.
+STATE=$STATE_DIR/$$
+mkdir -p "$STATE_DIR"
+# Runs killed before they could clean up, from any worktree: their devices
+# deleted, their processes stopped (only if a pid is still that kind of
+# process, not one that took over the number since). Two runs may sweep the
+# same folder at once: whatever's gone is done.
+python3 - "$STATE_DIR" <<'PY'
+import json, os, shutil, subprocess, sys
+folder = sys.argv[1]
+# What each kind of process is (a build step: build-core.sh, sh -c, xcodebuild
+# or simctl's bootstatus).
+COMM = {"lane": {"bash"}, "build": {"bash", "sh", "xcodebuild", "xcrun", "simctl"},
+        "xcodebuild": {"xcodebuild"}, "host": {"fake-host"}}
+try:
+    names = os.listdir(folder)
+except OSError:
+    names = []
+for name in names:
+    try:
+        os.kill(int(name), 0)
+        continue  # still running (or not ours to judge)
+    except ProcessLookupError:
+        pass
+    except (ValueError, PermissionError):
+        continue
+    path = os.path.join(folder, name)
+    try:
+        entries = os.listdir(path)
+    except OSError:
+        continue
+    # Processes first, so nothing starts another test on a device going away.
+    for entry in sorted(entries, key=lambda e: e != "devices" and not e.startswith("lane.")):
+        kind, _, pid = entry.partition(".")
+        if kind in COMM and pid.isdigit():
+            comm = subprocess.run(["ps", "-p", pid, "-o", "comm="], capture_output=True, text=True).stdout.strip()
+            if os.path.basename(comm) in COMM[kind]:
+                print(f"stopping a killed run's {kind} {pid} ({os.path.basename(comm)})")
+                subprocess.run(["kill", pid], capture_output=True)
+    try:
+        prefix = open(os.path.join(path, "devices")).read().strip()
+    except OSError:
+        prefix = ""
+    if prefix:
+        try:
+            out = subprocess.run(["xcrun", "simctl", "list", "devices", "-j"], capture_output=True, text=True).stdout
+            listed = [d for ds in json.loads(out)["devices"].values() for d in ds]
+        except (ValueError, KeyError):
+            listed = []
+        for d in listed:
+            if d.get("name", "").startswith(prefix):
+                print(f"deleting a killed run's device {d['name']}")
+                subprocess.run(["xcrun", "simctl", "shutdown", d["udid"]], capture_output=True)
+                subprocess.run(["xcrun", "simctl", "delete", d["udid"]], capture_output=True)
+    shutil.rmtree(path, ignore_errors=True)
+PY
+mkdir -p "$STATE"
+echo "$RUN_NAME-" > "$STATE/devices"
+# Note a running process ($2) of kind $1; `ended` forgets it.
+started() { : > "$STATE/$1.$2"; }
+ended() { rm -f "$STATE/$1.$2"; }
+devices=()
 host_pids=""
-booted_here=false
-udid=""
+lane_pids=""
 cleanup() {
+  local status=$?
+  trap - EXIT INT TERM
+  local entry udid
+  # Only what's still running: a pid whose process ended may belong to
+  # another process by now.
+  for entry in "$STATE"/lane.* "$STATE"/build.* "$STATE"/xcodebuild.*; do
+    [ -e "$entry" ] && kill "${entry##*.}" 2>/dev/null || true
+  done
   stop_hosts
-  if [ -n "$udid" ]; then
-    xcrun simctl ui "$udid" appearance light >/dev/null 2>&1 || true
-    if $booted_here; then
+  # By name, so a clone made as the signal came is caught too, and all at
+  # once: a killed run may get only a few seconds for this.
+  for udid in $(run_devices "$RUN_NAME-"); do
+    (
       xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true
-    fi
-  fi
+      xcrun simctl delete "$udid" >/dev/null 2>&1 || true
+    ) &
+  done
+  wait
+  rm -rf "$STATE"
+  exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# The devices whose names start with $1.
+run_devices() {
+  xcrun simctl list devices -j 2>/dev/null | python3 -c '
+import json, sys
+for devices in json.load(sys.stdin)["devices"].values():
+    for d in devices:
+        if d["name"].startswith(sys.argv[1]): print(d["udid"])
+' "$1" || true
+}
 
 fail() {
   echo "FAIL: $*  (logs: $OUT)" >&2
@@ -88,6 +283,7 @@ stop_hosts() {
   for pid in $host_pids; do
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
+    ended host "$pid"
   done
   host_pids=""
 }
@@ -107,6 +303,7 @@ start_host() {
   "$fake_host" --port "$port" --lan "127.0.0.1:$port" --name "$name" "$@" > "$log" 2>&1 &
   local pid=$!
   host_pids="$host_pids $pid"
+  started host "$pid"
   link=""
   for _ in $(seq 1 50); do
     link=$(sed -n 's/^pairing link: //p' "$log")
@@ -117,28 +314,25 @@ start_host() {
   fail "the fake host $name didn't start"
 }
 
-echo "== building the core, the fake host and the app"
-# The Debug app's core, as the Xcode build that follows picks.
-"$HERE/build-core.sh" --debug
-(cd "$CORE" && cargo build -q -p fake-host)
-target_dir=$(cd "$CORE" && cargo metadata --format-version 1 --no-deps \
-  | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
-fake_host=$target_dir/debug/fake-host
-[ -x "$fake_host" ] || fail "no fake host at $fake_host"
-(cd "$HERE" && xcodegen generate --quiet)
-xcodebuild -project "$HERE/Hal.xcodeproj" -scheme Hal -derivedDataPath "$DERIVED" \
-  -destination 'generic/platform=iOS Simulator' build-for-testing > "$OUT/build.log" 2>&1 \
-  || { tail -30 "$OUT/build.log" >&2; fail "the build failed"; }
+# Whether the app reached the fake host logging to $OUT/$1.log.
+reached() {
+  grep -q 'conn [0-9]*: open' "$OUT/$1.log" || fail "the app never reached $2"
+}
 
-echo "== the Simulator device"
-udid=$(xcrun simctl list devices -j | python3 -c '
+device_field() {
+  xcrun simctl list devices -j | python3 -c '
 import json, sys
-for runtime, devices in json.load(sys.stdin)["devices"].items():
+key, value, field = sys.argv[1:4]
+for devices in json.load(sys.stdin)["devices"].values():
     for d in devices:
-        if d["name"] == sys.argv[1] and d["isAvailable"]:
-            print(d["udid"]); sys.exit()
-' "$DEVICE_NAME")
-if [ -z "$udid" ]; then
+        if d[key] == value and d["isAvailable"]:
+            print(d[field]); sys.exit()
+' "$@"
+}
+
+echo "== the Simulator devices ($workers)"
+template=$(device_field name "$DEVICE_NAME" udid)
+if [ -z "$template" ]; then
   runtime=$(xcrun simctl list runtimes -j | python3 -c '
 import json, re, sys
 ios = [r for r in json.load(sys.stdin)["runtimes"]
@@ -148,81 +342,220 @@ print(ios[-1]["identifier"] if ios else "")
 ')
   [ -n "$runtime" ] || fail "no iOS Simulator runtime is installed"
   for type in iPhone-17-Pro iPhone-18-Pro iPhone-16-Pro; do
-    udid=$(xcrun simctl create "$DEVICE_NAME" "com.apple.CoreSimulator.SimDeviceType.$type" "$runtime" 2>/dev/null) && break
+    template=$(xcrun simctl create "$DEVICE_NAME" "com.apple.CoreSimulator.SimDeviceType.$type" "$runtime" 2>/dev/null) && break
   done
-  [ -n "$udid" ] || fail "couldn't create the $DEVICE_NAME device on $runtime"
-  echo "created $DEVICE_NAME ($udid)"
+  [ -n "$template" ] || fail "couldn't create the $DEVICE_NAME device on $runtime"
+  echo "created the template $DEVICE_NAME ($template)"
 fi
-state=$(xcrun simctl list devices -j | python3 -c '
-import json, sys
-for devices in json.load(sys.stdin)["devices"].values():
-    for d in devices:
-        if d["udid"] == sys.argv[1]: print(d["state"])
-' "$udid")
-if [ "$state" != "Booted" ]; then
+# Only a shut-down device can be cloned. A booted one is another run's
+# (an older smoke test tested on it): leave it be.
+state=$(device_field udid "$template" state)
+[ "$state" = Shutdown ] \
+  || fail "$DEVICE_NAME is $state: is another run on it? (HAL_IOS_DEVICE picks another)"
+# Clones must start without the app: uninstalling it from a clone that has
+# just booted doesn't reset what iOS allowed it (notifications), so
+# SettingsUITests would get no prompt. An older smoke test installed it on
+# the template: erase that.
+data=$(device_field udid "$template" dataPath)
+if [ -n "$data" ] && [ -n "$(find "$data/Containers/Bundle/Application" -maxdepth 2 -name Hal.app 2>/dev/null)" ]; then
+  # Never a device someone uses: only the smoke test's own are erased.
+  case "$DEVICE_NAME" in
+    hal-*) ;;
+    *) fail "$DEVICE_NAME has the app on it, so its clones would keep its permissions; erase it yourself (xcrun simctl erase $template), or use a template named hal-…" ;;
+  esac
+  echo "erasing $DEVICE_NAME: it has the app on it"
+  xcrun simctl erase "$template" || fail "couldn't erase $DEVICE_NAME"
+fi
+boot_pids=""
+for n in $(seq 1 "$workers"); do
+  udid=$(xcrun simctl clone "$template" "$RUN_NAME-$n") || fail "couldn't clone $DEVICE_NAME"
+  devices+=("$udid")
   # Headless: `simctl boot` starts the device without the Simulator app.
-  xcrun simctl boot "$udid"
-  booted_here=true
-fi
-xcrun simctl bootstatus "$udid" > /dev/null
+  # They boot while the app builds.
+  xcrun simctl boot "$udid" > "$OUT/boot-$n.log" 2>&1 &
+  boot_pids="$boot_pids $!"
+done
 
-# Run the tests against two fresh fake hosts, in the appearance $1.
-run_tests() {
-  local appearance=$1 first second third fourth fifth
-  xcrun simctl ui "$udid" appearance "$appearance"
-  # A fresh install: iOS asks for notifications again, and the icon is the
-  # original (the tests reset the rest).
-  xcrun simctl uninstall "$udid" com.halicarnassus.ios >/dev/null 2>&1 || true
-  start_host fake-host "Fake Mac"
-  first=$link
-  # Enough projects for the drawer to scroll.
-  start_host fake-host-2 "Studio Mac" --extra-projects 14
-  second=$link
-  # Plugin views, paired on their own (a pairing code is used once).
-  start_host fake-host-3 "Plugin Mac"
-  third=$link
-  # The conversation's own, its replies streaming slowly enough to stop one.
-  start_host fake-host-4 "Thread Mac" --chunk-ms 800
-  fourth=$link
-  # Settings and notifications: a reply that ends while the app's away.
-  start_host fake-host-5 "Settings Mac" --chunk-ms 300
-  fifth=$link
-  echo "== two Macs, plugin views, the conversation and Settings ($appearance)"
-  local only=(-only-testing:HalUITests)
-  [ "$appearance" = light ] && only+=(-only-testing:HalTests)
-  local result="$OUT/tests-$appearance.xcresult"
-  if ! TEST_RUNNER_HAL_PAIR_LINK="$first" TEST_RUNNER_HAL_PAIR_LINK_2="$second" \
-    TEST_RUNNER_HAL_PAIR_LINK_3="$third" TEST_RUNNER_HAL_PAIR_LINK_4="$fourth" \
-    TEST_RUNNER_HAL_PAIR_LINK_5="$fifth" \
-    TEST_RUNNER_HAL_SHOT_DIR="$SHOTS" TEST_RUNNER_HAL_SHOT_TAG="$appearance" \
-    xcodebuild -project "$HERE/Hal.xcodeproj" -scheme Hal -derivedDataPath "$DERIVED" \
-      -destination "id=$udid" -resultBundlePath "$result" "${only[@]}" \
-      test-without-building > "$OUT/test-$appearance.log" 2>&1; then
-    grep -E 'error:|failed|Failing' "$OUT/test-$appearance.log" | head -20 >&2 || true
-    fail "the tests failed ($appearance)"
+# Run "$@" in the background and wait for it: a signal is handled at once
+# (bash holds traps until a foreground command returns, and the devices are
+# already booting), and cleanup stops it.
+step() {
+  "$@" &
+  local pid=$! status=0
+  started build "$pid"
+  wait "$pid" || status=$?
+  ended build "$pid"
+  return $status
+}
+
+echo "== building the core, the fake host and the app"
+# The Debug app's core, as the Xcode build that follows picks.
+step "$HERE/build-core.sh" --debug || fail "the core didn't build"
+step sh -c 'cd "$1" && cargo build -q -p fake-host' sh "$CORE" || fail "the fake host didn't build"
+target_dir=$(cd "$CORE" && cargo metadata --format-version 1 --no-deps \
+  | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
+fake_host=$target_dir/debug/fake-host
+[ -x "$fake_host" ] || fail "no fake host at $fake_host"
+step sh -c 'cd "$1" && xcodegen generate --quiet' sh "$HERE" || fail "xcodegen failed"
+step xcodebuild -project "$HERE/Hal.xcodeproj" -scheme Hal -derivedDataPath "$DERIVED" \
+  -destination 'generic/platform=iOS Simulator' build-for-testing > "$OUT/build.log" 2>&1 \
+  || { tail -30 "$OUT/build.log" >&2; fail "the build failed"; }
+
+# Each device booted, within a few minutes.
+n=0
+for pid in $boot_pids; do
+  n=$((n + 1))
+  wait "$pid" || { cat "$OUT/boot-$n.log" >&2; fail "$RUN_NAME-$n didn't boot"; }
+  xcrun simctl bootstatus "${devices[$((n - 1))]}" -b > "$OUT/bootstatus-$n.log" 2>&1 &
+  pid=$!
+  started build "$pid"
+  for _ in $(seq 1 300); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+    fail "$RUN_NAME-$n didn't finish booting in 5 minutes"
   fi
-  # Each bundle's result: "Test Suite 'HalTests.xctest' passed …" and its count.
-  grep -A1 -E "Test Suite '.*\.xctest' (passed|failed)" "$OUT/test-$appearance.log" | grep -v '^--$' || true
-  grep -q 'conn [0-9]*: open' "$OUT/fake-host.log" || fail "the app never reached the first fake host"
-  grep -q 'conn [0-9]*: open' "$OUT/fake-host-2.log" || fail "the app never reached the second fake host"
-  grep -q 'conn [0-9]*: open' "$OUT/fake-host-3.log" || fail "the app never reached the third fake host"
-  grep -q 'conn [0-9]*: open' "$OUT/fake-host-4.log" || fail "the app never reached the fourth fake host"
-  grep -q 'conn [0-9]*: open' "$OUT/fake-host-5.log" || fail "the app never reached the fifth fake host"
-  # Read further back once, not all the way to the start in a chain.
-  local earlier
-  earlier=$(grep -c 'EarlierItems' "$OUT/fake-host-4.log" || true)
-  [ "$earlier" -ge 1 ] && [ "$earlier" -le 2 ] || fail "read further back $earlier times (expected 1 or 2)"
+  wait "$pid" || { cat "$OUT/bootstatus-$n.log" >&2; fail "$RUN_NAME-$n didn't boot"; }
+  ended build "$pid"
+done
+
+# About how long a class takes, in seconds, to share them out evenly.
+weight() {
+  case "$1" in
+    ThreadUITests) echo 150 ;;
+    SettingsUITests) echo 100 ;;
+    PluginViewsUITests | HalUITests) echo 60 ;;
+    DesignShotsUITests) echo 40 ;;
+    *) echo 5 ;;
+  esac
+}
+
+# Run class $3 on device $2 in pass $1, logging to $OUT/$1-$3.log and
+# noting how long xcodebuild took in $OUT/$1-$3.time.
+run_class() {
+  local pass=$1 udid=$2 class=$3 started=$SECONDS only
+  if [ "$class" = HalTests ]; then only=HalTests; else only="HalUITests/$class"; fi
+  local status=0
+  xcodebuild -project "$HERE/Hal.xcodeproj" -scheme Hal -derivedDataPath "$DERIVED" \
+    -destination "id=$udid" -resultBundlePath "$OUT/$pass-$class.xcresult" \
+    -only-testing:"$only" test-without-building > "$OUT/$pass-$class.log" 2>&1 &
+  local pid=$!
+  started xcodebuild "$pid"
+  wait "$pid" || status=$?
+  ended xcodebuild "$pid"
+  echo $((SECONDS - started)) > "$OUT/$pass-$class.time"
+  return $status
+}
+
+# One pass: the classes in $2 in the appearance $1, against fresh fake
+# hosts, shared out over the devices.
+run_pass() {
+  local pass=$1 classes=$2 started=$SECONDS udid class n
+  for udid in "${devices[@]}"; do
+    xcrun simctl ui "$udid" appearance "$pass"
+    # A fresh install: iOS asks for notifications again, and the icon is the
+    # original (the tests reset the rest).
+    xcrun simctl uninstall "$udid" com.halicarnassus.ios >/dev/null 2>&1 || true
+  done
+  # Pairing codes are used once: each class pairs with fake hosts of its own.
+  local first="" second="" third="" fourth="" fifth="" sixth=""
+  case " $classes " in *" HalUITests "*)
+    start_host fake-host "Fake Mac"; first=$link
+    # Enough projects for the drawer to scroll.
+    start_host fake-host-2 "Studio Mac" --extra-projects 14; second=$link ;;
+  esac
+  case " $classes " in *" PluginViewsUITests "*)
+    start_host fake-host-3 "Plugin Mac"; third=$link ;;
+  esac
+  case " $classes " in *" ThreadUITests "*)
+    # Its replies stream slowly enough to stop one.
+    start_host fake-host-4 "Thread Mac" --chunk-ms 800; fourth=$link ;;
+  esac
+  case " $classes " in *" SettingsUITests "*)
+    # A reply that ends while the app's away.
+    start_host fake-host-5 "Settings Mac" --chunk-ms 300; fifth=$link ;;
+  esac
+  case " $classes " in *" DesignShotsUITests "*)
+    start_host fake-host-6 "Design Mac"; sixth=$link ;;
+  esac
+  export TEST_RUNNER_HAL_PAIR_LINK="$first" TEST_RUNNER_HAL_PAIR_LINK_2="$second" \
+    TEST_RUNNER_HAL_PAIR_LINK_3="$third" TEST_RUNNER_HAL_PAIR_LINK_4="$fourth" \
+    TEST_RUNNER_HAL_PAIR_LINK_5="$fifth" TEST_RUNNER_HAL_PAIR_LINK_6="$sixth" \
+    TEST_RUNNER_HAL_SHOT_DIR="$SHOTS" TEST_RUNNER_HAL_SHOT_TAG="$pass" \
+    TEST_RUNNER_HAL_DESIGN_SHOTS="${SHOTS:+$SHOTS/screens}" TEST_RUNNER_HAL_DESIGN_TAG="$pass"
+  [ -n "$SHOTS" ] && mkdir -p "$SHOTS/screens"
+
+  # Longest first, each to the device with the least to do so far.
+  local lanes=() loads=() best
+  for n in "${!devices[@]}"; do lanes[$n]=""; loads[$n]=0; done
+  for class in $classes; do
+    best=0
+    for n in "${!devices[@]}"; do
+      [ "${loads[$n]}" -lt "${loads[$best]}" ] && best=$n
+    done
+    lanes[$best]="${lanes[$best]} $class"
+    loads[$best]=$(( loads[best] + $(weight "$class") ))
+  done
+  echo "== $pass:$(for n in "${!devices[@]}"; do [ -n "${lanes[$n]}" ] && printf ' [%s ]' "${lanes[$n]}"; done)"
+  lane_pids=""
+  for n in "${!devices[@]}"; do
+    [ -n "${lanes[$n]}" ] || continue
+    (
+      for class in ${lanes[$n]}; do
+        # Not after the run itself was killed outright.
+        kill -0 $$ 2>/dev/null || exit 1
+        run_class "$pass" "${devices[$n]}" "$class" || exit 1
+      done
+    ) &
+    lane_pids="$lane_pids $!"
+    started lane "$!"
+  done
+  local failed=false pid
+  for pid in $lane_pids; do
+    wait "$pid" || failed=true
+    ended lane "$pid"
+  done
+  lane_pids=""
+  if $failed; then
+    for class in $classes; do
+      grep -E 'error: -\[|\]. failed \(' "$OUT/$pass-$class.log" 2>/dev/null | head -10 >&2 || true
+    done
+    fail "the tests failed ($pass)"
+  fi
+
+  # Each class: the time its tests took and xcodebuild's in all; then the pass.
+  for class in $classes; do
+    python3 - "$OUT/$pass-$class.log" "$class" "$(cat "$OUT/$pass-$class.time")" <<'PY'
+import re, sys
+log, name, wall = sys.argv[1:4]
+tests = took = 0
+for line in open(log, errors="replace"):
+    m = re.search(r"Test Case '-\[\S+ \S+\]' (passed|failed|skipped) \(([0-9.]+) seconds\)", line)
+    if m:
+        tests += 1
+        took += float(m.group(2))
+print(f"   {name}: {tests} tests in {took:.1f}s ({wall}s with xcodebuild)")
+PY
+  done
+  echo "   $pass pass: $((SECONDS - started))s"
+
+  [ -n "$first" ] && reached fake-host "the first fake host"
+  [ -n "$second" ] && reached fake-host-2 "the second fake host"
+  [ -n "$third" ] && reached fake-host-3 "the plugin views' fake host"
+  [ -n "$fifth" ] && reached fake-host-5 "the Settings fake host"
+  [ -n "$sixth" ] && reached fake-host-6 "the design shots' fake host"
+  if [ -n "$fourth" ]; then
+    reached fake-host-4 "the conversation's fake host"
+    # Read further back once, not all the way to the start in a chain.
+    local earlier
+    earlier=$(grep -c 'EarlierItems' "$OUT/fake-host-4.log" || true)
+    [ "$earlier" -ge 1 ] && [ "$earlier" -le 2 ] || fail "read further back $earlier times (expected 1 or 2)"
+  fi
   stop_hosts
 }
 
-if [ -n "$SHOTS" ]; then
-  # Unset, the tests save nothing.
-  run_tests light
-  run_tests dark
-  echo "screenshots: $SHOTS"
-else
-  run_tests light
-fi
+[ -z "${light// /}" ] || run_pass light "$light"
+[ -z "${dark// /}" ] || run_pass dark "$dark"
+[ -z "$SHOTS" ] || echo "screenshots: $SHOTS"
 
-rm -rf "$OUT"
+[ -n "${KEEP_LOGS:-}" ] || rm -rf "$OUT"
 echo PASS

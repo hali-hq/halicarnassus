@@ -824,6 +824,8 @@ struct PulsingDot: UIViewRepresentable {
             isAccessibilityElement = false
             isUserInteractionEnabled = false
             layer.addSublayer(dot)
+            // Held still under the UI tests: nothing they check, and endless.
+            if UITestMode.active { return }
             let pulse = CABasicAnimation(keyPath: "opacity")
             pulse.fromValue = 1
             pulse.toValue = 0.35

@@ -155,9 +155,10 @@ private struct FontSizePicker: View {
             .background(HalColors.surfaceOpaque, in: RoundedRectangle(cornerRadius: HalRadii.card))
             .overlay(RoundedRectangle(cornerRadius: HalRadii.card).strokeBorder(HalColors.border))
             .accessibilityElement(children: .combine)
-            // The text size this screen is drawn at, for the tests: a preset
-            // must reach sheets, and step the phone's size only once.
-            .accessibilityValue(String(describing: typeSize))
+            // The text size this screen is drawn at, for the tests (not
+            // VoiceOver): a preset must reach sheets, and step the phone's
+            // size only once.
+            .uiTestValue(String(describing: typeSize))
             .accessibilityIdentifier("appearance.preview")
         }
     }
