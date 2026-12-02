@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796247090,
+  "description": "When a pane has more tabs than fit, the strip clips at its end and the current tab can be the clipped one, so you can't see or click which tab you're on. It was already the case; remote tabs (min width 96 px since T-mxmq, for the computer chip) make it likelier. Found in T-mxmq's code review (/tmp/t-mxmq-review-5.md). Scroll the strip to keep the current tab visible when it changes (keyboard or click), and make the overflow reachable (scroll, or a menu of hidden tabs). Plugin: layouts (tiling tab strip).",
+  "id": "T-f6zw",
+  "labels": [
+    "layout"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "todo",
+  "title": "Pane tab strip: keep the current tab in view when tabs overflow",
+  "updated": 1796247090
+}
