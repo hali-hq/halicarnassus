@@ -1355,6 +1355,8 @@ interface types {
         project-name: string,
         /// The start of its first message.
         preview: string,
+        /// Who started it, if a thread or plugin did (see `thread-summary.parent`).
+        parent: option<thread-parent>,
         /// Unix seconds.
         updated-at: u64,
         archived-at: u64,

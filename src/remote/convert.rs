@@ -1517,6 +1517,7 @@ mod tests {
             title: Some("Fix the build".into()),
             project: PathBuf::from("/code/halicarnassus"),
             preview: "cargo fails on".into(),
+            parent: None,
             updated_at: 1,
             archived_at: 2,
         };

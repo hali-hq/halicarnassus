@@ -23,6 +23,7 @@ mod groups;
 mod hal_call;
 mod images;
 mod remote;
+mod subthreads;
 mod time;
 
 const ID: &str = "hal.conversation";
@@ -96,6 +97,8 @@ struct Conversation {
     /// First item id before `load_earlier` was clicked on a remote thread, so
     /// the scroll anchor stays on that item once earlier items are prepended.
     earlier_anchor: HashMap<String, remote::EarlierAnchor>,
+    /// Subthreads drawer section state (filter, archived toggle, keyboard nav).
+    subthreads: subthreads::State,
 }
 persist!(Conversation { drafts, counter, drawers, mentions_rev, worktree_default });
 
@@ -169,12 +172,17 @@ impl Plugin for Conversation {
             .panel("transcript", "Transcript")
             .panel("thread", "Conversation")
             .panel(drawer::SESSION, "Session")
+            .panel(subthreads::SECTION, "Subthreads")
+            .panel(subthreads::SUMMARY, "Subthreads: summary")
             .viewer(Ref::THREAD, "thread")
             .command("interrupt", "Interrupt the agent", Some("escape"))
             .command("fork", "Fork thread", None)
             .command("fork-last-turn", "Fork thread from its last finished turn", None)
             .command("drawer", "Open or close the thread's drawer", Some("cmd-alt-b"));
-        QUESTION_KEYS
+        let built = QUESTION_KEYS
+            .iter()
+            .fold(built, |m, (name, title, defaults)| m.key(name, title, defaults));
+        subthreads::KEYS
             .iter()
             .fold(built, |m, (name, title, defaults)| m.key(name, title, defaults))
             // Answers permission prompts and questions. Built-ins have it
@@ -203,16 +211,41 @@ impl Plugin for Conversation {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         let thread = view_thread(view);
-        self.subscribe(thread.as_deref());
-        subscribe_view(view, thread.as_deref());
         // The drawer's Session section. Before the bookkeeping below: it
         // isn't a conversation, so it mustn't take a question's keys when
         // it has the keyboard.
         if view.surface == drawer::SESSION {
+            self.subscribe(thread.as_deref());
+            subscribe_view(view, thread.as_deref());
             return thread
                 .as_deref()
                 .and_then(host::thread)
                 .map_or_else(div, |info| drawer::session(&info));
+        }
+        if view.surface == subthreads::SUMMARY {
+            let el = match thread.as_deref() {
+                Some(t) => self.subthreads.render_summary(view, t),
+                None => {
+                    subscribe_view(view, None);
+                    div()
+                }
+            };
+            self.subscribe(thread.as_deref());
+            return el;
+        }
+        if view.surface == subthreads::SECTION {
+            if self.subthreads.note_view(view.id) {
+                self.sync_keyboard();
+            }
+            let el = match thread.as_deref() {
+                Some(t) => self.subthreads.render_section(view, t),
+                None => {
+                    subscribe_view(view, None);
+                    div()
+                }
+            };
+            self.subscribe(thread.as_deref());
+            return el;
         }
         self.load_keys();
         if let Some(thread) = &thread
@@ -229,11 +262,16 @@ impl Plugin for Conversation {
                 // pane can be dragged by it).
                 let titled = prop(view, "untitled").is_none();
                 let docked = thread.as_deref().and_then(|t| self.docked.get(&dock_key(view, t)));
-                self.header(thread.as_deref(), view.width, line, titled, docked.copied())
+                let el =
+                    self.header(view, thread.as_deref(), view.width, line, titled, docked.copied());
+                self.subscribe(thread.as_deref());
+                el
             }
             // A whole conversation (what `thread:` references show): the
             // transcript, with the composer under it.
             "thread" => {
+                self.subscribe(thread.as_deref());
+                subscribe_view(view, thread.as_deref());
                 let composer_props =
                     thread.as_deref().map_or_else(|| "{}".to_owned(), |t| props(&[("thread", t)]));
                 let composer =
@@ -327,10 +365,14 @@ impl Plugin for Conversation {
                     _ => conversation,
                 }
             }
-            _ => match thread {
-                Some(thread) => self.transcript(&thread),
-                None => empty_state(None, self.worktree_new()),
-            },
+            _ => {
+                self.subscribe(thread.as_deref());
+                subscribe_view(view, thread.as_deref());
+                match thread {
+                    Some(thread) => self.transcript(&thread),
+                    None => empty_state(None, self.worktree_new()),
+                }
+            }
         }
     }
 
@@ -464,9 +506,19 @@ impl Plugin for Conversation {
             UiEvent::Timer(t) => {
                 if let Some(input) = t.strip_prefix("focus:") {
                     host::focus_input(input);
+                } else if self.subthreads.on_timer(&t) {
+                    host::request_render();
                 }
             }
-            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.question_key(view, &key),
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => {
+                if let Some(v) = view
+                    && let Some(thread) = view_thread(v)
+                    && self.subthreads.handle_key(v, &thread, &key)
+                {
+                    return;
+                }
+                self.question_key(view, &key);
+            }
             // An "Other…" answer: Esc hands the keyboard back to the card.
             UiEvent::InputKey((input, key)) => {
                 let Some((slot, _)) = parse_other_input(&input.id) else { return };
@@ -501,6 +553,7 @@ impl Plugin for Conversation {
                 let views = host::views();
                 let on_screen: BTreeSet<u64> = views.iter().map(|v| v.id).collect();
                 self.views.retain(|id, _| on_screen.contains(id));
+                self.subthreads.on_views_changed(&on_screen);
                 self.note_views(&views);
                 self.sync_keyboard();
             }
@@ -521,9 +574,13 @@ impl Plugin for Conversation {
                 }
                 self.sync_keyboard();
             }
+            HostEvent::ThreadCreated(_) => {
+                self.subthreads.on_thread_list_changed();
+            }
             HostEvent::ThreadDeleted(thread) => {
                 self.drafts.retain(|slot, _| slot_thread(slot) != Some(thread.as_str()));
                 self.earlier_anchor.remove(&thread);
+                self.subthreads.on_thread_deleted(&thread);
             }
             HostEvent::ThreadItemsChanged((thread, _)) => {
                 self.restore_earlier_anchor(&thread);
@@ -536,6 +593,7 @@ impl Plugin for Conversation {
             }
             HostEvent::KeybindingsChanged => {
                 self.keys = None;
+                self.subthreads.on_keybindings_changed();
                 self.load_keys();
                 self.sync_keyboard();
                 // The cards show their keys.
@@ -642,18 +700,22 @@ impl Conversation {
             .cloned()
             .chain(shown.map(str::to_owned))
             .collect();
-        // And threads with a question half answered, to hear when it's
-        // settled elsewhere or the thread is deleted (and drop the draft).
-        let with_drafts: BTreeSet<String> = shows
+        // Threads with half-answered questions plus each mounted header,
+        // summary, or Subthreads drawer view's own family (self + parent +
+        // descendants/siblings). Thread-list changes (create, archive, delete)
+        // arrive with `thread = None`, which `Interest::threads` still covers,
+        // so unrelated working threads never wake this plugin.
+        let thread_scope: BTreeSet<String> = shows
             .iter()
             .cloned()
             .chain(self.drafts.keys().filter_map(|slot| slot_thread(slot)).map(str::to_owned))
+            .chain(self.subthreads.tracked_threads().cloned())
             .collect();
         let has_remote = shows.iter().any(|t| hal_sdk::is_remote(t));
         let mut list = vec![
-            // Their title, status and place (header, place line, the Session
-            // section), whether they run (tool calls' spinners), questions.
-            Interest::threads(Topic::Threads, with_drafts),
+            // Their title, status, place and family (header, subthreads pill &
+            // drawer, place line, Session section), plus questions.
+            Interest::threads(Topic::Threads, thread_scope),
             // Their transcripts.
             Interest::threads(Topic::ThreadItems, shows),
             // Which view has the keyboard (questions), and the drawer's section.
@@ -675,6 +737,24 @@ impl Conversation {
         }
         interests::subscribe(&list);
     }
+}
+
+/// What a header view draws from: its own thread, its parent (if live), and
+/// (when narrow) its live subthreads, without watching `Topic::ThreadItems` or
+/// unrelated threads.
+fn subscribe_header_view(view: &ViewInfo, thread: Option<&str>, ids: &BTreeSet<String>) {
+    let is_remote = thread.is_some_and(hal_sdk::is_remote);
+    let mut list = vec![
+        Interest::threads(Topic::Threads, ids.iter()),
+        Interest::all(Topic::Views),
+        Interest::all(Topic::Keybindings),
+        Interest::all(Topic::Plugins),
+        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+    ];
+    if is_remote {
+        list.push(Interest::all(Topic::Settings));
+    }
+    interests::subscribe_view(view.id, &list);
 }
 
 /// What one view draws from: its own thread, not every one on screen, so
@@ -1009,6 +1089,9 @@ impl Conversation {
 
     fn action(&mut self, action: &str) {
         let (name, arg) = action.split_once(':').unwrap_or((action, ""));
+        if self.subthreads.handle_action(name, arg) {
+            return;
+        }
         match name {
             // The greeting's project name: the composer's menu picks another.
             "project-menu" => {
@@ -1293,7 +1376,19 @@ impl Conversation {
     /// question, and take the question keys only then: elsewhere the arrows
     /// scroll the transcript as usual.
     fn sync_keyboard(&mut self) {
-        let keyboard = host::focused_view()
+        let focused = host::focused_view();
+        if focused.is_some_and(|v| self.subthreads.has_view(v)) {
+            if self.keyboard.take().is_some() {
+                host::request_render();
+            }
+            let want = self.subthreads.bound_keys();
+            if want != self.view_keys {
+                host::set_view_keys(&want);
+                self.view_keys = want;
+            }
+            return;
+        }
+        let keyboard = focused
             .and_then(|view| self.views.get(&view))
             .filter(|thread| {
                 hal_sdk::remote::supports(thread, "answer") && pending_question(thread).is_some()
@@ -3003,7 +3098,8 @@ impl Conversation {
     /// `docked`: whether the conversation under it docks the drawer, if it
     /// has drawn.
     fn header(
-        &self,
+        &mut self,
+        view: &ViewInfo,
         thread: Option<&str>,
         width: f32,
         line: f32,
@@ -3016,10 +3112,15 @@ impl Conversation {
         let remote_unknown =
             remote_server.as_ref().is_some_and(|s| hal_sdk::remote::is_unknown(&s.id));
         let Some(info) = thread.and_then(host::thread) else {
+            let empty = BTreeSet::new();
+            subscribe_header_view(view, thread, &empty);
+            self.subthreads.record_view_threads(view.id, empty);
             return row.when_some(remote_server.as_ref(), |d, srv| {
                 d.child(remote::header_badge(srv, remote_unknown, true))
             });
         };
+        let mut header_threads = BTreeSet::new();
+        header_threads.insert(info.id.clone());
         let title = info.title.clone().unwrap_or_else(|| "New thread".into());
         let running = info.status == ThreadStatus::Running;
         let session = action("drawer-open", format!("{}|{}", info.id, drawer::session_panel()));
@@ -3042,6 +3143,19 @@ impl Conversation {
         } else {
             count_background_tasks(&host::thread_tasks(&info.id))
         };
+        let (parent_btn, live_parent) = self.subthreads.parent_button(&info);
+        if let Some(pid) = live_parent {
+            header_threads.insert(pid);
+        }
+        let narrow_sub = if !tiny && !summaries {
+            let (chip, family_ids) = subthreads::State::narrow_chip(&info.id);
+            header_threads.extend(family_ids);
+            chip
+        } else {
+            None
+        };
+        subscribe_header_view(view, thread, &header_threads);
+        self.subthreads.record_view_threads(view.id, header_threads);
         let left = div()
             .flex_1()
             .min_w_0()
@@ -3076,6 +3190,7 @@ impl Conversation {
                         .child(icon("bell-off").size(12.).text_color("text-faint")),
                 )
             })
+            .when_some(parent_btn, |d, btn| d.child(btn))
             // Narrow header (drawer summaries hidden): quiet background chips.
             .when(bg_agents > 0, |d| d.child(background_agent_chip(bg_agents)))
             .when(bg_commands > 0, |d| d.child(background_command_chip(bg_commands)));
@@ -3086,12 +3201,18 @@ impl Conversation {
             return row
                 .when_some(floating, |d, floating| d.child(div().relative().child(floating)));
         }
-        // The drawer: its button and the sections' summaries.
+        // The drawer: its button and the sections' summaries. When the header
+        // is too narrow for all drawer summaries, keep the compact subthreads
+        // pill in the same spot so subthreads stay visible in split panes.
         let controls = div()
             // Status badges before this can appear or disappear mid-click.
             .id("header-controls")
             .relative()
             .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(6.)
+            .when_some(narrow_sub, |d, chip| d.child(chip))
             .child(drawer::header_controls(&info.id, drawer_open.is_some(), line, summaries))
             .when_some(floating, |d, floating| d.child(floating));
         row.child(controls)

@@ -184,7 +184,70 @@ async fn open(dir: &Path) -> Result<(Database, Index, bool)> {
         conn.execute("DELETE FROM settings WHERE key='import_backup_pending'", ()).await?;
     }
     let index = index_text(&conn).await?;
-    Ok((db, serde_json::from_str(&index)?, fresh))
+    let mut index: Index = serde_json::from_str(&index)?;
+    if let Err(err) = backfill_archived_parents(&mut conn, &mut index).await {
+        log!("[store] backfilling archived parents: {err:#}");
+    }
+    Ok((db, index, fresh))
+}
+
+const ARCHIVED_PARENTS_BACKFILLED: &str = "archived_parents_backfilled";
+
+/// Fill `parent` on archived entries saved before [`ArchivedEntry::parent`] was
+/// recorded, once per database (persisting the filled index and recording a
+/// settings marker so later startups skip the scan).
+async fn backfill_archived_parents(c: &mut Connection, index: &mut Index) -> Result<()> {
+    let already_done = c
+        .query("SELECT 1 FROM settings WHERE key=?", [ARCHIVED_PARENTS_BACKFILLED])
+        .await?
+        .next()
+        .await?
+        .is_some();
+    if already_done {
+        return Ok(());
+    }
+    let mut changed = false;
+    if index.archived.iter().any(|a| a.parent.is_none()) {
+        let mut parents = std::collections::HashMap::<String, crate::thread::ThreadParent>::new();
+        let mut rows = c
+            .query(
+                "SELECT t.id, json_extract(t.metadata, '$.parent')
+                 FROM threads t
+                 WHERE t.id IN (
+                   SELECT json_extract(a.value, '$.id')
+                   FROM settings s, json_each(s.value, '$.archived') a
+                   WHERE s.key = 'index'
+                 )
+                 AND json_extract(t.metadata, '$.parent') IS NOT NULL",
+                (),
+            )
+            .await?;
+        while let Some(row) = rows.next().await? {
+            let id: String = row.get(0)?;
+            let raw: String = row.get(1)?;
+            if let Ok(parent) = serde_json::from_str(&raw) {
+                parents.insert(id, parent);
+            }
+        }
+        drop(rows);
+        for entry in &mut index.archived {
+            if entry.parent.is_none()
+                && let Some(parent) = parents.get(&entry.id)
+            {
+                entry.parent = Some(parent.clone());
+                changed = true;
+            }
+        }
+    }
+    let tx = c.transaction().await?;
+    if changed {
+        let encoded = serde_json::to_string(index)?;
+        tx.execute("INSERT OR REPLACE INTO settings VALUES ('index', ?)", [encoded]).await?;
+    }
+    tx.execute("INSERT OR REPLACE INTO settings VALUES (?, '1')", [ARCHIVED_PARENTS_BACKFILLED])
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn index_text(c: &Connection) -> Result<String> {
@@ -1694,6 +1757,68 @@ mod tests {
             assert!(!commit_inner(&db, &[&w_heal], &[], None).await.unwrap());
 
             drop(db);
+            fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
+    #[test]
+    fn open_backfills_archived_parents_from_thread_metadata() {
+        block_on(async {
+            let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            let (db, _, _) = open(&dir).await.unwrap();
+
+            let child = json!({
+                "id": "child-1",
+                "title": "Worker",
+                "cwd": "/p",
+                "provider": "hal.claude",
+                "mode": "Auto",
+                "parent": {"thread": "parent-1"},
+                "total_cost": 0.0,
+                "created_at": 1000,
+                "updated_at": 1005,
+                "items": []
+            });
+            let w = ThreadWrite::new("child-1".into(), serde_json::to_vec(&child).unwrap());
+            // Legacy archived entry without `parent` field in index JSON.
+            let idx = json!({
+                "projects": [{"path": "/p", "threads": ["parent-1"]}],
+                "active_thread": "parent-1",
+                "archived": [{
+                    "id": "child-1",
+                    "title": "Worker",
+                    "project": "/p",
+                    "preview": "",
+                    "updated_at": 1005,
+                    "archived_at": 1010
+                }]
+            });
+            let idx_bytes = serde_json::to_vec(&idx).unwrap();
+            commit_inner(&db, &[&w], &[], Some(&idx_bytes)).await.unwrap();
+            // Simulate a database saved before the backfill marker existed.
+            let c = db.connect().unwrap();
+            c.execute("DELETE FROM settings WHERE key=?", [ARCHIVED_PARENTS_BACKFILLED])
+                .await
+                .unwrap();
+            drop(c);
+            drop(db);
+
+            let (db2, loaded, _) = open(&dir).await.unwrap();
+            assert_eq!(loaded.archived.len(), 1);
+            assert_eq!(
+                loaded.archived[0].parent,
+                Some(crate::thread::ThreadParent::Thread("parent-1".into()))
+            );
+            drop(db2);
+
+            // A subsequent open skips the backfill (marker recorded) and still
+            // sees the persisted parent on the archived entry.
+            let (db3, loaded_again, _) = open(&dir).await.unwrap();
+            assert_eq!(
+                loaded_again.archived[0].parent,
+                Some(crate::thread::ThreadParent::Thread("parent-1".into()))
+            );
+            drop(db3);
             fs::remove_dir_all(dir).unwrap();
         });
     }

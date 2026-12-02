@@ -31,16 +31,27 @@ const CARD_RADIUS: f32 = 8.;
 /// The conversation's own section: the thread's session.
 pub const SESSION: &str = "session";
 
-/// Add the Session section, after the other plugins' sections.
+/// Add the conversation's own drawer sections: Subthreads (with its header
+/// summary pill) and Session (last).
 pub fn extend() {
-    host::extend(&[Extension {
-        point: POINT.into(),
-        panel: SESSION.into(),
-        title: "Session".into(),
-        icon: "info".into(),
-        summary: String::new(),
-        order: 100,
-    }]);
+    host::extend(&[
+        Extension {
+            point: POINT.into(),
+            panel: crate::subthreads::SECTION.into(),
+            title: "Subthreads".into(),
+            icon: "fork".into(),
+            summary: crate::subthreads::SUMMARY.into(),
+            order: 3,
+        },
+        Extension {
+            point: POINT.into(),
+            panel: SESSION.into(),
+            title: "Session".into(),
+            icon: "info".into(),
+            summary: String::new(),
+            order: 100,
+        },
+    ]);
 }
 
 /// The Session section, qualified (what a drawer's `picked` names).

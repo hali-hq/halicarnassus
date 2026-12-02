@@ -690,6 +690,7 @@ impl Host for HostState {
                 project: a.project.display().to_string(),
                 project_name: app_state::display_project_name(&a.project).to_string(),
                 preview: a.preview.clone(),
+                parent: a.parent.as_ref().map(to_wit_parent),
                 updated_at: a.updated_at,
                 archived_at: a.archived_at,
             })

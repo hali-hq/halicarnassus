@@ -2125,6 +2125,7 @@ fn archived_entry(
         title: t.title.as_ref().map(ToString::to_string),
         project: project.unwrap_or_else(|| t.cwd.clone()),
         preview: preview.chars().take(PREVIEW_CHARS).collect(),
+        parent: t.parent.clone(),
         updated_at: t.updated_at,
         archived_at: store::now_unix(),
     }

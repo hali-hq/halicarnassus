@@ -64,6 +64,9 @@ pub struct ArchivedEntry {
     /// The start of its first message, for search.
     #[serde(default)]
     pub preview: String,
+    /// Who started it, so archived subthreads stay linked to their parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ThreadParent>,
     /// Unix seconds.
     pub updated_at: u64,
     pub archived_at: u64,
