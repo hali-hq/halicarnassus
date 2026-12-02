@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796216373,
+      "by": "Paulius Imbrasas",
+      "text": "Added --hold-thread <id> and HTTP POST /release[/<thread>] with Condvar-backed StreamControl to mobile/core/fake-host/src/main.rs (with 4 unit tests), passed --hold-thread t-backoff for fake-host-4 in mobile/ios/smoke-test.sh, and had mobile/ios/HalUITests/ThreadUITests.swift release t-backoff after shot('thread-streaming') so neither the streaming check nor Stop can race the reply ending. Passed cargo test -p fake-host (14/14), 5/5 HalTests,ThreadUITests runs, and 1/1 full smoke run.",
+      "thread": "iOS test flakes (T-76qr, T-5p40)"
+    }
+  ],
   "created": 1796201652,
   "description": "`ThreadUITests.swift:81` 'no Stop while it runs' failed once in ~26 full smoke runs during T-jjx6 (2026-12-02): the fake host's ~11 s reply ended before the test tapped back, after one XCTest query took 4 s under load. The margin is about 4 s. Give the test a reply that can't end before it's checked (a longer or held stream from the fake host for that step), rather than a tighter race.",
   "id": "T-5p40",
@@ -9,7 +16,7 @@
   ],
   "priority": 3,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "iOS tests: ThreadUITests 'no Stop while it runs' has a ~4 s margin",
-  "updated": 1796201652
+  "updated": 1796216373
 }

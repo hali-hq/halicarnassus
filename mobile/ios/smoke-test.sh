@@ -492,8 +492,9 @@ run_pass() {
     start_host fake-host-3 "Plugin Mac"; third=$link ;;
   esac
   case " $classes " in *" ThreadUITests "*)
-    # Its replies stream slowly enough to stop one.
-    start_host fake-host-4 "Thread Mac" --chunk-ms 800; fourth=$link ;;
+    # Replies stream slowly, and t-backoff's hold before their final chunk
+    # until the test releases or stops them.
+    start_host fake-host-4 "Thread Mac" --chunk-ms 800 --hold-thread t-backoff; fourth=$link ;;
   esac
   case " $classes " in *" SettingsUITests "*)
     # A reply that ends while the app's away.

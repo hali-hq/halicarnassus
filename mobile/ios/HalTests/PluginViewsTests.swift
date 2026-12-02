@@ -296,17 +296,25 @@ final class PluginViewsTests: XCTestCase {
         window.windowLevel = .alert + 1
         window.rootViewController = UIHostingController(rootView: TreeHolderView(holder: holder, machine: machine))
         window.makeKeyAndVisible()
-        defer { window.isHidden = true }
-        settle()
+        defer {
+            window.rootViewController?.dismiss(animated: false)
+            window.isHidden = true
+        }
+        XCTAssertTrue(waitUntil { window.textFields.first != nil }, "no text field")
         let field = try XCTUnwrap(window.textFields.first, "no text field")
         field.becomeFirstResponder()
+        XCTAssertTrue(waitUntil { field.isFirstResponder }, "text field didn't focus")
         field.insertText("abc")
-        settle()
-        XCTAssertEqual(field.text, "abc")
+        XCTAssertTrue(waitUntil { field.text == "abc" }, "text field didn't take typed text")
         // The menu opens on the input's row: the row's subtree keeps its
-        // identity, so the field (its text, not yet sent) stays.
+        // identity, so the field (its text, not yet sent) stays. Open it
+        // immediately rather than sleeping 300 ms: PluginTextInput debounces
+        // sends at 300 ms, and with no host echoing the text back, a new rev
+        // after a send would be adopted as a plugin reset.
         holder.tree = RTree(rowTree(rev: 2, menu: true), previous: holder.tree)
-        settle()
+        XCTAssertTrue(
+            waitUntil { window.rootViewController?.presentedViewController != nil },
+            "the menu didn't open")
         let after = try XCTUnwrap(window.textFields.first, "the text field went")
         XCTAssertTrue(after === field, "the field was made again")
         XCTAssertEqual(after.text, "abc")
@@ -329,9 +337,13 @@ final class PluginViewsTests: XCTestCase {
         XCTAssertNil(linkPanelProject(app, here: "/repo/other", projects: projects))
     }
 
-    /// Lets SwiftUI lay out and run its appear and change handlers.
-    private func settle() {
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+    /// Pumps the main run loop until `condition` holds or `timeout` elapses.
+    private func waitUntil(timeout: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        return condition()
     }
 }
 

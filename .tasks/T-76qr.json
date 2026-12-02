@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796216373,
+      "by": "Paulius Imbrasas",
+      "text": "Replaced fixed 0.3 s settle() in mobile/ios/HalTests/PluginViewsTests.swift (which also raced PluginTextInput's 300 ms debounce and caused adopt(rev: 2) to reset the unsent input to '') with a bounded waitUntil helper waiting on the text field, first responder, typed text, and presented menu; verified no other HalTests use settle(). Passed 5/5 HalTests,ThreadUITests runs and 1/1 full smoke run.",
+      "thread": "iOS test flakes (T-76qr, T-5p40)"
+    }
+  ],
   "created": 1796201652,
   "description": "`PluginViewsTests.testAMenuOpeningOnARowKeepsItsInputsText` failed 2 times in ~26 full smoke runs during T-jjx6 (2026-12-02): `settle()` runs the run loop for a fixed 0.3 s, and under load the field's unsent 'abc' then reads ''. Wait for the condition (the field's text) with a bounded timeout instead of a fixed settle.",
   "id": "T-76qr",
@@ -9,7 +16,7 @@
   ],
   "priority": 3,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "iOS tests: PluginViewsTests menu-on-row test settles on a fixed 0.3 s",
-  "updated": 1796201652
+  "updated": 1796216373
 }

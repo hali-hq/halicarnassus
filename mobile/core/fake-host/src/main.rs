@@ -2,7 +2,7 @@
 //! without a real host: made-up projects and threads, replies that stream in
 //! word by word, permission prompts and questions to answer, images both ways.
 //!
-//! `cargo run -p fake-host -- [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60] [--late-catalog <secs>] [--extra-projects <n>]`
+//! `cargo run -p fake-host -- [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60] [--hold-thread <id>] [--late-catalog <secs>] [--extra-projects <n>]`
 //! prints the pairing text to paste into the app (and an `adb shell input text`
 //! command that types it), and pairs without asking ("Allow" after 2 s).
 //! State lives in memory (`--devices <file>` keeps paired devices): restart
@@ -26,6 +26,9 @@
 //! that many seconds later and the app mounts its views again.
 //! `--extra-projects <n>` adds that many empty projects after the seeded
 //! ones, for a project list long enough to scroll.
+//! `--hold-thread <id>` holds streamed replies on that thread before their
+//! final chunk until `POST /release` (or `POST /release/<id>`) arrives over
+//! HTTP on the same port, or `Stop` interrupts the turn.
 //!
 //! `--misbehave <how>` makes every connection break the rules, as something
 //! on the local network pretending to be the Mac might, to check the app
@@ -39,10 +42,10 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -97,6 +100,7 @@ fn main() {
     let mut host_name = None;
     let mut seed_outbox = false;
     let mut extra_projects = 0usize;
+    let mut hold_threads = HashSet::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -127,13 +131,16 @@ fn main() {
                 let ms = args.next().and_then(|m| m.parse().ok()).expect("--chunk-ms <ms>");
                 CHUNK_MS.store(ms, Ordering::Relaxed);
             }
+            "--hold-thread" => {
+                hold_threads.insert(args.next().expect("--hold-thread <id>"));
+            }
             "--late-catalog" => {
                 let secs = args.next().and_then(|m| m.parse().ok()).expect("--late-catalog <secs>");
                 LATE_CATALOG.store(secs, Ordering::Relaxed);
             }
             _ => {
                 eprintln!(
-                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--outbox] [--chunk-ms 60] [--late-catalog <secs>] [--extra-projects <n>] [--misbehave huge|deflate|redirect|refusal|pings]"
+                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--outbox] [--chunk-ms 60] [--hold-thread <id>] [--late-catalog <secs>] [--extra-projects <n>] [--misbehave huge|deflate|redirect|refusal|pings]"
                 );
                 std::process::exit(2);
             }
@@ -185,6 +192,7 @@ fn main() {
     if let Some(name) = host_name {
         world.host_name = name;
     }
+    world.hold_threads = hold_threads;
     world.paths = Paths { mac_id, tailnet, lan_port };
     // Paired devices survive a restart when kept in a file (to test reconnects).
     if let Some(path) = &devices {
@@ -220,8 +228,7 @@ fn main() {
                 eprintln!("conn {conn}: {error}");
             }
             let mut w = lock(&world);
-            w.conns.remove(&conn);
-            w.views.closed(conn);
+            w.conn_closed(conn);
             drop(w);
             eprintln!("conn {conn}: closed");
         });
@@ -266,10 +273,138 @@ struct World {
     conns: HashMap<u64, Conn>,
     /// Ops already done (`Send::op`): a retry isn't done twice.
     ops: HashSet<String>,
-    /// Running replies' stop flags.
-    streams: HashMap<String, Arc<AtomicBool>>,
+    /// Running replies' stop/release controls.
+    streams: HashMap<String, Arc<StreamControl>>,
+    /// Threads whose streamed replies hold before their final chunk until
+    /// released (`POST /release`) or stopped (`--hold-thread`).
+    hold_threads: HashSet<String>,
+    /// Grace period after the last client disconnects before an abandoned hold
+    /// expires so a transient reconnect keeps the hold while a failed test's
+    /// teardown still cleans up.
+    abandon_grace: Duration,
     /// Plugin views the apps mounted.
     views: views::Views,
+}
+
+/// Grace period after the last client disconnects before releasing held
+/// streams.
+const ABANDON_GRACE: Duration = Duration::from_secs(10);
+
+struct StreamControl {
+    held: bool,
+    state: Mutex<StreamState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct StreamState {
+    stopped: bool,
+    released: bool,
+    /// True while the worker thread is parked in `wait_release`.
+    holding: bool,
+    /// Set when no clients are connected; cleared as soon as a client registers
+    /// (`Hello`). Once elapsed, an abandoned hold finishes cleanly.
+    abandon_at: Option<Instant>,
+}
+
+impl StreamControl {
+    fn new(held: bool, abandon_at: Option<Instant>) -> Self {
+        Self {
+            held,
+            state: Mutex::new(StreamState {
+                abandon_at: held.then_some(abandon_at).flatten(),
+                ..StreamState::default()
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn stop(&self) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.stopped = true;
+        self.wake.notify_all();
+    }
+
+    /// Release an active, configured hold. Returns `true` only if this stream
+    /// was configured to hold and had not already been released or stopped.
+    fn release(&self) -> bool {
+        if !self.held {
+            return false;
+        }
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if s.stopped || s.released {
+            return false;
+        }
+        s.released = true;
+        self.wake.notify_all();
+        true
+    }
+
+    /// Arm or cancel the abandonment deadline for a held stream.
+    fn set_abandon(&self, deadline: Option<Instant>) {
+        if !self.held {
+            return;
+        }
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.abandon_at = deadline;
+        self.wake.notify_all();
+    }
+
+    /// Wait `delay` before emitting a chunk unless stopped (or already
+    /// released, when configured to hold). Returns `true` if stopped.
+    fn wait_chunk(&self, delay: Duration) -> bool {
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (s, _) = self
+            .wake
+            .wait_timeout_while(s, delay, |s| !s.stopped && !(self.held && s.released))
+            .unwrap_or_else(PoisonError::into_inner);
+        s.stopped
+    }
+
+    /// Hold until released, stopped, or an abandonment deadline elapses while
+    /// no clients are connected. Returns `true` if stopped.
+    fn wait_release(&self) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.holding = true;
+        self.wake.notify_all();
+        let stopped = loop {
+            if s.stopped {
+                break true;
+            }
+            if s.released {
+                break false;
+            }
+            match s.abandon_at {
+                None => {
+                    s = self.wake.wait(s).unwrap_or_else(PoisonError::into_inner);
+                }
+                Some(deadline) => {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        s.released = true;
+                        break false;
+                    };
+                    let (next, _) = self
+                        .wake
+                        .wait_timeout(s, remaining)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    s = next;
+                }
+            }
+        };
+        s.holding = false;
+        self.wake.notify_all();
+        stopped
+    }
+
+    #[cfg(test)]
+    fn wait_until_holding(&self, timeout: Duration) -> bool {
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (s, _) = self
+            .wake
+            .wait_timeout_while(s, timeout, |s| !s.holding && !s.stopped && !s.released)
+            .unwrap_or_else(PoisonError::into_inner);
+        s.holding
+    }
 }
 
 fn now() -> u64 {
@@ -301,6 +436,8 @@ impl World {
             uploads: HashMap::new(),
             conns: HashMap::new(),
             streams: HashMap::new(),
+            hold_threads: HashSet::new(),
+            abandon_grace: ABANDON_GRACE,
             ops: HashSet::new(),
             views: views::Views::default(),
         };
@@ -789,6 +926,40 @@ impl World {
             other => self.uploads.get(other).cloned(),
         }
     }
+
+    /// Release active, configured holds (one thread, or all if `None`).
+    /// Returns how many active holds were released.
+    fn release_held(&self, thread: Option<&str>) -> usize {
+        let mut count = 0;
+        for (id, control) in &self.streams {
+            if thread.is_none_or(|t| t == id) && control.release() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Register a client connection after `Hello` and cancel any abandonment
+    /// grace timer on held streams.
+    fn conn_opened(&mut self, conn: u64, info: Conn) {
+        self.conns.insert(conn, info);
+        for control in self.streams.values() {
+            control.set_abandon(None);
+        }
+    }
+
+    /// Clean up a closed connection. When the last WebSocket client leaves,
+    /// start the abandonment grace timer on held streams so a transient
+    /// reconnect keeps the hold while an aborted test still releases it.
+    fn conn_closed(&mut self, conn: u64) {
+        if self.conns.remove(&conn).is_some() && self.conns.is_empty() {
+            let deadline = Instant::now() + self.abandon_grace;
+            for control in self.streams.values() {
+                control.set_abandon(Some(deadline));
+            }
+        }
+        self.views.closed(conn);
+    }
 }
 
 /// The Mac's own tool, as Claude Code names it.
@@ -897,11 +1068,75 @@ fn pings(ws: &mut WebSocket<TcpStream>, conn: u64) {
     eprintln!("conn {conn}: misbehaved: {sent} pings; the app hung up ({result})");
 }
 
+/// Parse a complete CRLF-terminated HTTP `POST /release` or
+/// `POST /release/<thread>` request line. Returns `Some(None)` for `/release`,
+/// `Some(Some(thread))` for `/release/<thread>`, or `None` otherwise.
+fn parse_release_path(request: &[u8]) -> Option<Option<&str>> {
+    let (line, _) = std::str::from_utf8(request).ok()?.split_once("\r\n")?;
+    let mut parts = line.split(' ');
+    let method = parts.next()?;
+    let path = parts.next()?;
+    let version = parts.next()?;
+    if method != "POST" || !matches!(version, "HTTP/1.0" | "HTTP/1.1") || parts.next().is_some() {
+        return None;
+    }
+    if path == "/release" {
+        return Some(None);
+    }
+    let thread = path.strip_prefix("/release/")?;
+    (!thread.is_empty() && !thread.contains('/')).then_some(Some(thread))
+}
+
+/// Answer a plain HTTP `POST /release[/<thread>]` request on the listener to
+/// unblock held streams (`--hold-thread`).
+fn release_http(mut stream: TcpStream, world: &Shared, conn: u64) -> Result<(), String> {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+    let mut request = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") && request.len() < 16 * 1024 {
+        let n = stream.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        request.extend_from_slice(&buf[..n]);
+    }
+    let reply = if !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+    } else {
+        match parse_release_path(&request) {
+            Some(thread) => {
+                let released = lock(world).release_held(thread);
+                eprintln!(
+                    "conn {conn}: released {released} held stream(s) ({})",
+                    thread.unwrap_or("all")
+                );
+                let body = format!("{released}\n");
+                let status = if released > 0 { "200 OK" } else { "409 Conflict" };
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            }
+            None => {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+            }
+        }
+    };
+    stream.write_all(reply.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn serve(stream: TcpStream, world: &Shared, conn: u64) -> Result<(), String> {
     stream.set_nodelay(true).ok();
     let misbehave = MISBEHAVE.get().copied();
     if misbehave == Some(Misbehave::Redirect) {
         return redirect(stream, conn);
+    }
+    // Plain HTTP POST on the same port releases `--hold-thread` streams; a
+    // WebSocket upgrade is always GET.
+    let mut peek = [0u8; 5];
+    if misbehave.is_none() && stream.peek(&mut peek).is_ok_and(|n| n > 0 && peek[0] == b'P') {
+        return release_http(stream, world, conn);
     }
     #[expect(
         clippy::result_large_err,
@@ -1087,7 +1322,7 @@ fn hello(
         (String::new(), None)
     };
     let mut w = lock(world);
-    w.conns.insert(conn, Conn { tx: tx.clone(), mode, open: HashSet::new() });
+    w.conn_opened(conn, Conn { tx: tx.clone(), mode, open: HashSet::new() });
     let late = LATE_CATALOG.load(Ordering::Relaxed);
     if late > 0 && mode == Mode::Full {
         // As after a restart in place: the plugins load after the phone is back.
@@ -1255,8 +1490,8 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             ok(Response::Done)
         }
         Request::Stop { thread } => match w.streams.get(&thread) {
-            Some(stop) => {
-                stop.store(true, Ordering::Relaxed);
+            Some(control) => {
+                control.stop();
                 ok(Response::Done)
             }
             None if w.threads.get(&thread).is_some_and(|t| t.status == ThreadStatus::Running) => {
@@ -1646,14 +1881,17 @@ static CHUNK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 static LATE_CATALOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn stream_reply(world: Shared, thread: String, prompt: String) {
-    let stop = Arc::new(AtomicBool::new(false));
-    {
+    let control = {
         let mut w = lock(&world);
-        w.streams.insert(thread.clone(), stop.clone());
+        let hold = w.hold_threads.contains(&thread);
+        let abandon_at = (hold && w.conns.is_empty()).then(|| Instant::now() + w.abandon_grace);
+        let control = Arc::new(StreamControl::new(hold, abandon_at));
+        w.streams.insert(thread.clone(), control.clone());
         let t = w.thread_mut(&thread);
         t.status = ThreadStatus::Running;
         w.tell_thread(&thread);
-    }
+        control
+    };
     std::thread::spawn(move || {
         let reply = format!(
             "You said: *{prompt}*\n\nHere's what I'd do:\n\n1. Read the code\n2. Make the change\n3. Run `cargo test`\n\n```kotlin\nfun main() = println(\"streamed\")\n```\n\nDone, and **all tests pass**."
@@ -1663,11 +1901,16 @@ fn stream_reply(world: Shared, thread: String, prompt: String) {
             ItemKind::Assistant { text: String::new(), streaming: true, images: vec![] },
         );
         let words: Vec<&str> = reply.split_inclusive(' ').collect();
+        let total = words.chunks(2).len();
         let mut text = String::new();
         let mut stopped = false;
-        for chunk in words.chunks(2) {
-            std::thread::sleep(Duration::from_millis(CHUNK_MS.load(Ordering::Relaxed)));
-            if stop.load(Ordering::Relaxed) {
+        for (i, chunk) in words.chunks(2).enumerate() {
+            let delay = Duration::from_millis(CHUNK_MS.load(Ordering::Relaxed));
+            if control.wait_chunk(delay) {
+                stopped = true;
+                break;
+            }
+            if control.held && i + 1 == total && control.wait_release() {
                 stopped = true;
                 break;
             }
@@ -1718,4 +1961,220 @@ fn stream_reply(world: Shared, thread: String, prompt: String) {
         let kind = if stopped { NotificationKind::Failed } else { NotificationKind::Finished };
         w.notify(&thread, kind, "Done, and all tests pass.");
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn http_exchange(world: &Shared, request: &[u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let w = world.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            release_http(stream, &w, 1).expect("release_http");
+        });
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.write_all(request).expect("write");
+        client.shutdown(std::net::Shutdown::Write).expect("shutdown");
+        let mut response = String::new();
+        client.read_to_string(&mut response).expect("read");
+        server.join().expect("server");
+        response
+    }
+
+    fn wait_idle(world: &Shared, thread: &str, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            let w = lock(world);
+            if w.threads[thread].status == ThreadStatus::Idle && !w.streams.contains_key(thread) {
+                return true;
+            }
+            drop(w);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    fn dummy_conn() -> Conn {
+        let (tx, _rx) = mpsc::channel();
+        Conn { tx, mode: Mode::Full, open: HashSet::new() }
+    }
+
+    #[test]
+    fn parse_release_path_matches_all_and_single_thread() {
+        assert_eq!(parse_release_path(b"POST /release HTTP/1.1\r\n\r\n"), Some(None));
+        assert_eq!(parse_release_path(b"POST /release HTTP/1.0\r\n\r\n"), Some(None));
+        assert_eq!(
+            parse_release_path(b"POST /release/t-backoff HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"),
+            Some(Some("t-backoff"))
+        );
+        assert_eq!(parse_release_path(b"GET /release HTTP/1.1\r\n\r\n"), None);
+        assert_eq!(parse_release_path(b"POST /release/ HTTP/1.1\r\n\r\n"), None);
+        assert_eq!(parse_release_path(b"POST /release/a/b HTTP/1.1\r\n\r\n"), None);
+        assert_eq!(parse_release_path(b"POST /other HTTP/1.1\r\n\r\n"), None);
+        // Incomplete or malformed request lines and bad HTTP versions are rejected.
+        assert_eq!(parse_release_path(b"POST /release HTTP/1.1"), None);
+        assert_eq!(parse_release_path(b"POST /release\r\n\r\n"), None);
+        assert_eq!(parse_release_path(b"POST /release HTTP/1.\r\n\r\n"), None);
+        assert_eq!(parse_release_path(b"POST /release HTTP/1.2\r\n\r\n"), None);
+        assert_eq!(parse_release_path(b"POST /release HTTP/1.1 extra\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn held_stream_waits_for_release_and_finishes() {
+        let control = Arc::new(StreamControl::new(true, None));
+        let worker = control.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let stopped = worker.wait_release();
+            let _ = tx.send(stopped);
+        });
+        assert!(control.wait_until_holding(Duration::from_secs(1)));
+        assert!(rx.try_recv().is_err());
+        assert!(control.release());
+        // A second release on the same hold reports nothing left to release.
+        assert!(!control.release());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(false));
+        handle.join().expect("join");
+    }
+
+    #[test]
+    fn held_stream_unblocks_immediately_on_stop() {
+        let control = Arc::new(StreamControl::new(true, None));
+        let worker = control.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let stopped = worker.wait_release();
+            let _ = tx.send(stopped);
+        });
+        control.stop();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Ok(true));
+        handle.join().expect("join");
+    }
+
+    #[test]
+    fn wait_chunk_skips_delay_when_released_on_held_stream() {
+        let control = StreamControl::new(true, None);
+        assert!(control.release());
+        let start = Instant::now();
+        assert!(!control.wait_chunk(Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn release_http_only_succeeds_for_active_configured_holds_and_complete_headers() {
+        let world = Arc::new(Mutex::new(World::new("code".into())));
+        // Unheld running stream: 409 Conflict, count 0.
+        lock(&world).streams.insert("t-site".into(), Arc::new(StreamControl::new(false, None)));
+        let resp = http_exchange(&world, b"POST /release/t-site HTTP/1.1\r\n\r\n");
+        assert!(resp.starts_with("HTTP/1.1 409 Conflict\r\n"), "{resp}");
+        assert!(resp.ends_with("\r\n\r\n0\n"), "{resp}");
+
+        // Held running stream, but incomplete request (no CRLFCRLF): 400 and still held.
+        let held = Arc::new(StreamControl::new(true, None));
+        lock(&world).streams.insert("t-backoff".into(), held.clone());
+        let resp = http_exchange(&world, b"POST /release/t-backoff HTTP/1.1\r\n");
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{resp}");
+
+        // Bad HTTP version (HTTP/1.): 404 and still held.
+        let resp = http_exchange(&world, b"POST /release/t-backoff HTTP/1.\r\n\r\n");
+        assert!(resp.starts_with("HTTP/1.1 404 Not Found\r\n"), "{resp}");
+
+        // Valid request releases the active hold: 200 OK, count 1.
+        let resp = http_exchange(&world, b"POST /release/t-backoff HTTP/1.1\r\n\r\n");
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.ends_with("\r\n\r\n1\n"), "{resp}");
+
+        // Repeating it after release finds no active hold: 409 Conflict, count 0.
+        let resp = http_exchange(&world, b"POST /release/t-backoff HTTP/1.1\r\n\r\n");
+        assert!(resp.starts_with("HTTP/1.1 409 Conflict\r\n"), "{resp}");
+        assert!(resp.ends_with("\r\n\r\n0\n"), "{resp}");
+    }
+
+    #[test]
+    fn connected_client_keeps_hold_indefinitely() {
+        CHUNK_MS.store(0, Ordering::Relaxed);
+        let mut w = World::new("code".into());
+        w.hold_threads.insert("t-backoff".into());
+        w.abandon_grace = Duration::from_secs(60);
+        w.conn_opened(1, dummy_conn());
+        let world = Arc::new(Mutex::new(w));
+        stream_reply(world.clone(), "t-backoff".into(), "connected test".into());
+        let control = lock(&world).streams["t-backoff"].clone();
+        assert!(control.wait_until_holding(Duration::from_secs(2)));
+        {
+            let w = lock(&world);
+            assert_eq!(w.threads["t-backoff"].status, ThreadStatus::Running);
+            let s = control.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(s.holding);
+            assert!(s.abandon_at.is_none(), "connected client must not arm abandon deadline");
+        }
+        let resp = http_exchange(&world, b"POST /release/t-backoff HTTP/1.1\r\n\r\n");
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.ends_with("\r\n\r\n1\n"), "{resp}");
+        assert!(wait_idle(&world, "t-backoff", Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn reconnect_within_grace_period_keeps_hold() {
+        CHUNK_MS.store(0, Ordering::Relaxed);
+        let mut w = World::new("code".into());
+        w.hold_threads.insert("t-backoff".into());
+        w.abandon_grace = Duration::from_secs(60);
+        w.conn_opened(1, dummy_conn());
+        let world = Arc::new(Mutex::new(w));
+        stream_reply(world.clone(), "t-backoff".into(), "reconnect test".into());
+        let control = lock(&world).streams["t-backoff"].clone();
+        assert!(control.wait_until_holding(Duration::from_secs(2)));
+        // Transient disconnect arms the grace deadline while keeping the hold.
+        lock(&world).conn_closed(1);
+        {
+            let s = control.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(s.holding);
+            assert!(s.abandon_at.is_some());
+        }
+        // Reconnecting before the deadline cancels it and keeps the hold active.
+        lock(&world).conn_opened(2, dummy_conn());
+        {
+            let w = lock(&world);
+            assert_eq!(w.threads["t-backoff"].status, ThreadStatus::Running);
+            let s = control.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(s.holding);
+            assert!(s.abandon_at.is_none());
+        }
+        let resp = http_exchange(&world, b"POST /release/t-backoff HTTP/1.1\r\n\r\n");
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+        assert!(resp.ends_with("\r\n\r\n1\n"), "{resp}");
+        assert!(wait_idle(&world, "t-backoff", Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn nobody_reconnecting_within_grace_releases_hold_and_thread_goes_idle() {
+        CHUNK_MS.store(0, Ordering::Relaxed);
+        let mut w = World::new("code".into());
+        w.hold_threads.insert("t-backoff".into());
+        w.abandon_grace = Duration::from_secs(60);
+        w.conn_opened(1, dummy_conn());
+        let world = Arc::new(Mutex::new(w));
+        stream_reply(world.clone(), "t-backoff".into(), "abandon test".into());
+        let control = lock(&world).streams["t-backoff"].clone();
+        assert!(control.wait_until_holding(Duration::from_secs(2)));
+        // Disconnect arms the grace deadline; the hold stays Running until it elapses.
+        lock(&world).conn_closed(1);
+        {
+            let w = lock(&world);
+            assert_eq!(w.threads["t-backoff"].status, ThreadStatus::Running);
+            let s = control.state.lock().unwrap_or_else(PoisonError::into_inner);
+            assert!(s.holding);
+            assert!(s.abandon_at.is_some());
+        }
+        // Expire the grace deadline deterministically: the hold ends and goes Idle.
+        control.set_abandon(Some(Instant::now()));
+        assert!(wait_idle(&world, "t-backoff", Duration::from_secs(2)));
+        let resp = http_exchange(&world, b"POST /release/t-backoff HTTP/1.1\r\n\r\n");
+        assert!(resp.starts_with("HTTP/1.1 409 Conflict\r\n"), "{resp}");
+        assert!(resp.ends_with("\r\n\r\n0\n"), "{resp}");
+    }
 }
