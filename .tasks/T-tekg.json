@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796237613,
+  "description": "Stage 1a of T-4e3o; the design is `docs/design/desktop-remote-panels.md`. B is the computer whose threads another Mac shows.\n\n- A \"Can use panels\" switch per paired computer, saved with B's device list. Off by default, and off for computers already paired. Set in Settings → Mobile's paired devices and when pairing. Turning it off ends that computer's desktop mounts and sends it a catalog without them.\n- `Feature::DesktopViews`, granted only to a `Feature::Computer` connection whose device has the switch on. The grant and scope are rechecked on every mount, slot child, action, input, row request, command and resource read.\n- Per-connection catalogs. The phone catalog stays exactly as it is. The computer catalog lists what B's own pane picker and extension points offer, with each extension's point, summary panel and order, as optional `PanelOffer` fields. It leaves out windows, layouts, `desktop: false` panels and panels with the new `surface-info.computers: false` (SDK `.not_on_computers(panel)`).\n- Desktop form-factor mounts for granted connections, top level and in slots.\n- Context: while B renders a remote view, dispatches its events, or runs a timer or worker reply that view started, `workspace::here()`, `active-thread` and the focused place answer from the view's mounted context.\n- Effect origin (connection, generation, view), carried through render, dispatch, timers and workers and validated at delivery, with the dispositions table in the design.\n- Bounded rows: a rebuild re-renders only the rows the client holds.\n- Tests: an old phone and a new computer on one B at the same time, across a hot swap and a restart in place before plugins load; grant revoked mid-mount; effects after unmount.",
+  "id": "T-tekg",
+  "labels": [
+    "remote"
+  ],
+  "priority": 2,
+  "size": "l",
+  "status": "todo",
+  "title": "Remote panels 1a/3: the paired computer serves its desktop panels (B side)",
+  "updated": 1796237613
+}
