@@ -2,7 +2,7 @@
 
 Status: design, revised 2026-12-02 after an adversarial review (`hal.codex:gpt-6.2-astra`,
 thread 83808242, "Design review: remote panels drawn by the paired computer") and the
-user's decisions on access, opt-in and the first panel.
+user's decisions on access, automatic panels and the first panel.
 
 Terms: **A** is the Mac you sit at (the client). **B** is the paired computer whose threads A
 shows (the server, a Mac or a headless Linux box).
@@ -34,13 +34,25 @@ and its node tree goes over the wire in the protocol's own schema (`ViewNode`,
   panels", off by default and off for every computer paired before this lands. It can be set
   when pairing or later in B's paired-devices list, and turned off without unpairing. It's all
   or nothing: a computer that can see a panel can use it. No view-only tier.
-- **Panels opt in** (the user, after the review). A panel is offered to computers only once it
-  declares it's ready: its presentation state is keyed by view, and its render changes nothing.
-  This is the same model as phone panels, without a separate layout to design. Built-ins are
-  converted and certified one at a time. The SDK and the `ui-plugins` skill make view-keyed state
-  the default, so a new panel written that way needs only the flag.
-- **Background first, end to end** (the user, after the review): grant, view isolation, two
-  panes on the same thread, reconnect and idle behaviour, all before a second panel.
+- **Every desktop panel is offered automatically, with an opt-out** (the user, after the
+  review; this reverses an earlier opt-in decision the same day). Phones need opt-in because
+  they need a separate layout; a computer uses the desktop layout the panel already has. The
+  reasons that looked like they needed per-panel work don't:
+  - **Context** (Files picks its project from `workspace::here()`, falling back to the active
+    thread, `plugins/files/src/pane.rs:116`) is fixed once, in the host: see "Context".
+  - **Shared presentation state** (Background's selection, Agents' open agent, kept per
+    thread) is **mirrored** between B's window and A's view, as it already is between two
+    panes of one panel on one Mac. Agents' requests during render follow that shared state
+    (`plugins/agents/src/lib.rs:361`), so both sides agree. Per-view state is a later
+    improvement, not a requirement.
+  - **Plugin quirks** (Background caching B's key chords) are fixed in that plugin.
+
+  A panel that can't work remotely opts out (WIT `surface-info.computers: bool`, true unless
+  the SDK's `.not_on_computers(panel)` sets it false).
+- **Background first, with the main built-ins checked in the same stage** (the user, after
+  the review). Background is built end to end: grant, two panes on the same thread,
+  reconnect and idle behaviour. Agents, Changes, Files, Git history and Tasks are each checked
+  against it in stage 1, and fixed or opted out, rather than assumed to work.
 - **The local-I/O guard stays.** If B is older, offline or hasn't granted access, A keeps
   today's panels, which say why: "not supported by that computer", "offline", or "not
   allowed". A qualified path never resolves on A.
@@ -87,12 +99,12 @@ Today one catalog feeds Welcome, every connection's updates, mount checks and pr
 (`src/remote/mod.rs:704`, `src/remote/views.rs:214`). It splits:
 
 - **The phone catalog** stays exactly as it is, with its fields and semantics.
-- **The computer catalog** goes only to connections granted `DesktopViews`. It lists panels
-  whose `surface-info` says they're ready for computers (WIT: `computers: bool`, SDK
-  `.on_computers(panel)`), with an **explicit placement**. Placement is the scope (`app`,
-  `project`, `thread`) plus what A's drawer needs: the extension point, the summary panel and
-  the order. `PanelOffer` gains those as optional fields. Windows, layouts and `desktop: false`
-  panels are never offered.
+- **The computer catalog** goes only to connections granted `DesktopViews`. It lists what
+  B's own window offers: every panel B's pane picker lists, and every extension of B's drawer
+  and other extension points, with each extension's point, summary panel and order. A places
+  them exactly as B's window would, so placement needs no new declaration. `PanelOffer` gains
+  those as optional fields. Windows, layouts, `desktop: false` panels and panels with
+  `computers: false` are never offered.
 - Every send, mount and prune picks the connection's own catalog. A test runs an old phone
   and a new desktop on one B at the same time, across a hot swap and a restart in place
   before plugins load.
@@ -140,15 +152,23 @@ through the view's source:
 Local fallbacks are unreachable from a remote view. A test uses a server-only plugin and
 deliberately identical plugin, process and file ids on A and B.
 
-### Per-view state (plugins on B)
+### Context (B)
 
-A ready panel keys its presentation state by host view id: selection, expansion, pending
-replies, focus and registered keys. The shared underlying data (task lists, worker results)
-stays shared where its key really is the same. Render reads only; anything it would request
-moves to an action or an interest-driven call. Unmount, disconnect and a plugin swap release
-the view's interests, timers and pending work. One plugin instance on B serves its own window
-and every remote view; there's no instance per computer. A test shows B's window and two of
-A's panes on the same thread with different selections.
+While B renders a remote view, dispatches one of its events, or runs a timer or worker reply
+whose origin is that view, the host answers the calls that mean "where am I" from the view's
+mounted context, not from B's window. That covers `workspace::here()`, `active-thread`, and
+the focused place. A Files pane A opened for project X on B shows X, whatever B's window is
+looking at. No plugin changes for this.
+
+### Shared state (plugins on B)
+
+One plugin instance on B serves its own window and every remote view; there's no instance
+per computer. Presentation state a plugin keeps per thread or per plugin is mirrored between
+B's window and A's views of the same thread, as between two local panes. Unmount, disconnect
+and a plugin swap release the view's interests, timers and pending work (the host does this
+already for phone views, `src/remote/views.rs:610`). Per-view presentation state is a later
+improvement. A test shows B's window and two of A's panes on the same thread, and checks that
+they agree and that nothing loops.
 
 ### Effects and their origin (B)
 
@@ -177,7 +197,7 @@ panes and unmounts while a delayed `open` is on its way.
 - A's keymap picks a **logical** key or command id (`<plugin>/<name>`); the remote view gets
   that id (`ViewCommand`, or a new `ViewKey` for view keys), never a chord. So a rebinding in
   A's `ui.json` works, and B's bindings don't matter. Background caches B's resolved chords
-  today (`plugins/background/src/lib.rs:425`); a ready panel takes logical keys instead.
+  today (`plugins/background/src/lib.rs:425`); it moves to logical keys in stage 1c.
 - B's declarations come with the catalog and bind only while that remote view is focused,
   never globally.
 - Text inputs keep A's input interception, IME, edit and reset ordering, and native editing
@@ -211,19 +231,21 @@ panes and unmounts while a delayed `open` is on its way.
 
 ## Stages
 
-1. **Background, end to end** (T-4e3o's first milestone). It splits into three parts:
+1. **Remote panels, Background end to end** (T-4e3o's first milestone). It splits into
+   three parts:
    - **1a, B:** the access switch and its Settings UI, `DesktopViews`, per-connection catalogs
-     with placement, desktop mounts, effect origin and dispositions, grant rechecks, and
-     bounded rows.
+     from B's own picker and extensions, desktop mounts, context from the mount, effect origin
+     and dispositions, grant rechecks, bounded rows, and the `computers` opt-out field.
    - **1b, A:** the mount store in `crates/remote-client`, the remote reference and its
      persistence, the source-aware `PluginView` with its read-only terminal and file adapters,
      drawer and picker listing from B's catalog, offline, forget, and logical keys.
-   - **1c, Background:** view-keyed state, logical keys, no requests in render, `.on_computers`,
-     and the acceptance tests above.
+   - **1c, built-in panels:** Background on logical keys and the acceptance tests above; then
+     Agents, Changes, Files with the viewer (opening through the mount), Git history and
+     Tasks checked on a real pair of instances, each fixed or opted out.
 
-   1a and 1b meet at the protocol crate; 1c needs 1a's WIT field.
-2. **Certify more panels**, one issue each: Agents (move its detail requests out of render),
-   Changes, Files with the viewer (open through the mount), Git history, Tasks, Usage.
+   1a and 1b meet at the protocol crate; 1c needs both.
+2. **Per-view presentation state,** so A and B can select independently, if mirroring turns
+   out to get in the way.
 3. **Fidelity:** hover callbacks, sliders, split commits and drags within one computer.
 4. **Interactive terminals:** input, resize and streaming, behind the same grant.
 
