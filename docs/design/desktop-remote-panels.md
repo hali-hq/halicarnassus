@@ -83,6 +83,11 @@ sequenceDiagram
 - B keeps `computer_panels: bool` on each paired device (beside its name and key), default
   false, saved with the device list. B's Settings → Mobile list of paired devices gets the
   switch for computers. The pairing confirmation offers it too.
+- **Headless B** (a Linux server, `docs/linux-server.md`) has no Settings. `hal remote pair`
+  asks, after the digits match, whether a computer may use panels (default no; phones aren't
+  asked). `hal remote panels <device> on|off` changes it later, and `hal remote` lists it per
+  device. Like pairing, these work only from a terminal on a headless instance, never from a
+  thread (`may_let_in`, `src/plugins/cli_server.rs`).
 - `Feature::DesktopViews` is **negotiated, not trusted**. A asks for it, and B grants it only to
   a `Feature::Computer` connection whose device has the switch on. Feature negotiation alone
   intersects what's asked with what's known (`crates/remote-proto/src/rich.rs:34`). That would
@@ -100,9 +105,11 @@ Today one catalog feeds Welcome, every connection's updates, mount checks and pr
 
 - **The phone catalog** stays exactly as it is, with its fields and semantics.
 - **The computer catalog** goes only to connections granted `DesktopViews`. It lists what
-  B's own window offers: every panel B's pane picker lists, and every extension of B's drawer
-  and other extension points, with each extension's point, summary panel and order. A places
-  them exactly as B's window would, so placement needs no new declaration. `PanelOffer` gains
+  B's own window would offer: every panel B's pane picker would list, and every extension of
+  B's drawer and other extension points, with each extension's point, summary panel and
+  order. It's built from the plugin registry (loaded plugins' surfaces and extensions), never
+  from a window or layout, so a headless B serves the same catalog. A places them exactly as
+  B's window would, so placement needs no new declaration. `PanelOffer` gains
   those as optional fields. Windows, layouts, `desktop: false` panels and panels with
   `computers: false` are never offered.
 - Every send, mount and prune picks the connection's own catalog. A test runs an old phone

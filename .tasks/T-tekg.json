@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796238359,
+      "by": "Paulius Imbrasas",
+      "text": "Added after the user asked about headless servers: (1) on a headless B, `hal remote pair` asks whether a computer may use panels (default no), and `hal remote panels <device> on|off` changes it later; both terminal-only, as pairing is. (2) The computer catalog is built from the plugin registry, never from a window or layout. (3) Context from the mount works with no window or workspace. Test with B as a `--headless` instance. Sent to the builder (thread ce00acae) and added to the design note.",
+      "thread": "Pairing Macs for session sharing"
+    }
+  ],
   "created": 1796237613,
   "description": "Stage 1a of T-4e3o; the design is `docs/design/desktop-remote-panels.md`. B is the computer whose threads another Mac shows.\n\n- A \"Can use panels\" switch per paired computer, saved with B's device list. Off by default, and off for computers already paired. Set in Settings → Mobile's paired devices and when pairing. Turning it off ends that computer's desktop mounts and sends it a catalog without them.\n- `Feature::DesktopViews`, granted only to a `Feature::Computer` connection whose device has the switch on. The grant and scope are rechecked on every mount, slot child, action, input, row request, command and resource read.\n- Per-connection catalogs. The phone catalog stays exactly as it is. The computer catalog lists what B's own pane picker and extension points offer, with each extension's point, summary panel and order, as optional `PanelOffer` fields. It leaves out windows, layouts, `desktop: false` panels and panels with the new `surface-info.computers: false` (SDK `.not_on_computers(panel)`).\n- Desktop form-factor mounts for granted connections, top level and in slots.\n- Context: while B renders a remote view, dispatches its events, or runs a timer or worker reply that view started, `workspace::here()`, `active-thread` and the focused place answer from the view's mounted context.\n- Effect origin (connection, generation, view), carried through render, dispatch, timers and workers and validated at delivery, with the dispositions table in the design.\n- Bounded rows: a rebuild re-renders only the rows the client holds.\n- Tests: an old phone and a new computer on one B at the same time, across a hot swap and a restart in place before plugins load; grant revoked mid-mount; effects after unmount.",
   "id": "T-tekg",
@@ -10,5 +17,5 @@
   "size": "l",
   "status": "todo",
   "title": "Remote panels 1a/3: the paired computer serves its desktop panels (B side)",
-  "updated": 1796237613
+  "updated": 1796238359
 }
