@@ -183,13 +183,70 @@ impl Workspaces {
     /// Go to workspace `ix` and focus the pane there showing `reference`
     /// (the sidebar's click on a thread another workspace shows).
     pub fn reveal_in(&mut self, ix: usize, reference: &str) -> bool {
+        self.reveal_in_with(ix, reference, |pane, reference| {
+            crate::tiling::after_replace_in_pane(pane, reference);
+        })
+    }
+
+    /// Core of [`Workspaces::reveal_in`], parameterized on the host focus /
+    /// thread-select callback so tests exercise the exact shipped path.
+    pub(crate) fn reveal_in_with(
+        &mut self,
+        ix: usize,
+        reference: &str,
+        on_reveal: impl FnOnce(u32, &str),
+    ) -> bool {
         if !self.go(ix) {
             return false;
         }
-        let tiling = self.tiling_mut();
-        tiling.open(reference, Placement::Auto);
-        tiling.reveal(reference);
+        if let Some(pane) = self.tiling_mut().place_auto(reference) {
+            on_reveal(pane, reference);
+        }
         true
+    }
+
+    /// Replace `old` with `new` in `pane` (active or hidden tab) across any
+    /// workspace (active or offscreen), discarding the replacement if `pane`
+    /// is gone or no longer shows `old`. Never switches workspaces, never
+    /// switches tabs, and never steals focus. When `focus` is true and the
+    /// replaced tab is the active tab of the currently focused pane in the
+    /// active workspace, keeps keyboard focus on that pane.
+    ///
+    /// Returns `(changed, refocused)`.
+    pub fn replace_in_pane(
+        &mut self,
+        pane: u32,
+        old: &str,
+        new: &str,
+        focus: bool,
+    ) -> (bool, bool) {
+        let (changed, should_focus) = self.replace_in_pane_tree(pane, old, new, focus);
+        if should_focus {
+            crate::tiling::after_replace_in_pane(pane, new);
+        }
+        (changed, should_focus)
+    }
+
+    /// Pure tree update for [`Workspaces::replace_in_pane`] (without host
+    /// focus calls). Returns `(changed, should_focus)`.
+    pub fn replace_in_pane_tree(
+        &mut self,
+        pane: u32,
+        old: &str,
+        new: &str,
+        focus: bool,
+    ) -> (bool, bool) {
+        let active = self.active;
+        let Some((ws_ix, ws)) =
+            self.list.iter_mut().enumerate().find(|(_, ws)| ws.tiling.has_pane(pane))
+        else {
+            return (false, false);
+        };
+        let Some(was_active_tab) = ws.tiling.replace_in_pane_tree(pane, old, new) else {
+            return (false, false);
+        };
+        let should_focus = focus && ws_ix == active && was_active_tab && ws.tiling.is_focused(pane);
+        (true, should_focus)
     }
 
     /// Make workspace `ix` the one on screen. Its sidebar stays shown or
@@ -1520,5 +1577,75 @@ mod tests {
         assert_eq!(tooltip(8), "W9  ⇧⌘9");
         assert_eq!(tooltip(9), "W10  ⇧⌘0");
         assert_eq!(tooltip(10), "W11");
+    }
+
+    #[test]
+    fn replace_in_pane_handles_active_offscreen_hidden_tab_and_stale_discard() {
+        let (mut w, b) = three_showing();
+        let ws1_pane = SPAN + 1;
+        // Put launcher in active ws pane `b` (active tab), in a hidden tab of pane 3,
+        // and in offscreen ws 1 pane `ws1_pane`.
+        w.list[0].tiling.put("hal.github-pr:new", How::Replace, Some(b)).unwrap();
+        w.list[0].tiling.put("hal.github-pr:new", How::Tab, Some(3)).unwrap();
+        w.list[0].tiling.put("thread:a", How::Auto, Some(3)).unwrap(); // hides launcher tab in pane 3
+        w.list[1].tiling.put("hal.github-pr:new", How::Replace, Some(ws1_pane)).unwrap();
+
+        // 1. Active workspace, active tab, pane focused, focus=true -> replaces and keeps focus.
+        w.list[0].tiling.focus_pane_for_test(b);
+        assert_eq!(
+            w.replace_in_pane_tree(b, "hal.github-pr:new", "hal.github-pr:o/r#1", true),
+            (true, true)
+        );
+        assert_eq!(w.active, 0);
+        assert!(w.list[0].tiling.shows("hal.github-pr:o/r#1"));
+        assert!(!w.list[0].tiling.panes().iter().find(|p| p.id == b).unwrap().show.contains("new"));
+
+        // 2. Active workspace, active tab, another pane focused, focus=true -> replaces quietly (no focus steal).
+        w.list[0].tiling.put("hal.github-pr:new", How::Replace, Some(b)).unwrap();
+        w.list[0].tiling.focus_pane_for_test(3);
+        assert_eq!(
+            w.replace_in_pane_tree(b, "hal.github-pr:new", "hal.github-pr:o/r#2", true),
+            (true, false)
+        );
+        assert!(w.list[0].tiling.is_focused(3));
+        assert_eq!(
+            w.list[0].tiling.panes().iter().find(|p| p.id == b).unwrap().show,
+            "hal.github-pr:o/r#2"
+        );
+
+        // 3. Active workspace, hidden tab in pane 3 -> replaces in place without switching tabs or stealing focus.
+        let tab_before = w.list[0].tiling.panes().iter().find(|p| p.id == 3).unwrap().current_tab();
+        assert_eq!(
+            w.replace_in_pane_tree(3, "hal.github-pr:new", "hal.github-pr:o/r#3", true),
+            (true, false)
+        );
+        let p3 = w.list[0].tiling.panes().into_iter().find(|p| p.id == 3).unwrap();
+        assert_eq!(p3.current_tab(), tab_before);
+        assert_eq!(p3.show, "thread:a");
+        assert!(p3.tab_shows().contains(&"hal.github-pr:o/r#3"));
+
+        // 4. Offscreen workspace -> replaces quietly without switching workspace or stealing focus.
+        assert_eq!(
+            w.replace_in_pane_tree(ws1_pane, "hal.github-pr:new", "hal.github-pr:o/r#4", true),
+            (true, false)
+        );
+        assert_eq!(w.active, 0);
+        assert!(w.list[1].tiling.shows("hal.github-pr:o/r#4"));
+
+        // 5. Stale discard: pane already navigated away -> discarded cleanly, nothing opened beside!
+        let before_count = w.list[0].tiling.panes().len();
+        assert_eq!(
+            w.replace_in_pane_tree(b, "hal.github-pr:new", "hal.github-pr:o/r#99", true),
+            (false, false)
+        );
+        assert_eq!(w.list[0].tiling.panes().len(), before_count);
+        assert!(!w.list[0].tiling.shows("hal.github-pr:o/r#99"));
+
+        // 6. Stale discard: closed/non-existent pane -> discarded cleanly!
+        assert_eq!(
+            w.replace_in_pane_tree(999_999, "hal.github-pr:new", "hal.github-pr:o/r#100", true),
+            (false, false)
+        );
+        assert!(!w.list[0].tiling.shows("hal.github-pr:o/r#100"));
     }
 }

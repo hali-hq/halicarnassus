@@ -500,6 +500,14 @@ impl Tiling {
         true
     }
 
+    /// Replace `old` with `new` inside `pane` (active tab or hidden tab)
+    /// without switching tabs or stealing focus. Returns `Some(true)` if the
+    /// active tab was replaced, `Some(false)` if a hidden tab was replaced, or
+    /// `None` if `pane` doesn't exist or doesn't show `old`.
+    pub fn replace_in_pane_tree(&mut self, pane: u32, old: &str, new: &str) -> Option<bool> {
+        self.root.pane_mut(pane)?.replace_tab_reference(old, new)
+    }
+
     /// `preview-in-tab` (the Files panel's click): show `new` in the tab
     /// showing `old` (in front or behind another tab) so one tab follows the
     /// clicks like a preview (⌘[ goes back to `old`). If `new` is shown
@@ -645,21 +653,19 @@ impl Tiling {
         changed
     }
 
-    /// Focus the pane showing `reference` (bringing its tab to the front)
-    /// and give it the keyboard, once it's drawn (its workspace was just
-    /// switched to). Returns whether a pane shows it.
-    pub fn reveal(&mut self, reference: &str) -> bool {
-        let Some(id) = self.bring_forward(reference) else { return false };
-        focus_view_soon(id);
-        true
-    }
-
     /// Focus the pane showing `reference`, bringing its tab to the front.
     /// Returns the pane, if one shows it.
-    pub(super) fn bring_forward(&mut self, reference: &str) -> Option<u32> {
+    pub(crate) fn bring_forward(&mut self, reference: &str) -> Option<u32> {
         let id = self.showing(reference).or_else(|| self.reveal_hidden_tab(reference))?;
         self.focus(id);
         Some(id)
+    }
+
+    /// Show `reference` in this tree without host side effects (see
+    /// [`Tiling::open`]).
+    pub(crate) fn place_auto(&mut self, reference: &str) -> Option<u32> {
+        self.place(reference, Placement::Auto);
+        self.bring_forward(reference)
     }
 
     /// The workspace was tagged with a project: if the pane commands act on
@@ -676,6 +682,14 @@ impl Tiling {
     pub fn awaits_thread(&self) -> bool {
         self.awaiting_thread.is_some()
     }
+}
+
+/// Keep keyboard focus on `pane` after replacing its active tab while it was
+/// already focused in the active workspace, or after revealing `reference` in
+/// `pane`.
+pub fn after_replace_in_pane(pane: u32, new: &str) {
+    select_thread_of(new);
+    focus_view_soon(pane);
 }
 
 /// The folder of the project that holds `thread`: where a thread started

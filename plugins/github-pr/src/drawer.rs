@@ -541,8 +541,8 @@ impl Prs {
         for t in &all {
             let label = threads::thread_label(t);
             let loc = host::thread_location(&t.id);
-            let repo = threads::repo_of_thread(&t.cwd, loc.as_ref(), &self.repo_by_folder)
-                .map(str::to_owned);
+            let repo =
+                threads::repo_of_thread(&t.cwd, loc.as_ref(), &self.repo_probes).map(str::to_owned);
             let mut has_strong = false;
             if let Some(links) = self.thread_links.get(&t.id) {
                 for key in links.strong_keys(repo.as_deref()) {
@@ -556,7 +556,7 @@ impl Prs {
             }
             if let Some(loc) = loc.as_ref() {
                 for (name, (slug, head)) in &known_heads {
-                    if threads::branch_matches(&t.cwd, loc, &self.repo_by_folder, slug, head)
+                    if threads::branch_matches(&t.cwd, loc, &self.repo_probes, slug, head)
                         && !is_dismissed(&self.dismissed_links, &t.id, name)
                     {
                         has_strong = true;
@@ -596,7 +596,7 @@ impl Prs {
     fn repo_for_thread(&self, thread: &str) -> Option<String> {
         let loc = host::thread_location(thread);
         let cwd = host::thread(thread).map(|t| t.cwd).unwrap_or_default();
-        threads::repo_of_thread(&cwd, loc.as_ref(), &self.repo_by_folder).map(str::to_owned)
+        threads::repo_of_thread(&cwd, loc.as_ref(), &self.repo_probes).map(str::to_owned)
     }
 }
 

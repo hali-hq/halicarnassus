@@ -138,18 +138,60 @@ impl Layouts {
         self.ws.tiling_mut()
     }
 
-    /// Show `reference` (an `open` request). Something another workspace
-    /// shows is revealed there (unless it's a panel, which opens here, or
-    /// the request says to replace: ⌥-click in the sidebar).
-    fn open(&mut self, reference: &str, placement: Placement) -> bool {
+    /// Which other workspace an `open` request should jump to, if any.
+    fn open_target_workspace(&self, reference: &str, placement: Placement) -> Option<usize> {
         if placement == Placement::Auto
-            && !reference.starts_with("panel:")
+            && !opens_in_current_workspace(reference)
             && !self.ws.tiling().shows(reference)
-            && let Some(ix) = self.ws.elsewhere(reference)
         {
+            self.ws.elsewhere(reference)
+        } else {
+            None
+        }
+    }
+
+    /// Show `reference` (an `open` request). Concrete resources another
+    /// workspace shows are revealed there; workspace-local references (panels,
+    /// `:new` launchers, `hal.github-pr:list`, `hal.usage:overview`) and
+    /// explicit replace/beside requests open in the workspace on screen.
+    fn open(&mut self, reference: &str, placement: Placement) -> bool {
+        if let Some(ix) = self.open_target_workspace(reference, placement) {
             return self.ws.reveal_in(ix, reference);
         }
         self.tiling().open(reference, placement)
+    }
+
+    /// Subscribe to the topics this layout reads. `Topic::Files` is only
+    /// included while a picker has an active search query so file-system
+    /// activity never wakes `Layouts` when no picker is searching.
+    fn sync_interests(&self) {
+        let mut wanted = vec![
+            // Every thread: pane titles and status marks (the catalog's
+            // threads come from them), pickers, the active thread, the
+            // projects workspaces belong to, threads deleted.
+            Interest::all(Topic::Threads),
+            // Pane and tab titles, pickers, recent places.
+            Interest::all(Topic::Catalog),
+            // Focus moving to a view in a pane focuses that pane.
+            Interest::all(Topic::Views),
+            // Whether our layout is the one shown; panels in the catalog.
+            Interest::all(Topic::Plugins),
+            // The last-pane notice names the keys that close a workspace.
+            Interest::all(Topic::Keybindings),
+            // Project custom initials on project-tagged workspace tabs.
+            Interest::all(Topic::Settings),
+            // Remote server state and names (remote pane/tab titles and repair).
+            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+        ];
+        if self.ws.tiling().has_picker_query() {
+            // The picker's files matching what's typed (`search_files`).
+            wanted.push(Interest::all(Topic::Files));
+        } else {
+            // Unsubscribing from `Topic::Files` means we won't hear `FilesChanged`
+            // while closed, so drop any cached search (e.g. an empty cold-index result).
+            tiling::clear_file_search();
+        }
+        interests::subscribe(&wanted);
     }
 
     /// Note a panel the user went to in a pane (the host notes threads,
@@ -295,6 +337,35 @@ impl Layouts {
         )
     }
 
+    /// Targeted async replacement (`replace-in-pane` method).
+    fn replace_in_pane_call(
+        &mut self,
+        slot: &str,
+        old: &str,
+        new: &str,
+        flag: Option<&str>,
+    ) -> Result<String, String> {
+        let focus = match flag {
+            None => false,
+            Some("focus" | "--focus") => true,
+            Some(other) => {
+                return Err(format!(
+                    "replace-in-pane only accepts “focus” as a fourth argument, not “{other}”."
+                ));
+            }
+        };
+        self.load();
+        let pane = parse_pane_slot(slot)?;
+        let (changed, refocused) = self.ws.replace_in_pane(pane, old, new, focus);
+        if changed {
+            self.save();
+            if refocused {
+                self.note_visit();
+            }
+        }
+        Ok(String::new())
+    }
+
     /// A workspace command; it also switches back to tiling.
     fn ws_command(&mut self, f: impl FnOnce(&mut workspaces::Workspaces)) {
         if !Self::showing() {
@@ -313,10 +384,25 @@ fn close_workspace_keys() -> Option<String> {
     binding.keys.first().map(|k| util::pretty_keys(k))
 }
 
+/// References that belong to the workspace on screen rather than jumping to
+/// another workspace showing the same reference: panels, `:new` launchers, and
+/// explicit workspace-local views.
+fn opens_in_current_workspace(reference: &str) -> bool {
+    reference.starts_with("panel:")
+        || tiling::is_launcher(reference)
+        || matches!(reference, "hal.github-pr:list" | "hal.usage:overview")
+}
+
 /// Parse a pane argument (`pane-<id>` as `hal views` names them, or `<id>`).
 fn parse_pane_id(pane: &str) -> Result<u32, String> {
     let id = pane.strip_prefix("pane-").unwrap_or(pane);
     id.parse().map_err(|_| format!("“{pane}” isn't a pane: `hal views` names them pane-<id>."))
+}
+
+/// Parse a pane slot (`pane-<id>`, `hal.layouts/pane-<id>`, or `<id>`).
+fn parse_pane_slot(slot: &str) -> Result<u32, String> {
+    let stripped = slot.strip_prefix("hal.layouts/").unwrap_or(slot);
+    parse_pane_id(stripped)
 }
 
 /// The options of `open-at <reference> [options]`, as `hal open` takes
@@ -478,28 +564,6 @@ impl Plugin for Layouts {
     }
 
     fn init(&mut self, previous: Option<String>) {
-        // What the panes draw and the host events we handle. Not what's said
-        // in threads: a reply streaming doesn't change the layout.
-        interests::subscribe(&[
-            // Every thread: pane titles and status marks (the catalog's
-            // threads come from them), pickers, the active thread, the
-            // projects workspaces belong to, threads deleted.
-            Interest::all(Topic::Threads),
-            // Pane and tab titles, pickers, recent places.
-            Interest::all(Topic::Catalog),
-            // Focus moving to a view in a pane focuses that pane.
-            Interest::all(Topic::Views),
-            // Whether our layout is the one shown; panels in the catalog.
-            Interest::all(Topic::Plugins),
-            // The last-pane notice names the keys that close a workspace.
-            Interest::all(Topic::Keybindings),
-            // The picker's files matching what's typed (`search_files`).
-            Interest::all(Topic::Files),
-            // Project custom initials on project-tagged workspace tabs.
-            Interest::all(Topic::Settings),
-            // Remote server state and names (remote pane/tab titles and repair).
-            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
-        ]);
         // Tabs and workspaces reorder along their strips: a line shows where.
         host::list_drops(&[
             ("tab-drop".into(), Axis::Horizontal),
@@ -532,6 +596,7 @@ impl Plugin for Layouts {
         host::watch_modifiers(Some(MODIFIERS_TIMER), NUMBERS_DELAY_MS);
         // Before anything draws: ⌘K may be what the user opens first.
         self.load();
+        self.sync_interests();
         self.publish_command_states();
     }
 
@@ -578,6 +643,14 @@ impl Plugin for Layouts {
                 self.save();
                 Ok(String::new())
             }
+            // Targeted async replacement: replace `old` with `new` inside the
+            // exact pane `slot` (active or hidden tab, active or offscreen
+            // workspace); discard cleanly if gone or navigated away.
+            ("replace-in-pane", [slot, old, new, rest @ ..])
+                if rest.len() <= 1 && Self::showing() =>
+            {
+                self.replace_in_pane_call(slot, old, new, rest.first().map(String::as_str))
+            }
             // The Files panel: `new` in the tab showing `old` (in front or
             // hidden), else a new tab in `pane`.
             ("preview-in-tab", [pane, new]) if Self::showing() => {
@@ -621,6 +694,7 @@ impl Plugin for Layouts {
             // Another layout is shown: the host opens it beside instead.
             ("open-choosing" | "open-in-tab", [_])
             | ("show-instead", [_, _])
+            | ("replace-in-pane", [_, _, _] | [_, _, _, _])
             | ("preview-in-tab", [_, _] | [_, _, _])
             | ("open-at", [_, ..])
             | ("workspaces", []) => {
@@ -633,6 +707,7 @@ impl Plugin for Layouts {
             ("workspaces", _) => Err("workspaces takes nothing.".into()),
             ("open-choosing" | "open-in-tab", _) => Err(format!("{method} takes one reference.")),
             ("show-instead", _) => Err("show-instead takes two references: the one shown, and the one to show instead.".into()),
+            ("replace-in-pane", _) => Err("replace-in-pane takes a pane slot, the expected old reference, the new reference, and optionally “focus”.".into()),
             ("preview-in-tab", _) => Err("preview-in-tab takes a pane, the new reference, and optionally the previous one.".into()),
             _ => Err(format!("No method \"{method}\".")),
         }
@@ -689,18 +764,26 @@ impl Plugin for Layouts {
                 let blanked = self.ws.blank_offscreen(&thread);
                 closed || blanked
             }
+            // File index updated (including a cold index finishing): drop cached
+            // picker search results so the next render fetches fresh matches.
+            HostEvent::FilesChanged(_) => {
+                tiling::clear_file_search();
+                false
+            }
             _ => false,
         };
         if changed {
             self.save();
             self.note_visit();
         }
+        self.sync_interests();
         self.publish_accent();
         self.publish_command_states();
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
         self.load();
+        self.sync_interests();
         if view.surface == tiling::PICKER_PANEL {
             let pane = Value::parse(&view.props)
                 .and_then(|v| v.get("pane")?.as_str()?.parse::<u32>().ok());
@@ -875,6 +958,7 @@ impl Plugin for Layouts {
                     }
                     _ => {}
                 }
+                self.sync_interests();
                 self.publish_command_states();
                 return;
             }
@@ -909,6 +993,7 @@ impl Plugin for Layouts {
         if changed {
             self.save();
         }
+        self.sync_interests();
         self.note_visit();
         self.publish_accent();
         self.publish_command_states();
@@ -975,5 +1060,114 @@ mod tests {
             assert_eq!(keys_of(&format!("workspace-{n}")), Some(format!("cmd-shift-{key}")));
             assert_eq!(keys_of(&format!("focus-pane-{n}")), Some(format!("ctrl-{key}")));
         }
+    }
+
+    #[test]
+    fn parse_pane_slot_accepts_plain_and_qualified_slots() {
+        assert_eq!(parse_pane_slot("pane-3"), Ok(3));
+        assert_eq!(parse_pane_slot("hal.layouts/pane-1048577"), Ok(1_048_577));
+        assert_eq!(parse_pane_slot("7"), Ok(7));
+        assert!(parse_pane_slot("sidebar").is_err());
+        assert!(parse_pane_slot("hal.layouts/sidebar").is_err());
+    }
+
+    #[test]
+    fn open_routing_exempts_workspace_local_refs_and_preserves_concrete_cross_workspace_reveal() {
+        let mut layouts = Layouts::default();
+        layouts.ws.list.push(workspaces::Workspace {
+            id: 1,
+            name: None,
+            project: None,
+            tiling: tiling::Tiling::for_workspace(workspaces::SPAN, None),
+        });
+        let ws0_pane = 3;
+        // Workspace 0 holds workspace-local views + concrete resources (including hidden tabs).
+        layouts.ws.list[0]
+            .tiling
+            .put("terminal:new", tiling::How::Replace, Some(ws0_pane))
+            .unwrap();
+        layouts.ws.list[0]
+            .tiling
+            .put("hal.github-pr:new", tiling::How::Tab, Some(ws0_pane))
+            .unwrap();
+        layouts.ws.list[0]
+            .tiling
+            .put("hal.github-pr:list", tiling::How::Tab, Some(ws0_pane))
+            .unwrap();
+        layouts.ws.list[0]
+            .tiling
+            .put("hal.usage:overview", tiling::How::Tab, Some(ws0_pane))
+            .unwrap();
+        layouts.ws.list[0]
+            .tiling
+            .put("hal.github-pr:acme/app#42", tiling::How::Tab, Some(ws0_pane))
+            .unwrap();
+        layouts.ws.list[0]
+            .tiling
+            .put("hal.git-history:/repo-a", tiling::How::Tab, Some(ws0_pane))
+            .unwrap();
+        layouts.ws.list[0].tiling.put("terminal:term-1", tiling::How::Tab, Some(ws0_pane)).unwrap();
+        layouts.ws.list[0]
+            .tiling
+            .put("custom.plugin:follow", tiling::How::Tab, Some(ws0_pane))
+            .unwrap();
+        // Switch back to a different active tab so the concrete PR/history/terminal are hidden tabs!
+        layouts.ws.list[0].tiling.put("thread:t1", tiling::How::Tab, Some(ws0_pane)).unwrap();
+
+        // Now user is on Workspace 1.
+        layouts.ws.active = 1;
+
+        // Workspace-local refs stay in Workspace 1 (must NOT jump to Workspace 0).
+        for local in [
+            "panel:hal.files/files",
+            "terminal:new",
+            "hal.github-pr:new",
+            "about:new",
+            "hal.github-pr:list",
+            "hal.usage:overview",
+        ] {
+            assert!(opens_in_current_workspace(local), "{local}");
+            assert_eq!(layouts.open_target_workspace(local, Placement::Auto), None, "{local}");
+        }
+
+        // Concrete resources (including hidden tabs and non-whitelisted `:follow`) jump to Workspace 0 on Auto.
+        for concrete in [
+            "hal.github-pr:acme/app#42",
+            "hal.git-history:/repo-a",
+            "terminal:term-1",
+            "thread:t1",
+            "custom.plugin:follow",
+        ] {
+            assert!(!opens_in_current_workspace(concrete), "{concrete}");
+            assert_eq!(
+                layouts.open_target_workspace(concrete, Placement::Auto),
+                Some(0),
+                "{concrete}"
+            );
+            // Explicit Replace / Beside never jump cross-workspace.
+            assert_eq!(
+                layouts.open_target_workspace(concrete, Placement::Replace),
+                None,
+                "{concrete}"
+            );
+            assert_eq!(
+                layouts.open_target_workspace(concrete, Placement::Beside),
+                None,
+                "{concrete}"
+            );
+        }
+
+        // Revealing a hidden tab in Workspace 0 via the shipped `reveal_in_with`
+        // switches to Workspace 0, brings that tab forward, and targets its pane.
+        let mut revealed = None;
+        assert!(layouts.ws.reveal_in_with(0, "hal.github-pr:acme/app#42", |pane, r| {
+            revealed = Some((pane, r.to_owned()));
+        }));
+        assert_eq!(layouts.ws.active, 0);
+        assert_eq!(revealed, Some((ws0_pane, "hal.github-pr:acme/app#42".to_owned())));
+        assert_eq!(
+            layouts.ws.tiling().panes().into_iter().find(|p| p.id == ws0_pane).unwrap().show,
+            "hal.github-pr:acme/app#42"
+        );
     }
 }

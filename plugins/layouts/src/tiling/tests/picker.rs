@@ -227,3 +227,100 @@ fn threads_say_when_they_were_last_active() {
     assert_eq!(last_active(&threads, "thread:c", 1_300), None);
     assert_eq!(last_active(&threads, "panel:hal.files/files", 1_300), None);
 }
+
+#[test]
+fn picker_resolves_workspace_folder_from_thread_checkout_then_project_never_remote() {
+    // Local thread checkout wins over project.
+    assert_eq!(
+        Tiling::resolve_picker_folder(Some("t1"), Some("/proj"), |_| Some(
+            "/proj/.hal/worktrees/wt1".into()
+        )),
+        Some("/proj/.hal/worktrees/wt1".into())
+    );
+    // No thread (or thread location missing) falls back to local project.
+    assert_eq!(
+        Tiling::resolve_picker_folder(None, Some("/proj"), |_| unreachable!()),
+        Some("/proj".into())
+    );
+    assert_eq!(
+        Tiling::resolve_picker_folder(Some("t1"), Some("/proj"), |_| None),
+        Some("/proj".into())
+    );
+    // Remote thread or remote project never maps to a local folder.
+    assert_eq!(
+        Tiling::resolve_picker_folder(Some("remote:srv1:t1"), Some("/proj"), |_| {
+            unreachable!("remote thread must not query local checkout")
+        }),
+        None
+    );
+    assert_eq!(Tiling::resolve_picker_folder(None, Some("remote:srv1:/srv/p"), |_| None), None);
+    assert_eq!(Tiling::resolve_picker_folder(None, None, |_| None), None);
+}
+
+#[test]
+fn file_search_cache_invalidates_on_files_changed() {
+    clear_file_search();
+    let mut calls = 0;
+    // Cold index initially returns empty and is cached.
+    let first = with_files_using(Vec::new(), "main", Some("/repo-cache-test"), |_, _, _| {
+        calls += 1;
+        Vec::new()
+    });
+    assert!(first.is_empty());
+    assert_eq!(calls, 1);
+
+    // Same query hits the cache before FilesChanged.
+    let cached = with_files_using(Vec::new(), "main", Some("/repo-cache-test"), |_, _, _| {
+        calls += 1;
+        vec!["src/main.rs".into()]
+    });
+    assert!(cached.is_empty());
+    assert_eq!(calls, 1);
+
+    // HostEvent::FilesChanged clears FILE_SEARCH so the next search sees indexed files.
+    clear_file_search();
+    let fresh = with_files_using(Vec::new(), "main", Some("/repo-cache-test"), |_, _, _| {
+        calls += 1;
+        vec!["src/main.rs".into()]
+    });
+    assert_eq!(calls, 2);
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].entry.reference, "file:/repo-cache-test/src/main.rs");
+
+    // Clearing the query (e.g. closing/reopening picker while unsubscribed from Topic::Files)
+    // also invalidates FILE_SEARCH so reopening fetches fresh results.
+    let empty = with_files_using(Vec::new(), "   ", Some("/repo-cache-test"), |_, _, _| {
+        calls += 1;
+        Vec::new()
+    });
+    assert!(empty.is_empty());
+    assert_eq!(calls, 2);
+    let reopened = with_files_using(Vec::new(), "main", Some("/repo-cache-test"), |_, _, _| {
+        calls += 1;
+        vec!["src/lib.rs".into()]
+    });
+    assert_eq!(calls, 3);
+    assert_eq!(reopened[0].entry.reference, "file:/repo-cache-test/src/lib.rs");
+    clear_file_search();
+}
+
+#[test]
+fn has_picker_query_tracks_active_picker_search() {
+    let mut t = Tiling::default();
+    assert!(!t.has_picker_query());
+
+    t.root.pane_mut(3).unwrap().show = String::new();
+    t.query = Some((3, "   ".into()));
+    assert!(!t.has_picker_query());
+
+    t.query = Some((3, "lib.rs".into()));
+    assert!(t.has_picker_query());
+
+    // Navigating away from the empty pane drops the active picker query.
+    t.root.pane_mut(3).unwrap().show = "file:/a/lib.rs".into();
+    assert!(!t.has_picker_query());
+
+    // Opening the pane title menu with a query counts too.
+    t.menu = Some(3);
+    assert!(t.has_picker_query());
+}

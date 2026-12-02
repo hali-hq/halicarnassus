@@ -24,6 +24,42 @@ fn the_workspace_is_about_the_thread_focused_last() {
 }
 
 #[test]
+fn tagged_workspace_picks_most_recent_thread_belonging_to_its_project() {
+    // Mixed-project split: Project A worktree (pane 10) + Project B thread (pane 11),
+    // with foreign thread B focused. Must publish A's worktree thread, not B.
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    t.root.pane_mut(3).unwrap().show = String::new();
+    t.root.insert(3, Pane::new(10, "thread:a-wt"), Axis::Horizontal, false, &mut next);
+    t.root.insert(10, Pane::new(11, "thread:b1"), Axis::Horizontal, false, &mut next);
+    t.next_id = next;
+    t.project = Some("/repo-a".into());
+    t.focus(10);
+    t.focus(11);
+
+    let project_of = |thread: &str| match thread {
+        "a-wt" | "a-main" => Some("/repo-a".into()),
+        "b1" => Some("/repo-b".into()),
+        "remote:srv1:r1" => Some("remote:srv1:/srv/a".into()),
+        "remote:srv1:r2" => Some("remote:srv1:/srv/b".into()),
+        _ => None,
+    };
+    assert_eq!(t.workspace_thread_with(project_of).as_deref(), Some("a-wt"));
+
+    // If only a foreign thread is present, no eligible thread exists -> None.
+    t.root.pane_mut(10).unwrap().show = "panel:hal.files/files".into();
+    assert_eq!(t.workspace_thread_with(project_of), None);
+
+    // Tagged remote workspace: picks matching remote thread even when foreign remote is focused.
+    t.project = Some("remote:srv1:/srv/a".into());
+    t.root.pane_mut(10).unwrap().show = "thread:remote:srv1:r1".into();
+    t.root.pane_mut(11).unwrap().show = "thread:remote:srv1:r2".into();
+    t.focus(10);
+    t.focus(11);
+    assert_eq!(t.workspace_thread_with(project_of).as_deref(), Some("remote:srv1:r1"));
+}
+
+#[test]
 fn neighbors_by_direction() {
     // Sidebar (2) · 3 · [10 over 11].
     let mut t = Tiling::default();

@@ -1222,6 +1222,22 @@ pub fn setup_failure(out: &str) -> bool {
     .any(|hint| lower.contains(hint))
 }
 
+/// Whether a failed `gh repo view` output confirms the folder is not a GitHub
+/// checkout (not a git repo or no GitHub remote), as opposed to a transient
+/// auth, network, timeout or spawn failure that should be retried later.
+pub fn is_no_remote_error(out: &str) -> bool {
+    let lower = out.to_ascii_lowercase();
+    [
+        "not a git repository",
+        "none of the git remotes configured for this repository point to a known github host",
+        "no git remotes",
+        "no git remote",
+        "not a github repository",
+    ]
+    .iter()
+    .any(|hint| lower.contains(hint))
+}
+
 /// Explain a failed operation using the relevant diagnostic from gh.
 pub fn failure(out: &str) -> String {
     let lower = out.to_lowercase();
@@ -1594,5 +1610,21 @@ mod tests {
             found[0],
             Event::Review { author, verdict: Verdict::Approved, .. } if author == "reviewer"
         ));
+    }
+
+    #[test]
+    fn distinguishes_no_remote_from_transient_repo_probe_errors() {
+        assert!(is_no_remote_error(
+            "failed to run git: fatal: not a git repository (or any of the parent directories): .git"
+        ));
+        assert!(is_no_remote_error(
+            "none of the git remotes configured for this repository point to a known GitHub host"
+        ));
+        assert!(is_no_remote_error("no git remotes found"));
+        assert!(!is_no_remote_error("gh: Bad credentials (HTTP 401)"));
+        assert!(!is_no_remote_error("dial tcp: lookup api.github.com: no such host"));
+        assert!(!is_no_remote_error("could not determine base repository"));
+        assert!(!is_no_remote_error("gh: command not found"));
+        assert!(!is_no_remote_error(""));
     }
 }

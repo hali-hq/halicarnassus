@@ -51,6 +51,46 @@ impl Tiling {
                 .any(|id| self.root.pane(id).is_some_and(|p| p.show.is_empty()))
     }
 
+    /// Whether an open picker currently has a non-empty search query (the only
+    /// time `search_files` runs and `Topic::Files` updates matter).
+    pub fn has_picker_query(&self) -> bool {
+        self.query.as_ref().is_some_and(|(id, q)| {
+            !q.trim().is_empty()
+                && (self.menu == Some(*id)
+                    || self.root.pane(*id).is_some_and(|p| p.show.is_empty()))
+        })
+    }
+
+    /// Local folder for this workspace's picker file search: its eligible
+    /// thread's checkout (`host::thread_location`), else the workspace's tagged
+    /// project folder, never remote paths.
+    pub(super) fn workspace_folder(&self) -> Option<String> {
+        let thread = self.workspace_thread();
+        Self::resolve_picker_folder(thread.as_deref(), self.project.as_deref(), |t| {
+            let loc = host::thread_location(t)?;
+            Some(loc.checkout.unwrap_or(loc.dir))
+        })
+    }
+
+    /// Pure core of [`Tiling::workspace_folder`], parameterized on thread
+    /// checkout lookup for tests.
+    pub(super) fn resolve_picker_folder(
+        thread: Option<&str>,
+        project: Option<&str>,
+        thread_folder: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<String> {
+        if let Some(t) = thread {
+            if hal_sdk::is_remote(t) {
+                return None;
+            }
+            if let Some(dir) = thread_folder(t).filter(|d| !d.is_empty() && !hal_sdk::is_remote(d))
+            {
+                return Some(dir);
+            }
+        }
+        project.filter(|p| !p.is_empty() && !hal_sdk::is_remote(p)).map(str::to_owned)
+    }
+
     pub(super) fn query_for(&self, pane: u32) -> &str {
         match &self.query {
             Some((id, q)) if *id == pane => q,
@@ -122,12 +162,14 @@ impl Tiling {
 
     /// ↑/↓ move the highlight, Enter shows it, Escape gives up.
     pub(super) fn picker_key(&mut self, pane: u32, key: &str) -> bool {
-        let catalog = self.pickable(with_files(host::catalog(), self.query_for(pane)));
+        let query = self.query_for(pane).to_owned();
+        let folder = (!query.trim().is_empty()).then(|| self.workspace_folder()).flatten();
+        let catalog = self.pickable(with_files(host::catalog(), &query, folder.as_deref()));
         let (recent, active, live, open) =
             (host::recent(), active_ref(), live_now(), self.open_references());
         let ranking =
             Ranking { recent: &recent, active: active.as_deref(), live: &live, open: &open };
-        let rows = picker_items(&catalog, self.query_for(pane), &ranking);
+        let rows = picker_items(&catalog, &query, &ranking);
         match key {
             "up" | "down" => {
                 self.picked = match key {
@@ -172,7 +214,8 @@ impl Tiling {
     pub(super) fn picker(&self, pane: &Pane, cx: &Ctx, fill: bool) -> El {
         let id = pane.id;
         let query = self.query_for(id);
-        let catalog = self.pickable(with_files(cx.catalog.clone(), query));
+        let folder = (!query.trim().is_empty()).then(|| self.workspace_folder()).flatten();
+        let catalog = self.pickable(with_files(cx.catalog.clone(), query, folder.as_deref()));
         let rows = picker_items(&catalog, query, &cx.ranking());
         let searching = !query.trim().is_empty();
         let now = cx.now();
@@ -408,25 +451,43 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// `catalog`, and while something is typed, the files of the active
-/// thread's project that match it (not already in the catalog), so a pane
+/// Clear the cached file search (called on `HostEvent::FilesChanged` so a
+/// cold index that initially returned empty populates as soon as it finishes).
+pub fn clear_file_search() {
+    FILE_SEARCH.with_borrow_mut(|last| *last = None);
+}
+
+/// `catalog`, and while something is typed, the files of the workspace's
+/// local folder `cwd` that match it (not already in the catalog), so a pane
 /// can open any file, not just the open ones.
-pub(super) fn with_files(mut catalog: Vec<CatalogItem>, query: &str) -> Vec<CatalogItem> {
+pub(super) fn with_files(
+    catalog: Vec<CatalogItem>,
+    query: &str,
+    cwd: Option<&str>,
+) -> Vec<CatalogItem> {
+    with_files_using(catalog, query, cwd, host::search_files)
+}
+
+/// Pure/testable core of [`with_files`], parameterized on `search_files`.
+pub(super) fn with_files_using(
+    mut catalog: Vec<CatalogItem>,
+    query: &str,
+    cwd: Option<&str>,
+    search: impl FnOnce(&str, &str, u32) -> Vec<String>,
+) -> Vec<CatalogItem> {
     let query = query.trim();
-    let Some(cwd) = (!query.is_empty())
-        .then(host::active_thread)
-        .flatten()
-        .and_then(|t| host::thread(&t))
-        .map(|t| t.cwd)
-        .filter(|cwd| !hal_sdk::is_remote(cwd))
-    else {
+    if query.is_empty() {
+        clear_file_search();
+        return catalog;
+    }
+    let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty() && !hal_sdk::is_remote(cwd)) else {
         return catalog;
     };
-    let key = (cwd.clone(), query.to_owned());
+    let key = (cwd.to_owned(), query.to_owned());
     let found = FILE_SEARCH.with_borrow_mut(|last| match last {
         Some((k, found)) if *k == key => found.clone(),
         _ => {
-            let found = host::search_files(&cwd, query, SHOWN_FILES);
+            let found = search(cwd, query, SHOWN_FILES);
             *last = Some((key, found.clone()));
             found
         }

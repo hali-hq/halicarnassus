@@ -13,12 +13,13 @@
 //! of every item it has already read, so streaming threads don't re-read old
 //! items.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 
 use hal_sdk::{json::Value, *};
 
 use crate::gh::{self, Key};
+use crate::list::RepoProbe;
 
 /// Shell tool names across supported agent providers (Claude Code, Codex,
 /// Antigravity). Only shell calls that run `gh pr create` or `gh pr checkout`
@@ -399,30 +400,33 @@ pub fn thread_label(t: &ThreadSummary) -> String {
 /// main checkout's repository).
 pub fn repo_for_path<'a>(
     path: &str,
-    repo_by_folder: &'a HashMap<String, String>,
+    repo_probes: &'a HashMap<String, RepoProbe>,
 ) -> Option<&'a str> {
-    if let Some(repo) = repo_by_folder.get(path) {
-        return Some(repo.as_str());
+    if let Some(repo) = repo_probes.get(path).and_then(RepoProbe::repo) {
+        return Some(repo);
     }
     let candidate = Path::new(path);
-    repo_by_folder
+    repo_probes
         .iter()
-        .filter(|(dir, _)| candidate.starts_with(Path::new(dir)))
-        .max_by_key(|(dir, _)| dir.len())
-        .map(|(_, repo)| repo.as_str())
+        .filter_map(|(dir, probe)| {
+            let repo = probe.repo()?;
+            candidate.starts_with(Path::new(dir)).then_some((dir.len(), repo))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, repo)| repo)
 }
 
 /// Open projects whose own folder belongs to `slug` (ignoring non-repo parent
 /// folders that merely happen to contain a checkout).
 pub fn matching_projects<'a>(
     projects: &'a [Project],
-    repo_by_folder: &HashMap<String, String>,
+    repo_probes: &HashMap<String, RepoProbe>,
     slug: &str,
 ) -> Vec<&'a Project> {
     projects
         .iter()
         .filter(|p| {
-            repo_for_path(&p.path, repo_by_folder).is_some_and(|r| r.eq_ignore_ascii_case(slug))
+            repo_for_path(&p.path, repo_probes).is_some_and(|r| r.eq_ignore_ascii_case(slug))
         })
         .collect()
 }
@@ -431,10 +435,10 @@ pub fn matching_projects<'a>(
 /// (so callers show a project picker instead of guessing).
 pub fn matching_project<'a>(
     projects: &'a [Project],
-    repo_by_folder: &HashMap<String, String>,
+    repo_probes: &HashMap<String, RepoProbe>,
     slug: &str,
 ) -> Option<&'a Project> {
-    let matches = matching_projects(projects, repo_by_folder, slug);
+    let matches = matching_projects(projects, repo_probes, slug);
     (matches.len() == 1).then(|| matches[0])
 }
 
@@ -442,16 +446,16 @@ pub fn matching_project<'a>(
 pub fn repo_of_thread<'a>(
     cwd: &str,
     location: Option<&WorkLocation>,
-    repo_by_folder: &'a HashMap<String, String>,
+    repo_probes: &'a HashMap<String, RepoProbe>,
 ) -> Option<&'a str> {
     location
         .and_then(|loc| {
             loc.checkout
                 .as_deref()
-                .and_then(|c| repo_for_path(c, repo_by_folder))
-                .or_else(|| repo_for_path(&loc.dir, repo_by_folder))
+                .and_then(|c| repo_for_path(c, repo_probes))
+                .or_else(|| repo_for_path(&loc.dir, repo_probes))
         })
-        .or_else(|| repo_for_path(cwd, repo_by_folder))
+        .or_else(|| repo_for_path(cwd, repo_probes))
 }
 
 /// Whether a thread's `location` is on `head_branch` in `slug`. Requires a
@@ -460,36 +464,42 @@ pub fn repo_of_thread<'a>(
 pub fn branch_matches(
     cwd: &str,
     location: &WorkLocation,
-    repo_by_folder: &HashMap<String, String>,
+    repo_probes: &HashMap<String, RepoProbe>,
     slug: &str,
     head_branch: &str,
 ) -> bool {
     if head_branch.is_empty() || location.branch.as_deref() != Some(head_branch) {
         return false;
     }
-    match repo_of_thread(cwd, Some(location), repo_by_folder) {
+    match repo_of_thread(cwd, Some(location), repo_probes) {
         Some(r) => r.eq_ignore_ascii_case(slug),
         None => false,
     }
 }
 
 /// Unique folders worth asking `gh repo view` for among `projects` and `threads`.
-/// Skips folders already covered by a probed ancestor (such as worktrees under
+/// Skips folders already tracked in `probes` and thread folders covered by a
+/// confirmed repository ancestor (such as worktrees under
 /// `<main>/.claude/worktrees/<name>`).
 pub fn unprobed_folders(
     projects: &[Project],
     threads: &[ThreadSummary],
-    probed: &HashSet<String>,
+    probes: &HashMap<String, RepoProbe>,
 ) -> Vec<String> {
     let mut folders: Vec<String> = Vec::new();
     for p in projects {
-        if !p.path.is_empty() && !probed.contains(&p.path) && !folders.contains(&p.path) {
+        if !p.path.is_empty() && !probes.contains_key(&p.path) && !folders.contains(&p.path) {
             folders.push(p.path.clone());
         }
     }
     let covered = |path: &str, added: &[String]| {
+        if probes.contains_key(path) {
+            return true;
+        }
         let candidate = Path::new(path);
-        probed.iter().any(|dir| candidate.starts_with(Path::new(dir)))
+        probes
+            .iter()
+            .any(|(dir, probe)| probe.repo().is_some() && candidate.starts_with(Path::new(dir)))
             || added.iter().any(|dir| candidate.starts_with(Path::new(dir)))
     };
     for t in threads {
@@ -543,8 +553,8 @@ mod tests {
     #[test]
     fn matches_worktree_branches_and_rejects_other_repos() {
         let mut repos = HashMap::new();
-        repos.insert("/src/app".into(), "acme/app".into());
-        repos.insert("/src/other".into(), "acme/other".into());
+        repos.insert("/src/app".into(), RepoProbe::Found("acme/app".into()));
+        repos.insert("/src/other".into(), RepoProbe::Found("acme/other".into()));
 
         // Claude Code worktree: thread.cwd is main checkout, location is inside .claude/worktrees.
         let wt_loc = WorkLocation {
@@ -603,7 +613,7 @@ mod tests {
         assert!(matching_project(&projects, &repos, "acme/missing").is_none());
 
         // Multiple checkouts of the same repo return None so the picker is shown.
-        repos.insert("/src/app-2".into(), "acme/app".into());
+        repos.insert("/src/app-2".into(), RepoProbe::Found("acme/app".into()));
         let two = vec![
             Project {
                 path: "/src/app".into(),
@@ -626,7 +636,8 @@ mod tests {
         assert_eq!(matching_projects(&two, &repos, "acme/app").len(), 2);
 
         // Worktree thread cwd under an already-probed main checkout is skipped.
-        let probed: HashSet<String> = ["/src/app".into()].into_iter().collect();
+        let mut probed: HashMap<String, RepoProbe> = HashMap::new();
+        probed.insert("/src/app".into(), RepoProbe::Found("acme/app".into()));
         let threads = vec![ThreadSummary {
             id: "t1".into(),
             title: None,

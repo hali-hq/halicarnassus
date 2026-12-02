@@ -31,7 +31,7 @@ use hal_sdk::{
 use crate::{
     Loaded, MutationKind, Overlay, Patch, PrState, PrUi, Prs, Tab,
     gh::{self, CheckState, Event, FileChange, Key, LineKind, Mergeable, Pr, ReviewKind, State},
-    list::{Ask, ListTab, search_query},
+    list::{Ask, FolderState, ListTab, ProbeRetry, ScopeMode, ScopeResolution, search_query},
     view::{self, verdict_look},
     when,
 };
@@ -1820,29 +1820,35 @@ impl Prs {
     fn render_phone_list(&mut self, view: &ViewInfo) -> El {
         let folder = self.panes.get(view.id).and_then(|p| p.phone.as_ref()?.project.clone());
         self.phone_lists.insert(view.id);
-        // The project's repository: what the list searches, unless picked.
-        if let Some(folder) = &folder {
-            self.probe_repo(folder);
-        }
-        let repo = folder.as_ref().and_then(|f| self.repo_by_folder.get(f).cloned());
+        self.expire_repo_probes(host::now());
         let scope_set =
             self.panes.get(view.id).and_then(|p| p.phone.as_ref()).is_some_and(|p| p.scope_set);
-        let ask = self.panes.get_or_default(view.id).ask.get_or_insert_with(Ask::default);
-        if ask.folder.is_none() {
-            ask.folder.clone_from(&folder);
+        let need_initial_probe = {
+            let ask = self.panes.get_or_default(view.id).ask.get_or_insert_with(Ask::default);
+            if scope_set {
+                ask.scope_mode = ScopeMode::Manual;
+            }
+            let next_folder = FolderState::from_option(folder.clone());
+            if ask.folder.is_unchecked() || ask.folder != next_folder {
+                ask.folder = next_folder;
+                if ask.scope_mode == ScopeMode::Auto {
+                    ask.scope = None;
+                }
+                true
+            } else {
+                false
+            }
+        };
+        // The project's repository: what the list searches, unless picked.
+        if let Some(folder) = &folder {
+            let retry = if need_initial_probe { ProbeRetry::Failed } else { ProbeRetry::Never };
+            self.probe_repo(folder, retry);
         }
-        if !scope_set && repo.is_some() && ask.scope != repo {
-            ask.scope.clone_from(&repo);
-        }
-        // Not before the project's repository is known: that search would
-        // be thrown away.
-        let pending = !scope_set
-            && repo.is_none()
-            && folder.as_ref().is_some_and(|f| self.repo_folders.contains(f))
-            && self
-                .jobs
-                .values()
-                .any(|j| matches!(j, crate::Job::Repo(f) if Some(f) == folder.as_ref()));
+        self.apply_resolved_scope(view.id);
+        let repo = folder.as_ref().and_then(|f| self.repo_probes.get(f)?.repo().map(str::to_owned));
+        // Not before the project's repository is known (or timed out / failed):
+        // that search would be thrown away.
+        let pending = matches!(self.scope_resolution(view.id), ScopeResolution::Pending);
         if !pending {
             self.fetch_view_list(view.id, false);
         }
@@ -1851,15 +1857,19 @@ impl Prs {
             self.schedule_thread_scan(0);
         }
         let Some(ask) = self.ask(view.id) else { return div() };
-        let query = search_query(ask.tab, ask.scope.as_deref(), "");
-        let list = query.as_ref().and_then(|q| self.lists.get(q));
+        let scope = if pending { None } else { ask.scope.as_deref() };
+        let list = if pending {
+            None
+        } else {
+            search_query(ask.tab, scope, "").and_then(|q| self.lists.get(&q))
+        };
         list_view(&ListModel {
             tab: ask.tab,
-            scope: ask.scope.as_deref(),
+            scope,
             repo: repo.as_deref(),
             rows: list.filter(|l| l.fetched > 0 || !l.rows.is_empty()).map(|l| l.rows.as_slice()),
             total: list.map_or(0, |l| l.total),
-            reading: list.is_some_and(|l| l.reading.is_some()),
+            reading: pending || list.is_some_and(|l| l.reading.is_some()),
             error: list.and_then(|l| l.error.as_deref()),
             linked: &self.pr_to_thread,
             picking: self
@@ -1938,7 +1948,14 @@ impl Prs {
                     ask.tab = tab;
                 }
             }
-            "list-refresh" => self.fetch_view_list(view, true),
+            "list-refresh" => {
+                self.expire_repo_probes(host::now());
+                if let Some(folder) = self.retryable_auto_folder(view, ProbeRetry::Explicit) {
+                    self.probe_repo(&folder, ProbeRetry::Explicit);
+                } else {
+                    self.fetch_view_list(view, true);
+                }
+            }
             "noop" => return true,
             _ => return false,
         }

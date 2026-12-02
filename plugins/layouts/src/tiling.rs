@@ -61,6 +61,8 @@ use self::{
 pub use self::{
     drag::{DRAG_DRAWN, DRAG_PREFIXES, DRAG_WATCH, GLIDE_PREFIX, REF_DRAWN, REF_HOVER},
     focus::Dir,
+    open::after_replace_in_pane,
+    picker::{clear_file_search, is_launcher},
     presets::Preset,
     render::title_of,
     resize::focus_resize_field,
@@ -409,18 +411,28 @@ impl Pane {
 
     /// Show `reference` instead of what it shows, which ⌘[ can go back to.
     fn navigate(&mut self, reference: &str) {
-        if self.show == reference {
-            return;
+        navigate_history(&mut self.show, &mut self.back, &mut self.forward, reference);
+    }
+
+    /// Replace `old` with `new` in whichever tab of this pane currently shows
+    /// `old` (active or hidden), without switching tabs. Returns `Some(true)`
+    /// if the active tab was replaced, `Some(false)` if a hidden tab was
+    /// replaced, or `None` if no tab shows `old` (or `old == new`).
+    pub(super) fn replace_tab_reference(&mut self, old: &str, new: &str) -> Option<bool> {
+        if old == new {
+            return None;
         }
-        let old = std::mem::replace(&mut self.show, reference.to_owned());
-        if is_place(&old) {
-            self.back.retain(|r| *r != old);
-            self.back.push(old);
-            if self.back.len() > MAX_HISTORY {
-                self.back.remove(0);
+        if self.show == old {
+            self.navigate(new);
+            return Some(true);
+        }
+        for tab in &mut self.tabs {
+            if tab.show == old {
+                navigate_history(&mut tab.show, &mut tab.back, &mut tab.forward, new);
+                return Some(false);
             }
         }
-        self.forward.clear();
+        None
     }
 
     /// Step back (or forward) to the nearest place `alive` accepts, dropping
@@ -454,6 +466,29 @@ impl Pane {
     fn is_fixed(&self) -> bool {
         self.show.starts_with("panel:")
     }
+}
+
+/// Replace `show` with `reference`, recording the previous place in `back`
+/// (bounded to [`MAX_HISTORY`]) and clearing `forward`.
+fn navigate_history(
+    show: &mut String,
+    back: &mut Vec<String>,
+    forward: &mut Vec<String>,
+    reference: &str,
+) {
+    if *show == reference {
+        return;
+    }
+    let old = std::mem::replace(show, reference.to_owned());
+    if is_place(&old) {
+        back.retain(|r| *r != old);
+        back.push(old);
+        if back.len() > MAX_HISTORY {
+            let excess = back.len() - MAX_HISTORY;
+            back.drain(..excess);
+        }
+    }
+    forward.clear();
 }
 
 /// How [`Tiling::put`] shows something in the pane it targets.

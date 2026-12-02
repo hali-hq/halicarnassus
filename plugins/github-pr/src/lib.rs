@@ -48,7 +48,7 @@ mod phone;
 mod threads;
 mod view;
 
-use list::{Ask, List};
+use list::{Ask, FolderState, LaunchState, List, ProbeRetry, RepoProbe, ScopeMode};
 
 use gh::{DiffLine, FileChange, Key, MergeMethod, Pr, ReviewKind};
 
@@ -324,6 +324,18 @@ impl PrState {
     }
 }
 
+/// Targeted pane metadata captured when a launcher starts `gh pr view`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LaunchTarget {
+    /// Layout slot of the originating pane (survives workspace switches).
+    pub slot: String,
+    /// Expected reference in that pane (`hal.github-pr:new`).
+    pub shown: String,
+    /// Pane's [`Ask::launch_gen`] when the lookup started; mismatches mean a
+    /// manual user action superseded the lookup.
+    pub generation: u64,
+}
+
 enum Job {
     /// Reading a pull request; `bool` is true when triggered by a live
     /// `review.submitted` event so newly submitted reviews notify the user.
@@ -332,10 +344,10 @@ enum Job {
     Files(String, u64),
     /// A file's patch: the pull request, its files' generation, the path.
     Patch(String, u64, String),
-    /// Find a pull request's URL. With a view (by its id and what it
-    /// shows): the branch's, the launcher looking there, which may well
-    /// have none. Without: Claude asked, so open it where the layout likes.
-    Resolve(Option<(u64, String)>),
+    /// Find a pull request's URL. With a target: the branch's, the launcher
+    /// looking there, which may well have none. Without: Claude asked, so open
+    /// it where the layout likes.
+    Resolve(Option<LaunchTarget>),
     /// A list's search.
     List(String),
     /// Which repository a checkout is (its folder path).
@@ -379,14 +391,11 @@ struct Prs {
     redirected: HashSet<u64>,
     /// Lists, by their search.
     lists: HashMap<String, List>,
-    /// The repository lists search (`None`: all of GitHub), and those the
-    /// picker offers.
-    scope: Option<String>,
+    /// Repositories offered in the scope picker (remembered in `kv`).
     scopes: Vec<String>,
-    /// Checkouts whose repository `gh` was asked for (it goes in `scopes`).
-    repo_folders: HashSet<String>,
-    /// Checkout folder → `owner/repo`.
-    repo_by_folder: HashMap<String, String>,
+    /// Per-folder repository discovery state (`gh repo view`), shared across
+    /// desktop lists, phone lists, and background project scans.
+    repo_probes: HashMap<String, RepoProbe>,
     /// Tracked pull-request links per thread (transcript + branch PR).
     thread_links: HashMap<String, drawer::ThreadLinks>,
     /// Threads currently shown in conversation drawer / summary views (drives
@@ -466,25 +475,8 @@ impl Plugin for Prs {
         self.load_scope();
         self.load_dismissed_links();
         self.load_notify_settings();
-        // Each pane's tabs and repository, kept over a reload.
-        let panes = previous.as_deref().and_then(json::Value::parse);
-        let panes = panes.as_ref().and_then(|p| p.get("panes")).and_then(json::Value::as_object);
-        for (slot, pane) in panes.into_iter().flatten() {
-            let text = |k: &str| pane.get(k).and_then(json::Value::as_str).map(str::to_owned);
-            let mut state = PaneState::default();
-            if let Some(name) = text("pr") {
-                let tab = text("tab").as_deref().and_then(Tab::parse).unwrap_or_default();
-                state.pr = Some(PrUi { name, tab, ..PrUi::default() });
-            }
-            if let Some(tab) = text("list").as_deref().and_then(list::ListTab::parse) {
-                let scope = text("scope").filter(|s| gh::is_repo(s));
-                let search = text("search").unwrap_or_default();
-                let typed = search.clone();
-                state.ask = Some(Ask { tab, scope, search, typed, ..Ask::default() });
-            }
-            if state.pr.is_some() || state.ask.is_some() {
-                self.panes.insert_slot(slot.clone(), state);
-            }
+        if let Some(raw) = previous.as_deref() {
+            self.restore_panes_json(raw);
         }
         // Runs from before a reload: their answers would come to nobody.
         for info in process::list() {
@@ -505,34 +497,7 @@ impl Plugin for Prs {
     }
 
     fn save_state(&self) -> Option<String> {
-        use json::Value;
-        let mut panes: std::collections::BTreeMap<String, Value> = Default::default();
-        // A phone's views are mounted again after a reload, afresh.
-        let slots =
-            self.panes.iter_slots().filter(|(slot, _)| !slot.starts_with(phone::SLOT_PREFIX));
-        for (slot, state) in slots {
-            let mut pane = std::collections::BTreeMap::new();
-            if let Some(ui) = &state.pr {
-                pane.insert("pr".to_owned(), Value::String(ui.name.clone()));
-                pane.insert("tab".to_owned(), Value::String(ui.tab.name().to_owned()));
-            }
-            if let Some(ask) = &state.ask {
-                pane.insert("list".to_owned(), Value::String(ask.tab.name().to_owned()));
-                if let Some(scope) = &ask.scope {
-                    pane.insert("scope".to_owned(), Value::String(scope.clone()));
-                }
-                // The box keeps its text over a reload: so does its search.
-                if !ask.search.is_empty() {
-                    pane.insert("search".to_owned(), Value::String(ask.search.clone()));
-                }
-            }
-            if !pane.is_empty() {
-                panes.insert(slot.to_owned(), Value::Object(pane));
-            }
-        }
-        let mut state = std::collections::BTreeMap::new();
-        state.insert("panes".to_owned(), Value::Object(panes));
-        Some(Value::Object(state).to_string())
+        Some(self.save_panes_json())
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -564,25 +529,41 @@ impl Plugin for Prs {
         self.panes.learn(view.id);
         if shows == LAUNCHER || shows == LIST {
             self.list_views.insert(view.id);
-            let default_scope = self.scope.clone();
-            let ask = self
-                .panes
-                .get_or_default(view.id)
-                .ask
-                .get_or_insert_with(|| Ask { scope: default_scope, ..Ask::default() });
-            if ask.folder.is_none() {
-                ask.folder = workspace::here().or_active_thread().folder();
-            }
+            let slot_bound = self.panes.slot(view.id).is_some();
+            // Fresh desktop panes start in Auto mode with no scope (never
+            // pre-seeded from global kv "scope") so repo discovery scopes them
+            // to this workspace first.
+            let ask = self.panes.get_or_default(view.id).ask.get_or_insert_with(Ask::default);
+            // Capture workspace folder only once bound to a layout slot so an
+            // off-screen pane returning to screen doesn't capture another
+            // workspace's folder before its saved slot state replaces interim.
+            let need_initial_probe = if slot_bound && ask.folder.is_unchecked() {
+                ask.folder =
+                    FolderState::from_option(workspace::here().or_active_thread().folder());
+                true
+            } else {
+                false
+            };
             // Just swapped in for a pull request by `/`: the keyboard (after
             // this frame: the pane it replaced is still going away in it,
             // and a focus asked for now is lost with it).
             if std::mem::take(&mut ask.focus_pending) {
                 focus_soon(view.id);
             }
+            if slot_bound
+                && need_initial_probe
+                && let Some(folder) = self.ask(view.id).and_then(|a| a.folder.to_option())
+            {
+                // Retry once if an earlier background scan left this folder Failed.
+                self.probe_repo(&folder, ProbeRetry::Failed);
+            }
             // Wait until the view's slot is learned before auto-launching so
             // returning to an off-screen workspace whose launcher already ran
             // doesn't re-run `gh pr view` or steal focus on Frame 1.
-            if shows == LAUNCHER && !ask.launched && self.panes.slot(view.id).is_some() {
+            if shows == LAUNCHER
+                && slot_bound
+                && self.ask(view.id).is_none_or(|a| a.launch == LaunchState::Idle)
+            {
                 self.launch(view);
             }
         } else {
@@ -732,6 +713,7 @@ impl Plugin for Prs {
                 if self.ticking.as_ref().is_some_and(|(t, _)| *t == token) {
                     self.ticking = None;
                     self.expire_drawer_timeouts();
+                    self.expire_repo_probes(host::now());
                     host::request_render();
                 } else if self.settling.as_ref() == Some(&token) {
                     self.settling = None;
@@ -768,7 +750,7 @@ impl Plugin for Prs {
                 for v in views.iter().filter(|v| v.reference == launcher) {
                     self.panes.learn_from(v.id, &views);
                     if let Some(ask) = self.panes.get_mut(v.id).and_then(|p| p.ask.as_mut()) {
-                        ask.launched = false;
+                        ask.reset_launch();
                     }
                 }
                 host::open(&launcher, Placement::Auto);
@@ -820,10 +802,9 @@ impl Plugin for Prs {
                     st.fetched = 0;
                     st.no_events = false;
                 }
-                self.repo_folders.clear();
+                self.repo_probes.retain(|_, state| !matches!(state, RepoProbe::Failed(_)));
                 for ask in self.panes.values_mut().filter_map(|p| p.ask.as_mut()) {
-                    ask.launched = false;
-                    ask.looking = false;
+                    ask.reset_launch();
                 }
                 for links in self.thread_links.values_mut() {
                     links.checked_branch = None;
@@ -1541,7 +1522,7 @@ impl Prs {
                 }
             }
             Job::List(query) => self.listed(id, &query, &out, ok),
-            Job::Repo(folder) => self.repo_found(&folder, &out, ok),
+            Job::Repo(folder) => self.repo_found(id, &folder, &out, ok),
             Job::Mutate(name) => self.mutated(id, &name, &out, ok, cut),
             Job::ThreadBranch(thread, dir, branch) => {
                 self.thread_branch_resolved(id, &thread, &dir, &branch, &out, ok);
@@ -1549,27 +1530,18 @@ impl Prs {
             Job::Resolve(target) => {
                 let key = out.lines().rev().find_map(Key::parse).filter(|_| ok);
                 match (key, target) {
-                    // The branch's, after the user picked another meanwhile
-                    // (or left the list): theirs wins.
-                    (Some(_), Some((view, _)))
-                        if !(self.list_views.contains(&view)
-                            && self.ask(view).is_some_and(|a| a.looking)) => {}
-                    (Some(key), Some((view, shown))) => {
-                        self.leave_list(view);
-                        // The keyboard only if it's still in that pane: the
-                        // user may have gone on while gh looked.
-                        let keep = host::focused_view() == Some(view);
-                        self.show_instead(&shown, &key, keep);
+                    (key, Some(target)) => {
+                        let err = fail(&out);
+                        if let Some((slot, shown, new_ref, keep_focus)) = self
+                            .finish_branch_resolve(target, key, &out, &err, |v| {
+                                host::focused_view() == Some(v)
+                            })
+                        {
+                            self.replace_in_pane(&slot, &shown, &new_ref, keep_focus);
+                        }
                     }
                     // Claude asked (`call`): don't take the user's keyboard.
                     (Some(key), None) => self.open(&key, false),
-                    // The branch has none: the list is what's wanted.
-                    (None, Some((view, _))) => {
-                        if let Some(ask) = self.ask_mut(view) {
-                            ask.looking = false;
-                            ask.note = Some(fail(&out));
-                        }
-                    }
                     (None, None) => notify_error("Couldn't find the pull request", &fail(&out)),
                 }
             }
@@ -1749,6 +1721,95 @@ impl Prs {
         }
     }
 
+    /// Serialize per-pane state for hot reload (desktop slots only).
+    pub(crate) fn save_panes_json(&self) -> String {
+        use json::Value;
+        let mut panes: std::collections::BTreeMap<String, Value> = Default::default();
+        // A phone's views are mounted again after a reload, afresh.
+        let slots =
+            self.panes.iter_slots().filter(|(slot, _)| !slot.starts_with(phone::SLOT_PREFIX));
+        for (slot, state) in slots {
+            let mut pane = std::collections::BTreeMap::new();
+            if let Some(ui) = &state.pr {
+                pane.insert("pr".to_owned(), Value::String(ui.name.clone()));
+                pane.insert("tab".to_owned(), Value::String(ui.tab.name().to_owned()));
+            }
+            if let Some(ask) = &state.ask {
+                pane.insert("list".to_owned(), Value::String(ask.tab.name().to_owned()));
+                pane.insert(
+                    "scope_mode".to_owned(),
+                    Value::String(ask.scope_mode.name().to_owned()),
+                );
+                if let Some(scope) = &ask.scope {
+                    pane.insert("scope".to_owned(), Value::String(scope.clone()));
+                }
+                if let Some(folder) = ask.folder.as_deref() {
+                    pane.insert("folder".to_owned(), Value::String(folder.to_owned()));
+                }
+                if ask.launch == LaunchState::Done {
+                    pane.insert("launched".to_owned(), Value::Bool(true));
+                }
+                // The box keeps its text over a reload: so does its search.
+                if !ask.search.is_empty() {
+                    pane.insert("search".to_owned(), Value::String(ask.search.clone()));
+                }
+            }
+            if !pane.is_empty() {
+                panes.insert(slot.to_owned(), Value::Object(pane));
+            }
+        }
+        let mut state = std::collections::BTreeMap::new();
+        state.insert("panes".to_owned(), Value::Object(panes));
+        Value::Object(state).to_string()
+    }
+
+    /// Restore per-pane state serialized by [`Self::save_panes_json`]. Legacy
+    /// saved lists without `"scope_mode"` restore as [`ScopeMode::Manual`] so
+    /// existing panes keep their choice across upgrade.
+    pub(crate) fn restore_panes_json(&mut self, raw: &str) {
+        let panes = json::Value::parse(raw);
+        let panes = panes.as_ref().and_then(|p| p.get("panes")).and_then(json::Value::as_object);
+        for (slot, pane) in panes.into_iter().flatten() {
+            let text = |k: &str| pane.get(k).and_then(json::Value::as_str).map(str::to_owned);
+            let mut state = PaneState::default();
+            if let Some(name) = text("pr") {
+                let tab = text("tab").as_deref().and_then(Tab::parse).unwrap_or_default();
+                state.pr = Some(PrUi { name, tab, ..PrUi::default() });
+            }
+            if let Some(tab) = text("list").as_deref().and_then(list::ListTab::parse) {
+                let scope_mode = text("scope_mode")
+                    .as_deref()
+                    .and_then(ScopeMode::parse)
+                    .unwrap_or(ScopeMode::Manual);
+                let scope = text("scope").filter(|s| gh::is_repo(s));
+                let folder = text("folder")
+                    .filter(|f| !f.is_empty())
+                    .map_or(FolderState::Unchecked, FolderState::Some);
+                let launch = if pane.get("launched").and_then(json::Value::as_bool).unwrap_or(false)
+                {
+                    LaunchState::Done
+                } else {
+                    LaunchState::Idle
+                };
+                let search = text("search").unwrap_or_default();
+                let typed = search.clone();
+                state.ask = Some(Ask {
+                    tab,
+                    scope_mode,
+                    scope,
+                    folder,
+                    launch,
+                    search,
+                    typed,
+                    ..Ask::default()
+                });
+            }
+            if state.pr.is_some() || state.ask.is_some() {
+                self.panes.insert_slot(slot.clone(), state);
+            }
+        }
+    }
+
     /// Show a pull request in the pane that shows `shown` now.
     fn show_instead(&mut self, shown: &str, key: &Key, focus: bool) {
         if focus {
@@ -1759,25 +1820,94 @@ impl Prs {
         host::request_render();
     }
 
+    /// Replace `shown` with `new_ref` inside the exact layout `slot` (even if
+    /// offscreen or in a hidden tab), keeping focus only when `keep_focus` is
+    /// true and that pane is currently focused in the active workspace.
+    fn replace_in_pane(&mut self, slot: &str, shown: &str, new_ref: &str, keep_focus: bool) {
+        if keep_focus {
+            if let Some(name) = Ref::parse(new_ref).and_then(|r| r.id_of(ID).map(str::to_owned)) {
+                self.focus_next = Some(name);
+            }
+            host::call_plugin(
+                "hal.layouts",
+                "replace-in-pane",
+                &[slot.to_owned(), shown.to_owned(), new_ref.to_owned(), "focus".into()],
+            );
+        } else {
+            host::call_plugin(
+                "hal.layouts",
+                "replace-in-pane",
+                &[slot.to_owned(), shown.to_owned(), new_ref.to_owned()],
+            );
+        }
+        host::request_render();
+    }
+
+    /// Pure state transition when a launcher's delayed `gh pr view` finishes.
+    /// Returns `Some((slot, shown, new_ref, keep_focus))` if a targeted
+    /// `replace-in-pane` call should be dispatched, or `None` if discarded or
+    /// no PR was found. Non-git / no-remote failures leave `ask.note` empty so
+    /// non-git workspaces don't display raw git stderr.
+    pub(crate) fn finish_branch_resolve(
+        &mut self,
+        target: LaunchTarget,
+        key: Option<Key>,
+        raw_out: &str,
+        failure_msg: &str,
+        is_focused: impl FnOnce(u64) -> bool,
+    ) -> Option<(String, String, String, bool)> {
+        let ask = self.panes.by_slot_mut(&target.slot)?.ask.as_mut()?;
+        if ask.launch != LaunchState::Looking || ask.launch_gen != target.generation {
+            return None;
+        }
+        ask.launch = LaunchState::Done;
+        let Some(key) = key else {
+            if !gh::is_no_remote_error(raw_out) && !gh::is_no_remote_error(failure_msg) {
+                ask.note = Some(failure_msg.to_owned());
+            }
+            return None;
+        };
+        ask.review_target = None;
+        let live_view = self.panes.view_for_slot(&target.slot);
+        if let Some(v) = live_view {
+            self.list_views.remove(&v);
+        }
+        let keep_focus = live_view.is_some_and(is_focused);
+        let new_ref = Ref::new(ID, key.to_string()).as_string();
+        Some((target.slot, target.shown, new_ref, keep_focus))
+    }
+
     /// A launcher view: look for the pull request of the branch checked out
     /// in the workspace you're in, else ask.
     fn launch(&mut self, view: &ViewInfo) {
-        let folder = workspace::here().or_active_thread().folder();
+        let Some(slot) = self.panes.slot(view.id).map(str::to_owned) else { return };
+        let folder = self
+            .ask(view.id)
+            .and_then(|a| a.folder.to_option())
+            .or_else(|| workspace::here().or_active_thread().folder());
+        let generation = if let Some(ask) = self.ask_mut(view.id) {
+            ask.launch_gen = ask.launch_gen.wrapping_add(1);
+            ask.launch_gen
+        } else {
+            0
+        };
         let mut result = None;
         if let Some(dir) = &folder {
             let shown = Ref::of(view).map(|r| r.as_string()).unwrap_or_default();
-            let job = Job::Resolve(Some((view.id, shown)));
+            let job = Job::Resolve(Some(LaunchTarget { slot, shown, generation }));
             result = Some(self.spawn(gh::resolve_args(None), dir, job));
         }
         if let Some(ask) = self.ask_mut(view.id) {
-            ask.launched = true;
-            ask.folder = folder;
+            ask.folder = FolderState::from_option(folder);
             ask.note = None;
-            match result {
-                Some(Ok(_)) => ask.looking = true,
-                Some(Err(err)) => ask.error = Some(err),
-                None => {}
-            }
+            ask.launch = match result {
+                Some(Ok(_)) => LaunchState::Looking,
+                Some(Err(err)) => {
+                    ask.error = Some(err);
+                    LaunchState::Done
+                }
+                None => LaunchState::Done,
+            };
         }
         // The pane, not the box: the list's keys work at once; `/` searches.
         focus_soon(view.id);
@@ -1806,9 +1936,32 @@ impl Prs {
     pub(crate) fn leave_list(&mut self, view: u64) {
         self.list_views.remove(&view);
         if let Some(ask) = self.ask_mut(view) {
-            ask.looking = false;
+            ask.cancel_branch_lookup();
             ask.review_target = None;
         }
+    }
+
+    /// Prepare the pane's [`Ask`] when `/` is pressed from pull request `name`:
+    /// a pane with no list state yet scopes directly to `name`'s repo in
+    /// [`ScopeMode::Auto`] (without clobbering global `kv`); a pane that
+    /// already has list state (including a [`ScopeMode::Manual`] choice) keeps
+    /// it.
+    pub(crate) fn prepare_other_list(
+        &mut self,
+        view_id: u64,
+        name: String,
+        folder: impl FnOnce() -> Option<String>,
+    ) {
+        let slug = Key::parse(&name).map(|k| k.slug());
+        let ask = self.panes.get_or_default(view_id).ask.get_or_insert_with(|| Ask {
+            scope_mode: ScopeMode::Auto,
+            scope: slug,
+            folder: FolderState::from_option(folder()),
+            ..Ask::default()
+        });
+        ask.cancel_branch_lookup();
+        ask.back = Some(name);
+        ask.focus_pending = true;
     }
 
     /// A list is shown, on the Mac or a phone: thread scans fill its
@@ -2181,14 +2334,9 @@ impl Prs {
             // From a pull request: the pane's list in its place, Esc comes
             // back, and the list takes the keyboard.
             let Some(name) = name else { return };
-            let default_scope = self.scope.clone();
-            let ask = self
-                .panes
-                .get_or_default(view_id)
-                .ask
-                .get_or_insert_with(|| Ask { scope: default_scope, ..Ask::default() });
-            ask.back = Some(name);
-            ask.focus_pending = true;
+            self.prepare_other_list(view_id, name, || {
+                workspace::here().or_active_thread().folder()
+            });
             let list = Ref::new(ID, LIST).as_string();
             host::call_plugin("hal.layouts", "show-instead", &[reference_of(view_id), list]);
             return;
@@ -2804,8 +2952,7 @@ impl Prs {
         }
         self.probe_project_repos();
         let projects = host::projects();
-        if let Some(matched) =
-            threads::matching_project(&projects, &self.repo_by_folder, &key.slug())
+        if let Some(matched) = threads::matching_project(&projects, &self.repo_probes, &key.slug())
         {
             let path = matched.path.clone();
             self.launch_review_thread(view_id, key, &path, in_list);
@@ -2885,14 +3032,12 @@ impl Prs {
             return;
         }
         let folders =
-            threads::unprobed_folders(&host::projects(), &host::threads(), &self.repo_folders);
+            threads::unprobed_folders(&host::projects(), &host::threads(), &self.repo_probes);
         for folder in folders {
-            match self.spawn(gh::repo_args(), &folder, Job::Repo(folder.clone())) {
-                Err(_) if self.waiting => break,
-                Ok(_) | Err(_) => {
-                    self.repo_folders.insert(folder);
-                }
+            if self.waiting {
+                break;
             }
+            self.probe_repo(&folder, ProbeRetry::Never);
         }
     }
 
@@ -2917,7 +3062,7 @@ impl Prs {
     /// repository checkouts if any are known, else every open project.
     pub(crate) fn candidate_projects(&self, slug: &str) -> Vec<(String, String)> {
         let projects = host::projects();
-        let matched = threads::matching_projects(&projects, &self.repo_by_folder, slug);
+        let matched = threads::matching_projects(&projects, &self.repo_probes, slug);
         if !matched.is_empty() {
             return matched.into_iter().map(|p| (p.path.clone(), p.name.clone())).collect();
         }

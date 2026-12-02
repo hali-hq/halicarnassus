@@ -55,6 +55,16 @@ impl Tiling {
         ids[0]
     }
 
+    /// Whether `pane` is the currently focused pane in this workspace.
+    pub fn is_focused(&self, pane: u32) -> bool {
+        self.focused() == pane
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focus_pane_for_test(&mut self, pane: u32) {
+        self.focus(pane);
+    }
+
     /// Make `pane` the one commands and `open` act on.
     pub(super) fn focus(&mut self, pane: u32) {
         self.focused = pane;
@@ -281,23 +291,51 @@ impl Tiling {
     }
 
     /// The thread this workspace is about: the one shown in the pane focused
-    /// most recently of those showing one (else the first in the tree that
-    /// does). Tabs behind others don't count.
+    /// most recently of those showing an eligible thread (else the first in the
+    /// tree that does). When the workspace is tagged with a project, only
+    /// threads belonging to that project are eligible, so a foreign thread in a
+    /// mixed-project split never hides the workspace's own worktree thread.
+    /// Tabs behind others don't count.
     pub fn workspace_thread(&self) -> Option<String> {
+        if self.project.is_none() {
+            return self.workspace_thread_with(|_| None);
+        }
+        let projects = OnceCell::new();
+        self.workspace_thread_with(|thread| {
+            if hal_sdk::is_remote(thread) {
+                host::remote_thread_info(thread).map(|r| r.project)
+            } else {
+                open::project_holding(projects.get_or_init(host::projects), thread)
+            }
+        })
+    }
+
+    /// Pure core of [`Tiling::workspace_thread`], parameterized on thread →
+    /// owning project lookup for tests.
+    pub(super) fn workspace_thread_with(
+        &self,
+        project_of: impl Fn(&str) -> Option<String>,
+    ) -> Option<String> {
         let mut ids = Vec::new();
         self.root.pane_ids(&mut ids);
+        let mut seen = Vec::with_capacity(ids.len());
         Some(self.focused)
             .into_iter()
             .chain(self.recent.iter().copied())
             .chain(ids.iter().copied())
-            .filter(|id| ids.contains(id))
             .find_map(|id| {
-                self.root
-                    .pane(id)?
-                    .show
-                    .strip_prefix("thread:")
-                    .filter(|t| !t.is_empty())
-                    .map(str::to_owned)
+                if !ids.contains(&id) || seen.contains(&id) {
+                    return None;
+                }
+                seen.push(id);
+                let thread =
+                    self.root.pane(id)?.show.strip_prefix("thread:").filter(|t| !t.is_empty())?;
+                if let Some(project) = self.project.as_deref()
+                    && project_of(thread).as_deref() != Some(project)
+                {
+                    return None;
+                }
+                Some(thread.to_owned())
             })
     }
 
