@@ -88,6 +88,11 @@ pub struct ThreadInfo {
     pub project: String,
     pub cwd: String,
     pub branch: Option<String>,
+    /// How that worktree's branch stands against the default branch; `None`
+    /// while unknown, outside a worktree, or from an older Mac. Defaults to
+    /// `None` in Kotlin and Swift, so code making one needn't name it.
+    #[uniffi(default = None)]
+    pub worktree_status: Option<WorktreeStatus>,
     pub running: bool,
     pub needs_input: bool,
     pub pending_question: bool,
@@ -117,6 +122,32 @@ pub struct ThreadInfo {
     /// Messages waiting in the thread's outbox (queued or steering, not yet in
     /// the transcript).
     pub outbox: Vec<OutgoingMessage>,
+}
+
+/// How a thread's worktree branch stands against its repository's default
+/// branch: the branch icon's color.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum WorktreeStatus {
+    /// Clean, and no commits since the branch was made (faint).
+    Fresh,
+    /// Uncommitted changes, or commits the default branch doesn't have
+    /// (amber).
+    Unmerged,
+    /// Clean, and all its commits are in the default branch (green, the
+    /// merge icon).
+    Merged,
+}
+
+impl WorktreeStatus {
+    /// From the wire; a state this build doesn't know is unknown.
+    fn from_wire(status: proto::WorktreeStatus) -> Option<Self> {
+        match status {
+            proto::WorktreeStatus::Fresh => Some(Self::Fresh),
+            proto::WorktreeStatus::Unmerged => Some(Self::Unmerged),
+            proto::WorktreeStatus::Merged => Some(Self::Merged),
+            proto::WorktreeStatus::Unknown => None,
+        }
+    }
 }
 
 /// Whether a waiting outbox message is already steering the agent or queued for
@@ -182,6 +213,7 @@ impl From<proto::ThreadSummary> for ThreadInfo {
             project: t.project,
             cwd: t.cwd,
             branch: t.branch,
+            worktree_status: t.worktree_status.and_then(WorktreeStatus::from_wire),
             running: t.status == proto::ThreadStatus::Running,
             needs_input: t.needs_input,
             pending_question: t.pending_question,

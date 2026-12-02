@@ -90,6 +90,7 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import kotlin.math.abs
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -462,15 +463,22 @@ fun ThreadScreen(
                                         }
                                     }
                                     thread?.branch?.let { branch ->
-                                        Text(
+                                        WorktreeBranch(
                                             branch,
+                                            thread.worktreeStatus,
                                             style = MaterialTheme.typography.labelMedium.copy(fontFamily = CodeFont),
-                                            color = colors.textFaint,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false),
+                                            // Nothing above merges the header, so the icon and
+                                            // name are one TalkBack stop of their own.
+                                            modifier = Modifier
+                                                .weight(1f, fill = false)
+                                                .semantics(mergeDescendants = true) {},
                                         )
-                                        Text("·", style = MaterialTheme.typography.labelMedium, color = colors.textFaint)
+                                        Text(
+                                            "·",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = colors.textFaint,
+                                            modifier = Modifier.clearAndSetSemantics {},
+                                        )
                                     }
                                     Text(
                                         stringResource(if (running) R.string.thread_running else R.string.thread_idle),

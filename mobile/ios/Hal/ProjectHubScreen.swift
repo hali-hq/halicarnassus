@@ -406,17 +406,20 @@ private struct ThreadMeta: View {
             }
             HStack(spacing: 6) {
                 if let branch {
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 10))
-                        .foregroundStyle(HalColors.textFaint)
-                    Text(branch)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(HalColors.textFaint)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    HStack(spacing: 4) {
+                        WorktreeIcon(status: thread.worktreeStatus).font(.caption2)
+                        Text(branch)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(HalColors.textFaint)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
                 if let model {
-                    if branch != nil { Text("·").font(.caption).foregroundStyle(HalColors.textFaint) }
+                    if branch != nil {
+                        Text("·").font(.caption).foregroundStyle(HalColors.textFaint)
+                            .accessibilityHidden(true)
+                    }
                     Text(model)
                         .font(.caption)
                         .foregroundStyle(HalColors.textFaint)

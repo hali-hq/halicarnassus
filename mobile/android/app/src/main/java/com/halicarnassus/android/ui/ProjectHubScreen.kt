@@ -10,6 +10,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -96,6 +98,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -192,8 +195,10 @@ fun ProjectHubScreen(
     // project, so this runs once per arrival). A panel that isn't listed yet
     // shows once the catalog offers it; one this project never offers leaves
     // it on Threads.
+    // Returns the tab only because lint rejects a remember that returns Unit
+    // (RememberReturnType); the write itself must land before the first frame.
     remember(project) {
-        if (carriedTab != null) host.selectedShow = carriedTab
+        carriedTab?.also { host.selectedShow = it }
     }
     val selectedTab = host.selectedShow?.takeIf { it in order } ?: THREADS_TAB
     val selectedPanel = panelsByKey[selectedTab]
@@ -1003,6 +1008,7 @@ private fun HubDraftRow(draft: NewThreadDraft, onOpen: () -> Unit, onDiscard: ()
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun HubThreadMeta(thread: ThreadInfo) {
     val colors = HalTheme.colors
@@ -1014,9 +1020,12 @@ private fun HubThreadMeta(thread: ThreadInfo) {
     val branch = thread.branch?.takeIf { it.isNotBlank() }
     val model = thread.modelName?.takeIf { it.isNotBlank() }
     if (status == null && branch == null && model == null) return
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
+    // Wraps rather than squeezing: at large text or on a narrow phone, branch and
+    // model move under the status pill instead of shrinking to nothing.
+    FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         status?.let { (label, color) ->
             Text(
@@ -1031,31 +1040,37 @@ private fun HubThreadMeta(thread: ThreadInfo) {
                     .padding(horizontal = 7.dp, vertical = 2.dp),
             )
         }
-        branch?.let {
-            Icon(
-                painterResource(R.drawable.ic_git_branch),
-                contentDescription = null,
-                modifier = Modifier.size(12.dp),
-                tint = colors.textFaint,
-            )
-            Text(
-                it,
-                style = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 12.sp),
-                color = colors.textFaint,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-        }
-        model?.let {
-            if (branch != null) Text("·", style = MaterialTheme.typography.bodySmall, color = colors.textFaint)
-            Text(
-                it,
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.textFaint,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+        if (branch != null || model != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                branch?.let {
+                    WorktreeBranch(
+                        it,
+                        thread.worktreeStatus,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = CodeFont, fontSize = 12.sp),
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+                model?.let {
+                    if (branch != null) {
+                        Text(
+                            "·",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.textFaint,
+                            modifier = Modifier.clearAndSetSemantics {},
+                        )
+                    }
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.textFaint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
         }
     }
 }

@@ -229,6 +229,7 @@ pub fn init(cx: &mut App) {
     cx.observe(&state, |state, cx| {
         let changes = state.update(cx, |s, _| s.take_changes());
         crate::remote::state_changed(&changes, cx);
+        crate::worktree_status::state_changed(&changes, cx);
         state_changed(changes, cx);
     })
     .detach();
@@ -385,13 +386,40 @@ fn settle_threads(cx: &mut App) {
         let Some(thread) = state.read(cx).thread(&id, cx) else {
             continue;
         };
-        let signature = host_api::thread_signature(thread.read(cx));
+        let signature = host_api::thread_signature(thread.read(cx), cx);
         let before = cx.default_global::<ThreadSignatures>().known.insert(id.clone(), signature);
         if before != Some(signature) {
             // The catalog lists threads with their titles and status marks.
             let topics = Topics::of(Topic::Threads).with(Topic::Catalog);
             interests::bump(Change { topics, thread: Some(id), ..Change::default() }, cx);
         }
+    }
+}
+
+/// What `threads` show of their worktrees changed
+/// ([`crate::worktree_status`]), and nothing else did: plugins reading
+/// them in the `threads` topic draw again. Nothing about the catalog
+/// changed, so it isn't bumped.
+pub fn threads_restated(threads: &[String], cx: &mut App) {
+    use interests::{Change, Topics};
+    use runtime::wit::hal::plugin::host::Topic;
+
+    let state = app_state::get(cx);
+    for id in threads {
+        let Some(thread) = state.read(cx).thread(id, cx) else { continue };
+        let signature = host_api::thread_signature(thread.read(cx), cx);
+        let signatures = cx.default_global::<ThreadSignatures>();
+        // Changed otherwise too, and not compared yet: leave it to
+        // `settle_threads`, which owes the catalog a bump for that.
+        if !signatures.pending.contains(id) {
+            signatures.known.insert(id.clone(), signature);
+        }
+        let change = Change {
+            topics: Topics::of(Topic::Threads),
+            thread: Some(id.clone()),
+            ..Change::default()
+        };
+        interests::bump(change, cx);
     }
 }
 

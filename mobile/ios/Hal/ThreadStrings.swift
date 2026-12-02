@@ -34,6 +34,9 @@ extension Strings {
     static let toolFailed = String(localized: "Failed")
     static let toolSucceeded = String(localized: "Done")
     static let backgroundThread = String(localized: "Background thread")
+    static let worktreeMerged = String(localized: "Merged into the default branch")
+    static let worktreeUnmerged = String(localized: "Unmerged commits or uncommitted changes")
+    static let worktreeFresh = String(localized: "Fresh worktree, no commits yet")
 
     static let threadRunning = String(localized: "Working")
     static let threadIdle = String(localized: "Idle")

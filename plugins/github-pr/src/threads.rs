@@ -553,6 +553,7 @@ mod tests {
             branch: Some("fix-ci".into()),
             commit: None,
             worktree: true,
+            worktree_status: None,
         };
         assert!(branch_matches("/src/app", &wt_loc, &repos, "ACME/App", "fix-ci"));
         assert!(!branch_matches("/src/app", &wt_loc, &repos, "acme/other", "fix-ci"));
@@ -564,6 +565,7 @@ mod tests {
             branch: Some("fix-ci".into()),
             commit: None,
             worktree: false,
+            worktree_status: None,
         };
         assert!(!branch_matches("/src/unprobed", &unknown_loc, &repos, "acme/app", "fix-ci"));
 

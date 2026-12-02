@@ -1786,25 +1786,14 @@ impl Sidebar {
                     .when_some(location, |d, loc| d.tooltip(format!("In {}", loc.dir)))
                     .child(title)
             })
-            // In a linked worktree: its branch, quietly after the title.
+            // In a linked worktree: its branch, quietly after the title, its
+            // icon saying whether it's merged.
             .when_some(
-                location
-                    .filter(|l| l.worktree && !renaming)
-                    .and_then(|l| l.branch.clone().or_else(|| l.commit.clone())),
-                |d, branch| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .max_w(90.)
-                            .flex_row()
-                            .items_center()
-                            .gap(3.)
-                            .text_xs()
-                            .text_color("text-faint")
-                            .child(icon("git-branch").size(10.))
-                            .child(div().min_w_0().truncate().child(branch)),
-                    )
-                },
+                location.filter(|l| l.worktree && !renaming).and_then(|l| {
+                    let branch = l.branch.clone().or_else(|| l.commit.clone())?;
+                    Some((branch, l.worktree_status))
+                }),
+                |d, (branch, status)| d.child(branch_chip(branch, status)),
             )
             .when_some(started_by.filter(|_| !renaming), |d, name| {
                 d.child(
@@ -2031,18 +2020,7 @@ impl Sidebar {
                 )
             })
             .when_some(rt.branch.clone(), |d, branch| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .max_w(90.)
-                        .flex_row()
-                        .items_center()
-                        .gap(3.)
-                        .text_xs()
-                        .text_color("text-faint")
-                        .child(icon("git-branch").size(10.))
-                        .child(div().min_w_0().truncate().child(branch)),
-                )
+                d.child(branch_chip(branch, rt.worktree_status))
             })
             .when(thread.background, |d| {
                 d.child(
@@ -2077,6 +2055,23 @@ impl Sidebar {
                 ))
             })
     }
+}
+
+/// A worktree's branch after a thread's title: the name quiet, the icon
+/// colored by how the branch stands against the default branch.
+fn branch_chip(branch: String, status: Option<WorktreeStatus>) -> El {
+    let mark = hal_sdk::worktree::branch_mark(status);
+    div()
+        .flex_none()
+        .max_w(90.)
+        .flex_row()
+        .items_center()
+        .gap(3.)
+        .text_xs()
+        .text_color("text-faint")
+        .tooltip(format!("{branch}: {}", mark.tooltip))
+        .child(icon(mark.icon).size(10.).flex_none().text_color(mark.color))
+        .child(div().min_w_0().truncate().child(branch))
 }
 
 /// The name of plugin `id` in `names`, else its id without the author's

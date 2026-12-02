@@ -42,6 +42,9 @@ async-io = "2"
 async-process = "2"
 # Finding line breaks in big files (src/textfiles.rs).
 memchr = "2"
+# Read-only in-process git queries for worktree merge status (`src/worktree_status/`),
+# keeping 3-way tree merges in memory (`with_object_memory`) without spawning `git`.
+gix = { version = "0.91", default-features = false, features = ["sha1", "status", "merge", "revision", "parallel", "pack-cache-lru-static"] }
 # Project file index for @-mentions (respects .gitignore).
 ignore = "0.4"
 # File events (FSEvents on macOS) for the project index and `watch` (src/watcher.rs).

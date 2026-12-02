@@ -16,7 +16,7 @@
 //! chevron-down, terminal, file, pencil, search, globe, check, x, sparkle,
 //! copy, list, bot, shield, message, tool, alert, paperclip, slash, trash,
 //! help, info, puzzle, layout, refresh, command, sidebar, columns, rows, grip,
-//! fork, code, archive, unarchive, pin, sliders, palette, git-branch, panel-right,
+//! fork, code, archive, unarchive, pin, sliders, palette, git-branch, git-merge, panel-right,
 //! details (a panel with lines of text), circle, circle-dashed, circle-half,
 //! circle-check, circle-x (statuses), maximize, image, bell, bell-off,
 //! external-link (a box with an arrow out: open in the browser). `glow` is a

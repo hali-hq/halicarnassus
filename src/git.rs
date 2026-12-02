@@ -229,11 +229,22 @@ pub fn free_worktree_name(main: &Path, base: &str) -> String {
         .unwrap_or_else(|| base.to_owned())
 }
 
+/// A worktree [`add_worktree`] made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AddedWorktree {
+    /// Its folder.
+    pub path: PathBuf,
+    /// The commit its branch started at, when the branch was made for it
+    /// (`None` when an existing branch was checked out). Tells a fresh
+    /// worktree from a merged one ([`crate::worktree_status`]).
+    pub created_at: Option<gix::ObjectId>,
+}
+
 /// Make the worktree `name` of the repository whose main checkout is `main`,
 /// at [`worktree_path`], on branch `name`: a new branch from the main
 /// checkout's HEAD, or the existing branch of that name. Runs `git`, so call
 /// it off the main thread.
-pub fn add_worktree(main: &Path, name: &str) -> Result<PathBuf, String> {
+pub fn add_worktree(main: &Path, name: &str) -> Result<AddedWorktree, String> {
     check_worktree_name(name)?;
     let path = worktree_path(main, name);
     if path.exists() {
@@ -256,7 +267,19 @@ pub fn add_worktree(main: &Path, name: &str) -> Result<PathBuf, String> {
         return Err(format!("git worktree add failed: {}", err.trim()));
     }
     exclude_worktrees(main);
-    Ok(path)
+    let created_at = if exists {
+        None
+    } else {
+        git_in(&path)
+            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                gix::ObjectId::from_hex(String::from_utf8_lossy(&out.stdout).trim().as_bytes()).ok()
+            })
+    };
+    Ok(AddedWorktree { path, created_at })
 }
 
 /// `git -C dir`, free of `GIT_*` variables the app may have been started
@@ -371,7 +394,7 @@ mod tests {
         assert_eq!(co.branch.as_deref(), Some("main"));
         assert!(!co.is_linked());
 
-        let wt = add_worktree(&main, "feature").unwrap();
+        let wt = add_worktree(&main, "feature").unwrap().path;
         assert_eq!(wt, main.join(".hal/worktrees/feature"));
         let co = checkout(&wt).unwrap();
         assert_eq!(co.branch.as_deref(), Some("feature"));
@@ -390,7 +413,7 @@ mod tests {
         assert!(add_worktree(&main, "feature").is_err());
         // An existing branch is checked out rather than made.
         git(&main, &["branch", "other"]);
-        let other = add_worktree(&main, "other").unwrap();
+        let other = add_worktree(&main, "other").unwrap().path;
         assert_eq!(checkout(&other).unwrap().branch.as_deref(), Some("other"));
 
         git(&wt, &["checkout", "-q", "--detach"]);
@@ -409,7 +432,7 @@ mod tests {
             Ok(NewWorktree { main: main.clone(), name: "feature".to_owned() })
         );
         // From a worktree: the main checkout's.
-        let wt = add_worktree(&main, "feature").unwrap();
+        let wt = add_worktree(&main, "feature").unwrap().path;
         assert_eq!(new_worktree(&wt, "other").map(|n| n.main), Ok(main.clone()));
         // Taken, a bad name, or not in a repository.
         assert_eq!(

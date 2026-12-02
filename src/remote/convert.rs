@@ -222,6 +222,10 @@ fn summary(
         title: t.title.as_ref().map(ToString::to_string),
         project: project.display().to_string(),
         cwd: t.cwd.display().to_string(),
+        worktree_status: branch
+            .as_ref()
+            .and_then(|_| crate::worktree_status::of(t, cx))
+            .map(crate::worktree_status::WorktreeStatus::to_proto),
         branch,
         status: match t.status {
             ThreadStatus::Idle => proto::ThreadStatus::Idle,
@@ -433,6 +437,7 @@ pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
         cwd: project.clone(),
         project,
         branch: None,
+        worktree_status: None,
         status: proto::ThreadStatus::Idle,
         needs_input: false,
         pending_question: false,

@@ -134,7 +134,7 @@ impl Host for HostState {
         self.reads("thread-location", &[Topic::Threads], Read::Thread(&id));
         let cx = self.app();
         let thread = app_state::get(cx).read(cx).thread(&id, cx)?;
-        Some(work_location(thread.read(cx)))
+        Some(work_location(thread.read(cx), cx))
     }
 
     fn thread_tasks(&mut self, thread: String) -> Vec<t::BackgroundTask> {
@@ -2669,9 +2669,11 @@ fn thread_summary(t: &Thread) -> t::ThreadSummary {
     }
 }
 
-fn work_location(thread: &Thread) -> t::WorkLocation {
+fn work_location(thread: &Thread, cx: &App) -> t::WorkLocation {
     let checkout = thread.checkout.as_ref();
     t::WorkLocation {
+        worktree_status: crate::worktree_status::of(thread, cx)
+            .map(crate::worktree_status::WorktreeStatus::to_wit),
         dir: thread.work_dir().display().to_string(),
         checkout: checkout.map(|c| c.root.display().to_string()),
         branch: checkout.and_then(|c| c.branch.clone()),
@@ -2710,7 +2712,7 @@ fn background_tasks(thread: &Thread) -> Vec<t::BackgroundTask> {
 /// A hash of what the `threads` topic's reads say about `thread`: when it
 /// changes, so may what plugins draw of it. The running turn's elapsed time
 /// changes by itself, so only whether there is one counts.
-pub fn thread_signature(thread: &Thread) -> u64 {
+pub fn thread_signature(thread: &Thread, cx: &App) -> u64 {
     use std::{fmt::Write as _, hash::Hasher as _};
 
     /// Hashes what's written to it, without keeping it.
@@ -2733,7 +2735,7 @@ pub fn thread_signature(thread: &Thread) -> u64 {
         hash,
         "{:?}{info:?}{:?}{:?}{reports:?}{}",
         thread_summary(thread),
-        work_location(thread),
+        work_location(thread, cx),
         background_tasks(thread),
         thread.finished_unseen(),
     );

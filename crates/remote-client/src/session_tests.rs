@@ -96,6 +96,7 @@ fn summary(id: &str, status: ThreadStatus) -> ThreadSummary {
         project: "/p".into(),
         cwd: "/p".into(),
         branch: None,
+        worktree_status: None,
         status,
         needs_input: false,
         pending_question: false,

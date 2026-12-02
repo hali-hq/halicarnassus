@@ -55,7 +55,7 @@ use hal_remote_proto::{
     Event, ImageRef, Item, ItemKind, Mode, Model, NewThread, Notification, NotificationKind,
     Outgoing, OutgoingState, Permission, PermissionMode, Project, Question, QuestionOption,
     ReplyResult, Request, Response, ServerMessage, ThreadStatus, ThreadSummary, Tool, ToolOutput,
-    Transcript, Upload, Welcome,
+    Transcript, Upload, Welcome, WorktreeStatus,
 };
 use tungstenite::{Message, WebSocket};
 
@@ -473,11 +473,16 @@ impl World {
         self.seed_long("t-site", 6);
         self.add_thread("t-hal", hal, "Coordinate the Android workers", None, None);
         self.seed_hal_calls("t-hal");
-        self.add_thread("t-backoff", hal, "Fix the reconnect backoff", None, None);
+        // One worktree in each state, for the branch icons: merged, fresh
+        // (nothing done yet) and unmerged.
+        self.add_thread("t-backoff", hal, "Fix the reconnect backoff", Some("reconnect-backoff"), None);
+        self.thread_mut("t-backoff").worktree_status = Some(WorktreeStatus::Merged);
         self.seed_long("t-backoff", 70);
         self.add_thread("t-auth", hal, "Pick an auth method", Some("auth-method"), None);
+        self.thread_mut("t-auth").worktree_status = Some(WorktreeStatus::Fresh);
         self.seed_question("t-auth");
         self.add_thread("t-dark", hal, "Add a dark theme", Some("dark-theme"), None);
+        self.thread_mut("t-dark").worktree_status = Some(WorktreeStatus::Unmerged);
         self.seed_permission("t-dark");
         self.add_thread("t-dark-tests", hal, "Test the dark theme", None, Some("t-dark"));
         self.push(
@@ -522,6 +527,7 @@ impl World {
                 project: project.into(),
                 cwd,
                 branch: branch.map(str::to_owned),
+                worktree_status: None,
                 status: ThreadStatus::Idle,
                 needs_input: false,
                 pending_question: false,
@@ -1448,6 +1454,10 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 "new thread {id}: worktree={branch:?} new_worktree={new_worktree} model={model:?} effort={effort:?} mode={mode:?}"
             );
             w.add_thread(&id, &project, &title, branch.as_deref(), None);
+            if branch.is_some() {
+                // As a real host reports a new worktree once it has looked.
+                w.thread_mut(&id).worktree_status = Some(WorktreeStatus::Fresh);
+            }
             let list = models();
             if let Some(m) = model.and_then(|v| list.into_iter().find(|m| m.value == v)) {
                 set_model(w.thread_mut(&id), &m, effort.as_deref());

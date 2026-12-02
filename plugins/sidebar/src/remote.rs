@@ -395,6 +395,7 @@ mod tests {
             project: "remote:0123456789abcdef:/srv/app".into(),
             path: "/srv/app".into(),
             branch: None,
+            worktree_status: None,
             unseen: false,
         }
     }

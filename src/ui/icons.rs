@@ -333,6 +333,8 @@ pub enum Icon {
     Sliders,
     Palette,
     Branch,
+    /// A branch merged back in: a branch's icon whose line rejoins.
+    GitMerge,
     Glow,
     /// Statuses, as for an issue: to do, backlog, in progress, done, canceled.
     Circle,
@@ -403,6 +405,7 @@ impl Icon {
             Icon::Sliders => "sliders",
             Icon::Palette => "palette",
             Icon::Branch => "git-branch",
+            Icon::GitMerge => "git-merge",
             Icon::Glow => "glow",
             Icon::Circle => "circle",
             Icon::CircleDashed => "circle-dashed",
@@ -529,6 +532,11 @@ impl Icon {
             Icon::Branch => {
                 r#"<circle cx="6" cy="18" r="2"/><circle cx="6" cy="6" r="2"/><circle cx="18" cy="6" r="2"/><path d="M6 8v8M18 8a6 6 0 0 1-6 6H8"/>"#
             }
+            // As `Branch`: 2-unit circles, the side line curving back into
+            // the trunk below the fork.
+            Icon::GitMerge => {
+                r#"<circle cx="6" cy="6" r="2"/><circle cx="18" cy="18" r="2"/><path d="M6 8v12M6 8a10 10 0 0 0 10 10"/>"#
+            }
             // A soft round light, solid in the middle and fading to nothing at
             // the edge (roughly Gaussian). It's a mask like every icon, so the
             // tint sets its color and strength in one go: the fade stays
@@ -577,7 +585,7 @@ impl Icon {
         Icon::ALL.iter().copied().find(|i| i.name() == name)
     }
 
-    const ALL: [Icon; 61] = [
+    const ALL: [Icon; 62] = [
         Icon::Plus,
         Icon::ArrowUp,
         Icon::Stop,
@@ -627,6 +635,7 @@ impl Icon {
         Icon::Sliders,
         Icon::Palette,
         Icon::Branch,
+        Icon::GitMerge,
         Icon::Glow,
         Icon::Circle,
         Icon::CircleDashed,

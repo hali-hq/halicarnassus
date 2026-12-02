@@ -272,6 +272,7 @@ pub fn thread(id: &str, cx: &App) -> Option<h::RemoteThread> {
             project: draft.project,
             path: draft.path,
             branch: None,
+            worktree_status: None,
             unseen: false,
         });
     }
@@ -286,6 +287,10 @@ fn remote_thread(server: &Server, s: &proto::ThreadSummary) -> h::RemoteThread {
         project: qualify(id, &s.project),
         path: s.cwd.clone(),
         branch: s.branch.clone(),
+        worktree_status: s
+            .worktree_status
+            .and_then(crate::worktree_status::WorktreeStatus::from_proto)
+            .map(crate::worktree_status::WorktreeStatus::to_wit),
         unseen: s.unseen,
     }
 }

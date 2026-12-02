@@ -453,6 +453,7 @@ fn plain_summary() -> ThreadSummary {
         project: "/p".into(),
         cwd: "/p".into(),
         branch: None,
+        worktree_status: None,
         status: ThreadStatus::Idle,
         needs_input: false,
         pending_question: false,
@@ -1386,4 +1387,40 @@ fn previews_are_one_short_line() {
     let wide = "é".repeat(PREVIEW_LIMIT);
     let cut = preview(&wide);
     assert!(cut.len() <= PREVIEW_LIMIT && cut.ends_with('…'));
+}
+
+#[test]
+fn worktree_statuses_are_optional_and_tolerate_new_states() {
+    let old = json!({
+        "id": "t", "project": "/p", "cwd": "/p", "status": "idle",
+        "needs_input": false, "unseen": false, "updated_at": 1
+    });
+    // Missing, or null: unknown.
+    let missing: ThreadSummary = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(missing.worktree_status, None);
+    let mut null = old.clone();
+    null["worktree_status"] = json!(null);
+    let null: ThreadSummary = serde_json::from_value(null).unwrap();
+    assert_eq!(null.worktree_status, None);
+    // Unknown is left out on the way out.
+    assert_eq!(round_trip(&plain_summary()), old);
+    for (wire, status) in [
+        ("fresh", WorktreeStatus::Fresh),
+        ("unmerged", WorktreeStatus::Unmerged),
+        ("merged", WorktreeStatus::Merged),
+        // From a newer host: unknown, not a refused summary.
+        ("rebased", WorktreeStatus::Unknown),
+    ] {
+        let mut summary = old.clone();
+        summary["worktree_status"] = json!(wire);
+        let read: ThreadSummary = serde_json::from_value(summary.clone()).unwrap();
+        assert_eq!(read.worktree_status, Some(status), "{wire}");
+        // As an event too, as the first list after the Welcome and every
+        // change come.
+        let event = round_trip(&ServerMessage::Event(Event::Thread(read.clone())));
+        let back: ServerMessage = serde_json::from_value(event).unwrap();
+        assert_eq!(back, ServerMessage::Event(Event::Thread(read)), "{wire}");
+    }
+    let merged = ThreadSummary { worktree_status: Some(WorktreeStatus::Merged), ..plain_summary() };
+    assert_eq!(round_trip(&merged)["worktree_status"], "merged");
 }

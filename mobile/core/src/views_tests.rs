@@ -130,6 +130,7 @@ fn wire_summary() -> proto::ThreadSummary {
         project: "/p".into(),
         cwd: "/p".into(),
         branch: None,
+        worktree_status: None,
         status: proto::ThreadStatus::Idle,
         needs_input: false,
         pending_question: false,
@@ -474,4 +475,22 @@ fn new_thread_options_carry_auto_worktree_and_project_git() {
         git: Some(false),
     });
     assert_eq!(plain_project.git, Some(false));
+}
+
+#[test]
+fn threads_carry_their_worktree_status() {
+    let status = |wire: Option<proto::WorktreeStatus>| {
+        ThreadInfo::from(proto::ThreadSummary {
+            branch: Some("feature".into()),
+            worktree_status: wire,
+            ..wire_summary()
+        })
+        .worktree_status
+    };
+    assert_eq!(status(Some(proto::WorktreeStatus::Fresh)), Some(WorktreeStatus::Fresh));
+    assert_eq!(status(Some(proto::WorktreeStatus::Unmerged)), Some(WorktreeStatus::Unmerged));
+    assert_eq!(status(Some(proto::WorktreeStatus::Merged)), Some(WorktreeStatus::Merged));
+    // A state from a newer Mac, or none from an older one: unknown.
+    assert_eq!(status(Some(proto::WorktreeStatus::Unknown)), None);
+    assert_eq!(status(None), None);
 }

@@ -180,6 +180,7 @@ mod tests {
             project: "/p".into(),
             cwd: "/p".into(),
             branch: None,
+            worktree_status: None,
             status: proto::ThreadStatus::Idle,
             needs_input,
             pending_question: false,

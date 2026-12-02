@@ -63,7 +63,7 @@ pub(super) struct PhoneSection {
 #[derive(Default)]
 struct RowMeta {
     model: Option<String>,
-    branch: Option<String>,
+    branch: Option<super::Branch>,
 }
 
 impl State {
@@ -431,14 +431,15 @@ fn meta_line(entry: &Entry, meta: &RowMeta, now: u64) -> El {
         .overflow_hidden()
         .when_some(status, |d, s| d.child(s).child(text("·").flex_none()))
         .child(text(rest.join(" · ")).truncate())
-        .when_some(meta.branch.clone(), |d, branch| {
+        .when_some(meta.branch.clone(), |d, (branch, status)| {
+            let mark = hal_sdk::worktree::branch_mark(status);
             d.child(
                 div()
                     .min_w_0()
                     .flex_row()
                     .items_center()
                     .gap(3.)
-                    .child(icon("git-branch").size(11.).flex_none())
+                    .child(icon(mark.icon).size(11.).flex_none().text_color(mark.color))
                     .child(text(branch).mono().truncate()),
             )
         })
@@ -492,6 +493,7 @@ mod tests {
             depth,
             current: false,
             remote_branch: None,
+            remote_worktree_status: None,
         }
     }
 

@@ -3661,7 +3661,8 @@ fn place_line(thread: &str, width: f32) -> El {
                         .child(div().flex_none().child("·"))
                         .child(div().min_w_0().truncate().child(project))
                         .when_some(rt.branch, |d, branch| {
-                            d.child(icon("git-branch").size(11.).flex_none())
+                            let mark = hal_sdk::worktree::branch_mark(rt.worktree_status);
+                            d.child(icon(mark.icon).size(11.).flex_none().text_color(mark.color))
                                 .child(div().min_w_0().truncate().child(branch))
                         }),
                 ),
@@ -3673,6 +3674,12 @@ fn place_line(thread: &str, width: f32) -> El {
     let loc = host::thread_location(&info.id);
     let branch = loc.as_ref().and_then(|l| l.branch.clone().or_else(|| l.commit.clone()));
     let worktree = loc.as_ref().is_some_and(|l| l.worktree);
+    // A worktree's icon says how its branch stands; the main checkout's is
+    // plain.
+    let mark = loc
+        .as_ref()
+        .filter(|l| l.worktree)
+        .map(|l| hal_sdk::worktree::branch_mark(l.worktree_status));
     let mut tip = format!(
         "{project}\nWorking in {}",
         loc.as_ref().map_or(info.cwd.as_str(), |l| l.dir.as_str())
@@ -3680,6 +3687,10 @@ fn place_line(thread: &str, width: f32) -> El {
     if let Some(loc) = &loc {
         if loc.worktree {
             tip.push_str("\nA linked git worktree");
+        }
+        if let Some(mark) = mark.filter(|_| loc.worktree_status.is_some()) {
+            tip.push('\n');
+            tip.push_str(mark.tooltip);
         }
         if let (None, Some(commit)) = (&loc.branch, &loc.commit) {
             tip.push_str(&format!("\nDetached HEAD at {commit}"));
@@ -3703,13 +3714,12 @@ fn place_line(thread: &str, width: f32) -> El {
                 .tooltip(tip)
                 .child(div().min_w_0().truncate().child(project))
                 .when_some(branch, |d, branch| {
-                    d.child(icon("git-branch").size(11.).flex_none()).child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .when(worktree, |d| d.text_color("accent"))
-                            .child(branch),
-                    )
+                    let icon_el = match mark {
+                        Some(mark) => icon(mark.icon).text_color(mark.color),
+                        None => icon("git-branch"),
+                    };
+                    d.child(icon_el.size(11.).flex_none())
+                        .child(div().min_w_0().truncate().child(branch))
                 })
                 .when(worktree, |d| {
                     d.child(div().flex_none().text_color("text-faint").child("worktree"))
@@ -3981,6 +3991,7 @@ mod tests {
             branch: Some("main".into()),
             commit: None,
             worktree: false,
+            worktree_status: None,
         };
         let (label, accented, _) = worktree_chip_state(&main, true);
         assert_eq!((label.as_str(), accented), ("New worktree", true));
@@ -3995,6 +4006,7 @@ mod tests {
             branch: Some("feat-x".into()),
             commit: None,
             worktree: true,
+            worktree_status: None,
         };
         let (label, accented, tip) = worktree_chip_state(&existing, false);
         assert_eq!((label.as_str(), accented), ("feat-x", true));
@@ -4007,6 +4019,7 @@ mod tests {
             branch: None,
             commit: Some("abc1234".into()),
             worktree: true,
+            worktree_status: None,
         };
         let (label, accented, _) = worktree_chip_state(&detached, true);
         assert_eq!((label.as_str(), accented), ("detached-wt", true));

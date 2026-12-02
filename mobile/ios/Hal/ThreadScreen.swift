@@ -672,13 +672,25 @@ private struct TitleView: View {
                 }
             }
             HStack(spacing: 5) {
-                if let branch = thread?.branch {
-                    Text(branch).font(.code(11, typeSize)).foregroundStyle(HalColors.textFaint).lineLimit(1)
+                if let branch = thread?.branch, !branch.isEmpty {
+                    HStack(spacing: 4) {
+                        WorktreeIcon(status: thread?.worktreeStatus)
+                            .font(.caption2)
+                            .imageScale(.small)
+                        Text(branch)
+                            .font(.code(11, typeSize))
+                            .foregroundStyle(HalColors.textFaint)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .accessibilityElement(children: .combine)
                     Text("·").font(.caption2).foregroundStyle(HalColors.textFaint)
+                        .accessibilityHidden(true)
                 }
                 Text(running ? Strings.threadRunning : Strings.threadIdle)
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(running ? HalColors.accent : HalColors.textFaint)
+                    .layoutPriority(1)
                     .accessibilityIdentifier("thread.state")
             }
         }

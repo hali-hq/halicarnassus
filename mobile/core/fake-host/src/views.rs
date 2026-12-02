@@ -1339,6 +1339,21 @@ pub fn icon(name: &str) -> Option<VectorScene> {
             VectorShape::Circle(VectorCircle { x: 6.0, y: 18.0, radius: 3.0, paint: stroke() }),
             line(&[(18.0, 9.0), (18.0, 11.0), (9.0, 18.0)]),
         ],
+        "git-merge" => vec![
+            line(&[(6.0, 9.0), (6.0, 21.0)]),
+            VectorShape::Circle(VectorCircle { x: 6.0, y: 6.0, radius: 3.0, paint: stroke() }),
+            VectorShape::Circle(VectorCircle { x: 18.0, y: 18.0, radius: 3.0, paint: stroke() }),
+            // A quarter circle around (15, 9), from the trunk to the circle.
+            line(&[
+                (6.0, 9.0),
+                (6.31, 11.33),
+                (7.21, 13.5),
+                (8.64, 15.36),
+                (10.5, 16.79),
+                (12.67, 17.69),
+                (15.0, 18.0),
+            ]),
+        ],
         "chevron-left" => vec![line(&[(15.0, 18.0), (9.0, 12.0), (15.0, 6.0)])],
         "x" => vec![line(&[(18.0, 6.0), (6.0, 18.0)]), line(&[(6.0, 6.0), (18.0, 18.0)])],
         "maximize" => vec![

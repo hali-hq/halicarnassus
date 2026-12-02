@@ -2267,6 +2267,21 @@ pub fn state_changed(changes: &app_state::StateChanges, cx: &mut App) {
     arm_flush(cx);
 }
 
+/// What `threads` show of their worktrees changed
+/// ([`crate::worktree_status`]): send their summaries again, without the
+/// rest a state change brings.
+pub fn threads_restated(threads: &[String], cx: &mut App) {
+    if !cx.has_global::<Remote>() {
+        return;
+    }
+    let remote = cx.global_mut::<Remote>();
+    if !has_full(remote) {
+        return;
+    }
+    remote.dirty.threads.extend(threads.iter().cloned());
+    arm_flush(cx);
+}
+
 /// The providers' models changed (a provider finished starting after a
 /// restart, one was turned on): summaries name models and their efforts by
 /// the catalog, so look at every thread's again. Only the changed ones go out.

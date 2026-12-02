@@ -44,6 +44,7 @@ mod ui;
 mod updater;
 mod usage;
 mod watcher;
+mod worktree_status;
 
 use std::path::PathBuf;
 

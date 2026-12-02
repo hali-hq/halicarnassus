@@ -2437,10 +2437,13 @@ impl Thread {
     }
 
     /// Git is done making the worktree: send what waited, or go back.
-    fn worktree_made(&mut self, made: Result<PathBuf, String>, cx: &mut Context<Self>) {
+    fn worktree_made(&mut self, made: Result<git::AddedWorktree, String>, cx: &mut Context<Self>) {
         let Some(before) = self.worktree_pending.take() else { return };
         match made {
-            Ok(_) => {
+            Ok(added) => {
+                cx.defer(move |cx| {
+                    crate::worktree_status::worktree_made(&added.path, added.created_at, cx);
+                });
                 // No session yet, so no transcript to follow: just the
                 // checkout, read now rather than left as guessed.
                 self.update_checkout(true, cx);

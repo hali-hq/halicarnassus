@@ -836,6 +836,23 @@ pub struct Project {
     pub git: Option<bool>,
 }
 
+/// How a linked worktree's branch stands against the repository's default
+/// branch ([`ThreadSummary::worktree_status`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeStatus {
+    /// Clean, and no commits since the branch was made.
+    Fresh,
+    /// Uncommitted changes, or commits the default branch doesn't have.
+    Unmerged,
+    /// Clean, and all its commits are in the default branch.
+    Merged,
+    /// A state a newer host knows and this side doesn't: show it as
+    /// unknown. A host never sends it.
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {
     pub id: String,
@@ -848,6 +865,11 @@ pub struct ThreadSummary {
     /// The git branch it works on, if it's in a worktree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// How that worktree's branch stands against the repository's default
+    /// branch. `None` while unknown, outside a worktree, or from an older
+    /// host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_status: Option<WorktreeStatus>,
     pub status: ThreadStatus,
     /// A permission prompt or question waits on the user.
     pub needs_input: bool,

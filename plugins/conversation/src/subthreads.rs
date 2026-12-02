@@ -159,6 +159,9 @@ pub struct Entry {
     pub depth: usize,
     pub current: bool,
     pub remote_branch: Option<String>,
+    /// How a remote thread's worktree branch stands (see
+    /// `WorkLocation::worktree_status`); a local one's is read when drawn.
+    pub remote_worktree_status: Option<WorktreeStatus>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -179,6 +182,7 @@ struct LiveNode {
     background: bool,
     updated_at: u64,
     remote_branch: Option<String>,
+    remote_worktree_status: Option<WorktreeStatus>,
 }
 
 /// Minimal archived thread snapshot used by [`build_family`].
@@ -252,6 +256,7 @@ impl<'a> AnyChild<'a> {
                 depth,
                 current,
                 remote_branch: n.remote_branch.clone(),
+                remote_worktree_status: n.remote_worktree_status,
             },
             Self::Archived(n) => Entry {
                 id: n.id.clone(),
@@ -262,6 +267,7 @@ impl<'a> AnyChild<'a> {
                 depth,
                 current,
                 remote_branch: None,
+                remote_worktree_status: None,
             },
         }
     }
@@ -472,6 +478,7 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
                 background: rt.summary.background,
                 updated_at: rt.summary.updated_at,
                 remote_branch: rt.branch.clone(),
+                remote_worktree_status: rt.worktree_status,
             })
             .collect();
         return build_family(thread_id, &live, &[], false);
@@ -495,6 +502,7 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
                 background: t.background,
                 updated_at: t.updated_at,
                 remote_branch: None,
+                remote_worktree_status: None,
             }
         })
         .collect();
@@ -1195,22 +1203,26 @@ fn resolved_model_name(
     (!name.trim().is_empty()).then_some(name)
 }
 
+/// A worktree branch's name, and how it stands against the default branch.
+pub(super) type Branch = (String, Option<WorktreeStatus>);
+
 /// A row's model name and worktree branch (none for archived threads).
 fn entry_details(
     entry: &Entry,
     known_models: &[ModelInfo],
     providers: &models::Providers,
-) -> (Option<String>, Option<String>) {
+) -> (Option<String>, Option<Branch>) {
     let archived = entry.status == Status::Archived;
     let info = if archived { None } else { host::thread(&entry.id) };
     let model = info.as_ref().and_then(|i| resolved_model_name(i, known_models, providers));
-    let branch = entry.remote_branch.clone().or_else(|| {
+    let remote = entry.remote_branch.clone().map(|b| (b, entry.remote_worktree_status));
+    let branch = remote.or_else(|| {
         if archived || hal_sdk::is_remote(&entry.id) {
             None
         } else {
             host::thread_location(&entry.id)
                 .filter(|l| l.worktree)
-                .and_then(|l| l.branch.or(l.commit))
+                .and_then(|l| Some((l.branch.or(l.commit)?, l.worktree_status)))
         }
     });
     (model, branch)
@@ -1343,7 +1355,7 @@ fn render_entry_title_row(entry: &Entry, archived: bool, age: String) -> El {
 fn render_entry_meta(
     entry: &Entry,
     model: Option<String>,
-    branch: Option<String>,
+    branch: Option<Branch>,
     is_open: bool,
     archived: bool,
 ) -> El {
@@ -1366,14 +1378,16 @@ fn render_entry_meta(
                     m.child(text(entry.status.label()).text_color("warning").medium().nowrap())
                 })
                 .when_some(model, |m, label| m.child(div().truncate().child(label)))
-                .when_some(branch, |m, br| {
+                .when_some(branch, |m, (br, status)| {
+                    let mark = hal_sdk::worktree::branch_mark(status);
                     m.child(
                         div()
                             .min_w_0()
                             .flex_row()
                             .items_center()
                             .gap(3.)
-                            .child(icon("git-branch").size(10.).flex_none())
+                            .tooltip(mark.tooltip)
+                            .child(icon(mark.icon).size(10.).flex_none().text_color(mark.color))
                             .child(div().min_w_0().truncate().child(br)),
                     )
                 })
@@ -1438,6 +1452,7 @@ mod tests {
             background: false,
             updated_at,
             remote_branch: None,
+            remote_worktree_status: None,
         }
     }
 

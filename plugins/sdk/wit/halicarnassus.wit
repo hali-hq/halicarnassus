@@ -1554,6 +1554,22 @@ interface types {
         /// The checkout is a linked worktree (`git worktree add`), not the
         /// repository's main checkout.
         worktree: bool,
+        /// How a linked worktree's branch stands against the repository's
+        /// default branch; none outside a linked worktree, or while unknown
+        /// (not looked at yet, detached, no `main`/`master`).
+        worktree-status: option<worktree-status>,
+    }
+
+    /// How a linked worktree's branch stands against the repository's
+    /// default branch (`origin/HEAD`'s, else `main`, else `master`).
+    enum worktree-status {
+        /// Clean, and no commits since the branch was made.
+        fresh,
+        /// Uncommitted changes, or commits the default branch doesn't have.
+        unmerged,
+        /// Clean, and all its commits are in the default branch (merged,
+        /// fast-forwarded, rebased or squashed in).
+        merged,
     }
 
     record item-key {
@@ -2370,7 +2386,7 @@ interface host {
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults, project-settings, auto-archive,
         file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, workspace-context, catalog-entry, catalog-item, backdrop-spec,
-        input-span, input-chip, message-sender, work-location, mention-source, send-options,
+        input-span, input-chip, message-sender, work-location, worktree-status, mention-source, send-options,
         background-task, extension, extension-ref, axis, drag-state, drag-card, reference-hover,
         notification-spec, notification,
         thread-token-usage, thread-turn-log, thread-model-price, usage-query, usage-overview-state, color, vector-scene, text-measure, vector-zoom-op,
@@ -4359,6 +4375,10 @@ interface host {
         path: string,
         /// The git branch it works on, if it's in a worktree.
         branch: option<string>,
+        /// How that worktree's branch stands against the default branch
+        /// (see `work-location`); none while unknown, or from a server too
+        /// old to say.
+        worktree-status: option<worktree-status>,
         /// Finished since the user last looked at it, on any device (the
         /// server keeps this mark, so it matches across devices).
         unseen: bool,

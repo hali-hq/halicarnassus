@@ -430,6 +430,17 @@ fn icons_are_scenes_in_the_text_color() {
 }
 
 #[test]
+fn the_merged_worktree_icon_is_served() {
+    // The branch icons phones draw for worktree statuses.
+    for name in ["git-merge", "git-branch"] {
+        let scene = icon(name).expect("a built-in icon");
+        assert_eq!((scene.width, scene.height), (24., 24.));
+        // Two circles and the lines between them.
+        assert!(scene.shapes.len() >= 3, "{name}: {:?}", scene.shapes);
+    }
+}
+
+#[test]
 fn each_mounted_view_gets_the_scenes_it_names() {
     let mut images = Images::default();
     let scene = |name: &str| (name == "d").then(|| stored(1, "node:A"));

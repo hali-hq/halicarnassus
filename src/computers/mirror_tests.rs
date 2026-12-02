@@ -24,6 +24,7 @@ pub(crate) fn summary(id: &str, project: &str) -> proto::ThreadSummary {
         project: project.into(),
         cwd: project.into(),
         branch: None,
+        worktree_status: None,
         status: proto::ThreadStatus::Idle,
         needs_input: false,
         pending_question: false,

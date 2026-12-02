@@ -146,6 +146,7 @@ pub mod utility;
 mod vector;
 pub mod worker;
 pub mod workspace;
+pub mod worktree;
 
 pub use bindings::hal::plugin::host;
 pub use bindings::hal::plugin::types::*;
