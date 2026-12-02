@@ -1,159 +1,230 @@
 # Remote panels: a paired computer's panels drawn by that computer (T-4e3o)
 
-Status: draft, 2026-12-02, for an adversarial review before it's split into stages.
+Status: design, revised 2026-12-02 after an adversarial review (`hal.codex:gpt-6.2-astra`,
+thread 83808242, "Design review: remote panels drawn by the paired computer") and the
+user's decisions on access, opt-in and the first panel.
+
+Terms: **A** is the Mac you sit at (the client). **B** is the paired computer whose threads A
+shows (the server, a Mac or a headless Linux box).
 
 ## The problem
 
-The desktop already pairs with another Halicarnassus (`docs/design/desktop-remote-client.md`)
-and shows its projects and threads in the sidebar, the conversation and the composer. Every
-other panel runs **on this Mac** against a remote id and finds nothing:
+A already pairs with B (`docs/design/desktop-remote-client.md`) and shows B's projects and
+threads in the sidebar, the conversation and the composer. Every other panel runs **on A**
+against a remote id and finds nothing:
 
 - Background and Agents are empty: `thread-tasks` and `task-report` return nothing for a
   remote thread (WIT, "remote threads" notes), and `stop-task` has no remote path.
-- Files, Changes, Git history, Terminal and the viewer say `remote::NOT_HERE` ("its files
-  aren't on this one"), by the local-I/O boundary.
-- Tasks, Usage, Schedules and any project plugin of the other computer aren't reachable.
+- Files, Changes, Git history, Terminal and the viewer say `remote::NOT_HERE`, by the
+  local-I/O boundary.
+- Tasks, Usage, Schedules and B's project plugins aren't reachable.
 
-The phone has none of these gaps. It doesn't get task data: it **mounts the server's own
-plugin views** (`docs/design/phone-plugin-views.md`). The plugin renders on the server against
-its own threads and disk, and its node tree goes over the wire in the protocol's own schema
-(`ViewNode`, `src/remote/view_nodes.rs`). Inputs, lazy lists, overlays, splits, slots,
-read-only terminals and files, commands, images and vector scenes all already work that way.
+The phone has none of these gaps: it **mounts B's own plugin views**
+(`docs/design/phone-plugin-views.md`). The plugin renders on B against B's threads and disk,
+and its node tree goes over the wire in the protocol's own schema (`ViewNode`,
+`src/remote/view_nodes.rs`), not a phone-specific format.
 
-## Decision (with the user)
+## Decisions
 
-Do what the phone does: **a panel shown for a thread or project on another computer is drawn
-by that computer**, with the plugin's **desktop** layout, and this Mac draws the tree it sends
-with its own renderer. New panels then work remotely with no per-panel work, and the server's
-plugins (its versions, its project plugins) are what draws.
-
-Rejected: routing `thread-tasks`, `task-report` and `stop-task` over the protocol so the local
-Background and Agents panels work. That fixes two panels; every other panel would need its own
-routing, and the file-backed ones can't work locally at all.
+- **B draws its own panels for A, with their desktop layout,** and A draws the tree with its
+  own renderer (the user, 2026-12-02). Rejected: routing `thread-tasks`, `task-report` and
+  `stop-task` over the protocol. That fixes only Background and Agents, and the file-backed
+  panels can't work on A at all.
+- **Access is one switch per paired computer, on B** (the user, after the review). "Can use
+  panels", off by default and off for every computer paired before this lands. It can be set
+  when pairing or later in B's paired-devices list, and turned off without unpairing. It's all
+  or nothing: a computer that can see a panel can use it. No view-only tier.
+- **Panels opt in** (the user, after the review). A panel is offered to computers only once it
+  declares it's ready: its presentation state is keyed by view, and its render changes nothing.
+  This is the same model as phone panels, without a separate layout to design. Built-ins are
+  converted and certified one at a time. The SDK and the `ui-plugins` skill make view-keyed state
+  the default, so a new panel written that way needs only the flag.
+- **Background first, end to end** (the user, after the review): grant, view isolation, two
+  panes on the same thread, reconnect and idle behaviour, all before a second panel.
+- **The local-I/O guard stays.** If B is older, offline or hasn't granted access, A keeps
+  today's panels, which say why: "not supported by that computer", "offline", or "not
+  allowed". A qualified path never resolves on A.
 
 ## Shape
 
 ```mermaid
 sequenceDiagram
-    participant L as This Mac: layouts / drawer
-    participant V as This Mac: PluginView (remote source)
-    participant S as Session (crates/remote-client)
-    participant R as Server: src/remote/views.rs
-    participant P as Server: plugin (WASM)
-    L->>V: mount panel:hal.background/x {thread: remote:S:T}
-    V->>S: MountView {show, props, size, form_factor: Desktop, thread: T}
-    S->>R: MountView
-    R->>P: render(view-info: desktop, thread T)
+    participant D as A: drawer / pane picker
+    participant V as A: PluginView, remote source
+    participant M as A: mount store (crates/remote-client)
+    participant R as B: src/remote/views.rs
+    participant P as B: plugin (WASM)
+    D->>V: open remote:<B>:panel:hal.background/x {thread: T on B}
+    V->>M: mount (owner B, reference, context, size)
+    M->>R: MountView {form_factor: Desktop, thread: T}
+    R->>R: grant? catalog for this connection offers it? scope?
+    R->>P: render(view-info: desktop, view id, thread T)
     P-->>R: nodes
-    R-->>S: Event::View {rev, nodes}
-    S-->>V: nodes (wire → t::Node)
-    V->>V: draw with the usual renderer
-    V->>S: ViewAction / ViewInput / ListRows / ViewCommand / ViewKey
+    R-->>M: Event::View {rev, nodes}
+    M-->>V: checked tree (t::Node), resources scoped to the mount
+    V->>M: ViewAction / ViewInput / ListRows / ViewCommand
+    M->>R: … rechecked against the grant and the tree
 ```
 
-### Where the swap happens (this Mac)
+### Access (B)
 
-- **One rule, in the host:** when a pane or slot mounts a `panel:` reference whose `thread` or
-  project context is a qualified remote id (`remote:<server>:…`), and that server grants the
-  new feature (below), the `PluginView` gets a **remote source** instead of the local plugin.
-  Layouts, the conversation drawer and pane pickers don't change; the drawer's sections and the
-  pane picker list what the **server's** catalog offers for that thread or project.
-- `PluginView` today pulls nodes from `render_view` (`src/plugins/view.rs`, `refresh`) and
-  pushes events through `registry::dispatch` (`fire`). The remote source replaces those two
-  ends: nodes come from the session's last `Event::View` (converted back to `t::Node`), and
-  every event the view fires goes out as the matching request. Everything between (layout,
-  lists' scroll state, splits, overlays, hover, focus rings, theme tokens) stays the
-  renderer's own.
-- **The mount bookkeeping moves to the neutral crate.** Remounting after a reconnect, views
-  waiting for a catalog (`not_offered`), slots and their children live in
-  `mobile/core/src/mounted.rs` today, in the phone layer. Move the protocol part into
-  `crates/remote-client`, as stage 1 of the remote client did for transcripts; the phone layer
-  keeps its UniFFI model on top.
-- Offline: the view keeps its last tree, greyed, inert (as a remote transcript does), and
-  remounts on reconnect.
-- An older server (no feature) keeps today's behaviour: the local panel with `NOT_HERE` or
-  empty.
+- B keeps `computer_panels: bool` on each paired device (beside its name and key), default
+  false, saved with the device list. B's Settings → Mobile list of paired devices gets the
+  switch for computers. The pairing confirmation offers it too.
+- `Feature::DesktopViews` is **negotiated, not trusted**. A asks for it, and B grants it only to
+  a `Feature::Computer` connection whose device has the switch on. Feature negotiation alone
+  intersects what's asked with what's known (`crates/remote-proto/src/rich.rs:34`). That would
+  widen an existing pairing on upgrade, so the device's switch decides.
+- B rechecks the grant and the scope on every mount, slot child, action, input, row request,
+  command and resource read, not only at mount. The tree allowlist proves an action was drawn,
+  not that the device may do it.
+- Turning the switch off ends that device's desktop mounts (`ViewGone`, reason "not allowed")
+  and sends it a catalog without them.
 
-### The protocol (`crates/remote-proto`)
+### Catalogs per connection (B)
 
-All additive; `PROTOCOL` stays 2.
+Today one catalog feeds Welcome, every connection's updates, mount checks and pruning
+(`src/remote/mod.rs:704`, `src/remote/views.rs:214`). It splits:
 
-- **`Feature::DesktopViews`**, asked for only by a `Feature::Computer` client. Granted, the
-  server:
-  - accepts `form_factor: Desktop` mounts (refused today: "a phone's view never gets the Mac
-    window's layout"), top-level and in slots;
-  - offers **every** panel with a desktop layout in the catalog for that connection (not only
-    `form-factors` with `phone`), with its scope, except windows, layouts and `desktop: false`
-    panels. A panel that never declared a scope needs one; see open question 3.
-- **What the wire drops today and a desktop needs**, as optional fields an older phone
-  ignores (`src/remote/view_nodes.rs`): a node's `hover` style, the `Cursor`, `FontFamily`
-  and `Halo` styles (a halo node is sent as an empty container), the `Hover`, `Drag`, `Drop`,
-  `DragReference`, `DropReference` and `DropFiles` events, and `intercept` keys on inputs.
-  `WindowDrag` stays dropped. The review should list anything else `PluginView` draws that
-  the wire can't carry (glides, backdrops, web views).
-- **Keys.** Plugin keys are declared in manifests and bound by this Mac's keymap (`ui.json`
-  rebinds them). A remote view sends its plugin's key and command declarations with the
-  catalog; this Mac binds them while that view is focused, under the same ids, so a user's
-  rebinding of `hal.background/stop` applies to remote Background too. A bound key goes out as
-  `ViewCommand` / a new `ViewKey`. Unbound typing goes to the focused input as `ViewInput`.
-- **Effects of a remote view's dispatch, on this Mac** (the phone table, extended):
+- **The phone catalog** stays exactly as it is, with its fields and semantics.
+- **The computer catalog** goes only to connections granted `DesktopViews`. It lists panels
+  whose `surface-info` says they're ready for computers (WIT: `computers: bool`, SDK
+  `.on_computers(panel)`), with an **explicit placement**. Placement is the scope (`app`,
+  `project`, `thread`) plus what A's drawer needs: the extension point, the summary panel and
+  the order. `PanelOffer` gains those as optional fields. Windows, layouts and `desktop: false`
+  panels are never offered.
+- Every send, mount and prune picks the connection's own catalog. A test runs an old phone
+  and a new desktop on one B at the same time, across a hot swap and a restart in place
+  before plugins load.
 
-| Effect | From this Mac's remote view |
+### Mounts (A)
+
+- **An explicit owner, not a props heuristic.** A remote panel is a reference of its own:
+  `remote:<server>:panel:<plugin>/<panel>`. It carries a typed context (B's own thread and
+  project ids, not A's qualified ones) and opaque props, and it's persisted that way in tabs
+  and recents. The host resolves it **before** looking up a local plugin, so a plugin installed
+  only on B works (the local lookup in `src/plugins/view.rs:2110` is never reached).
+  Resource references B's panels open (a file, a terminal) get the same form.
+- **Where they appear.** For a thread or project on B, A's conversation drawer and pane
+  picker list what B's computer catalog places there, instead of A's local extensions
+  (`plugins/conversation/src/drawer.rs:69`, `plugins/layouts/src/tiling/picker.rs:197`). App
+  panels of B appear under B's section in the sidebar. The transcript and composer stay as
+  they are, local, through the thread API.
+- **Slot children** resolve through their parent mount and inherit its owner and context; B
+  checks them against the parent's tree as it does for phones.
+- **The mount store moves to `crates/remote-client`.** The protocol part of
+  `mobile/core/src/mounted.rs` moves (remounts, `not_offered` waits, slots, row and input
+  bookkeeping); the phone layer keeps its UniFFI model on top and its behaviour (phone form
+  factor on remount, input replay). The store keys everything by server, connection generation
+  and mount. A fresh Welcome remounts parents before children, revalidates slots, and drops old
+  rows, commands and resources. Late replies to an older connection are rejected. Forgetting B
+  clears its mounts, cached trees and persisted tabs.
+- **Offline:** the view keeps its last tree, greyed. Every interaction is disabled, keys,
+  drops and delayed callbacks included.
+
+### The renderer: a source-aware `PluginView` (A)
+
+Replacing `refresh` and `fire` isn't enough. Every operation that names a resource goes
+through the view's source:
+
+| What | Local view | Remote view |
+|---|---|---|
+| Tree | `render_view` | the mount's latest tree, checked with the same validator (`src/plugins/view.rs:320`) |
+| Events | `registry::dispatch` | the mount's requests |
+| List rows | `render-item` in local WASM | `ListRows` for visible rows, asynchronously; bounded retention |
+| Terminals | the local PTY widget | a read-only adapter over `TerminalScreen` (stage 1) |
+| Files | the local file viewer | a read-only adapter over `FileLines` |
+| Vector scenes | the local registry | namespaced by connection and plugin |
+| Images | local paths | B's image refs through `src/computers/images.rs` |
+
+Local fallbacks are unreachable from a remote view. A test uses a server-only plugin and
+deliberately identical plugin, process and file ids on A and B.
+
+### Per-view state (plugins on B)
+
+A ready panel keys its presentation state by host view id: selection, expansion, pending
+replies, focus and registered keys. The shared underlying data (task lists, worker results)
+stays shared where its key really is the same. Render reads only; anything it would request
+moves to an action or an interest-driven call. Unmount, disconnect and a plugin swap release
+the view's interests, timers and pending work. One plugin instance on B serves its own window
+and every remote view; there's no instance per computer. A test shows B's window and two of
+A's panes on the same thread with different selections.
+
+### Effects and their origin (B)
+
+Every dispatch from a remote view carries an origin: connection, generation and view. So do
+renders, and the timers and worker replies they arm. Each effect has one disposition:
+
+| Effect | From a remote view |
 |---|---|
-| `copy-to-clipboard`, `copy-image` | this Mac's clipboard |
-| `open` of `thread:<id>` | open the qualified remote thread here |
-| `open` of `panel:`/`file:` on that computer | open it here as a remote panel (a remote viewer for a file) |
-| `open-url` | this Mac's browser |
-| `scroll-to-node`, `scroll-to-child`, `focus` | sent to the view; applied here |
-| `open-modal`, window moves, screenshot | dropped |
-| `notify`, toasts | this Mac shows them, naming the computer |
-| capability prompts | declined, as from a phone ("allow it on that computer first") |
+| Data on B (start a thread, stop a task, write storage) | as usual on B, after the grant check |
+| `copy-to-clipboard` | A's clipboard |
+| `copy-image-to-clipboard` | A's clipboard, by a bounded image ref |
+| `open` of `thread:<id>` | A opens the qualified remote thread |
+| `open` of a panel or file on B | A opens it as a remote mount of B |
+| `open-url` | A's browser, `http(s)` only |
+| `scroll-to-node`, `scroll-to-child`, `focus` | that view on A, by mount and node |
+| notifications, toasts | A shows them, naming B |
+| `open-modal`, window moves, screenshot, reveal in Finder | dropped |
+| capability prompts | declined, as for a phone ("allow it on that computer first") |
 
-### The server (`src/remote/views.rs`)
+Effects are validated at delivery. If the view was unmounted or its connection replaced, the
+effect is dropped. A flow that needs a confirmation keeps it, or is disabled. A test switches
+panes and unmounts while a delayed `open` is on its way.
 
-- Mostly as is: mount, render on interest changes through `arm_flush` (50 ms at most), whole
-  trees, 64 views per connection, the action allowlist, per-view input text, lazy rows,
-  terminal screens and file lines read off the main thread.
-- **Per-view plugin state.** See open question 1: this is the real cost.
+### Keys (A)
 
-## What isn't free
+- A's keymap picks a **logical** key or command id (`<plugin>/<name>`); the remote view gets
+  that id (`ViewCommand`, or a new `ViewKey` for view keys), never a chord. So a rebinding in
+  A's `ui.json` works, and B's bindings don't matter. Background caches B's resolved chords
+  today (`plugins/background/src/lib.rs:425`); a ready panel takes logical keys instead.
+- B's declarations come with the catalog and bind only while that remote view is focused,
+  never globally.
+- Text inputs keep A's input interception, IME, edit and reset ordering, and native editing
+  shortcuts. Inputs are keyed by mount and input id, so a local and a remote copy of the same
+  panel never share text, focus or typing (`src/plugins/inputs.rs:101`,
+  `src/plugins/view.rs:2749`).
 
-1. **Desktop layouts assume one window.** Plugins keep desktop state on `self`, shared by all
-   desktop views (Background's selection, Agents' expanded rows). Phone views got per-view
-   state on purpose (`remote: HashMap<u64, phone::RemotePane>`). A desktop-form-factor view
-   from another computer would share, and fight over, the server window's state. Either
-   plugins key desktop state by view id (a pass over every built-in, and a rule for third-party
-   ones), or the host runs a separate plugin instance per remote computer.
-2. **Terminals are read-only over the wire.** A desktop user expects to type into one.
-   Interactive terminals (input, resize, streaming) are a separate stage.
-3. **Latency.** Every click and every debounced edit is a round trip; hover and scrolling stay
-   local. Fine on a LAN; filter-as-you-type over a slow Tailscale path will lag.
-4. **Trust.** A paired phone reaches only opted-in panels. A paired computer would reach every
-   panel: commit with Changes, delete with Files, run things from Tasks. Pairing a computer
-   becomes as strong as sitting at it.
-5. **Cost on the server.** Each remote view adds a plugin `render` when its interests change,
-   and whole-tree sends. A Background panel streaming output, or Changes on a big diff, is the
-   case to measure.
+### Fidelity
 
-## Open questions for the review
+- Hover **styles** paint on A from the tree. Each behaviour that carries a payload gets its
+  own wire support or is suppressed with a fallback: hover callbacks, slider values, split
+  commits, followed drags, intercepted keys, reference drops. B never accepts an arbitrary
+  key or action suffix on the strength of a node id.
+- Finder drops (`DropFiles`) aren't sent: A's paths mean nothing on B. Copying files between
+  computers is a separate feature.
+- Web views, backdrops and glides are local attachments: they're suppressed until a panel
+  needs them.
+- New wire fields are optional and granted per connection; an older phone ignores them.
 
-1. Per-view state: plugin changes (view-keyed desktop state) or one plugin instance per remote
-   computer? Memory, storage and worker sharing, timers, hot swap.
-2. Is "remote context in props ⇒ remote source" the right switch, or should remote panels be
-   explicit references (`remote:<server>:panel:<plugin>/<panel>`) that layouts persist?
-3. Desktop panels with no declared scope (`app`/`project`/`thread`): how does the catalog
-   place them for a computer?
-4. Trust: should a computer pairing say what it allows (read-only panels, all panels), or
-   ask on the server the first time a computer mounts a panel that acts?
-5. Anything that breaks for an older phone or an older server, or for a client paired with
-   both.
-6. A simpler design that gets the same result.
+### Performance
 
-## Stages (draft, after the review)
+- Rows are bounded by what's visible plus a small margin, on both sides. A rebuild re-renders
+  only the rows A holds, not every row ever sent (`src/remote/views.rs:1056`).
+- Resizes and edits are coalesced. Off-screen mounts are released. A notifies only the view
+  whose tree changed. Decoded trees and caches are bounded across all panes.
+- Acceptance: idle A and B, with remote panels open, show no repeated flushes or redraws
+  unless a timer is visible. Under load (a scrolled, large Changes list and an unrelated
+  streaming thread), measure main-thread time, draws, rows rendered, bytes sent and
+  reconnects on both sides, with release builds. A slow peer mustn't make B drop the
+  connection on a burst.
 
-1. Neutral mount bookkeeping in `crates/remote-client`; wire → `t::Node`; the remote source in
-   `PluginView`; read-only (no actions). Background and Agents visible.
-2. Actions, inputs, lists, commands, keys, effects; the catalog for computers; per-view state.
-3. The wire fields desktops need (hover, cursor, fonts, drag and drop).
-4. Files, Changes, Git history, viewer: drop their `NOT_HERE` paths when the server draws them.
-5. Interactive terminals.
+## Stages
+
+1. **Background, end to end** (T-4e3o's first milestone). It splits into three parts:
+   - **1a, B:** the access switch and its Settings UI, `DesktopViews`, per-connection catalogs
+     with placement, desktop mounts, effect origin and dispositions, grant rechecks, and
+     bounded rows.
+   - **1b, A:** the mount store in `crates/remote-client`, the remote reference and its
+     persistence, the source-aware `PluginView` with its read-only terminal and file adapters,
+     drawer and picker listing from B's catalog, offline, forget, and logical keys.
+   - **1c, Background:** view-keyed state, logical keys, no requests in render, `.on_computers`,
+     and the acceptance tests above.
+
+   1a and 1b meet at the protocol crate; 1c needs 1a's WIT field.
+2. **Certify more panels**, one issue each: Agents (move its detail requests out of render),
+   Changes, Files with the viewer (open through the mount), Git history, Tasks, Usage.
+3. **Fidelity:** hover callbacks, sliders, split commits and drags within one computer.
+4. **Interactive terminals:** input, resize and streaming, behind the same grant.
+
+The `NOT_HERE` guard stays at every stage, for older, offline and ungranted servers.
