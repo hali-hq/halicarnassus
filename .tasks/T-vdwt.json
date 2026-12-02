@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1796236579,
+  "description": "From the T-b5pd visual sign-off (2026-12-02): (1) mobile/ios/Hal/Drawer.swift:343-345: give the leading arrow.up/clock icon `.frame(width: 18)` (as ThreadScreen.swift:924) so the text doesn't shift ~3 pt between the two. (2) ThreadScreen.swift:942: `.frame(minHeight: 44)` on PendingRow's HStack (as DrawerPendingRow, Drawer.swift:370) so the row doesn't shrink ~12 pt when Cancel turns into 'Sending…'.",
+  "id": "T-vdwt",
+  "labels": [
+    "mobile",
+    "ios"
+  ],
+  "priority": 4,
+  "size": "xs",
+  "status": "todo",
+  "title": "iOS pending rows: two alignment nits",
+  "updated": 1796236579
+}
