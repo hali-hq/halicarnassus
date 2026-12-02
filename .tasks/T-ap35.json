@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-cm5e"
+  ],
+  "comments": [],
+  "created": 1796246510,
+  "description": "Stage 3 of T-4e3o (`docs/design/desktop-remote-panels.md`, \"Fidelity\"). Remote panels draw hover styles, but the behaviours that carry a payload are suppressed: hover callbacks, slider values, split commits (dragging a divider), followed drags within one computer, intercepted input keys, reference drops. Give each its own wire support (optional fields and requests, desktop views only), validated on B as actions are. Finder drops stay out: copying files between computers is a separate feature. Check which built-in panels lose something today and start with those.",
+  "id": "T-ap35",
+  "labels": [
+    "remote"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Remote panels 3: fidelity (hover callbacks, sliders, split commits, drags)",
+  "updated": 1796246510
+}

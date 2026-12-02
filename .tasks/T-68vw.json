@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-cm5e"
+  ],
+  "comments": [],
+  "created": 1796246507,
+  "description": "Part of T-4e3o, after stage 1. A computer's catalog offers its app-scoped panels (Token usage, Schedules, Notification history…), but A has nowhere to list them: the sidebar has no extension point under a remote computer's section (found by 1b, T-mxmq). Add one, so a paired computer's section lists its app panels beneath its projects, and opening one mounts it as a remote panel (with the computer chip). Keyboard reachable like the rest of the sidebar.",
+  "id": "T-68vw",
+  "labels": [
+    "remote"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "Remote panels: another computer's app panels under its sidebar section",
+  "updated": 1796246507
+}

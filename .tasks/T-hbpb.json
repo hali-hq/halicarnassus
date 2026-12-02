@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-cm5e"
+  ],
+  "comments": [],
+  "created": 1796246514,
+  "description": "Stage 2 of T-4e3o, only if needed. Today a panel's presentation state (Background's selection, Agents' open agent) is mirrored between B's own window and A's remote view of the same thread, as between two local panes. If that gets in the way in practice, key presentation state by view in the affected plugins (with SDK help so it's the default), keeping shared data shared. Not needed unless someone hits it.",
+  "id": "T-hbpb",
+  "labels": [
+    "remote"
+  ],
+  "priority": 4,
+  "size": "m",
+  "status": "backlog",
+  "title": "Remote panels 2: per-view presentation state, if mirroring gets in the way",
+  "updated": 1796246514
+}

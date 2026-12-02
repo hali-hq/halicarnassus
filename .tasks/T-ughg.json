@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-tekg"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796246516,
+      "by": "Paulius Imbrasas",
+      "text": "The \"Can use panels\" switch was dropped before T-tekg merged (pairing a computer gives it panels, with a warning at pairing). So the device list has no switch: ignore that part of the description. The Pair a device flow keeps the computer warning T-tekg adds.",
+      "thread": "Pairing Macs for session sharing"
+    }
+  ],
   "created": 1796243373,
   "description": "Decided with the user 2026-12-02. Today Settings → Mobile covers who connects to this Mac (remote access, pairing, paired devices, which since T-tekg includes computers with \"Can use panels\"). Settings → Computers covers the computers this Mac connects to. You pair another Mac from \"Mobile\" with a button saying \"Pair a phone\", and the Computers help text says \"On another Mac: Settings → Mobile\".\n\nMerge them into one **Remote** section (`plugins/remote`), in this order:\n1. **Remote access:** on/off, and how devices reach this Mac (Tailscale, local network). Today's top of Mobile.\n2. **Devices that connect here:** one \"Pair a device\" button. A phone scans the QR code; another computer pastes the link. The QR panel says so (\"Scan with the Halicarnassus app, or paste the link in another computer's Settings → Remote\"). One list of phones and computers, with \"Can use panels\" on computers.\n3. **Computers this Mac connects to:** today's Computers section, unchanged in behaviour.\n\nKeep every keyboard shortcut working, with no clashes once the sections share a page. Update every link into the old sections (`open_settings(\"hal.remote/…\")`, help text, docs, `docs/linux-server.md`, the ui-plugins skill), and the ⌘K/search keywords (remote, mobile, phone, computer, pair). The phone apps' wording is out of scope (see T-frk3).\n\nStarts once T-tekg (which edits the Mobile section) has merged. Code review and visual review as usual.",
   "id": "T-ughg",
@@ -14,5 +21,5 @@
   "size": "m",
   "status": "todo",
   "title": "Settings: merge Mobile and Computers into one Remote section",
-  "updated": 1796243373
+  "updated": 1796246516
 }

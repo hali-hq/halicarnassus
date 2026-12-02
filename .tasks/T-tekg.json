@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Added after the user asked about headless servers: (1) on a headless B, `hal remote pair` asks whether a computer may use panels (default no), and `hal remote panels <device> on|off` changes it later; both terminal-only, as pairing is. (2) The computer catalog is built from the plugin registry, never from a window or layout. (3) Context from the mount works with no window or workspace. Test with B as a `--headless` instance. Sent to the builder (thread ce00acae) and added to the design note.",
       "thread": "Pairing Macs for session sharing"
+    },
+    {
+      "at": 1796246517,
+      "by": "Paulius Imbrasas",
+      "text": "The user dropped the per-computer \"Can use panels\" switch before merging: a paired computer can already drive B's agents, which run as the user, so a second gate protected little. Pairing a computer now gives it panels, with a warning at pairing. The builder is removing the switch, its CLI and the not-allowed protocol states; the protections from review (Settings never offered, builtin_only refused remotely, capability prompts declined) stay.",
+      "thread": "Pairing Macs for session sharing"
     }
   ],
   "created": 1796237613,
@@ -17,5 +23,5 @@
   "size": "l",
   "status": "todo",
   "title": "Remote panels 1a/3: the paired computer serves its desktop panels (B side)",
-  "updated": 1796238359
+  "updated": 1796246517
 }

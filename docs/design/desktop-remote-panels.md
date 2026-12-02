@@ -30,10 +30,12 @@ and its node tree goes over the wire in the protocol's own schema (`ViewNode`,
   own renderer (the user, 2026-12-02). Rejected: routing `thread-tasks`, `task-report` and
   `stop-task` over the protocol. That fixes only Background and Agents, and the file-backed
   panels can't work on A at all.
-- **Access is one switch per paired computer, on B** (the user, after the review). "Can use
-  panels", off by default and off for every computer paired before this lands. It can be set
-  when pairing or later in B's paired-devices list, and turned off without unpairing. It's all
-  or nothing: a computer that can see a panel can use it. No view-only tier.
+- **Pairing a computer gives it panels; no separate switch** (the user, later on 2026-12-02,
+  reversing a per-device "Can use panels" switch built in 1a before it merged). A paired
+  computer can already start threads on B and drive its agents, which run as the user with a
+  shell, so a second gate in front of panels protected little. Pairing a computer shows a
+  warning instead ("This computer will be able to use this Mac's threads and panels, as if
+  you were sitting at it"), and unpairing takes it back. Phones never get desktop panels.
 - **Every desktop panel is offered automatically, with an opt-out** (the user, after the
   review; this reverses an earlier opt-in decision the same day). Phones need opt-in because
   they need a separate layout; a computer uses the desktop layout the panel already has. The
@@ -50,12 +52,11 @@ and its node tree goes over the wire in the protocol's own schema (`ViewNode`,
   A panel that can't work remotely opts out (WIT `surface-info.computers: bool`, true unless
   the SDK's `.not_on_computers(panel)` sets it false).
 - **Background first, with the main built-ins checked in the same stage** (the user, after
-  the review). Background is built end to end: grant, two panes on the same thread,
+  the review). Background is built end to end: pairing, two panes on the same thread,
   reconnect and idle behaviour. Agents, Changes, Files, Git history and Tasks are each checked
   against it in stage 1, and fixed or opted out, rather than assumed to work.
-- **The local-I/O guard stays.** If B is older, offline or hasn't granted access, A keeps
-  today's panels, which say why: "not supported by that computer", "offline", or "not
-  allowed". A qualified path never resolves on A.
+- **The local-I/O guard stays.** If B is older or offline, A keeps today's panels, which say
+  why: "not supported by that computer" or "offline". A qualified path never resolves on A.
 
 ## Shape
 
@@ -69,34 +70,27 @@ sequenceDiagram
     D->>V: open remote:<B>:panel:hal.background/x {thread: T on B}
     V->>M: mount (owner B, reference, context, size)
     M->>R: MountView {form_factor: Desktop, thread: T}
-    R->>R: grant? catalog for this connection offers it? scope?
+    R->>R: a paired computer? catalog for this connection offers it? scope?
     R->>P: render(view-info: desktop, view id, thread T)
     P-->>R: nodes
     R-->>M: Event::View {rev, nodes}
     M-->>V: checked tree (t::Node), resources scoped to the mount
     V->>M: ViewAction / ViewInput / ListRows / ViewCommand
-    M->>R: … rechecked against the grant and the tree
+    M->>R: … rechecked against the pairing and the tree
 ```
 
 ### Access (B)
 
-- B keeps `computer_panels: bool` on each paired device (beside its name and key), default
-  false, saved with the device list. B's Settings → Mobile list of paired devices gets the
-  switch for computers. The pairing confirmation offers it too.
-- **Headless B** (a Linux server, `docs/linux-server.md`) has no Settings. `hal remote pair`
-  asks, after the digits match, whether a computer may use panels (default no; phones aren't
-  asked). `hal remote panels <device> on|off` changes it later, and `hal remote` lists it per
-  device. Like pairing, these work only from a terminal on a headless instance, never from a
-  thread (`may_let_in`, `src/plugins/cli_server.rs`).
-- `Feature::DesktopViews` is **negotiated, not trusted**. A asks for it, and B grants it only to
-  a `Feature::Computer` connection whose device has the switch on. Feature negotiation alone
-  intersects what's asked with what's known (`crates/remote-proto/src/rich.rs:34`). That would
-  widen an existing pairing on upgrade, so the device's switch decides.
-- B rechecks the grant and the scope on every mount, slot child, action, input, row request,
-  command and resource read, not only at mount. The tree allowlist proves an action was drawn,
-  not that the device may do it.
-- Turning the switch off ends that device's desktop mounts (`ViewGone`, reason "not allowed")
-  and sends it a catalog without them.
+- B records at pairing whether a device is a computer. A computer's connections get
+  `Feature::DesktopViews`; a phone's never do, whatever it asks for.
+- Pairing a computer warns, in Settings' pairing prompt and in `hal remote pair` on a headless
+  B: the computer will be able to use B's threads and panels as if sitting at it. Unpairing
+  ends its connections and mounts.
+- B checks on every mount, slot child, action, input, row request, command and resource read
+  that the connection is a paired computer's, not only at mount. The tree allowlist proves an
+  action was drawn, not that the device may do it.
+- Whatever the device, a remote view never reaches B's Settings, never calls a built-in-only
+  host function, and never gets a capability prompt (declined, as for a phone).
 
 ### Catalogs per connection (B)
 
@@ -184,7 +178,7 @@ renders, and the timers and worker replies they arm. Each effect has one disposi
 
 | Effect | From a remote view |
 |---|---|
-| Data on B (start a thread, stop a task, write storage) | as usual on B, after the grant check |
+| Data on B (start a thread, stop a task, write storage) | as usual on B, after the pairing check |
 | `copy-to-clipboard` | A's clipboard |
 | `copy-image-to-clipboard` | A's clipboard, by a bounded image ref |
 | `open` of `thread:<id>` | A opens the qualified remote thread |
@@ -240,9 +234,9 @@ panes and unmounts while a delayed `open` is on its way.
 
 1. **Remote panels, Background end to end** (T-4e3o's first milestone). It splits into
    three parts:
-   - **1a, B:** the access switch and its Settings UI, `DesktopViews`, per-connection catalogs
+   - **1a, B:** the computer pairing warning, `DesktopViews`, per-connection catalogs
      from B's own picker and extensions, desktop mounts, context from the mount, effect origin
-     and dispositions, grant rechecks, bounded rows, and the `computers` opt-out field.
+     and dispositions, pairing rechecks, bounded rows, and the `computers` opt-out field.
    - **1b, A:** the mount store in `crates/remote-client`, the remote reference and its
      persistence, the source-aware `PluginView` with its read-only terminal and file adapters,
      drawer and picker listing from B's catalog, offline, forget, and logical keys.
@@ -254,6 +248,6 @@ panes and unmounts while a delayed `open` is on its way.
 2. **Per-view presentation state,** so A and B can select independently, if mirroring turns
    out to get in the way.
 3. **Fidelity:** hover callbacks, sliders, split commits and drags within one computer.
-4. **Interactive terminals:** input, resize and streaming, behind the same grant.
+4. **Interactive terminals:** input, resize and streaming, for paired computers.
 
-The `NOT_HERE` guard stays at every stage, for older, offline and ungranted servers.
+The `NOT_HERE` guard stays at every stage, for older and offline servers.
