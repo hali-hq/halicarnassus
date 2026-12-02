@@ -47,6 +47,7 @@ fn welcome(features: &[Feature]) -> Response {
         plugins: Vec::new(),
         features: features.to_vec(),
         catalog: None,
+        computer_catalog: None,
         token: None,
     })
 }
@@ -381,7 +382,7 @@ fn the_extension_gets_what_the_session_doesnt_keep() {
     assert_eq!(s.ext().replies, [(7, true)]);
     s.take_changes();
     let _ = s.take_effects();
-    said(&mut s, &ServerMessage::Event(Event::CopyText { text: "x".into() }));
+    said(&mut s, &ServerMessage::Event(Event::CopyText { text: "x".into(), view: None }));
     assert_eq!(s.ext().events.len(), 1);
     assert!(s.take_effects().contains(&Effect::Wake));
 }

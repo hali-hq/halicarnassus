@@ -1733,6 +1733,8 @@ impl Plugin for Codex {
             .capability("process")
             // Its section is a tab in Settings › Providers (see `init`).
             .panel("thread-cost", "Codex thread cost")
+            // Embedded in the conversation's drawer and Usage, not a pane.
+            .not_on_computers("thread-cost")
             .settings(SETTINGS, "Codex", models::provider_icon(ID))
             .setting(
                 "enabled",

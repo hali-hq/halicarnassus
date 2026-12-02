@@ -409,6 +409,7 @@ fn welcome_debug_hides_the_token() {
         lan_port: Some(47442),
         plugins: Vec::new(),
         catalog: None,
+        computer_catalog: None,
         token: Some("SECRETTOKEN".into()),
         features: Vec::new(),
     };
@@ -782,7 +783,7 @@ fn view_events_round_trip() {
         round_trip(&ServerMessage::Event(Event::ViewGone {
             view: 1,
             reason: "gone".into(),
-            not_offered: false
+            not_offered: false,
         })),
         json!({"message": "event", "event": "view_gone", "view": 1, "reason": "gone"})
     );
@@ -790,11 +791,11 @@ fn view_events_round_trip() {
         round_trip(&ServerMessage::Event(Event::ViewGone {
             view: 1,
             reason: "later".into(),
-            not_offered: true
+            not_offered: true,
         }))["not_offered"],
         json!(true)
     );
-    round_trip(&ServerMessage::Event(Event::CopyText { text: "x".into() }));
+    round_trip(&ServerMessage::Event(Event::CopyText { text: "x".into(), view: None }));
     let catalog = Catalog {
         fences: vec![FenceClaim {
             language: "mermaid".into(),
@@ -820,6 +821,9 @@ fn view_events_round_trip() {
                 project: None,
                 scope: PanelScope::Project,
                 icon: None,
+                extension_point: None,
+                summary: None,
+                order: None,
             },
             PanelOffer {
                 plugin: "site.checks".into(),
@@ -828,6 +832,9 @@ fn view_events_round_trip() {
                 project: Some("/site".into()),
                 scope: PanelScope::Project,
                 icon: None,
+                extension_point: None,
+                summary: None,
+                order: None,
             },
         ],
         links: Vec::new(),
@@ -884,6 +891,9 @@ fn panels_mount_and_list_by_scope() {
         project: project.map(Into::into),
         scope,
         icon: None,
+        extension_point: None,
+        summary: None,
+        order: None,
     };
     let catalog = Catalog {
         fences: Vec::new(),
@@ -1041,8 +1051,18 @@ fn interactive_view_events_round_trip() {
         Event::ViewCommands {
             view: 1,
             commands: vec![
-                ViewCommand { name: "new".into(), title: "New issue".into(), on: None },
-                ViewCommand { name: "done".into(), title: "Show done".into(), on: Some(true) },
+                ViewCommand {
+                    name: "new".into(),
+                    title: "New issue".into(),
+                    on: None,
+                    keys: vec![],
+                },
+                ViewCommand {
+                    name: "done".into(),
+                    title: "Show done".into(),
+                    on: Some(true),
+                    keys: vec![],
+                },
             ],
         },
         Event::CapabilityRefused {
@@ -1057,9 +1077,9 @@ fn interactive_view_events_round_trip() {
             capability: "process".into(),
             reason: "m".into(),
         },
-        Event::OpenThread { thread: "t-1".into() },
-        Event::OpenUrl { url: "https://example.com/a".into(), browser: false },
-        Event::OpenUrl { url: "https://example.com/b".into(), browser: true },
+        Event::OpenThread { thread: "t-1".into(), view: None },
+        Event::OpenUrl { url: "https://example.com/a".into(), browser: false, view: None },
+        Event::OpenUrl { url: "https://example.com/b".into(), browser: true, view: None },
         Event::TerminalOutput { view: 1, process: "sh".into() },
     ] {
         round_trip(&ServerMessage::Event(event));
@@ -1144,7 +1164,7 @@ fn link_offers_round_trip_and_older_catalogs_have_none() {
     // Without `browser`: it follows the link offers.
     let event: Event =
         serde_json::from_value(json!({"event": "open_url", "url": "https://x.y/"})).unwrap();
-    assert_eq!(event, Event::OpenUrl { url: "https://x.y/".into(), browser: false });
+    assert_eq!(event, Event::OpenUrl { url: "https://x.y/".into(), browser: false, view: None });
 }
 
 #[test]
@@ -1162,6 +1182,9 @@ fn links_open_the_panel_the_winning_claim_names() {
         project: None,
         scope,
         icon: None,
+        extension_point: None,
+        summary: None,
+        order: None,
     };
     let pr = "https://github.com/*/*/pull/*";
     let mut catalog = Catalog {
@@ -1275,7 +1298,14 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
     let wire = round_trip(&hello);
     assert_eq!(
         wire["features"],
-        json!(["rich_items", "item_detail", "seen_apart", "all_alerts", "computer"])
+        json!([
+            "rich_items",
+            "item_detail",
+            "seen_apart",
+            "all_alerts",
+            "computer",
+            "desktop_views"
+        ])
     );
     // An older host reads it as a feature it doesn't know, and grants it
     // nothing: it takes the client for a phone, as before.
@@ -1423,4 +1453,248 @@ fn worktree_statuses_are_optional_and_tolerate_new_states() {
     }
     let merged = ThreadSummary { worktree_status: Some(WorktreeStatus::Merged), ..plain_summary() };
     assert_eq!(round_trip(&merged)["worktree_status"], "merged");
+}
+
+/// The computer catalog of a host that offers Background in its drawer and
+/// Files in its pane picker, as the wire has it.
+fn computer_catalog() -> Catalog {
+    let files = PanelOffer {
+        plugin: "hal.files".into(),
+        panel: "pane".into(),
+        title: "Files".into(),
+        project: None,
+        scope: PanelScope::Project,
+        icon: Some("folder".into()),
+        extension_point: None,
+        summary: None,
+        order: None,
+    };
+    let background = PanelOffer {
+        plugin: "hal.background".into(),
+        panel: "drawer".into(),
+        title: "Background".into(),
+        project: None,
+        scope: PanelScope::Thread,
+        icon: Some("layers".into()),
+        extension_point: Some("hal.conversation/drawer".into()),
+        summary: Some("summary".into()),
+        order: Some(10),
+    };
+    let tasks = PanelOffer {
+        plugin: "halicarnassus.tasks".into(),
+        panel: "board".into(),
+        title: "Tasks".into(),
+        project: Some("/p/hal".into()),
+        scope: PanelScope::Project,
+        icon: None,
+        extension_point: Some("hal.conversation/drawer".into()),
+        summary: None,
+        order: Some(-5),
+    };
+    Catalog { fences: vec![], panels: vec![files, background, tasks], links: vec![] }
+}
+
+#[test]
+fn a_new_host_offers_desktop_views_only_on_request_and_an_old_phone_reads_it_as_before() {
+    // An old phone's hello asks for nothing: a host grants nothing new.
+    let phone: Vec<Feature> = serde_json::from_value(json!(["rich_items"])).unwrap();
+    assert!(!Feature::granted(&phone, &Feature::ALL).contains(&Feature::DesktopViews));
+    // A new host's welcome to that phone: the computer catalog and the new
+    // `ViewGone` field are left out, so the phone reads exactly what it did.
+    let welcome = Welcome {
+        protocol: PROTOCOL,
+        host_name: "Mac".into(),
+        host_version: "1".into(),
+        device_id: "d".into(),
+        mac_id: "0123456789abcdef".into(),
+        tailnet: None,
+        lan_port: None,
+        plugins: vec![],
+        features: vec![Feature::RichItems],
+        catalog: Some(Catalog::default()),
+        computer_catalog: None,
+        token: None,
+    };
+    let wire = round_trip(&Response::Welcome(welcome));
+    assert!(wire.get("computer_catalog").is_none());
+    let gone = Event::ViewGone { view: 3, reason: "x".into(), not_offered: true };
+    assert_eq!(
+        round_trip(&ServerMessage::Event(gone)),
+        json!({"message": "event", "event": "view_gone", "view": 3, "reason": "x",
+               "not_offered": true})
+    );
+    // A phone offer has none of the placement fields on the wire.
+    let offer = &computer_catalog().panels[0];
+    let wire = serde_json::to_value(offer).unwrap();
+    assert!(wire.get("extension_point").is_none() && wire.get("order").is_none());
+    // Every event a desktop view may get reads as `Unknown` on an old phone.
+    for event in [
+        json!({"event": "computer_catalog", "panels": []}),
+        json!({"event": "open", "view": 1, "reference": "panel:hal.files/pane"}),
+        json!({"event": "view_scroll", "view": 1, "node": "row-3"}),
+        json!({"event": "view_focus", "view": 1}),
+        json!({"event": "view_keys", "view": 1, "keys": [{"name": "escape"}]}),
+        json!({"event": "copy_image", "view": 1, "image": "i1"}),
+        json!({"event": "toast", "plugin": "p", "plugin_name": "P", "title": "t"}),
+    ] {
+        // (These are this build's events: an older one's enum is the same
+        // but for them, and `#[serde(other)]` is what it falls back on.)
+        let event: Event = serde_json::from_value(event.clone()).unwrap();
+        assert_ne!(event, Event::Unknown);
+    }
+    let unknown: Event =
+        serde_json::from_value(json!({"event": "view_teleport", "view": 1})).unwrap();
+    assert_eq!(unknown, Event::Unknown);
+    // A request an old host doesn't know is `Unknown` there: it answers it
+    // with an error, keeping the connection.
+    let key: ClientMessage =
+        serde_json::from_value(json!({"id": 4, "request": "view_key", "view": 1, "key": "escape"}))
+            .unwrap();
+    assert_eq!(key.request, Request::ViewKey { view: 1, key: "escape".into() });
+}
+
+#[test]
+fn a_new_computer_on_an_old_host_gets_no_desktop_views() {
+    // An old host doesn't know the feature, so never grants it, and its
+    // welcome has no computer catalog: the client keeps its own panels.
+    let older_host =
+        [Feature::RichItems, Feature::ItemDetail, Feature::SeenApart, Feature::Computer];
+    let asked: Vec<Feature> = serde_json::from_value(json!(["computer", "desktop_views"])).unwrap();
+    assert_eq!(asked, [Feature::Computer, Feature::DesktopViews]);
+    let granted = Feature::granted(&asked, &older_host);
+    assert_eq!(granted, [Feature::Computer]);
+    // What an older host sends (no `computer_catalog`)
+    // reads with them empty.
+    let welcome: Response = serde_json::from_value(json!({"response": "welcome",
+        "protocol": 2, "host_name": "Old Mac", "host_version": "0.0.9", "device_id": "d",
+        "mac_id": "0123456789abcdef", "features": ["computer"], "catalog": {}}))
+    .unwrap();
+    let Response::Welcome(welcome) = welcome else { panic!() };
+    assert_eq!(welcome.computer_catalog, None);
+    assert_eq!(welcome.catalog, Some(Catalog::default()));
+    let gone: Event = serde_json::from_value(
+        json!({"event": "view_gone", "view": 1, "reason": "r", "not_offered": true}),
+    )
+    .unwrap();
+    let Event::ViewGone { not_offered, .. } = gone else { panic!() };
+    assert!(not_offered);
+    // An older host's offers read with no placement: picker panels.
+    let offer: PanelOffer =
+        serde_json::from_value(json!({"plugin": "p", "panel": "x", "title": "X"})).unwrap();
+    assert_eq!((offer.extension_point, offer.summary, offer.order), (None, None, None));
+}
+
+#[test]
+fn the_computer_catalog_round_trips_and_places_what_the_host_window_does() {
+    let catalog = computer_catalog();
+    let wire = round_trip(&ServerMessage::Event(Event::ComputerCatalog(catalog.clone())));
+    assert_eq!(wire["event"], "computer_catalog");
+    assert_eq!(wire["panels"][1]["extension_point"], "hal.conversation/drawer");
+    assert_eq!(wire["panels"][1]["summary"], "summary");
+    assert_eq!(wire["panels"][1]["order"], 10);
+    // The drawer's extensions by order, then plugin; the picker without them.
+    let drawer: Vec<&str> =
+        catalog.extensions_at("hal.conversation/drawer").iter().map(|p| p.title.as_str()).collect();
+    assert_eq!(drawer, ["Tasks", "Background"]);
+    let picker: Vec<&str> = catalog.picker_panels().map(|p| p.title.as_str()).collect();
+    assert_eq!(picker, ["Files"]);
+    // Desktop mounts: any context, a scoped plugin's only in its project,
+    // an extension's summary as its own panel, nothing else.
+    assert!(catalog.offers_desktop("panel:hal.files/pane", None));
+    assert!(catalog.offers_desktop("panel:hal.files/pane", Some("/p/other")));
+    assert!(catalog.offers_desktop("panel:hal.background/drawer", Some("/p/hal")));
+    assert!(catalog.offers_desktop("panel:hal.background/summary", Some("/p/hal")));
+    assert!(catalog.offers_desktop("panel:halicarnassus.tasks/board", Some("/p/hal/sub")));
+    assert!(!catalog.offers_desktop("panel:halicarnassus.tasks/board", Some("/p/other")));
+    assert!(!catalog.offers_desktop("panel:halicarnassus.tasks/board", None));
+    assert!(!catalog.offers_desktop("panel:hal.background/other", None));
+    assert!(!catalog.offers_desktop("file:/etc/passwd", None));
+    assert_eq!(
+        catalog.desktop_offer("panel:hal.background/summary", None).map(|(o, p)| (&*o.title, p)),
+        Some(("Background", "summary"))
+    );
+}
+
+#[test]
+fn desktop_view_events_round_trip() {
+    let events = [
+        Event::Open {
+            view: 2,
+            reference: "panel:hal.files/pane".into(),
+            tab: true,
+            props: "{}".into(),
+        },
+        Event::Open { view: 2, reference: "file:/p/a.rs".into(), tab: false, props: String::new() },
+        Event::ViewScroll { view: 2, node: "list".into(), child: Some(4) },
+        Event::ViewScroll { view: 2, node: "row-1".into(), child: None },
+        Event::ViewFocus { view: 2, input: Some("search".into()) },
+        Event::ViewFocus { view: 2, input: None },
+        Event::ViewKeys {
+            view: 2,
+            keys: vec![
+                KeyOffer { name: "escape".into(), defaults: vec!["escape".into()] },
+                KeyOffer { name: "stop".into(), defaults: vec!["shift-s".into(), "x".into()] },
+            ],
+        },
+        Event::CopyImage { view: 2, image: ImageRef("img-1".into()) },
+        Event::Toast {
+            view: Some(2),
+            plugin: "hal.background".into(),
+            plugin_name: "Background".into(),
+            key: "k".into(),
+            level: ToastLevel::Warning,
+            title: "Stopped".into(),
+            body: Some("npm run dev".into()),
+        },
+    ];
+    for event in events {
+        round_trip(&ServerMessage::Event(event));
+    }
+    assert_eq!(
+        round_trip(&ServerMessage::Event(Event::ViewFocus { view: 1, input: None })),
+        json!({"message": "event", "event": "view_focus", "view": 1})
+    );
+    let toast: Event = serde_json::from_value(json!({"event": "toast", "plugin": "p",
+        "plugin_name": "P", "title": "t", "level": "catastrophic"}))
+    .unwrap();
+    let Event::Toast { level, .. } = toast else { panic!() };
+    assert_eq!(level, ToastLevel::Unknown);
+    round_trip(&ClientMessage { id: 9, request: Request::ViewKey { view: 1, key: "e".into() } });
+}
+
+#[test]
+fn hover_styles_and_default_keys_are_left_out_when_empty() {
+    // A phone's tree and commands read exactly as before.
+    let node = ViewNode::new(view::NodeKind::Container);
+    assert_eq!(serde_json::to_value(&node).unwrap(), json!({"kind": {"t": "container"}}));
+    let command = ViewCommand { name: "n".into(), title: "N".into(), on: None, keys: vec![] };
+    assert_eq!(serde_json::to_value(&command).unwrap(), json!({"name": "n", "title": "N"}));
+    // A desktop view's carry them.
+    let hovered = ViewNode { hover: vec![view::Style::Opacity(0.5)], ..node };
+    let wire = round_trip(&hovered);
+    assert_eq!(wire["hover"], json!([{"t": "opacity", "v": 0.5}]));
+    let keyed = ViewCommand { keys: vec!["cmd-shift-n".into()], ..command };
+    assert_eq!(round_trip(&keyed)["keys"], json!(["cmd-shift-n"]));
+    // From an older host: none.
+    let old: ViewNode = serde_json::from_value(json!({"kind": {"t": "spinner"}})).unwrap();
+    assert!(old.hover.is_empty());
+}
+
+#[test]
+fn a_phones_copy_and_opens_read_as_before_and_a_desktop_views_name_it() {
+    // A phone's: byte for byte what it always was.
+    let copy = Event::CopyText { text: "x".into(), view: None };
+    assert_eq!(
+        serde_json::to_string(&ServerMessage::Event(copy)).unwrap(),
+        r#"{"message":"event","event":"copy_text","text":"x"}"#
+    );
+    let open = Event::OpenThread { thread: "t".into(), view: None };
+    assert_eq!(round_trip(&ServerMessage::Event(open)).get("view"), None);
+    let url = Event::OpenUrl { url: "https://a.b/".into(), browser: true, view: None };
+    assert_eq!(round_trip(&ServerMessage::Event(url)).get("view"), None);
+    // A desktop view's carry it.
+    let copy = Event::CopyText { text: "x".into(), view: Some(3) };
+    assert_eq!(round_trip(&ServerMessage::Event(copy))["view"], 3);
+    let url = Event::OpenUrl { url: "https://a.b/".into(), browser: false, view: Some(3) };
+    assert_eq!(round_trip(&ServerMessage::Event(url))["view"], 3);
 }

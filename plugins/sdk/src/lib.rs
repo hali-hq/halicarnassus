@@ -350,6 +350,7 @@ impl ManifestBuilder {
             phone_scope: PanelScope::Project,
             icon: None,
             desktop: true,
+            computers: true,
         });
         self
     }
@@ -411,6 +412,21 @@ impl ManifestBuilder {
         }
         self
     }
+    /// Your panel `panel` (declared with [`Self::panel`] before this) isn't
+    /// offered to a paired computer that may use this Mac's panels. Every
+    /// other panel the Mac's window offers is, drawn here with its desktop
+    /// layout for that computer: `view.form_factor` is
+    /// [`FormFactor::Desktop`], `view.project` and `view.thread` are what
+    /// it's shown for there, and `workspace_here` and `active_thread`
+    /// answer from them while it renders or handles an event. Use this for
+    /// a panel that can't work that way (one that only makes sense beside
+    /// this Mac's own window). Ignored for panels not declared yet.
+    pub fn not_on_computers(mut self, panel: &str) -> Self {
+        if let Some(p) = self.0.panels.iter_mut().find(|p| p.name == panel) {
+            p.computers = false;
+        }
+        self
+    }
     /// The built-in icon (a name as [`NodeKind::Icon`] takes) to list your
     /// panel `panel` with, declared before this: the phone's drawer shows it
     /// beside the title. Without it, the app picks its own.
@@ -435,6 +451,7 @@ impl ManifestBuilder {
             phone_scope: PanelScope::Project,
             icon: None,
             desktop: true,
+            computers: true,
         });
         self
     }
@@ -487,6 +504,7 @@ impl ManifestBuilder {
             phone_scope: PanelScope::Project,
             icon: None,
             desktop: true,
+            computers: true,
         });
         self
     }
@@ -972,6 +990,19 @@ mod tests {
         assert_eq!(panel("changes").form_factors, [FormFactor::Phone], "once");
         assert_eq!(panel("usage").icon.as_deref(), Some("cpu"));
         assert_eq!(panel("tasks").icon, None);
+    }
+
+    #[test]
+    fn not_on_computers_opts_one_panel_out() {
+        let m = manifest("me.t", "T")
+            .panel("files", "Files")
+            .panel("local", "Local")
+            .not_on_computers("local")
+            .not_on_computers("missing")
+            .build();
+        let panel = |name: &str| m.panels.iter().find(|p| p.name == name).unwrap();
+        assert!(panel("files").computers, "offered by default");
+        assert!(!panel("local").computers);
     }
 
     #[test]

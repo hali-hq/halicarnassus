@@ -18,7 +18,7 @@ mod convert;
 mod devices;
 mod lan;
 mod netwatch;
-mod pairing;
+pub(crate) mod pairing;
 mod rich;
 mod server;
 mod tailscale;
@@ -81,6 +81,7 @@ static SHARED: LazyLock<Arc<Shared>> = LazyLock::new(|| {
         paths: Mutex::new(server::Paths::default()),
         plugins: Mutex::default(),
         catalog: Mutex::default(),
+        computer_catalog: Mutex::default(),
         open: Arc::default(),
         unauthenticated_tailnet: Arc::default(),
         unauthenticated_lan: Arc::default(),
@@ -698,22 +699,43 @@ pub fn plugins_changed(cx: &mut App) {
     }
 }
 
-/// Keep what a Welcome says the plugins offer the phone up to date, and
-/// tell full connections when it changes.
+/// Keep what a Welcome says the plugins offer phones and computers up to
+/// date, and tell full connections when theirs changes: each connection
+/// gets its own (the phone catalog, and the computer catalog for those
+/// granted `DesktopViews`).
 fn catalog_changed(cx: &mut App) {
     let catalog = views::catalog(cx);
-    views::set_catalog(catalog.clone(), cx);
-    {
+    let computer = views::computer_catalog(cx);
+    views::set_catalog(catalog.clone(), computer.clone(), cx);
+    let phone_changed = {
         let mut shared = SHARED.catalog.lock().unwrap_or_else(|e| e.into_inner());
-        if *shared == catalog {
-            return;
+        let changed = *shared != catalog;
+        if changed {
+            shared.clone_from(&catalog);
         }
-        shared.clone_from(&catalog);
-    }
+        changed
+    };
+    let computer_changed = {
+        let mut shared = SHARED.computer_catalog.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = *shared != computer;
+        if changed {
+            shared.clone_from(&computer);
+        }
+        changed
+    };
     let Some(remote) = cx.try_global::<Remote>() else { return };
-    let event = ServerMessage::Event(proto::Event::Catalog(catalog));
-    for conn in remote.conns.values().filter(|c| c.mode == Mode::Full) {
-        conn.out.send(&event);
+    let full = || remote.conns.values().filter(|c| c.mode == Mode::Full);
+    if phone_changed {
+        let event = ServerMessage::Event(proto::Event::Catalog(catalog));
+        for conn in full() {
+            conn.out.send(&event);
+        }
+    }
+    if computer_changed {
+        let event = ServerMessage::Event(proto::Event::ComputerCatalog(computer));
+        for conn in full().filter(|c| c.granted.desktop) {
+            conn.out.send(&event);
+        }
     }
 }
 
@@ -1142,6 +1164,32 @@ fn stop(cx: &mut App) {
 pub fn revoke_device(id: &str) -> Result<(), String> {
     let known = SHARED.devices.peek().as_mut().is_some_and(|devices| devices.revoke(id));
     if known { Ok(()) } else { Err("There's no such phone.".into()) }
+}
+
+/// What Settings shows of paired devices' kinds beyond [`Info`]: whether
+/// each paired as a computer, and whether the device asking to pair is one
+/// (its prompt warns what pairing a computer gives it).
+pub struct Access {
+    pub devices: Vec<DeviceAccess>,
+    pub asking_computer: bool,
+}
+
+/// A paired device's kind ([`Access`]).
+pub struct DeviceAccess {
+    pub id: String,
+    pub computer: bool,
+}
+
+pub fn access(cx: &App) -> Access {
+    let devices = (SHARED.devices.peek().as_ref())
+        .map(|devices| {
+            (devices.list())
+                .map(|d| DeviceAccess { id: d.id.clone(), computer: d.is_computer() })
+                .collect()
+        })
+        .unwrap_or_default();
+    let asking_computer = cx.try_global::<Remote>().is_some_and(|r| r.pairing.asking_computer());
+    Access { devices, asking_computer }
 }
 
 /// A phone was forgotten: hang up on it now (nothing more it was sent goes
@@ -1790,6 +1838,8 @@ pub enum PairingInfo {
         id: String,
         name: String,
         code: String,
+        /// It says it's another computer: the prompt warns what that gives it.
+        computer: bool,
     },
     /// One does, but who and the digits aren't for this caller ([`redact`]).
     AskingHidden,
@@ -1815,6 +1865,9 @@ pub struct DeviceInfo {
     pub paired_at: u64,
     pub last_seen: Option<u64>,
     pub connected: bool,
+    /// Paired as another computer, not a phone: it can use this Mac's
+    /// panels.
+    pub computer: bool,
 }
 
 pub fn info(cx: &App) -> Info {
@@ -1872,6 +1925,7 @@ pub fn info(cx: &App) -> Info {
                     paired_at: d.paired_at,
                     last_seen: d.last_seen,
                     connected: connected.contains(d.id.as_str()),
+                    computer: d.is_computer(),
                 })
                 .collect()
         })
@@ -1921,7 +1975,9 @@ fn pairing_info(remote: &Remote) -> PairingInfo {
     match remote.pairing.phase(offer.is_some()) {
         pairing::Phase::None => PairingInfo::None,
         pairing::Phase::Offered => offer.map_or(PairingInfo::None, PairingInfo::Offered),
-        pairing::Phase::Asking { id, name, code } => PairingInfo::Asking { id, name, code },
+        pairing::Phase::Asking { id, name, code, computer } => {
+            PairingInfo::Asking { id, name, code, computer }
+        }
         pairing::Phase::Used => PairingInfo::Used,
     }
 }
@@ -2111,11 +2167,11 @@ fn inbound(inbound: Inbound, cx: &mut App) {
                 out.hang_up_now();
                 return;
             }
+            let granted = rich::Granted::of(&features);
             if mode == Mode::Full {
-                welcome(&out, cx);
+                welcome(&out, granted, cx);
             }
             let via = route.via;
-            let granted = rich::Granted::of(&features);
             let entry = Conn { via, device, mode, granted, out, open: HashMap::new() };
             cx.global_mut::<Remote>().conns.insert(conn, entry);
             if via == server::Via::Tailnet {
@@ -2182,7 +2238,7 @@ fn inbound(inbound: Inbound, cx: &mut App) {
             forget_copied_link(cx);
             settings_changed(cx);
         }
-        Inbound::PairRequest { conn, route, name, code, answer } => {
+        Inbound::PairRequest { conn, route, name, code, computer, answer } => {
             let remote = cx.global_mut::<Remote>();
             // Its path stopped (or restarted, or the Tailscale login it came
             // in under changed) while this was on its way: no prompt.
@@ -2191,7 +2247,7 @@ fn inbound(inbound: Inbound, cx: &mut App) {
                 return;
             }
             // Settings draws the prompt with its id, and answers by it.
-            let _id = remote.pairing.request(conn, route.via, name, code, answer);
+            let _id = remote.pairing.request(conn, route.via, name, code, computer, answer);
             settings_changed(cx);
         }
         Inbound::PairDone { conn, allowed } => {
@@ -2224,7 +2280,7 @@ fn has_full(remote: &Remote) -> bool {
 }
 
 /// A full connection's start: every project and thread.
-fn welcome(out: &Outbox, cx: &mut App) {
+fn welcome(out: &Outbox, granted: rich::Granted, cx: &mut App) {
     let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
     let projects = convert::projects(cx, &mut images);
     let threads = convert::summaries(cx);
@@ -2235,6 +2291,10 @@ fn welcome(out: &Outbox, cx: &mut App) {
     out.send(&ServerMessage::Event(proto::Event::Plugins { plugins }));
     let catalog = SHARED.catalog.lock().unwrap_or_else(|e| e.into_inner()).clone();
     out.send(&ServerMessage::Event(proto::Event::Catalog(catalog)));
+    if granted.desktop {
+        let catalog = SHARED.computer_catalog.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        out.send(&ServerMessage::Event(proto::Event::ComputerCatalog(catalog)));
+    }
     for summary in threads.values() {
         out.send(&ServerMessage::Event(proto::Event::Thread(summary.clone())));
     }
@@ -2694,6 +2754,11 @@ async fn answer(
             views::run_command(conn, view, command, cx)?;
             Ok(Response::Done)
         }),
+        Request::ViewKey { view, key } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            views::view_key(conn, view, &key, cx)?;
+            Ok(Response::Done)
+        }),
         Request::TerminalScreen { view, process } => {
             // It replays the process's output through an emulator: off the
             // main thread, one at a time per terminal. Claimed first, so a
@@ -2902,7 +2967,9 @@ async fn answer(
             let source = cx.update(|cx| {
                 allowed(conn, &device, cx)?;
                 let images = &cx.global::<Remote>().images;
-                if let Some(path) = images.get(&image) {
+                if let Some(png) = images.copied_for(&image, conn) {
+                    Ok(Served::Copied(png))
+                } else if let Some(path) = images.get(&image) {
                     Ok(Served::File(path.to_path_buf()))
                 } else if let Some(url) = images.web_url(&image) {
                     Ok(Served::Web(url.to_owned()))
@@ -2919,6 +2986,7 @@ async fn answer(
             match source {
                 Served::File(path) => on_own_thread(move || read_image(&path, &permit)).await,
                 Served::Web(url) => on_own_thread(move || web_image(&url, &permit)).await,
+                Served::Copied(png) => on_own_thread(move || copied_image(&png, &permit)).await,
             }
         }
         Request::Upload { name, media_type, data_base64 } => {
@@ -3087,9 +3155,23 @@ fn read_image(path: &std::path::Path, permit: &server::Permit) -> Result<Respons
     Ok(Response::Image { media_type, data_base64, scale: None })
 }
 
+/// A picture a desktop view copied, for [`Request::Image`]. Blocks: not
+/// on the main thread.
+fn copied_image(png: &[u8], permit: &server::Permit) -> Result<Response, String> {
+    let len = u64::try_from(png.len()).unwrap_or(u64::MAX);
+    if len > MAX_IMAGE {
+        return Err("That image is too big to send.".into());
+    }
+    permit.reserve(reply_size(len))?;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(png);
+    Ok(Response::Image { media_type: "image/png".into(), data_base64, scale: None })
+}
+
 /// What an image ref handed out stands for.
 enum Served {
     File(std::path::PathBuf),
+    /// A picture a desktop view copied ([`convert::Images::copied`]).
+    Copied(std::sync::Arc<[u8]>),
     /// A web picture's URL ([`convert::Images::web`]).
     Web(String),
 }
@@ -3552,8 +3634,12 @@ mod tests {
             panic!("still offered");
         };
         assert_eq!((seen.link, seen.qr, seen.expires_at), (None, None, 9));
-        let asking =
-            PairingInfo::Asking { id: "1".into(), name: "Pixel".into(), code: "123 456".into() };
+        let asking = PairingInfo::Asking {
+            id: "1".into(),
+            name: "Pixel".into(),
+            code: "123 456".into(),
+            computer: false,
+        };
         assert!(matches!(redact(asking), PairingInfo::AskingHidden));
         assert!(matches!(redact(PairingInfo::Used), PairingInfo::Used));
     }
@@ -3805,6 +3891,7 @@ mod tests {
             paths: Mutex::default(),
             plugins: Mutex::default(),
             catalog: Mutex::default(),
+            computer_catalog: Mutex::default(),
             open: Arc::default(),
             unauthenticated_tailnet: Arc::default(),
             unauthenticated_lan: Arc::default(),
@@ -4119,8 +4206,14 @@ mod tests {
             let (answer, _asked) = std::sync::mpsc::channel();
             let remote = cx.global_mut::<Remote>();
             remote.pairing.code_used();
-            let id =
-                remote.pairing.request(1, server::Via::Lan, "Pixel".into(), "1".into(), answer);
+            let id = remote.pairing.request(
+                1,
+                server::Via::Lan,
+                "Pixel".into(),
+                "1".into(),
+                false,
+                answer,
+            );
             // The digits to compare are on screen.
             assert!(pairing_secret_live(cx));
             cx.global_mut::<Remote>().pairing.answer(&id, false).unwrap();

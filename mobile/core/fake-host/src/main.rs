@@ -1372,6 +1372,7 @@ fn hello(
         lan_port: w.paths.lan_port,
         plugins: plugin_names(),
         catalog: Some(w.views.catalog()),
+        computer_catalog: None,
         features: Vec::new(),
     };
     (ReplyResult::Ok(Response::Welcome(welcome)), false)
@@ -1741,7 +1742,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                     );
                     w.tell_projects();
                     w.tell_thread(&id);
-                    let open = Event::OpenThread { thread: id.clone() };
+                    let open = Event::OpenThread { thread: id.clone(), view: None };
                     w.send_to_conn(conn, vec![frame_text(&ServerMessage::Event(open))]);
                     drop(w);
                     stream_reply(world.clone(), id, title);
@@ -1798,9 +1799,10 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
         }
         Request::Hello { .. } => err("Already said hello"),
         // It grants no features (a Mac from before them), so nobody asks.
-        Request::MarkSeen { .. } | Request::ItemDetail(_) | Request::Unknown => {
-            err("This Mac doesn't know that request")
-        }
+        Request::MarkSeen { .. }
+        | Request::ItemDetail(_)
+        | Request::ViewKey { .. }
+        | Request::Unknown => err("This Mac doesn't know that request"),
     }
 }
 

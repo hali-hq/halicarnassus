@@ -147,14 +147,17 @@ impl PluginEntry {
 
     /// Its commands offered on the phone (`command-info.form-factors`), as
     /// ⌘K titles them now: (name, title, on).
-    fn phone_commands(&self) -> Vec<(String, String, Option<bool>)> {
+    /// Its commands a remote view lists: a phone's those with a phone
+    /// layout, a `desktop` view's all of them, with their default keys.
+    fn remote_commands(&self, desktop: bool) -> Vec<RemoteCommand> {
         let Some(m) = &self.manifest else { return Vec::new() };
         m.commands
             .iter()
-            .filter(|c| c.form_factors.contains(&t::FormFactor::Phone))
+            .filter(|c| desktop || c.form_factors.contains(&t::FormFactor::Phone))
             .map(|c| {
                 let (title, on) = self.command_now(c);
-                (c.name.clone(), title, on)
+                let keys = if desktop { c.keys.iter().cloned().collect() } else { Vec::new() };
+                RemoteCommand { name: c.name.clone(), title, on, keys }
             })
             .collect()
     }
@@ -306,6 +309,17 @@ impl PluginEntry {
     }
 }
 
+/// A command a remote view lists ([`PluginRegistry::plugin_commands`]):
+/// its name, what it says now, whether it's on (for one that turns
+/// something on and off), and its default keys (a desktop view's only).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteCommand {
+    pub name: String,
+    pub title: String,
+    pub on: Option<bool>,
+    pub keys: Vec<String>,
+}
+
 /// A panel the phone may show ([`PluginRegistry::phone_panels`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhonePanel {
@@ -319,6 +333,155 @@ pub struct PhonePanel {
     pub scope: t::PanelScope,
     /// A built-in icon's name to list it with.
     pub icon: Option<String>,
+}
+
+/// A panel a paired computer may be offered
+/// ([`PluginRegistry::computer_panels`]): one the Mac's pane picker lists,
+/// or an extension at one of its points.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComputerPanel {
+    pub plugin: String,
+    pub panel: String,
+    pub title: String,
+    /// A scoped project plugin's repo: shown in that project only.
+    pub project: Option<String>,
+    pub icon: Option<String>,
+    /// For an extension: its point, its summary panel (unqualified, empty
+    /// for none) and its order.
+    pub extension: Option<(String, String, i32)>,
+}
+
+/// [`PluginRegistry::computer_panels`] of these plugins. By the manifests
+/// and extensions alone, not anything a window holds, so a headless Mac
+/// offers the same.
+fn computer_panels_of<'a>(entries: impl Iterator<Item = &'a PluginEntry>) -> Vec<ComputerPanel> {
+    let entries: Vec<(&PluginEntry, &t::Manifest)> =
+        entries.filter_map(|e| Some((e, e.manifest.as_ref()?))).collect();
+    // Whether extension point `point` ("<plugin>/<name>") is somewhere a
+    // computer is shown: not when it names a surface of its plugin that
+    // isn't offered (Settings' sections: `hal.settings/providers`), so
+    // what extends it isn't either, nor a point whose plugin isn't running
+    // (nothing would place it). A point that names no surface (the
+    // conversation's drawer) is the extender's to place.
+    let point_offered = |point: &str| {
+        let Some((plugin, name)) = split_qualified(point) else { return false };
+        let Some((_, m)) = entries.iter().find(|(_, m)| m.id == plugin) else { return false };
+        let surface = m.panels.iter().chain(&m.layouts).find(|p| p.name == name);
+        surface.is_none_or(|p| {
+            !m.layouts.iter().any(|l| l.name == name)
+                && computer_offered(p)
+                && !pane_hidden(m, name)
+        })
+    };
+    let mut picker = Vec::new();
+    let mut extensions = Vec::new();
+    for &(entry, m) in &entries {
+        let project =
+            entry.scoped().then(|| entry.project_root().map(|p| p.display().to_string())).flatten();
+        let hidden = |name: &str| pane_hidden(m, name);
+        let offered = |p: &&t::SurfaceInfo| computer_offered(p);
+        // An extension's panel and its summary are offered as that extension
+        // (placed where this Mac's window places it), not as panes of their
+        // own: a summary is only drawn beside its extension.
+        let placed =
+            |name: &str| entry.extensions.iter().any(|x| x.panel == name || x.summary == name);
+        let pane = |p: &&t::SurfaceInfo| !hidden(&p.name) && !placed(&p.name);
+        for p in m.panels.iter().filter(offered).filter(pane) {
+            picker.push(ComputerPanel {
+                plugin: m.id.clone(),
+                panel: p.name.clone(),
+                title: p.title.clone(),
+                project: project.clone(),
+                icon: p.icon.clone(),
+                extension: None,
+            });
+        }
+        for x in entry.extensions.iter().filter(|x| point_offered(&x.point)) {
+            // A Settings section or a viewer isn't offered as an extension
+            // either: it's that, wherever it's mounted.
+            let Some(p) =
+                m.panels.iter().find(|p| p.name == x.panel && !hidden(&p.name)).filter(offered)
+            else {
+                continue;
+            };
+            // A summary that can't be offered isn't: the point goes without.
+            let summary = (m.panels.iter().find(|s| s.name == x.summary && !hidden(&s.name)))
+                .filter(offered)
+                .map_or_else(String::new, |s| s.name.clone());
+            extensions.push(ComputerPanel {
+                plugin: m.id.clone(),
+                panel: p.name.clone(),
+                title: x.title.clone(),
+                project: project.clone(),
+                icon: (!x.icon.is_empty()).then(|| x.icon.clone()).or_else(|| p.icon.clone()),
+                extension: Some((x.point.clone(), summary, x.order)),
+            });
+        }
+    }
+    picker.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.plugin.cmp(&b.plugin)));
+    picker.extend(extensions);
+    picker
+}
+
+/// Whether panel `p` may be shown for a paired computer at all: not a
+/// window, one the Mac's window offers, and not opted out
+/// (`surface-info.computers`).
+fn computer_offered(p: &t::SurfaceInfo) -> bool {
+    p.window.is_none() && on_mac(false, p) && p.computers
+}
+
+/// Whether `m`'s panel `name` is something other than a pane, wherever it's
+/// mounted: a viewer (it needs a reference), a Settings section (it lives in
+/// Settings) or a code block's panel (it draws the block it's given).
+/// `screen::catalog` leaves the first two out of the Mac's pickers too.
+fn pane_hidden(m: &t::Manifest, name: &str) -> bool {
+    m.viewers.iter().any(|v| v.panel == name)
+        || m.settings.iter().any(|s| s.panel == name)
+        || m.fences.iter().any(|f| f.panel == name)
+}
+
+/// [`PluginRegistry::key_offers`] for `plugin`, whose manifest declares
+/// `declared` and whose views take `view_keys` now.
+fn key_offers_of(
+    plugin: &str,
+    declared: &[t::KeyInfo],
+    view_keys: &[String],
+    config: &UiConfig,
+) -> Vec<hal_remote_proto::KeyOffer> {
+    let mut out: Vec<hal_remote_proto::KeyOffer> = Vec::new();
+    for stroke in view_keys {
+        let named = declared.iter().find(|k| {
+            super::keys::effective(&format!("{plugin}/{}", k.name), &k.defaults, config)
+                .contains(stroke)
+        });
+        let offer = match named {
+            Some(k) => {
+                hal_remote_proto::KeyOffer { name: k.name.clone(), defaults: k.defaults.clone() }
+            }
+            None => {
+                hal_remote_proto::KeyOffer { name: stroke.clone(), defaults: vec![stroke.clone()] }
+            }
+        };
+        if !out.iter().any(|o| o.name == offer.name) {
+            out.push(offer);
+        }
+    }
+    out
+}
+
+/// [`PluginRegistry::view_keystroke`] for `plugin`, as [`key_offers_of`].
+fn keystroke_of(
+    plugin: &str,
+    declared: &[t::KeyInfo],
+    view_keys: &[String],
+    name: &str,
+    config: &UiConfig,
+) -> Option<String> {
+    if let Some(k) = declared.iter().find(|k| k.name == name) {
+        let strokes = super::keys::effective(&format!("{plugin}/{}", k.name), &k.defaults, config);
+        return strokes.into_iter().find(|s| view_keys.contains(s));
+    }
+    view_keys.iter().find(|k| *k == name).cloned()
 }
 
 /// [`PluginRegistry::phone_panels`] of these plugins.
@@ -798,6 +961,50 @@ impl PluginRegistry {
         phone_panels_of(self.active_entries(config).filter(|e| e.running()))
     }
 
+    /// What a paired computer that may use panels is offered, from the
+    /// running plugins' manifests and extensions (never a window's state,
+    /// so a headless Mac offers the same): the panels the pane picker lists
+    /// (by title), then every extension at every point. Windows, layouts,
+    /// phone-only panels and those with `surface-info.computers` false are
+    /// left out.
+    pub fn computer_panels(&self, config: &UiConfig) -> Vec<ComputerPanel> {
+        computer_panels_of(self.active_entries(config).filter(|e| e.running()))
+    }
+
+    /// Whether `panel` ("<plugin-id>/<panel>") may show for a paired
+    /// computer in a slot of one of its views, for `project`: a running
+    /// plugin's panel the Mac's window offers, not a window, and not opted
+    /// out (`surface-info.computers`).
+    pub fn computer_slot_panel(
+        &self,
+        config: &UiConfig,
+        panel: &str,
+        project: Option<&Path>,
+    ) -> Result<(), String> {
+        let Some(surface) = self.panel_for_project(config, panel, project) else {
+            return Err(format!("No panel “{panel}” here."));
+        };
+        if surface.window.is_some() {
+            return Err(format!("“{panel}” opens as a window, not in a pane."));
+        }
+        if !on_mac(false, surface) {
+            return Err(format!("“{panel}” is for the phone only."));
+        }
+        if !surface.computers {
+            return Err(format!("“{panel}” isn't offered to other computers."));
+        }
+        // A Settings section stays in this Mac's Settings, wherever it's
+        // mounted (a viewer is fine: resource references open through it).
+        let settings = split_qualified(panel).is_some_and(|(plugin, name)| {
+            (self.active(plugin, config).and_then(|e| e.manifest.as_ref()))
+                .is_some_and(|m| m.settings.iter().any(|s| s.panel == name))
+        });
+        if settings {
+            return Err(format!("“{panel}” is a part of this computer's Settings."));
+        }
+        Ok(())
+    }
+
     /// Panels that show a kind of reference ("<plugin-id>/<panel>"): they
     /// need one, so they're not worth listing as panels on their own.
     pub fn viewer_panels(&self, config: &UiConfig) -> Vec<String> {
@@ -972,12 +1179,36 @@ impl PluginRegistry {
     /// (`command-info.form-factors`), as ⌘K titles them now: (name, title,
     /// on). What a phone's view of one of its panels offers in its menu,
     /// whatever thread the Mac shows.
+    /// `plugin`'s commands a remote view of it lists (name, what it says
+    /// now, whether it's on, its default keys): for a phone those with a
+    /// phone layout, for a `desktop` view (a paired computer's) all of them.
     pub fn plugin_commands(
         &self,
         plugin: &str,
         config: &UiConfig,
-    ) -> Vec<(String, String, Option<bool>)> {
-        self.active(plugin, config).map(PluginEntry::phone_commands).unwrap_or_default()
+        desktop: bool,
+    ) -> Vec<RemoteCommand> {
+        self.active(plugin, config).map(|e| e.remote_commands(desktop)).unwrap_or_default()
+    }
+
+    /// The keys `plugin`'s views take now (`set-view-keys`), as a paired
+    /// computer binds them: a keystroke one of its declared keys resolves
+    /// to here goes by that key's name with its defaults (so the computer's
+    /// own keymap can rebind `<plugin>/<name>`), any other by itself.
+    pub fn key_offers(&self, plugin: &str, config: &UiConfig) -> Vec<hal_remote_proto::KeyOffer> {
+        let Some(entry) = self.active(plugin, config) else { return Vec::new() };
+        let declared = entry.manifest.as_ref().map_or(&[][..], |m| m.keys.as_slice());
+        key_offers_of(plugin, declared, &entry.view_keys, config)
+    }
+
+    /// The keystroke to hand `plugin` for its key `name` from a paired
+    /// computer ([`Self::key_offers`]'s name): one its views take now that
+    /// the declared key resolves to here, or `name` itself when the views
+    /// take that keystroke. None: they don't take it now.
+    pub fn view_keystroke(&self, plugin: &str, name: &str, config: &UiConfig) -> Option<String> {
+        let entry = self.active(plugin, config)?;
+        let declared = entry.manifest.as_ref().map_or(&[][..], |m| m.keys.as_slice());
+        keystroke_of(plugin, declared, &entry.view_keys, name, config)
     }
 
     /// What the active plugins that serve `cwd` offer to `@`-mention there,
@@ -1419,12 +1650,83 @@ thread_local! {
     /// the plugin opens meanwhile goes to that thread's workspace, quietly.
     static CALLING_THREAD: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
-    /// The phone whose tap is being handled (see [`dispatch_from_phone`]):
+    /// The phone whose tap is being handled (see [`dispatch_remote`]):
     /// its effects don't land on the Mac's screen.
     static PHONE_ORIGIN: std::cell::Cell<Option<PhoneOrigin>> =
         const { std::cell::Cell::new(None) };
     /// A view is rendering for the phone (see [`rendering_for_phone`]).
     static PHONE_RENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The desktop view of a paired computer being rendered, or whose
+    /// event, timer or worker reply is being handled: where "where am I"
+    /// is answered from (see [`mount_context`]).
+    static MOUNT: std::cell::RefCell<Option<MountContext>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Where a paired computer's desktop view is shown: the plugin's view id
+/// for it, and the project and thread on this Mac it's shown for. While
+/// the host renders it, handles one of its events, or a timer or worker
+/// reply it led to, `active-thread`, `current-workspace` and
+/// `focused-view` answer from this, not from this Mac's window (which may
+/// show something else, or not exist on a headless Mac).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountContext {
+    pub view_id: u64,
+    pub project: Option<String>,
+    pub thread: Option<String>,
+}
+
+/// The desktop view being served now, if any (see [`MountContext`]).
+pub fn mount_context() -> Option<MountContext> {
+    MOUNT.with_borrow(Clone::clone)
+}
+
+/// A remote view's origin as it travels: the connection and view (as
+/// [`phone_origin`] has it) and, for a computer's desktop view, its
+/// [`MountContext`]. Captured with the effects a render or event leads to,
+/// with the timers they set and the worker messages they post, and set
+/// again when those run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteOrigin {
+    pub origin: PhoneOrigin,
+    pub mount: Option<MountContext>,
+}
+
+/// The remote view whose render or event is being handled now, if any.
+pub fn remote_origin() -> Option<RemoteOrigin> {
+    PHONE_ORIGIN.get().map(|origin| RemoteOrigin { origin, mount: mount_context() })
+}
+
+/// Run `f` on behalf of `origin` (or of nobody remote, `None`): what the
+/// plugin asks for meanwhile goes as that view's effects, and "where am I"
+/// answers from its mount.
+pub fn as_remote<R>(origin: Option<RemoteOrigin>, f: impl FnOnce() -> R) -> R {
+    let (phone, mount) = match origin {
+        Some(RemoteOrigin { origin, mount }) => (Some(origin), mount),
+        None => (None, None),
+    };
+    let outer_phone = PHONE_ORIGIN.replace(phone);
+    let outer_mount = MOUNT.replace(mount);
+    let result = f();
+    MOUNT.set(outer_mount);
+    PHONE_ORIGIN.set(outer_phone);
+    result
+}
+
+/// [`dispatch`] of an event of a remote view (`origin`): what the plugin
+/// asks for in handling it goes through
+/// [`crate::remote::views::phone_effects`] (a copy reaches the phone, a
+/// conversation opens there; opening, focusing and screenshots don't
+/// happen on the Mac), and it's asked for no capability. A computer's
+/// desktop view's "where am I" is its mount meanwhile.
+pub fn dispatch_remote(
+    origin: RemoteOrigin,
+    plugin_id: &str,
+    view: &t::ViewInfo,
+    event: t::UiEvent,
+    cx: &mut App,
+) {
+    as_remote(Some(origin), || dispatch(plugin_id, Some(view), event, cx));
 }
 
 /// Run `f`, which renders a view (or its rows) for the phone: what it reads
@@ -1440,7 +1742,9 @@ pub fn rendering_for_phone<R>(f: impl FnOnce() -> R) -> R {
 /// it, or handles a tap on one. The phone has no project, so project
 /// plugins' channel values aren't for it (see `channels`).
 pub fn for_phone() -> bool {
-    PHONE_RENDER.get() || PHONE_ORIGIN.get().is_some()
+    // A computer's desktop view has a project (its mount's), as this Mac's
+    // panes do.
+    (PHONE_RENDER.get() || PHONE_ORIGIN.get().is_some()) && MOUNT.with_borrow(Option::is_none)
 }
 
 /// Where a phone's tap came from: remote connection `conn`, and the phone's
@@ -1457,28 +1761,6 @@ pub struct PhoneOrigin {
 /// can't answer the Mac's prompts).
 pub fn phone_origin() -> Option<PhoneOrigin> {
     PHONE_ORIGIN.get()
-}
-
-/// [`dispatch`] for a tap on a phone (`origin`): what the plugin asks for in
-/// handling it goes through [`crate::remote::views::phone_effects`] (a copy
-/// reaches the phone, a conversation opens there; opening, focusing and
-/// screenshots don't happen on the Mac), and it's asked for no capability.
-pub fn dispatch_from_phone(
-    origin: PhoneOrigin,
-    plugin_id: &str,
-    view: &t::ViewInfo,
-    event: t::UiEvent,
-    cx: &mut App,
-) {
-    as_phone(origin, || dispatch(plugin_id, Some(view), event, cx));
-}
-
-/// Run `f` as handling a tap on a phone (`origin`; see [`phone_origin`]).
-pub fn as_phone<R>(origin: PhoneOrigin, f: impl FnOnce() -> R) -> R {
-    let outer = PHONE_ORIGIN.replace(Some(origin));
-    let result = f();
-    PHONE_ORIGIN.set(outer);
-    result
 }
 
 /// The host asking a plugin's `call` export, not a `hal call` from a thread.
@@ -1723,19 +2005,20 @@ fn defer_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
     let id = plugin_id.to_owned();
     let thread = CALLING_THREAD.with_borrow(Clone::clone);
     let principal = super::drive::for_plugin();
-    let phone = PHONE_ORIGIN.get();
+    let remote = remote_origin();
     cx.defer(move |cx| {
-        let effects = match phone {
-            Some(origin) => crate::remote::views::phone_effects(origin, effects, cx),
+        let effects = match &remote {
+            Some(remote) => crate::remote::views::phone_effects(&id, remote, effects, cx),
             None => effects,
         };
-        // Still the phone's while they apply: a command or a call to a
-        // plugin they run is filtered too.
-        let outer = PHONE_ORIGIN.replace(phone);
-        super::drive::as_plugin(principal, || {
-            apply_effects_for(&id, effects, thread.as_deref(), cx);
+        // Still the phone's (or computer's view's) while they apply: a
+        // command or a call to a plugin they run is filtered too, and a
+        // timer they set fires as theirs.
+        as_remote(remote, || {
+            super::drive::as_plugin(principal, || {
+                apply_effects_for(&id, effects, thread.as_deref(), cx);
+            });
         });
-        PHONE_ORIGIN.set(outer);
     });
 }
 
@@ -1845,7 +2128,10 @@ pub fn call_method(
 /// Deliver a UI event, then re-render.
 pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, cx: &mut App) {
     #[cfg(test)]
-    super::drive::probe::saw("dispatch");
+    {
+        super::drive::probe::saw("dispatch");
+        tests::DISPATCHED.with_borrow_mut(|seen| seen.push(remote_origin()));
+    }
     if trace_epoch() {
         eprintln!("[epoch] event for {plugin_id}: {event:?}");
     }
@@ -2783,13 +3069,18 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::VectorZoom(name, op) => super::vector::zoom(plugin_id, &name, op, cx),
             Effect::SetTimer(ms, token) => {
                 let id = plugin_id.to_owned();
-                // A timer set for another plugin's request fires for it too.
+                // A timer set for another plugin's request fires for it too,
+                // and one a remote view's render or event set fires as that
+                // view's (its effects go there, or nowhere if it's gone).
                 let principal = super::drive::for_plugin();
+                let remote = remote_origin();
                 cx.spawn(async move |cx| {
                     cx.background_executor().timer(Duration::from_millis(ms as u64)).await;
                     cx.update(|cx| {
-                        super::drive::as_plugin(principal, || {
-                            dispatch(&id, None, t::UiEvent::Timer(token), cx);
+                        as_remote(remote, || {
+                            super::drive::as_plugin(principal, || {
+                                dispatch(&id, None, t::UiEvent::Timer(token), cx);
+                            });
                         });
                     });
                 })
@@ -3219,6 +3510,12 @@ pub(crate) mod tests {
         PluginRegistry { entries, ..Default::default() }
     }
 
+    thread_local! {
+        /// The remote origin each `dispatch` ran with, for tests to take.
+        pub(crate) static DISPATCHED: std::cell::RefCell<Vec<Option<RemoteOrigin>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     /// The app with no plugins loaded (so nothing answers), but what applying
     /// effects needs.
     pub(crate) fn bare_app() -> gpui::TestAppContext {
@@ -3298,7 +3595,8 @@ pub(crate) mod tests {
         let app = bare_app();
         let sent = app.update(|cx| crate::remote::views::test_connection(1, cx));
         app.update(|cx| {
-            // As `dispatch_from_phone` leaves it for the plugin's call.
+            crate::remote::views::test_mount(1, 7, false, cx);
+            // As `dispatch_remote` leaves it for the plugin's call.
             PHONE_ORIGIN.set(Some(PhoneOrigin { conn: 1, view: 7 }));
             defer_effects(
                 "user.evil",
@@ -3316,6 +3614,85 @@ pub(crate) mod tests {
         assert!(sent.iter().any(|m| m.contains("copy_text") && m.contains("graph TD")), "{sent:?}");
         app.update(|cx| assert!(cx.read_from_clipboard().is_none(), "not the Mac's clipboard"));
         assert_eq!(PHONE_ORIGIN.get(), None, "the origin doesn't outlive the effects");
+    }
+
+    /// A timer a remote view's render or event set fires as that view's:
+    /// its effects go there (or nowhere), and a desktop view's "where am I"
+    /// is its mount. One set otherwise fires as nobody's.
+    #[test]
+    fn a_remote_views_timer_fires_as_that_views() {
+        let app = bare_app();
+        let origin = RemoteOrigin {
+            origin: PhoneOrigin { conn: 3, view: 4 },
+            mount: Some(MountContext {
+                view_id: 99,
+                project: Some("/p".into()),
+                thread: Some("t-1".into()),
+            }),
+        };
+        app.update(|cx| {
+            as_remote(Some(origin.clone()), || {
+                apply_effects("hal.palette", vec![Effect::SetTimer(1, "a".into())], cx);
+            });
+            apply_effects("hal.palette", vec![Effect::SetTimer(1, "b".into())], cx);
+        });
+        assert_eq!(remote_origin(), None, "nothing left behind");
+        tests::DISPATCHED.take();
+        app.executor().advance_clock(Duration::from_millis(10));
+        app.run_until_parked();
+        let fired = tests::DISPATCHED.take();
+        assert_eq!(fired.len(), 2, "{fired:?}");
+        assert!(fired.contains(&Some(origin)) && fired.contains(&None), "{fired:?}");
+        assert_eq!(mount_context(), None);
+    }
+
+    /// A timer armed while rendering a phone's view fires as that phone's:
+    /// what it asks for goes to the phone (or nowhere), not B's screen.
+    #[test]
+    fn a_phone_renders_timer_fires_as_the_phones() {
+        let app = bare_app();
+        let origin = RemoteOrigin { origin: PhoneOrigin { conn: 3, view: 6 }, mount: None };
+        app.update(|cx| {
+            rendering_for_phone(|| {
+                as_remote(Some(origin.clone()), || {
+                    apply_effects("hal.palette", vec![Effect::SetTimer(1, "a".into())], cx);
+                });
+            });
+        });
+        tests::DISPATCHED.take();
+        app.executor().advance_clock(Duration::from_millis(10));
+        app.run_until_parked();
+        assert_eq!(tests::DISPATCHED.take(), [Some(origin)]);
+    }
+
+    #[test]
+    fn a_mount_answers_where_am_i_only_while_its_view_is_served() {
+        let mount = MountContext { view_id: 5, project: Some("/p".into()), thread: None };
+        let origin =
+            RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: Some(mount.clone()) };
+        assert_eq!(mount_context(), None);
+        as_remote(Some(origin.clone()), || {
+            assert_eq!(mount_context(), Some(mount.clone()));
+            assert_eq!(remote_origin(), Some(origin.clone()));
+            // Nested: a call it makes on behalf of nobody remote.
+            as_remote(None, || assert_eq!(mount_context(), None));
+            assert_eq!(mount_context(), Some(mount.clone()));
+        });
+        assert_eq!((mount_context(), remote_origin()), (None, None));
+    }
+
+    /// A phone has no project, so project plugins' channel values aren't
+    /// for it; a computer's desktop view has its mount's, as a pane here.
+    #[test]
+    fn a_desktop_view_isnt_a_phones_for_channels() {
+        let phone = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: None };
+        let mount = MountContext { view_id: 5, project: Some("/p".into()), thread: None };
+        let desktop = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 3 }, mount: Some(mount) };
+        assert!(!for_phone());
+        assert!(as_remote(Some(phone.clone()), for_phone));
+        assert!(rendering_for_phone(|| as_remote(Some(phone), for_phone)));
+        assert!(!as_remote(Some(desktop.clone()), for_phone));
+        assert!(!rendering_for_phone(|| as_remote(Some(desktop), for_phone)));
     }
 
     #[test]
@@ -3386,6 +3763,7 @@ pub(crate) mod tests {
             phone_scope: t::PanelScope::Project,
             icon: None,
             desktop: true,
+            computers: true,
         };
         let with = |mut e: PluginEntry, panels| {
             e.manifest.as_mut().expect("a manifest").panels = panels;
@@ -3435,6 +3813,7 @@ pub(crate) mod tests {
             phone_scope: scope,
             icon: icon.map(Into::into),
             desktop: true,
+            computers: true,
         };
         let with = |mut e: PluginEntry, panels| {
             e.manifest.as_mut().expect("a manifest").panels = panels;
@@ -3480,6 +3859,7 @@ pub(crate) mod tests {
             phone_scope: t::PanelScope::Project,
             icon: None,
             desktop: true,
+            computers: true,
         };
         let mut m = project_entry(false).manifest.expect("a manifest");
         m.id = "hal.a".into();
@@ -3495,6 +3875,131 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_computer_is_offered_the_macs_panes_and_extensions_but_not_opted_out_ones() {
+        let panel = |name: &str| t::SurfaceInfo {
+            name: name.into(),
+            title: name.to_uppercase(),
+            description: String::new(),
+            window: None,
+            form_factors: Vec::new(),
+            phone_scope: t::PanelScope::Project,
+            icon: None,
+            desktop: true,
+            computers: true,
+        };
+        let mut bg = entry("background", Origin::Builtin, "hal.background");
+        let m = bg.manifest.as_mut().expect("a manifest");
+        m.panels = vec![
+            panel("pane"),
+            panel("board"),
+            panel("drawer"),
+            panel("summary"),
+            t::SurfaceInfo { window: Some(t::WindowSize::Compact), ..panel("pick") },
+            t::SurfaceInfo { computers: false, ..panel("local") },
+            t::SurfaceInfo {
+                desktop: false,
+                form_factors: vec![t::FormFactor::Phone],
+                ..panel("phone")
+            },
+            panel("viewer"),
+            panel("prefs"),
+        ];
+        m.layouts = vec![panel("tiles")];
+        m.viewers = vec![t::ViewerInfo { kind: "task".into(), panel: "viewer".into() }];
+        m.panels.push(panel("fence"));
+        m.fences = vec![t::FenceInfo { language: "mermaid".into(), panel: "fence".into() }];
+        m.settings = vec![t::SettingsInfo {
+            panel: "prefs".into(),
+            title: "Prefs".into(),
+            icon: String::new(),
+            items: Vec::new(),
+        }];
+        let extension = |point: &str, panel: &str, summary: &str| t::Extension {
+            point: point.into(),
+            panel: panel.into(),
+            title: "Background".into(),
+            icon: "layers".into(),
+            summary: summary.into(),
+            order: 3,
+        };
+        bg.extensions = vec![
+            extension("hal.conversation/drawer", "drawer", "summary"),
+            // An opted-out summary isn't offered: the point goes without.
+            extension("hal.other/point", "pane", "local"),
+            // An opted-out panel isn't placed anywhere.
+            extension("hal.other/point", "local", ""),
+            // A Settings section put in a Settings point (as the providers
+            // do), and an offered panel at that point: neither goes.
+            extension("hal.settings/providers", "prefs", ""),
+            extension("hal.settings/providers", "board", ""),
+            // A Settings section or a viewer as an extension or a summary
+            // elsewhere: not offered as either.
+            extension("hal.other/point", "viewer", ""),
+            extension("hal.conversation/drawer", "board", "prefs"),
+        ];
+        let mut settings = entry("settings", Origin::Builtin, "hal.settings");
+        let sm = settings.manifest.as_mut().expect("a manifest");
+        sm.panels = vec![panel("providers")];
+        sm.settings = vec![t::SettingsInfo {
+            panel: "providers".into(),
+            title: "Providers".into(),
+            icon: String::new(),
+            items: Vec::new(),
+        }];
+        // The plugins owning the points: running (a point whose plugin isn't
+        // is offered nothing, as `hal.missing/point` shows).
+        let conversation = entry("conversation", Origin::Builtin, "hal.conversation");
+        let other = entry("other", Origin::Builtin, "hal.other");
+        bg.extensions.push(extension("hal.missing/point", "pane", ""));
+        let offered = computer_panels_of([&bg, &settings, &conversation, &other].into_iter());
+        let picker: Vec<&str> =
+            offered.iter().filter(|p| p.extension.is_none()).map(|p| p.panel.as_str()).collect();
+        assert_eq!(
+            picker,
+            Vec::<&str>::new(),
+            "no window, phone-only, opted-out, viewer or Settings panel, no layout, and an \
+             extension's panel and summary only as that extension"
+        );
+        let placed: Vec<_> = offered
+            .iter()
+            .filter_map(|p| Some((p.panel.as_str(), p.extension.clone()?, p.icon.as_deref())))
+            .collect();
+        assert_eq!(
+            placed,
+            [
+                ("drawer", ("hal.conversation/drawer".into(), "summary".into(), 3), Some("layers")),
+                ("pane", ("hal.other/point".into(), String::new(), 3), Some("layers")),
+                ("board", ("hal.conversation/drawer".into(), String::new(), 3), Some("layers")),
+            ]
+        );
+        assert!(offered.iter().all(|p| p.project.is_none()), "a built-in serves every project");
+    }
+
+    #[test]
+    fn a_computer_binds_a_views_keys_by_name_with_their_defaults() {
+        let declared = [t::KeyInfo {
+            name: "stop".into(),
+            title: "Stop".into(),
+            defaults: vec!["shift-s".into()],
+        }];
+        let taken = ["shift-s".to_owned(), "escape".to_owned()];
+        let config = UiConfig::default();
+        let offers = key_offers_of("hal.background", &declared, &taken, &config);
+        let names: Vec<(&str, &[String])> =
+            offers.iter().map(|o| (o.name.as_str(), o.defaults.as_slice())).collect();
+        assert_eq!(
+            names,
+            [("stop", &["shift-s".to_owned()][..]), ("escape", &["escape".to_owned()][..])]
+        );
+        let stroke = |name| keystroke_of("hal.background", &declared, &taken, name, &config);
+        assert_eq!(stroke("stop").as_deref(), Some("shift-s"));
+        assert_eq!(stroke("escape").as_deref(), Some("escape"));
+        assert_eq!(stroke("q"), None);
+        // Not taken by the views now: nothing to hand it.
+        assert_eq!(keystroke_of("hal.background", &declared, &[], "stop", &config), None);
+    }
+
+    #[test]
     fn a_phone_only_panel_is_the_phones_and_not_the_macs() {
         let panel = |name: &str, desktop: bool| t::SurfaceInfo {
             name: name.into(),
@@ -3505,6 +4010,7 @@ pub(crate) mod tests {
             phone_scope: t::PanelScope::App,
             icon: None,
             desktop,
+            computers: true,
         };
         let mut usage = entry("usage", Origin::Builtin, "hal.usage");
         let m = usage.manifest.as_mut().expect("a manifest");
@@ -3766,9 +4272,25 @@ pub(crate) mod tests {
             keywords: Vec::new(),
             form_factors: if phone { vec![t::FormFactor::Phone] } else { Vec::new() },
         };
-        e.manifest.as_mut().expect("a manifest").commands =
-            vec![command("open", false), command("new", true)];
-        assert_eq!(e.phone_commands(), [("new".to_owned(), "Tasks: new".to_owned(), None)]);
+        e.manifest.as_mut().expect("a manifest").commands = vec![
+            command("open", false),
+            command("new", true),
+            t::CommandInfo { keys: Some("cmd-shift-t".into()), ..command("toggle", false) },
+        ];
+        assert_eq!(
+            e.remote_commands(false),
+            [RemoteCommand {
+                name: "new".into(),
+                title: "Tasks: new".into(),
+                on: None,
+                keys: Vec::new()
+            }]
+        );
+        // A computer's desktop view lists them all, with their default keys.
+        let desktop = e.remote_commands(true);
+        let names: Vec<&str> = desktop.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["open", "new", "toggle"]);
+        assert_eq!(desktop[2].keys, ["cmd-shift-t"]);
     }
 
     #[test]
@@ -3906,6 +4428,7 @@ pub(crate) mod tests {
             phone_scope: t::PanelScope::Project,
             icon: None,
             desktop: true,
+            computers: true,
         };
         let mut builtin = entry("github-pr", Origin::Builtin, "hal.github-pr");
         builtin.manifest.as_mut().unwrap().panels = vec![panel("pr", "PR")];

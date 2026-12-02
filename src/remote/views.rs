@@ -29,7 +29,7 @@ use hal_remote_proto::{self as proto, ServerMessage, view as wire};
 
 use super::view_nodes::{self, Actions, Named};
 use super::{Remote, arm_flush};
-use crate::plugins::registry::{self, PhoneOrigin, RenderEpoch};
+use crate::plugins::registry::{self, MountContext, PhoneOrigin, RemoteOrigin, RenderEpoch};
 use crate::plugins::runtime::{Effect, t};
 use crate::plugins::view::{Rendered, check_tree, render_item, render_view};
 use crate::plugins::{interests, vector};
@@ -42,6 +42,10 @@ pub struct RemoteViews {
     /// it may mount. Mirrors `SHARED.catalog`, which connection threads
     /// read for the Welcome: `catalog_changed` sets both.
     catalog: proto::Catalog,
+    /// What a computer that may use panels is offered (`computer_catalog`):
+    /// what its desktop mounts are checked against. Mirrors
+    /// `SHARED.computer_catalog`, as `catalog` does the phone's.
+    computer_catalog: proto::Catalog,
     /// What `host::phone-views` lists of each view, by the same key: kept
     /// apart from `views`, which a view leaves while it renders.
     listed: BTreeMap<(u64, u64), t::ViewEntry>,
@@ -56,6 +60,27 @@ pub struct RemoteViews {
 }
 
 impl Global for RemoteViews {}
+
+impl RemoteViews {
+    /// Whether the catalog `view` goes by still offers it: the computer
+    /// catalog for a desktop view, the phone's for the rest.
+    fn offers(&self, view: &RemoteView) -> bool {
+        if view.form_factor == t::FormFactor::Desktop {
+            self.computer_catalog.offers_desktop(&view.reference, view.project.as_deref())
+        } else {
+            self.catalog.offers(&view.reference, view.project.as_deref(), view.thread.as_deref())
+        }
+    }
+}
+
+/// How a view went, as its `Event::ViewGone` says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gone {
+    /// For good: it failed, or what it was for went.
+    Failed,
+    /// Not offered now: mounted again when a catalog offers it.
+    NotOffered,
+}
 
 struct RemoteView {
     /// The plugin's `view-info.id` for it, from the registry's counter.
@@ -94,10 +119,16 @@ struct RemoteView {
     /// terminals, files): what the phone may ask about.
     named: Named,
     named_before: Named,
-    /// The list rows the phone was sent, by list and key.
+    /// The list rows the phone was sent, by list and key: at most
+    /// [`proto::MAX_ROWS_HELD`] a list, the latest asked for.
     rows: HashMap<String, HashMap<String, SentRow>>,
+    /// Counts rows asked for ([`SentRow::asked`]).
+    rows_asked: u64,
     /// The commands it was sent (`Event::ViewCommands`).
     commands: Option<Vec<wire::ViewCommand>>,
+    /// The keys a desktop view was sent (`Event::ViewKeys`): what
+    /// `Request::ViewKey` may name.
+    keys: Option<Vec<wire::KeyOffer>>,
     /// Terminals the phone was told have new output and hasn't asked
     /// about since (`Event::TerminalOutput`, once until it does).
     told: HashSet<String>,
@@ -125,6 +156,9 @@ struct PhoneInput {
 /// A list row the phone was sent.
 #[derive(Debug, Default)]
 struct SentRow {
+    /// When it was last asked for, by the view's own counter: the oldest
+    /// go past [`proto::MAX_ROWS_HELD`].
+    asked: u64,
     /// What it may fire.
     actions: Actions,
     /// The scenes it shows.
@@ -170,6 +204,17 @@ impl RemoteView {
         names
     }
 
+    /// Its origin, as connection `conn`'s view `handle`: a desktop view's
+    /// with its mount ([`MountContext`]).
+    fn origin(&self, conn: u64, handle: u64) -> RemoteOrigin {
+        let mount = (self.form_factor == t::FormFactor::Desktop).then(|| MountContext {
+            view_id: self.view_id,
+            project: self.project.clone(),
+            thread: self.thread.clone(),
+        });
+        RemoteOrigin { origin: PhoneOrigin { conn, view: handle }, mount }
+    }
+
     fn info(&self) -> t::ViewInfo {
         t::ViewInfo {
             id: self.view_id,
@@ -194,9 +239,11 @@ pub(super) fn init(cx: &mut App) {
         }
     });
     let catalog = catalog(cx);
+    let computer_catalog = computer_catalog(cx);
     cx.set_global(RemoteViews {
         views: BTreeMap::new(),
         catalog,
+        computer_catalog,
         listed: BTreeMap::new(),
         unheard: BTreeSet::new(),
         listening: std::cell::RefCell::default(),
@@ -207,30 +254,43 @@ pub(super) fn init(cx: &mut App) {
     });
 }
 
-/// The catalog changed: what the phone may mount from now on. A mounted
-/// view it no longer offers (its plugin stopped, or reloaded without a
-/// phone layout) goes, with `Event::ViewGone` and
-/// `not_offered`: the phone mounts it again if a later catalog offers it.
-pub(super) fn set_catalog(catalog: proto::Catalog, cx: &mut App) {
+/// The catalogs changed: what phones and computers may mount from now on.
+/// A mounted view its connection's catalog no longer offers (its plugin
+/// stopped, or reloaded without that layout) goes, with `Event::ViewGone`
+/// and `not_offered`: the client mounts it again if a later catalog offers
+/// it. Each view goes by its own catalog: a desktop view by the computer
+/// catalog, the rest by the phone's.
+pub(super) fn set_catalog(catalog: proto::Catalog, computer: proto::Catalog, cx: &mut App) {
     if !cx.has_global::<RemoteViews>() {
         return;
     }
     let views = cx.global_mut::<RemoteViews>();
     views.catalog = catalog;
-    // A panel in a slot isn't in the catalog: it goes with its parent.
-    let gone: Vec<(u64, u64)> = (views.views.iter())
-        .filter(|(_, v)| {
-            v.slot.is_none()
-                && !views.catalog.offers(&v.reference, v.project.as_deref(), v.thread.as_deref())
-        })
+    views.computer_catalog = computer;
+    // A panel in a slot isn't in the catalog: it goes with its parent. A
+    // desktop view of a reference (a file) by whether its panel still may.
+    let resource = |v: &RemoteView| {
+        v.form_factor == t::FormFactor::Desktop && !v.reference.starts_with("panel:")
+    };
+    let mut gone: Vec<(u64, u64)> = (views.views.iter())
+        .filter(|(_, v)| v.slot.is_none() && !resource(v) && !views.offers(v))
         .map(|(key, _)| *key)
         .collect();
+    let resources: Vec<((u64, u64), String, Option<String>)> = (views.views.iter())
+        .filter(|(_, v)| v.slot.is_none() && resource(v))
+        .map(|(key, v)| (*key, format!("{}/{}", v.plugin, v.surface), v.project.clone()))
+        .collect();
+    for (key, panel, project) in resources {
+        if slot_panel(&panel, t::FormFactor::Desktop, project.as_deref(), cx).is_err() {
+            gone.push(key);
+        }
+    }
     for key in gone {
         let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
         ended(key, view.view_id, cx);
         let reason = "The remote computer doesn't offer this panel any more.";
-        send_gone(key, reason, true, cx);
-        end_children(key, Some(true), cx);
+        send_gone(key, reason, Gone::NotOffered, cx);
+        end_children(key, Some(Gone::NotOffered), cx);
     }
     // The plugins changed: panels in slots that waited for them may draw.
     if cx.global::<RemoteViews>().views.values().any(|v| v.pending) {
@@ -274,27 +334,49 @@ fn end(keys: Vec<(u64, u64)>, reason: &str, cx: &mut App) {
     for key in keys {
         let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
         ended(key, view.view_id, cx);
-        send_gone(key, reason, false, cx);
-        end_children(key, Some(false), cx);
+        send_gone(key, reason, Gone::Failed, cx);
+        end_children(key, Some(Gone::Failed), cx);
     }
 }
 
+/// Whether connection `conn` may use this Mac's panels: it's a paired
+/// computer's, granted `DesktopViews` at its Welcome (its device paired as
+/// a computer), and the device is still paired.
+fn desktop_allowed(conn: u64, cx: &App) -> bool {
+    cx.try_global::<Remote>()
+        .and_then(|r| r.conns.get(&conn))
+        .is_some_and(|c| c.granted.desktop && super::still_paired(&c.device))
+}
+
+/// Checked on every request about a view: a desktop view only for a
+/// paired computer's connection.
+fn check_grant(conn: u64, view: &RemoteView, cx: &App) -> Result<(), String> {
+    if view.form_factor == t::FormFactor::Desktop && !desktop_allowed(conn, cx) {
+        return Err(NOT_A_COMPUTER.into());
+    }
+    Ok(())
+}
+
+/// What a connection that isn't a paired computer's is told when it asks
+/// for a desktop view.
+const NOT_A_COMPUTER: &str = "A remote device can't mount a view as the host computer's.";
+
 /// Tell view `key`'s phone it went.
-fn send_gone(key: (u64, u64), reason: &str, not_offered: bool, cx: &App) {
+fn send_gone(key: (u64, u64), reason: &str, how: Gone, cx: &App) {
     let gone = ServerMessage::Event(proto::Event::ViewGone {
         view: key.1,
         reason: reason.to_owned(),
-        not_offered,
+        not_offered: how == Gone::NotOffered,
     });
     if let (Some(conn), Ok(json)) = (cx.global::<Remote>().conns.get(&key.0), encode(&gone)) {
         conn.out.send_json(json);
     }
 }
 
-/// The views in `parent`'s slots (and theirs) go with it: told so with
-/// `not_offered` as `told` says (it waits for its parent to come back), or
+/// The views in `parent`'s slots (and theirs) go with it: told so as
+/// `told` says (`NotOffered`: it waits for its parent to come back), or
 /// not told when the phone unmounted the parent (`None`: it drops them too).
-fn end_children(parent: (u64, u64), told: Option<bool>, cx: &mut App) {
+fn end_children(parent: (u64, u64), told: Option<Gone>, cx: &mut App) {
     let children: Vec<(u64, u64)> = (cx.global::<RemoteViews>().views)
         .range((parent.0, 0)..=(parent.0, u64::MAX))
         .filter(|(_, v)| v.slot.as_ref().is_some_and(|s| s.parent == parent.1))
@@ -303,8 +385,8 @@ fn end_children(parent: (u64, u64), told: Option<bool>, cx: &mut App) {
     for key in children {
         let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
         ended(key, view.view_id, cx);
-        if let Some(not_offered) = told {
-            send_gone(key, "The panel it was in went.", not_offered, cx);
+        if let Some(how) = told {
+            send_gone(key, "The panel it was in went.", how, cx);
         }
         end_children(key, told, cx);
     }
@@ -378,15 +460,15 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
         return Err(Refused::Error("That view is mounted already.".into()));
     }
     if views.range((conn, 0)..=(conn, u64::MAX)).count() >= proto::MAX_VIEWS {
-        let many = format!("A phone may show {} plugin views at once.", proto::MAX_VIEWS);
+        let many = format!("A remote device may show {} plugin views at once.", proto::MAX_VIEWS);
         return Err(Refused::Error(many));
     }
     // A phone's view gets a phone's layout: never one meant for the Mac's
-    // window, which may take what a phone shouldn't.
-    if m.form_factor == proto::FormFactor::Desktop {
-        return Err(Refused::Error(
-            "A remote device can't mount a view as the host computer's.".into(),
-        ));
+    // window, which may take what a phone shouldn't. A paired computer gets
+    // the desktop layout.
+    let desktop = m.form_factor == proto::FormFactor::Desktop;
+    if desktop && !desktop_allowed(conn, cx) {
+        return Err(Refused::Error(NOT_A_COMPUTER.into()));
     }
     if let Some(slot) = m.slot.take() {
         let child = mount_slot(conn, &mut m, &slot, cx)?;
@@ -410,12 +492,52 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
         m.project = Some(summary.project.clone());
     }
     let remote = cx.global::<RemoteViews>();
-    // By the catalog, not `resolve_reference`, which goes by the Mac's
-    // active thread for scoped plugins: the phone says which project.
-    let catalog = &remote.catalog;
     if m.show.split_once(':').is_none_or(|(kind, _)| kind.is_empty()) {
         return Err(Refused::Error(format!("“{}” isn't a reference (kind:id).", m.show)));
     }
+    if desktop && !m.show.starts_with("panel:") {
+        // A file, a terminal or another reference one of this Mac's panels
+        // opened for the computer (`Event::Open`): the panel that shows that
+        // kind here, if a computer may have it.
+        let found = registry::resolve_reference(&m.show, cx).and_then(|panel| {
+            slot_panel(&panel, t::FormFactor::Desktop, m.project.as_deref(), cx)?;
+            Ok(panel)
+        });
+        let panel = match found {
+            Ok(panel) => panel,
+            Err(_) if !cx.global::<registry::PluginRegistry>().ready => {
+                return Err(Refused::NotOffered("The remote computer is still starting.".into()));
+            }
+            Err(why) => return Err(Refused::NotOffered(why)),
+        };
+        let (plugin, surface) = registry::split_qualified(&panel)
+            .ok_or_else(|| Refused::Error(format!("No panel “{panel}”.")))?;
+        let child = Child {
+            plugin: plugin.to_owned(),
+            surface: surface.to_owned(),
+            form: t::FormFactor::Desktop,
+            pending: false,
+        };
+        insert(conn, handle, child, m, None, cx);
+        return Ok(());
+    }
+    if desktop {
+        // By the computer catalog: what the Mac's window offers, with any
+        // context. Not listed: its plugin may not have loaded yet.
+        let Some((offer, panel)) =
+            remote.computer_catalog.desktop_offer(&m.show, m.project.as_deref())
+        else {
+            let why = format!("“{}” isn't offered to other computers.", m.show);
+            return Err(Refused::NotOffered(why));
+        };
+        let (plugin, surface) = (offer.plugin.clone(), panel.to_owned());
+        let form = t::FormFactor::Desktop;
+        insert(conn, handle, Child { plugin, surface, form, pending: false }, m, None, cx);
+        return Ok(());
+    }
+    // By the catalog, not `resolve_reference`, which goes by the Mac's
+    // active thread for scoped plugins: the phone says which project.
+    let catalog = &remote.catalog;
     if !catalog.offers(&m.show, m.project.as_deref(), m.thread.as_deref()) {
         // Listed, so a scope or project it doesn't take: an error. Not
         // listed: its plugin may not have loaded yet (after a restart).
@@ -450,14 +572,24 @@ struct Child {
     pending: bool,
 }
 
-/// Whether `panel` ("<plugin-id>/<panel>") may show in a phone's slot, for
-/// `project`: a panel with a phone layout (`on_phone`, `phone_layout`) that
-/// isn't a window. Others were written for the Mac's window, where taps and
-/// what they may do differ.
-fn slot_panel(panel: &str, project: Option<&str>, cx: &App) -> Result<(), String> {
+/// Whether `panel` ("<plugin-id>/<panel>") may show in a slot of a view
+/// drawn as `form`, for `project`. On a phone: a panel with a phone layout
+/// (`on_phone`, `phone_layout`) that isn't a window. Others were written for
+/// the Mac's window, where taps and what they may do differ. On a computer
+/// (`Desktop`): a panel the Mac's window offers that isn't opted out
+/// ([`registry::PluginRegistry::computer_slot_panel`]).
+fn slot_panel(
+    panel: &str,
+    form: t::FormFactor,
+    project: Option<&str>,
+    cx: &App,
+) -> Result<(), String> {
     let config = cx.global::<crate::plugins::config::UiConfig>();
     let project = project.map(std::path::Path::new);
     let registry = cx.global::<registry::PluginRegistry>();
+    if form == t::FormFactor::Desktop {
+        return registry.computer_slot_panel(config, panel, project);
+    }
     let Some(surface) = registry.panel_for_project(config, panel, project) else {
         return Err(format!("No panel “{panel}” here."));
     };
@@ -508,7 +640,7 @@ fn mount_slot(conn: u64, m: &mut Mount, slot: &proto::SlotOf, cx: &App) -> Resul
     // By the parent's project, not the Mac's active thread, as the catalog
     // goes for the parent. Before the plugins have loaded (a restart in
     // place) it waits for them, drawing nothing yet.
-    let checked = slot_panel(&panel, parent.project.as_deref(), cx);
+    let checked = slot_panel(&panel, parent.form_factor, parent.project.as_deref(), cx);
     let pending = checked.is_err() && !cx.global::<registry::PluginRegistry>().ready;
     if !pending {
         checked.map_err(Refused::Error)?;
@@ -581,7 +713,9 @@ fn insert(
         named: Named::default(),
         named_before: Named::default(),
         rows: HashMap::new(),
+        rows_asked: 0,
         commands: None,
+        keys: None,
         told: HashSet::new(),
         scenes: Vec::new(),
         scene_versions: HashMap::new(),
@@ -647,6 +781,8 @@ pub(super) fn resize(
     (width, height): (f32, f32),
     cx: &mut App,
 ) -> Result<(), String> {
+    let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    check_grant(conn, view, cx)?;
     let view =
         cx.global_mut::<RemoteViews>().views.get_mut(&(conn, handle)).ok_or("No such view.")?;
     (view.width, view.height) = (size(width), size(height));
@@ -682,15 +818,15 @@ pub(super) fn closed(conn: u64, cx: &mut App) {
 /// the phone app itself and never reach the plugin.
 pub(super) fn action(conn: u64, handle: u64, action: String, cx: &mut App) -> Result<(), String> {
     let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    check_grant(conn, view, cx)?;
     if action.starts_with("app:") {
         return Err("App-handled actions stay on the phone.".into());
     }
     if !view.allows(&action) {
         return Err("That action isn't in the view.".into());
     }
-    let (plugin, info) = (view.plugin.clone(), view.info());
-    let origin = PhoneOrigin { conn, view: handle };
-    registry::dispatch_from_phone(origin, &plugin, &info, t::UiEvent::Action(action), cx);
+    let (plugin, info, origin) = (view.plugin.clone(), view.info(), view.origin(conn, handle));
+    registry::dispatch_remote(origin, &plugin, &info, t::UiEvent::Action(action), cx);
     Ok(())
 }
 
@@ -714,6 +850,8 @@ pub(super) fn input(conn: u64, handle: u64, input: Input, cx: &mut App) -> Resul
     if event == wire::InputEvent::Unknown {
         return Err("The remote computer doesn't know that input event.".into());
     }
+    let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    check_grant(conn, view, cx)?;
     let view =
         cx.global_mut::<RemoteViews>().views.get_mut(&(conn, handle)).ok_or("No such view.")?;
     if !view.named.inputs.contains(&id) && !view.named_before.inputs.contains(&id) {
@@ -746,9 +884,8 @@ pub(super) fn input(conn: u64, handle: u64, input: Input, cx: &mut App) -> Resul
         wire::InputEvent::Blur | wire::InputEvent::Unknown => t::UiEvent::InputFocus((id, false)),
     };
     let changed = view.inputs_changed;
-    let (plugin, info) = (view.plugin.clone(), view.info());
-    let origin = PhoneOrigin { conn, view: handle };
-    registry::dispatch_from_phone(origin, &plugin, &info, event, cx);
+    let (plugin, info, origin) = (view.plugin.clone(), view.info(), view.origin(conn, handle));
+    registry::dispatch_remote(origin, &plugin, &info, event, cx);
     // The edit's acknowledgement (`edit`) goes with the next tree, even if
     // the plugin draws nothing new for it.
     if changed {
@@ -769,6 +906,7 @@ pub(super) fn list_rows(
     cx: &mut App,
 ) -> Result<(), String> {
     let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    check_grant(conn, view, cx)?;
     let lists = [view.named.lists.get(list), view.named_before.lists.get(list)];
     if lists.iter().all(Option::is_none) {
         return Err("That list isn't in the view.".into());
@@ -783,7 +921,7 @@ pub(super) fn list_rows(
     if keys.is_empty() {
         return Ok(());
     }
-    with_view((conn, handle), cx, |view, cx| send_rows(view, handle, list, &keys, cx));
+    with_view((conn, handle), cx, |view, cx| send_rows(view, (conn, handle), list, &keys, cx));
     Ok(())
 }
 
@@ -796,12 +934,12 @@ pub(super) fn run_command(
     cx: &mut App,
 ) -> Result<(), String> {
     let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    check_grant(conn, view, cx)?;
     if !view.commands.iter().flatten().any(|c| c.name == command) {
         return Err("The view doesn't offer that command.".into());
     }
-    let (plugin, info) = (view.plugin.clone(), view.info());
-    let origin = PhoneOrigin { conn, view: handle };
-    registry::dispatch_from_phone(origin, &plugin, &info, t::UiEvent::Command(command), cx);
+    let (plugin, info, origin) = (view.plugin.clone(), view.info(), view.origin(conn, handle));
+    registry::dispatch_remote(origin, &plugin, &info, t::UiEvent::Command(command), cx);
     Ok(())
 }
 
@@ -813,6 +951,8 @@ pub(super) fn terminal(
     process: &str,
     cx: &mut App,
 ) -> Result<String, String> {
+    let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    check_grant(conn, view, cx)?;
     let view =
         cx.global_mut::<RemoteViews>().views.get_mut(&(conn, handle)).ok_or("No such view.")?;
     if !view.named.processes.contains(process) && !view.named_before.processes.contains(process) {
@@ -825,6 +965,7 @@ pub(super) fn terminal(
 /// `Request::FileLines`: whose file `file` is, if the view's tree shows it.
 pub(super) fn file(conn: u64, handle: u64, file: u32, cx: &App) -> Result<String, String> {
     let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    check_grant(conn, view, cx)?;
     if !view.named.files.contains(&file) && !view.named_before.files.contains(&file) {
         return Err("That file isn't in the view.".into());
     }
@@ -979,7 +1120,7 @@ pub(super) fn refresh(cx: &mut App) {
 /// Render one view if it needs it, and send the phone its new scenes and
 /// tree, or `ViewGone` if it can't be shown any more.
 fn refresh_view(key: (u64, u64), cx: &mut App) {
-    with_view(key, cx, |view, cx| render(view, key.1, cx));
+    with_view(key, cx, |view, cx| render(view, key, cx));
     prune_children(key, cx);
 }
 
@@ -999,7 +1140,7 @@ fn with_view(
         }
         Err(reason) => {
             ended(key, view.view_id, cx);
-            end_children(key, Some(false), cx);
+            end_children(key, Some(Gone::Failed), cx);
             let gone = ServerMessage::Event(proto::Event::ViewGone {
                 view: key.1,
                 reason,
@@ -1029,13 +1170,14 @@ fn encode(message: &ServerMessage) -> Result<String, String> {
 
 /// What to send for `view` (the phone's `handle`) now, as JSON; an error
 /// ends it, saying why.
-fn render(view: &mut RemoteView, handle: u64, cx: &mut App) -> Result<Vec<String>, String> {
+fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<String>, String> {
+    let handle = key.1;
     if view.pending {
         if !cx.global::<registry::PluginRegistry>().ready {
             return Ok(Vec::new());
         }
         let panel = format!("{}/{}", view.plugin, view.surface);
-        slot_panel(&panel, view.project.as_deref(), cx)?;
+        slot_panel(&panel, view.form_factor, view.project.as_deref(), cx)?;
         view.pending = false;
     }
     if registry::generation(&view.plugin, cx) == 0 {
@@ -1044,8 +1186,13 @@ fn render(view: &mut RemoteView, handle: u64, cx: &mut App) -> Result<Vec<String
     let size = (view.width, view.height);
     // Its `view-info` (props hold a fence's whole source) only if it renders.
     let mut last = view.rendered.take();
+    // As the view's: what it asks for while rendering goes to that client
+    // (or nowhere), and a desktop view's "where am I" is its mount.
+    let origin = view.origin(key.0, handle);
     let rendered = registry::rendering_for_phone(|| {
-        render_view(&view.plugin, view.view_id, size, || view.info(), &mut last, cx)
+        registry::as_remote(Some(origin), || {
+            render_view(&view.plugin, view.view_id, size, || view.info(), &mut last, cx)
+        })
     });
     view.rendered = last;
     let rebuilt = matches!(rendered, Rendered::Nodes { rebuilt: true, .. });
@@ -1062,27 +1209,61 @@ fn render(view: &mut RemoteView, handle: u64, cx: &mut App) -> Result<Vec<String
             .collect();
         for (list, keys) in lists {
             for keys in keys.chunks(proto::MAX_ROWS_ASKED) {
-                messages.extend(send_rows(view, handle, &list, keys, cx)?);
+                messages.extend(send_rows(view, key, &list, keys, cx)?);
             }
         }
     }
-    // Its commands, once it has a tree, when they changed.
+    // Its commands, once it has a tree, when they changed: a phone's those
+    // with a phone layout, a desktop view's all of them (as ⌘K lists them),
+    // with their default keys.
     if view.sent.is_some() {
+        let desktop = view.form_factor == t::FormFactor::Desktop;
         let config = cx.global::<crate::plugins::config::UiConfig>();
-        let commands: Vec<wire::ViewCommand> = cx
-            .try_global::<registry::PluginRegistry>()
-            .map(|r| r.plugin_commands(&view.plugin, config))
+        let registry = cx.try_global::<registry::PluginRegistry>();
+        let commands: Vec<wire::ViewCommand> = registry
+            .map(|r| r.plugin_commands(&view.plugin, config, desktop))
             .unwrap_or_default()
             .into_iter()
-            .map(|(name, title, on)| wire::ViewCommand { name, title, on })
+            .map(|c| wire::ViewCommand { name: c.name, title: c.title, on: c.on, keys: c.keys })
             .collect();
         if view.commands.as_ref() != Some(&commands) {
             let event = proto::Event::ViewCommands { view: handle, commands: commands.clone() };
             messages.push(encode(&ServerMessage::Event(event))?);
             view.commands = Some(commands);
         }
+        if desktop {
+            let keys = registry.map(|r| r.key_offers(&view.plugin, config)).unwrap_or_default();
+            if view.keys.as_ref() != Some(&keys) {
+                let event = proto::Event::ViewKeys { view: handle, keys: keys.clone() };
+                messages.push(encode(&ServerMessage::Event(event))?);
+                view.keys = Some(keys);
+            }
+        }
     }
     Ok(messages)
+}
+
+/// `Request::ViewKey`: a key a desktop view's keys listed (by name), as the
+/// keystroke the plugin asked for on this Mac: delivered as `input-key`
+/// with an empty input id, as when one of its views has the keyboard here.
+pub(super) fn view_key(conn: u64, handle: u64, key: &str, cx: &mut App) -> Result<(), String> {
+    let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    if view.form_factor != t::FormFactor::Desktop {
+        return Err("Only a desktop view takes keys.".into());
+    }
+    check_grant(conn, view, cx)?;
+    if !view.keys.iter().flatten().any(|k| k.name == key) {
+        return Err("The view doesn't take that key.".into());
+    }
+    let config = cx.global::<crate::plugins::config::UiConfig>();
+    let stroke = (cx.global::<registry::PluginRegistry>())
+        .view_keystroke(&view.plugin, key, config)
+        .ok_or("The view doesn't take that key now.")?;
+    let (plugin, info, origin) = (view.plugin.clone(), view.info(), view.origin(conn, handle));
+    let state = t::InputState { id: String::new(), text: String::new(), cursor: 0 };
+    let event = t::UiEvent::InputKey((state, stroke));
+    registry::dispatch_remote(origin, &plugin, &info, event, cx);
+    Ok(())
 }
 
 /// [`render`]'s outcome for `view`: the phone's new scenes (by `scene`,
@@ -1102,7 +1283,8 @@ fn apply(
                 check_tree(&nodes)
                     .map_err(|why| format!("The plugin drew a broken tree: {why}"))?;
             }
-            let converted = view_nodes::tree(&nodes, images);
+            let desktop = view.form_factor == t::FormFactor::Desktop;
+            let converted = view_nodes::tree(&nodes, images, desktop);
             view.nodes = Some(nodes);
             view.base = Some(converted.nodes);
             view.scenes = converted.scenes;
@@ -1212,16 +1394,20 @@ fn scene_messages(
 /// nodes. Remembers what the rows may fire.
 fn send_rows(
     view: &mut RemoteView,
-    handle: u64,
+    (conn, handle): (u64, u64),
     list: &str,
     keys: &[String],
     cx: &mut App,
 ) -> Result<Vec<String>, String> {
     let info = view.info();
+    let origin = view.origin(conn, handle);
     let mut rows = Vec::with_capacity(keys.len());
     for key in keys {
-        let rendered =
-            registry::rendering_for_phone(|| render_item(&view.plugin, &info, list, key, cx));
+        let rendered = registry::rendering_for_phone(|| {
+            registry::as_remote(Some(origin.clone()), || {
+                render_item(&view.plugin, &info, list, key, cx)
+            })
+        });
         let nodes = match rendered {
             Ok(nodes) if !nodes.is_empty() && check_tree(&nodes).is_ok() => nodes,
             Ok(_) => Vec::new(),
@@ -1231,7 +1417,8 @@ fn send_rows(
             }
         };
         let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
-        let converted = view_nodes::tree(&nodes, &mut images);
+        let desktop = view.form_factor == t::FormFactor::Desktop;
+        let converted = view_nodes::tree(&nodes, &mut images, desktop);
         cx.global_mut::<Remote>().images = images;
         rows.push((key.clone(), converted));
     }
@@ -1259,7 +1446,8 @@ fn send_rows(
         let hotspots = row.scenes.iter().filter_map(|n| view.hotspots.get(n)).flatten();
         let slots = Named::of(&row.nodes).slots;
         let actions = Actions::of(&row.nodes, hotspots);
-        let sent = SentRow { actions, scenes: row.scenes, slots };
+        view.rows_asked += 1;
+        let sent = SentRow { asked: view.rows_asked, actions, scenes: row.scenes, slots };
         let mut row = wire::ListRow { key: key.clone(), nodes: row.nodes };
         let mut bytes = serde_json::to_string(&row).map_or(usize::MAX, |json| json.len());
         // Room for the event around it.
@@ -1278,7 +1466,22 @@ fn send_rows(
     if !batch.is_empty() {
         messages.push(event(batch)?);
     }
+    // Only the latest asked for are kept (and drawn again on a rebuild).
+    if let Some(held) = view.rows.get_mut(list) {
+        forget_oldest_rows(held, proto::MAX_ROWS_HELD);
+    }
     Ok(messages)
+}
+
+/// Keep the `max` rows of `held` asked for last.
+fn forget_oldest_rows(held: &mut HashMap<String, SentRow>, max: usize) {
+    if held.len() <= max {
+        return;
+    }
+    let mut asked: Vec<u64> = held.values().map(|r| r.asked).collect();
+    asked.sort_unstable();
+    let cut = asked[held.len() - max];
+    held.retain(|_, row| row.asked >= cut);
 }
 
 /// What the Mac does of the effects of handling a tap on a phone
@@ -1290,23 +1493,76 @@ fn send_rows(
 /// The rest (renders, timers, storage, threads, host calls) as usual.
 /// Commands and calls to plugins it asks for run with the phone as origin
 /// too (see `registry::defer_effects`).
-pub fn phone_effects(origin: PhoneOrigin, effects: Vec<Effect>, cx: &mut App) -> Vec<Effect> {
+///
+/// A paired computer's desktop view (`remote.mount`) gets more of them, as
+/// the design's dispositions say ([`on_desktop`]): opening a panel or file
+/// of this Mac opens it there as one of its views, scrolling and focus go
+/// to that view, a picture copied goes to its clipboard, and a plugin's
+/// notification shows there, naming this Mac.
+///
+/// Checked at delivery: nothing goes to a view that's gone (unmounted, its
+/// connection closed or replaced) or, for a desktop view, to a computer
+/// that may no longer use panels. The data effects still apply.
+pub fn phone_effects(
+    plugin: &str,
+    remote: &RemoteOrigin,
+    effects: Vec<Effect>,
+    cx: &mut App,
+) -> Vec<Effect> {
+    let origin = remote.origin;
+    // The very mount it came from: a view mounted again under the same
+    // handle is another (its own timers and replies are its own).
+    let live = cx
+        .try_global::<RemoteViews>()
+        .and_then(|v| v.views.get(&(origin.conn, origin.view)))
+        .is_some_and(|v| remote.mount.as_ref().is_none_or(|m| m.view_id == v.view_id))
+        && (remote.mount.is_none() || desktop_allowed(origin.conn, cx));
     let send = |event: proto::Event, cx: &App| {
+        if !live {
+            return;
+        }
         if let Some(c) = cx.try_global::<Remote>().and_then(|r| r.conns.get(&origin.conn)) {
             c.out.send(&ServerMessage::Event(event));
         }
     };
+    // A desktop view's are named, so its computer can drop them if the
+    // view went meanwhile; a phone's go as they always have.
+    let view = remote.mount.as_ref().map(|_| origin.view);
     let mut kept = Vec::new();
     for effect in effects {
+        if let Some(mount) = &remote.mount {
+            match on_desktop(&effect, origin.view, mount) {
+                OnDesktop::Phone => {}
+                OnDesktop::Drop => continue,
+                OnDesktop::Send(event) => {
+                    send(*event, cx);
+                    continue;
+                }
+                OnDesktop::CopyImage(png) => {
+                    if live {
+                        let image = cx.global_mut::<Remote>().images.copied(origin.conn, png);
+                        send(proto::Event::CopyImage { view: origin.view, image }, cx);
+                    }
+                    continue;
+                }
+                OnDesktop::Toast(spec) => {
+                    let name = plugin_name(plugin, cx);
+                    send(toast(origin.view, plugin, name, spec), cx);
+                    continue;
+                }
+            }
+        }
         match on_phone(&effect) {
             OnPhone::Keep => kept.push(effect),
             OnPhone::Drop => {}
-            OnPhone::CopyText(text) => send(proto::Event::CopyText { text: text.to_owned() }, cx),
+            OnPhone::CopyText(text) => {
+                send(proto::Event::CopyText { text: text.to_owned(), view }, cx);
+            }
             OnPhone::OpenThread(thread) => {
-                send(proto::Event::OpenThread { thread: thread.to_owned() }, cx);
+                send(proto::Event::OpenThread { thread: thread.to_owned(), view }, cx);
             }
             OnPhone::OpenUrl(url, browser) => {
-                send(proto::Event::OpenUrl { url: url.to_owned(), browser }, cx);
+                send(proto::Event::OpenUrl { url: url.to_owned(), browser, view }, cx);
             }
             OnPhone::SetInput(id, text) => set_input(origin, id, |_| text.to_owned(), cx),
             OnPhone::ReplaceInput(id, start, end, text) => {
@@ -1351,6 +1607,100 @@ fn replace_range(old: &str, start: u32, end: u32, text: &str) -> String {
     // Both are boundaries in `old`, so `get` always finds them.
     let (before, after) = (old.get(..start).unwrap_or(old), old.get(end..).unwrap_or(""));
     format!("{before}{text}{after}")
+}
+
+/// What a desktop view's effect does on the computer showing it, past
+/// what [`on_phone`] does for a phone's.
+enum OnDesktop<'e> {
+    /// As for a phone ([`on_phone`]).
+    Phone,
+    Drop,
+    Send(Box<proto::Event>),
+    /// A picture on its clipboard, served by ref.
+    CopyImage(&'e [u8]),
+    /// A notification to show there.
+    Toast(&'e t::NotificationSpec),
+}
+
+/// Where an effect of a computer's desktop view goes (the design's
+/// dispositions): opening a panel or a file of this Mac's opens it there,
+/// as a view of this Mac (a thread or a web page as for a phone);
+/// scrolling and focus go to that view, by node; a copied picture and a
+/// notification go there; the rest as [`on_phone`] says.
+fn on_desktop<'e>(effect: &'e Effect, view: u64, mount: &MountContext) -> OnDesktop<'e> {
+    fn elsewhere(reference: &str) -> bool {
+        let web = |p: &str| reference.get(..p.len()).is_some_and(|r| r.eq_ignore_ascii_case(p));
+        !reference.starts_with("thread:")
+            && !web("https://")
+            && !web("http://")
+            && reference
+                .split_once(':')
+                .is_some_and(|(kind, rest)| !kind.is_empty() && !rest.is_empty())
+    }
+    let open = |reference: &str, tab: bool| {
+        OnDesktop::Send(Box::new(proto::Event::Open {
+            view,
+            reference: reference.to_owned(),
+            tab,
+            props: String::new(),
+        }))
+    };
+    match effect {
+        Effect::Open(reference, _) | Effect::OpenChoosing(reference) if elsewhere(reference) => {
+            open(reference, false)
+        }
+        Effect::OpenInTab(reference) if elsewhere(reference) => open(reference, true),
+        Effect::ScrollToNode(node) => OnDesktop::Send(Box::new(proto::Event::ViewScroll {
+            view,
+            node: node.clone(),
+            child: None,
+        })),
+        Effect::ScrollToChild(node, child) => OnDesktop::Send(Box::new(proto::Event::ViewScroll {
+            view,
+            node: node.clone(),
+            child: Some(*child),
+        })),
+        Effect::FocusInput(input) => {
+            OnDesktop::Send(Box::new(proto::Event::ViewFocus { view, input: Some(input.clone()) }))
+        }
+        // Only its own view: another of the plugin's is on this Mac's
+        // screen, or another computer's.
+        Effect::FocusView(id) | Effect::FocusViewItself(id) if *id == mount.view_id => {
+            OnDesktop::Send(Box::new(proto::Event::ViewFocus { view, input: None }))
+        }
+        Effect::FocusView(_) | Effect::FocusViewItself(_) => OnDesktop::Drop,
+        Effect::CopyImage(png) => OnDesktop::CopyImage(png),
+        Effect::Notify(_, _, spec) => OnDesktop::Toast(spec),
+        _ => OnDesktop::Phone,
+    }
+}
+
+/// `plugin`'s name as the user knows it (its manifest's), else its id.
+fn plugin_name(plugin: &str, cx: &App) -> String {
+    let config = cx.global::<crate::plugins::config::UiConfig>();
+    (cx.try_global::<registry::PluginRegistry>())
+        .and_then(|r| {
+            r.manifests(config).into_iter().find(|m| m.id == plugin).map(|m| m.name.clone())
+        })
+        .unwrap_or_else(|| plugin.to_owned())
+}
+
+/// A plugin's notification as a desktop view's computer shows it.
+fn toast(view: u64, plugin: &str, plugin_name: String, spec: &t::NotificationSpec) -> proto::Event {
+    proto::Event::Toast {
+        view: Some(view),
+        plugin: plugin.to_owned(),
+        plugin_name,
+        key: spec.key.clone(),
+        level: match spec.level {
+            t::NotificationLevel::Info => proto::ToastLevel::Info,
+            t::NotificationLevel::Success => proto::ToastLevel::Success,
+            t::NotificationLevel::Warning => proto::ToastLevel::Warning,
+            t::NotificationLevel::Error => proto::ToastLevel::Error,
+        },
+        title: spec.title.clone(),
+        body: spec.body.clone(),
+    }
 }
 
 enum OnPhone<'e> {
@@ -1595,11 +1945,68 @@ pub(super) fn catalog(cx: &App) -> proto::Catalog {
                 t::PanelScope::Nested => proto::PanelScope::Unknown,
             },
             icon: p.icon,
+            extension_point: None,
+            summary: None,
+            order: None,
         })
         .collect();
     let links = registry.link_offers(config);
     proto::Catalog { fences, panels, links }
 }
+
+/// What a computer that may use panels is offered (`Welcome` and
+/// `Event::ComputerCatalog`): what the Mac's window offers, from the
+/// running plugins' manifests and extensions
+/// ([`registry::PluginRegistry::computer_panels`]), never from a window or
+/// layout, so a headless Mac offers the same. Leaves out the toast and
+/// modifier-hint panels, which show themselves (as the pane picker does).
+/// An extension at the conversation's drawer is a thread's; the rest are
+/// placed by project, as the picker lists them.
+pub(super) fn computer_catalog(cx: &App) -> proto::Catalog {
+    let Some(registry) = cx.try_global::<registry::PluginRegistry>() else {
+        return proto::Catalog::default();
+    };
+    let config = cx.global::<crate::plugins::config::UiConfig>();
+    let hint = cx.try_global::<crate::plugins::hint::ModifierHint>();
+    let toasts = cx.try_global::<crate::plugins::notifications::Notifications>();
+    let panels = registry
+        .computer_panels(config)
+        .into_iter()
+        .filter(|p| {
+            let id = format!("{}/{}", p.plugin, p.panel);
+            !hint.is_some_and(|h| h.is_hint_panel(&id))
+                && !toasts.is_some_and(|n| n.is_toast_panel(&id))
+        })
+        .map(|p| {
+            let (extension_point, summary, order) = match p.extension {
+                Some((point, summary, order)) => {
+                    (Some(point), (!summary.is_empty()).then_some(summary), Some(order))
+                }
+                None => (None, None, None),
+            };
+            let scope = if extension_point.as_deref() == Some(DRAWER_POINT) {
+                proto::PanelScope::Thread
+            } else {
+                proto::PanelScope::Project
+            };
+            proto::PanelOffer {
+                plugin: p.plugin,
+                panel: p.panel,
+                title: p.title,
+                project: p.project,
+                scope,
+                icon: p.icon,
+                extension_point,
+                summary,
+                order,
+            }
+        })
+        .collect();
+    proto::Catalog { fences: Vec::new(), panels, links: Vec::new() }
+}
+
+/// The conversation's drawer: extensions there are mounted with a thread.
+const DRAWER_POINT: &str = "hal.conversation/drawer";
 
 /// A built-in icon as a vector scene (`Request::Icon`), its strokes and
 /// fills in the text color (`current`). Parses the SVG the first time a name
@@ -1709,6 +2116,47 @@ fn icon_scene(name: &str) -> Option<wire::VectorScene> {
         }
     }
     Some(wire::VectorScene { width: 24., height: 24., fit: wire::VectorFit::Contain, shapes })
+}
+
+/// For tests elsewhere: a view `handle` of connection `conn` (a desktop
+/// one, or a phone's), so effects for it are delivered.
+#[cfg(test)]
+pub fn test_mount(conn: u64, handle: u64, desktop: bool, cx: &mut App) {
+    let form_factor = if desktop { t::FormFactor::Desktop } else { t::FormFactor::Phone };
+    let view = RemoteView {
+        view_id: 1000 + handle,
+        plugin: "p".into(),
+        surface: "x".into(),
+        reference: "panel:p/x".into(),
+        props: String::new(),
+        width: 0.,
+        height: 0.,
+        form_factor,
+        project: None,
+        thread: None,
+        slot: None,
+        pending: false,
+        rendered: None,
+        nodes: None,
+        base: None,
+        sent: None,
+        rev: 0,
+        inputs: HashMap::new(),
+        inputs_changed: false,
+        named: Named::default(),
+        named_before: Named::default(),
+        rows: HashMap::new(),
+        rows_asked: 0,
+        commands: None,
+        keys: None,
+        told: HashSet::new(),
+        scenes: Vec::new(),
+        scene_versions: HashMap::new(),
+        hotspots: HashMap::new(),
+        actions: Actions::default(),
+        previous: Actions::default(),
+    };
+    cx.global_mut::<RemoteViews>().views.insert((conn, handle), view);
 }
 
 /// For tests elsewhere: a full connection `conn` with remote views, and a

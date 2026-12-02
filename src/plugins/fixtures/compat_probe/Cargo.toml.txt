@@ -9,7 +9,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-hal-sdk = { path = "<checkout at f65d1631>/plugins/sdk" }
+hal-sdk = { path = "<checkout with surface-info.computers, T-tekg>/plugins/sdk" }
 
 [profile.release]
 opt-level = "s"

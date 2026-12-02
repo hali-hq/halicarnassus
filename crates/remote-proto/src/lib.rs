@@ -170,6 +170,11 @@
 //!   Halicarnassus, not a phone. Messages it sends are labelled as coming
 //!   from Halicarnassus on it, and turns it sent don't alert phones. An
 //!   older host doesn't know it and treats the client as a phone.
+//! - [`Feature::DesktopViews`]: the host's own desktop panels, drawn by it
+//!   for this computer: a computer catalog, desktop mounts, view keys and
+//!   the events for what their effects open on the client. Granted to
+//!   every device paired as a computer; never to a phone. An older host
+//!   never grants it, which is how a client tells one apart.
 //!
 //! # Compatibility
 //!
@@ -190,8 +195,8 @@ pub use rich::{
 };
 
 pub use view::{
-    Catalog, FenceClaim, FormFactor, InputEvent, LinkOffer, LinkOrigin, ListRow, PanelOffer,
-    PanelScope, VectorScene, ViewCommand, ViewNode, link_matches, link_pattern_ok,
+    Catalog, FenceClaim, FormFactor, InputEvent, KeyOffer, LinkOffer, LinkOrigin, ListRow,
+    PanelOffer, PanelScope, VectorScene, ViewCommand, ViewNode, link_matches, link_pattern_ok,
 };
 
 /// The protocol version both sides must speak. See "Compatibility" above.
@@ -229,6 +234,13 @@ pub const MAX_SCENE_BYTES: usize = 4 << 20;
 
 /// The most rows one [`Request::ListRows`] asks for.
 pub const MAX_ROWS_ASKED: usize = 64;
+
+/// The most rows of one lazy list a host keeps for a view: the ones most
+/// recently asked for ([`Request::ListRows`]). It renders and sends again
+/// only those when the plugin is rebuilt, and older ones stop being
+/// clickable, so a client keeps no more than this many per list either
+/// and asks again for a row it dropped.
+pub const MAX_ROWS_HELD: usize = 256;
 
 /// The most lines one [`Request::FileLines`] asks for.
 pub const MAX_FILE_LINES: u32 = 500;
@@ -392,6 +404,11 @@ pub enum Request {
     /// thread the Mac didn't send, one the panel's scope doesn't take, a
     /// panel that opens as a window, a handle in use, or too many views
     /// ([`MAX_VIEWS`]).
+    ///
+    /// [`FormFactor::Desktop`] (only with [`Feature::DesktopViews`]): the
+    /// panel as the host's own window draws it, checked against the
+    /// computer catalog ([`Catalog::offers_desktop`]) instead, with any
+    /// context. Refused with an error without the grant.
     MountView {
         view: u64,
         show: String,
@@ -467,6 +484,13 @@ pub enum Request {
     /// Run one of the commands [`Event::ViewCommands`] listed for the view.
     /// Answered with [`Response::Done`].
     ViewCommand { view: u64, command: String },
+    /// A key the view takes while it has the keyboard itself
+    /// ([`Event::ViewKeys`]), by the [name](view::KeyOffer::name) the host
+    /// listed: the client's own keymap decides what pressed it, so neither
+    /// side's bindings need to match. Only with
+    /// [`Feature::DesktopViews`]. Answered with [`Response::Done`], or an
+    /// error for a key the view doesn't take.
+    ViewKey { view: u64, key: String },
     /// The screen of a terminal in the view's tree
     /// ([`view::NodeKind::TerminalText`]), as text. Answered with
     /// [`Response::TerminalScreen`].
@@ -671,6 +695,12 @@ pub struct Welcome {
     /// which mounts no views.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<Catalog>,
+    /// Only with [`Feature::DesktopViews`]: what the host's window offers
+    /// this computer (see [`Catalog`]), as of the hello;
+    /// [`Event::ComputerCatalog`] brings later changes. Empty while the
+    /// host's plugins are still loading.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_catalog: Option<Catalog>,
     /// Only when this connection paired: the token to keep and key later
     /// connections with. Never sent again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -698,6 +728,7 @@ impl std::fmt::Debug for Welcome {
             .field("plugins", &self.plugins.len())
             .field("features", &self.features)
             .field("catalog", &self.catalog)
+            .field("computer_catalog", &self.computer_catalog)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
@@ -778,8 +809,19 @@ pub enum Event {
     },
     /// What the Mac's plugins offer the phone, when it changed.
     Catalog(Catalog),
+    /// What the host's window offers this computer now
+    /// ([`Welcome::computer_catalog`]), when it changed. Only with
+    /// [`Feature::DesktopViews`]. An empty one: no plugin offers panels
+    /// now (they're still loading, say).
+    ComputerCatalog(Catalog),
     /// A phone action asked to copy this: put it on the phone's clipboard.
-    CopyText { text: String },
+    /// `view`: the desktop view it came from ([`Feature::DesktopViews`]);
+    /// drop it if that view went meanwhile. Absent for a phone's.
+    CopyText {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<u64>,
+    },
     /// Rows of a view's lazy list ([`Request::ListRows`]), and the rows the
     /// phone holds again after the plugin was rebuilt. Each row is a tree as
     /// [`Event::View`]'s (root last); a row too big to send has no nodes.
@@ -799,23 +841,104 @@ pub enum Event {
         reason: String,
     },
     /// A phone action opened this conversation (a plugin started a thread
-    /// and opened it): open it on the phone.
-    OpenThread { thread: String },
+    /// and opened it): open it on the phone. `view` as for
+    /// [`Event::CopyText`].
+    OpenThread {
+        thread: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<u64>,
+    },
     /// A phone action opened this web page: open it on the phone. A link a
     /// plugin opened (`open`) goes to the panel a catalog link offer names
     /// ([`Catalog::link_panel`]), else the browser; with `browser`, the
     /// plugin asked for the browser itself (`open-url`, "Open on GitHub"),
     /// as the Mac opens it, past any claim.
+    /// `view` as for [`Event::CopyText`].
     OpenUrl {
         url: String,
         #[serde(default, skip_serializing_if = "is_false")]
         browser: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<u64>,
     },
     /// A terminal in the view's tree has new output: ask for its screen
     /// ([`Request::TerminalScreen`]) if it's shown. Sent once until it's
     /// asked for.
     TerminalOutput { view: u64, process: String },
+    /// Only with [`Feature::DesktopViews`]: a desktop view's action opened
+    /// `reference` on the host (`panel:<plugin>/<panel>`, a file or another
+    /// reference of the host's): open it on the client as a view of the
+    /// host's, mounted with the context of `view` (the one it came from).
+    /// `tab`: the plugin asked for a new tab. A conversation comes as
+    /// [`Event::OpenThread`], a web page as [`Event::OpenUrl`].
+    Open {
+        view: u64,
+        reference: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        tab: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        props: String,
+    },
+    /// Only with [`Feature::DesktopViews`]: scroll desktop view `view` to
+    /// the node with id `node` of its tree; with `child`, to that child of
+    /// it (`scroll-to-child`).
+    ViewScroll {
+        view: u64,
+        node: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child: Option<u32>,
+    },
+    /// Only with [`Feature::DesktopViews`]: give desktop view `view` the
+    /// keyboard: its text input `input`, or the view itself when None.
+    ViewFocus {
+        view: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input: Option<String>,
+    },
+    /// Only with [`Feature::DesktopViews`]: the keys desktop view `view`
+    /// takes while it has the keyboard itself, after its first tree and
+    /// when they change, each by name with the host's default chords. The
+    /// client binds `<plugin>/<name>` to those defaults unless its own
+    /// keymap rebinds that id, only while that view is focused; pressing
+    /// one sends [`Request::ViewKey`] with the name.
+    ViewKeys { view: u64, keys: Vec<view::KeyOffer> },
+    /// Only with [`Feature::DesktopViews`]: a desktop view's action copied a
+    /// picture: put it on the client's clipboard, fetched as
+    /// [`Request::Image`] does.
+    CopyImage { view: u64, image: ImageRef },
+    /// Only with [`Feature::DesktopViews`]: a plugin's notification from a
+    /// desktop view of this computer, to show on the client, naming the
+    /// host (it came from there). `plugin_name`: the plugin as the user
+    /// knows it. `key`: replaces the plugin's earlier one with the same key,
+    /// when not empty.
+    Toast {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<u64>,
+        plugin: String,
+        plugin_name: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        key: String,
+        #[serde(default)]
+        level: ToastLevel,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+    },
     /// One this app doesn't know yet (from a newer host): ignore it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// How much an [`Event::Toast`] matters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToastLevel {
+    #[default]
+    Info,
+    Success,
+    Warning,
+    Error,
+    /// One this app doesn't know yet: show it as info.
     #[serde(other)]
     Unknown,
 }

@@ -125,6 +125,10 @@ pub struct WorkerSide {
     pub allowed: Vec<&'static str>,
     /// When the message it's handling started (for [`BUDGET`]).
     started: Instant,
+    /// The remote view the message it's handling was posted for, if any:
+    /// what it emits meanwhile is delivered as that view's (see
+    /// [`registry::RemoteOrigin`]).
+    origin: Option<registry::RemoteOrigin>,
     /// Set to stop it (its handle was dropped).
     stop: Arc<AtomicBool>,
 }
@@ -164,6 +168,8 @@ impl Drop for Handle {
 struct Job {
     message: String,
     allowed: Vec<&'static str>,
+    /// The remote view whose render or event posted it.
+    origin: Option<registry::RemoteOrigin>,
 }
 
 /// Who a worker belongs to: what its `HostState` is set up from.
@@ -182,7 +188,7 @@ pub fn post(
     message: String,
     allowed: Vec<&'static str>,
 ) -> Result<(), String> {
-    let job = Job { message, allowed };
+    let job = Job { message, allowed, origin: registry::remote_origin() };
     // A worker whose thread is gone (it panicked) is started again.
     let job = match host.workers.0.get(&name) {
         Some(handle) => match handle.jobs.send(job) {
@@ -242,7 +248,8 @@ pub fn emit(host: &mut HostState, message: String) {
     }
     worker.pending.fetch_add(1, Ordering::AcqRel);
     let event = t::HostEvent::WorkerMessage((worker.name.clone(), message));
-    send(&host.plugin_id, worker.id, event, Some(worker.pending.clone()));
+    let origin = worker.origin.clone();
+    send(&host.plugin_id, worker.id, event, Some(worker.pending.clone()), origin);
 }
 
 fn spawn(owner: Owner, name: String, component: Component) -> Result<Handle> {
@@ -312,7 +319,7 @@ impl Thread {
     fn fail(&self, error: &str) {
         plugin_log!(self.owner.plugin_id, "[plugins] worker \"{}\": {error}", self.name);
         let event = t::HostEvent::WorkerError((self.name.clone(), error.to_owned()));
-        send(&self.owner.plugin_id, self.id, event, None);
+        send(&self.owner.plugin_id, self.id, event, None, None);
     }
 
     fn start(&self) -> Result<Live> {
@@ -329,6 +336,7 @@ impl Thread {
             pending: Arc::default(),
             allowed: Vec::new(),
             started: Instant::now(),
+            origin: None,
             stop: self.stop.clone(),
         });
         let mut store = Store::new(rt.engine(), state);
@@ -359,6 +367,7 @@ impl Thread {
     fn handle(&self, live: &mut Live, job: Job) -> Result<(), String> {
         if let Some(worker) = &mut live.store.data_mut().worker {
             worker.allowed = job.allowed;
+            worker.origin = job.origin;
             worker.started = Instant::now();
         }
         live.store.set_epoch_deadline(1);
@@ -487,6 +496,9 @@ struct Delivery {
     /// Its worker's undelivered events, counted down when this one is
     /// delivered or dropped.
     pending: Option<Arc<AtomicUsize>>,
+    /// The remote view the message it answers was posted for: delivered as
+    /// that view's.
+    origin: Option<registry::RemoteOrigin>,
 }
 
 impl Drop for Delivery {
@@ -499,9 +511,15 @@ impl Drop for Delivery {
 
 static PUMP: Mutex<Option<async_mpsc::UnboundedSender<Delivery>>> = Mutex::new(None);
 
-fn send(plugin: &str, worker: u64, event: t::HostEvent, pending: Option<Arc<AtomicUsize>>) {
+fn send(
+    plugin: &str,
+    worker: u64,
+    event: t::HostEvent,
+    pending: Option<Arc<AtomicUsize>>,
+    origin: Option<registry::RemoteOrigin>,
+) {
     let pump = PUMP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let delivery = Delivery { plugin: plugin.to_owned(), worker, event, pending };
+    let delivery = Delivery { plugin: plugin.to_owned(), worker, event, pending, origin };
     if let Some(tx) = pump.as_ref() {
         // Fails only once the app is quitting (the pump is gone): nobody
         // to tell then. The delivery is dropped either way, counted down.
@@ -542,7 +560,10 @@ fn deliver(queue: &mut VecDeque<Delivery>, cx: &mut App) {
         });
         if current == Some(true) {
             let plugin = &delivery.plugin;
-            if let Err(err) = registry::deliver(plugin, &delivery.event, cx) {
+            let origin = delivery.origin.clone();
+            let delivered =
+                registry::as_remote(origin, || registry::deliver(plugin, &delivery.event, cx));
+            if let Err(err) = delivered {
                 plugin_log!(plugin, "[plugins] {plugin} failed handling a worker's message: {err}");
             }
             if !told.contains(plugin) {
@@ -583,6 +604,7 @@ mod tests {
             worker: 1,
             event: t::HostEvent::WorkerMessage(("w".into(), "m".into())),
             pending: Some(pending.clone()),
+            origin: None,
         };
         drop(delivery(&pending));
         #[expect(
@@ -602,6 +624,7 @@ mod tests {
             pending: Arc::default(),
             allowed: vec![crate::textfiles::CAPABILITY],
             started: Instant::now(),
+            origin: None,
             stop: Arc::default(),
         };
         assert!(side.gate(crate::textfiles::CAPABILITY, "read files").is_ok());

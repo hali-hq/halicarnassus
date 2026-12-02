@@ -76,8 +76,12 @@ hal remote pair     # shows a QR code; scan it in the phone app
 ```
 
 `hal remote pair` waits for the phone, then asks you to check that the
-digits the phone shows match before letting it in. `hal remote forget
-<device>` unpairs one.
+digits the phone shows match before letting it in. When it's another
+computer running Halicarnassus, it warns first: that computer will be able to
+use this server's threads and panels (Background, Files, Tasks…, drawn here
+and shown there) as if you were sitting at it. `hal remote` lists each paired
+device as a phone or a computer; `hal remote forget <device>` unpairs one,
+which takes that back.
 
 Turning remote access on and pairing devices work from a terminal on the
 server, not from the app's own threads using `hal`, so an agent doesn't do it

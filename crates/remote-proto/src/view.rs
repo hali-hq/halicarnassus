@@ -29,7 +29,13 @@ pub enum FormFactor {
     Unknown,
 }
 
-/// What the Mac's plugins offer the phone ([`crate::Event::Catalog`]).
+/// What the Mac's plugins offer the phone ([`crate::Event::Catalog`]), or,
+/// as a **computer catalog** ([`crate::Welcome::computer_catalog`],
+/// [`crate::Event::ComputerCatalog`]), what its window offers another
+/// computer: every panel its pane picker lists and every extension of its
+/// extension points, each with its placement ([`PanelOffer::extension_point`]).
+/// A computer catalog has no fences or links, and its mounts are checked
+/// with [`Catalog::offers_desktop`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Catalog {
     /// Languages of fenced code blocks a running plugin draws, as the Mac
@@ -65,6 +71,53 @@ impl Catalog {
                     && self.fences.iter().any(|f| f.reference() == show)
             }
         }
+    }
+
+    /// Whether a computer catalog ([`crate::Welcome::computer_catalog`])
+    /// offers `show` as a desktop mount with this project and thread: one
+    /// of its panels, or an extension's [summary](PanelOffer::summary), that
+    /// [serves](PanelOffer::serves) `project` (a scoped project plugin's
+    /// needs one). A desktop panel takes whatever context the client opens
+    /// it in (none, a project, or a thread and its project), as a pane of
+    /// the host's window does: its [scope](PanelOffer::scope) places it,
+    /// it doesn't restrict the mount. Code blocks aren't offered.
+    pub fn offers_desktop(&self, show: &str, project: Option<&str>) -> bool {
+        self.desktop_offer(show, project).is_some()
+    }
+
+    /// The offer [`Self::offers_desktop`] goes by, and the plugin and panel
+    /// `show` mounts (an extension's summary is its own panel).
+    pub fn desktop_offer(&self, show: &str, project: Option<&str>) -> Option<(&PanelOffer, &str)> {
+        let serves = |p: &PanelOffer| match (&p.project, project) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(_), Some(q)) => p.serves(q),
+        };
+        let panel = show.strip_prefix("panel:")?;
+        let (plugin, name) = panel.split_once('/')?;
+        self.panels.iter().filter(|p| p.plugin == plugin && serves(p)).find_map(|p| {
+            if p.panel == name {
+                Some((p, p.panel.as_str()))
+            } else {
+                p.summary.as_deref().filter(|s| *s == name).map(|s| (p, s))
+            }
+        })
+    }
+
+    /// The panels a computer catalog places at extension point `point`, as
+    /// the host's window orders them: by [order](PanelOffer::order), then
+    /// plugin id.
+    pub fn extensions_at<'a>(&'a self, point: &'a str) -> Vec<&'a PanelOffer> {
+        let mut out: Vec<&PanelOffer> =
+            self.panels.iter().filter(|p| p.extension_point.as_deref() == Some(point)).collect();
+        out.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.plugin.cmp(&b.plugin)));
+        out
+    }
+
+    /// The panels a computer catalog's pane picker lists (offers without
+    /// an extension point), in catalog order.
+    pub fn picker_panels(&self) -> impl Iterator<Item = &PanelOffer> {
+        self.panels.iter().filter(|p| p.extension_point.is_none())
     }
 
     /// The plugin claim a web link follows, as the Mac picks it: the first
@@ -161,6 +214,22 @@ pub struct PanelOffer {
     /// plugin set it. None: the app's own fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Only in a computer catalog: the extension point the host's own
+    /// window mounts it at (`hal.conversation/drawer`), as the plugin
+    /// extends it (`host.extend`). None: a panel the host's pane picker
+    /// lists. A panel at two points is offered once for each.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_point: Option<String>,
+    /// Only with [`Self::extension_point`]: another panel of the same
+    /// plugin, unqualified, that the point shows apart as a short summary
+    /// (the drawer's in the conversation's header). It mounts as this
+    /// offer does ([`Catalog::offers_desktop`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Only with [`Self::extension_point`]: where it goes among the point's
+    /// extensions, lower first, then by plugin id, as the host orders them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<i32>,
 }
 
 impl PanelOffer {
@@ -322,6 +391,11 @@ pub struct ViewNode {
     /// Applied in order, later wins. Text styles are inherited down the tree.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub style: Vec<Style>,
+    /// Styles over `style` while the pointer is over it (the plugin's
+    /// `hover`), painted by the client. Only to a connection granted
+    /// [`crate::Feature::DesktopViews`]: a phone's trees never have it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hover: Vec<Style>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -344,6 +418,7 @@ impl ViewNode {
             kind,
             id: None,
             style: Vec::new(),
+            hover: Vec::new(),
             children: Vec::new(),
             on: Vec::new(),
             tooltip: None,
@@ -517,6 +592,25 @@ pub struct ViewCommand {
     /// For one that turns something on and off: whether it's on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on: Option<bool>,
+    /// Only to a [`crate::Feature::DesktopViews`] connection: its default
+    /// keys on the host ("cmd-shift-n"), for the client to bind
+    /// `<plugin>/<name>` to unless its own keymap rebinds that id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keys: Vec<String>,
+}
+
+/// A key a desktop view takes while it has the keyboard itself
+/// ([`crate::Event::ViewKeys`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyOffer {
+    /// What [`crate::Request::ViewKey`] sends: the plugin's key name (one it
+    /// declares, as `<plugin>/<name>` binds it) or, for a keystroke it asks
+    /// for as such, the keystroke itself ("escape").
+    pub name: String,
+    /// Its default keystrokes on the host ("shift-s"): what the client
+    /// binds unless its keymap rebinds `<plugin>/<name>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub defaults: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

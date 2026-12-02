@@ -124,7 +124,8 @@ fn describe(info: &Info) -> String {
                 Some(at) => format!("last seen {} ago", span(now.saturating_sub(at))),
                 None => "never connected".to_owned(),
             };
-            format!("  {}  {}  {seen}", d.name, d.id)
+            let kind = if d.computer { "computer" } else { "phone" };
+            format!("  {}  {}  {kind}  {seen}", d.name, d.id)
         }));
     }
     match &info.pairing {
@@ -154,23 +155,30 @@ fn span(secs: u64) -> String {
     }
 }
 
-fn forget(device: &str, cx: &mut App) -> Reply {
-    let info = remote::info(cx);
+/// The paired device `device` names (its id, or a name only one has): its
+/// id and name.
+fn find_device(device: &str, info: &Info) -> Result<(String, String), String> {
     let found: Vec<_> =
         info.devices.iter().filter(|d| d.id == device || d.name == device).collect();
-    let found = match found[..] {
-        [] => return fail(format!("No paired device “{device}”. `hal remote` lists them.")),
-        [one] => one,
+    match found[..] {
+        [] => Err(format!("No paired device “{device}”. `hal remote` lists them.")),
+        [one] => Ok((one.id.clone(), one.name.clone())),
         _ => {
             let ids: Vec<&str> = found.iter().map(|d| d.id.as_str()).collect();
-            return fail(format!(
+            Err(format!(
                 "{} devices are called “{device}”: name one by its id ({}).",
                 found.len(),
                 ids.join(", ")
-            ));
+            ))
         }
+    }
+}
+
+fn forget(device: &str, cx: &mut App) -> Reply {
+    let (id, name) = match find_device(device, &remote::info(cx)) {
+        Ok(found) => found,
+        Err(err) => return fail(err),
     };
-    let (id, name) = (found.id.clone(), found.name.clone());
     if let Err(err) = remote::revoke_device(&id) {
         return fail(err);
     }
@@ -225,8 +233,9 @@ fn wait_step(
 ) -> Wait {
     let mut grace = None;
     match pairing {
-        PairingInfo::Asking { id, name, code } => {
-            return Wait::Done(format!("asking\t{id}\t{name}\t{code}"));
+        PairingInfo::Asking { id, name, code, computer } => {
+            let kind = if computer { "computer" } else { "phone" };
+            return Wait::Done(format!("asking\t{id}\t{name}\t{code}\t{kind}"));
         }
         _ if !enabled => return Wait::Done("ended".into()),
         PairingInfo::Offered(offer) => {
@@ -261,7 +270,8 @@ fn wait_step(
     if wait.is_zero() { Wait::Done("expired".into()) } else { Wait::For(wait) }
 }
 
-/// Wait for a phone to use the code on offer: `asking\t<id>\t<name>\t<digits>`
+/// Wait for a phone to use the code on offer:
+/// `asking\t<id>\t<name>\t<digits>\t<computer|phone>`
 /// once one asks, else `expired`, or `ended` (none on offer, used up, or
 /// remote access went off).
 async fn wait_for_phone(cx: &mut AsyncApp) -> Reply {
@@ -465,11 +475,15 @@ mod tests {
     #[test]
     fn a_phone_asking_ends_the_wait() {
         let mut seen = Waiting::default();
-        let asking =
-            PairingInfo::Asking { id: "a".into(), name: "Pixel".into(), code: "123 456".into() };
+        let asking = PairingInfo::Asking {
+            id: "a".into(),
+            name: "Pixel".into(),
+            code: "123 456".into(),
+            computer: false,
+        };
         assert_eq!(
             wait_step(asking, true, &mut seen, T, Instant::now()),
-            Wait::Done("asking\ta\tPixel\t123 456".into())
+            Wait::Done("asking\ta\tPixel\t123 456\tphone".into())
         );
     }
 

@@ -168,6 +168,9 @@ pub struct Shared {
     /// What a Welcome says the plugins offer the phone, kept up to date by
     /// the main thread.
     pub catalog: Mutex<hal_remote_proto::Catalog>,
+    /// What a Welcome says the plugins offer a computer that may use
+    /// panels (`Feature::DesktopViews`), kept up to date by the main thread.
+    pub computer_catalog: Mutex<hal_remote_proto::Catalog>,
     /// Connections open on every listener (a limit for the Mac), and of
     /// those still in their handshake, per path.
     pub open: Arc<AtomicUsize>,
@@ -277,7 +280,16 @@ pub enum Inbound {
     DevicesChanged,
     /// A phone that knows the pairing code asks to pair as `name`: ask the
     /// user (showing `code`, which the phone shows too) and answer.
-    PairRequest { conn: u64, route: Route, name: String, code: String, answer: mpsc::Sender<bool> },
+    /// `computer`: its hello said it's another computer (the prompt warns
+    /// what pairing one gives it).
+    PairRequest {
+        conn: u64,
+        route: Route,
+        name: String,
+        code: String,
+        computer: bool,
+        answer: mpsc::Sender<bool>,
+    },
     /// A pairing the user allowed didn't finish: say why in Settings.
     PairFailed { why: String },
     /// The pairing code on offer was used up (a phone's opening answered).
@@ -1582,15 +1594,20 @@ fn handshake<S: Socket>(
         config.max_frame_size = Some(MAX_FRAME);
     });
     let now = crate::store::now_unix();
+    let computer = asked.contains(&Feature::Computer);
     // Saving: a pairing always, a known device only when its last-seen
-    // time is stale (not on every connection).
+    // time is stale (not on every connection) or it's one paired before its
+    // kind was kept, which is learned now.
     let mut save = true;
     let welcomed = match &auth {
         Auth::Device { device_id } => {
-            save = shared.devices.lock().as_mut().is_some_and(|d| d.seen(device_id.as_str(), now));
+            save = shared.devices.lock().as_mut().is_some_and(|d| {
+                let seen = d.seen(device_id.as_str(), now);
+                d.learn_kind(device_id.as_str(), computer) || seen
+            });
             Ok((device_id.clone(), None))
         }
-        Auth::Pair => pair(conn, route, &digits, device_name, shared, tx, ws),
+        Auth::Pair => pair(conn, route, &digits, device_name, computer, shared, tx, ws),
     };
     let (device, token) = match welcomed {
         Ok(welcomed) => welcomed,
@@ -1617,7 +1634,14 @@ fn handshake<S: Socket>(
     let paired = token.is_some();
     // Granted for this connection only: a phone that asked for nothing new
     // gets exactly what phones always got.
-    let features = Feature::granted(&asked, &Feature::ALL);
+    let mut features = Feature::granted(&asked, &Feature::ALL);
+    // Not by negotiation: only a device paired as a computer (a phone that
+    // says it's one doesn't become one).
+    let paired_computer = shared.devices.lock().as_ref().is_some_and(|d| d.is_computer(&device));
+    if !(computer && paired_computer) {
+        features.retain(|f| *f != Feature::DesktopViews);
+    }
+    let desktop = features.contains(&Feature::DesktopViews);
     let paths = shared.paths.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let welcome = ServerMessage::Reply {
         id,
@@ -1632,6 +1656,8 @@ fn handshake<S: Socket>(
             plugins: shared.plugins.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             features: features.clone(),
             catalog: Some(shared.catalog.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+            computer_catalog: desktop
+                .then(|| shared.computer_catalog.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             token,
         })),
     };
@@ -1658,11 +1684,13 @@ fn handshake<S: Socket>(
 
 /// A pairing, proved by its Hello: ask the user (showing `code`), and on
 /// Allow make the device. Its id and token.
+#[expect(clippy::too_many_arguments, reason = "the handshake's state, passed through once")]
 fn pair<S: Socket>(
     conn: u64,
     route: &Route,
     code: &str,
     name: Option<String>,
+    computer: bool,
     shared: &Shared,
     tx: &UnboundedSender<Inbound>,
     ws: &mut WebSocket<ReadHalf<S>>,
@@ -1678,6 +1706,7 @@ fn pair<S: Socket>(
         route: route.clone(),
         name: name.clone(),
         code: code.to_owned(),
+        computer,
         answer,
     };
     if tx.unbounded_send(asked).is_err() {
@@ -1704,12 +1733,12 @@ fn pair<S: Socket>(
             Ok(Message::Ping(_) | Message::Pong(_)) => {}
             Ok(Message::Close(_)) => {
                 let _ = ws.flush();
-                break Err("The phone went.");
+                break Err("The device went.");
             }
             Ok(_) => break Err("Nothing comes before the Welcome."),
             Err(tungstenite::Error::Io(err))
                 if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
-            Err(_) => break Err("The phone went."),
+            Err(_) => break Err("The device went."),
         }
     };
     let _ = tx.unbounded_send(Inbound::PairDone { conn, allowed: answer == Ok(true) });
@@ -1720,7 +1749,10 @@ fn pair<S: Socket>(
         .devices
         .lock()
         .as_mut()
-        .map(|devices| devices.add(&name, crate::store::now_unix()))
+        .map(|devices| {
+            let kind = if computer { devices::Kind::Computer } else { devices::Kind::Phone };
+            devices.add(&name, crate::store::now_unix(), kind)
+        })
         .ok_or("The remote computer's paired devices aren't readable.")?;
     Ok((device.id, Some(device.token)))
 }

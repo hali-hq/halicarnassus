@@ -21,8 +21,10 @@ pub struct Converted {
 /// `nodes` (a checked tree) as the protocol has them. Pictures become refs
 /// the connection may fetch (`images`); `thumbnail:` and `scoped-image:`
 /// pictures are their files. A picture the phone can't have (not an
-/// absolute path to an image) becomes an empty box.
-pub fn tree(nodes: &[t::Node], images: &mut Images) -> Converted {
+/// absolute path to an image) becomes an empty box. `hover`: keep the
+/// nodes' hover styles, for a desktop view (a computer granted
+/// `DesktopViews` paints them); a phone's trees never have them.
+pub fn tree(nodes: &[t::Node], images: &mut Images, hover: bool) -> Converted {
     let mut scenes: Vec<String> = Vec::new();
     let nodes = nodes
         .iter()
@@ -56,6 +58,11 @@ pub fn tree(nodes: &[t::Node], images: &mut Images) -> Converted {
                     Vec::new()
                 } else {
                     node.style.iter().filter_map(style).collect()
+                },
+                hover: if hover && !halo {
+                    node.hover.iter().filter_map(style).collect()
+                } else {
+                    Vec::new()
                 },
                 children: if halo { Vec::new() } else { node.children.clone() },
                 on: node
@@ -503,7 +510,7 @@ mod tests {
             )),
             root,
         ];
-        let out = tree(&nodes, &mut images);
+        let out = tree(&nodes, &mut images, false);
         assert_eq!(out.scenes, vec!["chart".to_owned()]);
         assert_eq!(
             out.nodes[0].style,

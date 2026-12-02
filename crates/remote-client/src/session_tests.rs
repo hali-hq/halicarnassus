@@ -51,6 +51,7 @@ fn welcome(token: Option<&str>) -> Response {
         lan_port: None,
         plugins: Vec::new(),
         catalog: None,
+        computer_catalog: None,
         features: Vec::new(),
     })
 }

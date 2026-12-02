@@ -3,16 +3,19 @@
 //! Turning it on has the host listen for `tailscale serve` and set that up
 //! on a port of its own, so phones on the user's tailnet reach this Mac's
 //! projects and threads. "Pair a phone" shows a QR code with a one-time code
-//! for the app to scan; paired phones are listed, with when they were last
-//! seen, and can be forgotten.
+//! for the app to scan; paired phones and computers are listed, with when
+//! they were last seen, and can be forgotten. A computer asking to pair is
+//! warned about: once paired it can use this Mac's threads and panels as if
+//! its user sat here, until it's forgotten.
 //!
 //! Keyboard: the commands (⌘K, rebindable) turn it on or off and pair a
 //! phone; with the section focused, Space toggles, P pairs, A and D allow
-//! or deny a phone asking to pair, ↑/↓ pick a paired phone and ⌫ forgets
-//! it.
+//! or deny a phone asking to pair, ↑/↓ pick a paired device and ⌫ forgets
+//! the device picked.
 
 use hal_sdk::host::{
-    RemoteAction, RemoteDevice, RemoteInfo, RemotePairingAnswer, RemotePairingState,
+    RemoteAccessInfo, RemoteAction, RemoteDevice, RemoteInfo, RemotePairingAnswer,
+    RemotePairingState,
 };
 #[cfg(test)]
 use hal_sdk::host::{RemoteLan, RemoteTailscale};
@@ -128,7 +131,17 @@ fn lan_lines(info: &RemoteInfo) -> Vec<(String, &'static str)> {
     lines
 }
 
-fn device_line(device: &RemoteDevice, now: u64) -> String {
+/// The node id of paired device `id`'s row, to scroll it into view.
+fn device_row_id(id: &str) -> String {
+    format!("device-{id}")
+}
+
+/// Whether paired device `id` paired as a computer.
+fn is_computer(access: &RemoteAccessInfo, id: &str) -> bool {
+    access.devices.iter().any(|d| d.device == id && d.computer)
+}
+
+fn device_line(device: &RemoteDevice, computer: bool, now: u64) -> String {
     let seen = if device.connected {
         "connected now".to_owned()
     } else {
@@ -137,7 +150,8 @@ fn device_line(device: &RemoteDevice, now: u64) -> String {
             None => "not seen yet".to_owned(),
         }
     };
-    format!("{seen} · paired {}", util::ago(device.paired_at, now))
+    let kind = if computer { "computer · " } else { "" };
+    format!("{kind}{seen} · paired {}", util::ago(device.paired_at, now))
 }
 
 impl Mobile {
@@ -168,6 +182,7 @@ impl Mobile {
 
     pub(crate) fn render(&mut self, view: &ViewInfo) -> El {
         let info = host::remote_status();
+        let access = host::remote_access();
         // Drawn again when the code expires (nothing else says so).
         if let RemotePairingState::Offered(offer) = &info.pairing
             && self.expiry.as_ref().map(|(at, _)| *at) != Some(offer.expires_at)
@@ -230,6 +245,15 @@ impl Mobile {
         // What A and D answer: this prompt, the one drawn now.
         self.shown = request.map(|request| request.id.clone());
         let request = request.map(|request| {
+            // What allowing a computer gives it, said before the Allow.
+            let warning = access.asking_computer.then(|| {
+                text(
+                    "This computer will be able to use this Mac's threads and panels, as if you \
+                     were sitting at it. Forget it here to take that back.",
+                )
+                .text_sm()
+                .text_color("warning")
+            });
             div()
                 .flex_col()
                 .gap(8.)
@@ -239,11 +263,16 @@ impl Mobile {
                 .border_color("accent")
                 .child(text(format!("Pair “{}”?", request.name)).semibold())
                 .child(
-                    text("Allow it only if the phone shows these same digits:")
-                        .text_sm()
-                        .text_color("text-muted"),
+                    text(if access.asking_computer {
+                        "Allow it only if the other computer shows these same digits:"
+                    } else {
+                        "Allow it only if the phone shows these same digits:"
+                    })
+                    .text_sm()
+                    .text_color("text-muted"),
                 )
                 .child(text(request.code.clone()).text_xl().semibold().mono())
+                .when_some(warning, |d, w| d.child(w))
                 .child(
                     div()
                         .flex_row()
@@ -297,30 +326,55 @@ impl Mobile {
         let devices = div()
             .flex_col()
             .gap(6.)
-            .child(settings_heading("Paired phones", highlighted.as_deref() == Some("devices")));
-        let devices =
-            if info.devices.is_empty() {
-                devices.child(text("None yet.").text_sm().text_color("text-faint"))
-            } else {
-                devices.children(info.devices.iter().enumerate().map(|(i, device)| {
-                    let picked = self.picked == Some(i);
-                    div()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(12.)
-                        .px(8.)
-                        .py(6.)
-                        .rounded(6.)
-                        .when(picked, |d| d.bg("selection"))
-                        .child(div().flex_col().child(text(device.name.clone()).text_sm()).child(
-                            text(device_line(device, now)).text_xs().text_color(
-                                if device.connected { "success" } else { "text-faint" },
+            .child(settings_heading("Paired devices", highlighted.as_deref() == Some("devices")));
+        let devices = if info.devices.is_empty() {
+            devices.child(text("None yet.").text_sm().text_color("text-faint"))
+        } else {
+            devices.children(info.devices.iter().enumerate().map(|(i, device)| {
+                let picked = self.picked == Some(i);
+                let computer = is_computer(&access, &device.id);
+                let seen = if device.connected {
+                    "success"
+                } else if picked {
+                    "text-muted"
+                } else {
+                    "text-faint"
+                };
+                // The name gets the line's room; when the window or the text
+                // is too big for that and Forget, it wraps below it.
+                let forget = ghost_button("Forget")
+                    .flex_none()
+                    .tooltip("⌫")
+                    .on_click(action("revoke", &device.id));
+                div()
+                    .id(device_row_id(&device.id))
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(12.)
+                    .px(8.)
+                    .py(6.)
+                    .rounded(6.)
+                    .border_1()
+                    .border_color(if picked { Color::from("accent") } else { Color::Rgba(0) })
+                    .child(
+                        div()
+                            .flex_col()
+                            .w(260.)
+                            .grow(1.)
+                            .shrink(1.)
+                            .min_w(200.)
+                            .child(text(device.name.clone()).text_sm().truncate())
+                            .child(
+                                text(device_line(device, computer, now))
+                                    .text_xs()
+                                    .truncate()
+                                    .text_color(seen),
                             ),
-                        ))
-                        .child(ghost_button("Forget").on_click(action("revoke", &device.id)))
-                }))
-            };
+                    )
+                    .child(forget)
+            }))
+        };
         div()
             .size_full()
             .id("mobile-scroll")
@@ -348,7 +402,7 @@ impl Mobile {
             .child(
                 text(
                     "Keys: Space turns it on or off · L the local network · P pairs a phone · A \
-                     or D allows or denies one asking · ↑ ↓ pick a phone · ⌫ forgets it",
+                     or D allows or denies one asking · ↑ ↓ pick a device · ⌫ forgets it",
                 )
                 .text_xs()
                 .text_color("text-faint"),
@@ -404,11 +458,16 @@ impl Mobile {
                     "l" => self.toggle_lan(),
                     // As the button: not behind a card already up.
                     "p" if can_pair(&host::remote_status()) => self.act(&RemoteAction::Pair),
-                    "down" if count > 0 => {
-                        self.picked = Some(self.picked.map_or(0, |i| (i + 1).min(count - 1)));
-                    }
-                    "up" if count > 0 => {
-                        self.picked = Some(self.picked.map_or(0, |i| i.saturating_sub(1)));
+                    "down" | "up" if count > 0 => {
+                        let picked = match (key.as_str(), self.picked) {
+                            ("down", picked) => picked.map_or(0, |i| (i + 1).min(count - 1)),
+                            (_, picked) => picked.map_or(0, |i| i.saturating_sub(1)),
+                        };
+                        self.picked = Some(picked);
+                        // The picked row in view, as Settings → Computers does.
+                        if let Some(device) = host::remote_status().devices.get(picked) {
+                            host::scroll_to_node(&device_row_id(&device.id));
+                        }
                     }
                     "backspace" => {
                         let devices = host::remote_status().devices;
@@ -521,8 +580,9 @@ mod tests {
             last_seen: Some(1000 - 120),
             connected: false,
         };
-        assert_eq!(device_line(&device, 1000), "last seen 2 min ago · paired 16 min ago");
+        assert_eq!(device_line(&device, false, 1000), "last seen 2 min ago · paired 16 min ago");
         let on = RemoteDevice { connected: true, ..device };
-        assert!(device_line(&on, 1000).starts_with("connected now"));
+        assert!(device_line(&on, false, 1000).starts_with("connected now"));
+        assert!(device_line(&on, true, 1000).starts_with("computer · connected now"));
     }
 }

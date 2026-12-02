@@ -229,6 +229,8 @@ impl Plugin for UsagePlugin {
             .viewer(KIND, PANE)
             .panel(SUMMARY, "Token usage: summary")
             .panel(CARD, "Token usage: allowance card")
+            // Embedded in other panels, not a pane.
+            .not_on_computers(CARD)
             .command("open-pane", PANE_TITLE, Some("alt-cmd-u"))
             .command_keywords(
                 "open-pane",

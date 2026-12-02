@@ -247,11 +247,11 @@ impl Extension for Phone {
                 self.refused.push(CapabilityNotice { view, plugin, capability, reason });
                 true
             }
-            Event::OpenThread { thread } => {
+            Event::OpenThread { thread, .. } => {
                 self.open_thread = Some(thread);
                 true
             }
-            Event::OpenUrl { url, browser } => {
+            Event::OpenUrl { url, browser, .. } => {
                 self.open_url = Some((url, browser));
                 true
             }
@@ -266,7 +266,7 @@ impl Extension for Phone {
                 self.mounted.scene(plugin, name, version, scene);
                 true
             }
-            Event::ViewGone { view, reason, not_offered } => {
+            Event::ViewGone { view, reason, not_offered, .. } => {
                 self.mounted.view_gone(view, reason, not_offered)
             }
             Event::Catalog(catalog) => {
@@ -282,7 +282,7 @@ impl Extension for Phone {
                 out.redraw(is_reply);
                 true
             }
-            Event::CopyText { text } => {
+            Event::CopyText { text, .. } => {
                 self.mounted.copy(text);
                 true
             }

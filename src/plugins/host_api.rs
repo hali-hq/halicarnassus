@@ -114,6 +114,11 @@ impl Host for HostState {
     }
 
     fn active_thread(&mut self) -> Option<String> {
+        // A paired computer's desktop view: the thread it's shown for there,
+        // whatever this Mac's window shows (or with no window at all).
+        if let Some(mount) = super::registry::mount_context() {
+            return mount.thread;
+        }
         self.reads("active-thread", &[Topic::Threads], Read::List);
         let cx = self.app();
         app_state::get(cx).read(cx).active_id(cx)
@@ -1129,6 +1134,10 @@ impl Host for HostState {
     }
 
     fn focused_view(&mut self) -> Option<u64> {
+        // A paired computer's desktop view is where its user is.
+        if let Some(mount) = super::registry::mount_context() {
+            return Some(mount.view_id);
+        }
         self.reads("focused-view", &[Topic::Views], Read::List);
         self.app().try_global::<super::screen::Screen>().and_then(|s| s.focused)
     }
@@ -1149,6 +1158,10 @@ impl Host for HostState {
     }
 
     fn current_workspace(&mut self) -> Option<t::WorkspaceContext> {
+        // A paired computer's desktop view: what it's shown for there.
+        if let Some(mount) = super::registry::mount_context() {
+            return Some(t::WorkspaceContext { project: mount.project, thread: mount.thread });
+        }
         self.reads("current-workspace", &[Topic::Views], Read::List);
         let super::screen::WorkspaceContext { project, thread } =
             super::screen::current_workspace(self.app())?;
@@ -2093,7 +2106,7 @@ impl Host for HostState {
                     qr: offer.qr,
                     expires_at: offer.expires_at,
                 }),
-                PairingInfo::Asking { id, name, code } => {
+                PairingInfo::Asking { id, name, code, .. } => {
                     h::RemotePairingState::Asking(Some(h::RemotePairRequest { id, name, code }))
                 }
                 PairingInfo::AskingHidden => h::RemotePairingState::Asking(None),
@@ -2152,6 +2165,18 @@ impl Host for HostState {
         };
         self.effects.push(Effect::Remote(effect));
         Ok(())
+    }
+    fn remote_access(&mut self) -> h::RemoteAccessInfo {
+        self.reads("remote-access", &[Topic::Settings], Read::List);
+        let access = crate::remote::access(self.app());
+        h::RemoteAccessInfo {
+            devices: access
+                .devices
+                .into_iter()
+                .map(|d| h::RemoteDeviceAccess { device: d.id, computer: d.computer })
+                .collect(),
+            asking_computer: access.asking_computer,
+        }
     }
     fn remote_servers(&mut self) -> Vec<h::RemoteServer> {
         self.reads("remote-servers", &[Topic::Threads], Read::List);
@@ -2526,6 +2551,17 @@ impl HostState {
     /// ([`Self::is_trusted_builtin`]). The reason goes to the log too, for
     /// calls that can't return an error.
     fn builtin_only(&self, doing: &str) -> Result<(), String> {
+        // For a phone's or another computer's view of this one: these are
+        // this computer's user's calls (Settings, grants, who gets in), so
+        // only made here, as `grants::gate` declines capabilities then.
+        if registry::phone_origin().is_some() {
+            let err = format!(
+                "Only someone at this computer can {doing}, not a phone or another computer \
+                 using its panels."
+            );
+            plugin_log!(self.plugin_id, "[plugin {}] {err}", self.plugin_id);
+            return Err(err);
+        }
         if self.is_trusted_builtin() {
             return Ok(());
         }
@@ -2971,6 +3007,77 @@ fn convert_item(kind: &ItemKind, cwd: &Path) -> t::Item {
 mod tests {
     use super::*;
     use PermissionMode::*;
+
+    /// A built-in's user-only calls (`builtin_only`) are refused for a phone's
+    /// or another computer's view: they'd change this computer's Settings,
+    /// grants or who gets in from there.
+    #[test]
+    fn a_remote_view_cant_make_a_builtins_user_only_calls() {
+        use super::super::config::UiConfig;
+        use super::super::registry::{MountContext, Origin, PhoneOrigin, RemoteOrigin, as_remote};
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(UiConfig::default());
+            let remote = registry::tests::entry("remote", Origin::Builtin, "hal.remote");
+            cx.set_global(registry::tests::registry(vec![remote]));
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "hal.remote".into();
+            host.source = Some((Origin::Builtin, "remote".into()));
+            assert!(host.builtin_only("pair phones").is_ok(), "here, it may");
+            let mount = MountContext { view_id: 1, project: None, thread: None };
+            let desktop =
+                RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: Some(mount) };
+            let err = as_remote(Some(desktop), || host.builtin_only("pair phones")).unwrap_err();
+            assert!(err.contains("another computer"), "{err}");
+            let phone = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 3 }, mount: None };
+            let revoked = as_remote(Some(phone), || {
+                Host::remote(&mut host, h::RemoteAction::Revoke("d".into()))
+            });
+            assert!(revoked.is_err());
+            assert!(host.effects.is_empty(), "nothing on its way");
+        });
+    }
+
+    /// A paired computer's desktop view answers "where am I" from its
+    /// mount, with no window, layout or workspace on this Mac at all (a
+    /// headless one): none of these globals exist here.
+    #[test]
+    fn where_am_i_is_the_desktop_views_mount_with_no_window() {
+        use super::super::registry::{MountContext, PhoneOrigin, RemoteOrigin, as_remote};
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "hal.files".into();
+            let mount = MountContext {
+                view_id: 42,
+                project: Some("/srv/x".into()),
+                thread: Some("t-9".into()),
+            };
+            let origin =
+                RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 3 }, mount: Some(mount) };
+            as_remote(Some(origin), || {
+                assert_eq!(Host::active_thread(&mut host).as_deref(), Some("t-9"));
+                let here = Host::current_workspace(&mut host).expect("its mount");
+                assert_eq!(
+                    (here.project.as_deref(), here.thread.as_deref()),
+                    (Some("/srv/x"), Some("t-9"))
+                );
+                assert_eq!(Host::focused_view(&mut host), Some(42));
+            });
+            // A project's view: the project, no thread.
+            let mount = MountContext { view_id: 43, project: Some("/srv/x".into()), thread: None };
+            let origin =
+                RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 4 }, mount: Some(mount) };
+            as_remote(Some(origin), || {
+                assert_eq!(Host::active_thread(&mut host), None);
+                let here = Host::current_workspace(&mut host).expect("its mount");
+                assert_eq!((here.project.as_deref(), here.thread), (Some("/srv/x"), None));
+            });
+            // Not serving one: the window's answer (none here, no window).
+            assert_eq!(Host::focused_view(&mut host), None);
+            assert!(Host::current_workspace(&mut host).is_none());
+        });
+    }
 
     #[test]
     fn publishing_from_render_is_refused() {

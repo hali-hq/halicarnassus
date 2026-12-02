@@ -38,6 +38,9 @@ pub fn offers() -> Vec<PanelOffer> {
         project: None,
         scope: PanelScope::Project,
         icon: Some(icon.into()),
+        extension_point: None,
+        summary: None,
+        order: None,
     };
     vec![offer("console", "Console", "terminal"), offer("tracker", "Tracker", "list")]
 }
@@ -212,6 +215,7 @@ impl Tracker {
             name: name.into(),
             title: title.into(),
             on,
+            keys: Vec::new(),
         };
         vec![
             command("new", "New issue", None),

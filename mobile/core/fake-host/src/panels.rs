@@ -33,6 +33,9 @@ pub fn offers() -> Vec<PanelOffer> {
             project: project.map(Into::into),
             scope,
             icon: icon.map(Into::into),
+            extension_point: None,
+            summary: None,
+            order: None,
         };
     let mut offers = vec![
         offer("activity", "Activity", None, PanelScope::Thread, Some("list")),

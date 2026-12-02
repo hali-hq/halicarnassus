@@ -15,6 +15,10 @@ use crate::thread::Item;
 
 /// What a connection was granted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per protocol feature, each granted on its own"
+)]
 pub(super) struct Granted {
     /// [`proto::Item::meta`] on every item it's sent.
     pub rich: bool,
@@ -29,6 +33,9 @@ pub(super) struct Granted {
     /// The client is another computer running Halicarnassus, not a phone
     /// ([`Feature::Computer`]).
     pub computer: bool,
+    /// The client may use this Mac's panels ([`Feature::DesktopViews`],
+    /// granted to a device paired as a computer).
+    pub desktop: bool,
 }
 
 impl Granted {
@@ -39,6 +46,7 @@ impl Granted {
             seen_apart: features.contains(&Feature::SeenApart),
             all_alerts: features.contains(&Feature::AllAlerts),
             computer: features.contains(&Feature::Computer),
+            desktop: features.contains(&Feature::DesktopViews),
         }
     }
 

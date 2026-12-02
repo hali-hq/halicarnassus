@@ -42,6 +42,7 @@ fn welcome(token: Option<&str>) -> Response {
         plugins: Vec::new(),
         features: Vec::new(),
         catalog: None,
+        computer_catalog: None,
     })
 }
 

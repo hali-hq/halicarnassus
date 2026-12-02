@@ -31,6 +31,8 @@ pub enum Phase {
         id: String,
         name: String,
         code: String,
+        /// It says it's another computer: the prompt warns what that gives it.
+        computer: bool,
     },
     /// The code shown was used up without pairing a phone.
     Used,
@@ -47,6 +49,7 @@ struct Prompt {
     via: Via,
     name: String,
     code: String,
+    computer: bool,
     answer: mpsc::Sender<bool>,
 }
 
@@ -62,9 +65,12 @@ pub struct Pairing {
 impl Pairing {
     pub fn phase(&self, offered: bool) -> Phase {
         match &self.prompt {
-            Some(p) => {
-                Phase::Asking { id: p.id.clone(), name: p.name.clone(), code: p.code.clone() }
-            }
+            Some(p) => Phase::Asking {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                code: p.code.clone(),
+                computer: p.computer,
+            },
             None if offered => Phase::Offered,
             None if self.used => Phase::Used,
             None => Phase::None,
@@ -106,18 +112,19 @@ impl Pairing {
         self.used = true;
     }
 
-    /// A phone asks to pair. One that was asking before is turned away.
-    /// The new prompt's id.
+    /// A phone (or a `computer`) asks to pair. One that was asking before
+    /// is turned away. The new prompt's id.
     pub fn request(
         &mut self,
         conn: u64,
         via: Via,
         name: String,
         code: String,
+        computer: bool,
         answer: mpsc::Sender<bool>,
     ) -> String {
         let id = super::devices::random_hex(16);
-        let prompt = Prompt { id: id.clone(), conn, via, name, code, answer };
+        let prompt = Prompt { id: id.clone(), conn, via, name, code, computer, answer };
         if let Some(old) = self.prompt.replace(prompt) {
             let _ = old.answer.send(false);
         }
@@ -131,6 +138,11 @@ impl Pairing {
             let _ = prompt.answer.send(false);
             self.used = true;
         }
+    }
+
+    /// Whether the device asking now says it's another computer.
+    pub fn asking_computer(&self) -> bool {
+        self.prompt.as_ref().is_some_and(|p| p.computer)
     }
 
     /// Whether the user can answer prompt `id` (the one they were shown)
@@ -190,8 +202,18 @@ mod tests {
     fn ask(p: &mut Pairing, conn: u64, code: &str) -> (mpsc::Receiver<bool>, String) {
         let (tx, rx) = mpsc::channel();
         p.code_used();
-        let id = p.request(conn, Via::Tailnet, format!("Phone {conn}"), code.into(), tx);
+        let id = p.request(conn, Via::Tailnet, format!("Phone {conn}"), code.into(), false, tx);
         (rx, id)
+    }
+
+    #[test]
+    fn the_prompt_says_whether_a_computer_asks() {
+        let mut p = Pairing::default();
+        p.new_code().unwrap();
+        let (tx, _rx) = mpsc::channel();
+        p.code_used();
+        p.request(1, Via::Lan, "Mac".into(), "111 111".into(), true, tx);
+        assert!(matches!(p.phase(false), Phase::Asking { computer: true, .. }));
     }
 
     #[test]
@@ -204,7 +226,12 @@ mod tests {
         // The code is used up the moment it's answered: no longer offered.
         assert_eq!(
             p.phase(false),
-            Phase::Asking { id: id.clone(), name: "Phone 1".into(), code: "111 111".into() }
+            Phase::Asking {
+                id: id.clone(),
+                name: "Phone 1".into(),
+                code: "111 111".into(),
+                computer: false
+            }
         );
         p.answer(&id, true).unwrap();
         assert!(rx.recv().unwrap());
@@ -282,7 +309,7 @@ mod tests {
         p.new_code().unwrap();
         let (tx, rx) = mpsc::channel();
         p.code_used();
-        p.request(1, Via::Lan, "Pixel".into(), "111 111".into(), tx);
+        p.request(1, Via::Lan, "Pixel".into(), "111 111".into(), false, tx);
         // The other path stopping leaves it be.
         p.path_stopped(Via::Tailnet);
         assert!(matches!(p.phase(false), Phase::Asking { .. }));

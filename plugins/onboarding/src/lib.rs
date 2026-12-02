@@ -968,7 +968,9 @@ impl Plugin for Onboarding {
         let mut m = manifest(ID, "Welcome")
             .description("The welcome on a first run: providers and models, then a project")
             .capability("threads")
-            .panel(PANEL, "Welcome");
+            .panel(PANEL, "Welcome")
+            // This Mac's first run: nothing for another computer to show.
+            .not_on_computers(PANEL);
         for (name, title, defaults) in KEYS {
             m = m.key(name, title, defaults);
         }

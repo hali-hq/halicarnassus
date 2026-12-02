@@ -11,6 +11,12 @@
       "by": "Paulius Imbrasas",
       "text": "The user dropped the per-computer \"Can use panels\" switch before merging: a paired computer can already drive B's agents, which run as the user, so a second gate protected little. Pairing a computer now gives it panels, with a warning at pairing. The builder is removing the switch, its CLI and the not-allowed protocol states; the protections from review (Settings never offered, builtin_only refused remotely, capability prompts declined) stay.",
       "thread": "Pairing Macs for session sharing"
+    },
+    {
+      "at": 1796247908,
+      "by": "Paulius Imbrasas",
+      "text": "Merged on main (squash of remote-panels-1a at c7b81159). B side of remote panels: a device paired as a computer gets Feature::DesktopViews (kind recorded at pairing; phones never), with a warning when pairing a computer in Settings and `hal remote pair`; per-connection catalogs built from the registry (headless-safe), panes only, Settings and window parts never offered, opt-out via surface-info.computers / .not_on_computers; desktop mounts top level, in slots and of resource references; context from the mount for active-thread, current-workspace and focused-view; effect origin through render, dispatch, timers and worker replies, validated at delivery; builtin_only refused and capability prompts declined under a remote origin; rows bounded to 256 per list. The per-computer \"Can use panels\" switch was built and then dropped at the user's decision. Reviewed: code (thread 98be513d, signed off on c7b81159) and visual (thread 5b95d85b, signed off on c7b81159).",
+      "thread": "Pairing Macs for session sharing"
     }
   ],
   "created": 1796237613,
@@ -21,7 +27,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Remote panels 1a/3: the paired computer serves its desktop panels (B side)",
-  "updated": 1796246517
+  "updated": 1796247908
 }

@@ -45,6 +45,7 @@ impl Fixture {
             paths: Mutex::new(Paths { mac_id: "0123456789abcdef".into(), ..Paths::default() }),
             plugins: Mutex::default(),
             catalog: Mutex::default(),
+            computer_catalog: Mutex::default(),
             open: Arc::default(),
             unauthenticated_tailnet: Arc::default(),
             unauthenticated_lan: Arc::default(),
@@ -1373,4 +1374,82 @@ fn a_probe_is_answered_only_on_the_tailscale_path_and_never_connects() {
         assert!(!matches!(message, Inbound::Connected { .. }), "a probe connected");
     }
     server.stop();
+}
+
+/// Pair a computer (its hello says so), the user allowing it: its id and
+/// token.
+fn pair_computer(fixture: &mut Fixture) -> (String, String) {
+    let code = fixture.code();
+    let mut client = opened(open(fixture.ws(WS_PATH, &[]).unwrap(), Auth::Pair, &code));
+    let hello = Request::Hello {
+        protocol: PROTOCOL,
+        mode: Mode::Full,
+        device_name: Some("Mac".into()),
+        features: Feature::ALL.to_vec(),
+    };
+    client.send(1, hello);
+    let computer = loop {
+        if let Inbound::PairRequest { computer, answer, .. } = fixture.inbound() {
+            answer.send(true).unwrap();
+            break computer;
+        }
+    };
+    assert!(computer, "the prompt knows it's a computer");
+    let Response::Welcome(welcome) = client.reply(1).unwrap() else { panic!("not welcomed") };
+    fixture.connected();
+    (welcome.device_id, welcome.token.unwrap())
+}
+
+/// `DesktopViews` goes to every device paired as a computer and never to a
+/// phone, whatever its hello asks: a phone's pairing that later says it's a
+/// computer stays a phone, and a computer's pairing connecting without
+/// saying so (an older client) isn't granted it either.
+#[test]
+fn a_computer_always_gets_desktop_views_and_a_phone_never() {
+    let mut fixture = Fixture::new("desktop-views", false);
+    let offer = hal_remote_proto::PanelOffer {
+        plugin: "hal.files".into(),
+        panel: "pane".into(),
+        title: "Files".into(),
+        project: None,
+        scope: hal_remote_proto::PanelScope::Project,
+        icon: None,
+        extension_point: None,
+        summary: None,
+        order: None,
+    };
+    fixture.shared.computer_catalog.lock().unwrap().panels.push(offer);
+    let connect = |fixture: &mut Fixture, device: &str, token: &str, features: Vec<Feature>| {
+        let auth = Auth::Device { device_id: device.to_owned() };
+        let mut client = opened(open(fixture.ws(WS_PATH, &[]).unwrap(), auth, token));
+        let hello =
+            Request::Hello { protocol: PROTOCOL, mode: Mode::Full, device_name: None, features };
+        client.send(1, hello);
+        let Response::Welcome(welcome) = client.reply(1).unwrap() else { panic!("not welcomed") };
+        fixture.connected();
+        welcome
+    };
+
+    let (mac, token) = pair_computer(&mut fixture);
+    let welcome = connect(&mut fixture, &mac, &token, Feature::ALL.to_vec());
+    assert!(welcome.features.contains(&Feature::DesktopViews));
+    assert_eq!(welcome.computer_catalog.map(|c| c.panels.len()), Some(1));
+    // The same pairing from an older client that doesn't say it's a
+    // computer: not granted (it didn't ask), and still a computer after.
+    let welcome = connect(&mut fixture, &mac, &token, vec![Feature::RichItems]);
+    assert!(!welcome.features.contains(&Feature::DesktopViews));
+    assert_eq!(welcome.computer_catalog, None);
+    let welcome = connect(&mut fixture, &mac, &token, Feature::ALL.to_vec());
+    assert!(welcome.features.contains(&Feature::DesktopViews), "still a computer");
+
+    // A phone paired the usual way, then claiming to be a computer.
+    let (_, phone, token) = pair(&mut fixture, "Pixel");
+    fixture.connected();
+    let welcome = connect(&mut fixture, &phone, &token, Feature::ALL.to_vec());
+    assert!(!welcome.features.contains(&Feature::DesktopViews));
+    assert_eq!(welcome.computer_catalog, None);
+    // Kept on disk as what each paired as.
+    let saved = std::fs::read_to_string(fixture.dir.join("devices.json")).unwrap();
+    assert!(saved.contains("\"computer\": true") && saved.contains("\"computer\": false"));
+    assert!(!saved.contains("panels"));
 }

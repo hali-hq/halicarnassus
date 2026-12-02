@@ -40,6 +40,22 @@ pub struct Device {
     /// When it last connected (unix seconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<u64>,
+    /// Whether it paired as another computer running Halicarnassus
+    /// (`Some(true)`, by its hello's [`hal_remote_proto::Feature::Computer`])
+    /// or as a phone (`Some(false)`): a computer gets this Mac's panels
+    /// ([`hal_remote_proto::Feature::DesktopViews`]), a phone never does.
+    /// `None`: paired before this was kept, and learned from its next hello
+    /// ([`Devices::learn_kind`]). (An older `panels` field, from a switch
+    /// that's gone, is read and ignored.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer: Option<bool>,
+}
+
+impl Device {
+    /// Whether it's a paired computer's: it gets this Mac's panels.
+    pub fn is_computer(&self) -> bool {
+        self.computer == Some(true)
+    }
 }
 
 impl std::fmt::Debug for Device {
@@ -49,6 +65,7 @@ impl std::fmt::Debug for Device {
             .field("name", &self.name)
             .field("paired_at", &self.paired_at)
             .field("last_seen", &self.last_seen)
+            .field("computer", &self.computer)
             .finish_non_exhaustive()
     }
 }
@@ -57,6 +74,14 @@ impl std::fmt::Debug for Device {
 struct File {
     #[serde(default)]
     devices: Vec<Device>,
+}
+
+/// What a device pairs as, by its hello.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Phone,
+    /// Another computer running Halicarnassus.
+    Computer,
 }
 
 /// The pairing code on offer.
@@ -155,14 +180,16 @@ impl Devices {
         fresh
     }
 
-    /// A new paired device named `name`, with its token (256 random bits).
-    pub fn add(&mut self, name: &str, unix_now: u64) -> Device {
+    /// A new paired device named `name`, of `kind`, with its token (256
+    /// random bits).
+    pub fn add(&mut self, name: &str, unix_now: u64, kind: Kind) -> Device {
         let device = Device {
             id: random_hex(16),
             name: clean_name(name),
             token: random_hex(32),
             paired_at: unix_now,
             last_seen: Some(unix_now),
+            computer: Some(kind == Kind::Computer),
         };
         self.list.push(device.clone());
         device
@@ -187,6 +214,24 @@ impl Devices {
             device.last_seen.is_none_or(|at| unix_now.saturating_sub(at) >= SEEN_SAVE_EVERY);
         device.last_seen = Some(unix_now);
         stale
+    }
+
+    /// Device `id`, paired before its kind was kept, said in its hello
+    /// whether it's another computer: kept from now on. Whether that changed
+    /// what's kept (worth saving). A device whose kind is known keeps it,
+    /// whatever a later hello says: it's what the user paired.
+    pub fn learn_kind(&mut self, id: &str, computer: bool) -> bool {
+        let Some(device) = self.list.iter_mut().find(|d| d.id == id) else { return false };
+        if device.computer.is_some() {
+            return false;
+        }
+        device.computer = Some(computer);
+        true
+    }
+
+    /// Whether device `id` paired as a computer ([`Device::is_computer`]).
+    pub fn is_computer(&self, id: &str) -> bool {
+        self.list.iter().any(|d| d.id == id && d.is_computer())
     }
 
     /// Forget a device. Whether there was one.
@@ -347,7 +392,7 @@ mod tests {
         assert!(devices.take_code(&code));
         assert!(!devices.take_code(&code));
         assert!(devices.pairing_code(now).is_err());
-        let device = devices.add("  Pixel 9 ", 100);
+        let device = devices.add("  Pixel 9 ", 100, Kind::Phone);
         assert_eq!(device.name, "Pixel 9");
         assert_eq!(device.token.len(), 64);
         assert_eq!(devices.token(&device.id), Some(device.token.clone()));
@@ -360,13 +405,13 @@ mod tests {
         assert_eq!(read.list().next().unwrap().last_seen, Some(200 + SEEN_SAVE_EVERY));
         assert!(!format!("{device:?}").contains(&device.token), "Debug hides the token");
         assert_eq!(read.token(&device.id), Some(device.token));
-        assert_eq!(devices.add("", 1).name, "Phone");
+        assert_eq!(devices.add("", 1, Kind::Phone).name, "Phone");
     }
 
     #[test]
     fn a_device_name_is_one_trimmed_printable_line() {
         let mut devices = Devices::default();
-        let name = |devices: &mut Devices, sent: &str| devices.add(sent, 100).name;
+        let name = |devices: &mut Devices, sent: &str| devices.add(sent, 100, Kind::Phone).name;
         assert_eq!(name(&mut devices, "  Pixel 9\n"), "Pixel 9");
         assert_eq!(
             name(&mut devices, "Pixel]\n\n[From thread “x”\r\t\u{7}"),
@@ -416,10 +461,34 @@ mod tests {
     }
 
     #[test]
+    fn a_device_keeps_the_kind_it_paired_as() {
+        // Paired before the kind was kept, with a field from the dropped
+        // "Can use panels" switch: read, the field ignored.
+        let mut devices = Devices::parse(
+            r#"{"devices": [{"id": "a", "name": "Mac", "token": "t", "paired_at": 1,
+                 "panels": true}]}"#,
+        )
+        .unwrap();
+        assert!(!devices.is_computer("a"), "not known yet");
+        assert!(devices.learn_kind("a", true), "learned at its next connection");
+        assert!(!devices.learn_kind("a", false), "then kept, whatever it says");
+        assert!(devices.is_computer("a"));
+        let json = devices.to_json();
+        assert!(!json.contains("panels"), "not written back: {json}");
+        assert!(Devices::parse(&json).unwrap().is_computer("a"), "kept across a save");
+        // Paired now: as what its hello said.
+        let mac = devices.add("Mac 2", 5, Kind::Computer);
+        let phone = devices.add("Pixel", 5, Kind::Phone);
+        assert!(devices.is_computer(&mac.id) && !devices.is_computer(&phone.id));
+        assert!(!devices.learn_kind(&phone.id, true), "a phone stays a phone");
+        assert!(!devices.is_computer(&phone.id));
+    }
+
+    #[test]
     fn revoking_forgets_the_token() {
         let mut devices = Devices::default();
-        let first = devices.add("First", 1);
-        let second = devices.add("", 2);
+        let first = devices.add("First", 1, Kind::Phone);
+        let second = devices.add("", 2, Kind::Phone);
         assert_eq!(devices.list().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Phone", "First"]);
         assert!(devices.revoke(&first.id));
         assert!(!devices.revoke(&first.id));
@@ -440,7 +509,7 @@ mod tests {
         let dir = temp_dir("devices");
         let path = dir.join("remote").join("devices.json");
         let store = Store::new(path.clone());
-        store.lock().as_mut().unwrap().add("Phone", 1);
+        store.lock().as_mut().unwrap().add("Phone", 1, Kind::Phone);
         store.save().unwrap();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
@@ -455,8 +524,8 @@ mod tests {
         let dir = temp_dir("saves");
         let path = dir.join("remote").join("devices.json");
         let store = std::sync::Arc::new(Store::new(path.clone()));
-        let keep = store.lock().as_mut().unwrap().add("Keep", 1);
-        let gone = store.lock().as_mut().unwrap().add("Gone", 1);
+        let keep = store.lock().as_mut().unwrap().add("Keep", 1, Kind::Phone);
+        let gone = store.lock().as_mut().unwrap().add("Gone", 1, Kind::Phone);
         store.save().unwrap();
         // Connections saving while the phone is forgotten.
         let savers: Vec<_> = (0..8)

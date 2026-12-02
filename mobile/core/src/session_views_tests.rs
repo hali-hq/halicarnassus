@@ -29,6 +29,9 @@ fn offer(plugin: &str, panel: &str, title: &str, project: Option<&str>) -> Panel
         project: project.map(Into::into),
         scope: WireScope::Project,
         icon: None,
+        extension_point: None,
+        summary: None,
+        order: None,
     }
 }
 
@@ -287,7 +290,7 @@ fn the_catalog_marks_closed_fences_in_open_transcripts() {
 fn a_copy_from_a_phone_action_reaches_the_app() {
     let mut s = session();
     let mut mac = connected(&mut s);
-    mac.event(&mut s, Event::CopyText { text: "graph TD".into() });
+    mac.event(&mut s, Event::CopyText { text: "graph TD".into(), view: None });
     assert_eq!(s.take_phone_changes().copy_text.as_deref(), Some("graph TD"));
     assert_eq!(s.take_phone_changes().copy_text, None);
 }
@@ -771,8 +774,12 @@ fn rows_are_asked_for_once_and_kept_by_key() {
 #[test]
 fn commands_refusals_threads_and_terminals_reach_the_app() {
     let (mut s, mut mac, view) = mounted_panel();
-    let new =
-        hal_remote_proto::ViewCommand { name: "new".into(), title: "New issue".into(), on: None };
+    let new = hal_remote_proto::ViewCommand {
+        name: "new".into(),
+        title: "New issue".into(),
+        on: None,
+        keys: vec![],
+    };
     mac.event(&mut s, Event::ViewCommands { view, commands: vec![new] });
     let changes = s.take_phone_changes();
     assert_eq!(changes.commands.len(), 1);
@@ -793,7 +800,7 @@ fn commands_refusals_threads_and_terminals_reach_the_app() {
             reason: "Allow it on the Mac first.".into(),
         },
     );
-    mac.event(&mut s, Event::OpenThread { thread: "t-9".into() });
+    mac.event(&mut s, Event::OpenThread { thread: "t-9".into(), view: None });
     mac.event(&mut s, Event::TerminalOutput { view, process: "sh".into() });
     mac.event(&mut s, Event::TerminalOutput { view, process: "sh".into() });
     let changes = s.take_phone_changes();
@@ -836,12 +843,12 @@ fn web_pages_a_tap_opens_go_to_their_panel_or_the_browser() {
     );
     assert!(s.link_panel("https://github.com/o/r/commit/a").is_none(), "a thread panel isn't one");
     assert!(s.link_panel("https://example.com/").is_none());
-    mac.event(&mut s, Event::OpenUrl { url: url.into(), browser: false });
+    mac.event(&mut s, Event::OpenUrl { url: url.into(), browser: false, view: None });
     let opened = s.take_phone_changes().open_url.expect("opened");
     assert_eq!(opened.url, url);
     assert_eq!(opened.panel, Some(link));
     // The plugin asked for the browser: past the claim.
-    mac.event(&mut s, Event::OpenUrl { url: url.into(), browser: true });
+    mac.event(&mut s, Event::OpenUrl { url: url.into(), browser: true, view: None });
     let opened = s.take_phone_changes().open_url.expect("opened");
     assert_eq!((opened.url.as_str(), opened.panel), (url, None));
     assert!(s.take_phone_changes().open_url.is_none());

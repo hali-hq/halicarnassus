@@ -365,6 +365,8 @@ impl Plugin for IdleCompact {
         manifest(ID, "Compact when idle")
             .description("Compact idle Claude threads just before their prompt cache expires")
             .panel(SETTINGS, "Compact when idle")
+            // A part of Settings, not a pane.
+            .not_on_computers(SETTINGS)
             .build()
     }
 

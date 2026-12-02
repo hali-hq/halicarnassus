@@ -42,8 +42,9 @@ pub fn run() -> ExitCode {
         Err(code) => return code,
     };
     let fields: Vec<&str> = asking.split('\t').collect();
-    let (id, name, digits) = match fields[..] {
-        ["asking", id, name, digits] => (id, name, digits),
+    let (id, name, digits, computer) = match fields[..] {
+        ["asking", id, name, digits, kind] => (id, name, digits, kind == "computer"),
+        ["asking", id, name, digits] => (id, name, digits, false),
         ["expired"] => {
             eprintln!("The code expired before a phone used it: run `hal remote pair` again.");
             return ExitCode::FAILURE;
@@ -55,20 +56,35 @@ pub fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    print!("\n“{name}” asks to pair. It shows {digits}. Do the digits match? [y/N] ");
-    // Best effort: the question shows without it once the line is read.
-    let _ = std::io::stdout().flush();
-    let mut answer = String::new();
-    // No answer (stdin closed or unreadable) is no.
-    let read = std::io::stdin().lock().read_line(&mut answer);
-    let allow = read.is_ok() && matches!(answer.trim(), "y" | "Y" | "yes" | "Yes");
-    match ask(&["pair-answer", id, if allow { "allow" } else { "deny" }]) {
+    // What pairing a computer gives it, before the question, in words a
+    // headless server's terminal (maybe not a Mac's) reads right.
+    if computer {
+        println!(
+            "\n“{name}” is another computer. It will be able to use this computer's threads and \
+             panels, as if you were sitting at it. Unpair it to take that back \
+             (`hal remote forget`)."
+        );
+    }
+    let allow = yes(&format!("\n“{name}” asks to pair. It shows {digits}. Do the digits match?"));
+    let answer = ["pair-answer", id, if allow { "allow" } else { "deny" }];
+    match ask(&answer) {
         Ok(said) => {
             println!("{said}");
             if allow { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
         Err(code) => code,
     }
+}
+
+/// Ask `question` with `[y/N]` and read the answer: no unless it's yes
+/// (an unreadable or closed stdin is no).
+fn yes(question: &str) -> bool {
+    print!("{question} [y/N] ");
+    // Best effort: the question shows without it once the line is read.
+    let _ = std::io::stdout().flush();
+    let mut answer = String::new();
+    let read = std::io::stdin().lock().read_line(&mut answer);
+    read.is_ok() && matches!(answer.trim(), "y" | "Y" | "yes" | "Yes")
 }
 
 /// `hal remote <args…>`: what the app said, or (having printed why) the

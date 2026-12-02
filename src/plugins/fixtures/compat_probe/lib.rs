@@ -1,5 +1,7 @@
-//! Built once against the WIT of 2026-12-01 (before remote threads) and kept
-//! compiled: the host must still load it and call it.
+//! Built against the WIT of 2026-12-01 (before remote threads) and kept
+//! compiled: the host must still load it and call it. Rebuilt 2026-12-02
+//! against the WIT with `surface-info.computers` (T-tekg): changing that
+//! record was decided, and plugins built before it need rebuilding.
 use hal_sdk::*;
 
 #[derive(Default)]

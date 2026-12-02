@@ -334,9 +334,17 @@ pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> R
     if let (Standing::Unanswered(grantee) | Standing::Declined(grantee), Some(origin)) =
         (&standing, crate::plugins::registry::phone_origin())
     {
+        // A computer's view: the plugin runs on this computer, which may
+        // not be a Mac (a Linux server). A phone's words stay as they were.
+        let computer = crate::plugins::registry::mount_context().is_some();
         if ask {
-            let reason =
-                format!("The plugin needs to be allowed to {doing}: allow it on the Mac first.");
+            let reason = if computer {
+                format!(
+                    "The plugin needs to be allowed to {doing}: allow it on that computer first."
+                )
+            } else {
+                format!("The plugin needs to be allowed to {doing}: allow it on the Mac first.")
+            };
             crate::remote::views::capability_refused(
                 origin,
                 &host.plugin_id,
@@ -345,11 +353,18 @@ pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> R
                 host.app(),
             );
         }
-        return Err(format!(
-            "The user declined to let this plugin {doing} from the phone: it must be allowed on \
-             the Mac first (`hal grant {} {capability}`).",
-            name_for_hal(host, grantee)
-        ));
+        let name = name_for_hal(host, grantee);
+        return Err(if computer {
+            format!(
+                "The user declined to let this plugin {doing} from another computer: it must \
+                 be allowed on this computer first (`hal grant {name} {capability}`)."
+            )
+        } else {
+            format!(
+                "The user declined to let this plugin {doing} from the phone: it must be allowed \
+                 on the Mac first (`hal grant {name} {capability}`)."
+            )
+        });
     }
     match standing {
         Standing::Allowed => Ok(()),
@@ -894,7 +909,7 @@ mod tests {
 
     #[test]
     fn a_phones_tap_is_refused_what_isnt_granted_and_asks_nobody() {
-        use crate::plugins::registry::{PhoneOrigin, as_phone};
+        use crate::plugins::registry::{PhoneOrigin, RemoteOrigin, as_remote};
         let mut tasks = entry("tasks", Origin::Project, "hal.tasks");
         if let Some(m) = tasks.manifest.as_mut() {
             m.capabilities = vec![THREADS.to_owned()];
@@ -908,14 +923,23 @@ mod tests {
             host.plugin_id = "hal.tasks".into();
             host.source = Some((Origin::Project, "tasks".into()));
             host.capabilities = vec![THREADS.to_owned()];
-            let origin = PhoneOrigin { conn: 1, view: 4 };
-            let refused = as_phone(origin, || gate(&mut host, THREADS, "start threads", true));
+            let origin =
+                || Some(RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 4 }, mount: None });
+            let refused = as_remote(origin(), || gate(&mut host, THREADS, "start threads", true));
             let refused = refused.unwrap_err();
             assert!(refused.contains("declined") && refused.contains("phone"), "{refused}");
+            // A computer's view is told about this computer, not "the Mac".
+            let mount =
+                crate::plugins::registry::MountContext { view_id: 1, project: None, thread: None };
+            let desktop =
+                Some(RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 4 }, mount: Some(mount) });
+            let refused = as_remote(desktop, || gate(&mut host, THREADS, "start threads", false));
+            let refused = refused.unwrap_err();
+            assert!(refused.contains("another computer") && !refused.contains("Mac"), "{refused}");
             assert!(host.effects.is_empty(), "nothing asked: {:?}", host.effects);
-            assert_eq!(as_phone(origin, || state(&host, THREADS)), t::CapabilityState::Declined);
+            assert_eq!(as_remote(origin(), || state(&host, THREADS)), t::CapabilityState::Declined);
             // Told once, even if the plugin tries again at once.
-            as_phone(origin, || gate(&mut host, THREADS, "start threads", true)).unwrap_err();
+            as_remote(origin(), || gate(&mut host, THREADS, "start threads", true)).unwrap_err();
             let sent = sent();
             let told: Vec<&String> =
                 sent.iter().filter(|m| m.contains("capability_refused")).collect();

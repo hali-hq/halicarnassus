@@ -437,6 +437,10 @@ impl Plugin for Composer {
             )
             // Mounted in each provider's tab in Settings › Providers.
             .panel(MODELS_PANEL, "Models in the picker")
+            // A part of the conversation (another computer draws its own,
+            // sending through the thread API) and a part of Settings.
+            .not_on_computers(COMPOSER_PANEL)
+            .not_on_computers(MODELS_PANEL)
             .command("focus", "Focus composer", Some("cmd-l"))
             .key("send", "Send (steers during a turn)", &["enter"])
             .key("queue", "Queue for the next turn", &["cmd-enter"])

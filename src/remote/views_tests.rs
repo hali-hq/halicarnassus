@@ -71,7 +71,9 @@ fn view(plugin: &str) -> RemoteView {
         named: Named::default(),
         named_before: Named::default(),
         rows: HashMap::new(),
+        rows_asked: 0,
         commands: None,
+        keys: None,
         told: HashSet::new(),
         scenes: Vec::new(),
         scene_versions: HashMap::new(),
@@ -260,8 +262,10 @@ fn app_actions_are_refused_even_when_offered_by_the_tree() {
 fn a_phones_copy_reaches_the_phone_and_nothing_lands_on_the_macs_screen() {
     let (app, rx) = app();
     app.update(|cx| {
+        cx.global_mut::<RemoteViews>().views.insert((1, 5), view("p"));
         let kept = phone_effects(
-            PhoneOrigin { conn: 1, view: 5 },
+            "p",
+            &RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 5 }, mount: None },
             vec![
                 Effect::Copy("graph TD".into()),
                 Effect::OpenModal("p/x".into(), "{}".into()),
@@ -296,8 +300,10 @@ fn a_phones_copy_reaches_the_phone_and_nothing_lands_on_the_macs_screen() {
 fn web_pages_a_phones_tap_opens_go_to_the_phone() {
     let (app, rx) = app();
     app.update(|cx| {
+        cx.global_mut::<RemoteViews>().views.insert((1, 5), view("p"));
         let kept = phone_effects(
-            PhoneOrigin { conn: 1, view: 5 },
+            "p",
+            &RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 5 }, mount: None },
             vec![
                 Effect::OpenUrl("https://github.com/o/r/pull/7".into()),
                 Effect::Open("https://github.com/o/r/pull/8".into(), t::Placement::Auto),
@@ -476,6 +482,9 @@ fn offer_panels(cx: &mut App) {
         project: project.map(Into::into),
         scope,
         icon: None,
+        extension_point: None,
+        summary: None,
+        order: None,
     };
     let offer = |plugin: &str, panel: &str, project: Option<&str>| {
         scoped(plugin, panel, project, proto::PanelScope::Project)
@@ -495,6 +504,7 @@ fn offer_panels(cx: &mut App) {
             ],
             links: Vec::new(),
         },
+        proto::Catalog::default(),
         cx,
     );
     let project = |path: &str| proto::Project {
@@ -651,13 +661,13 @@ fn a_panel_the_catalog_stops_offering_goes() {
         // Checks loses its phone layout; Tasks and the fence's view stay.
         let mut catalog = cx.global::<RemoteViews>().catalog.clone();
         catalog.panels.retain(|p| p.plugin == "me.tasks");
-        set_catalog(catalog.clone(), cx);
+        set_catalog(catalog.clone(), proto::Catalog::default(), cx);
         let left: Vec<_> = cx.global::<RemoteViews>().views.keys().copied().collect();
         assert_eq!(left, [(1, 1), (1, 3)]);
         // The fence's plugin stops: its code block's view goes too, to come
         // back when the plugin does.
         catalog.fences.clear();
-        set_catalog(catalog, cx);
+        set_catalog(catalog, proto::Catalog::default(), cx);
         let left: Vec<_> = cx.global::<RemoteViews>().views.keys().copied().collect();
         assert_eq!(left, [(1, 1)]);
     });
@@ -772,9 +782,10 @@ fn inputs_hold_the_phones_text_per_view_and_say_which_edit_they_have() {
     let _ = sent(&rx);
     app.update(|cx| {
         // The plugin clears it while handling the phone's submit.
-        let origin = PhoneOrigin { conn: 1, view: 5 };
+        let origin = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 5 }, mount: None };
         let kept = phone_effects(
-            origin,
+            "p",
+            &origin,
             vec![
                 Effect::SetInputText("filter".into(), "fix".into()),
                 Effect::ReplaceInputRange("filter".into(), 0, 1, "F".into()),
@@ -869,8 +880,12 @@ fn terminals_files_and_commands_are_only_the_views() {
     let sent_nodes = v.sent.clone().unwrap();
     assert_eq!(sent_nodes[2].kind, wire::NodeKind::TerminalText { process: "sh".into() });
     assert_eq!(sent_nodes[3].kind, wire::NodeKind::FileText { file: 3, line_numbers: true });
-    v.commands =
-        Some(vec![wire::ViewCommand { name: "new".into(), title: "New".into(), on: None }]);
+    v.commands = Some(vec![wire::ViewCommand {
+        name: "new".into(),
+        title: "New".into(),
+        on: None,
+        keys: vec![],
+    }]);
     app.update(|cx| {
         cx.global_mut::<RemoteViews>().views.insert((1, 5), v);
         assert_eq!(terminal(1, 5, "sh", cx), Ok("p".to_owned()));
@@ -1050,10 +1065,10 @@ fn panels_in_slots_wait_with_their_parent_and_arent_in_the_catalog() {
         views.insert((1, 2), slotted("a.card", "card", Some((1, "usage")), &[]));
         // The card isn't offered on its own: it stays with its parent.
         let mut catalog = cx.global::<RemoteViews>().catalog.clone();
-        set_catalog(catalog.clone(), cx);
+        set_catalog(catalog.clone(), proto::Catalog::default(), cx);
         assert_eq!(cx.global::<RemoteViews>().views.len(), 2);
         catalog.panels.retain(|p| p.plugin != "me.tasks");
-        set_catalog(catalog, cx);
+        set_catalog(catalog, proto::Catalog::default(), cx);
         assert!(cx.global::<RemoteViews>().views.is_empty());
     });
     let sent = sent(&rx);
@@ -1181,4 +1196,413 @@ fn a_parent_that_fails_takes_its_slots_views_with_it() {
     let gone: Vec<_> =
         sent.iter().map(|m| (m["view"].as_u64(), m.get("not_offered").is_some())).collect();
     assert_eq!(gone, [(Some(2), false), (Some(3), false), (Some(1), false)], "{sent:?}");
+}
+
+// ---- Desktop views for a paired computer (T-tekg) ---------------------------------------
+
+/// Connection `conn` of a device paired as a computer, on the app's
+/// remote: granted `DesktopViews` if `desktop` (an older client doesn't ask
+/// for it). The device is made in memory only, with an id of its own. Its
+/// outbox's messages, and the device's id.
+fn computer(conn: u64, desktop: bool, cx: &mut App) -> (std::sync::mpsc::Receiver<Out>, String) {
+    let device = {
+        let mut devices = super::super::SHARED.devices.peek();
+        let devices = devices.get_or_insert_with(Default::default);
+        devices.add("Mac", 1, crate::remote::devices::Kind::Computer).id
+    };
+    let (outbox, rx, _) = Outbox::detached();
+    let mut granted = crate::remote::rich::Granted::of(&[proto::Feature::Computer]);
+    granted.desktop = desktop;
+    cx.global_mut::<Remote>().conns.insert(
+        conn,
+        Conn {
+            via: super::super::server::Via::Lan,
+            device: device.clone(),
+            mode: proto::Mode::Full,
+            out: outbox,
+            open: HashMap::new(),
+            granted,
+        },
+    );
+    (rx, device)
+}
+
+/// A computer catalog offering Files in the picker, Background in the
+/// drawer (with its summary) and a scoped project's Checks in `/site`.
+fn computer_offers() -> proto::Catalog {
+    let offer = |plugin: &str, panel: &str, project: Option<&str>| proto::PanelOffer {
+        plugin: plugin.into(),
+        panel: panel.into(),
+        title: panel.into(),
+        project: project.map(Into::into),
+        scope: proto::PanelScope::Project,
+        icon: None,
+        extension_point: None,
+        summary: None,
+        order: None,
+    };
+    let background = proto::PanelOffer {
+        scope: proto::PanelScope::Thread,
+        extension_point: Some(DRAWER_POINT.into()),
+        summary: Some("summary".into()),
+        order: Some(1),
+        ..offer("hal.background", "drawer", None)
+    };
+    proto::Catalog {
+        fences: Vec::new(),
+        panels: vec![
+            offer("hal.files", "pane", None),
+            background,
+            offer("site.checks", "checks", Some("/site")),
+        ],
+        links: Vec::new(),
+    }
+}
+
+fn desktop(show: &str, project: Option<&str>, thread: Option<&str>) -> Mount {
+    Mount {
+        form_factor: proto::FormFactor::Desktop,
+        thread: thread.map(Into::into),
+        ..mounting(show, project)
+    }
+}
+
+fn desktop_view(reference: &str, project: Option<&str>) -> RemoteView {
+    RemoteView {
+        reference: reference.into(),
+        project: project.map(Into::into),
+        form_factor: t::FormFactor::Desktop,
+        ..view("hal.files")
+    }
+}
+
+#[test]
+fn only_a_computers_connection_mounts_desktop_views() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let phone_catalog = cx.global::<RemoteViews>().catalog.clone();
+        set_catalog(phone_catalog, computer_offers(), cx);
+        let err = |r: Result<(), Refused>| match r {
+            Err(Refused::Error(e)) => e,
+            other => panic!("{other:?}"),
+        };
+        // The phone (connection 1): never the Mac's layout.
+        let e = err(super::mount(1, 1, desktop("panel:hal.files/pane", None, None), cx));
+        assert!(e.contains("as the host computer's"), "{e}");
+        // A computer's connection that wasn't granted it (an older client).
+        computer(2, false, cx);
+        let e = err(super::mount(2, 1, desktop("panel:hal.files/pane", None, None), cx));
+        assert!(e.contains("as the host computer's"), "{e}");
+        // Granted: what the computer catalog offers, with any context.
+        computer(4, true, cx);
+        super::mount(4, 1, desktop("panel:hal.files/pane", None, None), cx).unwrap();
+        super::mount(4, 2, desktop("panel:hal.files/pane", Some("/other"), None), cx).unwrap();
+        let m = desktop("panel:hal.background/summary", None, Some("t-1"));
+        super::mount(4, 3, m, cx).unwrap();
+        // Not offered (yet, or not in that project): mounted again later.
+        let later = super::mount(4, 4, desktop("panel:hal.nope/x", None, None), cx);
+        assert!(matches!(later, Err(Refused::NotOffered(_))), "{later:?}");
+        let other =
+            super::mount(4, 4, desktop("panel:site.checks/checks", Some("/other"), None), cx);
+        assert!(matches!(other, Err(Refused::NotOffered(_))), "{other:?}");
+        // The project and thread are still the ones it was sent.
+        let e = err(super::mount(4, 4, desktop("panel:hal.files/pane", Some("/etc"), None), cx));
+        assert!(e.contains("no project"), "{e}");
+        // A file a panel opened: by the panel that shows files here (none
+        // yet: its plugins are still loading), not by the catalog.
+        let file = super::mount(4, 6, desktop("file:/site/a.rs", Some("/site"), None), cx);
+        assert!(matches!(&file, Err(Refused::NotOffered(e)) if e.contains("starting")), "{file:?}");
+        // A computer's phone-layout mount goes by the phone catalog.
+        let phone = super::mount(4, 5, mounting("panel:hal.files/pane", Some("/site")), cx);
+        assert!(matches!(phone, Err(Refused::NotOffered(_))), "{phone:?}");
+    });
+}
+
+#[test]
+fn an_old_phone_and_a_new_computer_each_keep_their_own_catalog() {
+    let (app, phone_rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let (_desk_rx, _) = computer(2, true, cx);
+        let views = &mut cx.global_mut::<RemoteViews>().views;
+        // The phone's Tasks, the computer's Files.
+        views.insert(
+            (1, 1),
+            RemoteView {
+                reference: "panel:me.tasks/tasks".into(),
+                project: Some("/site".into()),
+                ..view("me.tasks")
+            },
+        );
+        views.insert((2, 1), desktop_view("panel:hal.files/pane", None));
+        let phone = cx.global::<RemoteViews>().catalog.clone();
+        // A hot swap where the computer catalog changes: the phone's view
+        // stays, as does the computer's while Files is offered.
+        set_catalog(phone.clone(), computer_offers(), cx);
+        let left: Vec<_> = cx.global::<RemoteViews>().views.keys().copied().collect();
+        assert_eq!(left, [(1, 1), (2, 1)]);
+        // Restarted in place before the plugins load: both catalogs empty,
+        // both views wait (`not_offered`), each told on its own connection.
+        set_catalog(proto::Catalog::default(), proto::Catalog::default(), cx);
+        assert!(cx.global::<RemoteViews>().views.is_empty());
+        // Files goes from the computer catalog alone: the phone's Tasks
+        // (offered by the phone catalog) is unaffected.
+        cx.global_mut::<RemoteViews>().views.insert(
+            (1, 1),
+            RemoteView {
+                reference: "panel:me.tasks/tasks".into(),
+                project: Some("/site".into()),
+                ..view("me.tasks")
+            },
+        );
+        let mut fewer = computer_offers();
+        fewer.panels.retain(|p| p.plugin != "hal.files");
+        set_catalog(phone, fewer, cx);
+        assert_eq!(cx.global::<RemoteViews>().views.keys().copied().collect::<Vec<_>>(), [(1, 1)]);
+    });
+    let phone: Vec<_> = sent(&phone_rx);
+    assert_eq!(phone.len(), 1, "only its own view's gone: {phone:?}");
+    assert_eq!(
+        (phone[0]["view"].as_u64(), &phone[0]["not_offered"]),
+        (Some(1), &serde_json::json!(true))
+    );
+}
+
+#[test]
+fn a_computer_unpaired_mid_mount_is_refused() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let (_rx, device) = computer(2, true, cx);
+        cx.global_mut::<RemoteViews>()
+            .views
+            .insert((2, 1), desktop_view("panel:hal.files/pane", None));
+        // Forgotten in memory first (as the host call does), before its
+        // connections are dropped: a request meanwhile is refused.
+        super::super::SHARED.devices.peek().as_mut().unwrap().revoke(&device);
+        let e = super::action(2, 1, "x".into(), cx).unwrap_err();
+        assert!(e.contains("as the host computer's"), "{e}");
+        let e = super::resize(2, 1, (10., 10.), cx).unwrap_err();
+        assert!(e.contains("as the host computer's"), "{e}");
+    });
+}
+
+#[test]
+fn hover_styles_go_to_a_desktop_view_and_never_to_a_phone() {
+    let hovered = || {
+        let mut tree = tree("copy");
+        tree[0].hover = vec![t::Style::Opacity(0.5)];
+        tree
+    };
+    let mut images = Images::default();
+    let scene = |_: &str| None;
+    let mut phone = view("p");
+    let out = apply(&mut phone, 1, nodes(hovered()), &scene, &mut images).unwrap();
+    let mut desk = RemoteView { form_factor: t::FormFactor::Desktop, ..view("p") };
+    let desk_out = apply(&mut desk, 1, nodes(hovered()), &scene, &mut images).unwrap();
+    let tree_of = |out: &[String]| -> serde_json::Value {
+        let view = out.iter().find(|m| m.contains("\"event\":\"view\"")).unwrap();
+        serde_json::from_str::<serde_json::Value>(view).unwrap()["nodes"].clone()
+    };
+    // The phone's tree is what it was before hover existed, byte for byte.
+    let mut plain = view("p");
+    let plain_out = apply(&mut plain, 1, nodes(tree("copy")), &scene, &mut images).unwrap();
+    assert_eq!(out, plain_out);
+    assert!(tree_of(&out)[0].get("hover").is_none());
+    assert_eq!(tree_of(&desk_out)[0]["hover"], serde_json::json!([{"t": "opacity", "v": 0.5}]));
+}
+
+#[test]
+fn view_keys_are_a_desktop_views_only_and_only_those_it_was_sent() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        let (_desk_rx, _) = computer(2, true, cx);
+        let offers = vec![
+            wire::KeyOffer { name: "stop".into(), defaults: vec!["shift-s".into()] },
+            wire::KeyOffer { name: "escape".into(), defaults: vec!["escape".into()] },
+        ];
+        // Only a desktop view's, only keys it was sent, only while allowed.
+        let views = &mut cx.global_mut::<RemoteViews>().views;
+        views.insert(
+            (2, 1),
+            RemoteView {
+                keys: Some(offers.clone()),
+                ..desktop_view("panel:hal.background/drawer", None)
+            },
+        );
+        views.insert((2, 2), RemoteView { keys: Some(offers), ..view("hal.background") });
+        let e = super::view_key(2, 2, "stop", cx).unwrap_err();
+        assert!(e.contains("Only a desktop view"), "{e}");
+        let e = super::view_key(2, 1, "shift-q", cx).unwrap_err();
+        assert!(e.contains("doesn't take that key"), "{e}");
+        // Its plugin isn't running here, so its views take no keys now.
+        let e = super::view_key(2, 1, "stop", cx).unwrap_err();
+        assert!(e.contains("doesn't take that key now"), "{e}");
+        // Not while the computer may not use panels.
+        let device = cx.global::<Remote>().conns[&2].device.clone();
+        super::super::SHARED.devices.peek().as_mut().unwrap().revoke(&device);
+        let e = super::view_key(2, 1, "stop", cx).unwrap_err();
+        assert!(e.contains("as the host computer's"), "{e}");
+    });
+}
+
+#[test]
+fn a_desktop_views_effects_land_on_its_computer_by_the_dispositions() {
+    let (app, _rx) = app();
+    let (desk_rx, png) = app.update(|cx| {
+        let (rx, _) = computer(2, true, cx);
+        cx.global_mut::<RemoteViews>().views.insert(
+            (2, 1),
+            RemoteView { view_id: 77, ..desktop_view("panel:hal.files/pane", None) },
+        );
+        let origin = RemoteOrigin {
+            origin: PhoneOrigin { conn: 2, view: 1 },
+            mount: Some(MountContext { view_id: 77, project: Some("/site".into()), thread: None }),
+        };
+        let spec = t::NotificationSpec {
+            key: "k".into(),
+            kind: "files.saved".into(),
+            level: t::NotificationLevel::Success,
+            title: "Saved".into(),
+            body: Some("a.rs".into()),
+            open: None,
+            actions: Vec::new(),
+            sticky: false,
+        };
+        let png = vec![0x89, b'P', b'N', b'G'];
+        let kept = phone_effects(
+            "hal.files",
+            &origin,
+            vec![
+                Effect::Copy("x".into()),
+                Effect::Open("panel:hal.git-history/log".into(), t::Placement::Auto),
+                Effect::OpenInTab("file:/site/a.rs".into()),
+                Effect::Open("thread:t-1".into(), t::Placement::Auto),
+                Effect::OpenUrl("https://example.com".into()),
+                Effect::ScrollToNode("row-3".into()),
+                Effect::ScrollToChild("list".into(), 4),
+                Effect::FocusInput("search".into()),
+                Effect::FocusViewItself(77),
+                Effect::FocusView(12),
+                Effect::CopyImage(png.clone()),
+                Effect::Notify(1, "Files".into(), spec),
+                Effect::OpenModal("p/x".into(), "{}".into()),
+                Effect::Screenshot(std::path::PathBuf::new(), 0),
+                Effect::RequestRender,
+            ],
+            cx,
+        );
+        let kept: Vec<String> = kept.iter().map(|e| format!("{e:?}")).collect();
+        assert_eq!(kept.len(), 1, "data effects stay: {kept:?}");
+        (rx, png)
+    });
+    let sent = sent(&desk_rx);
+    let events: Vec<&str> = sent.iter().filter_map(|m| m["event"].as_str()).collect();
+    assert_eq!(
+        events,
+        [
+            "copy_text",
+            "open",
+            "open",
+            "open_thread",
+            "open_url",
+            "view_scroll",
+            "view_scroll",
+            "view_focus",
+            "view_focus",
+            "copy_image",
+            "toast"
+        ],
+        "{sent:?}"
+    );
+    // Named by their view, so the computer can drop them if it went.
+    for ix in [0, 3, 4] {
+        assert_eq!(sent[ix]["view"], 1, "{}", sent[ix]);
+    }
+    assert_eq!(sent[1]["reference"], "panel:hal.git-history/log");
+    assert_eq!((&sent[2]["reference"], &sent[2]["tab"]), (&"file:/site/a.rs".into(), &true.into()));
+    assert_eq!(sent[6]["child"], 4);
+    assert_eq!(sent[7]["input"], "search");
+    assert!(sent[8].get("input").is_none(), "the view itself");
+    let toast = &sent[10];
+    assert_eq!(
+        (toast["title"].as_str(), toast["level"].as_str()),
+        (Some("Saved"), Some("success"))
+    );
+    assert_eq!(toast["view"], 1);
+    // The picture is served to that computer alone.
+    let image = proto::ImageRef(sent[9]["image"].as_str().unwrap().to_owned());
+    app.update(|cx| {
+        let images = &cx.global::<Remote>().images;
+        assert_eq!(images.copied_for(&image, 2).as_deref(), Some(png.as_slice()));
+        assert!(images.copied_for(&image, 1).is_none(), "not another connection's");
+    });
+}
+
+#[test]
+fn an_effect_for_a_view_thats_gone_lands_nowhere() {
+    let (app, phone_rx) = app();
+    let desk_rx = app.update(|cx| {
+        let (rx, device) = computer(2, true, cx);
+        let origin = |view| RemoteOrigin {
+            origin: PhoneOrigin { conn: 2, view },
+            mount: Some(MountContext { view_id: 1, project: None, thread: None }),
+        };
+        // A delayed `open` (a timer's, a worker reply's) after its view was
+        // unmounted: nothing reaches the computer, the data still applies.
+        let effects = || {
+            vec![
+                Effect::Open("panel:p/x".into(), t::Placement::Auto),
+                Effect::Copy("x".into()),
+                Effect::RequestRender,
+            ]
+        };
+        let kept = phone_effects("p", &origin(5), effects(), cx);
+        assert_eq!(kept.len(), 1);
+        // Mounted, but the computer may no longer use panels.
+        test_mount(2, 6, true, cx);
+        super::super::SHARED.devices.peek().as_mut().unwrap().revoke(&device);
+        let kept = phone_effects("p", &origin(6), effects(), cx);
+        assert_eq!(kept.len(), 1);
+        // A phone's, after its connection went: nothing (and no panic).
+        let phone = RemoteOrigin { origin: PhoneOrigin { conn: 9, view: 1 }, mount: None };
+        assert_eq!(phone_effects("p", &phone, effects(), cx).len(), 1);
+        rx
+    });
+    assert!(sent(&desk_rx).is_empty());
+    assert!(sent(&phone_rx).is_empty());
+}
+
+#[test]
+fn only_the_rows_asked_for_last_are_held_and_drawn_again() {
+    let mut held: HashMap<String, SentRow> =
+        (0..10).map(|i| (format!("k{i}"), SentRow { asked: i, ..SentRow::default() })).collect();
+    forget_oldest_rows(&mut held, 4);
+    let mut left: Vec<&str> = held.keys().map(String::as_str).collect();
+    left.sort_unstable();
+    assert_eq!(left, ["k6", "k7", "k8", "k9"]);
+    // Asked for again, an old one counts as new.
+    held.insert("k0".into(), SentRow { asked: 11, ..SentRow::default() });
+    forget_oldest_rows(&mut held, 4);
+    assert!(held.contains_key("k0") && !held.contains_key("k6"));
+    forget_oldest_rows(&mut held, 10);
+    assert_eq!(held.len(), 4, "under the bound: nothing goes");
+}
+
+/// Since remote renders and timers carry their origin, a phone's effects
+/// are checked at delivery too: one for a view the phone unmounted (its
+/// connection still up) lands nowhere; one for a view it still shows goes
+/// exactly as before (see `a_phones_copy_reaches_the_phone…`).
+#[test]
+fn a_phones_copy_for_a_view_it_unmounted_is_dropped() {
+    let (app, rx) = app();
+    app.update(|cx| {
+        test_mount(1, 5, false, cx);
+        super::unmount(1, 5, cx);
+        let origin = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 5 }, mount: None };
+        let kept = phone_effects("p", &origin, vec![Effect::Copy("x".into())], cx);
+        assert!(kept.is_empty());
+    });
+    assert!(sent(&rx).is_empty());
 }

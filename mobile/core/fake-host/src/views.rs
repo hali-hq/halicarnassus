@@ -305,7 +305,7 @@ impl Views {
             start_thread = asked.start_thread.map(|title| (v.project.clone(), title));
         } else if action == "copy" {
             let source = fence_props(&v.props).map(|(_, s)| s).unwrap_or_default();
-            frames.push(event(Event::CopyText { text: source }));
+            frames.push(event(Event::CopyText { text: source, view: None }));
             v.copied = true;
             uncopy_later = true;
         } else if action == "card:tap" {
@@ -313,9 +313,10 @@ impl Views {
         } else if let Some(how) = action.strip_prefix("notes:") {
             // As a plugin's `open` of a link, and its `open-url`.
             let url = "https://example.com/notes/7".to_owned();
-            frames.push(event(Event::OpenUrl { url, browser: how == "browser" }));
+            frames.push(event(Event::OpenUrl { url, browser: how == "browser", view: None }));
         } else if action == "kitchen:copy" {
-            frames.push(event(Event::CopyText { text: "From the kitchen sink".into() }));
+            frames
+                .push(event(Event::CopyText { text: "From the kitchen sink".into(), view: None }));
         } else if let Some(id) = action.strip_prefix("open:") {
             v.open = Some(id.to_owned());
         } else if action == "back" {

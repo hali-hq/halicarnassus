@@ -34,6 +34,22 @@ pub enum Feature {
     /// user is at that computer. Separate from [`Feature::AllAlerts`], which
     /// is only about which alerts the client hears.
     Computer,
+    /// The paired computer's own desktop panels, drawn by it: its computer
+    /// catalog ([`crate::Welcome::computer_catalog`],
+    /// [`crate::Event::ComputerCatalog`]), [`crate::FormFactor::Desktop`]
+    /// mounts, [`crate::Request::ViewKey`], and the events for what a
+    /// panel's effects open or show on the client ([`crate::Event::Open`],
+    /// [`crate::Event::ViewScroll`], [`crate::Event::ViewFocus`],
+    /// [`crate::Event::ViewKeys`], [`crate::Event::CopyImage`],
+    /// [`crate::Event::Toast`]).
+    ///
+    /// **Not granted by negotiation alone.** A host grants it to a
+    /// [`Feature::Computer`] connection whose device paired as a computer
+    /// (a computer has full use of its host's threads already: pairing one
+    /// is the user's decision), never to a phone's. Without it a host sends
+    /// none of the above, and refuses desktop mounts as it always has; an
+    /// older host never grants it.
+    DesktopViews,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -41,17 +57,19 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 5] = [
+    pub const ALL: [Feature; 6] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
         Feature::AllAlerts,
         Feature::Computer,
+        Feature::DesktopViews,
     ];
 
     /// The features of `asked` that `known` has too, once each, in
-    /// [`Feature::ALL`]'s order: what a host grants, and what a client takes
-    /// a welcome to have granted.
+    /// [`Feature::ALL`]'s order: what a client takes a welcome to have
+    /// granted, and what a host grants before its own checks (it drops
+    /// [`Feature::DesktopViews`] unless the device may use panels).
     pub fn granted(asked: &[Feature], known: &[Feature]) -> Vec<Feature> {
         Feature::ALL.into_iter().filter(|f| asked.contains(f) && known.contains(f)).collect()
     }

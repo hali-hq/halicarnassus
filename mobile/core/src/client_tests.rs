@@ -247,6 +247,7 @@ fn pairs_then_answers_requests() {
         lan_port: None,
         plugins: Vec::new(),
         catalog: None,
+        computer_catalog: None,
         features: Vec::new(),
     };
     mac.reply(&client, hello.id, Response::Welcome(welcome));
@@ -461,6 +462,7 @@ fn the_wire_takes_sealed_frames_once_the_mac_proved_itself() {
             .map(|i| proto::PluginName { id: format!("p{i}"), name: format!("Plugin {i}") })
             .collect(),
         catalog: None,
+        computer_catalog: None,
         features: Vec::new(),
     };
     let message =
@@ -515,6 +517,7 @@ fn a_big_upload_over_a_slow_network_goes_out_as_writes_finish() {
         lan_port: None,
         plugins: Vec::new(),
         catalog: None,
+        computer_catalog: None,
         features: Vec::new(),
     };
     mac.reply(&client, hello.id, Response::Welcome(welcome));

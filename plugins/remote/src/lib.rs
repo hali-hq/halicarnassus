@@ -26,7 +26,11 @@ impl Plugin for Remote {
             )
             .settings(mobile::SETTINGS, "Mobile", "globe")
             .setting("remote", "Remote access", "mobile phone android ios tailscale remote access")
-            .setting("devices", "Paired phones", "mobile phone pair qr devices revoke forget")
+            .setting(
+                "devices",
+                "Paired devices",
+                "mobile phone computer panels pair qr devices revoke forget",
+            )
             .settings(computers::SETTINGS, "Computers", "cpu")
             .setting(
                 "computers",

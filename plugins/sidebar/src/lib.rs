@@ -190,6 +190,9 @@ impl Plugin for Sidebar {
             .panel("threads", "Threads")
             // New thread and Open folder, for the layout's header.
             .panel("header", "Sidebar header")
+            // Parts of this Mac's window: another computer has its own.
+            .not_on_computers("threads")
+            .not_on_computers("header")
             .command(scope::FOLLOW, "Sidebar: Follow workspace project", None)
             .command("new-thread", "New thread", None)
             .command("open-folder", "Open folder…", Some("cmd-o"))

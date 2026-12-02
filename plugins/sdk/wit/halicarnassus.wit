@@ -1054,6 +1054,15 @@ interface types {
         /// panels with `phone` in `form-factors`; windows, layouts and
         /// other panels are always the Mac's, whatever it says.
         desktop: bool,
+        /// Whether a paired computer allowed to use this Mac's panels is
+        /// offered this one: drawn here with its desktop layout for that
+        /// computer (`view-info.form-factor` is `desktop`, the view's
+        /// `project` and `thread` are what it's shown for there, and
+        /// `active-thread`, `current-workspace` and `focused-view` answer
+        /// from them while it renders or handles an event). True unless the
+        /// SDK's `.not_on_computers(panel)` sets it false, for a panel that
+        /// can't work that way. Read only for panels the Mac's window offers.
+        computers: bool,
     }
 
     /// Where the mobile app shows a panel (`surface-info.phone-scope`), and
@@ -4186,6 +4195,28 @@ interface host {
     /// Do something with remote access. Built-ins only, and never for `hal`
     /// input: these let phones in, so they're the user's call.
     remote: func(action: remote-action) -> result<_, string>;
+
+    /// A paired device's kind (`remote-access`), by `remote-device.id`.
+    record remote-device-access {
+        device: string,
+        /// Paired as another computer running Halicarnassus, not a phone:
+        /// it can use this Mac's threads and panels as if its user sat here
+        /// (unpairing it takes that back).
+        computer: bool,
+    }
+
+    /// What `remote-status` doesn't say about paired devices' kinds.
+    record remote-access-info {
+        /// Every paired device, as `remote-info.devices` lists them.
+        devices: list<remote-device-access>,
+        /// The device asking to pair now (`remote-pairing-state::asking`) is
+        /// another computer: warn what allowing it gives it.
+        asking-computer: bool,
+    }
+
+    /// Paired devices' kinds. Your views are drawn again when it changes
+    /// (topic `settings`).
+    remote-access: func() -> remote-access-info;
 
     // ---- Computers this one is a client of (Settings → Computers) ---------------
 

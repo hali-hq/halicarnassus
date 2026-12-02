@@ -531,6 +531,18 @@ Read these before writing code:
   `.phone_layout("<panel>")` gives a panel a phone layout without listing it on the phone,
   for one shown only inside others. A panel can't show inside itself there, and slots nest 4
   deep at most.
+- Panels on another computer: a computer paired with this Mac (Settings → Mobile, or
+  `hal remote pair` on a headless server) is offered every panel the pane picker lists and every extension (`host::extend`), drawn here with the desktop layout and shown
+  there: `view.form_factor` is `Desktop`, and `view.project` / `view.thread` are what it's
+  shown for there. While it renders or handles an event (or a timer or worker reply it led to),
+  `host::active_thread()`, `host::current_workspace()` (so `workspace::here()`) and
+  `host::focused_view()` answer from those, not from this Mac's window, which may show something
+  else or not exist (a headless server). Its plugin instance is the same one the window uses,
+  so state kept per thread is shared with the window's view of that thread. What its actions
+  open (a panel, a file, a thread, a web page), scrolling and focus, copies and notifications
+  land on that computer; modals, window moves and screenshots are dropped, and capability
+  prompts are declined. `.not_on_computers("<panel>")` keeps a panel that can't work that way
+  off them (`surface-info.computers` false): a part of this Mac's window, say.
 - Terminals: with `"process"` in the manifest's `capabilities`, spawn a process with
   `host::process_spawn(id, &SpawnOptions {{ pty: Some((24, 80)), .. }})` (an empty `command` is
   the user's login shell) and show it with `terminal(id)`. The host does the emulation, keys,

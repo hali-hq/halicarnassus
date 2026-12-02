@@ -37,7 +37,14 @@ pub struct Images {
     /// those hashes, oldest first.
     read: HashMap<u64, Vec<String>>,
     read_order: VecDeque<u64>,
+    /// Pictures a desktop view's action copied ([`Images::copied`]): the
+    /// ref, the connection it's for, and the PNG. The last
+    /// [`MAX_COPIED`] only.
+    copied: VecDeque<(String, u64, std::sync::Arc<[u8]>)>,
 }
+
+/// How many copied pictures are kept for computers to fetch.
+const MAX_COPIED: usize = 4;
 
 /// How many texts [`Images::web_markdown`] remembers: a pull request's
 /// comments, and some.
@@ -49,6 +56,26 @@ const MAX_READ: usize = 256;
 const MAX_FILE_IMAGES: usize = 4096;
 
 impl Images {
+    /// A picture (PNG) a desktop view's action copied, for connection
+    /// `conn` alone to fetch: in memory, the last [`MAX_COPIED`] kept.
+    pub fn copied(&mut self, conn: u64, png: &[u8]) -> proto::ImageRef {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let key = format!("c:{n}");
+        self.copied.push_back((key.clone(), conn, std::sync::Arc::from(png)));
+        while self.copied.len() > MAX_COPIED {
+            self.copied.pop_front();
+        }
+        proto::ImageRef(key)
+    }
+
+    /// A copied picture [`Images::copied`] handed connection `conn`.
+    pub fn copied_for(&self, image: &proto::ImageRef, conn: u64) -> Option<std::sync::Arc<[u8]>> {
+        (self.copied.iter())
+            .find(|(key, c, _)| *key == image.0 && *c == conn)
+            .map(|(_, _, png)| png.clone())
+    }
+
     pub fn attachment(&mut self, attachment: &Attachment) -> proto::ImageRef {
         let name = attachment.path.file_name().map(|n| n.to_string_lossy().into_owned());
         let key = format!("a:{}", name.unwrap_or_default());
