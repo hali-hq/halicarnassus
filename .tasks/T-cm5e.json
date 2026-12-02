@@ -24,7 +24,7 @@
     }
   ],
   "created": 1796237624,
-  "description": "Stage 1c of T-4e3o; the design is `docs/design/desktop-remote-panels.md`. It needs 1a (T-tekg) and 1b (T-mxmq).\n\n- Background: move from B's cached chords (`plugins/background/src/lib.rs:425`) to logical keys.\n- Background acceptance, on two test instances paired with each other:\n  - access switch off, then on;\n  - B's window and two of A's panes on the same thread, which agree (mirrored selection) with no loop;\n  - reconnect and restart in place;\n  - idle: no repeated flushes or redraws on either side with remote panels open;\n  - release-build measurements of main-thread time, draws, rows and bytes under load (a large Changes list and an unrelated streaming thread).\n- Then check Agents, Changes, Files with the viewer (opening through the mount), Git history and Tasks the same way. Fix each, or opt it out with `.not_on_computers`.\n- Screenshots of each panel drawn remotely, shown to the user before merging.",
+  "description": "Stage 1c of T-4e3o; the design is `docs/design/desktop-remote-panels.md`. It needs 1a (T-tekg) and 1b (T-mxmq).\n\n- Background: move from B's cached chords (`plugins/background/src/lib.rs:425`) to logical keys.\n- Background acceptance, on two test instances paired with each other:\n  - unpair, then pair again (a computer's panels end when it's unpaired and come back when it's paired again);\n  - B's window and two of A's panes on the same thread, which agree (mirrored selection) with no loop;\n  - reconnect and restart in place;\n  - idle: no repeated flushes or redraws on either side with remote panels open;\n  - release-build measurements of main-thread time, draws, rows and bytes under load (a large Changes list and an unrelated streaming thread).\n- Then check Agents, Changes, Files with the viewer (opening through the mount), Git history and Tasks the same way. Fix each, or opt it out with `.not_on_computers`.\n- Screenshots of each panel drawn remotely, shown to the user before merging.",
   "id": "T-cm5e",
   "labels": [
     "remote"
@@ -33,5 +33,5 @@
   "size": "l",
   "status": "todo",
   "title": "Remote panels 1c/3: Background end to end, and the built-in panels checked",
-  "updated": 1796246565
+  "updated": 1796247692
 }
