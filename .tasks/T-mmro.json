@@ -1,0 +1,18 @@
+{
+  "blocked-by": [
+    "T-trs5"
+  ],
+  "comments": [],
+  "created": 1796226404,
+  "description": "Stage 3 (command targeting & New Thread consistency; also resolves T-erhi):\n\n- New Thread consistency across `plugins/sidebar/` and `plugins/layouts/` (`new_thread_in`, `new_thread_pane`):\n  1. Pass the workspace's owning project (including qualified remote project for remote effect routing) instead of `None` (`AppState::default_folder()`).\n  2. When a workspace explicitly has no context (`Here::Nothing`), offer a project/folder chooser rather than silently creating a thread in another workspace's project. Preserve generic host fallback for programmatic callers.\n- `plugins/sidebar/`:\n  1. Resolve target thread/project from `workspace::here().or_active_thread()` for `new-thread`, `show-more`, `move-thread`, `thread-up`/`down`, and `project-up`/`down`.\n- `plugins/conversation/`:\n  1. Use the originating view's thread (when available) for focus-scoped commands (`interrupt`, `fork`, `fork-last-turn`, `drawer`) instead of always reading global `host::active_thread()`.\n- `plugins/composer/`:\n  1. Audit focus shortcut vs programmatic `insert` — keep `insert` working for queued chains on just-created threads (e.g. `hal.local::find_best`) without breaking programmatic callers.",
+  "id": "T-mmro",
+  "labels": [
+    "plugins",
+    "layout"
+  ],
+  "priority": 3,
+  "size": "m",
+  "status": "todo",
+  "title": "Workspace-aware plugins 3/3: New Thread routing (T-erhi), Sidebar, Conversation, and Composer",
+  "updated": 1796226404
+}

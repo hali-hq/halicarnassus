@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-trs5"
+  ],
+  "comments": [],
+  "created": 1796226404,
+  "description": "Stage 2b (disjoint plugin directories; runs in parallel with 2a and 3 after T-trs5):\n\n- `plugins/settings/` (Projects section):\n  1. On fresh Settings open (existing view-id detection), default to the current workspace's local owning project via `ProjectsUi::select()` (flushing uncommitted edits); explicit sidebar \"Project settings…\" selection still wins.\n- `plugins/mini-agent/`:\n  1. At `toggle()`, snapshot both the workspace thread and owning project via `workspace::here().or_active_thread()`.\n  2. In `start_handoff()`, preselect the captured owning project (handling project-only workspaces and worktree checkouts).\n- `plugins/schedules/`:\n  1. Switch `Draft::new_here()` to `workspace::here().or_active_thread().folder()` (leaving remote/empty blank for user selection); preserve CLI `caller.cwd`.\n- `.halicarnassus/plugins/tasks/`:\n  1. Guard remote paths in desktop `workspace_folder()` so `store::locate()` never passes remote paths to local `.git` file reads.\n  2. Stop unscoped phone panes from falling back to the desktop workspace (show a project chooser instead); preserve explicit phone project, pane pins, and CLI caller cwd.\n- `plugins/onboarding/`:\n  1. Avoid silently falling back to `projects.first()` when opened from a remote or empty workspace.",
+  "id": "T-6lri",
+  "labels": [
+    "plugins"
+  ],
+  "priority": 2,
+  "size": "m",
+  "status": "todo",
+  "title": "Workspace-aware plugins 2b/3: Settings Projects, Mini-agent, Schedules, Tasks, and Onboarding",
+  "updated": 1796226404
+}
