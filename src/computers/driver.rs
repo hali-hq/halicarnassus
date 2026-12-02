@@ -36,7 +36,9 @@ use std::{
 };
 
 use gpui::BackgroundExecutor;
-use hal_remote_client::{Action, Client, Options, Session};
+use hal_remote_client::{Action, Client, Options};
+
+use super::panels::{Desktop, Session};
 
 use super::model::{Change, Drained, Link, LinkId, Out};
 
@@ -103,7 +105,7 @@ struct Queue {
 
 struct Inner {
     id: LinkId,
-    client: Client,
+    client: Client<Desktop>,
     sockets: HashMap<u64, Socket>,
     timer: Option<Timer>,
     timers: Arc<dyn Timers>,
@@ -145,7 +147,7 @@ impl Driver {
         let inner = Arc::new_cyclic(|me| {
             Mutex::new(Inner {
                 id,
-                client: Client::new(Session::new(options, ())),
+                client: Client::new(Session::new(options, Desktop::default())),
                 sockets: HashMap::new(),
                 timer: None,
                 timers: timers.clone(),
@@ -171,7 +173,7 @@ fn locked(inner: &Weak<Mutex<Inner>>, then: impl FnOnce(&mut Inner)) {
 }
 
 /// Report to the client, then carry out what it asks.
-fn with(inner: &Weak<Mutex<Inner>>, report: impl FnOnce(&mut Client)) {
+fn with(inner: &Weak<Mutex<Inner>>, report: impl FnOnce(&mut Client<Desktop>)) {
     locked(inner, |inner| {
         report(&mut inner.client);
         inner.pump();
@@ -247,10 +249,15 @@ impl Inner {
         // are dropped here, not there.
         let mut changes = self.client.run(Session::take_changes);
         changes.plugins = None;
+        let panels = self.client.run(|s| {
+            let server = s.server_id().unwrap_or_default().to_owned();
+            let granted = s.granted(hal_remote_proto::Feature::DesktopViews);
+            s.ext_mut().take(&server, granted)
+        });
         let counts = self.client.session().counts();
         let out = std::mem::take(&mut self.out);
         self.pump();
-        (self.notify)(self.id, Drained { changes, out, counts });
+        (self.notify)(self.id, Drained { changes, panels, out, counts });
     }
 
     /// Open connection `conn`: a thread dials, then reads; another writes.

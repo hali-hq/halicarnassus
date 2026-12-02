@@ -1151,6 +1151,9 @@ fn check_id(id: &str) -> Result<(), String> {
         Err(format!("The plugin has no id. {fix}"))
     } else if id.contains('/') || id.chars().any(char::is_whitespace) {
         Err(format!("The plugin's id “{id}” can't have slashes or spaces in it. {fix}"))
+    } else if crate::computers::ids::is_remote(id) {
+        // What another computer's views go by here (`computers::panels`).
+        Err(format!("The plugin's id “{id}” can't start with “remote:”. {fix}"))
     } else {
         Ok(())
     }

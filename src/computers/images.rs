@@ -14,7 +14,9 @@
 use std::{collections::HashMap, sync::Arc};
 
 use gpui::{App, ImageSource, Img, img};
-use hal_remote_client::{Error, Session};
+use hal_remote_client::Error;
+
+use super::panels::Session;
 use hal_remote_proto::{self as proto, Request, Response};
 
 use super::{Remotes, ids::qualify};
@@ -33,6 +35,16 @@ const IMAGE: &str = "image/";
 /// The handle of picture `image` of thread `thread` on server `server`.
 pub fn handle(server: &str, thread: &str, image: &proto::ImageRef) -> String {
     qualify(server, &format!("{IMAGE}{thread}/{}", image.0))
+}
+
+/// What stands for the thread in the handle of a picture a remote panel
+/// shows ([`view_handle`]): no thread id looks like it.
+const VIEWS: &str = "~views";
+
+/// The handle of picture `image` a panel of server `server` shows: drawn as
+/// a thread's are, and its views draw again when it comes.
+pub fn view_handle(server: &str, image: &proto::ImageRef) -> String {
+    handle(server, VIEWS, image)
 }
 
 /// (server, thread, ref) of a handle.
@@ -177,8 +189,12 @@ fn fetch(key: (String, String), thread: String, cx: &mut App) {
             if cx.has_global::<Remotes>() {
                 cx.global_mut::<Remotes>().pictures.put(key.clone(), picture);
             }
-            let thread = qualify(&key.0, &thread);
-            interests::bump(Change::thread(Topic::ThreadItems, thread), cx);
+            if thread == VIEWS {
+                super::panels::picture_came(&key.0, cx);
+            } else {
+                let thread = qualify(&key.0, &thread);
+                interests::bump(Change::thread(Topic::ThreadItems, thread), cx);
+            }
         });
     })
     .detach();
@@ -187,6 +203,14 @@ fn fetch(key: (String, String), thread: String, cx: &mut App) {
 /// A picture's reply, if it's one this app draws: a known format, not too
 /// big in bytes or pixels (checked before it's decoded).
 fn checked(reply: Result<Response, Error>) -> Option<(Arc<gpui::Image>, usize)> {
+    let (format, bytes) = checked_bytes(reply)?;
+    let len = bytes.len();
+    Some((Arc::new(gpui::Image::from_bytes(format, bytes)), len))
+}
+
+/// A picture's reply as its format and bytes, if it's one this app draws
+/// ([`checked`]).
+pub fn checked_bytes(reply: Result<Response, Error>) -> Option<(gpui::ImageFormat, Vec<u8>)> {
     use base64::Engine as _;
     let Ok(Response::Image { media_type, data_base64, .. }) = reply else { return None };
     if data_base64.len() > MAX_BYTES / 3 * 4 + 4 {
@@ -208,8 +232,7 @@ fn checked(reply: Result<Response, Error>) -> Option<(Arc<gpui::Image>, usize)> 
     if !hal_remote_client::limits::image_size_ok(width, height) {
         return None;
     }
-    let len = bytes.len();
-    Some((Arc::new(gpui::Image::from_bytes(format, bytes)), len))
+    Some((format, bytes))
 }
 
 #[cfg(test)]

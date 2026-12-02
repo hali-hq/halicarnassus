@@ -28,7 +28,9 @@ use std::{
 
 use futures::channel::oneshot;
 use gpui::{App, AppContext as _};
-use hal_remote_client::{DetailUpdate, Error, HeldOp, Session};
+use hal_remote_client::{DetailUpdate, Error, HeldOp};
+
+use super::panels::Session;
 use hal_remote_proto::{self as proto, DetailPart, Request, Response};
 
 use super::{
@@ -95,7 +97,7 @@ fn acting_of(cx: &mut App) -> Option<&mut Acting> {
     Some(&mut cx.global_mut::<Remotes>().acting)
 }
 
-fn server_name(server: &str, cx: &App) -> String {
+pub(super) fn server_name(server: &str, cx: &App) -> String {
     super::mirror(cx)
         .and_then(|m| m.server(server))
         .map_or_else(|| "another computer".to_owned(), |s| s.info.name.clone())
@@ -964,9 +966,12 @@ pub fn forgotten(server: &str, cx: &mut App) {
         cx.global_mut::<Remotes>().pictures.forget_server(server);
     }
     let qualified = qualify(server, "");
-    // `thread:remote:<server>:…`, `project:remote:<server>:…`.
-    let names_it =
-        |key: &str| key.split_once(':').is_some_and(|(_, rest)| rest.starts_with(&qualified));
+    // `thread:remote:<server>:…`, `project:remote:<server>:…`, and its
+    // panels, `remote:<server>:panel:…`.
+    let names_it = |key: &str| {
+        key.starts_with(&qualified)
+            || key.split_once(':').is_some_and(|(_, rest)| rest.starts_with(&qualified))
+    };
     crate::plugins::recent::forget(names_it, cx);
     let Some(acting) = acting_of(cx) else { return };
     acting.sends.forget_server(server);

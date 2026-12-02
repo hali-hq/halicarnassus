@@ -53,6 +53,187 @@ pub fn server_id(qualified: &str) -> Option<&str> {
     (!server.is_empty() && !tail.is_empty()).then_some(server)
 }
 
+/// Another computer's panel or file (`remote:<server>:<reference>`, with
+/// its context after `#ctx=`): its server's id and the reference as that
+/// computer has it (`panel:hal.usage/card`). `None` for a thread (an id,
+/// without a colon), a folder (a path) or anything local.
+pub fn computer_reference(reference: &str) -> Option<(&str, &str)> {
+    let rest = reference.strip_prefix(PREFIX)?;
+    let (server, inner) = rest.split_once(':')?;
+    // The context has no `#` (JSON writes it `\u0023`): the last `#ctx=`
+    // starts it.
+    let inner = inner.rsplit_once("#ctx=").map_or(inner, |(base, _)| base);
+    (inner.contains(':') && !inner.starts_with('/')).then_some((server, inner))
+}
+
+/// The chip that names the computer something is on: a bordered pill with
+/// the cpu icon, the computer's name and its connection dot, and
+/// "On <name> · <state>" as its tooltip. A remote thread's header and a pane
+/// showing anything of another computer's draw it beside their title.
+/// `shrinkable`: in a row with little room it gives way before the title
+/// beside it does, its name truncating (to [`computer_chip_in`]'s fallback
+/// when there's too little room for any of it). Else it keeps its size.
+pub fn computer_chip(server: &RemoteServer, unknown: bool, shrinkable: bool) -> crate::El {
+    use crate::{Styled as _, div, icon};
+    let dot = div().flex_none().size(5.).rounded_full().bg(state_dot(server, unknown));
+    chip_frame(server, unknown)
+        .when(shrinkable, |d| d.min_w_0().shrink(100.))
+        .when(!shrinkable, |d| d.flex_none())
+        .gap(5.)
+        .px(7.)
+        .py(2.)
+        .child(icon("cpu").size(11.).flex_none().text_color("text-faint"))
+        .child(div().min_w(NAME_MIN_W).max_w(NAME_MAX_W).truncate().child(server.name.clone()))
+        .child(dot)
+}
+
+/// [`computer_chip`] in `room` px: whole when the name fits, its name cut
+/// short when part of it does, and only its icon and dot
+/// ([`computer_dot`]) when not even a few letters would: never a name
+/// shrunk to a stray "…".
+pub fn computer_chip_in(server: &RemoteServer, unknown: bool, room: f32) -> crate::El {
+    use crate::Styled as _;
+    if room < CHIP_FRAME_W + NAME_MIN_W {
+        return computer_dot(server, unknown);
+    }
+    let name_w = (room - CHIP_FRAME_W).min(NAME_MAX_W);
+    let chip = computer_chip(server, unknown, false);
+    if name_w >= text_w(&server.name) { chip } else { chip.max_w(CHIP_FRAME_W + name_w) }
+}
+
+/// How wide `text` is at the chip's size (12 px text), about.
+fn text_w(text: &str) -> f32 {
+    text.chars().count() as f32 * 6.5
+}
+
+/// The chip without its name: padding, icon, gaps, dot and border.
+const CHIP_FRAME_W: f32 = 40.;
+/// The least of a chip's name shown ("Pau…"); less and it goes.
+const NAME_MIN_W: f32 = 36.;
+const NAME_MAX_W: f32 = 140.;
+
+/// The chip of [`computer_chip`] without the name: its icon and dot, with
+/// the same tooltip, for a tab (the pane's title shows the whole chip).
+pub fn computer_dot(server: &RemoteServer, unknown: bool) -> crate::El {
+    use crate::{Styled as _, div, icon};
+    chip_frame(server, unknown)
+        .flex_none()
+        .gap(4.)
+        .px(5.)
+        .py(2.)
+        .child(icon("cpu").size(11.).flex_none().text_color("text-faint"))
+        .child(div().flex_none().size(5.).rounded_full().bg(state_dot(server, unknown)))
+}
+
+/// What [`computer_chip`] and [`computer_dot`] share: the bordered pill and
+/// its tooltip.
+fn chip_frame(server: &RemoteServer, unknown: bool) -> crate::El {
+    use crate::{Styled as _, div};
+    div()
+        .flex_row()
+        .items_center()
+        .rounded(6.)
+        .bg("surface")
+        .border_1()
+        .border_color("border")
+        .text_xs()
+        .text_color("text-muted")
+        .tooltip(format!("On {} · {}", server.name, state_label(server, unknown)))
+}
+
+/// The [`computer_chip`] of the computer a pane's `reference` belongs to
+/// ([`pane_server`]), if it's another one and paired; none for this Mac's.
+/// Drawing many, read the computers once ([`Computers::read`]).
+pub fn pane_chip(reference: &str, shrinkable: bool) -> Option<crate::El> {
+    pane_server(reference)?;
+    Computers::read().chip(reference, shrinkable)
+}
+
+/// The paired computers and which no longer recognise this one, read once
+/// (`host::remote_servers`, `host::remote_computers`), for drawing the
+/// chips of many panes ([`Computers::chip`]).
+#[derive(Clone, Debug, Default)]
+pub struct Computers {
+    servers: Vec<RemoteServer>,
+    unknown: Vec<String>,
+    /// `host::computer_panels` by place, asked when a title needs it.
+    panels: std::cell::RefCell<std::collections::HashMap<String, Vec<host::ExtensionRef>>>,
+}
+
+impl Computers {
+    /// Read them from the host now.
+    pub fn read() -> Self {
+        let unknown =
+            (host::remote_computers().into_iter()).filter(|c| c.unknown).map(|c| c.id).collect();
+        Computers { servers: host::remote_servers(), unknown, panels: Default::default() }
+    }
+
+    /// [`pane_chip`], from what was read.
+    pub fn chip(&self, reference: &str, shrinkable: bool) -> Option<crate::El> {
+        let (server, unknown) = self.of(reference)?;
+        Some(computer_chip(server, unknown, shrinkable))
+    }
+
+    /// [`computer_chip_in`] `room` px for `reference`, from what was read.
+    pub fn chip_in(&self, reference: &str, room: f32) -> Option<crate::El> {
+        let (server, unknown) = self.of(reference)?;
+        Some(computer_chip_in(server, unknown, room))
+    }
+
+    /// The title another computer's catalog gives the panel `reference`
+    /// shows (`remote:<server>:panel:…`), as its pane picker lists it there;
+    /// none for anything else, or a panel it doesn't list (now).
+    pub fn panel_title(&self, reference: &str) -> Option<String> {
+        let (server, inner) = computer_reference(reference)?;
+        inner.starts_with("panel:").then_some(())?;
+        // The place it's shown for, as that computer's catalog is asked
+        // for one: its thread, else its project, else the computer itself.
+        let context =
+            reference.rsplit_once("#ctx=").and_then(|(_, c)| crate::json::Value::parse(c));
+        let id = |key| context.as_ref()?.get(key)?.as_str().map(str::to_owned);
+        let place = format!(
+            "{PREFIX}{server}:{}",
+            id("thread").or_else(|| id("project")).unwrap_or_else(|| "/".into())
+        );
+        let mut panels = self.panels.borrow_mut();
+        let offers = panels
+            .entry(place.clone())
+            .or_insert_with(|| host::computer_panels(&place, "").unwrap_or_default());
+        offers
+            .iter()
+            .find(|o| computer_reference(&o.panel).is_some_and(|(_, theirs)| theirs == inner))
+            .map(|o| o.title.clone())
+    }
+
+    /// [`computer_dot`] for `reference`, from what was read.
+    pub fn dot(&self, reference: &str) -> Option<crate::El> {
+        let (server, unknown) = self.of(reference)?;
+        Some(computer_dot(server, unknown))
+    }
+
+    /// The computer a pane's `reference` is on, if it's paired, and whether
+    /// it no longer recognises this one.
+    pub fn of(&self, reference: &str) -> Option<(&RemoteServer, bool)> {
+        let id = pane_server(reference)?;
+        let server = self.servers.iter().find(|s| s.id == id)?;
+        Some((server, self.unknown.contains(&server.id)))
+    }
+}
+
+/// The computer a pane's reference belongs to, if it isn't this one: its
+/// server's id. Any reference whose id is qualified counts, whatever its
+/// kind: another computer's thread or draft (`thread:remote:<server>:…`),
+/// panel or file (`remote:<server>:panel:…`), and kinds to come. Panes
+/// with one show its [`computer_chip`].
+pub fn pane_server(reference: &str) -> Option<&str> {
+    if let Some(server) = server_id(reference) {
+        return Some(server);
+    }
+    let (kind, id) = reference.split_once(':')?;
+    (!kind.is_empty() && !kind.contains('/')).then_some(())?;
+    server_id(id)
+}
+
 /// Look up the paired [`RemoteServer`] that owns `qualified` (a remote thread
 /// id, project id or folder), if that computer is paired.
 pub fn server_of(qualified: &str) -> Option<RemoteServer> {

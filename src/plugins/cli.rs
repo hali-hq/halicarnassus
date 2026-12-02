@@ -983,8 +983,11 @@ pub(super) fn open(opts: &OpenArgs, thread: Option<&str>, cx: &mut App) -> Resul
         None => opts,
     };
     let reference = &opts.reference;
-    let panel = registry::resolve_reference(reference, cx)?;
-    if registry::window_of(&panel, cx).is_some() {
+    // Another computer's panel is resolved there, never by a plugin here:
+    // it goes in a pane, as any reference does.
+    let remote = crate::computers::panels::parse(reference).is_some();
+    let panel = if remote { String::new() } else { registry::resolve_reference(reference, cx)? };
+    if !remote && registry::window_of(&panel, cx).is_some() {
         // For a thread the user isn't looking at: held behind a notification.
         if let Some(thread) = thread
             && !opts.focus

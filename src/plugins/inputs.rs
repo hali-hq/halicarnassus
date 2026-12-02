@@ -178,6 +178,12 @@ fn on_input_event(
         TextInputEvent::Blurred => t::UiEvent::InputFocus((input_id.to_owned(), false)),
         TextInputEvent::Key(key) => t::UiEvent::InputKey((state, key.clone())),
         TextInputEvent::SpanClicked(action) => t::UiEvent::Action(action.clone()),
+        // Pasted files and pictures don't cross to another computer.
+        TextInputEvent::PasteImage(_) | TextInputEvent::PastePaths(_)
+            if crate::computers::ids::is_remote(plugin) =>
+        {
+            return;
+        }
         TextInputEvent::PasteImage(image) => {
             let Some(media_type) = attachments::media_type_for_format(image.format) else {
                 return;
@@ -231,12 +237,25 @@ fn on_input_event(
 /// Send `plugin` an event about its input `input_id`, with the view that
 /// last drew it (none if no view did).
 fn dispatch_to_input(plugin: &str, input_id: &str, event: t::UiEvent, cx: &mut App) {
+    // A remote view's input (keyed by its mount, never a plugin id): to
+    // its computer, never to a local plugin.
+    if crate::computers::ids::is_remote(plugin) {
+        return crate::computers::panels::input(plugin, event, cx);
+    }
     let view = cx
         .default_global::<Inputs>()
         .map
         .get(plugin, input_id)
         .and_then(|e| e.view.as_ref().map(DrawnView::info));
     registry::dispatch(plugin, view.as_ref(), event, cx);
+}
+
+/// A text change of input `input_id` of `plugin` (a plugin, or a remote
+/// view's scope key), routed as a real one is: for tests.
+#[cfg(test)]
+pub fn dispatch_for_test(plugin: &str, input_id: &str, cx: &mut App) {
+    let state = t::InputState { id: input_id.to_owned(), text: "typed".into(), cursor: 5 };
+    dispatch_to_input(plugin, input_id, t::UiEvent::InputChanged(state), cx);
 }
 
 /// Import the image files `paths` as attachments off the main thread
@@ -455,6 +474,25 @@ pub fn set_text(plugin: &str, id: &str, text: &str, cx: &mut App) {
     };
     let text = text.to_owned();
     with_window(cx, move |window, cx| {
+        input.update(cx, |input, cx| input.set_text(text, window, cx));
+    });
+}
+
+/// [`set_text`], unless the input has the keyboard (the user is typing in
+/// it) or has that text already: a remote view's input taking its merged
+/// text from a new tree (`computers::panels`).
+pub fn set_text_unless_focused(plugin: &str, id: &str, text: &str, cx: &mut App) {
+    let Some(input) = entity(plugin, id, cx) else {
+        return;
+    };
+    if input.read(cx).text() == text {
+        return;
+    }
+    let text = text.to_owned();
+    with_window(cx, move |window, cx| {
+        if input.focus_handle(cx).is_focused(window) {
+            return;
+        }
         input.update(cx, |input, cx| input.set_text(text, window, cx));
     });
 }

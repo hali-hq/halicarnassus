@@ -126,6 +126,11 @@ pub fn presence(thread: Remote, cx: &App) -> Presence {
 
 /// Whether thread `id` (local or remote) is there.
 pub fn existence(id: &str, cx: &App) -> h::Existence {
+    // Another computer's panel: there while that computer is paired.
+    if let Some(remote) = super::panels::parse(id) {
+        let paired = mirror(cx).and_then(|m| m.server(&remote.server)).is_some();
+        return if paired { h::Existence::Present } else { h::Existence::Forgotten };
+    }
     match ids::target(id) {
         Ok(Target::Local(id)) => {
             if app_state::get(cx).read(cx).thread(id, cx).is_some() {

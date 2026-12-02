@@ -472,6 +472,8 @@ impl Plugin for Layouts {
             .description("The tiling layout: panes split any way you like")
             .layout("tiling", "Tiling", "Panes split any way you like; drag to move and resize")
             .panel(tiling::PICKER_PANEL, "New pane")
+            // A pane's picker is the window's own.
+            .not_on_computers(tiling::PICKER_PANEL)
             .viewer(tiling::PICKER_KIND, tiling::PICKER_PANEL)
             .command("toggle-sidebar", "Toggle sidebar", Some("cmd-b"))
             .command("focus-mode", FOCUS_MODE_TITLE, Some("cmd-shift-f"))
@@ -787,7 +789,9 @@ impl Plugin for Layouts {
         if view.surface == tiling::PICKER_PANEL {
             let pane = Value::parse(&view.props)
                 .and_then(|v| v.get("pane")?.as_str()?.parse::<u32>().ok());
-            return pane.and_then(|id| self.ws.tiling().render_empty_pane(id)).unwrap_or_else(div);
+            return pane
+                .and_then(|id| self.ws.tiling().render_empty_pane(id, view.width))
+                .unwrap_or_else(div);
         }
         self.active = host::active_thread();
         let mut changed = self.tiling().fix_threads();

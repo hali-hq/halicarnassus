@@ -675,14 +675,6 @@ pub(crate) struct TreeContext<'a> {
     pub(crate) inputs: &'a HashMap<String, String>,
 }
 
-/// The vector scene names a wire tree shows.
-pub(crate) fn scene_names(nodes: &[wire::ViewNode]) -> impl Iterator<Item = &str> {
-    nodes.iter().filter_map(|n| match &n.kind {
-        wire::NodeKind::Vector(name) => Some(name.as_str()),
-        _ => None,
-    })
-}
-
 /// Fold the wire's tree into the apps' model. The wire's root is its last
 /// node; the model's is its first, and nodes come in depth-first order.
 pub(crate) fn ui_tree(view: u64, rev: u64, nodes: &[wire::ViewNode], cx: &TreeContext) -> UiTree {

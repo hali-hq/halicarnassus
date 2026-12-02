@@ -427,6 +427,13 @@ pub trait Extension {
         let _ = (host_version, catalog, out);
     }
 
+    /// The welcome's computer catalog ([`proto::Welcome::computer_catalog`],
+    /// with [`Feature::DesktopViews`] only), just before
+    /// [`Extension::welcome`].
+    fn computer_catalog(&mut self, catalog: Option<proto::Catalog>) {
+        let _ = catalog;
+    }
+
     /// An event the session doesn't keep itself.
     fn event(&mut self, event: Event, out: &mut ExtOut) {
         let _ = (event, out);
@@ -457,6 +464,11 @@ pub struct ExtOut {
 }
 
 impl ExtOut {
+    /// What it asked to send so far, with tags: for an extension's tests.
+    pub fn requests(&self) -> &[(Request, Option<u64>)] {
+        &self.requests
+    }
+
     /// Send `request` if connected (dropped if not). `tag`: its reply goes
     /// to [`Extension::reply`] with it; `None`: nobody waits for it.
     pub fn send(&mut self, request: Request, tag: Option<u64>) {
@@ -623,6 +635,12 @@ impl<E: Extension> Session<E> {
     /// (what it asks for goes through [`Session::send_tagged`]).
     pub fn ext_mut(&mut self) -> &mut E {
         &mut self.ext
+    }
+
+    /// The host's id (its 16 hex digits), once it's known: from pairing or
+    /// the paths it was set up with.
+    pub fn server_id(&self) -> Option<&str> {
+        self.server.as_ref().map(|s| s.paths.server_id.as_str())
     }
 
     /// The features the host granted this connection (none until welcomed).
@@ -1626,6 +1644,10 @@ impl<E: Extension> Session<E> {
         // host): details held from the last one are out of date.
         self.details.outdate_all();
         let mut out = ExtOut::default();
+        let computer_catalog = welcome
+            .computer_catalog
+            .filter(|_| self.granted.contains(&Feature::DesktopViews));
+        self.ext.computer_catalog(computer_catalog);
         self.ext.welcome(&welcome.host_version, welcome.catalog, &mut out);
         for which in std::mem::take(&mut out.redraw) {
             for transcript in self.open.values_mut() {

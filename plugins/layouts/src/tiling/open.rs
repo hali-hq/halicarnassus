@@ -183,13 +183,28 @@ impl Tiling {
                 local_known && (id.is_empty() || !threads.iter().any(|t| t.id == id))
             }
         };
+        // Another computer's panel (`remote:<server>:panel:…`), once that
+        // computer is forgotten.
+        let forgotten_panel = |show: &str| {
+            hal_sdk::is_remote(show) && matches!(presence(show), host::Existence::Forgotten)
+        };
         let mut changed = false;
         // Tabs behind others whose thread is gone just close.
         for id in self.pane_ids() {
             if let Some(p) = self.root.pane_mut(id) {
                 changed |= p.retain_hidden_tabs(|show| {
                     show.strip_prefix("thread:").is_none_or(|t| t.is_empty() || !gone(t))
+                        && !forgotten_panel(show)
                 });
+            }
+        }
+        // A pane showing one shows its picker instead.
+        for id in self.pane_ids() {
+            if let Some(p) = self.root.pane_mut(id)
+                && forgotten_panel(&p.show)
+            {
+                p.show.clear();
+                changed = true;
             }
         }
         let broken: Vec<u32> = self

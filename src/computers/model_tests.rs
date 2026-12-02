@@ -7,7 +7,8 @@ use std::{
     sync::Mutex,
 };
 
-use hal_remote_client::{Connection, Options, Secret, ServerPaths, Session};
+use crate::computers::panels::Session;
+use hal_remote_client::{Connection, Options, Secret, ServerPaths};
 use hal_remote_proto as proto;
 
 use super::*;
@@ -37,7 +38,7 @@ impl Link for FakeLink {
                 hosts: proto::Hosts::Any,
                 features: Vec::new(),
             };
-            Session::new(options, ())
+            Session::new(options, crate::computers::panels::Desktop::default())
         });
         change(session);
     }
@@ -138,7 +139,7 @@ impl World {
     fn say(&mut self, n: usize, connection: Option<Connection>, out: Vec<Out>) {
         let (id, _) = self.links[n];
         let changes = hal_remote_client::Changes { connection, ..Default::default() };
-        self.model.drained(id, Drained { changes, out, counts: (2, 7) });
+        self.model.drained(id, Drained { changes, out, counts: (2, 7), ..Drained::default() });
     }
 
     fn state(&self, pairing: bool) -> State {

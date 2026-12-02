@@ -15,10 +15,11 @@
 //! `u64` ids, changed in place by [`RawPatch`]es. Making views of them
 //! (markdown, rows) is the caller's.
 //!
-//! What a client does beyond the base protocol (the phone's plugin views)
-//! plugs in as an [`Extension`]. Which protocol features it asks for
-//! ([`Options::features`]) decides what the host sends it: a client that
-//! asks for none (the phone) gets what phones always got.
+//! What a client does beyond the base protocol (plugin views) plugs in as
+//! an [`Extension`]; both clients keep their views in a [`Mounts`]. Which
+//! protocol features it asks for ([`Options::features`]) decides what the
+//! host sends it: a client that asks for none (the phone) gets what phones
+//! always got.
 //!
 //! The user-facing texts speak of "the Mac" and "this phone", as the phone
 //! app shows them; a desktop client rewords them with [`for_computer`].
@@ -27,12 +28,14 @@
 mod client;
 mod detail;
 pub mod limits;
+pub mod mounts;
 mod session;
 mod transcript;
 mod wire;
 mod words;
 
 pub use client::{Action, Client};
+pub use mounts::{MountSpec, Mounts, Policy};
 pub use detail::{DetailKey, DetailState, DetailUpdate, MAX_HELD_BYTES as MAX_DETAIL_BYTES_HELD};
 pub use session::{
     Changes, Clock, Connection, Credentials, EARLIER_ITEMS, Effect, ExtOut, Extension, HeldOp,

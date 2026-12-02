@@ -11,9 +11,7 @@
 //! later run later, so forgetting a computer while its new key is being
 //! saved deletes that key after it's written.
 
-use hal_remote_client::{
-    Changes, Connection, Credentials, Secret, ServerPaths, Session, for_computer,
-};
+use hal_remote_client::{Changes, Connection, Credentials, Secret, ServerPaths, for_computer};
 use hal_remote_proto as proto;
 
 use super::{
@@ -36,12 +34,14 @@ pub trait Link {
 }
 
 /// A change to a link's session.
-pub type Change = Box<dyn FnOnce(&mut Session) + Send>;
+pub type Change = Box<dyn FnOnce(&mut super::panels::Session) + Send>;
 
 /// What a link has for the app.
 #[derive(Default)]
 pub struct Drained {
     pub changes: Changes,
+    /// What its views did ([`super::panels`]).
+    pub panels: super::panels::Drained,
     pub out: Vec<Out>,
     /// Projects and threads the computer shares, as kept.
     pub counts: (usize, usize),
@@ -559,7 +559,7 @@ impl Computers {
         let Some(i) = self.paired(server) else { return };
         let entry = &mut self.entries[i];
         match &entry.link {
-            Some((_, link)) => link.run(Box::new(Session::retry_now)),
+            Some((_, link)) => link.run(Box::new(super::panels::Session::retry_now)),
             None if matches!(entry.state, State::Loading) => {}
             None => {
                 entry.state = State::Loading;
@@ -721,9 +721,13 @@ impl Computers {
     /// A link's changes came: take them (one from a link that's gone does
     /// nothing). What a paired computer shares comes back, with its id, for
     /// [`super::mirror::Mirror::apply`]; a pairing's is dropped.
-    pub fn drained(&mut self, link: LinkId, drained: Drained) -> Option<(String, Changes)> {
+    pub fn drained(
+        &mut self,
+        link: LinkId,
+        drained: Drained,
+    ) -> Option<(String, Changes, super::panels::Drained)> {
         let i = self.by_link(link)?;
-        let Drained { changes, out, counts } = drained;
+        let Drained { changes, panels, out, counts } = drained;
         let entry = &mut self.entries[i];
         let projects = u32::try_from(counts.0).unwrap_or(u32::MAX);
         let threads = u32::try_from(counts.1).unwrap_or(u32::MAX);
@@ -744,7 +748,7 @@ impl Computers {
         if entry.pairing {
             return None;
         }
-        Some((entry.saved.id.clone(), changes))
+        Some((entry.saved.id.clone(), changes, panels))
     }
 
     fn connection(&mut self, i: usize, connection: Connection) {

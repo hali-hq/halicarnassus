@@ -260,6 +260,7 @@ fn tab_strip_tooltips_show_cmd_digits_up_to_ten() {
         live: OnceCell::new(),
         threads: OnceCell::new(),
         now: OnceCell::new(),
+        computers: OnceCell::new(),
         open: Vec::new(),
         panes: 2,
         focused: 3,

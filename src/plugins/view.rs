@@ -5,6 +5,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -28,6 +29,7 @@ use super::{
     scrolls::{self, ScrollAt, ScrollHandoff},
     slider,
 };
+use crate::computers::panels;
 use crate::ui::{
     Tooltip, fonts,
     icons::{self, Icon},
@@ -513,6 +515,33 @@ pub struct PluginView {
     rendered_in: u64,
     /// The vector scenes it has shown, by name, and what it painted of each.
     vectors: super::vector::Shown,
+    /// Another computer draws it (`computers::panels`): its tree, events,
+    /// rows, scenes, terminals and files are that computer's, never a local
+    /// plugin's. Its `plugin` is then the mount's scope key, which no plugin
+    /// id matches, so what's looked up by plugin finds nothing here.
+    remote: Option<RemoteView>,
+}
+
+/// What a view another computer draws keeps (see `PluginView::remote`).
+struct RemoteView {
+    server: String,
+    mount: u64,
+    /// The tree version drawn, and the connection it came on.
+    version: u64,
+    generation: u64,
+    /// The plugin on that computer that draws it.
+    plugin: String,
+    /// Why it isn't shown (it went, or waits to be offered again).
+    gone: Option<String>,
+    /// The rows its lists drew, to tell its computer which are on screen.
+    rows_drawn: panels::RowsDrawn,
+    /// A frame's rows are being asked for.
+    rows_flush: bool,
+    /// The rows its lists' caches were built from, by list and key: one the
+    /// computer sent again (its plugin rebuilt) is built afresh.
+    row_sources: HashMap<String, HashMap<String, Arc<[t::Node]>>>,
+    /// The size it was last mounted or resized at.
+    size: (f32, f32),
 }
 
 /// A panel a slot mounted. Its view's record says what the slot asked for
@@ -660,7 +689,10 @@ impl PluginView {
             registry.next_view_id
         };
         // It may declare for itself (`subscribe-view`); that goes with it.
-        interests::view_mounted(view_id, &plugin, cx);
+        // A remote view's plugin isn't one here.
+        if !crate::computers::ids::is_remote(&plugin) {
+            interests::view_mounted(view_id, &plugin, cx);
+        }
         cx.on_release(move |_, cx| interests::forget_view(view_id, cx)).detach();
         let record = ViewRecord {
             id: view_id,
@@ -737,7 +769,54 @@ impl PluginView {
             popups: Vec::new(),
             rendered_in: 0,
             vectors: HashMap::new(),
+            remote: None,
         }
+    }
+
+    /// A view of `remote`, which that computer draws, in a slot of the view
+    /// `parent` (its mount, when that view is the same computer's).
+    pub(crate) fn new_remote(
+        remote: &panels::RemoteRef,
+        parent: Option<(u64, String)>,
+        mount: Mount,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let owner = cx.entity().downgrade();
+        let handle = panels::mount(remote, parent, (0., 0.), owner, cx);
+        let (plugin, surface) = remote.panel().map_or_else(
+            || (String::new(), remote.reference.clone()),
+            |(p, s)| (p.to_owned(), s.to_owned()),
+        );
+        let key = panels::scope_key(&remote.server, handle);
+        let mut view = Self::new(key, surface, mount, cx);
+        // Links in what it draws never open this computer's files or threads.
+        view.remote_thread = true;
+        view.remote = Some(RemoteView {
+            server: remote.server.clone(),
+            mount: handle,
+            version: 0,
+            generation: 0,
+            plugin,
+            gone: None,
+            rows_drawn: panels::RowsDrawn::default(),
+            rows_flush: false,
+            row_sources: HashMap::new(),
+            size: (0., 0.),
+        });
+        cx.on_release(move |_, cx| panels::unmount(handle, cx)).detach();
+        view
+    }
+
+    /// Whether another computer draws it.
+    #[cfg(test)]
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// A remote view that may not act now: its computer is offline, or the
+    /// view went. Drawn greyed, and nothing it does is sent.
+    fn remote_inert(&self, cx: &App) -> bool {
+        self.remote.as_ref().is_some_and(|r| r.gone.is_some() || !panels::usable(&r.server, cx))
     }
 
     /// Unique per mounted view (`view-info.id`).
@@ -781,6 +860,12 @@ impl PluginView {
             self.size = size;
             cx.notify();
         }
+        if let Some(remote) = &mut self.remote
+            && remote.size != size
+        {
+            remote.size = size;
+            panels::resize(remote.mount, size, cx);
+        }
     }
 
     /// Re-render through the plugin if anything changed since last time.
@@ -789,6 +874,9 @@ impl PluginView {
     fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
         if self.frozen || !self.history_ready {
             return false;
+        }
+        if self.remote.is_some() {
+            return self.refresh_remote(cx);
         }
         let (view, size) = (self.view_id, self.size);
         let record = &self.record;
@@ -837,7 +925,51 @@ impl PluginView {
         true
     }
 
+    /// A remote view's latest tree from its computer, if it's new: checked
+    /// as a plugin's is.
+    fn refresh_remote(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(remote) = &mut self.remote else { return false };
+        let Some(shown) = panels::shown(remote.mount, remote.version, cx) else { return false };
+        if shown.version == remote.version {
+            return false;
+        }
+        remote.version = shown.version;
+        remote.plugin = shown.plugin;
+        remote.gone = shown.gone;
+        if remote.generation != shown.generation {
+            // A new connection: rows drawn for the old one go.
+            remote.generation = shown.generation;
+            for entry in self.lists.values_mut() {
+                entry.cache.clear();
+                entry.state.remeasure();
+            }
+        }
+        let nodes = shown.nodes.unwrap_or_default();
+        match Tree::for_reference(nodes, &self.reference) {
+            Ok(tree) => {
+                self.tree = tree.map(Rc::new);
+                self.error = None;
+            }
+            Err(why) => {
+                self.tree = None;
+                self.error =
+                    Some(format!("The other computer sent a view that isn't a tree: {why}"));
+            }
+        }
+        true
+    }
+
     fn fire(&mut self, event: t::UiEvent, cx: &mut Context<Self>) {
+        if let Some(remote) = &self.remote {
+            // Only actions cross; inputs go by their own path, and the
+            // rest (drops, split sizes, keys) carry what can't.
+            if let t::UiEvent::Action(action) = event
+                && !self.remote_inert(cx)
+            {
+                panels::action(remote.mount, remote.generation, action, cx);
+            }
+            return;
+        }
         let info = self.info();
         registry::dispatch(&self.plugin, Some(&info), event, cx);
     }
@@ -1094,7 +1226,10 @@ impl PluginView {
                         }
                     };
                     painted.mark_drawn();
-                    let scene = super::vector::lookup(&self.plugin, name, cx);
+                    let scene = match &self.remote {
+                        Some(r) => panels::scene(&r.server, &r.plugin, name, cx),
+                        None => super::vector::lookup(&self.plugin, name, cx),
+                    };
                     let weak = cx.entity().downgrade();
                     let behavior = super::vector::Behavior {
                         pan_zoom: node.style.iter().any(|s| matches!(s, t::Style::PanZoom)),
@@ -1213,6 +1348,12 @@ impl PluginView {
                 // scrolling column), not filling the box it's in.
                 let fit = node.style.iter().any(|s| matches!(s, t::Style::H(t::Length::Auto)));
                 el = el.child(self.build_slot(spec, fit, slot_sized || sized, cx));
+            }
+            t::NodeKind::FileView(spec) if self.remote.is_some() => {
+                el = el.child(self.remote_text(None, Some(spec.file), cx));
+            }
+            t::NodeKind::Terminal(spec) if self.remote.is_some() => {
+                el = el.child(self.remote_text(Some(&spec.process), None, cx));
             }
             t::NodeKind::FileView(spec) => {
                 el = el.child(crate::ui::file_view::element(&self.plugin, spec, cx));
@@ -1566,6 +1707,10 @@ impl PluginView {
 
     /// The slider `node` is (`sliders`), if it's one: by its click action.
     fn slider_of(&self, node: &t::Node, cx: &App) -> Option<registry::Slider> {
+        // A slider's values don't cross (yet): a remote one is a button.
+        if self.remote.is_some() {
+            return None;
+        }
         let h = handler_of(node, t::EventKind::Click)?;
         cx.try_global::<registry::PluginRegistry>()?.slider(&self.plugin, &node.on[h].action)
     }
@@ -2047,6 +2192,10 @@ impl PluginView {
         source: &SharedString,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        // This Mac's plugins never draw what another computer sent.
+        if self.remote.is_some() {
+            return None;
+        }
         let registry = cx.try_global::<registry::PluginRegistry>()?;
         let panel = registry.fence_for(lang, cx.global::<super::config::UiConfig>())?;
         if registry::split_qualified(&panel).is_some_and(|(plugin, _)| plugin == self.plugin) {
@@ -2107,6 +2256,11 @@ impl PluginView {
         let reference = &spec.show;
         if reference.is_empty() {
             return div().into_any_element();
+        }
+        // Another computer's panel, or a slot of a view it draws: resolved
+        // there, before (and never by) a local plugin.
+        if let Some(element) = self.build_remote_slot(spec, fit, sized, cx) {
+            return element;
         }
         let panel = match registry::resolve_reference(reference, cx) {
             Ok(panel) => panel,
@@ -2184,6 +2338,187 @@ impl PluginView {
         } else {
             div().size_full().child(view).into_any_element()
         }
+    }
+
+    // ---- Another computer's views ----------------------------------------------------
+
+    /// The view a slot shows when another computer draws it: a remote
+    /// reference anywhere, or any slot of a view that computer draws (its
+    /// panels mount there, as that view's children). `None`: a local slot.
+    fn build_remote_slot(
+        &mut self,
+        spec: &t::SlotSpec,
+        fit: bool,
+        sized: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (remote, parent) = match &self.remote {
+            Some(own) => {
+                // Its computer's reference, mounted in this view's slot.
+                let child = panels::RemoteRef::new(
+                    &own.server,
+                    &spec.show,
+                    panels::RemoteProps { props: spec.props.clone(), ..Default::default() },
+                );
+                (child, Some((own.mount, spec.id.clone())))
+            }
+            None => (panels::parse(&spec.show)?, None),
+        };
+        let qualified = remote.qualified();
+        let shows = |view: &Entity<PluginView>| {
+            let r = &view.read(cx).record;
+            *r.reference == *qualified && r.props == spec.props
+        };
+        let found =
+            self.slots.get(&spec.id).and_then(|slots| slots.iter().find(|s| shows(&s.view)));
+        let view = match found {
+            Some(slot) => slot.view.clone(),
+            None => {
+                if self.levels > MAX_SLOT_DEPTH {
+                    return Some(unavailable(&format!(
+                        "Panels nest {MAX_SLOT_DEPTH} deep at most."
+                    )));
+                }
+                let mount = Mount {
+                    props: spec.props.clone(),
+                    reference: qualified,
+                    parent: Some(self.view_id),
+                    slot: spec.id.clone(),
+                    around: self.around.clone(),
+                    levels: self.levels + 1,
+                };
+                let view = cx.new(|cx| PluginView::new_remote(&remote, parent, mount, cx));
+                let slot = Slot { view: view.clone(), seen: Instant::now() };
+                self.slots.entry(spec.id.clone()).or_default().push(slot);
+                view
+            }
+        };
+        if view.read(cx).fit_height != fit || view.read(cx).sized != sized {
+            view.update(cx, |view, _| {
+                view.fit_height = fit;
+                view.sized = sized;
+            });
+        }
+        self.mounted_slots.push(view.clone());
+        Some(if fit {
+            div().w_full().child(view).into_any_element()
+        } else if sized {
+            div().size_full().child(fill(&view)).into_any_element()
+        } else {
+            div().size_full().child(view).into_any_element()
+        })
+    }
+
+    /// Row `row` (key `key`) of a remote view's list `list`, if its
+    /// computer sent it. Rows on screen that it hasn't are asked for once
+    /// the frame is laid out.
+    fn remote_row(&mut self, list: &str, key: String, cx: &mut Context<Self>) -> Option<Rc<Tree>> {
+        let remote = self.remote.as_mut()?;
+        let nodes = panels::row(remote.mount, list, &key, cx)?;
+        let tree = Rc::new(Tree::for_reference(nodes.to_vec(), &self.reference).ok()??);
+        remote.row_sources.entry(list.to_owned()).or_default().insert(key.clone(), nodes);
+        if let Some(entry) = self.lists.get_mut(list) {
+            entry.cache.insert(key, tree.clone());
+        }
+        Some(tree)
+    }
+
+    /// Whether a remote view's cached row `key` of `list` is still the one
+    /// its computer holds (always, for a local view).
+    fn remote_row_fresh(&self, list: &str, key: &str, cx: &App) -> bool {
+        let Some(remote) = &self.remote else { return true };
+        let held = panels::row(remote.mount, list, key, cx);
+        let built = remote.row_sources.get(list).and_then(|rows| rows.get(key));
+        matches!((held, built), (Some(a), Some(b)) if Arc::ptr_eq(&a, b))
+    }
+
+    /// Row `row` of `list` was drawn (`missing`: its computer hasn't sent
+    /// it): noted, and once the frame is laid out, the computer hears.
+    fn note_remote_row(
+        &mut self,
+        list: &str,
+        row: usize,
+        missing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(remote) = self.remote.as_mut() else { return };
+        remote.rows_drawn.note(list, row, missing);
+        if !remote.rows_flush {
+            remote.rows_flush = true;
+            cx.defer_in(window, |this, _, cx| this.flush_rows(cx));
+        }
+    }
+
+    /// Tell the computer which rows its lists show now, when that changed
+    /// or a row is missing.
+    fn flush_rows(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self.remote.as_mut() else { return };
+        remote.rows_flush = false;
+        let mount = remote.mount;
+        let lists = &self.lists;
+        remote.rows_drawn.forget(|list| lists.contains_key(list));
+        for (list, first, last) in remote.rows_drawn.take() {
+            let Some(entry) = self.lists.get_mut(&list) else { continue };
+            let keys: Vec<String> =
+                entry.keys.iter().skip(first).take(last + 1 - first).cloned().collect();
+            // What it doesn't show any more is dropped here too: rows held
+            // stay bounded by what's on screen.
+            let keep: std::collections::HashSet<&String> = keys.iter().collect();
+            // As many as the computer holds for it, so a row drawn from
+            // here still takes clicks there.
+            let most = keys.len() + panels::row_slack(keys.len());
+            if entry.cache.len() > most {
+                entry.cache.retain(|k, _| keep.contains(k));
+                if let Some(sources) = remote.row_sources.get_mut(&list) {
+                    sources.retain(|k, _| keep.contains(k));
+                }
+            }
+            let start = u32::try_from(first).unwrap_or(u32::MAX);
+            panels::rows_shown(mount, list, keys, start, cx);
+        }
+    }
+
+    /// A remote view's terminal (`process`) or file (`file`), read only:
+    /// its lines as its computer last sent them, never this Mac's.
+    fn remote_text(
+        &mut self,
+        process: Option<&str>,
+        file: Option<u32>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(mount) = self.remote.as_ref().map(|r| r.mount) else {
+            return div().into_any_element();
+        };
+        // Offline or gone, it shows what it has and asks for nothing.
+        let ask = !self.remote_inert(cx);
+        let text = match (process, file) {
+            (Some(process), _) => panels::terminal(mount, process, ask, cx),
+            (None, Some(file)) => panels::file(mount, file, ask, cx),
+            _ => None,
+        };
+        let Some(text) = text else { return div().into_any_element() };
+        let more = (text.total > text.lines.len() as u64)
+            .then(|| format!("Showing the first {} of {} lines.", text.lines.len(), text.total));
+        if let Some(error) = text.error {
+            return unavailable(&error);
+        }
+        // Shared strings: drawing again copies no line.
+        let lines: Vec<AnyElement> = (text.lines.iter())
+            .map(|line| div().whitespace_nowrap().child(line.clone()).into_any_element())
+            .collect();
+        div()
+            .id("remote-text")
+            .size_full()
+            .overflow_scroll()
+            .p_2()
+            .font_family(fonts::mono())
+            .text_size(fonts::scaled_mono(fonts::DEFAULT_MONO_SIZE))
+            .children(lines)
+            .when_some(more, |d, more| {
+                d.child(div().pt_2().text_color(theme::text_muted()).child(more))
+            })
+            .into_any_element()
     }
 
     // ---- Splits & drops ------------------------------------------------------------
@@ -2627,8 +2962,20 @@ impl PluginView {
             return div().into_any_element();
         };
         let base = entry.base;
-        let tree = match entry.cache.get(key) {
-            Some(tree) => tree.clone(),
+        let (key, cached) = (key.clone(), entry.cache.get(key).cloned());
+        let cached = cached.filter(|_| self.remote_row_fresh(list_id, &key, cx));
+        // Every row a remote list draws tells its computer what's on
+        // screen, the cached ones too.
+        if self.remote.is_some() {
+            let missing = cached.is_none();
+            self.note_remote_row(list_id, row, missing, window, cx);
+        }
+        let tree = match cached {
+            Some(tree) => tree,
+            None if self.remote.is_some() => match self.remote_row(list_id, key, cx) {
+                Some(tree) => tree,
+                None => return div().h(px(24.)).into_any_element(),
+            },
             None => {
                 let key = key.clone();
                 let info = self.info();
@@ -2865,7 +3212,23 @@ impl Render for PluginView {
         self.halos.borrow_mut().clear();
         self.selection.borrow_mut().begin_frame();
         let backdrops_before = std::mem::take(&mut self.backdrops);
+        let gone = self.remote.as_ref().and_then(|r| r.gone.clone());
+        // A remote view inline in a row (a header's summary) or in a small
+        // box draws nothing in its place, and no banner: there's no room.
+        let roomy = self.sized && !self.fit_height && self.size.1 >= ROOMY_H;
         let content = match (&self.error, self.tree.clone()) {
+            _ if self.remote.is_some() && !roomy && self.tree.is_none() => div().into_any_element(),
+            _ if gone.is_some() && self.tree.is_none() => {
+                let server = self.remote.as_ref().map(|r| r.server.clone()).unwrap_or_default();
+                let name = panels::server_name(&server, cx);
+                remote_empty(
+                    &format!("Not available on {name}"),
+                    gone.as_deref().unwrap_or_default(),
+                )
+            }
+            (Some(err), _) if self.remote.is_some() => {
+                remote_empty("The other computer couldn't show this", err)
+            }
             (Some(err), _) => error_box(err, Some(self.plugin.clone()), cx),
             (None, Some(tree)) => {
                 let mut sel = SelCtx::new(self.selection.clone(), 0);
@@ -2878,7 +3241,41 @@ impl Render for PluginView {
                 let inherited = Inherited { around, ..Inherited::default() };
                 self.build(&tree, tree.root(), 0, &mut sel, &inherited, window, cx)
             }
-            (None, None) => div().into_any_element(),
+            (None, None) => match &self.remote {
+                Some(r) => match panels::unavailable_state(&r.server, cx) {
+                    Some((heading, body)) => remote_empty(&heading, &body),
+                    None => div().into_any_element(),
+                },
+                None => div().into_any_element(),
+            },
+        };
+        // Offline (or gone): the last tree, greyed, taking no input, with a
+        // banner that says why.
+        let content = if self.remote_inert(cx) && self.tree.is_some() {
+            let why = self.remote.as_ref().and_then(|r| {
+                let state = panels::unavailable_state(&r.server, cx).map(|(heading, _)| heading);
+                r.gone.clone().or(state)
+            });
+            div()
+                .relative()
+                .size_full()
+                .child(div().size_full().opacity(0.5).child(content))
+                .child(div().id("remote-inert").absolute().inset_0().occlude())
+                .when_some(why.filter(|_| roomy), |d, why| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top_2()
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(offline_banner(&why)),
+                    )
+                })
+                .into_any_element()
+        } else {
+            content
         };
         self.sweep_backdrops(backdrops_before);
         // Forget lists no longer drawn, rows and scroll position with them.
@@ -3938,6 +4335,61 @@ fn normalize_sizes(sizes: &[f32], count: usize) -> Vec<f32> {
 }
 
 // ---- Small native pieces --------------------------------------------------------------
+
+/// How tall a remote view's box must be for it to say why it has nothing
+/// to draw, or that it's offline ([`remote_empty`], [`offline_banner`]).
+const ROOMY_H: f32 = 80.;
+
+/// What a remote view says in its place when it has nothing to draw: centred,
+/// a computer icon, a heading naming the computer and a line on what to do.
+fn remote_empty(heading: &str, body: &str) -> AnyElement {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .p_4()
+        .child(Icon::Cpu.svg().size_5().text_color(theme::text_faint()))
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme::text())
+                .text_center()
+                .child(heading.to_owned()),
+        )
+        .child(
+            div()
+                .max_w(px(360.))
+                .text_xs()
+                .text_color(theme::text_muted())
+                .text_center()
+                .child(body.to_owned()),
+        )
+        .into_any_element()
+}
+
+/// The banner over a remote view's greyed last tree: why it's frozen (its
+/// computer is offline), as a conversation's offline banner says it.
+fn offline_banner(why: &str) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .px(px(10.))
+        .py(px(6.))
+        .rounded(px(8.))
+        .bg(theme::surface_raised())
+        .border_1()
+        .border_color(theme::border())
+        .text_xs()
+        .text_color(theme::text_muted())
+        .child(Icon::Alert.svg().size_3().text_color(theme::text_muted()))
+        .child(why.to_owned())
+}
 
 /// In place of a slot whose reference nothing can show.
 fn unavailable(why: &str) -> AnyElement {

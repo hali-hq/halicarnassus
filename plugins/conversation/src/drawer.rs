@@ -59,6 +59,42 @@ pub fn session_panel() -> String {
     format!("hal.conversation/{SESSION}")
 }
 
+/// The drawer's sections for `thread`. For a thread on another computer
+/// that lets this Mac use its panels: what that computer's drawer has,
+/// drawn by it (its panels are remote references), with the conversation's
+/// own sections, which work on any thread. Otherwise this Mac's.
+fn sections(thread: &str) -> Vec<ExtensionRef> {
+    sections_and_note(thread).0
+}
+
+/// [`sections`], and why a thread on another computer shows this Mac's
+/// sections, not that computer's (`host.computer-panels`' error), if it
+/// does.
+fn sections_and_note(thread: &str) -> (Vec<ExtensionRef>, Option<String>) {
+    let local = host::extensions(POINT);
+    if !hal_sdk::remote::is_remote(thread) {
+        return (local, None);
+    }
+    let remote = match host::computer_panels(thread, POINT) {
+        Ok(remote) => remote,
+        Err(why) => return (local, Some(why)),
+    };
+    let own = |s: &ExtensionRef| s.plugin == crate::ID;
+    let mut all: Vec<ExtensionRef> =
+        remote.into_iter().filter(|s| !own(s)).chain(local.into_iter().filter(own)).collect();
+    all.sort_by_key(|s| s.order);
+    (all, None)
+}
+
+/// What mounts a section's (or summary's) panel: a local one by its
+/// qualified name, another computer's by its remote reference.
+fn section_ref(panel: &str) -> Ref {
+    match Ref::parse(panel) {
+        Some(remote) if hal_sdk::remote::is_remote(panel) => remote,
+        _ => Ref::panel(panel),
+    }
+}
+
 /// The section to show: the one picked, if it's still there, else the first.
 fn current<'a>(sections: &'a [ExtensionRef], picked: &str) -> Option<&'a ExtensionRef> {
     sections.iter().find(|s| s.panel == picked).or_else(|| sections.first())
@@ -66,8 +102,8 @@ fn current<'a>(sections: &'a [ExtensionRef], picked: &str) -> Option<&'a Extensi
 
 /// The section the drawer shows for `picked` ("<plugin-id>/<panel>"), if
 /// any plugin adds one.
-pub fn shown_panel(picked: &str) -> Option<String> {
-    current(&host::extensions(POINT), picked).map(|s| s.panel.clone())
+pub fn shown_panel(thread: &str, picked: &str) -> Option<String> {
+    current(&sections(thread), picked).map(|s| s.panel.clone())
 }
 
 fn thread_props(thread: &str) -> String {
@@ -78,7 +114,7 @@ fn thread_props(thread: &str) -> String {
 /// it, or closes the drawer when it's showing it already; left out without `summaries`, when there's little room), then the
 /// button that opens and closes the drawer.
 pub fn header_controls(thread: &str, open: bool, line: f32, summaries: bool) -> El {
-    let sections = if summaries { host::extensions(POINT) } else { Vec::new() };
+    let sections = if summaries { sections(thread) } else { Vec::new() };
     let summaries = sections.iter().filter(|s| !s.summary.is_empty()).map(|s| {
         div()
             .h(line)
@@ -88,7 +124,7 @@ pub fn header_controls(thread: &str, open: bool, line: f32, summaries: bool) -> 
             .on_click(action("drawer-summary", format!("{thread}|{}", s.panel)))
             .child(
                 mount(
-                    Ref::panel(s.summary.clone()),
+                    section_ref(&s.summary),
                     format!("summary:{}", s.panel),
                     thread_props(thread),
                 )
@@ -111,7 +147,7 @@ pub fn header_controls(thread: &str, open: bool, line: f32, summaries: bool) -> 
 /// The drawer's content: a tab per section (the picked one named, the
 /// others an icon), the picked section under them.
 fn body(thread: &str, picked: &str) -> El {
-    let sections = host::extensions(POINT);
+    let (sections, note) = sections_and_note(thread);
     let shown = current(&sections, picked);
     let tabs = sections.iter().map(|s| {
         let on = shown.is_some_and(|c| c.panel == s.panel);
@@ -158,17 +194,33 @@ fn body(thread: &str, picked: &str) -> El {
         .child(
             icon_button("x").tooltip("Close the drawer").on_click(action("drawer-close", thread)),
         );
+    // This Mac's sections for a thread on another computer: say why.
+    let note = note.map(|why| {
+        div()
+            .flex_none()
+            .px(12.)
+            .py(6.)
+            .bg("surface")
+            .border_b(1.)
+            .border_color("border")
+            .text_xs()
+            .text_color("text-muted")
+            .child(why)
+    });
     let content = match shown {
-        Some(section) => {
-            mount(Ref::panel(section.panel.clone()), SECTION_SLOT, thread_props(thread))
-        }
+        Some(section) => mount(section_ref(&section.panel), SECTION_SLOT, thread_props(thread)),
         None => div()
             .p(16.)
             .text_sm()
             .text_color("text-faint")
             .child("No plugin adds anything to the drawer."),
     };
-    div().size_full().flex_col().child(bar).child(div().flex_1().min_h_0().child(content))
+    div()
+        .size_full()
+        .flex_col()
+        .child(bar)
+        .children(note)
+        .child(div().flex_1().min_h_0().child(content))
 }
 
 /// Beside the transcript, in a wide pane: split off by a line that meets

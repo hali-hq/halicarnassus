@@ -28,6 +28,9 @@ mod time;
 
 const ID: &str = "hal.conversation";
 const CONTENT_MAX_W: f32 = 760.;
+/// What a thread header's own controls (drawer, summaries, status) take
+/// beside a remote thread's computer chip.
+const HEADER_CONTROLS_W: f32 = 140.;
 /// The composer's width at most (`CONTENT_MAX_W` in `plugins/composer`).
 const COMPOSER_MAX_W: f32 = 780.;
 /// Subagent steps shown under a collapsed, still-running Agent call.
@@ -177,6 +180,11 @@ impl Plugin for Conversation {
             .on_phone_in(subthreads::SECTION, PanelScope::Thread)
             .panel_icon(subthreads::SECTION, "fork")
             .panel(subthreads::SUMMARY, "Subthreads: summary")
+            // The conversation itself is the Mac's own, through the thread
+            // API: another computer shows its own transcript and composer.
+            .not_on_computers("header")
+            .not_on_computers("transcript")
+            .not_on_computers("thread")
             .viewer(Ref::THREAD, "thread")
             .command("interrupt", "Interrupt the agent", Some("escape"))
             .command("fork", "Fork thread", None)
@@ -765,8 +773,11 @@ impl Conversation {
             Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
         ];
         if has_remote {
-            // `remote_computers()` (for the `unknown` / "Not recognised" flag).
+            // `remote_computers()` (for the `unknown` / "Not recognised" flag),
+            // and the drawer's sections from that computer's catalog
+            // (`computer-panels`).
             list.push(Interest::all(Topic::Settings));
+            list.push(Interest::all(Topic::Catalog));
         }
         interests::subscribe(&list);
     }
@@ -785,7 +796,9 @@ fn subscribe_header_view(view: &ViewInfo, thread: Option<&str>, ids: &BTreeSet<S
         Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
     ];
     if is_remote {
+        // The computer's state, and its drawer sections (`computer-panels`).
         list.push(Interest::all(Topic::Settings));
+        list.push(Interest::all(Topic::Catalog));
     }
     interests::subscribe_view(view.id, &list);
 }
@@ -807,7 +820,9 @@ fn subscribe_view(view: &ViewInfo, thread: Option<&str>) {
         Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
     ];
     if is_remote {
+        // The computer's state, and its drawer sections (`computer-panels`).
         list.push(Interest::all(Topic::Settings));
+        list.push(Interest::all(Topic::Catalog));
     }
     interests::subscribe_view(view.id, &list);
 }
@@ -1164,7 +1179,7 @@ impl Conversation {
             "drawer-summary" => {
                 if let Some((thread, section)) = arg.split_once('|') {
                     let showing = self.drawers.get(thread).is_some_and(|picked| {
-                        drawer::shown_panel(picked).as_deref() == Some(section)
+                        drawer::shown_panel(thread, picked).as_deref() == Some(section)
                     });
                     if showing {
                         self.drawers.remove(thread);
@@ -1274,14 +1289,15 @@ impl Conversation {
     fn focus_drawer_section(&mut self) {
         let Some(thread) = self.focus_drawer.as_deref() else { return };
         // Closed, or nothing to show: nothing to focus.
-        let Some(panel) = self.drawers.get(thread).and_then(|picked| drawer::shown_panel(picked))
+        let Some(panel) =
+            self.drawers.get(thread).and_then(|picked| drawer::shown_panel(thread, picked))
         else {
             self.focus_drawer = None;
             return;
         };
         let section = host::views().into_iter().find(|v| {
             v.slot == drawer::SECTION_SLOT
-                && panel == format!("{}/{}", v.plugin, v.surface)
+                && (panel == format!("{}/{}", v.plugin, v.surface) || panel == v.reference)
                 && Value::parse(&v.props)
                     .is_some_and(|p| p.get("thread").and_then(Value::as_str) == Some(thread))
         });
@@ -3149,7 +3165,7 @@ impl Conversation {
             subscribe_header_view(view, thread, &empty);
             self.subthreads.record_view_threads(view.id, empty);
             return row.when_some(remote_server.as_ref(), |d, srv| {
-                d.child(remote::header_badge(srv, remote_unknown, true))
+                d.child(remote::header_badge_in(srv, remote_unknown, width - HEADER_CONTROLS_W))
             });
         };
         let mut header_threads = BTreeSet::new();
@@ -3207,7 +3223,11 @@ impl Conversation {
                 )
             })
             .when_some(remote_server.as_ref().filter(|_| !tiny), |d, srv| {
-                d.child(remote::header_badge(srv, remote_unknown, !titled))
+                d.child(if titled {
+                    remote::header_badge(srv, remote_unknown, false)
+                } else {
+                    remote::header_badge_in(srv, remote_unknown, width - HEADER_CONTROLS_W)
+                })
             })
             .when(info.needs_input, |d| d.child(thread_input_mark(info.pending_question)))
             .when(running && !info.needs_input, |d| d.child(thread_working_mark()))
@@ -3894,6 +3914,21 @@ export_plugin!(Conversation);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another computer mounts none of the conversation's own panels (a
+    /// `thread:` reference it opens is refused there, as not offered): it
+    /// shows its own transcript and composer. Its drawer sections it may.
+    #[test]
+    fn the_conversation_itself_is_never_offered_to_other_computers() {
+        let manifest = Conversation::default().manifest();
+        let computers =
+            |name: &str| manifest.panels.iter().find(|p| p.name == name).map(|p| p.computers);
+        for own in ["header", "transcript", "thread"] {
+            assert_eq!(computers(own), Some(false), "{own}");
+        }
+        assert!(manifest.viewers.iter().any(|v| v.kind == "thread" && v.panel == "thread"));
+        assert_eq!(computers(drawer::SESSION), Some(true));
+    }
 
     #[test]
     fn answers_to_other_computers_questions_are_never_saved() {

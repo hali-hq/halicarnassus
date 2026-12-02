@@ -1,0 +1,1545 @@
+//! Another computer's panels, drawn by it and shown here (T-mxmq, stage 1b
+//! of `docs/design/desktop-remote-panels.md`): the computer is B, this app A.
+//!
+//! - **The reference.** A remote panel is `remote:<server>:panel:<plugin>/
+//!   <panel>` (a resource one of B's panels opens, `remote:<server>:file:/…`),
+//!   with [`RemoteProps`] as its props: B's own project and thread ids, and
+//!   the panel's props, opaque here. Tabs and recents keep it as they keep
+//!   any reference, and `PluginView` resolves it before any local plugin.
+//! - **The worker side** ([`Desktop`], the session's extension): one mount
+//!   store per computer ([`hal_remote_client::Mounts`], mounting as a
+//!   desktop), what B's events for those views say, and their trees and
+//!   scenes converted to WIT nodes off the main thread ([`Desktop::take`]).
+//! - **The main side** ([`Panels`]): each mounted view's latest tree, rows,
+//!   commands, keys, terminal screens and file lines, by mount handle. The
+//!   view that mounted it reads them and is notified when they change, and
+//!   nothing else is.
+//!
+//! What a remote view does goes to its computer and never to a local
+//! plugin: actions, inputs, rows, commands and keys go through here. Calls
+//! drawn from a tree of an older connection are refused; offline, nothing
+//! goes at all.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use gpui::{App, ClipboardItem, Entity, SharedString, WeakEntity};
+use hal_remote_client::mounts::{self, InputEvent, MountSpec, Mounts, Policy, TakenTree};
+use hal_remote_client::{ExtOut, Extension};
+use hal_remote_proto::{self as proto, Event, ReplyResult, Request, Response};
+use serde::{Deserialize, Serialize};
+
+use super::{Global_, ServerState, ids};
+use crate::plugins::runtime::t;
+use crate::plugins::vector::Stored;
+use crate::plugins::view::PluginView;
+
+/// A paired computer's session, as this app keeps one.
+pub type Session = hal_remote_client::Session<Desktop>;
+
+/// What a remote reference has after `remote:<server>:`, for a panel.
+const PANEL: &str = "panel:";
+
+/// Why a view went when its computer was forgotten.
+const FORGOTTEN: &str = "That computer was forgotten.";
+
+/// The most rows held for one list beyond those on screen, each way.
+const ROW_MARGIN: u32 = 32;
+
+/// The most rows held for one list of a view, whatever's on screen: what
+/// the computer keeps sending again (and taking clicks in) for a view. A
+/// row let go is asked for again when it's drawn.
+pub const MAX_ROWS_HELD: usize = proto::MAX_ROWS_HELD;
+
+/// How many rows past those on screen (`shown`) a list may hold.
+pub fn row_slack(shown: usize) -> usize {
+    (2 * ROW_MARGIN as usize).min(MAX_ROWS_HELD.saturating_sub(shown))
+}
+
+// ---- The reference ---------------------------------------------------------------------
+
+/// What separates a remote reference from its context.
+const CONTEXT: &str = "#ctx=";
+
+/// A reference to something another computer shows: its server, the
+/// reference as that computer has it (`panel:<plugin>/<panel>`, `file:/…`),
+/// and where there it's shown. Written `remote:<server>:<reference>`, with
+/// `#ctx=<json>` after it when it has a context: a pane keeps only its
+/// reference, so the context goes with it into tabs and recents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RemoteRef {
+    pub server: String,
+    pub reference: String,
+    pub context: RemoteProps,
+}
+
+impl RemoteRef {
+    pub fn new(server: &str, reference: &str, context: RemoteProps) -> Self {
+        RemoteRef { server: server.to_owned(), reference: reference.to_owned(), context }
+    }
+
+    /// The plugin and panel, for a panel.
+    pub fn panel(&self) -> Option<(&str, &str)> {
+        self.reference.strip_prefix(PANEL)?.split_once('/')
+    }
+
+    /// As a pane keeps it.
+    pub fn qualified(&self) -> String {
+        let base = ids::qualify(&self.server, &self.reference);
+        if self.context == RemoteProps::default() {
+            base
+        } else {
+            format!("{base}{CONTEXT}{}", self.context.write())
+        }
+    }
+}
+
+/// The remote panel or resource `reference` names, if it names one: a
+/// reference of the other computer's, not a thread (an id without a colon)
+/// or a folder (a path). A malformed one is never local either: it's
+/// refused by [`ids::target`] wherever a local id is wanted.
+pub fn parse(reference: &str) -> Option<RemoteRef> {
+    let (base, context) = match reference.rsplit_once(CONTEXT) {
+        Some((base, json)) => (base, serde_json::from_str(json).ok()?),
+        None => (reference, RemoteProps::default()),
+    };
+    let remote = ids::remote(base)?;
+    let inner = remote.id;
+    let (kind, _) = inner.split_once(':')?;
+    let is_kind = !kind.is_empty() && kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    (is_kind && !inner.starts_with('/')).then(|| RemoteRef::new(remote.server, inner, context))
+}
+
+/// Where on the other computer a remote reference is shown (its own ids),
+/// and the panel's own props there, opaque here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteProps {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub props: String,
+}
+
+impl RemoteProps {
+    /// As JSON, with no `#` in it (written `\u0023`, which reads back the
+    /// same), so the context's start is the only `#ctx=` in a reference.
+    pub fn write(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default().replace('#', "\\u0023")
+    }
+}
+
+/// The rows a remote view's lists drew, frame by frame, so the computer
+/// hears which are on screen: every row drawn counts, from the cache or not.
+#[derive(Debug, Default)]
+pub struct RowsDrawn {
+    /// This frame's: by list, the first and last row drawn, and whether a
+    /// row wasn't here.
+    drawn: HashMap<String, (usize, usize, bool)>,
+    /// What the computer was last told, by list.
+    told: HashMap<String, (usize, usize)>,
+}
+
+impl RowsDrawn {
+    /// Row `row` of `list` was drawn (`missing`: it isn't here yet).
+    pub fn note(&mut self, list: &str, row: usize, missing: bool) {
+        let drawn = self.drawn.entry(list.to_owned()).or_insert((row, row, false));
+        *drawn = (drawn.0.min(row), drawn.1.max(row), drawn.2 || missing);
+    }
+
+    /// The lists whose rows on screen (first, last) the computer should
+    /// hear about: a range it wasn't told, or one with a row missing.
+    pub fn take(&mut self) -> Vec<(String, usize, usize)> {
+        let mut out = Vec::new();
+        for (list, (first, last, missing)) in std::mem::take(&mut self.drawn) {
+            if missing || self.told.get(&list) != Some(&(first, last)) {
+                self.told.insert(list.clone(), (first, last));
+                out.push((list, first, last));
+            }
+        }
+        out
+    }
+
+    /// A list no longer drawn: forget what it was told.
+    pub fn forget(&mut self, keep: impl Fn(&str) -> bool) {
+        self.told.retain(|list, _| keep(list));
+    }
+}
+
+/// The key a remote view's inputs, scrolls and scenes go by, in place of a
+/// plugin id: `remote:<server>:<mount>`, which no plugin id looks like, so
+/// a local and a remote copy of a panel never share an input.
+pub fn scope_key(server: &str, mount: u64) -> String {
+    ids::qualify(server, &format!("view/{mount}"))
+}
+
+/// The server and mount of a [`scope_key`].
+pub fn parse_scope(key: &str) -> Option<(&str, u64)> {
+    let remote = ids::remote(key)?;
+    let mount = remote.id.strip_prefix("view/")?.parse().ok()?;
+    Some((remote.server, mount))
+}
+
+// ---- The worker side -------------------------------------------------------------------
+
+/// What a desktop session keeps beyond the client's own: its mounted views
+/// ([module docs](self)).
+#[derive(Debug)]
+pub struct Desktop {
+    mounts: Mounts,
+    /// The computer catalog the welcome had, for the welcome to use.
+    welcome_catalog: Option<proto::Catalog>,
+    effects: Vec<Effect>,
+    /// Views whose keys changed, with all of them now.
+    keys: HashMap<u64, Vec<proto::KeyOffer>>,
+    /// `ListRows` asked and not answered, by their tags (from [`ROWS_TAG`]
+    /// up): the view, list and keys, asked for again after an error.
+    rows_asked: HashMap<u64, (u64, String, Vec<String>)>,
+    next_rows_tag: u64,
+}
+
+/// Where the tags of `ListRows` requests start: mounts are tagged by their
+/// handles, which never get this high.
+const ROWS_TAG: u64 = 1 << 63;
+
+impl Default for Desktop {
+    fn default() -> Self {
+        // Each link's store counts its connections apart from the last
+        // one's, so a view's generation never matches a later link's by
+        // chance.
+        static STORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let store = STORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Desktop {
+            mounts: Mounts::new(Policy::DESKTOP).starting_at(store << 32),
+            welcome_catalog: None,
+            effects: Vec::new(),
+            keys: HashMap::new(),
+            rows_asked: HashMap::new(),
+            next_rows_tag: ROWS_TAG,
+        }
+    }
+}
+
+/// What a remote view's effects ask of this app ([`Drained::effects`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    OpenThread {
+        thread: String,
+    },
+    OpenUrl {
+        url: String,
+    },
+    Open {
+        view: u64,
+        reference: String,
+        tab: bool,
+        props: String,
+    },
+    Scroll {
+        view: u64,
+        node: String,
+        child: Option<u32>,
+    },
+    Focus {
+        view: u64,
+        input: Option<String>,
+    },
+    Copy {
+        text: String,
+    },
+    CopyImage {
+        image: proto::ImageRef,
+    },
+    Toast {
+        plugin_name: String,
+        key: String,
+        level: proto::ToastLevel,
+        title: String,
+        body: Option<String>,
+    },
+    Refused {
+        plugin: String,
+        reason: String,
+    },
+    TerminalOutput {
+        view: u64,
+        process: String,
+    },
+}
+
+impl Extension for Desktop {
+    fn computer_catalog(&mut self, catalog: Option<proto::Catalog>) {
+        self.welcome_catalog = catalog;
+    }
+
+    fn welcome(&mut self, _host_version: &str, _catalog: Option<proto::Catalog>, out: &mut ExtOut) {
+        // A desktop mounts from the computer catalog, never the phone's.
+        let (mounts, _) = self.mounts.welcome(self.welcome_catalog.take());
+        self.keys.clear();
+        self.rows_asked.clear();
+        for request in mounts {
+            let Request::MountView { view, .. } = &request else { continue };
+            let view = *view;
+            out.send(request, Some(view));
+        }
+        out.changed();
+    }
+
+    fn event(&mut self, event: Event, out: &mut ExtOut) {
+        let changed = match event {
+            Event::View { view, rev, plugin, nodes } => {
+                let (changed, requests) = self.mounts.tree(view, rev, plugin, nodes);
+                for request in requests {
+                    out.send(request, None);
+                }
+                changed
+            }
+            Event::ListRows { view, list, rows } => self.mounts.rows(view, list, rows),
+            Event::ViewCommands { view, commands } => self.mounts.set_commands(view, commands),
+            Event::ViewKeys { view, keys } => {
+                if self.mounts.spec(view).is_none() {
+                    return;
+                }
+                self.keys.insert(view, keys);
+                true
+            }
+            Event::Scene { plugin, name, version, scene } => {
+                self.mounts.scene(plugin, name, version, scene)
+            }
+            Event::ViewGone { view, reason, not_offered } => {
+                self.mounts.view_gone(view, reason, not_offered)
+            }
+            Event::ComputerCatalog(catalog) => {
+                if !self.mounts.set_catalog(catalog) {
+                    return;
+                }
+                for (view, request) in self.mounts.remount_offered() {
+                    out.send(request, Some(view));
+                }
+                true
+            }
+            Event::OpenThread { thread, view } => {
+                self.is_mounted(view) && self.effect(Effect::OpenThread { thread })
+            }
+            Event::OpenUrl { url, view, .. } => {
+                self.is_mounted(view) && self.effect(Effect::OpenUrl { url })
+            }
+            Event::Open { view, reference, tab, props } => {
+                self.mounts.spec(view).is_some()
+                    && self.effect(Effect::Open { view, reference, tab, props })
+            }
+            Event::ViewScroll { view, node, child } => {
+                self.mounts.spec(view).is_some()
+                    && self.effect(Effect::Scroll { view, node, child })
+            }
+            Event::ViewFocus { view, input } => {
+                self.mounts.spec(view).is_some() && self.effect(Effect::Focus { view, input })
+            }
+            Event::CopyText { text, view } => {
+                self.is_mounted(view) && self.effect(Effect::Copy { text })
+            }
+            Event::CopyImage { view, image } => {
+                self.mounts.spec(view).is_some() && self.effect(Effect::CopyImage { image })
+            }
+            Event::Toast { view, plugin_name, key, level, title, body, .. } => {
+                self.is_mounted(view)
+                    && self.effect(Effect::Toast { plugin_name, key, level, title, body })
+            }
+            Event::CapabilityRefused { view, plugin, reason, .. } => {
+                self.is_mounted(view) && self.effect(Effect::Refused { plugin, reason })
+            }
+            Event::TerminalOutput { view, process } => {
+                self.mounts.spec(view).is_some()
+                    && self.effect(Effect::TerminalOutput { view, process })
+            }
+            // The session's own, or the phone's.
+            _ => false,
+        };
+        if changed {
+            out.changed();
+        }
+    }
+
+    /// Mounts are tagged by their view (an error ends it), `ListRows` from
+    /// [`ROWS_TAG`] up (an error lets its keys be asked for again).
+    fn reply(&mut self, view: u64, result: ReplyResult, out: &mut ExtOut) {
+        if view >= ROWS_TAG {
+            if let Some((view, list, keys)) = self.rows_asked.remove(&view)
+                && matches!(result, ReplyResult::Error(_))
+            {
+                self.mounts.rows_failed(view, &list, &keys);
+            }
+            return;
+        }
+        if let ReplyResult::Error(reason) = result
+            && self.mounts.view_gone(view, reason, false)
+        {
+            out.changed();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.mounts.forget(FORGOTTEN);
+        self.keys.clear();
+        self.effects.clear();
+        self.rows_asked.clear();
+    }
+}
+
+impl Desktop {
+    /// Whether an effect from `view` (none: the host doesn't say) may land:
+    /// one from a view unmounted since is dropped.
+    fn is_mounted(&self, view: Option<u64>) -> bool {
+        view.is_none_or(|view| self.mounts.spec(view).is_some())
+    }
+
+    fn effect(&mut self, effect: Effect) -> bool {
+        // Bounded: a burst the app hasn't taken yet doesn't pile up.
+        if self.effects.len() < 64 {
+            self.effects.push(effect);
+        }
+        true
+    }
+
+    /// What changed, its trees and scenes converted for this app's
+    /// renderer, done here, off the main thread. `server`: the computer's
+    /// id, which its pictures' handles name.
+    pub fn take(&mut self, server: &str, desktop_views: bool) -> Drained {
+        let access = if desktop_views { Access::Granted } else { Access::Older };
+        // Most drains are a thread's transcript: nothing of the views.
+        if !self.mounts.is_dirty() && self.keys.is_empty() && self.effects.is_empty() {
+            return Drained { access, ..Drained::default() };
+        }
+        let taken = self.mounts.take();
+        let trees = taken.trees.into_iter().map(|tree| converted(server, tree)).collect();
+        let rows = (taken.rows.into_iter())
+            .map(|r| Rows {
+                view: r.view,
+                list: r.list,
+                rows: (r.rows.into_iter())
+                    .map(|(key, nodes)| (key, super::panel_nodes::tree(server, &nodes).into()))
+                    .collect(),
+            })
+            .collect();
+        let scenes = (taken.scenes.into_iter())
+            .map(|s| Scene {
+                plugin: s.plugin,
+                name: s.name,
+                stored: Arc::new(Stored {
+                    version: crate::plugins::vector::next_version(),
+                    scene: super::panel_nodes::scene(&s.scene),
+                }),
+            })
+            .collect();
+        Drained {
+            access,
+            trees,
+            rows,
+            commands: taken.commands,
+            keys: self.keys.drain().collect(),
+            gone: taken.gone,
+            scenes,
+            catalog: taken.catalog,
+            effects: std::mem::take(&mut self.effects),
+            released: taken.released,
+        }
+    }
+
+    /// Mount `spec` as `view` (the app's handle). The request goes when
+    /// connected; else the next welcome mounts it.
+    pub fn mount(s: &mut Session, view: u64, spec: MountSpec) {
+        if let Some(request) = s.ext_mut().mounts.mount_as(view, spec) {
+            s.send_tagged(request, Some(view));
+        }
+    }
+
+    pub fn unmount(s: &mut Session, view: u64) {
+        s.ext_mut().keys.remove(&view);
+        if let Some(request) = s.ext_mut().mounts.unmount(view) {
+            s.send_tagged(request, None);
+        }
+    }
+
+    pub fn resize(s: &mut Session, view: u64, width: f32, height: f32) {
+        if let Some(request) = s.ext_mut().mounts.resize(view, width, height) {
+            s.send_tagged(request, None);
+        }
+    }
+
+    /// A call drawn from the tree of connection `generation`: refused when
+    /// that's not this connection's, or there is none.
+    fn current(s: &Session, view: u64, generation: u64) -> bool {
+        s.ready() && s.ext().mounts.current(view, generation)
+    }
+
+    pub fn action(s: &mut Session, view: u64, generation: u64, action: String) {
+        if Self::current(s, view, generation)
+            && let Some(request) = s.ext().mounts.action(view, action)
+        {
+            s.send_tagged(request, None);
+        }
+    }
+
+    pub fn input(
+        s: &mut Session,
+        view: u64,
+        generation: u64,
+        input: String,
+        text: String,
+        cursor: u32,
+        event: InputEvent,
+    ) {
+        if !Self::current(s, view, generation) {
+            return;
+        }
+        if let Some(request) = s.ext_mut().mounts.input(view, input, text, cursor, event) {
+            s.send_tagged(request, None);
+        }
+    }
+
+    /// Rows `start..start + count` of a list are on screen: ask for the
+    /// ones not held, and let go of those far from them.
+    pub fn rows_shown(s: &mut Session, view: u64, list: &str, keys: &[String], start: u32) {
+        if !s.ready() {
+            return;
+        }
+        let count = u32::try_from(keys.len()).unwrap_or(u32::MAX);
+        let mounts = &mut s.ext_mut().mounts;
+        let keep: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        // Past what's on screen and a margin, held rows go.
+        mounts.release_rows(view, list, &keep, row_slack(keep.len()));
+        for request in mounts.list_rows(view, list, start, count) {
+            let Request::ListRows { keys, .. } = &request else { continue };
+            let desktop = s.ext_mut();
+            let tag = desktop.next_rows_tag;
+            desktop.next_rows_tag = desktop.next_rows_tag.wrapping_add(1).max(ROWS_TAG);
+            desktop.rows_asked.insert(tag, (view, list.to_owned(), keys.clone()));
+            s.send_tagged(request, Some(tag));
+        }
+    }
+
+    pub fn command(s: &mut Session, view: u64, generation: u64, command: String) {
+        if Self::current(s, view, generation)
+            && let Some(request) = s.ext().mounts.run_command(view, command)
+        {
+            s.send_tagged(request, None);
+        }
+    }
+
+    pub fn key(s: &mut Session, view: u64, generation: u64, key: String) {
+        if Self::current(s, view, generation) && s.granted(proto::Feature::DesktopViews) {
+            s.send_tagged(Request::ViewKey { view, key }, None);
+        }
+    }
+}
+
+fn converted(server: &str, tree: TakenTree) -> Tree {
+    Tree {
+        view: tree.view,
+        generation: tree.generation,
+        plugin: tree.plugin,
+        nodes: super::panel_nodes::tree(server, &tree.nodes),
+        inputs: tree.inputs,
+    }
+}
+
+/// A view's new tree, as this app draws it.
+#[derive(Debug)]
+pub struct Tree {
+    pub view: u64,
+    pub generation: u64,
+    pub plugin: String,
+    pub nodes: Vec<t::Node>,
+    /// Its inputs' text as the store merged it.
+    pub inputs: HashMap<String, String>,
+}
+
+#[derive(Debug)]
+pub struct Rows {
+    pub view: u64,
+    pub list: String,
+    pub rows: Vec<(String, Arc<[t::Node]>)>,
+}
+
+#[derive(Debug)]
+pub struct Scene {
+    pub plugin: String,
+    pub name: String,
+    pub stored: Arc<Stored>,
+}
+
+/// Whether a computer can share its panels with this one (it was granted
+/// them on this connection), or is older.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Access {
+    Granted,
+    /// It's older: it has no panels to offer another computer.
+    #[default]
+    Older,
+}
+
+/// What a computer's views did since the app last took it.
+#[derive(Debug, Default)]
+pub struct Drained {
+    /// Whether the computer shares its panels (on this connection).
+    pub access: Access,
+    pub trees: Vec<Tree>,
+    pub rows: Vec<Rows>,
+    pub commands: Vec<(u64, Vec<proto::ViewCommand>)>,
+    pub keys: Vec<(u64, Vec<proto::KeyOffer>)>,
+    pub gone: Vec<mounts::Gone>,
+    pub scenes: Vec<Scene>,
+    pub catalog: Option<Arc<proto::Catalog>>,
+    pub effects: Vec<Effect>,
+    /// Rows the store let go, by view and list: held here no longer either.
+    pub released: Vec<(u64, String, Vec<String>)>,
+}
+
+impl Drained {
+    fn is_empty(&self) -> bool {
+        self.trees.is_empty()
+            && self.rows.is_empty()
+            && self.commands.is_empty()
+            && self.keys.is_empty()
+            && self.gone.is_empty()
+            && self.scenes.is_empty()
+            && self.catalog.is_none()
+            && self.effects.is_empty()
+            && self.released.is_empty()
+    }
+}
+
+// ---- The main side ---------------------------------------------------------------------
+
+/// A mounted view as the app has it.
+struct Held {
+    server: String,
+    owner: WeakEntity<PluginView>,
+    /// What it was mounted with: B's context, for what it opens.
+    context: RemoteProps,
+    /// Its mount, as the computer's session takes it: given again to each
+    /// new link (a link made after it, or replacing the one it went to).
+    spec: MountSpec,
+    plugin: String,
+    generation: u64,
+    /// Goes up with each tree.
+    version: u64,
+    /// Its latest tree, until its view takes it ([`shown`]).
+    nodes: Option<Vec<t::Node>>,
+    rows: HashMap<String, HashMap<String, Arc<[t::Node]>>>,
+    commands: Vec<proto::ViewCommand>,
+    keys: Vec<proto::KeyOffer>,
+    /// It went, and why; `waiting`: until the computer offers it again.
+    gone: Option<(String, bool)>,
+    terminals: HashMap<String, Text>,
+    files: HashMap<u32, Text>,
+}
+
+/// A terminal's screen or a file's lines, as last fetched.
+#[derive(Clone, Debug, Default)]
+pub struct Text {
+    pub lines: Arc<[SharedString]>,
+    /// For a file: the lines it has (so far).
+    pub total: u64,
+    /// Why it couldn't be had, as the computer said.
+    pub error: Option<SharedString>,
+    /// Asked for and not here yet, or out of date and to ask again.
+    asking: bool,
+    stale: bool,
+}
+
+/// Every computer's mounted views, by the app's handle (unique app-wide).
+#[derive(Default)]
+pub struct Panels {
+    held: HashMap<u64, Held>,
+    next: u64,
+    /// Scenes by (server, plugin, name): a remote view's scene is never this
+    /// app's, nor another computer's.
+    scenes: HashMap<(String, String, String), Arc<Stored>>,
+    /// Each computer's catalog, and whether it shares its panels.
+    catalogs: HashMap<String, Arc<proto::Catalog>>,
+    access: HashMap<String, Access>,
+}
+
+impl gpui::Global for Panels {}
+
+fn panels(cx: &mut App) -> &mut Panels {
+    cx.default_global::<Panels>()
+}
+
+/// Run `then` on computer `server`'s session; nothing if it has no link.
+fn on_session(server: &str, then: impl FnOnce(&mut Session) + Send + 'static, cx: &App) {
+    if let Some(global) = cx.try_global::<Global_>() {
+        global.model.run_on(server, Box::new(then));
+    }
+}
+
+/// What a remote view is now, for drawing.
+pub struct Shown {
+    pub generation: u64,
+    pub version: u64,
+    pub plugin: String,
+    /// Its tree, when there's one newer than the version drawn: handed over,
+    /// not copied.
+    pub nodes: Option<Vec<t::Node>>,
+    /// It went (or waits), and why.
+    pub gone: Option<String>,
+}
+
+/// Mount the remote reference `remote` for `owner` at its size; returns
+/// the handle. `parent`: the mount and slot id of the view of the same
+/// computer whose slot shows it (it mounts with that view, and takes its
+/// context there).
+pub fn mount(
+    remote: &RemoteRef,
+    parent: Option<(u64, String)>,
+    size: (f32, f32),
+    owner: WeakEntity<PluginView>,
+    cx: &mut App,
+) -> u64 {
+    let context = remote.context.clone();
+    let panels = panels(cx);
+    panels.next += 1;
+    let view = panels.next;
+    panels.held.insert(
+        view,
+        Held {
+            server: remote.server.clone(),
+            owner,
+            context: context.clone(),
+            spec: MountSpec::default(),
+            plugin: remote.panel().map(|(p, _)| p.to_owned()).unwrap_or_default(),
+            generation: 0,
+            version: 0,
+            nodes: None,
+            rows: HashMap::new(),
+            commands: Vec::new(),
+            keys: Vec::new(),
+            gone: None,
+            terminals: HashMap::new(),
+            files: HashMap::new(),
+        },
+    );
+    let spec = MountSpec {
+        show: remote.reference.clone(),
+        props: context.props,
+        width: size.0,
+        height: size.1,
+        project: context.project,
+        thread: context.thread,
+        slot: parent.map(|(parent, id)| proto::SlotOf { parent, id }),
+    };
+    if let Some(held) = panels.held.get_mut(&view) {
+        held.spec = spec.clone();
+    }
+    on_session(&remote.server, move |s| Desktop::mount(s, view, spec), cx);
+    view
+}
+
+/// Computer `server` has a new link (loaded at launch, paired again): its
+/// session has none of the views, so each goes to it again, in the order
+/// they were mounted (a slot's parent before it).
+pub fn relinked(server: &str, cx: &mut App) {
+    let mut views: Vec<(u64, MountSpec)> = (cx.try_global::<Panels>().into_iter())
+        .flat_map(|p| p.held.iter())
+        .filter(|(_, h)| h.server == server)
+        .map(|(id, h)| (*id, h.spec.clone()))
+        .collect();
+    views.sort_by_key(|(id, _)| *id);
+    on_session(
+        server,
+        move |s| {
+            // A pairing that became the paired link had its catalog taken
+            // while its drains were dropped: have it again.
+            s.ext_mut().mounts.report_catalog();
+            s.wake();
+            for (view, spec) in views {
+                Desktop::mount(s, view, spec);
+            }
+        },
+        cx,
+    );
+}
+
+pub fn unmount(view: u64, cx: &mut App) {
+    let Some(held) = cx.try_global::<Panels>().and_then(|p| p.held.get(&view)) else { return };
+    let server = held.server.clone();
+    panels(cx).held.remove(&view);
+    on_session(&server, move |s| Desktop::unmount(s, view), cx);
+}
+
+fn server_of(view: u64, cx: &App) -> Option<String> {
+    cx.try_global::<Panels>()?.held.get(&view).map(|h| h.server.clone())
+}
+
+pub fn resize(view: u64, size: (f32, f32), cx: &App) {
+    if let Some(server) = server_of(view, cx) {
+        on_session(&server, move |s| Desktop::resize(s, view, size.0, size.1), cx);
+    }
+}
+
+/// An action of the tree of `generation`, if the view may act now.
+pub fn action(view: u64, generation: u64, action: String, cx: &App) {
+    if let Some(server) = server_of(view, cx).filter(|s| usable(s, cx)) {
+        on_session(&server, move |s| Desktop::action(s, view, generation, action), cx);
+    }
+}
+
+pub fn command(view: u64, generation: u64, command: String, cx: &App) {
+    if let Some(server) = server_of(view, cx).filter(|s| usable(s, cx)) {
+        on_session(&server, move |s| Desktop::command(s, view, generation, command), cx);
+    }
+}
+
+pub fn key(view: u64, generation: u64, key: String, cx: &App) {
+    if let Some(server) = server_of(view, cx).filter(|s| usable(s, cx)) {
+        on_session(&server, move |s| Desktop::key(s, view, generation, key), cx);
+    }
+}
+
+/// A remote view's input (by [`scope_key`]) did `event`.
+pub fn input(key: &str, event: t::UiEvent, cx: &mut App) {
+    let Some((server, view)) = parse_scope(key) else { return };
+    let Some(held) = cx.try_global::<Panels>().and_then(|p| p.held.get(&view)) else { return };
+    if held.server != server || !usable(server, cx) {
+        return;
+    }
+    let generation = held.generation;
+    let (input, text, cursor, event) = match event {
+        t::UiEvent::InputChanged(s) => (s.id, s.text, s.cursor, InputEvent::Changed),
+        t::UiEvent::InputSubmit(s) => (s.id, s.text, s.cursor, InputEvent::Submit),
+        t::UiEvent::InputFocus((id, true)) => (id, String::new(), 0, InputEvent::Focus),
+        t::UiEvent::InputFocus((id, false)) => (id, String::new(), 0, InputEvent::Blur),
+        // Intercepted keys, pastes and attachments don't cross.
+        _ => return,
+    };
+    let server = server.to_owned();
+    on_session(
+        &server,
+        move |s| Desktop::input(s, view, generation, input, text, cursor, event),
+        cx,
+    );
+}
+
+/// Rows `keys` of list `list` (from `start`) are on screen. The rows held
+/// here are let go as the store lets them go ([`Drained::released`]).
+pub fn rows_shown(view: u64, list: String, keys: Vec<String>, start: u32, cx: &mut App) {
+    let Some(server) = server_of(view, cx).filter(|s| usable(s, cx)) else { return };
+    on_session(&server, move |s| Desktop::rows_shown(s, view, &list, &keys, start), cx);
+}
+
+/// What `view` shows now, its tree handed over if it's newer than
+/// `drawn` (the version its view drew).
+pub fn shown(view: u64, drawn: u64, cx: &mut App) -> Option<Shown> {
+    if !cx.has_global::<Panels>() {
+        return None;
+    }
+    let held = cx.global_mut::<Panels>().held.get_mut(&view)?;
+    let nodes = if held.version == drawn { None } else { held.nodes.take() };
+    Some(Shown {
+        generation: held.generation,
+        version: held.version,
+        plugin: held.plugin.clone(),
+        nodes,
+        gone: held.gone.as_ref().map(|(why, _)| why.clone()),
+    })
+}
+
+/// Row `key` of `view`'s list `list`, if it's here.
+pub fn row(view: u64, list: &str, key: &str, cx: &App) -> Option<Arc<[t::Node]>> {
+    cx.try_global::<Panels>()?.held.get(&view)?.rows.get(list)?.get(key).cloned()
+}
+
+/// A key pressed while the remote view with scope key `scope`
+/// ([`scope_key`]) has the keyboard itself: one of its keys or commands (by
+/// [`bound`]) goes to its computer, and the key is taken. Offline or gone,
+/// it takes nothing.
+pub fn intercept_key(scope: &str, pressed: &str, cx: &App) -> bool {
+    let Some((server, view)) = parse_scope(scope) else { return false };
+    let Some(held) = cx.try_global::<Panels>().and_then(|p| p.held.get(&view)) else {
+        return false;
+    };
+    if held.server != server || held.gone.is_some() || !usable(server, cx) {
+        return false;
+    }
+    let generation = held.generation;
+    match bound(view, &held.plugin, pressed, cx) {
+        Some(Bound::Key(name)) => key(view, generation, name, cx),
+        Some(Bound::Command(name)) => command(view, generation, name, cx),
+        None => return false,
+    }
+    true
+}
+
+/// What a key pressed in a remote view stands for ([`bound`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Bound {
+    /// One of the view's keys ([`proto::Event::ViewKeys`]), by its name.
+    Key(String),
+    /// One of its commands ([`proto::Event::ViewCommands`]).
+    Command(String),
+}
+
+/// What `pressed` (a keystroke, as GPUI writes it) does in view `view` of
+/// `plugin` on its computer, by this Mac's keymap: the key or command whose
+/// `<plugin>/<name>` the keybindings bind to it, else whose computer's
+/// default keys have it.
+pub fn bound(view: u64, plugin: &str, pressed: &str, cx: &App) -> Option<Bound> {
+    let held = cx.try_global::<Panels>()?.held.get(&view)?;
+    let config = cx.try_global::<crate::plugins::config::UiConfig>();
+    let chords = |name: &str, defaults: &[String]| match config {
+        Some(config) => {
+            crate::plugins::keys::effective(&format!("{plugin}/{name}"), defaults, config)
+        }
+        None => defaults.to_vec(),
+    };
+    let key = (held.keys.iter())
+        .find(|k| chords(&k.name, &k.defaults).iter().any(|c| c == pressed))
+        .map(|k| Bound::Key(k.name.clone()));
+    key.or_else(|| {
+        (held.commands.iter())
+            .find(|c| chords(&c.name, &c.keys).iter().any(|k| k == pressed))
+            .map(|c| Bound::Command(c.name.clone()))
+    })
+}
+
+/// Scene `name` of `plugin` on `server`.
+pub fn scene(server: &str, plugin: &str, name: &str, cx: &App) -> Option<Arc<Stored>> {
+    let key = (server.to_owned(), plugin.to_owned(), name.to_owned());
+    cx.try_global::<Panels>()?.scenes.get(&key).cloned()
+}
+
+/// Whether views of `server` may act: it's connected.
+pub fn usable(server: &str, cx: &App) -> bool {
+    super::mirror(cx)
+        .and_then(|m| m.server(server))
+        .is_some_and(|s| s.info.state == ServerState::Connected)
+}
+
+/// What a remote view of `server` with nothing to draw says, centred:
+/// a heading naming the computer and a line on what to do. None while it
+/// may show its panels (it's waiting for its first tree).
+pub fn unavailable_state(server: &str, cx: &App) -> Option<(String, String)> {
+    let state = super::mirror(cx).and_then(|m| m.server(server)).map(|s| s.info.state);
+    let name = super::actions::server_name(server, cx);
+    let access = cx.try_global::<Panels>().and_then(|p| p.access.get(server).copied());
+    Some(match state {
+        None | Some(ServerState::Unpaired) => (
+            format!("{name} isn't paired with this Mac"),
+            "Pair it again in Settings → Computers to see its panels.".to_owned(),
+        ),
+        Some(ServerState::Offline) => {
+            (format!("{name} is offline"), "Its panels show here again once it's back.".to_owned())
+        }
+        Some(ServerState::Connecting) => {
+            (format!("Connecting to {name}…"), "Its panels show here once it's connected.".into())
+        }
+        Some(ServerState::Connected) => match access.unwrap_or_default() {
+            Access::Granted => return None,
+            Access::Older => (
+                format!("{name} can't share its panels"),
+                "It runs an older Halicarnassus: update it to see its panels here.".to_owned(),
+            ),
+        },
+    })
+}
+
+/// The name of computer `server`, as this Mac calls it.
+pub fn server_name(server: &str, cx: &App) -> String {
+    super::actions::server_name(server, cx)
+}
+
+/// Why `server`'s panels can't show here now, if they can't: what a remote
+/// view, the drawer and the picker say instead.
+pub fn unavailable(server: &str, cx: &App) -> Option<String> {
+    let state = super::mirror(cx).and_then(|m| m.server(server)).map(|s| s.info.state);
+    let name = super::actions::server_name(server, cx);
+    match state {
+        None | Some(ServerState::Unpaired) => Some(format!("{name} isn't paired with this Mac.")),
+        Some(ServerState::Offline) => Some(format!("{name} is offline.")),
+        Some(ServerState::Connecting) => Some(format!("Connecting to {name}…")),
+        Some(ServerState::Connected) => {
+            let access = cx.try_global::<Panels>().and_then(|p| p.access.get(server).copied());
+            match access.unwrap_or_default() {
+                Access::Granted => None,
+                Access::Older => Some(older(server, cx)),
+            }
+        }
+    }
+}
+
+/// Why `server` doesn't share its panels with this Mac at all, if it
+/// doesn't: it isn't paired, or (last it said) it's older. Offline or
+/// connecting isn't: its views wait, greyed.
+fn refused(server: &str, cx: &App) -> Option<String> {
+    let state = super::mirror(cx).and_then(|m| m.server(server)).map(|s| s.info.state);
+    if matches!(state, None | Some(ServerState::Unpaired)) {
+        return unavailable(server, cx);
+    }
+    let access = cx.try_global::<Panels>().and_then(|p| p.access.get(server).copied());
+    match access {
+        // Never heard from yet: offline or connecting says so.
+        None => unavailable(server, cx),
+        Some(Access::Granted) => None,
+        Some(Access::Older) => Some(older(server, cx)),
+    }
+}
+
+/// What a computer too old to share its panels says.
+fn older(server: &str, cx: &App) -> String {
+    let name = super::actions::server_name(server, cx);
+    format!("{name} runs an older Halicarnassus, which can't show its panels on another computer.")
+}
+
+/// `host.computer-panels`: what computer `place`'s window offers there (see
+/// the WIT), as references to mount. While it's offline, the catalog it
+/// last sent: its views stay, greyed, rather than this Mac's taking their
+/// place.
+pub fn computer_panels(place: &str, point: &str, cx: &App) -> Result<Vec<t::ExtensionRef>, String> {
+    let remote =
+        ids::remote(place).ok_or("That's on this Mac: it has no other computer's panels.")?;
+    let server = remote.server;
+    if let Some(why) = refused(server, cx) {
+        return Err(why);
+    }
+    let catalog = catalog(server, cx).ok_or_else(|| "That computer has no panels.".to_owned())?;
+    // A thread's id, or a project's (a path): the context its panels get,
+    // in that computer's own ids.
+    let (thread, project) = if remote.id.starts_with('/') {
+        (None, Some(remote.id.to_owned()))
+    } else {
+        let project = super::mirror(cx).and_then(|m| m.summary(remote)).map(|s| s.project.clone());
+        (Some(remote.id.to_owned()), project)
+    };
+    // A thread's extensions (its drawer's sections and their summaries) are
+    // mounted with `{"thread": "<id>"}` as the point's own are, in that
+    // computer's id; its panes take none.
+    let props = match (&thread, point.is_empty()) {
+        (Some(thread), false) => serde_json::json!({ "thread": thread }).to_string(),
+        _ => String::new(),
+    };
+    let context = RemoteProps { project: project.clone(), thread, props };
+    let offers: Vec<&proto::PanelOffer> = if point.is_empty() {
+        catalog.picker_panels().collect()
+    } else {
+        catalog.extensions_at(point)
+    };
+    let reference = |plugin: &str, panel: &str| {
+        RemoteRef::new(server, &format!("{PANEL}{plugin}/{panel}"), context.clone()).qualified()
+    };
+    Ok(offers
+        .into_iter()
+        .filter(|o| {
+            catalog.offers_desktop(&format!("{PANEL}{}/{}", o.plugin, o.panel), project.as_deref())
+        })
+        .map(|o| t::ExtensionRef {
+            plugin: o.plugin.clone(),
+            plugin_name: o.title.clone(),
+            panel: reference(&o.plugin, &o.panel),
+            title: o.title.clone(),
+            icon: o.icon.clone().unwrap_or_else(|| "layout".to_owned()),
+            summary: o.summary.as_deref().map(|s| reference(&o.plugin, s)).unwrap_or_default(),
+            order: o.order.unwrap_or_default(),
+        })
+        .collect())
+}
+
+/// The computer catalog of `server`, when it shares its panels.
+pub fn catalog(server: &str, cx: &App) -> Option<Arc<proto::Catalog>> {
+    let panels = cx.try_global::<Panels>()?;
+    (panels.access.get(server) == Some(&Access::Granted))
+        .then(|| panels.catalogs.get(server).cloned())?
+}
+
+/// The screen of terminal `process` of `view`, fetched again when it's out
+/// of date, unless `ask` is false (the view is offline or gone: it keeps
+/// what it has).
+pub fn terminal(view: u64, process: &str, ask: bool, cx: &mut App) -> Option<Text> {
+    let held = panels(cx).held.get_mut(&view)?;
+    let text = (held.terminals.entry(process.to_owned()))
+        .or_insert_with(|| Text { stale: true, ..Text::default() });
+    let ask = ask && text.stale && !text.asking;
+    if ask {
+        text.asking = true;
+        text.stale = false;
+    }
+    let shown = text.clone();
+    let (server, generation) = (held.server.clone(), held.generation);
+    if ask {
+        let process = process.to_owned();
+        let request = Request::TerminalScreen { view, process: process.clone() };
+        fetch(&server, request, cx, move |panels, reply| {
+            let Some(text) = panels
+                .held
+                .get_mut(&view)
+                .filter(|h| h.generation == generation)
+                .and_then(|h| h.terminals.get_mut(&process))
+            else {
+                return false;
+            };
+            settle(text, reply, |text, response| match response {
+                Response::TerminalScreen { lines, .. } => {
+                    *text = Text { lines: shared(lines), ..Text::default() };
+                    true
+                }
+                _ => false,
+            })
+        });
+    }
+    Some(shown)
+}
+
+/// The first lines of file `file` of `view` (as many as one request takes),
+/// fetched once (again if that was lost), unless `ask` is false.
+pub fn file(view: u64, file: u32, ask: bool, cx: &mut App) -> Option<Text> {
+    let held = panels(cx).held.get_mut(&view)?;
+    let text = held.files.entry(file).or_insert_with(|| Text { stale: true, ..Text::default() });
+    let ask = ask && text.stale && !text.asking;
+    if ask {
+        text.asking = true;
+        text.stale = false;
+    }
+    let shown = text.clone();
+    let (server, generation) = (held.server.clone(), held.generation);
+    if ask {
+        let request = Request::FileLines { view, file, start: 0, count: proto::MAX_FILE_LINES };
+        fetch(&server, request, cx, move |panels, reply| {
+            let Some(text) = panels
+                .held
+                .get_mut(&view)
+                .filter(|h| h.generation == generation)
+                .and_then(|h| h.files.get_mut(&file))
+            else {
+                return false;
+            };
+            settle(text, reply, |text, response| match response {
+                Response::FileLines { lines, total, .. } => {
+                    *text = Text { lines: shared(lines), total, ..Text::default() };
+                    true
+                }
+                _ => false,
+            })
+        });
+    }
+    Some(shown)
+}
+
+/// What a terminal or file request came back with ([`fetch`]).
+#[expect(clippy::large_enum_variant, reason = "one per reply, moved once into `settle`")]
+enum Fetched {
+    Reply(Result<Response, hal_remote_client::Error>),
+    /// The computer has no link to ask on (it's loading, or being
+    /// replaced): the request never went.
+    NoLink,
+}
+
+/// Take `reply` into `text`: `take` keeps a response (false: not the one
+/// asked for). Lost with the connection, or never sent, `text` keeps its
+/// lines and is asked for again once its view may ask: nothing to redraw,
+/// so a view with no link doesn't ask again at frame rate. Whether to redraw.
+fn settle(text: &mut Text, reply: Fetched, take: impl FnOnce(&mut Text, Response) -> bool) -> bool {
+    text.asking = false;
+    match reply {
+        Fetched::Reply(Ok(response)) => {
+            if take(text, response) {
+                return true;
+            }
+            text.error = Some(SharedString::new_static("The other computer sent something else."));
+            true
+        }
+        Fetched::Reply(Err(hal_remote_client::Error::Disconnected)) | Fetched::NoLink => {
+            text.stale = true;
+            false
+        }
+        Fetched::Reply(Err(err)) => {
+            text.error = Some(format!("The other computer couldn't send it: {err}").into());
+            true
+        }
+    }
+}
+
+fn shared(lines: Vec<String>) -> Arc<[SharedString]> {
+    lines.into_iter().map(SharedString::from).collect()
+}
+
+/// Ask `server` `request`; `then` takes the reply on the main thread and
+/// says whether to redraw the view.
+fn fetch(
+    server: &str,
+    request: Request,
+    cx: &mut App,
+    then: impl FnOnce(&mut Panels, Fetched) -> bool + 'static,
+) {
+    let view = match &request {
+        Request::TerminalScreen { view, .. } | Request::FileLines { view, .. } => *view,
+        _ => return,
+    };
+    let (tx, rx) = futures::channel::oneshot::channel();
+    on_session(server, move |s| s.request(request, tx, None), cx);
+    cx.spawn(async move |cx| {
+        // Cancelled: the closure was dropped with no link to run on.
+        let reply = rx.await.map_or(Fetched::NoLink, Fetched::Reply);
+        cx.update(|cx| {
+            if then(panels(cx), reply) {
+                notify_view(view, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+fn notify_view(view: u64, cx: &mut App) {
+    let owner = cx.try_global::<Panels>().and_then(|p| p.held.get(&view)).map(|h| h.owner.clone());
+    if let Some(owner) = owner.and_then(|o| o.upgrade()) {
+        owner.update(cx, |_, cx| cx.notify());
+    }
+}
+
+/// Redraw every view of `server` (it came or went, or a picture came).
+pub fn notify_server(server: &str, cx: &mut App) {
+    let owners: Vec<Entity<PluginView>> = cx
+        .try_global::<Panels>()
+        .map(|p| {
+            p.held
+                .values()
+                .filter(|h| h.server == server)
+                .filter_map(|h| h.owner.upgrade())
+                .collect()
+        })
+        .unwrap_or_default();
+    for owner in owners {
+        owner.update(cx, |_, cx| cx.notify());
+    }
+}
+
+/// A picture a view of `server` shows came.
+pub fn picture_came(server: &str, cx: &mut App) {
+    notify_server(server, cx);
+}
+
+/// Computer `server` was forgotten: its views go with every tree, row and
+/// scene held for it (its tabs close when the layout hears it's gone).
+pub fn forget(server: &str, cx: &mut App) {
+    if !cx.has_global::<Panels>() {
+        return;
+    }
+    let panels = cx.global_mut::<Panels>();
+    panels.scenes.retain(|(s, _, _), _| s != server);
+    panels.catalogs.remove(server);
+    panels.access.remove(server);
+    for held in panels.held.values_mut().filter(|h| h.server == server) {
+        held.nodes = None;
+        held.rows.clear();
+        held.commands.clear();
+        held.keys.clear();
+        held.terminals.clear();
+        held.files.clear();
+        held.gone = Some((FORGOTTEN.to_owned(), false));
+        held.version += 1;
+    }
+    notify_server(server, cx);
+}
+
+/// What `server`'s views did came: keep it, redraw the views it changed,
+/// and carry out their effects.
+pub fn apply(server: &str, drained: Drained, cx: &mut App) {
+    let before = cx.try_global::<Panels>().and_then(|p| p.access.get(server).copied());
+    let panels = panels(cx);
+    panels.access.insert(server.to_owned(), drained.access);
+    let access_changed = before != Some(drained.access);
+    if drained.is_empty() && !access_changed {
+        return;
+    }
+    let mut touched: HashSet<u64> = HashSet::new();
+    let mine = |held: &Held| held.server == server;
+    let catalog_changed = drained.catalog.is_some() || access_changed;
+    if let Some(catalog) = drained.catalog {
+        panels.catalogs.insert(server.to_owned(), catalog);
+    }
+    for scene in drained.scenes {
+        let key = (server.to_owned(), scene.plugin.clone(), scene.name.clone());
+        panels.scenes.insert(key, scene.stored);
+        for (id, held) in &panels.held {
+            if mine(held) && held.plugin == scene.plugin {
+                touched.insert(*id);
+            }
+        }
+    }
+    let inputs =
+        panels.keep_rows(server, drained.released, drained.trees, drained.rows, &mut touched);
+    panels.keep_offers(server, drained.commands, drained.keys);
+    panels.keep_gone(server, drained.gone, &mut touched);
+    if access_changed {
+        touched.extend(panels.held.iter().filter(|(_, h)| mine(h)).map(|(id, _)| *id));
+    }
+    for (view, texts) in inputs {
+        let key = scope_key(server, view);
+        for (input, text) in texts {
+            crate::plugins::inputs::set_text_unless_focused(&key, &input, &text, cx);
+        }
+    }
+    for effect in drained.effects {
+        carry_out(server, effect, &mut touched, cx);
+    }
+    for view in touched {
+        notify_view(view, cx);
+    }
+    // The drawers and pickers listing its panels.
+    if catalog_changed {
+        use crate::plugins::interests::{self, Change, Topics};
+        use crate::plugins::runtime::wit::hal::plugin::host::Topic;
+        interests::bump(Change::topics(Topics::of(Topic::Catalog)), cx);
+    }
+}
+
+impl Panels {
+    /// What a drain of `server` says of its views' trees and rows: first
+    /// the rows its store let go, then those that came. A row in `rows`
+    /// came after its key's last release (the store takes a released key
+    /// out of what it hands over), so it stays. Returns the inputs' text.
+    fn keep_rows(
+        &mut self,
+        server: &str,
+        released: Vec<(u64, String, Vec<String>)>,
+        trees: Vec<Tree>,
+        rows: Vec<Rows>,
+        touched: &mut HashSet<u64>,
+    ) -> Vec<(u64, HashMap<String, String>)> {
+        self.release(server, released);
+        self.keep_views(server, trees, rows, touched)
+    }
+
+    /// New trees and rows of `server`'s views; returns their inputs' text.
+    fn keep_views(
+        &mut self,
+        server: &str,
+        trees: Vec<Tree>,
+        rows: Vec<Rows>,
+        touched: &mut HashSet<u64>,
+    ) -> Vec<(u64, HashMap<String, String>)> {
+        let mut inputs = Vec::new();
+        for tree in trees {
+            let Some(held) = self.mine(server, tree.view) else { continue };
+            if held.generation != tree.generation {
+                // A new connection's: what was held for the old one goes.
+                held.rows.clear();
+                held.terminals.clear();
+                held.files.clear();
+            }
+            held.generation = tree.generation;
+            held.plugin = tree.plugin;
+            held.nodes = Some(tree.nodes);
+            held.gone = None;
+            held.version += 1;
+            inputs.push((tree.view, tree.inputs));
+            touched.insert(tree.view);
+        }
+        for rows in rows {
+            let Some(held) = self.mine(server, rows.view) else { continue };
+            held.rows.entry(rows.list).or_default().extend(rows.rows);
+            touched.insert(rows.view);
+        }
+        inputs
+    }
+
+    /// Rows of `server`'s views the store let go.
+    fn release(&mut self, server: &str, released: Vec<(u64, String, Vec<String>)>) {
+        for (view, list, keys) in released {
+            let Some(rows) = self.mine(server, view).and_then(|h| h.rows.get_mut(&list)) else {
+                continue;
+            };
+            for key in &keys {
+                rows.remove(key);
+            }
+        }
+    }
+
+    /// The commands and keys `server`'s views offer now.
+    fn keep_offers(
+        &mut self,
+        server: &str,
+        commands: Vec<(u64, Vec<proto::ViewCommand>)>,
+        keys: Vec<(u64, Vec<proto::KeyOffer>)>,
+    ) {
+        for (view, commands) in commands {
+            if let Some(held) = self.mine(server, view) {
+                held.commands = commands;
+            }
+        }
+        for (view, keys) in keys {
+            if let Some(held) = self.mine(server, view) {
+                held.keys = keys;
+            }
+        }
+    }
+
+    /// Views of `server` that went (or wait to be offered again).
+    fn keep_gone(&mut self, server: &str, gone: Vec<mounts::Gone>, touched: &mut HashSet<u64>) {
+        for gone in gone {
+            let Some(held) = self.mine(server, gone.view) else { continue };
+            held.nodes = None;
+            held.rows.clear();
+            held.commands.clear();
+            held.keys.clear();
+            held.gone = Some((gone.reason, gone.waiting));
+            held.version += 1;
+            touched.insert(gone.view);
+        }
+    }
+
+    /// View `view`, if it's `server`'s.
+    fn mine(&mut self, server: &str, view: u64) -> Option<&mut Held> {
+        self.held.get_mut(&view).filter(|h| h.server == server)
+    }
+}
+
+/// An effect of one of `server`'s views, on this Mac.
+#[expect(clippy::too_many_lines, reason = "one short arm per effect")]
+fn carry_out(server: &str, effect: Effect, touched: &mut HashSet<u64>, cx: &mut App) {
+    use crate::plugins::registry;
+    // The app's handle of the computer's view `view` (they're the same).
+    let held = |view: u64, cx: &App| {
+        cx.try_global::<Panels>()
+            .and_then(|p| p.held.get(&view))
+            .filter(|h| h.server == server)
+            .map(|h| h.context.clone())
+    };
+    match effect {
+        Effect::OpenThread { thread } => {
+            let reference = format!("thread:{}", ids::qualify(server, &thread));
+            registry::open(reference, t::Placement::Auto, "remote", cx);
+        }
+        Effect::OpenUrl { url } => {
+            if url.starts_with("https://") || url.starts_with("http://") {
+                cx.open_url(&url);
+            }
+        }
+        Effect::Open { view, reference, tab, props } => {
+            // Mounted with the context of the view it came from.
+            let Some(context) = held(view, cx) else { return };
+            let remote = RemoteRef::new(server, &reference, RemoteProps { props, ..context });
+            // Only what reads back as one of the computer's references.
+            let Some(remote) = parse(&remote.qualified()).filter(|r| *r == remote) else { return };
+            if tab {
+                registry::open_in_tab(remote.qualified(), "remote", cx);
+            } else {
+                registry::open(remote.qualified(), t::Placement::Auto, "remote", cx);
+            }
+        }
+        Effect::Scroll { view, node, child } => {
+            if held(view, cx).is_none() {
+                return;
+            }
+            let key = scope_key(server, view);
+            match child {
+                Some(child) => crate::plugins::view::scroll_to_child(&key, node, child, cx),
+                None => crate::plugins::view::scroll_to_node(&key, node, cx),
+            }
+            touched.insert(view);
+        }
+        Effect::Focus { view, input } => {
+            if held(view, cx).is_none() {
+                return;
+            }
+            match input {
+                Some(input) => crate::plugins::inputs::focus(&scope_key(server, view), &input, cx),
+                None => {
+                    if let Some(owner) = cx
+                        .try_global::<Panels>()
+                        .and_then(|p| p.held.get(&view))
+                        .and_then(|h| h.owner.upgrade())
+                    {
+                        let id = owner.read(cx).id();
+                        crate::plugins::screen::focus(Some(id), cx);
+                    }
+                }
+            }
+        }
+        Effect::Copy { text } => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+        Effect::CopyImage { image } => copy_image(server, image, cx),
+        Effect::Toast { plugin_name, key, level, title, body } => {
+            let name = super::actions::server_name(server, cx);
+            let spec = t::NotificationSpec {
+                key,
+                kind: "remote.panel".into(),
+                level: match level {
+                    proto::ToastLevel::Success => t::NotificationLevel::Success,
+                    proto::ToastLevel::Warning => t::NotificationLevel::Warning,
+                    proto::ToastLevel::Error => t::NotificationLevel::Error,
+                    _ => t::NotificationLevel::Info,
+                },
+                title,
+                body,
+                open: None,
+                actions: Vec::new(),
+                sticky: false,
+            };
+            let source = ids::qualify(server, "panels");
+            let source_name = format!("{plugin_name} on {name}");
+            crate::plugins::notifications::notify(
+                crate::plugins::notifications::next_id(),
+                &source,
+                &source_name,
+                spec,
+                cx,
+            );
+        }
+        Effect::Refused { plugin, reason } => {
+            let name = super::actions::server_name(server, cx);
+            let spec = t::NotificationSpec {
+                key: String::new(),
+                kind: "remote.refused".into(),
+                level: t::NotificationLevel::Warning,
+                title: format!("Allow it on {name} first"),
+                body: Some(reason),
+                open: None,
+                actions: Vec::new(),
+                sticky: false,
+            };
+            let source = ids::qualify(server, "panels");
+            crate::plugins::notifications::notify(
+                crate::plugins::notifications::next_id(),
+                &source,
+                &format!("{plugin} on {name}"),
+                spec,
+                cx,
+            );
+        }
+        Effect::TerminalOutput { view, process } => {
+            if let Some(held) = panels(cx).held.get_mut(&view)
+                && let Some(text) = held.terminals.get_mut(&process)
+            {
+                text.stale = true;
+                touched.insert(view);
+            }
+        }
+    }
+}
+
+/// Put picture `image` of `server` on the clipboard, fetched as views'
+/// pictures are and checked the same way.
+fn copy_image(server: &str, image: proto::ImageRef, cx: &mut App) {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let request = Request::Image { image };
+    on_session(server, move |s| s.request(request, tx, None), cx);
+    cx.spawn(async move |cx| {
+        let reply = rx.await.unwrap_or(Err(hal_remote_client::Error::Disconnected));
+        let image = cx
+            .background_executor()
+            .spawn(async move { super::images::checked_bytes(reply) })
+            .await;
+        if let Some((format, bytes)) = image {
+            cx.update(|cx| {
+                cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(
+                    format, bytes,
+                )))
+            });
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+#[path = "panels_tests.rs"]
+mod tests;

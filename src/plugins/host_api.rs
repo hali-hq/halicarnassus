@@ -926,6 +926,14 @@ impl Host for HostState {
         let cx = self.app();
         cx.global::<PluginRegistry>().extensions(&point, cx.global::<super::config::UiConfig>())
     }
+    fn computer_panels(
+        &mut self,
+        place: String,
+        point: String,
+    ) -> Result<Vec<t::ExtensionRef>, String> {
+        self.reads("computer-panels", &[Topic::Catalog], Read::List);
+        crate::computers::panels::computer_panels(&place, &point, self.app())
+    }
     fn mentionables(&mut self, cwd: String) -> Vec<t::MentionSource> {
         self.reads("mentionables", &[Topic::Mentionables], Read::List);
         // Nothing of this computer's plugins is about another's folder.

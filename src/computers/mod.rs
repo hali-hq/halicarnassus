@@ -38,6 +38,8 @@ mod mirror;
 mod model;
 mod network;
 pub mod outgoing;
+mod panel_nodes;
+pub mod panels;
 pub mod routing;
 mod secrets;
 mod sends;
@@ -172,7 +174,7 @@ fn handle(msg: Msg, cx: &mut App) {
         Msg::Lan { server, addr } => model.lan(&server, addr.as_deref()),
     }
     settle(cx);
-    if let Some((server, mut changes)) = shared {
+    if let Some((server, mut changes, panels)) = shared {
         let extra = actions::Extra {
             held: changes.held.take(),
             notifications: std::mem::take(&mut changes.notifications),
@@ -186,6 +188,7 @@ fn handle(msg: Msg, cx: &mut App) {
         let applied = cx.global_mut::<Remotes>().mirror.apply(&server, changes);
         actions::drained(&server, extra, &applied, cx);
         routing::tell(applied, cx);
+        panels::apply(&server, panels, cx);
     }
 }
 
@@ -244,10 +247,11 @@ fn settle(cx: &mut App) {
         let mirror = &mut cx.global_mut::<Remotes>().mirror;
         mirror.relinked(&server);
         let live = mirror.live(&server);
+        panels::relinked(&server, cx);
         let model = &cx.global::<Global_>().model;
         // A pairing that became the paired link got its lists while they
         // weren't taken: have them again.
-        model.run_on(&server, Box::new(hal_remote_client::Session::report_all));
+        model.run_on(&server, Box::new(panels::Session::report_all));
         for thread in live {
             model.run_on(&server, Box::new(move |s| s.open_thread(thread)));
         }
@@ -283,6 +287,11 @@ fn sync_servers(cx: &mut App) {
     if cx.global_mut::<Remotes>().mirror.set_servers(servers) {
         for gone in before.iter().filter(|id| !now.contains(id)) {
             actions::forgotten(gone, cx);
+            panels::forget(gone, cx);
+        }
+        // Their panels grey out or come back.
+        for server in &now {
+            panels::notify_server(server, cx);
         }
         // One that came back connected: what waited for it goes.
         actions::pump(cx);

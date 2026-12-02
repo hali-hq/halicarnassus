@@ -2184,6 +2184,11 @@ pub fn intercept_view_key(key: &str, window: &gpui::Window, cx: &mut App) -> boo
     let Some((plugin, info)) = super::screen::focused_itself(window, cx) else {
         return false;
     };
+    // Another computer's view: its keys and commands, by this Mac's keymap,
+    // go to that computer, here as a local view's do (before any binding).
+    if crate::computers::ids::is_remote(&plugin) {
+        return crate::computers::panels::intercept_key(&plugin, key, cx);
+    }
     let wants = cx
         .global::<PluginRegistry>()
         .entries

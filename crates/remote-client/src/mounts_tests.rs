@@ -1,0 +1,187 @@
+use std::collections::HashSet;
+
+use hal_remote_proto::{self as proto, Request, view::NodeKind};
+
+use super::{InputEvent, MountSpec, Mounts, Policy};
+
+fn panel(show: &str) -> MountSpec {
+    MountSpec { show: show.into(), width: 400., height: 300., ..MountSpec::default() }
+}
+
+fn child(parent: u64, slot: &str) -> MountSpec {
+    MountSpec {
+        slot: Some(proto::SlotOf { parent, id: slot.into() }),
+        ..panel("panel:p/child")
+    }
+}
+
+fn offering(shows: &[(&str, &str)]) -> proto::Catalog {
+    proto::Catalog {
+        panels: (shows.iter())
+            .map(|(plugin, panel)| proto::PanelOffer {
+                plugin: (*plugin).into(),
+                panel: (*panel).into(),
+                title: (*panel).into(),
+                project: None,
+                scope: proto::PanelScope::App,
+                icon: None,
+                extension_point: None,
+                summary: None,
+                order: None,
+            })
+            .collect(),
+        ..proto::Catalog::default()
+    }
+}
+
+/// A tree with a lazy list `l` of `items` and a text input `q`.
+fn tree(items: &[&str], input: &str) -> Vec<proto::ViewNode> {
+    vec![
+        proto::ViewNode::new(NodeKind::List {
+            id: "l".into(),
+            items: items.iter().map(|s| (*s).to_owned()).collect(),
+            follow_tail: false,
+            rows: true,
+        }),
+        proto::ViewNode::new(NodeKind::TextInput {
+            id: "q".into(),
+            placeholder: String::new(),
+            max_lines: 1,
+            value: Some(input.into()),
+            edit: 0,
+            reset: 0,
+        }),
+    ]
+}
+
+fn row(key: &str) -> proto::ListRow {
+    proto::ListRow { key: key.into(), nodes: vec![proto::ViewNode::new(NodeKind::Terminal)] }
+}
+
+fn mounted_view(request: &Request) -> (u64, proto::FormFactor) {
+    match request {
+        Request::MountView { view, form_factor, .. } => (*view, *form_factor),
+        other => panic!("not a mount: {other:?}"),
+    }
+}
+
+#[test]
+fn a_desktop_store_mounts_as_a_desktop_and_parents_before_children() {
+    let mut m = Mounts::new(Policy::DESKTOP);
+    let (parent, request) = m.mount(panel("panel:p/a"));
+    assert_eq!(mounted_view(&request).1, proto::FormFactor::Desktop);
+    let (kid, _) = m.mount(child(parent, "s"));
+    // Handles go up in mount order, and a slot's parent is always older.
+    let (mounts, _) = m.welcome(Some(offering(&[("p", "a")])));
+    let order: Vec<u64> = mounts.iter().map(|r| mounted_view(r).0).collect();
+    assert_eq!(order, vec![parent, kid]);
+    assert!(mounts.iter().all(|r| mounted_view(r).1 == proto::FormFactor::Desktop));
+}
+
+#[test]
+fn a_child_waits_for_a_parent_that_isnt_offered() {
+    let mut m = Mounts::new(Policy::DESKTOP);
+    let (parent, _) = m.mount(panel("panel:p/a"));
+    let (_kid, _) = m.mount(child(parent, "s"));
+    m.welcome(Some(offering(&[("p", "a")])));
+    // The host doesn't offer the parent on this connection.
+    assert!(m.view_gone(parent, "not now".into(), true));
+    let (mounts, _) = m.welcome(Some(proto::Catalog::default()));
+    assert!(mounts.is_empty(), "nothing mounts without its parent: {mounts:?}");
+    // Offered again: the parent, then its child.
+    m.set_catalog(offering(&[("p", "a")]));
+    let again: Vec<u64> = m.remount_offered().into_iter().map(|(v, _)| v).collect();
+    assert_eq!(again, vec![parent, parent + 1]);
+}
+
+#[test]
+fn a_fresh_welcome_drops_a_desktops_rows_and_commands_but_keeps_its_text() {
+    let mut m = Mounts::new(Policy::DESKTOP);
+    let (view, _) = m.mount(panel("panel:p/a"));
+    m.welcome(Some(offering(&[("p", "a")])));
+    m.tree(view, 1, "p".into(), tree(&["k1", "k2"], ""));
+    assert_eq!(m.list_rows(view, "l", 0, 2).len(), 1);
+    assert!(m.rows(view, "l".into(), vec![row("k1"), row("k2")]));
+    let command =
+        proto::ViewCommand { name: "go".into(), title: "Go".into(), on: None, keys: Vec::new() };
+    assert!(m.set_commands(view, vec![command]));
+    m.input(view, "q".into(), "draft".into(), 5, InputEvent::Changed).expect("an input");
+    m.take();
+
+    let (mounts, _) = m.welcome(Some(offering(&[("p", "a")])));
+    assert_eq!(mounts.len(), 1);
+    assert!(m.commands(view).is_empty(), "commands come afresh");
+    assert!(m.run_command(view, "go".into()).is_none());
+    let (_, requests) = m.tree(view, 1, "p".into(), tree(&["k1", "k2"], ""));
+    // The draft goes again to the same input; no rows are asked for again.
+    assert!(
+        matches!(&requests[..], [Request::ViewInput { input, text, .. }] if input == "q" && text == "draft"),
+        "{requests:?}"
+    );
+    // So the rows on screen are asked for afresh.
+    assert_eq!(m.list_rows(view, "l", 0, 2).len(), 1);
+}
+
+#[test]
+fn a_phone_store_keeps_rows_across_a_reconnect_and_asks_again() {
+    let mut m = Mounts::new(Policy::PHONE);
+    let (view, _) = m.mount(panel("panel:p/a"));
+    m.welcome(Some(offering(&[("p", "a")])));
+    m.tree(view, 1, "p".into(), tree(&["k1"], ""));
+    m.list_rows(view, "l", 0, 1);
+    m.rows(view, "l".into(), vec![row("k1")]);
+    let (mounts, _) = m.welcome(Some(offering(&[("p", "a")])));
+    assert_eq!(mounted_view(&mounts[0]).1, proto::FormFactor::Phone);
+    let (_, requests) = m.tree(view, 1, "p".into(), tree(&["k1"], ""));
+    assert!(matches!(&requests[..], [Request::ListRows { keys, .. }] if keys == &["k1"]));
+}
+
+#[test]
+fn calls_drawn_from_an_older_connection_are_stale() {
+    let mut m = Mounts::new(Policy::DESKTOP);
+    let (view, _) = m.mount(panel("panel:p/a"));
+    m.welcome(Some(offering(&[("p", "a")])));
+    m.tree(view, 1, "p".into(), tree(&[], ""));
+    let drawn = m.take().trees[0].generation;
+    assert!(m.current(view, drawn));
+    m.welcome(Some(offering(&[("p", "a")])));
+    assert!(!m.current(view, drawn), "the tree it was drawn from is the old connection's");
+    m.tree(view, 1, "p".into(), tree(&[], ""));
+    let now = m.take().trees[0].generation;
+    assert!(now > drawn && m.current(view, now));
+    assert!(!m.current(view + 1, now), "not mounted");
+}
+
+#[test]
+fn forget_ends_every_view_and_the_catalog() {
+    let mut m = Mounts::new(Policy::DESKTOP);
+    let (a, _) = m.mount(panel("panel:p/a"));
+    let (b, _) = m.mount(child(a, "s"));
+    m.welcome(Some(offering(&[("p", "a")])));
+    m.take();
+    let before = m.generation();
+    m.forget("Forgotten");
+    let taken = m.take();
+    let gone: HashSet<u64> = taken.gone.iter().map(|g| g.view).collect();
+    assert_eq!(gone, HashSet::from([a, b]));
+    assert!(taken.gone.iter().all(|g| g.reason == "Forgotten" && !g.waiting));
+    assert_eq!(taken.catalog.as_deref(), Some(&proto::Catalog::default()));
+    assert!(m.views().next().is_none());
+    assert!(m.generation() > before);
+    assert!(m.action(a, "x".into()).is_none());
+}
+
+#[test]
+fn released_rows_are_asked_for_again() {
+    let mut m = Mounts::new(Policy::DESKTOP);
+    let (view, _) = m.mount(panel("panel:p/a"));
+    m.welcome(None);
+    m.tree(view, 1, "p".into(), tree(&["k1", "k2", "k3"], ""));
+    m.list_rows(view, "l", 0, 3);
+    m.rows(view, "l".into(), vec![row("k1"), row("k2"), row("k3")]);
+    m.release_rows(view, "l", &HashSet::from(["k3"]), 5);
+    assert!(m.list_rows(view, "l", 0, 3).is_empty(), "within the slack: all kept");
+    m.release_rows(view, "l", &HashSet::from(["k3"]), 0);
+    let asked = m.list_rows(view, "l", 0, 3);
+    assert!(matches!(&asked[..], [Request::ListRows { keys, .. }] if keys == &["k1", "k2"]));
+}

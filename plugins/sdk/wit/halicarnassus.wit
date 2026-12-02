@@ -2693,6 +2693,17 @@ interface host {
     extend: func(extensions: list<extension>);
     /// What active plugins add at `point`, by `order`, then plugin id.
     extensions: func(point: string) -> list<extension-ref>;
+    /// What another computer's window offers for `place`, one of its
+    /// threads or projects (a qualified `remote:` id): the panels its
+    /// plugins add at extension point `point` (`hal.conversation/drawer`),
+    /// in its order, or with `point` empty, the panels its pane picker
+    /// lists. That computer draws them. Each `panel` and `summary` is a
+    /// reference to mount as it is (`remote:<server>:panel:…`, carrying
+    /// that computer's own ids for `place`), never a local panel. An error
+    /// says why there are none (the computer is offline, or older): show
+    /// this Mac's own panels then, as before, saying so. A local `place` is
+    /// an error too. Reading it subscribes to `catalog`.
+    computer-panels: func(place: string, point: string) -> result<list<extension-ref>, string>;
 
     /// A value published on a channel (`published`).
     record channel-value {

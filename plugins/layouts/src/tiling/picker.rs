@@ -109,12 +109,32 @@ impl Tiling {
     }
 
     /// What a picker offers: the sidebar only while this layout doesn't
-    /// show it (it's one view, drawn in one pane).
+    /// show it (it's one view, drawn in one pane). In a workspace on another
+    /// computer that lets this Mac use its panels, that computer's panels in
+    /// place of this Mac's.
     pub(super) fn pickable(&self, mut catalog: Vec<CatalogItem>) -> Vec<CatalogItem> {
         if self.sidebar_here() {
             catalog.retain(|i| i.entry.reference != SIDEBAR);
         }
+        if let Some(place) = self.computer_place()
+            && let Ok(panels) = host::computer_panels(&place, "")
+        {
+            with_computer_panels(&mut catalog, panels);
+        }
         catalog
+    }
+
+    /// The thread or project on another computer this workspace is about,
+    /// if it's one.
+    fn computer_place(&self) -> Option<String> {
+        (self.workspace_thread().filter(|t| hal_sdk::is_remote(t)))
+            .or_else(|| self.project.clone().filter(|p| hal_sdk::is_remote(p)))
+    }
+
+    /// Why a workspace on another computer lists this Mac's panels, not that
+    /// computer's (`host.computer-panels`' error), if it does.
+    fn computer_panels_note(&self) -> Option<String> {
+        host::computer_panels(&self.computer_place()?, "").err()
     }
 
     /// [`Tiling::show_in`]'s change to the tree: `pane` shows `reference`,
@@ -207,9 +227,11 @@ impl Tiling {
                     _ => (self.picked + 1).min(rows.len().saturating_sub(1)),
                 };
                 let searching = !self.query_for(pane).trim().is_empty();
+                // The note on top, when there is one, is the list's first child.
+                let note = u32::from(self.computer_panels_note().is_some());
                 host::scroll_to_child(
                     &picker_list_id(pane),
-                    picker_row(&rows, self.picked, searching),
+                    picker_row(&rows, self.picked, searching) + note,
                 );
             }
             "enter" => match rows.get(self.picked).map(|r| r.pick) {
@@ -255,26 +277,55 @@ impl Tiling {
             .scroll_y()
             .when(fill, |d| d.flex_1().min_h_0())
             .when(!fill, |d| d.max_h(360.));
+        // Why a workspace on another computer lists this Mac's panels.
+        if let Some(note) = self.computer_panels_note() {
+            list = list.child(note_banner(note));
+        }
+        // The Panels section all from one computer: its chip once, beside
+        // the heading, not on every row.
+        let one_computer = if searching { None } else { panels_of_one_computer(&rows) };
         let mut section = None;
         for (ix, row) in rows.iter().enumerate() {
             if !searching && section != Some(row.section) {
                 section = Some(row.section);
                 if let Some(heading) = row.section.heading() {
+                    let chip = (row.section == Section::Panels)
+                        .then(|| {
+                            // Beside "Panels", in what the list's width leaves.
+                            let room = cx.width(id).unwrap_or(0.) - 110.;
+                            one_computer.and_then(|r| cx.chip_in(r, room))
+                        })
+                        .flatten();
                     list = list.child(
                         div()
+                            .flex_row()
+                            .items_center()
+                            .gap(6.)
                             .px(10.)
                             .pt(8.)
                             .pb(2.)
                             .text_xs()
                             .medium()
                             .text_color("text-faint")
-                            .child(heading),
+                            .child(heading)
+                            .children(chip),
                     );
                 }
             }
             let picked = self.query.as_ref().is_some_and(|(q, _)| *q == id) && ix == self.picked;
             let last_active = match row.pick {
                 Pick::Item(item) => last_active(cx.threads(), &item.entry.reference, now),
+                Pick::NewThread => None,
+            };
+            let chip = match row.pick {
+                Pick::Item(_) if row.section == Section::Panels && one_computer.is_some() => None,
+                Pick::Item(item) => {
+                    // Beside the title, in what the row leaves (its icon,
+                    // padding and a detail's share).
+                    let title = item.entry.title.chars().count() as f32 * 7.5;
+                    let room = cx.width(id).unwrap_or(0.) * 0.6 - title - 60.;
+                    cx.chip_in(&item.entry.reference, room)
+                }
                 Pick::NewThread => None,
             };
             let (icon_name, title, detail, status, current, click) = match row.pick {
@@ -313,6 +364,8 @@ impl Tiling {
                         "text-faint"
                     }))
                     .child(div().min_w_0().truncate().text_color("text").child(title))
+                    // Another computer's: its chip, which gives way first.
+                    .when_some(chip, |d, chip| d.child(chip))
                     .child(
                         div()
                             .flex_1()
@@ -369,6 +422,36 @@ impl Tiling {
             )
             .child(list)
     }
+}
+
+/// The reference of a row of the Panels section when every one there is
+/// from the same other computer (so the heading names it once), if so.
+fn panels_of_one_computer<'a>(rows: &[PickRow<'a>]) -> Option<&'a str> {
+    let mut panels =
+        rows.iter().filter(|r| r.section == Section::Panels).filter_map(|r| match r.pick {
+            Pick::Item(item) => Some(item.entry.reference.as_str()),
+            Pick::NewThread => None,
+        });
+    let first = panels.next()?;
+    let server = hal_sdk::remote::pane_server(first)?;
+    panels.all(|r| hal_sdk::remote::pane_server(r) == Some(server)).then_some(first)
+}
+
+/// A note above a list (why it lists this Mac's panels), readable on any
+/// theme.
+pub(super) fn note_banner(note: String) -> El {
+    div()
+        .mx(4.)
+        .my(4.)
+        .px(10.)
+        .py(6.)
+        .rounded(6.)
+        .border_1()
+        .border_color("border")
+        .bg("surface")
+        .text_xs()
+        .text_color("text-muted")
+        .child(note)
 }
 
 pub(super) fn filter_id(pane: u32) -> String {
@@ -688,10 +771,38 @@ pub(super) fn picker_items<'a>(
     scored.into_iter().take(30).map(|(_, row)| row).collect()
 }
 
+/// `catalog` with another computer's `panels` (`host.computer-panels`) in
+/// place of this Mac's own.
+pub(super) fn with_computer_panels(catalog: &mut Vec<CatalogItem>, panels: Vec<ExtensionRef>) {
+    catalog.retain(|i| !(i.plugin == "hal" && i.entry.reference.starts_with("panel:")));
+    catalog.extend(panels.into_iter().map(|p| CatalogItem {
+        plugin: "hal".into(),
+        entry: CatalogEntry {
+            reference: p.panel,
+            title: p.title,
+            icon: Some(p.icon),
+            // Its computer is the row's chip.
+            detail: None,
+            busy: false,
+            status: None,
+            keywords: vec![p.plugin],
+        },
+    }));
+}
+
+/// Whether `reference` is another computer's panel (`remote:<server>:panel:…`).
+fn is_computer_panel(reference: &str) -> bool {
+    hal_sdk::remote::computer_reference(reference)
+        .is_some_and(|(_, inner)| inner.starts_with("panel:"))
+}
+
 /// Which section an item goes in when it isn't recent.
 pub(super) fn section_of(item: &CatalogItem) -> Section {
     if is_launcher(&item.entry.reference) {
         return Section::Actions;
+    }
+    if is_computer_panel(&item.entry.reference) {
+        return Section::Panels;
     }
     match Ref::parse(&item.entry.reference).map(|r| r.kind).as_deref() {
         Some(Ref::THREAD) => Section::Conversations,

@@ -188,6 +188,7 @@ fn titles_never_show_bare_ids() {
         live: OnceCell::new(),
         threads: OnceCell::new(),
         now: OnceCell::new(),
+        computers: OnceCell::new(),
         open: Vec::new(),
         panes: 1,
         focused: 0,

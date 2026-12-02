@@ -15,31 +15,19 @@ pub fn server_name(thread: &str) -> String {
     hal_sdk::remote::server_of(thread).map_or_else(|| "another computer".to_owned(), |s| s.name)
 }
 
-/// Compact server badge shown in the pane header beside the thread's title.
-/// When `shrinkable` is true (e.g. an untitled header where the layout already
-/// truncated the title), the badge text itself can truncate on very narrow
-/// panes so the drawer button beside it is never clipped.
+/// Compact server badge shown in the pane header beside the thread's title
+/// ([`hal_sdk::remote::computer_chip`], which panes of the computer's panels
+/// draw too). When `shrinkable` is true (e.g. an untitled header where the
+/// layout already truncated the title), the badge can truncate on very
+/// narrow panes so the drawer button beside it is never clipped.
 pub fn header_badge(server: &RemoteServer, unknown: bool, shrinkable: bool) -> El {
-    let dot = hal_sdk::remote::state_dot(server, unknown);
-    let state_tip = hal_sdk::remote::state_label(server, unknown);
-    div()
-        .when(shrinkable, |d| d.min_w_0())
-        .when(!shrinkable, |d| d.flex_none())
-        .flex_row()
-        .items_center()
-        .gap(5.)
-        .px(7.)
-        .py(2.)
-        .rounded(6.)
-        .bg("surface")
-        .border_1()
-        .border_color("border")
-        .text_xs()
-        .text_color("text-muted")
-        .tooltip(format!("On {} · {state_tip}", server.name))
-        .child(icon("cpu").size(11.).flex_none().text_color("text-faint"))
-        .child(div().min_w_0().max_w(140.).truncate().child(server.name.clone()))
-        .child(div().flex_none().size(5.).rounded_full().bg(dot))
+    hal_sdk::remote::computer_chip(server, unknown, shrinkable)
+}
+
+/// [`header_badge`] in `room` px: whole, its name cut short, or its icon
+/// and dot alone ([`hal_sdk::remote::computer_chip_in`]).
+pub fn header_badge_in(server: &RemoteServer, unknown: bool, room: f32) -> El {
+    hal_sdk::remote::computer_chip_in(server, unknown, room)
 }
 
 /// Banner to display above a remote transcript when it is offline, not

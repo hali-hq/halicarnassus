@@ -1,0 +1,470 @@
+use std::collections::HashSet;
+
+use gpui::{AppContext as _, SharedString};
+use hal_remote_client::{ExtOut, Extension};
+use hal_remote_proto::{self as proto, Event, Request, view::NodeKind};
+
+use super::*;
+use crate::plugins::view::{Mount, PluginView};
+
+const S: &str = "0123456789abcdef";
+
+fn offer(plugin: &str, panel: &str) -> proto::PanelOffer {
+    proto::PanelOffer {
+        plugin: plugin.into(),
+        panel: panel.into(),
+        title: panel.into(),
+        project: None,
+        scope: proto::PanelScope::App,
+        icon: None,
+        extension_point: None,
+        summary: None,
+        order: None,
+    }
+}
+
+fn catalog(offers: Vec<proto::PanelOffer>) -> proto::Catalog {
+    proto::Catalog { panels: offers, ..proto::Catalog::default() }
+}
+
+fn node(kind: NodeKind, children: Vec<u32>) -> proto::ViewNode {
+    proto::ViewNode { children, ..proto::ViewNode::new(kind) }
+}
+
+#[test]
+fn remote_references_carry_their_context_and_are_never_threads_or_folders() {
+    let context = RemoteProps {
+        project: Some("/srv/app".into()),
+        thread: Some("t-1".into()),
+        props: r#"{"tab":2}"#.into(),
+    };
+    let remote = RemoteRef::new(S, "panel:only.on.b/main", context);
+    let qualified = remote.qualified();
+    assert!(qualified.starts_with("remote:0123456789abcdef:panel:only.on.b/main#ctx="));
+    let parsed = parse(&qualified).expect("a remote panel");
+    assert_eq!(parsed, remote);
+    assert_eq!(parsed.panel(), Some(("only.on.b", "main")));
+    // Without a context it's the plain form.
+    let bare = RemoteRef::new(S, "file:/srv/a.rs", RemoteProps::default());
+    assert_eq!(bare.qualified(), "remote:0123456789abcdef:file:/srv/a.rs");
+    assert_eq!(parse(&bare.qualified()), Some(bare));
+    // A thread (no colon), a folder (a path), a local panel, a bad context.
+    for not_one in [
+        "remote:0123456789abcdef:3f2c-uuid",
+        "remote:0123456789abcdef:/srv/a:b",
+        "panel:hal.files/pane",
+        "remote:0123456789abcdef:panel:x/y#ctx={not json",
+        "remote:nope:panel:x/y",
+    ] {
+        assert!(parse(not_one).is_none(), "{not_one}");
+    }
+}
+
+#[test]
+fn a_remote_views_scope_is_never_a_plugin_id() {
+    let key = scope_key(S, 7);
+    assert_eq!(parse_scope(&key), Some((S, 7)));
+    assert!(ids::is_remote(&key));
+    assert!(parse(&key).is_none());
+    assert!(parse_scope("hal.files").is_none());
+}
+
+/// A desktop extension, welcomed with `offers` in its computer catalog.
+fn welcomed(desktop: &mut Desktop, offers: Vec<proto::PanelOffer>) -> Vec<(Request, Option<u64>)> {
+    desktop.computer_catalog(Some(catalog(offers)));
+    let mut out = ExtOut::default();
+    desktop.welcome("1", Some(catalog(Vec::new())), &mut out);
+    out.requests().to_vec()
+}
+
+#[test]
+fn a_fresh_welcome_mounts_from_the_computer_catalog_parents_first() {
+    let mut desktop = Desktop::default();
+    let parent = desktop
+        .mounts
+        .mount_as(10, MountSpec { show: "panel:only.on.b/main".into(), ..MountSpec::default() });
+    assert!(matches!(
+        parent,
+        Some(Request::MountView { form_factor: proto::FormFactor::Desktop, .. })
+    ));
+    let slot = Some(proto::SlotOf { parent: 10, id: "s".into() });
+    desktop.mounts.mount_as(
+        11,
+        MountSpec { show: "panel:only.on.b/child".into(), slot, ..MountSpec::default() },
+    );
+    // A handle in use, or an older one, is refused.
+    assert!(desktop.mounts.mount_as(11, MountSpec::default()).is_none());
+    let sent = welcomed(&mut desktop, vec![offer("only.on.b", "main")]);
+    let views: Vec<u64> = sent
+        .iter()
+        .filter_map(|(r, tag)| match r {
+            Request::MountView { view, .. } => {
+                assert_eq!(*tag, Some(*view), "mounts are tagged: an error ends the view");
+                Some(*view)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(views, vec![10, 11]);
+}
+
+#[test]
+fn identical_ids_on_both_computers_stay_the_other_computers() {
+    let mut desktop = Desktop::default();
+    desktop
+        .mounts
+        .mount_as(1, MountSpec { show: "panel:hal.terminal/pane".into(), ..MountSpec::default() });
+    welcomed(&mut desktop, vec![offer("hal.terminal", "pane")]);
+    // The same process name and file number a local plugin might have.
+    let nodes = vec![
+        node(NodeKind::TerminalText { process: "shell-1".into() }, vec![]),
+        node(NodeKind::FileText { file: 1, line_numbers: true }, vec![]),
+        node(NodeKind::Image(proto::ImageRef("shot.png".into())), vec![]),
+        node(NodeKind::Vector("chart".into()), vec![]),
+        node(NodeKind::Container, vec![0, 1, 2, 3]),
+    ];
+    let mut out = ExtOut::default();
+    desktop.event(Event::View { view: 1, rev: 1, plugin: "hal.terminal".into(), nodes }, &mut out);
+    let drained = desktop.take(S, true);
+    let tree = &drained.trees[0];
+    assert_eq!(tree.plugin, "hal.terminal");
+    // Drawn by the remote view's adapters, by that view's mount.
+    assert!(
+        matches!(&tree.nodes[0].kind, t::NodeKind::Terminal(spec) if spec.process == "shell-1")
+    );
+    assert!(matches!(&tree.nodes[1].kind, t::NodeKind::FileView(spec) if spec.file == 1));
+    let t::NodeKind::Image(picture) = &tree.nodes[2].kind else { panic!() };
+    assert!(picture.starts_with(&ids::qualify(S, "image/")), "{picture}");
+    assert!(ids::refuse_path(picture).is_err());
+}
+
+#[test]
+fn held_rows_stay_within_what_the_computer_keeps() {
+    assert_eq!(row_slack(0), 64);
+    assert_eq!(row_slack(MAX_ROWS_HELD - 10), 10);
+    assert_eq!(row_slack(MAX_ROWS_HELD + 5), 0);
+}
+
+#[test]
+fn every_row_drawn_counts_and_the_computer_hears_only_changes() {
+    let mut drawn = RowsDrawn::default();
+    // Rows 0..30 drawn from the cache, then one that isn't here yet.
+    for row in 0..30 {
+        drawn.note("l", row, false);
+    }
+    drawn.note("l", 30, true);
+    assert_eq!(drawn.take(), vec![("l".to_owned(), 0, 30)], "the whole range, not the miss");
+    // The same rows again, all cached: nothing to say.
+    for row in 0..=30 {
+        drawn.note("l", row, false);
+    }
+    assert!(drawn.take().is_empty());
+    // Scrolled one row, all cached: the margin moves, so it hears.
+    for row in 1..=31 {
+        drawn.note("l", row, false);
+    }
+    assert_eq!(drawn.take(), vec![("l".to_owned(), 1, 31)]);
+    // A missing row is asked for even in the same range.
+    drawn.note("l", 1, false);
+    drawn.note("l", 31, true);
+    assert_eq!(drawn.take(), vec![("l".to_owned(), 1, 31)]);
+}
+
+/// A tree with a lazy list of `n` rows, `k0`…
+fn list_tree(n: usize) -> Vec<proto::ViewNode> {
+    vec![node(
+        NodeKind::List {
+            id: "l".into(),
+            items: (0..n).map(|i| format!("k{i}")).collect(),
+            follow_tail: false,
+            rows: true,
+        },
+        vec![],
+    )]
+}
+
+fn rows(range: std::ops::Range<usize>) -> Vec<proto::ListRow> {
+    range
+        .map(|i| proto::ListRow {
+            key: format!("k{i}"),
+            nodes: vec![node(NodeKind::Text { content: i.to_string(), selectable: false }, vec![])],
+        })
+        .collect()
+}
+
+#[test]
+fn rows_on_screen_stay_held_as_the_list_scrolls() {
+    let mut desktop = Desktop::default();
+    desktop.mounts.mount_as(1, MountSpec { show: "panel:p/a".into(), ..MountSpec::default() });
+    welcomed(&mut desktop, vec![offer("p", "a")]);
+    let mut out = ExtOut::default();
+    desktop.event(
+        Event::View { view: 1, rev: 1, plugin: "p".into(), nodes: list_tree(300) },
+        &mut out,
+    );
+    // Rows far above, then the 31 on screen, all held.
+    desktop.event(Event::ListRows { view: 1, list: "l".into(), rows: rows(0..200) }, &mut out);
+    desktop.take(S, true);
+    let on_screen: Vec<String> = (100..131).map(|i| format!("k{i}")).collect();
+    let keep: HashSet<&str> = on_screen.iter().map(String::as_str).collect();
+    desktop.mounts.release_rows(1, "l", &keep, row_slack(keep.len()));
+    // Those on screen stay; the rest go, here and (by `released`) on the
+    // main side.
+    assert!(desktop.mounts.list_rows(1, "l", 100, 31).is_empty(), "all 31 still held");
+    let drained = desktop.take(S, true);
+    let released: usize = drained.released.iter().map(|(_, _, keys)| keys.len()).sum();
+    assert_eq!(released, 200 - 31);
+    assert!(
+        drained.released.iter().all(|(_, _, keys)| keys.iter().all(|k| !keep.contains(k.as_str())))
+    );
+}
+
+#[test]
+fn rows_whose_request_failed_are_asked_for_again() {
+    let mut desktop = Desktop::default();
+    desktop.mounts.mount_as(1, MountSpec { show: "panel:p/a".into(), ..MountSpec::default() });
+    welcomed(&mut desktop, vec![offer("p", "a")]);
+    let mut out = ExtOut::default();
+    desktop
+        .event(Event::View { view: 1, rev: 1, plugin: "p".into(), nodes: list_tree(3) }, &mut out);
+    let asked = desktop.mounts.list_rows(1, "l", 0, 3);
+    assert_eq!(asked.len(), 1);
+    desktop
+        .rows_asked
+        .insert(ROWS_TAG, (1, "l".into(), vec!["k0".into(), "k1".into(), "k2".into()]));
+    assert!(desktop.mounts.list_rows(1, "l", 0, 3).is_empty(), "asked, not here yet");
+    desktop.reply(ROWS_TAG, proto::ReplyResult::Error("busy".into()), &mut out);
+    assert_eq!(desktop.mounts.list_rows(1, "l", 0, 3).len(), 1, "asked again");
+    // A mount's error still ends its view.
+    desktop.reply(1, proto::ReplyResult::Error("gone".into()), &mut out);
+    assert_eq!(desktop.take(S, true).gone.len(), 1);
+}
+
+#[test]
+fn a_context_with_a_hash_reads_back() {
+    let context = RemoteProps {
+        project: Some("/srv/a#ctx=b".into()),
+        thread: None,
+        props: r##"{"q":"#ctx="}"##.into(),
+    };
+    let remote = RemoteRef::new(S, "panel:p/a", context);
+    assert_eq!(parse(&remote.qualified()), Some(remote));
+}
+
+#[gpui::test]
+fn a_remote_view_never_reaches_the_local_plugin_of_the_same_id(cx: &mut gpui::TestAppContext) {
+    use crate::plugins::drive::probe;
+    let app = crate::plugins::registry::tests::bare_app();
+    let _ = cx;
+    app.update(|cx| {
+        // `hal.palette` is a plugin here too.
+        let remote = RemoteRef::new(S, "panel:hal.palette/palette", RemoteProps::default());
+        let view = cx
+            .new(|cx| PluginView::new_remote(&remote, None, Mount::top("pane", String::new()), cx));
+        let key = view.read(cx).plugin.clone();
+        let mount = parse_scope(&key).map(|(_, m)| m).expect("a scope key");
+        assert_eq!(scope_key(S, mount), key, "inputs and scrolls go by the mount");
+        assert!(crate::plugins::registry::instance(&key, cx).is_none());
+        let mut button = node(NodeKind::Container, vec![]);
+        button.on = vec![proto::view::Handler {
+            event: proto::view::EventKind::Click,
+            action: "go".into(),
+        }];
+        let tree = Tree {
+            view: mount,
+            generation: 1,
+            plugin: "hal.palette".into(),
+            nodes: super::super::panel_nodes::tree(S, &[button]),
+            inputs: HashMap::new(),
+        };
+        apply(S, Drained { trees: vec![tree], access: Access::Granted, ..Drained::default() }, cx);
+        probe::take();
+        view.update(cx, |view, cx| view.fire_action("go".into(), cx));
+        crate::plugins::inputs::dispatch_for_test(&key, "q", cx);
+        let seen = probe::take();
+        assert!(!seen.iter().any(|(what, _)| *what == "dispatch"), "{seen:?}");
+    });
+}
+
+#[test]
+fn effects_of_views_no_longer_mounted_are_dropped() {
+    let mut desktop = Desktop::default();
+    desktop.mounts.mount_as(1, MountSpec { show: "panel:p/a".into(), ..MountSpec::default() });
+    welcomed(&mut desktop, vec![offer("p", "a")]);
+    let mut out = ExtOut::default();
+    let toast = |view| Event::Toast {
+        view,
+        plugin: "p".into(),
+        plugin_name: "P".into(),
+        key: String::new(),
+        level: proto::ToastLevel::Info,
+        title: "Hi".into(),
+        body: None,
+    };
+    desktop.event(Event::ViewFocus { view: 99, input: None }, &mut out);
+    desktop.event(toast(Some(99)), &mut out);
+    desktop.event(
+        Event::CapabilityRefused {
+            view: Some(99),
+            plugin: "p".into(),
+            capability: "threads".into(),
+            reason: "no".into(),
+        },
+        &mut out,
+    );
+    desktop.event(Event::OpenThread { thread: "t".into(), view: Some(99) }, &mut out);
+    desktop.event(Event::CopyText { text: "x".into(), view: Some(99) }, &mut out);
+    desktop.event(
+        Event::OpenUrl { url: "https://a.b".into(), browser: false, view: Some(99) },
+        &mut out,
+    );
+    assert!(desktop.take(S, true).effects.is_empty());
+    // From a mounted view, or one the host doesn't name, it lands.
+    desktop.event(toast(Some(1)), &mut out);
+    desktop.event(toast(None), &mut out);
+    assert_eq!(desktop.take(S, true).effects.len(), 2);
+}
+
+/// A view of `server` held on the main side, with no view drawing it.
+fn held(server: &str) -> Held {
+    Held {
+        server: server.to_owned(),
+        owner: gpui::WeakEntity::new_invalid(),
+        context: RemoteProps::default(),
+        spec: MountSpec::default(),
+        plugin: "p".into(),
+        generation: 0,
+        version: 0,
+        nodes: None,
+        rows: HashMap::new(),
+        commands: Vec::new(),
+        keys: Vec::new(),
+        gone: None,
+        terminals: HashMap::new(),
+        files: HashMap::new(),
+    }
+}
+
+#[test]
+fn a_row_let_go_and_asked_again_before_the_drain_stays() {
+    let mut desktop = Desktop::default();
+    desktop.mounts.mount_as(1, MountSpec { show: "panel:p/a".into(), ..MountSpec::default() });
+    welcomed(&mut desktop, vec![offer("p", "a")]);
+    let mut out = ExtOut::default();
+    desktop.event(
+        Event::View { view: 1, rev: 1, plugin: "p".into(), nodes: list_tree(300) },
+        &mut out,
+    );
+    desktop.event(Event::ListRows { view: 1, list: "l".into(), rows: rows(0..200) }, &mut out);
+    let mut panels = Panels::default();
+    panels.held.insert(1, held(S));
+    let first = desktop.take(S, true);
+    let mut touched = HashSet::new();
+    panels.keep_rows(S, first.released, first.trees, first.rows, &mut touched);
+    // Rows 100..130 on screen: the rest let go, and nothing drains yet.
+    let on_screen: Vec<String> = (100..131).map(|i| format!("k{i}")).collect();
+    let keep: HashSet<&str> = on_screen.iter().map(String::as_str).collect();
+    desktop.mounts.release_rows(1, "l", &keep, row_slack(keep.len()));
+    // Scrolled back up: 60..90 asked again and here, in the same drain as
+    // their release.
+    assert_eq!(desktop.mounts.list_rows(1, "l", 60, 30).len(), 1);
+    desktop.event(Event::ListRows { view: 1, list: "l".into(), rows: rows(60..90) }, &mut out);
+    let second = desktop.take(S, true);
+    assert!(second.released.iter().any(|(_, _, keys)| keys.contains(&"k60".to_owned())));
+    panels.keep_rows(S, second.released, second.trees, second.rows, &mut touched);
+    let list = &panels.held[&1].rows["l"];
+    assert!((60..90).all(|i| list.contains_key(&format!("k{i}"))), "the rows on screen stay");
+    assert!(!list.contains_key("k10"), "those let go went");
+}
+
+#[gpui::test]
+fn a_server_only_plugin_draws_from_its_mount_and_forgetting_clears_it(
+    cx: &mut gpui::TestAppContext,
+) {
+    let app = crate::plugins::registry::tests::bare_app();
+    let _ = cx;
+    app.update(|cx| {
+        // `hal.palette` is installed here too: the view never uses it.
+        for reference in ["panel:only.on.b/main", "panel:hal.palette/palette"] {
+            let remote = RemoteRef::new(S, reference, RemoteProps::default());
+            let view = cx.new(|cx| {
+                PluginView::new_remote(&remote, None, Mount::top("pane", String::new()), cx)
+            });
+            let (plugin, mount) = {
+                let v = view.read(cx);
+                assert!(v.is_remote());
+                let plugin: String = v.plugin.clone();
+                let mount = parse_scope(&plugin).map(|(_, m)| m).expect("a scope key");
+                (plugin, mount)
+            };
+            assert!(ids::is_remote(&plugin), "never a local plugin's id: {plugin}");
+            // Offline: nothing to draw yet, and it may not act.
+            assert!(!usable(S, cx));
+            let nodes =
+                vec![node(NodeKind::Text { content: "on B".into(), selectable: false }, vec![])];
+            let tree = Tree {
+                view: mount,
+                generation: 1,
+                plugin: remote.panel().unwrap().0.into(),
+                nodes: super::super::panel_nodes::tree(S, &nodes),
+                inputs: HashMap::new(),
+            };
+            apply(
+                S,
+                Drained { trees: vec![tree], access: Access::Granted, ..Drained::default() },
+                cx,
+            );
+            let shown = shown(mount, 0, cx).expect("held");
+            assert_eq!(shown.nodes.as_ref().map(|n| n.len()), Some(1));
+            assert_eq!(shown.plugin, remote.panel().unwrap().0);
+            // Forgotten while offline: its tree goes, and it says why.
+            forget(S, cx);
+            let shown = super::shown(mount, 0, cx).expect("still mounted here");
+            assert!(shown.nodes.is_none());
+            assert_eq!(shown.gone.as_deref(), Some(FORGOTTEN));
+            drop(view);
+        }
+    });
+}
+
+#[test]
+fn a_lost_or_unsent_request_keeps_the_last_screen_and_draws_nothing() {
+    let screen = |lines: &[&str]| Text {
+        lines: lines.iter().map(|l| SharedString::from((*l).to_owned())).collect(),
+        asking: true,
+        ..Text::default()
+    };
+    let take = |text: &mut Text, response: Response| match response {
+        Response::TerminalScreen { lines, .. } => {
+            *text = Text { lines: shared(lines), ..Text::default() };
+            true
+        }
+        _ => false,
+    };
+    for lost in [Fetched::NoLink, Fetched::Reply(Err(hal_remote_client::Error::Disconnected))] {
+        let mut text = screen(&["$ make", "ok"]);
+        assert!(!settle(&mut text, lost, take), "nothing to redraw, so no loop");
+        assert_eq!(text.lines.len(), 2, "the last screen stays");
+        assert!(text.stale && !text.asking && text.error.is_none());
+    }
+    let mut text = screen(&["old"]);
+    let refused = Fetched::Reply(Err(hal_remote_client::Error::Host { reason: "no".into() }));
+    assert!(settle(&mut text, refused, take));
+    assert!(text.error.is_some());
+    let mut text = screen(&["old"]);
+    let fresh = Response::TerminalScreen { lines: vec!["new".into()], cols: 80, rows: 24 };
+    assert!(settle(&mut text, Fetched::Reply(Ok(fresh)), take));
+    assert_eq!(&*text.lines[0], "new");
+}
+
+#[test]
+fn a_thread_on_another_computer_is_a_reference_of_its_too() {
+    for r in ["remote:04b55bf110a55376:thing:x1", "remote:04b55bf110a55376:file:/private/tmp/a"] {
+        assert!(parse(r).is_some(), "{r}");
+    }
+    let r = format!("remote:{S}:thread:a2f02242-8f03-4b1c-82ac-56458713411f");
+    assert_eq!(
+        parse(&r).map(|r| r.reference),
+        Some("thread:a2f02242-8f03-4b1c-82ac-56458713411f".to_owned())
+    );
+}

@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796252244,
+      "by": "Paulius Imbrasas",
+      "text": "Merged on main (squash of remote-panels-1b at afd58be5). This Mac draws a paired computer's panels: the mount store moved from the phone core into crates/remote-client (phones unchanged); remote panel references remote:<server>:panel:… with typed context, persisted in tabs and recents; a source-aware PluginView (rows, read-only terminals and files, scenes and images all looked up on the other computer, never locally); the conversation drawer and pane picker list the other computer's panels for its threads and projects; keys through the same path as local panels; offline keeps the last tree greyed with a banner; the computer chip (hal_sdk::remote) on every remote pane's title, tab and picker rows. Reviewed: code (thread 56debdf3, signed off on afd58be5) and visual (thread 32c0e8d8, signed off on afd58be5). Left for T-cm5e: the Files plugin polls on the other computer for a remote view; a remote thread's Session tab.",
+      "thread": "Pairing Macs for session sharing"
+    }
+  ],
   "created": 1796237619,
   "description": "Stage 1b of T-4e3o; the design is `docs/design/desktop-remote-panels.md`. A is the Mac you sit at.\n\n- Move the protocol part of `mobile/core/src/mounted.rs` into `crates/remote-client`: remounts, `not_offered` waits, slots, rows and inputs. The phone layer keeps its UniFFI model and its behaviour (phone form factor on remount, input replay). Key the store by server, connection generation and mount. A fresh Welcome remounts parents before children and drops old rows, commands and resources. Reject late replies. Forget clears mounts, trees and persisted tabs.\n- A remote panel reference, `remote:<server>:panel:<plugin>/<panel>`, with typed context (B's own thread and project ids) and opaque props. Persist it in tabs and recents, and resolve it before any local plugin lookup (`src/plugins/view.rs:2110`). Resource references B's panels open (files, terminals) get the same form.\n- A source-aware `PluginView`: tree, events, rows (`ListRows`, visible rows only), read-only terminal and file adapters, vector scenes namespaced per connection and plugin, and images through `src/computers/images.rs`. Received trees go through the same validator. Local fallbacks are unreachable from a remote view.\n- For a thread or project on B, the conversation drawer and pane picker list B's computer catalog. B's app panels go under B's sidebar section.\n- Offline: keep the last tree greyed, and disable every interaction.\n- Keys: A's keymap picks a logical key or command id, which is sent as `ViewCommand` or `ViewKey`. B's declarations bind only while the remote view is focused. Inputs are keyed by mount and input id.\n- Older, offline or ungranted servers keep the local panels' messages, which now say which case it is. The `NOT_HERE` guard stays.\n- Tests: a server-only plugin; identical plugin, process and file ids on A and B; reconnect; forget while offline.",
   "id": "T-mxmq",
@@ -8,7 +15,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Remote panels 1b/3: draw a paired computer's panels on this Mac (A side)",
-  "updated": 1796237619
+  "updated": 1796252244
 }

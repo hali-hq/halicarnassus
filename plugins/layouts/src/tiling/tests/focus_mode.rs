@@ -67,6 +67,7 @@ fn empty_ctx() -> Ctx {
         live: OnceCell::new(),
         threads: OnceCell::new(),
         now: OnceCell::new(),
+        computers: OnceCell::new(),
         open: Vec::new(),
         panes: 3,
         focused: 3,

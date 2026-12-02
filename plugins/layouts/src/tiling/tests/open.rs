@@ -409,6 +409,29 @@ fn remote_panes_are_repaired_only_once_confirmed_gone() {
 }
 
 #[test]
+fn a_forgotten_computers_panels_close_and_a_paired_ones_stay() {
+    use host::Existence as E;
+    const GONE: &str = "remote:0123456789abcdef:panel:hal.background/main";
+    const KEPT: &str = "remote:fedcba9876543210:panel:hal.background/main";
+    let presence = |id: &str| if id.starts_with(GONE) { E::Forgotten } else { E::Present };
+    let mut t = Tiling::default();
+    let mut next = t.next_id;
+    let mut p = Pane::new(10, GONE.to_owned());
+    p.add_tab(KEPT);
+    p.add_tab(&format!("{GONE}#ctx={{\"thread\":\"t\"}}"));
+    assert!(p.switch_tab(0));
+    t.root.insert(3, p, Axis::Horizontal, false, &mut next);
+    t.root.pane_mut(3).unwrap().show = KEPT.into();
+    assert!(t.repair_threads(vec![local("l1", 5)], None, presence));
+    // The pane showing it shows its picker; its hidden tab closed.
+    let pane = t.root.pane(10).unwrap();
+    assert_eq!(pane.show, "");
+    assert_eq!(pane.tab_shows().iter().filter(|s| s.starts_with(GONE)).count(), 0);
+    assert!(pane.tab_shows().contains(&KEPT));
+    assert_eq!(t.root.pane(3).unwrap().show, KEPT);
+}
+
+#[test]
 fn remote_pane_title_uses_remote_thread_title() {
     const REMOTE_REF: &str = "thread:remote:0123456789abcdef:t1";
     assert_eq!(
@@ -626,4 +649,41 @@ fn sole_project_only_matches_a_single_usable_project() {
     assert_eq!(sole_project_in(&[local("/a")], &["remote:srv1:/r".into()]), None);
     assert_eq!(sole_project_in(&[], &["remote:srv1:/r".into()]), Some("remote:srv1:/r".into()));
     assert_eq!(sole_project_in(&[], &["remote:srv1:/r1".into(), "remote:srv1:/r2".into()]), None);
+}
+
+#[test]
+fn another_computers_panels_are_told_from_its_threads_and_folders() {
+    let r = "remote:0123456789abcdef:";
+    assert_eq!(
+        hal_sdk::remote::computer_reference(&format!(
+            "{r}panel:hal.usage/card#ctx={{\"project\":\"/a:b\"}}"
+        )),
+        Some(("0123456789abcdef", "panel:hal.usage/card"))
+    );
+    assert_eq!(
+        hal_sdk::remote::computer_reference(&format!("{r}file:/srv/x.rs")),
+        Some(("0123456789abcdef", "file:/srv/x.rs"))
+    );
+    assert_eq!(hal_sdk::remote::computer_reference(&format!("{r}3f2c-uuid")), None);
+    assert_eq!(hal_sdk::remote::computer_reference(&format!("{r}/srv/a:b")), None);
+    assert_eq!(hal_sdk::remote::computer_reference("panel:hal.usage/card"), None);
+}
+
+#[test]
+fn every_kind_of_pane_on_another_computer_names_it_and_local_ones_dont() {
+    use hal_sdk::remote::pane_server;
+    let s = "0123456789abcdef";
+    for remote in [
+        format!("thread:remote:{s}:3f2c-uuid"),
+        format!("thread:remote:{s}:new-1"),
+        format!("remote:{s}:panel:hal.usage/card"),
+        format!("remote:{s}:file:/srv/a.rs#ctx={{\"project\":\"/srv\"}}"),
+        format!("terminal:remote:{s}:term-2"),
+    ] {
+        assert_eq!(pane_server(&remote), Some(s), "{remote}");
+    }
+    for local in ["thread:3f2c-uuid", "panel:hal.files/files", "file:/Users/me/a.rs", "", "remote:"]
+    {
+        assert_eq!(pane_server(local), None, "{local}");
+    }
 }
