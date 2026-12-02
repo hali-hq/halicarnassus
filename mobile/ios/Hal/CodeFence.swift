@@ -31,6 +31,7 @@ struct CodeFence: View {
 /// label) and Copy. Lines scroll sideways, or with `wrap` wrap and stop at
 /// `maxLines` (Copy still takes it all).
 struct CodeBlock: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let code: String
     var label: String?
     var error = false
@@ -77,7 +78,7 @@ struct CodeBlock: View {
             .padding(.vertical, 4)
             Rectangle().fill(border).frame(height: 1)
             let text = Text(code)
-                .font(.code(13))
+                .font(.code(13, typeSize))
                 .lineSpacing(4)
                 .foregroundStyle(error ? HalColors.danger : HalColors.text)
                 .textSelection(.enabled)
@@ -104,8 +105,8 @@ struct CodeBlock: View {
                     .padding(.vertical, 8)
             }
         }
-        .background(HalColors.codeBg, in: RoundedRectangle(cornerRadius: HalRadius.card))
-        .overlay(RoundedRectangle(cornerRadius: HalRadius.card).stroke(border))
+        .background(HalColors.codeBg, in: RoundedRectangle(cornerRadius: HalRadii.card))
+        .overlay(RoundedRectangle(cornerRadius: HalRadii.card).stroke(border))
         .accessibilityIdentifier("codeBlock")
     }
 }

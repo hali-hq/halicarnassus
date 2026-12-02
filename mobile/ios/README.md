@@ -6,12 +6,19 @@ connection, encryption, state, path choice and markdown. The Swift side only
 adds what iOS has to do itself (TCP sockets, timers, the Keychain, network
 changes) and the screens. It runs on iOS 18 and later (iPhone and iPad).
 
-So far (stages 1 to 4 of T-rbdz): pairing by pasting the pairing code,
-several Macs, the drawer and each project's hub with its threads, the
-conversation (its transcript, the composer, approvals and questions, and new
-threads), and plugin views: a project's panels in its hub's tabs, a
-conversation's beside it, app-wide ones from the drawer, and code blocks a
-Mac plugin draws, in conversations too.
+It has (stages 1 to 5 of T-rbdz): pairing by scanning the Mac's QR code
+or pasting its text, several Macs, the drawer and each project's hub with
+its threads, the conversation (its transcript, the composer, approvals and
+questions, and new threads), plugin views (a project's panels in its hub's
+tabs, a conversation's beside it, app-wide ones from the drawer, and code
+blocks a Mac plugin draws), Settings, the themes and text sizes, the Mac's
+app icons, and notifications while the app runs.
+
+Notifications come over each Mac's own connection, so only while the app is
+open or for about half a minute after it leaves the screen (then its
+connections pause). Notifications while it's closed need push (APNs,
+T-pulb). Scanning needs a camera, so it's untested until someone runs the app
+on a device; the Simulator has none, and the Scan button is hidden there.
 
 - `Hal/`: the app.
   - `SocketTransport.swift`: the core's sockets on `NWConnection`: reads in
@@ -71,12 +78,35 @@ Mac plugin draws, in conversations too.
     - `ThemeTokens.swift`: the token table plugins' colors resolve against.
     - `DebugPanel.swift`: debug builds launched with
       `-hal-debug-panel panel:fake/kitchen-sink` show a panel on its own.
-  - `PairView.swift`, `SettingsView.swift`, `Common.swift`, `Theme.swift`: the
-    other screens and shared pieces.
+  - `PairView.swift`, `QRScanner.swift`: pairing, by VisionKit's data scanner
+    (where there's a camera) or pasted text, both read by `pairingInfo(fromText:)`.
+  - `SettingsView.swift`, `AppearanceView.swift`, `SettingsStrings.swift`:
+    Settings (the Macs, notifications, Appearance) and the Appearance sheet the
+    first pairing offers (text size, theme, app icon).
+  - `Theme.swift`: the themes (System, Dark, Light, OLED Black, Glass), their
+    palettes and the colors the screens draw with (`HalColors`, dynamic colors
+    that resolve by light or dark and the theme's variant, a UIKit trait), the
+    text sizes (Dynamic Type steps from the phone's) and `HalRadii`.
+    `ThemeTokens.swift` turns a palette into the token table plugins draw with.
+  - `AppIcon.swift`: the seven app icons, as alternate icons.
+    `Assets.xcassets` holds them and their art for the picker, made by
+    `make-icons.sh` from the Mac's renders (full-bleed and square).
+  - `Notifications.swift`: thread notifications (finished, needs input,
+    failed), their settings, de-duplication, and opening a tapped one's thread.
+  - `Common.swift`, `ThreadTheme.swift`: shared pieces.
 - `HalTests/`: unit tests (the credential store, a disposed connection
   letting go of its core, tool groups, transcript patches, drafts, the
-  composer's labels).
-- `HalUITests/`: the UI tests `smoke-test.sh` runs.
+  composer's labels, pairing text, appearance and notification settings,
+  notification text and de-duplication, the palettes and the icons).
+- `HalUITests/`: the UI tests `smoke-test.sh` runs. `DesignShotsUITests`
+  isn't a test: it screenshots the screens a design pass looks at (pairing,
+  the codes, Appearance, the drawer, a hub, a thread with the keyboard and
+  its model sheet, Settings, Add Mac, the unreadable store), and is skipped
+  unless `HAL_DESIGN_SHOTS` names a folder. Its environment is the smoke
+  test's (`TEST_RUNNER_HAL_PAIR_LINK_5`), plus `HAL_DESIGN_ARGS` for launch
+  arguments: `-appearance.theme glass -appearance.fontScale xl` pick the
+  theme and text size. `HAL_DESIGN_TAG` names the set. Set the Simulator's
+  own text size with `simctl ui <device> content_size …`.
 - `project.yml`: the Xcode project, for XcodeGen. `Hal.xcodeproj` is
   generated from it and not checked in.
 - `build-core.sh`: builds the core for iOS and the Simulator, generates the
@@ -196,7 +226,15 @@ viewer, a reply streaming in and scrolled up mid-reply, Stop, the model and
 context sheets, a thread's draft and a new thread's draft kept across a
 restart, a tool group opened, plugin-drawn code blocks, an approval and two
 questions answered, a new thread started from its draft, and Undo for a
-discarded draft.
+discarded draft. A fifth ("Settings Mac") takes Settings'
+(`HalUITests/SettingsUITests.swift`): no Scan button without a camera, the
+theme and text size picked on the pairing screen and kept across a restart,
+Settings with its Mac, notifications and Appearance, the Glass and OLED themes
+on the hub and a thread, an alternate icon (answering iOS's alert),
+notifications allowed when turned on (iOS's prompt), a notification for a
+thread that finishes while the app is in the background, tapped to open it,
+and another found in Notification Center. The app is uninstalled before each
+run, so iOS asks for notifications again.
 It also checks the screen for a store that can't be read (`-hal-unreadable`,
 debug builds). It shuts the device down and stops the fake hosts when it's
 done.

@@ -202,7 +202,7 @@ struct SheetOptionRow: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .frame(minHeight: 56)
-            .background(selected ? HalColors.accentSoft : .clear, in: RoundedRectangle(cornerRadius: HalRadius.control))
+            .background(selected ? HalColors.accentSoft : .clear, in: RoundedRectangle(cornerRadius: HalRadii.control))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -314,9 +314,9 @@ private struct EffortChip: View {
                 .foregroundStyle(selected ? HalColors.text : HalColors.textMuted)
                 .padding(.horizontal, 14)
                 .frame(minHeight: 44)
-                .background(selected ? HalColors.accentSoft : .clear, in: RoundedRectangle(cornerRadius: HalRadius.control))
+                .background(selected ? HalColors.accentSoft : .clear, in: RoundedRectangle(cornerRadius: HalRadii.control))
                 .overlay(
-                    RoundedRectangle(cornerRadius: HalRadius.control)
+                    RoundedRectangle(cornerRadius: HalRadii.control)
                         .stroke(selected ? HalColors.accent : HalColors.border))
         }
         .buttonStyle(.plain)
@@ -419,11 +419,11 @@ private struct ContextRow: View {
     var body: some View {
         HStack(spacing: 10) {
             if let swatch {
-                RoundedRectangle(cornerRadius: HalRadius.badge)
+                RoundedRectangle(cornerRadius: HalRadii.badge)
                     .fill(swatch)
                     .frame(width: 12, height: 12)
                     .overlay {
-                        if outlined { RoundedRectangle(cornerRadius: HalRadius.badge).stroke(HalColors.border) }
+                        if outlined { RoundedRectangle(cornerRadius: HalRadii.badge).stroke(HalColors.border) }
                     }
             }
             Text(name)

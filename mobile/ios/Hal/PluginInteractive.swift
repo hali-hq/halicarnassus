@@ -64,6 +64,7 @@ func splitWeights(_ count: Int, _ sizes: [Float]) -> [CGFloat] {
 // MARK: Text input
 
 struct PluginTextInput: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let ctx: TreeContext
     let id: String
     let value: String
@@ -97,7 +98,7 @@ struct PluginTextInput: View {
 
     var body: some View {
         let t = style.text
-        let size = UIFontMetrics(forTextStyle: .body).scaledValue(for: CGFloat(t.size ?? 15))
+        let size = typeSize.scaled(CGFloat(t.size ?? 15))
         let explicitChrome = style.background != nil || style.border.hasAny
         let shape = RoundedRectangle(cornerRadius: explicitChrome ? CGFloat(style.radius) : HalRadii.control)
         let rev = ctx.rev
@@ -441,6 +442,7 @@ struct TabButton: View {
 /// A terminal's screen, read only: fetched when shown, and again (at most
 /// once a second) while it's on screen and has new output.
 struct PluginTerminal: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let ctx: TreeContext
     let process: String
     let style: UiStyle
@@ -460,7 +462,7 @@ struct PluginTerminal: View {
                 if let screen, screen.lines.contains(where: { !$0.isEmpty }) {
                     ScrollView([.vertical, .horizontal]) {
                         Text(screen.lines.joined(separator: "\n"))
-                            .font(.system(size: 12.5, design: .monospaced))
+                            .font(.code(12.5, typeSize))
                             .foregroundStyle(HalColors.text)
                             .lineSpacing(3)
                             .fixedSize()
@@ -532,6 +534,7 @@ private struct CodeFrame<Content: View>: View {
 /// (30 pages kept), with line numbers when asked. Long lines scroll sideways
 /// together.
 struct PluginFileView: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let ctx: TreeContext
     let file: UInt32
     let lineNumbers: Bool
@@ -584,12 +587,12 @@ struct PluginFileView: View {
                                 HStack(alignment: .top, spacing: 10) {
                                     if lineNumbers {
                                         Text("\(index + 1)")
-                                            .font(.system(size: 12, design: .monospaced))
+                                            .font(.code(12, typeSize))
                                             .foregroundStyle(HalColors.textFaint)
                                             .frame(width: CGFloat(digits * 8), alignment: .trailing)
                                     }
                                     Text(line ?? " ")
-                                        .font(.system(size: 12.5, design: .monospaced))
+                                        .font(.code(12.5, typeSize))
                                         .foregroundStyle(HalColors.text)
                                         .fixedSize()
                                 }

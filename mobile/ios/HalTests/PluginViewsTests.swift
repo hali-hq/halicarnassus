@@ -189,8 +189,8 @@ final class PluginViewsTests: XCTestCase {
     }
 
     func testThemeTokensAreRgbaAndComplete() {
-        let dark = pluginThemeTokens(dark: true)
-        let light = pluginThemeTokens(dark: false)
+        let dark = pluginThemeTokens(.dark)
+        let light = pluginThemeTokens(.light)
         XCTAssertEqual(dark["app-bg"], 0x0E0E_10FF)
         XCTAssertEqual(light["accent"], 0x8B6B_3DFF)
         XCTAssertEqual(dark["accent-soft"], 0xD8BC_8C2A)

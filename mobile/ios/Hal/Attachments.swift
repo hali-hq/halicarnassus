@@ -91,8 +91,8 @@ struct AttachmentRow: View {
                             }
                         }
                         .frame(width: 84, height: 84)
-                        .clipShape(RoundedRectangle(cornerRadius: HalRadius.card))
-                        .overlay(RoundedRectangle(cornerRadius: HalRadius.card).stroke(HalColors.border))
+                        .clipShape(RoundedRectangle(cornerRadius: HalRadii.card))
+                        .overlay(RoundedRectangle(cornerRadius: HalRadii.card).stroke(HalColors.border))
                         .overlay {
                             if attachment.ref == nil { PulsingDot(size: 11, color: HalColors.textFaint).frame(width: 11, height: 11) }
                         }

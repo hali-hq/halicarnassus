@@ -309,22 +309,25 @@ private struct ThreadContent: View {
                             Composer(model: model, onAttach: { picking = true })
                         }
                         .background {
-                            // Lines peeking out under the composer fade out at the screen's edge.
+                            // Lines peeking out under the composer fade out at the
+                            // screen's edge, or the keyboard's: the container's safe
+                            // area only, so with the keyboard up the opaque part stays
+                            // above it rather than going behind it.
                             VStack(spacing: 0) {
                                 Spacer(minLength: 0)
                                 LinearGradient(
-                                    colors: [HalColors.appBg.opacity(0), HalColors.appBg], startPoint: .top,
-                                    endPoint: .bottom
+                                    colors: [HalColors.canvasBottom.opacity(0), HalColors.canvasBottom],
+                                    startPoint: .top, endPoint: .bottom
                                 )
                                 .frame(height: 48)
-                                HalColors.appBg.frame(height: 24)
+                                HalColors.canvasBottom.frame(height: 24)
                             }
-                            .ignoresSafeArea(edges: .bottom)
+                            .ignoresSafeArea(.container, edges: .bottom)
                             .allowsHitTesting(false)
                         }
                     }
             }
-            .background(HalColors.appBg)
+            .background(HalCanvas())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -337,7 +340,7 @@ private struct ThreadContent: View {
                     ToolbarItem(placement: .topBarTrailing) { PanelsButton(toggle: panels) }
                 }
             }
-            .toolbarBackground(HalColors.appBg, for: .navigationBar)
+            .toolbarBackground(HalColors.barBg, for: .navigationBar)
         }
         .environment(\.halMachine, machine)
         // An object, not a closure: it stays equal, so nothing reading it redraws for it.
@@ -595,6 +598,7 @@ private struct PanelsButton: View {
 }
 
 private struct TitleView: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let machine: Machine
     let threadId: String
 
@@ -616,7 +620,7 @@ private struct TitleView: View {
             }
             HStack(spacing: 5) {
                 if let branch = thread?.branch {
-                    Text(branch).font(.code(11)).foregroundStyle(HalColors.textFaint).lineLimit(1)
+                    Text(branch).font(.code(11, typeSize)).foregroundStyle(HalColors.textFaint).lineLimit(1)
                     Text("·").font(.caption2).foregroundStyle(HalColors.textFaint)
                 }
                 Text(running ? Strings.threadRunning : Strings.threadIdle)
@@ -653,7 +657,7 @@ struct ToastView: View {
             .foregroundStyle(HalColors.appBg)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(HalColors.text.opacity(0.9), in: RoundedRectangle(cornerRadius: HalRadius.menu))
+            .background(HalColors.text.opacity(0.9), in: RoundedRectangle(cornerRadius: HalRadii.menu))
             .padding(.horizontal, 16)
             .transition(.opacity)
             .accessibilityIdentifier("toast")
@@ -707,8 +711,8 @@ private struct Composer: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(HalColors.menuBg, in: RoundedRectangle(cornerRadius: HalRadius.menu))
-                .overlay(RoundedRectangle(cornerRadius: HalRadius.menu).stroke(HalColors.borderStrong))
+                .background(HalColors.menuBg, in: RoundedRectangle(cornerRadius: HalRadii.menu))
+                .overlay(RoundedRectangle(cornerRadius: HalRadii.menu).stroke(HalColors.borderStrong))
                 .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
                 .accessibilityIdentifier("composer.outbox")
             }
@@ -780,9 +784,9 @@ private struct Composer: View {
             }
             .padding(.top, 12)
             .padding(.bottom, 6)
-            .background(HalColors.menuBg, in: RoundedRectangle(cornerRadius: HalRadius.sheet))
+            .background(HalColors.menuBg, in: RoundedRectangle(cornerRadius: HalRadii.sheet))
             .overlay(
-                RoundedRectangle(cornerRadius: HalRadius.sheet)
+                RoundedRectangle(cornerRadius: HalRadii.sheet)
                     .stroke(focused ? HalColors.accent.opacity(0.6) : HalColors.borderStrong)
             )
             .shadow(color: .black.opacity(0.12), radius: 10, y: 3)

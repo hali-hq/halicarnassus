@@ -388,8 +388,8 @@ private struct MarkdownTable: View {
                         }
                     }
                 }
-                .clipShape(RoundedRectangle(cornerRadius: HalRadius.card))
-                .overlay(RoundedRectangle(cornerRadius: HalRadius.card).stroke(HalColors.border))
+                .clipShape(RoundedRectangle(cornerRadius: HalRadii.card))
+                .overlay(RoundedRectangle(cornerRadius: HalRadii.card).stroke(HalColors.border))
                 .padding(1)
             }
         }

@@ -360,20 +360,32 @@ struct NodeView: View, Equatable {
 
 /// Text in a node's inherited style.
 func styledText(_ content: String, _ t: UiText) -> some View {
-    let size = UIFontMetrics(forTextStyle: .body).scaledValue(for: CGFloat(t.size ?? Float(defaultTextSize)))
-    let lineHeight = CGFloat(t.lineHeight ?? Float(defaultLineHeight))
-    var font = Font.system(size: size, weight: t.weight.fontWeight, design: t.mono ? .monospaced : .default)
-    if t.italic { font = font.italic() }
-    return Text(content)
-        .font(font)
-        .foregroundStyle(Color(rgba: t.color))
-        .underline(t.underline)
-        .strikethrough(t.strikethrough)
-        .lineSpacing(max(size * (lineHeight - 1.2), 0))
-        .multilineTextAlignment(t.align.textAlignment)
-        .lineLimit(t.truncate || t.nowrap ? 1 : nil)
-        .truncationMode(.tail)
-        .fixedSize(horizontal: t.nowrap && !t.truncate, vertical: false)
+    StyledText(content: content, t: t)
+}
+
+/// Text in a node's style, at its size scaled by the text size (Settings'
+/// on the phone's).
+private struct StyledText: View {
+    let content: String
+    let t: UiText
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        let size = typeSize.scaled(CGFloat(t.size ?? Float(defaultTextSize)))
+        let lineHeight = CGFloat(t.lineHeight ?? Float(defaultLineHeight))
+        var font = Font.system(size: size, weight: t.weight.fontWeight, design: t.mono ? .monospaced : .default)
+        if t.italic { font = font.italic() }
+        return Text(content)
+            .font(font)
+            .foregroundStyle(Color(rgba: t.color))
+            .underline(t.underline)
+            .strikethrough(t.strikethrough)
+            .lineSpacing(max(size * (lineHeight - 1.2), 0))
+            .multilineTextAlignment(t.align.textAlignment)
+            .lineLimit(t.truncate || t.nowrap ? 1 : nil)
+            .truncationMode(.tail)
+            .fixedSize(horizontal: t.nowrap && !t.truncate, vertical: false)
+    }
 }
 
 extension UiTextAlign {

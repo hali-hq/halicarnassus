@@ -57,6 +57,10 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Halicarnassus connects to your Mac over your local network.
+        INFOPLIST_KEY_NSCameraUsageDescription: Halicarnassus scans the pairing QR code your Mac shows.
+        # The icons (make-icons.sh): Original, and the six Settings offers.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: AppIcon-PaleBlue AppIcon-Blueprint AppIcon-Midday AppIcon-GoldenHour AppIcon-Night AppIcon-Storm
 
   HalTests:
     type: bundle.unit-test

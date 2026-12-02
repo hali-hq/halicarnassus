@@ -30,7 +30,7 @@
             let host = PanelHosts.shared.host(machine, scope: "debug:\(show)", project: nil)
             NavigationStack {
                 MountedPanelView(machine: machine, host: host, show: show, scope: .app, title: show)
-                    .background(HalColors.appBg)
+                    .background(HalCanvas())
                     .navigationTitle(show)
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {

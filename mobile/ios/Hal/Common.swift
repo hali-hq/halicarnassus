@@ -294,7 +294,7 @@ struct BackgroundStatusChips: View {
         .foregroundStyle(tint)
         .padding(.horizontal, 5)
         .padding(.vertical, 2)
-        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: HalRadii.badge))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(label)
     }

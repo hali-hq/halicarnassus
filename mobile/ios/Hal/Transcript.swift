@@ -128,6 +128,7 @@ struct ToolGroupHeaderView: View {
 /// A call's icon and one line: a `hal` call's title and the words left
 /// over, else the tool's name and its summary.
 private struct ToolLabel: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let tool: ToolView
     /// A call waiting for approval reads a shade darker.
     let emphasized: Bool
@@ -143,7 +144,7 @@ private struct ToolLabel: View {
                     .foregroundStyle(HalColors.accent)
                     .frame(width: 17)
                 (Text(call.title).foregroundColor(name)
-                    + Text(call.detail.isEmpty ? "" : "  " + call.detail).font(.code(13)).foregroundColor(summary))
+                    + Text(call.detail.isEmpty ? "" : "  " + call.detail).font(.code(13, typeSize)).foregroundColor(summary))
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
             } else {
@@ -157,7 +158,7 @@ private struct ToolLabel: View {
                     .lineLimit(1)
                     .fixedSize()
                 Text(tool.summary)
-                    .font(.code(13))
+                    .font(.code(13, typeSize))
                     .foregroundStyle(summary)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -228,9 +229,9 @@ private struct UserMessage: View {
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .background(bubble, in: RoundedRectangle(cornerRadius: HalRadius.sheet))
+                    .background(bubble, in: RoundedRectangle(cornerRadius: HalRadii.sheet))
                     .overlay(
-                        RoundedRectangle(cornerRadius: HalRadius.sheet)
+                        RoundedRectangle(cornerRadius: HalRadii.sheet)
                             .stroke(fromOther ? HalColors.accentSoft : HalColors.border)
                     )
                     .accessibilityIdentifier("transcript.user")
@@ -336,8 +337,8 @@ private struct ToolRow: View {
                 }
             }
             .padding(12)
-            .background(HalColors.warningCardBg, in: RoundedRectangle(cornerRadius: HalRadius.menu))
-            .overlay(RoundedRectangle(cornerRadius: HalRadius.menu).stroke(HalColors.warning.opacity(0.35)))
+            .background(HalColors.warningCardBg, in: RoundedRectangle(cornerRadius: HalRadii.menu))
+            .overlay(RoundedRectangle(cornerRadius: HalRadii.menu).stroke(HalColors.warning.opacity(0.35)))
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("transcript.permission")
         } else {
@@ -464,8 +465,8 @@ private struct PermissionButtons: View {
             .foregroundStyle(HalColors.text)
             .padding(.horizontal, 12)
             .frame(minHeight: 40)
-            .background(HalColors.menuBg, in: RoundedRectangle(cornerRadius: HalRadius.control))
-            .overlay(RoundedRectangle(cornerRadius: HalRadius.control).stroke(HalColors.borderStrong))
+            .background(HalColors.menuBg, in: RoundedRectangle(cornerRadius: HalRadii.control))
+            .overlay(RoundedRectangle(cornerRadius: HalRadii.control).stroke(HalColors.borderStrong))
             .accessibilityIdentifier("permission.always")
         }
         Button(Strings.permissionAllow) {
@@ -478,7 +479,7 @@ private struct PermissionButtons: View {
         .padding(.horizontal, 16)
         .frame(minHeight: 40)
         .background(
-            answered ? HalColors.surfaceHover : HalColors.accent, in: RoundedRectangle(cornerRadius: HalRadius.control)
+            answered ? HalColors.surfaceHover : HalColors.accent, in: RoundedRectangle(cornerRadius: HalRadii.control)
         )
         .accessibilityIdentifier("permission.allow")
     }
@@ -583,8 +584,8 @@ private struct QuestionCard: View {
                         .font(.callout)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 10)
-                        .background(HalColors.appBg, in: RoundedRectangle(cornerRadius: HalRadius.control))
-                        .overlay(RoundedRectangle(cornerRadius: HalRadius.control).stroke(HalColors.borderStrong))
+                        .background(HalColors.appBg, in: RoundedRectangle(cornerRadius: HalRadii.control))
+                        .overlay(RoundedRectangle(cornerRadius: HalRadii.control).stroke(HalColors.borderStrong))
                         .accessibilityIdentifier("question.other")
                     }
                 }
@@ -602,14 +603,14 @@ private struct QuestionCard: View {
                 .foregroundStyle(ready ? HalColors.onAccent : HalColors.textFaint)
                 .padding(.horizontal, 16)
                 .frame(minHeight: 40)
-                .background(ready ? HalColors.accent : HalColors.surfaceHover, in: RoundedRectangle(cornerRadius: HalRadius.control))
+                .background(ready ? HalColors.accent : HalColors.surfaceHover, in: RoundedRectangle(cornerRadius: HalRadii.control))
                 .disabled(!ready)
                 .accessibilityIdentifier("question.submit")
             }
         }
         .padding(12)
-        .background(HalColors.accentCardBg, in: RoundedRectangle(cornerRadius: HalRadius.menu))
-        .overlay(RoundedRectangle(cornerRadius: HalRadius.menu).stroke(HalColors.accent.opacity(0.4)))
+        .background(HalColors.accentCardBg, in: RoundedRectangle(cornerRadius: HalRadii.menu))
+        .overlay(RoundedRectangle(cornerRadius: HalRadii.menu).stroke(HalColors.accent.opacity(0.4)))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("transcript.question")
     }
@@ -646,9 +647,9 @@ private struct OptionRow: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .frame(minHeight: 48)
-            .background(selected ? HalColors.surface : HalColors.appBg, in: RoundedRectangle(cornerRadius: HalRadius.control))
+            .background(selected ? HalColors.surface : HalColors.appBg, in: RoundedRectangle(cornerRadius: HalRadii.control))
             .overlay(
-                RoundedRectangle(cornerRadius: HalRadius.control).stroke(selected ? HalColors.accent : HalColors.border)
+                RoundedRectangle(cornerRadius: HalRadii.control).stroke(selected ? HalColors.accent : HalColors.border)
             )
             .contentShape(Rectangle())
         }
@@ -755,9 +756,9 @@ private struct NoticeRow: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(error ? HalColors.dangerCardBg : HalColors.surface, in: RoundedRectangle(cornerRadius: HalRadius.card))
+        .background(error ? HalColors.dangerCardBg : HalColors.surface, in: RoundedRectangle(cornerRadius: HalRadii.card))
         .overlay(
-            RoundedRectangle(cornerRadius: HalRadius.card)
+            RoundedRectangle(cornerRadius: HalRadii.card)
                 .stroke(error ? HalColors.danger.opacity(0.3) : HalColors.border))
     }
 }

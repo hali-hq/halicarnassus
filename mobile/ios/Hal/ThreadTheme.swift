@@ -1,52 +1,23 @@
 import SwiftUI
 import UIKit
 
-/// The conversation's colors and shapes, beyond `HalColors`' and
-/// `ThemeTokens.swift`'s (Android's `HalColors` and `HalShapes`). Cards are
-/// opaque: the tints composed over the app's background, as Android's
-/// `*CardBg`.
-extension HalColors {
-    static let accentCardBg = pair(
-        light: over(0x8B6B3D, 0x24, 0xF6F1E4), dark: over(0xD8BC8C, 0x2A, 0x0E0E10))
-    static let dangerCardBg = pair(
-        light: over(0xDC2626, 0x14, 0xF6F1E4), dark: over(0xF87171, 0x20, 0x0E0E10))
-
-    private static func pair(light: UInt32, dark: UInt32) -> Color {
-        Color(
-            uiColor: UIColor { traits in
-                let value = traits.userInterfaceStyle == .dark ? dark : light
-                return UIColor(
-                    red: CGFloat((value >> 16) & 0xFF) / 255, green: CGFloat((value >> 8) & 0xFF) / 255,
-                    blue: CGFloat(value & 0xFF) / 255, alpha: 1)
-            })
-    }
-
-    /// `color` at `alpha` (0–255) over `bg`, as one opaque color.
-    private static func over(_ color: UInt32, _ alpha: UInt32, _ bg: UInt32) -> UInt32 {
-        let a = Double(alpha) / 255
-        var out: UInt32 = 0
-        for shift in [16, 8, 0] as [UInt32] {
-            let fg = Double((color >> shift) & 0xFF)
-            let back = Double((bg >> shift) & 0xFF)
-            out |= UInt32((fg * a + back * (1 - a)).rounded()) << shift
-        }
-        return out
-    }
-}
-
-/// Corner radii (Android's `HalRadii`).
-enum HalRadius {
-    static let badge: CGFloat = 4
-    static let item: CGFloat = 6
-    static let control: CGFloat = 8
-    static let card: CGFloat = 8
-    static let menu: CGFloat = 10
-    static let sheet: CGFloat = 16
-}
-
 extension Font {
-    /// Code and tool summaries.
-    static func code(_ size: CGFloat) -> Font { .system(size: size, design: .monospaced) }
+    /// Code and tool summaries: `size` points at the phone's default text
+    /// size, scaled to `typeSize` (Settings' text size on the phone's).
+    static func code(_ size: CGFloat, _ typeSize: DynamicTypeSize) -> Font {
+        .system(size: typeSize.scaled(size), design: .monospaced)
+    }
+}
+
+extension DynamicTypeSize {
+    /// `size` points at the default size (Large), scaled to this one as body
+    /// text is: for text drawn at a fixed size (code, plugin views), so the
+    /// text size in Settings reaches it too. `UIFontMetrics` alone goes by
+    /// the phone's own size, not SwiftUI's environment.
+    func scaled(_ size: CGFloat) -> CGFloat {
+        UIFontMetrics(forTextStyle: .body).scaledValue(
+            for: size, compatibleWith: UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(self)))
+    }
 }
 
 /// A word on a soft tint: "Denied", "Needs approval", a question's header.
@@ -62,7 +33,7 @@ struct HalPill: View {
             .lineLimit(1)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
-            .background(bg, in: RoundedRectangle(cornerRadius: HalRadius.badge))
+            .background(bg, in: RoundedRectangle(cornerRadius: HalRadii.badge))
     }
 }
 
@@ -86,4 +57,49 @@ struct ToolbarChip<Label: View>: View {
         .accessibilityLabel(hint)
         .accessibilityAddTraits(.isButton)
     }
+}
+
+/// The app's primary button (Android's filled `Button`): text in the
+/// background's color on the accent, as the Allow and Send buttons are; when
+/// disabled, faint text in an outline.
+struct HalPrimaryButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: HalRadii.control, style: .continuous)
+        configuration.label
+            .font(.body.weight(.semibold))
+            .foregroundStyle(isEnabled ? HalColors.onAccent : HalColors.textFaint)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .padding(.horizontal, 16)
+            .background(isEnabled ? HalColors.accent : .clear, in: shape)
+            .overlay(shape.strokeBorder(isEnabled ? .clear : HalColors.border, lineWidth: 1))
+            .opacity(configuration.isPressed ? 0.8 : 1)
+            .contentShape(shape)
+    }
+}
+
+/// The app's secondary button: text on the surface, in an outline.
+struct HalSecondaryButtonStyle: ButtonStyle {
+    var tint: Color = HalColors.text
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: HalRadii.control, style: .continuous)
+        configuration.label
+            .font(.body.weight(.medium))
+            .foregroundStyle(tint)
+            .frame(maxWidth: .infinity, minHeight: 48)
+            .padding(.horizontal, 16)
+            .background(configuration.isPressed ? HalColors.surfaceHover : HalColors.surface, in: shape)
+            .overlay(shape.strokeBorder(HalColors.border, lineWidth: 1))
+            .contentShape(shape)
+    }
+}
+
+extension ButtonStyle where Self == HalPrimaryButtonStyle {
+    static var halPrimary: HalPrimaryButtonStyle { HalPrimaryButtonStyle() }
+}
+
+extension ButtonStyle where Self == HalSecondaryButtonStyle {
+    static var halSecondary: HalSecondaryButtonStyle { HalSecondaryButtonStyle() }
 }

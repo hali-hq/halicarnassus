@@ -1,0 +1,22 @@
+{
+  "comments": [
+    {
+      "at": 1796167237,
+      "by": "Paulius Imbrasas",
+      "text": "Not from stage 5: a clean copy of main (the merge base of ios-stage5, built in /tmp) fails the same assertion, ThreadUITests.swift:61 \"nothing earlier was read\", in its light run. So the read-back flake is on main already; stage 5's smaller default text size isn't the cause, though it may make it more frequent. Tally on ios-stage5: dark runs failed 3 of 4, light runs passed 4 of 4, and the test passed 3 of 3 on its own.",
+      "thread": "iOS 5/5: settings, appearance, icon, notifications, QR (T-m88d)"
+    }
+  ],
+  "created": 1796165433,
+  "description": "`ThreadUITests.testConversation` failed at `ThreadUITests.swift:61` (\"nothing earlier was read\") in 2 of 3 dark runs of `smoke-test.sh` on branch `ios-stage5`. It passed in all 3 light runs, and in 2 of 2 dark runs on its own.\n\nThe Mac got one `EarlierItems` request, so the batch loaded. At failure the screen recording shows the transcript at the very top of the new batch (Step 47, the loading dot above it), not near Step 58/59 where the reader was. 8 slow swipes don't cover twelve long steps, so the list most likely jumped to the batch's top: the anchoring the test checks for. Stage 3's history already notes the anchor can shift by up to a screen (it keeps the first row from before the load, not the first visible row and its offset).\n\nStage 5 made Medium (one Dynamic Type step down, as Android's 94%) the default text size, so more fits on a screen. That may be what exposes it more. Look at `Transcript.swift`'s read-back anchoring, and make the test not depend on how many rows fit on a screen.",
+  "id": "T-jjx6",
+  "labels": [
+    "mobile",
+    "ios"
+  ],
+  "priority": 3,
+  "size": "s",
+  "status": "todo",
+  "title": "iOS: reading further back sometimes jumps to the top of the loaded batch (ThreadUITests flake, on main too)",
+  "updated": 1796167237
+}

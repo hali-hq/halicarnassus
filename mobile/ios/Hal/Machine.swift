@@ -19,9 +19,15 @@ protocol MachineOwner: AnyObject {
     /// A plugin view's tap (or a link in one) opened this web page: in its
     /// panel, else the browser.
     func openUrl(_ machine: Machine, _ open: OpenUrl)
+    /// A thread finished, needs input or failed: tell the user.
+    func notify(_ machine: Machine, _ info: NotificationInfo)
+    /// That thread's notification no longer holds (answered, a new turn, gone).
+    func withdrawNotify(_ machine: Machine, threadId: String)
 }
 
 extension MachineOwner {
+    func notify(_ machine: Machine, _ info: NotificationInfo) {}
+    func withdrawNotify(_ machine: Machine, threadId: String) {}
     func draftReturned(_ machine: Machine, key: String) {}
     func openThread(_ machine: Machine, threadId: String) {}
     func openUrl(_ machine: Machine, _ open: OpenUrl) {}
@@ -176,6 +182,8 @@ final class Machine: Identifiable {
             UIPasteboard.general.string = text
             Haptics.confirm()
         }
+        for thread in changes.withdrawnNotifications { owner?.withdrawNotify(self, threadId: thread) }
+        for info in changes.notifications { owner?.notify(self, info) }
         if let thread = changes.openThread { owner?.openThread(self, threadId: thread) }
         if let open = changes.openUrl { owner?.openUrl(self, open) }
     }
@@ -215,9 +223,9 @@ final class Machine: Identifiable {
     }
 
     /// The app's colors for plugin views' theme tokens.
-    func setTheme(dark: Bool) {
+    func setTheme(_ palette: HalPalette) {
         guard !disposed else { return }
-        client.setTheme(tokens: pluginThemeTokens(dark: dark), dark: dark)
+        client.setTheme(tokens: pluginThemeTokens(palette), dark: !palette.isLight)
     }
 
     /// A web link tapped in a plugin view: its Mac plugin's panel, else the browser.

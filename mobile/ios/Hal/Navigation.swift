@@ -14,6 +14,12 @@ enum Foreground: Equatable {
     }
 }
 
+/// A thread on one Mac.
+struct OpenThreadKey: Equatable {
+    var hostId: String
+    var threadId: String
+}
+
 /// A project on one Mac: the hub on screen.
 struct OpenProject: Equatable {
     var hostId: String
@@ -39,27 +45,38 @@ struct RootView: View {
             case .loading:
                 ProgressView()
             case .unreadable(let locked):
-                VStack(spacing: 16) {
-                    Text(locked ? Strings.storeUnreadable : Strings.storeFailed)
-                        .multilineTextAlignment(.center)
-                        .accessibilityIdentifier("store.unreadable")
-                    Button(Strings.tryAgain, action: hub.retryLoad)
-                        .buttonStyle(.borderedProminent)
-                        .accessibilityIdentifier("store.retry")
-                    Button(Strings.forgetAndPair, role: .destructive, action: hub.forgetAll)
-                        .accessibilityIdentifier("store.forget")
+                // Scrolls at large text sizes, so both buttons stay reachable.
+                GeometryReader { proxy in
+                    ScrollView {
+                        VStack(spacing: 16) {
+                            Text(locked ? Strings.storeUnreadable : Strings.storeFailed)
+                                .foregroundStyle(HalColors.text)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .accessibilityIdentifier("store.unreadable")
+                            Button(Strings.tryAgain, action: hub.retryLoad)
+                                .buttonStyle(.halPrimary)
+                                .accessibilityIdentifier("store.retry")
+                            Button(Strings.forgetAndPair, role: .destructive, action: hub.forgetAll)
+                                .buttonStyle(HalSecondaryButtonStyle(tint: HalColors.danger))
+                                .accessibilityIdentifier("store.forget")
+                        }
+                        .frame(maxWidth: 480)
+                        .padding(32)
+                        .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
                 }
-                .padding(32)
             case .ready:
                 if hub.machines.isEmpty {
-                    PairView(hub: hub)
+                    PairView(hub: hub, firstPairing: true)
                 } else {
                     PairedNav(hub: hub, tabPrefs: tabPrefs)
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(HalColors.appBg)
+        .background(HalCanvas())
         .tint(HalColors.accent)
         #if DEBUG
             // Its own view: a second presentation on PairedNav (beside Add
@@ -70,14 +87,18 @@ struct RootView: View {
         // iOS flips the appearance while it snapshots a backgrounded app:
         // only an active app's counts.
         .onChange(of: colorScheme, initial: true) { _, scheme in
-            if scenePhase == .active { hub.setAppearance(dark: scheme == .dark) }
+            if scenePhase == .active { hub.setAppearance(dark: scheme == .dark, variant: variant) }
+        }
+        .onChange(of: variant) { _, variant in
+            if scenePhase == .active { hub.setAppearance(dark: colorScheme == .dark, variant: variant) }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { hub.setAppearance(dark: colorScheme == .dark) }
+            if phase == .active { hub.setAppearance(dark: colorScheme == .dark, variant: variant) }
         }
     }
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.halVariant) private var variant
     @Environment(\.scenePhase) private var scenePhase
 }
 
@@ -241,19 +262,32 @@ struct PairedNav: View {
             }
         }
         .onAppear(perform: restore)
-        // A plugin view's tap opened a conversation or a link's panel.
-        .onChange(of: hub.openRequest) { _, request in
+        // A plugin view's tap opened a conversation or a link's panel, or a
+        // notification was tapped (maybe before this screen was there).
+        .onChange(of: hub.openRequest, initial: true) { _, request in
             guard let request else { return }
             hub.openRequest = nil
             switch request {
             case .thread(let hostId, let threadId):
-                let machine = hub.machine(hostId)
-                let project = resolveProjectForThread(machine?.threads[threadId], machine?.projects ?? [])
+                // A notification of a Mac since unpaired: nothing to show.
+                guard let machine = hub.machine(hostId) else { return }
+                // On a cold launch this may come before `onAppear`'s
+                // restore: restore first (it runs once), so the last
+                // project is under the thread and doesn't replace it after.
+                restore()
+                // Over Settings or Add Mac too: the thread is what was asked for.
+                sheet = nil
+                let project = resolveProjectForThread(machine.threads[threadId], machine.projects)
                 showThread(hostId: hostId, threadId: threadId, project: project)
             case .link(let hostId, let link, let url):
                 openLink(hostId: hostId, link: link, url: url)
             }
         }
+        // The conversation on screen gets no notifications of its own.
+        .onChange(of: onScreenThread, initial: true) { _, shown in
+            hub.setOnScreenThread(hostId: shown?.hostId, threadId: shown?.threadId)
+        }
+        .onDisappear { hub.setOnScreenThread(hostId: nil, threadId: nil) }
         // Only the panels on screen keep their views mounted on the Mac.
         .onChange(of: panelScopes, initial: true) { _, scopes in
             PanelHosts.shared.retain { _, key in scopes.contains(key) || key.contains(":debug:") }
@@ -287,6 +321,12 @@ struct PairedNav: View {
         }
         // What a Mac says that belongs to no screen, over whichever shows.
         .overlay(alignment: .top) { MachineNotices(hub: hub) }
+    }
+
+    /// The conversation showing: slid in, with no app panel in its place.
+    private var onScreenThread: OpenThreadKey? {
+        guard appPanel == nil, !pane.out, case .thread(let hostId, let threadId) = foreground else { return nil }
+        return OpenThreadKey(hostId: hostId, threadId: threadId)
     }
 
     /// The project last opened on the chosen Mac, else the drawer, open.
@@ -573,7 +613,7 @@ private struct SlidingForeground: ViewModifier {
     func body(content: Content) -> some View {
         let follow = drag.direction == .right && !pane.panelsOpen ? max(0, drag.dx) : 0
         content
-            .background(HalColors.appBg)
+            .background(HalCanvas())
             .compositingGroup()
             .shadow(color: .black.opacity(pane.out && follow == 0 ? 0 : 0.25), radius: 10)
             .offset(x: pane.offset + follow)
@@ -706,7 +746,7 @@ struct NoProjectPane: View {
     var body: some View {
         NavigationStack {
             EmptyState(title: Strings.noProject, message: Strings.noProjectBody)
-                .background(HalColors.appBg)
+                .background(HalCanvas())
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         Button(action: onOpenDrawer) {

@@ -57,11 +57,26 @@ final class Hub: MachineOwner {
     /// Keeps the app running until then (iOS suspends it soon otherwise).
     @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored private let deviceName = UIDevice.current.name
-    /// The appearance plugin views are drawn in (nil until the screen says).
-    @ObservationIgnored private var dark: Bool?
+    /// The appearance plugin views are drawn in, dark and the theme's
+    /// variant (nil until the screen says).
+    @ObservationIgnored private var appearance: (dark: Bool, variant: HalVariant)?
 
-    init(store: CredentialStore = .standard()) {
+    /// Thread notifications: what they're wanted for, posting and tapping them.
+    let notifications: HalNotifications
+    /// The conversation on screen (host, thread), if one is: its
+    /// notifications are left out, and cleared when it shows.
+    @ObservationIgnored private var onScreenThread: (hostId: String, threadId: String)?
+
+    init(store: CredentialStore = .standard(), notificationPrefs: NotificationPrefs? = nil) {
         self.store = store
+        notifications = HalNotifications(prefs: notificationPrefs ?? NotificationPrefs())
+        notifications.isThreadOnScreen = { [weak self] hostId, threadId in
+            guard let self, visible, let shown = onScreenThread else { return false }
+            return shown.hostId == hostId && shown.threadId == threadId
+        }
+        notifications.onOpen = { [weak self] hostId, threadId in
+            self?.requestOpenThread(hostId: hostId, threadId: threadId)
+        }
     }
 
     /// The paired Macs and the one being paired (always a connection of its own).
@@ -93,6 +108,7 @@ final class Hub: MachineOwner {
             })
         #if DEBUG
             let arguments = ProcessInfo.processInfo.arguments
+            if arguments.contains("-hal-reset") { notifications.prefs.reset() }
             // The UI tests start from nothing paired, and reach the
             // unreadable screen without a locked device.
             load(reset: arguments.contains("-hal-reset"), unreadable: arguments.contains("-hal-unreadable"))
@@ -148,7 +164,7 @@ final class Hub: MachineOwner {
 
     private func newMachine(_ saved: Pairing?) -> Machine {
         let machine = Machine(owner: self, deviceName: deviceName, saved: saved)
-        if let dark { machine.setTheme(dark: dark) }
+        if let appearance { machine.setTheme(HalPalette.of(variant: appearance.variant, dark: appearance.dark)) }
         if let (onLan, onTailnet) = network {
             machine.networkChanged(onLan: onLan, onTailnet: onTailnet)
         }
@@ -181,11 +197,46 @@ final class Hub: MachineOwner {
         storeQueue.async { store.setActive(hostId) }
     }
 
-    /// The screen's appearance: plugin views come again in its colors.
-    func setAppearance(dark: Bool) {
-        guard self.dark != dark else { return }
-        self.dark = dark
-        for machine in everyMachine { machine.setTheme(dark: dark) }
+    /// The screen's appearance (light or dark, and the theme's variant):
+    /// plugin views come again in its colors.
+    func setAppearance(dark: Bool, variant: HalVariant) {
+        if let appearance, appearance == (dark, variant) { return }
+        appearance = (dark, variant)
+        let palette = HalPalette.of(variant: variant, dark: dark)
+        for machine in everyMachine { machine.setTheme(palette) }
+    }
+
+    // Notifications
+
+    func notify(_ machine: Machine, _ info: NotificationInfo) {
+        guard registry[machine.hostId] === machine else { return }
+        notifications.post(
+            // The live pairing's name, as Android's `currentHostName()`; none
+            // (not the Mac's id) when there's none, so the text says the app's.
+            hostId: machine.hostId, hostName: machine.pairing?.hostName ?? "", multiMac: registry.items.count > 1,
+            info)
+    }
+
+    func withdrawNotify(_ machine: Machine, threadId: String) {
+        guard registry[machine.hostId] === machine else { return }
+        notifications.cancelThread(hostId: machine.hostId, threadId: threadId)
+    }
+
+    /// The conversation on screen changed (nil: none is).
+    func setOnScreenThread(hostId: String?, threadId: String?) {
+        guard let hostId, let threadId else {
+            onScreenThread = nil
+            return
+        }
+        onScreenThread = (hostId, threadId)
+        if visible { notifications.cancelThread(hostId: hostId, threadId: threadId) }
+    }
+
+    /// A notification was tapped: its thread opens (once the Macs are loaded,
+    /// when it launched the app).
+    func requestOpenThread(hostId: String, threadId: String) {
+        notifications.cancelThread(hostId: hostId, threadId: threadId)
+        openRequest = .thread(hostId: hostId, threadId: threadId)
     }
 
     func openThread(_ machine: Machine, threadId: String) {
@@ -265,6 +316,7 @@ final class Hub: MachineOwner {
         guard registry[hostId] === machine else { return }
         registry.remove(hostId)
         machine.dispose()
+        notifications.cancelHost(hostId)
         DraftStore.shared.forgetHost(hostId)
         // Its pictures go too: they're readable on the phone otherwise.
         HalImages.shared.forget(hostId: hostId)
@@ -291,6 +343,10 @@ final class Hub: MachineOwner {
         endBackgroundTask()
         visible = true
         discover()
+        notifications.refreshPermission()
+        if let shown = onScreenThread {
+            notifications.cancelThread(hostId: shown.hostId, threadId: shown.threadId)
+        }
         guard paused else { return }
         paused = false
         everyMachine.forEach {

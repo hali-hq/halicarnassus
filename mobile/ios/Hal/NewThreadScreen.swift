@@ -282,7 +282,7 @@ private struct NewThreadContent: View {
                 .padding(.horizontal, 12)
                 .padding(.bottom, 10)
             }
-            .background(HalColors.appBg)
+            .background(HalCanvas())
             .navigationTitle(Strings.newThread)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -305,7 +305,7 @@ private struct NewThreadContent: View {
                     }
                 }
             }
-            .toolbarBackground(HalColors.appBg, for: .navigationBar)
+            .toolbarBackground(HalColors.barBg, for: .navigationBar)
         }
         .environment(\.halMachine, machine)
         .sheet(item: $model.sheet) { sheet in
@@ -393,9 +393,9 @@ private struct NewThreadContent: View {
                 }
                 .padding(.horizontal, 12)
                 .frame(minHeight: 44)
-                .background(on ? HalColors.accentSoft : .clear, in: RoundedRectangle(cornerRadius: HalRadius.control))
+                .background(on ? HalColors.accentSoft : .clear, in: RoundedRectangle(cornerRadius: HalRadii.control))
                 .overlay(
-                    RoundedRectangle(cornerRadius: HalRadius.control).stroke(on ? HalColors.accent : HalColors.border))
+                    RoundedRectangle(cornerRadius: HalRadii.control).stroke(on ? HalColors.accent : HalColors.border))
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Strings.newWorktreeHint)
@@ -473,9 +473,9 @@ private struct NewThreadContent: View {
         }
         .padding(.top, 12)
         .padding(.bottom, 6)
-        .background(HalColors.menuBg, in: RoundedRectangle(cornerRadius: HalRadius.sheet))
+        .background(HalColors.menuBg, in: RoundedRectangle(cornerRadius: HalRadii.sheet))
         .overlay(
-            RoundedRectangle(cornerRadius: HalRadius.sheet)
+            RoundedRectangle(cornerRadius: HalRadii.sheet)
                 .stroke(focused ? HalColors.accent.opacity(0.6) : HalColors.borderStrong)
         )
         .shadow(color: .black.opacity(0.12), radius: 10, y: 3)

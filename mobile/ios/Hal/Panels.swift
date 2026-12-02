@@ -410,7 +410,7 @@ struct PanelsPane: View {
                 EmptyState(title: PluginStrings.panelsEmpty(projectName), message: PluginStrings.panelsEmptyBody)
             }
         }
-        .background(HalColors.appBg)
+        .background(HalCanvas())
         .sheet(isPresented: $showCommands) {
             if let selected, let view {
                 PanelCommandsSheet(title: selected.title, commands: commands) {
@@ -500,7 +500,7 @@ struct AppPanelScreen: View {
                 ConnectionBanner(machine: machine)
                 MountedPanelView(machine: machine, host: host, show: open.show, scope: scope, title: title, props: open.props)
             }
-            .background(HalColors.appBg)
+            .background(HalCanvas())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -532,7 +532,7 @@ struct AppPanelScreen: View {
                     }
                 }
             }
-            .toolbarBackground(HalColors.appBg, for: .navigationBar)
+            .toolbarBackground(HalColors.barBg, for: .navigationBar)
         }
         .sheet(isPresented: $showCommands) {
             if let view {

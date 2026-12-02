@@ -13,8 +13,13 @@
 # transcript read further back, a message sent and streamed, Stop, the
 # model and context sheets, a thread's and a new thread's drafts kept
 # across a restart, tool groups, plugin-drawn code blocks, an approval and
-# questions answered, and a new thread started from its draft. The Swift
-# side's unit tests run too (HalTests).
+# questions answered, and a new thread started from its draft. Against a
+# fifth, Settings (SettingsUITests): the theme and text size from the
+# pairing screen, kept across a restart, Settings with its Mac,
+# notifications and Appearance, themes on the hub and a thread, an
+# alternate app icon, and a notification for a thread finishing while the
+# app is in the background, tapped to open it. The Swift side's unit tests
+# run too (HalTests).
 #
 #   mobile/ios/smoke-test.sh                  # light appearance
 #   mobile/ios/smoke-test.sh --shots <dir>    # also light and dark screenshots of each step
@@ -163,8 +168,11 @@ xcrun simctl bootstatus "$udid" > /dev/null
 
 # Run the tests against two fresh fake hosts, in the appearance $1.
 run_tests() {
-  local appearance=$1 first second third fourth
+  local appearance=$1 first second third fourth fifth
   xcrun simctl ui "$udid" appearance "$appearance"
+  # A fresh install: iOS asks for notifications again, and the icon is the
+  # original (the tests reset the rest).
+  xcrun simctl uninstall "$udid" com.halicarnassus.ios >/dev/null 2>&1 || true
   start_host fake-host "Fake Mac"
   first=$link
   # Enough projects for the drawer to scroll.
@@ -176,12 +184,16 @@ run_tests() {
   # The conversation's own, its replies streaming slowly enough to stop one.
   start_host fake-host-4 "Thread Mac" --chunk-ms 800
   fourth=$link
-  echo "== two Macs, plugin views and the conversation ($appearance)"
+  # Settings and notifications: a reply that ends while the app's away.
+  start_host fake-host-5 "Settings Mac" --chunk-ms 300
+  fifth=$link
+  echo "== two Macs, plugin views, the conversation and Settings ($appearance)"
   local only=(-only-testing:HalUITests)
   [ "$appearance" = light ] && only+=(-only-testing:HalTests)
   local result="$OUT/tests-$appearance.xcresult"
   if ! TEST_RUNNER_HAL_PAIR_LINK="$first" TEST_RUNNER_HAL_PAIR_LINK_2="$second" \
     TEST_RUNNER_HAL_PAIR_LINK_3="$third" TEST_RUNNER_HAL_PAIR_LINK_4="$fourth" \
+    TEST_RUNNER_HAL_PAIR_LINK_5="$fifth" \
     TEST_RUNNER_HAL_SHOT_DIR="$SHOTS" TEST_RUNNER_HAL_SHOT_TAG="$appearance" \
     xcodebuild -project "$HERE/Hal.xcodeproj" -scheme Hal -derivedDataPath "$DERIVED" \
       -destination "id=$udid" -resultBundlePath "$result" "${only[@]}" \
@@ -195,6 +207,7 @@ run_tests() {
   grep -q 'conn [0-9]*: open' "$OUT/fake-host-2.log" || fail "the app never reached the second fake host"
   grep -q 'conn [0-9]*: open' "$OUT/fake-host-3.log" || fail "the app never reached the third fake host"
   grep -q 'conn [0-9]*: open' "$OUT/fake-host-4.log" || fail "the app never reached the fourth fake host"
+  grep -q 'conn [0-9]*: open' "$OUT/fake-host-5.log" || fail "the app never reached the fifth fake host"
   # Read further back once, not all the way to the start in a chain.
   local earlier
   earlier=$(grep -c 'EarlierItems' "$OUT/fake-host-4.log" || true)

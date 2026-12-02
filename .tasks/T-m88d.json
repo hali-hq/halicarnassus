@@ -3,7 +3,14 @@
     "T-ngqq",
     "T-1fxf"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796167248,
+      "by": "Paulius Imbrasas",
+      "text": "iOS stage 5 on branch ios-stage5 (mobile/ios). Settings grows into Android's: each Mac with its paths and Unpair, notifications, and Appearance. The Appearance sheet also opens from the first pairing screen. One Theme.swift: System/Dark/Light/OLED/Glass palettes, colors resolved through a UIKit trait for the dark variant, text sizes as Dynamic Type steps, and HalRadii. The Mac's seven icons are rendered full-bleed and square as alternate icons (make-icons.sh). Local thread notifications (finished, needs input, failed): grouped, de-duplicated, tap opens the thread; iOS asks for permission when the switch is turned on; they come only while the app runs or for about 30 s after it leaves (background delivery is T-pulb). QR pairing with VisionKit where a camera exists (untested until a device). Tests: SettingsTests (14) and SettingsUITests in smoke-test.sh. Filed T-jjx6 for a ThreadUITests flake that main has too.",
+      "thread": "iOS 5/5: settings, appearance, icon, notifications, QR (T-m88d)"
+    }
+  ],
   "created": 1796141481,
   "description": "Last stage of T-rbdz. Port `SettingsScreen.kt`, `AppearanceSheet.kt`, `Theme.kt`, `ThemeTokens.kt` (and `HalRadii`, per `docs/design/phone-plugin-views-ui.md`), `AppIcon.kt` (the alternate icons), and notifications while the app runs (`HalNotifications.kt`'s finished / needs input / failed, as local notifications; background delivery needs APNs, a separate issue). QR pairing with the camera (VisionKit's `DataScannerViewController`), next to the paste field: the Simulator has no camera, so it's untested until someone runs it on a device; hide it where the scanner isn't available.",
   "id": "T-m88d",
@@ -13,7 +20,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "iOS 5/5: settings, appearance and theme, app icon, notifications, QR pairing",
-  "updated": 1796141492
+  "updated": 1796167248
 }

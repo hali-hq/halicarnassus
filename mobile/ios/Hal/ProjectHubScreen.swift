@@ -85,7 +85,7 @@ struct ProjectHubScreen: View {
                 }
                 .frame(maxHeight: .infinity)
             }
-            .background(HalColors.appBg)
+            .background(HalCanvas())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -137,7 +137,7 @@ struct ProjectHubScreen: View {
                     }
                 }
             }
-            .toolbarBackground(HalColors.appBg, for: .navigationBar)
+            .toolbarBackground(HalColors.barBg, for: .navigationBar)
         }
         .sheet(isPresented: $showCustomize) {
             CustomizeTabsSheet(
@@ -265,8 +265,8 @@ private struct SearchField: View {
         }
         .padding(.horizontal, 14)
         .frame(minHeight: 44)
-        .background(HalColors.surface, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(HalColors.border))
+        .background(HalColors.surface, in: RoundedRectangle(cornerRadius: HalRadii.control))
+        .overlay(RoundedRectangle(cornerRadius: HalRadii.control).strokeBorder(HalColors.border))
     }
 }
 
@@ -286,9 +286,9 @@ private struct HubChip: View {
         .foregroundStyle(tint)
         .padding(.horizontal, 12)
         .frame(minHeight: 34)
-        .background(selected ? HalColors.accentSoft : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .background(selected ? HalColors.accentSoft : .clear, in: RoundedRectangle(cornerRadius: HalRadii.control))
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: HalRadii.control)
                 .strokeBorder(selected ? HalColors.accent.opacity(0.45) : HalColors.border))
     }
 }
@@ -379,6 +379,7 @@ private struct SubthreadFoldButton: View {
 /// A thread's state pill, branch and model, when it has any.
 private struct ThreadMeta: View {
     let thread: ThreadInfo
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         let status: (String, Color)? =
@@ -386,31 +387,41 @@ private struct ThreadMeta: View {
             ? (Strings.hubWaiting, HalColors.warning) : thread.running ? (Strings.hubRunning, HalColors.info) : nil
         let branch = thread.branch.flatMap { $0.isEmpty ? nil : $0 }
         let model = thread.modelName.flatMap { $0.isEmpty ? nil : $0 }
-        HStack(spacing: 6) {
+        // At accessibility sizes, the status over the branch and model rather
+        // than all squeezed into one line.
+        let stacked = typeSize.isAccessibilitySize
+        let layout = stacked ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2)) : AnyLayout(HStackLayout(spacing: 6))
+        layout {
             if let (label, color) = status {
                 Text(label)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(color)
+                    // One line, shrinking rather than wrapping into a tower or
+                    // pushing the row wider than the screen.
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(color.opacity(0.16), in: RoundedRectangle(cornerRadius: 4))
+                    .background(color.opacity(0.16), in: RoundedRectangle(cornerRadius: HalRadii.badge))
             }
-            if let branch {
-                Image(systemName: "arrow.triangle.branch")
-                    .font(.system(size: 10))
-                    .foregroundStyle(HalColors.textFaint)
-                Text(branch)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(HalColors.textFaint)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            if let model {
-                if branch != nil { Text("·").font(.caption).foregroundStyle(HalColors.textFaint) }
-                Text(model)
-                    .font(.caption)
-                    .foregroundStyle(HalColors.textFaint)
-                    .lineLimit(1)
+            HStack(spacing: 6) {
+                if let branch {
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: 10))
+                        .foregroundStyle(HalColors.textFaint)
+                    Text(branch)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(HalColors.textFaint)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                if let model {
+                    if branch != nil { Text("·").font(.caption).foregroundStyle(HalColors.textFaint) }
+                    Text(model)
+                        .font(.caption)
+                        .foregroundStyle(HalColors.textFaint)
+                        .lineLimit(1)
+                }
             }
         }
     }
@@ -510,8 +521,14 @@ private struct FloatingTabBar: View {
     private func slot(title: String, selected: Bool, @ViewBuilder icon: () -> some View) -> some View {
         VStack(spacing: 2) {
             icon().font(.system(size: 17))
-            Text(title).font(.caption2.weight(selected ? .semibold : .regular)).lineLimit(1)
+            // Capped, as UITabBar's are: the slots are a fixed width. A long
+            // press shows the label large (the large content viewer).
+            Text(title)
+                .font(.caption2.weight(selected ? .semibold : .regular))
+                .lineLimit(1)
+                .dynamicTypeSize(...DynamicTypeSize.xLarge)
         }
+        .accessibilityShowsLargeContentViewer()
         .foregroundStyle(selected ? HalColors.accent : HalColors.textMuted)
         .frame(width: 72, height: 48)
         .background(selected ? HalColors.accentSoft : .clear, in: Capsule())

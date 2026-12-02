@@ -271,8 +271,8 @@ struct HalThumbnail: View {
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: HalRadius.card))
-        .overlay(RoundedRectangle(cornerRadius: HalRadius.card).stroke(HalColors.border))
+        .clipShape(RoundedRectangle(cornerRadius: HalRadii.card))
+        .overlay(RoundedRectangle(cornerRadius: HalRadii.card).stroke(HalColors.border))
         .contentShape(Rectangle())
         .onTapGesture { gallery?.open(ref) }
         .accessibilityElement()

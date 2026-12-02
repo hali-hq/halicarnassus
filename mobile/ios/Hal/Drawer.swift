@@ -39,7 +39,7 @@ struct MachinesDrawer: View {
             }
             Spacer(minLength: 0)
         }
-        .background(HalColors.appBg)
+        .background(HalCanvas())
     }
 }
 
@@ -131,7 +131,7 @@ private struct MacSwitcherHeader: View {
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(HalColors.success)
                                 .frame(width: 26, height: 26)
-                                .background(HalColors.surfaceHover, in: RoundedRectangle(cornerRadius: 6))
+                                .background(HalColors.surfaceHover, in: RoundedRectangle(cornerRadius: HalRadii.item))
                             Text(Strings.addMac)
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(HalColors.textMuted)
@@ -193,7 +193,7 @@ private struct DropdownMacRow: View {
             }
             .padding(.horizontal, 10)
             .frame(minHeight: 46)
-            .background(selected ? HalColors.selection : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .background(selected ? HalColors.selection : .clear, in: RoundedRectangle(cornerRadius: HalRadii.control))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -354,8 +354,8 @@ private struct NeedsInputRow: View {
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .frame(minHeight: 52)
-            .background(HalColors.warningSoft, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(HalColors.warning.opacity(0.3)))
+            .background(HalColors.warningSoft, in: RoundedRectangle(cornerRadius: HalRadii.control))
+            .overlay(RoundedRectangle(cornerRadius: HalRadii.control).strokeBorder(HalColors.warning.opacity(0.3)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -409,7 +409,7 @@ private struct DrawerProjectRow: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
             .frame(minHeight: 54)
-            .background(selected ? HalColors.selection : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .background(selected ? HalColors.selection : .clear, in: RoundedRectangle(cornerRadius: HalRadii.control))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
