@@ -1,12 +1,15 @@
 //! Just enough git to say where a thread works: which checkout a folder is
 //! in, its branch, and whether it's a linked worktree. Read from the `.git`
 //! files (no `git` process), so it's cheap enough to do after every tool call.
-//! Making a worktree, and [`snapshot`], do run `git`.
+//! Read-only checks ([`snapshot`], [`exclude_worktrees`], and shared `gix`
+//! helpers) run in-process through `gix`; only making a worktree runs `git`.
 
 use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+
+use gix::bstr::ByteSlice as _;
 
 /// The git checkout a folder is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,17 +44,140 @@ pub struct Snapshot {
     pub dirty: bool,
 }
 
+/// Build read-only `gix` open options that ignore inherited `GIT_*`
+/// environment variables while preserving user/system config.
+fn open_options() -> gix::open::Options {
+    let mut opts = gix::open::Options::default();
+    opts.permissions.env.git_prefix = gix::sec::Permission::Deny;
+    opts.permissions.env.objects = gix::sec::Permission::Deny;
+    opts.permissions.config.env = false;
+    opts
+}
+
+/// Open the git repository at `root` for read-only inspection, ignoring
+/// `GIT_*` environment variables the app may have inherited while keeping
+/// user/system config (`core.excludesFile`, `HOME`, `XDG_CONFIG_HOME`).
+///
+/// Note: `gix` captures the process's current working directory on open and
+/// prepends `repo.prefix()` to relative pathspecs, so callers passing
+/// non-empty pathspecs must anchor them with `:(top)` (or `:(top,literal)`).
+pub(crate) fn open_repo_result(root: &Path) -> anyhow::Result<gix::Repository> {
+    gix::open_opts(root, open_options()).map_err(Into::into)
+}
+
+/// Like [`open_repo_result`], discarding the error.
+pub(crate) fn open_repo(root: &Path) -> Option<gix::Repository> {
+    open_repo_result(root).ok()
+}
+
+/// Whether anything in `repo` differs from `HEAD`: staged changes (HEAD's tree
+/// against the index), then unstaged and untracked ones and dirty submodules
+/// (the index against the files). Stops at the first. Works before the first
+/// commit too (against the empty tree).
+pub(crate) fn is_dirty(repo: &gix::Repository) -> anyhow::Result<bool> {
+    let head_tree = repo.head_tree_id_or_empty()?;
+    let index = repo.index_or_empty()?;
+    let mut staged = false;
+    let mut pathspec = repo.pathspec(
+        false,
+        None::<&str>,
+        false,
+        &gix::index::State::new(repo.object_hash()),
+        gix::worktree::stack::state::attributes::Source::IdMapping,
+    )?;
+    repo.tree_index_status(
+        &head_tree,
+        &index,
+        Some(&mut pathspec),
+        gix::status::tree_index::TrackRenames::Disabled,
+        |_, _, _| {
+            staged = true;
+            Ok(std::ops::ControlFlow::Break(()))
+        },
+    )?;
+    if staged {
+        return Ok(true);
+    }
+    let mut changes = repo
+        .status(gix::progress::Discard)?
+        .untracked_files(gix::status::UntrackedFiles::Collapsed)
+        .index_worktree_rewrites(None)
+        .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
+        .into_index_worktree_iter(Vec::new())?;
+    match changes.next() {
+        None => Ok(false),
+        Some(Ok(_)) => Ok(true),
+        Some(Err(err)) => Err(err.into()),
+    }
+}
+
+/// The branch `refs/remotes/origin/HEAD` points to, if any.
+fn origin_head_branch(repo: &gix::Repository) -> Option<String> {
+    let reference = repo.find_reference("refs/remotes/origin/HEAD").ok()?;
+    match reference.target() {
+        gix::refs::TargetRef::Symbolic(name) => name
+            .as_bstr()
+            .to_str()
+            .ok()
+            .and_then(|n| n.strip_prefix("refs/remotes/origin/"))
+            .map(str::to_owned),
+        gix::refs::TargetRef::Object(_) => None,
+    }
+}
+
+/// The repository's default branch and its tip: the one `origin/HEAD` names,
+/// if there's a local branch of that name, else a local `main`, else `master`.
+/// Never whatever the main checkout happens to have checked out.
+pub(crate) fn default_branch(repo: &gix::Repository) -> Option<(String, gix::ObjectId)> {
+    origin_head_branch(repo).into_iter().chain(["main".to_owned(), "master".to_owned()]).find_map(
+        |name| {
+            let mut r = repo.find_reference(format!("refs/heads/{name}").as_str()).ok()?;
+            let tip = r.peel_to_id().ok()?.detach();
+            Some((name, tip))
+        },
+    )
+}
+
+/// The repository's default branch name, falling back to `origin/HEAD`'s
+/// target or `"main"` when no local default branch exists yet (e.g. an unborn
+/// repository).
+pub(crate) fn default_branch_name(repo: &gix::Repository) -> String {
+    if let Some((name, _)) = default_branch(repo) {
+        return name;
+    }
+    origin_head_branch(repo).unwrap_or_else(|| "main".to_owned())
+}
+
+/// Whether `rel` (a `/`-separated path inside `repo`) is ignored as a
+/// directory, checking each parent directory first as `git check-ignore` does
+/// (anything under an ignored directory is ignored).
+fn is_dir_ignored(repo: &gix::Repository, rel: &str) -> Option<bool> {
+    let index = repo.index_or_empty().ok()?;
+    let mut cache = repo
+        .excludes(
+            &index,
+            None,
+            gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        )
+        .ok()?;
+    let mut cur = PathBuf::new();
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        cur.push(part);
+        if cache.at_path(&cur, Some(gix::index::entry::Mode::DIR)).ok()?.is_excluded() {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 /// The state of the checkout `dir` is in; `None` outside one, or before its
-/// first commit. Runs `git` twice, so not on the main thread. It takes no
-/// locks, so it can't get in the way of git commands running meanwhile.
+/// first commit. Walks the worktree with `gix`, so not on the main thread.
+/// Read-only: takes no locks and runs no `git` process.
 pub fn snapshot(dir: &Path) -> Option<Snapshot> {
     let root = checkout(dir)?.root;
-    let run = |args: &[&str]| {
-        let out = git_in(&root).arg("--no-optional-locks").args(args).output().ok()?;
-        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    };
-    let commit = run(&["rev-parse", "--verify", "HEAD"])?;
-    let dirty = !run(&["status", "--porcelain"])?.is_empty();
+    let repo = open_repo(&root)?;
+    let commit = repo.head_id().ok()?.to_string();
+    let dirty = is_dirty(&repo).ok()?;
     Some(Snapshot { root, commit, dirty })
 }
 
@@ -250,18 +376,19 @@ pub fn add_worktree(main: &Path, name: &str) -> Result<AddedWorktree, String> {
     if path.exists() {
         return Err(format!("{} already exists.", path.display()));
     }
-    let git = |args: &[&str]| git_in(main).args(args).output();
-    let exists = git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{name}")])
-        .map_err(|e| format!("Couldn't run git: {e}"))?
-        .status
-        .success();
+    let exists = open_repo(main).is_some_and(|repo| {
+        repo.find_reference(format!("refs/heads/{name}").as_str())
+            .ok()
+            .and_then(|mut r| r.peel_to_id().ok())
+            .is_some()
+    });
     let path_arg = path.to_string_lossy();
     let args: Vec<&str> = if exists {
         vec!["worktree", "add", &path_arg, name]
     } else {
         vec!["worktree", "add", "-b", name, &path_arg]
     };
-    let out = git(&args).map_err(|e| format!("Couldn't run git: {e}"))?;
+    let out = git_in(main).args(&args).output().map_err(|e| format!("Couldn't run git: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("git worktree add failed: {}", err.trim()));
@@ -270,14 +397,7 @@ pub fn add_worktree(main: &Path, name: &str) -> Result<AddedWorktree, String> {
     let created_at = if exists {
         None
     } else {
-        git_in(&path)
-            .args(["rev-parse", "--verify", "--quiet", "HEAD"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .and_then(|out| {
-                gix::ObjectId::from_hex(String::from_utf8_lossy(&out.stdout).trim().as_bytes()).ok()
-            })
+        open_repo(&path).and_then(|r| r.head_id().ok().map(gix::Id::detach))
     };
     Ok(AddedWorktree { path, created_at })
 }
@@ -298,16 +418,18 @@ fn git_in(dir: &Path) -> Command {
 
 /// Keep `.hal/worktrees/` out of `git status` in the main checkout, through
 /// the repository's own `info/exclude` (not the committed `.gitignore`), unless
-/// it's already ignored. Runs `git`, so call it off the main thread.
+/// it's already ignored. Reads the disk with `gix`, so call it off the main
+/// thread.
 pub fn exclude_worktrees(main: &Path) {
-    let ignored = git_in(main)
-        .args(["check-ignore", "-q", ".hal/worktrees/"])
-        .status()
-        .is_ok_and(|s| s.success());
-    if ignored {
+    let repo = open_repo(main);
+    if repo.as_ref().and_then(|r| is_dir_ignored(r, ".hal/worktrees")) == Some(true) {
         return;
     }
-    let exclude = main.join(".git").join("info").join("exclude");
+    let exclude = repo
+        .as_ref()
+        .map_or_else(|| main.join(".git"), |r| r.common_dir().to_owned())
+        .join("info")
+        .join("exclude");
     let mut text = std::fs::read_to_string(&exclude).unwrap_or_default();
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
@@ -321,7 +443,7 @@ pub fn exclude_worktrees(main: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) {
@@ -330,15 +452,15 @@ mod tests {
     }
 
     /// A temporary folder, removed when dropped.
-    struct Tmp(PathBuf);
+    pub(crate) struct Tmp(pub(crate) PathBuf);
 
     impl Drop for Tmp {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            drop(std::fs::remove_dir_all(&self.0));
         }
     }
 
-    fn tmp() -> Tmp {
+    pub(crate) fn tmp() -> Tmp {
         let dir = std::env::temp_dir().join(format!("hal-git-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         Tmp(dir.canonicalize().unwrap())
@@ -521,5 +643,120 @@ mod tests {
         for bad in ["", "a/b", "a b", ".x", "x.lock", "a..b", "-x", "a:b"] {
             assert!(check_worktree_name(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn open_options_deny_git_env_overrides() {
+        let opts = open_options();
+        assert_eq!(opts.permissions.env.git_prefix, gix::sec::Permission::Deny);
+        assert_eq!(opts.permissions.env.objects, gix::sec::Permission::Deny);
+        assert!(!opts.permissions.config.env);
+        assert_eq!(opts.permissions.env.home, gix::sec::Permission::Allow);
+        assert!(opts.permissions.config.user);
+    }
+
+    #[test]
+    fn snapshot_matches_git_cli_across_states() {
+        let (_tmp, main) = repo();
+        let cli_snapshot = |dir: &Path| -> Option<(String, bool)> {
+            let head = git_in(dir).args(["rev-parse", "--verify", "HEAD"]).output().ok()?;
+            if !head.status.success() {
+                return None;
+            }
+            let status = git_in(dir).args(["status", "--porcelain"]).output().ok()?;
+            assert!(status.status.success());
+            Some((
+                String::from_utf8_lossy(&head.stdout).trim().to_owned(),
+                !status.stdout.is_empty(),
+            ))
+        };
+        let check = |dir: &Path, label: &str| {
+            let got = snapshot(dir).map(|s| (s.commit, s.dirty));
+            assert_eq!(got, cli_snapshot(dir), "{label}");
+        };
+
+        // Initial clean commit.
+        std::fs::write(main.join(".gitignore"), "ignored.log\n").unwrap();
+        std::fs::write(main.join("tracked.txt"), "one\n").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "files"]);
+        check(&main, "clean");
+
+        // Ignored file leaves checkout clean.
+        std::fs::write(main.join("ignored.log"), "noise\n").unwrap();
+        check(&main, "ignored file");
+        assert!(!snapshot(&main).unwrap().dirty);
+
+        // Unstaged modification.
+        std::fs::write(main.join("tracked.txt"), "two\n").unwrap();
+        check(&main, "unstaged edit");
+        assert!(snapshot(&main).unwrap().dirty);
+
+        // Staged-only change (index differs from HEAD, matches worktree).
+        git(&main, &["add", "tracked.txt"]);
+        check(&main, "staged edit");
+        assert!(snapshot(&main).unwrap().dirty);
+
+        // Reset back to clean, then delete a tracked file.
+        git(&main, &["reset", "-q", "--hard"]);
+        check(&main, "clean after reset");
+        std::fs::remove_file(main.join("tracked.txt")).unwrap();
+        check(&main, "deleted tracked file");
+        assert!(snapshot(&main).unwrap().dirty);
+        git(&main, &["checkout", "-q", "--", "tracked.txt"]);
+
+        // Detached HEAD.
+        git(&main, &["checkout", "-q", "--detach"]);
+        check(&main, "detached clean");
+        std::fs::write(main.join("untracked.txt"), "hi\n").unwrap();
+        check(&main, "detached untracked");
+        std::fs::remove_file(main.join("untracked.txt")).unwrap();
+        git(&main, &["checkout", "-q", "main"]);
+
+        // Linked worktree (clean then dirty).
+        let wt = add_worktree(&main, "snap-wt").unwrap().path;
+        check(&wt, "worktree clean");
+        assert!(!snapshot(&wt).unwrap().dirty);
+        std::fs::write(wt.join("tracked.txt"), "wt\n").unwrap();
+        check(&wt, "worktree dirty");
+        assert!(snapshot(&wt).unwrap().dirty);
+    }
+
+    #[test]
+    fn exclude_worktrees_respects_existing_ignores_and_is_idempotent() {
+        // 1. Unignored repo: appends once and is idempotent on repeat.
+        let (_tmp1, main1) = repo();
+        let exclude1 = main1.join(".git/info/exclude");
+        exclude_worktrees(&main1);
+        let first = std::fs::read_to_string(&exclude1).unwrap();
+        assert!(first.contains("/.hal/worktrees/\n"), "{first}");
+        exclude_worktrees(&main1);
+        assert_eq!(std::fs::read_to_string(&exclude1).unwrap(), first);
+
+        // 2. Parent `.hal/` ignored in `.gitignore`: leaves `info/exclude` untouched.
+        let (_tmp2, main2) = repo();
+        std::fs::write(main2.join(".gitignore"), ".hal/\n").unwrap();
+        let exclude2 = main2.join(".git/info/exclude");
+        let before2 = std::fs::read_to_string(&exclude2).unwrap_or_default();
+        exclude_worktrees(&main2);
+        assert_eq!(std::fs::read_to_string(&exclude2).unwrap_or_default(), before2);
+
+        // 3. `.hal/worktrees/` directly ignored in `.gitignore`: leaves `info/exclude` untouched.
+        let (_tmp3, main3) = repo();
+        std::fs::write(main3.join(".gitignore"), ".hal/worktrees/\n").unwrap();
+        let exclude3 = main3.join(".git/info/exclude");
+        let before3 = std::fs::read_to_string(&exclude3).unwrap_or_default();
+        exclude_worktrees(&main3);
+        assert_eq!(std::fs::read_to_string(&exclude3).unwrap_or_default(), before3);
+
+        // 4. Negated rule (`!.hal/worktrees/`): NOT ignored, so `info/exclude` is updated.
+        let (_tmp4, main4) = repo();
+        std::fs::write(main4.join(".gitignore"), ".hal/*\n!.hal/worktrees/\n").unwrap();
+        let exclude4 = main4.join(".git/info/exclude");
+        exclude_worktrees(&main4);
+        assert!(
+            std::fs::read_to_string(&exclude4).unwrap().contains("/.hal/worktrees/\n"),
+            "negated rule should not skip exclude"
+        );
     }
 }

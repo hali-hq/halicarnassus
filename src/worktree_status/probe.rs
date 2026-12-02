@@ -63,7 +63,7 @@ pub fn open(root: &Path, branch: &str) -> Option<gix::Repository> {
     {
         return None;
     }
-    let repo = gix::open(root).ok()?.with_object_memory();
+    let repo = crate::git::open_repo(root)?.with_object_memory();
     let workdir = repo.workdir()?;
     let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -93,70 +93,16 @@ pub fn index_stamp(repo: &gix::Repository) -> Option<(SystemTime, u64)> {
 pub fn head_state(repo: &gix::Repository) -> Option<HeadState> {
     let (branch, head) = head_ref(repo)?;
     let index = index_stamp(repo);
-    let dirty = is_dirty(repo).ok()?;
+    let dirty = crate::git::is_dirty(repo).ok()?;
     Some(HeadState { dirty, branch, head, index, common_dir: repo.common_dir().to_owned() })
-}
-
-/// Whether anything differs from `HEAD`: staged changes (HEAD's tree against
-/// the index), then unstaged and untracked ones and dirty submodules (the
-/// index against the files). Stops at the first. Works before the first
-/// commit too (against the empty tree).
-fn is_dirty(repo: &gix::Repository) -> anyhow::Result<bool> {
-    let head_tree = repo.head_tree_id_or_empty()?;
-    let index = repo.index_or_empty()?;
-    let mut staged = false;
-    let mut pathspec = repo.pathspec(
-        false,
-        None::<&str>,
-        false,
-        &gix::index::State::new(repo.object_hash()),
-        gix::worktree::stack::state::attributes::Source::IdMapping,
-    )?;
-    repo.tree_index_status(
-        &head_tree,
-        &index,
-        Some(&mut pathspec),
-        gix::status::tree_index::TrackRenames::Disabled,
-        |_, _, _| {
-            staged = true;
-            Ok(std::ops::ControlFlow::Break(()))
-        },
-    )?;
-    if staged {
-        return Ok(true);
-    }
-    let mut changes = repo
-        .status(gix::progress::Discard)?
-        .untracked_files(gix::status::UntrackedFiles::Collapsed)
-        .index_worktree_rewrites(None)
-        .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
-        .into_index_worktree_iter(Vec::new())?;
-    match changes.next() {
-        None => Ok(false),
-        Some(Ok(_)) => Ok(true),
-        Some(Err(err)) => Err(err.into()),
-    }
 }
 
 /// The repository's default branch: the one `origin/HEAD` names, if there's
 /// a local branch of that name, else a local `main`, else `master`. Never
 /// whatever the main checkout happens to have checked out.
 pub fn default_branch(repo: &gix::Repository) -> Option<Base> {
-    let from_origin =
-        repo.find_reference("refs/remotes/origin/HEAD").ok().and_then(|r| match r.target() {
-            gix::refs::TargetRef::Symbolic(name) => name
-                .as_bstr()
-                .to_str()
-                .ok()
-                .and_then(|n| n.strip_prefix("refs/remotes/origin/"))
-                .map(str::to_owned),
-            gix::refs::TargetRef::Object(_) => None,
-        });
-    from_origin.into_iter().chain(["main".to_owned(), "master".to_owned()]).find_map(|name| {
-        let mut r = repo.find_reference(format!("refs/heads/{name}").as_str()).ok()?;
-        let tip = r.peel_to_id().ok()?.detach();
-        Some(Base { name, tip })
-    })
+    let (name, tip) = crate::git::default_branch(repo)?;
+    Some(Base { name, tip })
 }
 
 /// What the commits alone say about a clean branch at `head` against the

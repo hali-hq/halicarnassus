@@ -2014,14 +2014,15 @@ interface types {
         main-checkout: option<string>,
         /// The branch checked out; none when HEAD is detached.
         branch: option<string>,
-        /// `branch` is the repository's default branch (origin's HEAD, else
-        /// `main` or `master`).
+        /// `branch` is the repository's default branch (origin's HEAD if a
+        /// local branch of that name exists, else a local `main` or `master`,
+        /// or origin's HEAD / `main` before the first commit).
         default-branch: bool,
         /// HEAD's commit, abbreviated.
         commit: string,
         /// Files with uncommitted changes (untracked ones included) in the
-        /// plugin's folder and the SDK it builds against. None when there's
-        /// no git to ask (the Mac's developer tools aren't installed).
+        /// plugin's folder and the SDK it builds against. None when the
+        /// repository couldn't be opened or read.
         uncommitted: option<u32>,
     }
 

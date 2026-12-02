@@ -3,20 +3,21 @@
 //! uncommitted changes). `manager` probes this off the main thread every
 //! few seconds; `registry::statuses` only copies the results.
 //!
-//! The branch, commit and worktree are read straight from `.git`, so they
-//! work without git installed. Only the uncommitted count runs `git status`,
-//! once per checkout, and only when the checkout or the source changed (or
-//! once a minute, for what file times miss, like a deleted file).
+//! All git inspection runs in-process through `gix` (no `git` process, so it
+//! works without Xcode Command Line Tools installed and never takes index
+//! locks). The uncommitted status walk runs once per checkout, and only when
+//! the checkout or the source changed (or once a minute, for what file times
+//! miss, like a deleted file).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
-    sync::LazyLock,
     time::{Duration, Instant, SystemTime},
 };
 
-/// Run `git status` for a checkout at least this often, even when nothing
+use gix::bstr::ByteSlice as _;
+
+/// Run the status walk for a checkout at least this often, even when nothing
 /// we watch changed.
 const GIT_REFRESH: Duration = Duration::from_secs(60);
 
@@ -102,45 +103,6 @@ impl Checkout {
     fn fingerprint(&self) -> [Option<SystemTime>; 3] {
         ["HEAD", "index", "logs/HEAD"].map(|f| mtime(&self.git_dir.join(f)))
     }
-
-    /// The branch checked out (None if detached), and HEAD's commit.
-    fn head(&self) -> Option<(Option<String>, String)> {
-        let head = std::fs::read_to_string(self.git_dir.join("HEAD")).ok()?;
-        let head = head.trim();
-        match head.strip_prefix("ref: ") {
-            Some(reference) => {
-                let branch = reference.strip_prefix("refs/heads/").map(str::to_owned);
-                Some((branch, self.resolve(reference).unwrap_or_default()))
-            }
-            None => Some((None, head.to_owned())),
-        }
-    }
-
-    /// A ref's commit: a loose ref file, else `packed-refs`.
-    fn resolve(&self, reference: &str) -> Option<String> {
-        // Per-worktree refs (HEAD's own) live in the git dir, branches in the common one.
-        for dir in [&self.git_dir, &self.common_dir] {
-            if let Ok(text) = std::fs::read_to_string(dir.join(reference)) {
-                return Some(text.trim().to_owned());
-            }
-        }
-        let packed = std::fs::read_to_string(self.common_dir.join("packed-refs")).ok()?;
-        packed.lines().find_map(|line| {
-            let (sha, name) = line.split_once(' ')?;
-            (name == reference).then(|| sha.to_owned())
-        })
-    }
-
-    /// origin's HEAD, else `main` (or `master` if that's all there is).
-    fn default_branch(&self) -> String {
-        if let Ok(text) = std::fs::read_to_string(self.common_dir.join("refs/remotes/origin/HEAD"))
-            && let Some(branch) = text.trim().strip_prefix("ref: refs/remotes/origin/")
-        {
-            return branch.to_owned();
-        }
-        let has = |branch: &str| self.resolve(&format!("refs/heads/{branch}")).is_some();
-        if !has("main") && has("master") { "master" } else { "main" }.to_owned()
-    }
 }
 
 /// Lexically resolve `.` and `..` (git writes `commondir` as `../..`).
@@ -162,67 +124,55 @@ fn mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// A git that works. On a Mac without the developer tools, `/usr/bin/git`
-/// is a stub that asks to install them, so it only counts when they're
-/// there.
-static GIT: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let shim = Path::new("/usr/bin/git");
-    if let Some(git) = std::env::split_paths(&path)
-        .map(|dir| dir.join("git"))
-        .find(|git| git != shim && git.is_file())
-    {
-        return Some(git);
-    }
-    let tools =
-        Command::new("/usr/bin/xcode-select").arg("-p").stderr(Stdio::null()).output().ok()?;
-    let developer = PathBuf::from(String::from_utf8_lossy(&tools.stdout).trim());
-    (tools.status.success() && developer.join("usr/bin/git").is_file()).then(|| shim.to_owned())
-});
-
-/// Paths (absolute) with uncommitted changes under `paths`, by `git
-/// status`. None if there's no git or it fails.
-fn changed_files(root: &Path, paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
-    let git = GIT.as_ref()?;
-    let output = Command::new(git)
-        // Don't take the index lock: the user may be running git right now.
-        .args([
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--",
-        ])
-        .args(paths)
-        .current_dir(root)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .env_remove("GIT_COMMON_DIR")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(parse_status(&String::from_utf8_lossy(&output.stdout), root))
+/// The branch checked out (`None` if detached), and HEAD's full commit id
+/// (empty before the first commit).
+fn repo_head(repo: &gix::Repository) -> Option<(Option<String>, String)> {
+    let head = repo.head().ok()?;
+    let branch = head
+        .referent_name()
+        .and_then(|n| n.as_bstr().to_str().ok())
+        .and_then(|n| n.strip_prefix("refs/heads/"))
+        .map(str::to_owned);
+    let commit = head.id().map(|id| id.to_string()).unwrap_or_default();
+    Some((branch, commit))
 }
 
-/// `git status --porcelain=v1 -z` → the paths it lists, made absolute.
-fn parse_status(out: &str, root: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut fields = out.split('\0');
-    while let Some(field) = fields.next() {
-        let (Some(code), Some(path)) = (field.get(..2), field.get(3..)) else { continue };
-        files.push(root.join(path));
-        // A rename or copy is followed by its old path.
-        if code.contains(['R', 'C']) {
-            fields.next();
-        }
+/// Paths (absolute) with uncommitted changes under `paths`, read-only through
+/// `gix` (staged, unstaged, untracked files individually, and dirty
+/// submodules). `None` if `gix` fails.
+fn changed_files(repo: &gix::Repository, root: &Path, paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
+    // `gix` captures the process's cwd and prepends `repo.prefix()` to
+    // relative pathspecs; `:(top,literal)` anchors each path to the checkout
+    // root and treats pathspec metacharacters in folder names literally.
+    let patterns: Vec<gix::bstr::BString> = if paths.iter().any(|p| p.as_os_str().is_empty()) {
+        Vec::new()
+    } else {
+        paths
+            .iter()
+            .map(|p| {
+                let raw = gix::path::into_bstr(p.as_path()).ok()?;
+                let unix = gix::path::to_unix_separators(raw);
+                let mut pattern = gix::bstr::BString::from(":(top,literal)");
+                pattern.extend_from_slice(unix.as_ref());
+                Some(pattern)
+            })
+            .collect::<Option<Vec<_>>>()?
+    };
+    let iter = repo
+        .status(gix::progress::Discard)
+        .ok()?
+        .untracked_files(gix::status::UntrackedFiles::Files)
+        .index_worktree_rewrites(None)
+        .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
+        .into_iter(patterns)
+        .ok()?;
+    let mut files = HashSet::new();
+    for item in iter {
+        let item = item.ok()?;
+        let rel = gix::path::from_bstr(item.location()).ok()?;
+        files.insert(root.join(rel));
     }
-    files
+    Some(files.into_iter().collect())
 }
 
 /// A checkout's `git status` from the last probe, and what it depended on.
@@ -287,14 +237,17 @@ impl Prober {
                 .statuses
                 .get(&checkout.root)
                 .is_some_and(|s| s.key == key && s.at.elapsed() < GIT_REFRESH);
+            let repo = crate::git::open_repo(&checkout.root);
             if !fresh {
-                let changed = changed_files(&checkout.root, &key.2);
+                let changed = repo.as_ref().and_then(|r| changed_files(r, &checkout.root, &key.2));
                 self.statuses
                     .insert(checkout.root.clone(), GitStatus { key, at: Instant::now(), changed });
             }
             let changed = self.statuses.get(&checkout.root).and_then(|s| s.changed.as_ref());
-            let (branch, commit) = checkout.head().unwrap_or_default();
-            let default_branch = branch.as_deref().is_some_and(|b| b == checkout.default_branch());
+            let (branch, commit) = repo.as_ref().and_then(repo_head).unwrap_or_default();
+            let default_branch = repo.as_ref().is_some_and(|r| {
+                branch.as_deref().is_some_and(|b| b == crate::git::default_branch_name(r))
+            });
             let main_checkout = checkout.main_checkout();
             for &i in &members {
                 let source = &sources[i];
@@ -321,6 +274,8 @@ impl Prober {
 
 #[cfg(test)]
 mod tests {
+    use std::process::{Command, Stdio};
+
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) {
@@ -344,16 +299,6 @@ mod tests {
 
     fn newest(dir: &Path, _sdk: Option<&Path>) -> Option<SystemTime> {
         mtime(dir)
-    }
-
-    #[test]
-    fn parses_porcelain_with_renames() {
-        let root = Path::new("/r");
-        let out = " M a/x.rs\0R  a/new.rs\0a/old.rs\0?? b/y.rs\0";
-        assert_eq!(
-            parse_status(out, root),
-            [PathBuf::from("/r/a/x.rs"), PathBuf::from("/r/a/new.rs"), PathBuf::from("/r/b/y.rs")]
-        );
     }
 
     #[test]
@@ -417,5 +362,125 @@ mod tests {
 
     fn same(a: &Path, b: &Path) -> bool {
         a.canonicalize().ok() == b.canonicalize().ok()
+    }
+
+    /// Count uncommitted paths under `rel` using real `git status --porcelain=v1 -z --untracked-files=all`.
+    fn cli_uncommitted_count(root: &Path, rel: &str) -> u32 {
+        let mut cmd = Command::new("git");
+        cmd.args(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--"]);
+        if !rel.is_empty() {
+            cmd.arg(rel);
+        }
+        let out = cmd.current_dir(root).output().expect("git status runs");
+        assert!(out.status.success());
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut count = 0u32;
+        let mut fields = text.split('\0');
+        while let Some(field) = fields.next() {
+            let Some(code) = field.get(..2) else { continue };
+            if field.get(3..).is_none() {
+                continue;
+            }
+            count += 1;
+            if code.contains(['R', 'C']) {
+                fields.next();
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn uncommitted_matches_git_status_across_edge_cases() {
+        let tmp = crate::git::tests::tmp();
+        let main = tmp.0.join("repo");
+        let plugin = main.join("plugins/a[1]");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(main.join(".gitignore"), "ignored.tmp\n").unwrap();
+        std::fs::write(plugin.join("keep.rs"), "1\n").unwrap();
+        std::fs::write(plugin.join("old.rs"), "rename me please\nwith content\n").unwrap();
+        std::fs::write(plugin.join("del.rs"), "bye\n").unwrap();
+        git(&main, &["init", "-q", "-b", "main"]);
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-q", "-m", "one"]);
+
+        // Ignored file + empty untracked directory should both count as 0.
+        std::fs::write(plugin.join("ignored.tmp"), "x").unwrap();
+        std::fs::create_dir_all(plugin.join("empty_dir")).unwrap();
+        let probe_count = |dir: &Path| {
+            Prober::default().probe(&sources(&[dir]), newest)[0].git.as_ref().unwrap().uncommitted
+        };
+        assert_eq!(
+            probe_count(&plugin),
+            Some(cli_uncommitted_count(&main, ":(literal)plugins/a[1]"))
+        );
+        assert_eq!(probe_count(&plugin), Some(0));
+
+        // MM (staged AND modified in worktree) counts once, staged rename counts once,
+        // nested untracked files count individually, deleted tracked file counts once.
+        std::fs::write(plugin.join("keep.rs"), "2\n").unwrap();
+        git(&main, &["add", ":(literal)plugins/a[1]/keep.rs"]);
+        std::fs::write(plugin.join("keep.rs"), "3\n").unwrap();
+        git(&main, &["mv", "plugins/a[1]/old.rs", "plugins/a[1]/new.rs"]);
+        std::fs::remove_file(plugin.join("del.rs")).unwrap();
+        std::fs::create_dir_all(plugin.join("nested")).unwrap();
+        std::fs::write(plugin.join("nested/x.rs"), "x").unwrap();
+        std::fs::write(plugin.join("nested/y.rs"), "y").unwrap();
+
+        let expected = cli_uncommitted_count(&main, ":(literal)plugins/a[1]");
+        assert_eq!(expected, 5);
+        assert_eq!(probe_count(&plugin), Some(expected));
+
+        // Plugin located directly at the repository root (empty relative pathspec).
+        assert_eq!(probe_count(&main), Some(cli_uncommitted_count(&main, "")));
+    }
+
+    #[test]
+    fn default_branch_handles_packed_origin_head_master_and_unborn() {
+        let tmp = crate::git::tests::tmp();
+
+        // 1. Unborn repo on `main`.
+        let unborn = tmp.0.join("unborn");
+        std::fs::create_dir_all(&unborn).unwrap();
+        git(&unborn, &["init", "-q", "-b", "main"]);
+        std::fs::write(unborn.join("lib.rs"), "x").unwrap();
+        let info = Prober::default().probe(&sources(&[&unborn]), newest);
+        let g = info[0].git.as_ref().unwrap();
+        assert_eq!(g.branch.as_deref(), Some("main"));
+        assert!(g.default_branch);
+        assert_eq!(g.commit, "");
+        assert_eq!(g.uncommitted, Some(1));
+
+        // 2. `master`-only repo.
+        let master = tmp.0.join("master");
+        std::fs::create_dir_all(&master).unwrap();
+        git(&master, &["init", "-q", "-b", "master"]);
+        std::fs::write(master.join("lib.rs"), "x").unwrap();
+        git(&master, &["add", "."]);
+        git(&master, &["commit", "-q", "-m", "one"]);
+        let info = Prober::default().probe(&sources(&[&master]), newest);
+        let g = info[0].git.as_ref().unwrap();
+        assert_eq!(g.branch.as_deref(), Some("master"));
+        assert!(g.default_branch);
+
+        // 3. `origin/HEAD` pointing to `trunk` (packed refs).
+        let trunk = tmp.0.join("trunk");
+        std::fs::create_dir_all(&trunk).unwrap();
+        git(&trunk, &["init", "-q", "-b", "trunk"]);
+        std::fs::write(trunk.join("lib.rs"), "x").unwrap();
+        git(&trunk, &["add", "."]);
+        git(&trunk, &["commit", "-q", "-m", "one"]);
+        git(&trunk, &["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+        git(&trunk, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]);
+        git(&trunk, &["branch", "main"]);
+        git(&trunk, &["pack-refs", "--all"]);
+        let info = Prober::default().probe(&sources(&[&trunk]), newest);
+        let g = info[0].git.as_ref().unwrap();
+        assert_eq!(g.branch.as_deref(), Some("trunk"));
+        assert!(g.default_branch);
+        git(&trunk, &["checkout", "-q", "main"]);
+        let info = Prober::default().probe(&sources(&[&trunk]), newest);
+        let g = info[0].git.as_ref().unwrap();
+        assert_eq!(g.branch.as_deref(), Some("main"));
+        assert!(!g.default_branch);
     }
 }

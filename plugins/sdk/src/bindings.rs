@@ -13548,14 +13548,15 @@ pub mod hal {
                 pub main_checkout: ::core::option::Option<_rt::String>,
                 /// The branch checked out; none when HEAD is detached.
                 pub branch: ::core::option::Option<_rt::String>,
-                /// `branch` is the repository's default branch (origin's HEAD, else
-                /// `main` or `master`).
+                /// `branch` is the repository's default branch (origin's HEAD if a
+                /// local branch of that name exists, else a local `main` or `master`,
+                /// or origin's HEAD / `main` before the first commit).
                 pub default_branch: bool,
                 /// HEAD's commit, abbreviated.
                 pub commit: _rt::String,
                 /// Files with uncommitted changes (untracked ones included) in the
-                /// plugin's folder and the SDK it builds against. None when there's
-                /// no git to ask (the Mac's developer tools aren't installed).
+                /// plugin's folder and the SDK it builds against. None when the
+                /// repository couldn't be opened or read.
                 pub uncommitted: ::core::option::Option<u32>,
             }
             impl ::core::fmt::Debug for SourceGit {

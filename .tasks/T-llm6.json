@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796246849,
+      "by": "Paulius Imbrasas",
+      "text": "Migrated all remaining read-only host git calls to `gix` (`src/git.rs`, `src/worktree_status/probe.rs`, `src/plugins/build_info.rs`, `src/instance.rs`; doc-only WIT update in `plugins/sdk/wit/halicarnassus.wit` + regenerated `bindings.rs`), keeping only mutating `git worktree add` on the CLI. Verified `src/plugins/skill.rs` has no git calls. Profiled Wasm plugin git commands and decided to keep plugins on CLI for now, filing backlog follow-up `T-xi2b` for `changes` (~279 ms) and `files` (~195 ms). Reviewed and signed off by independent Opus 5.5 high review on `513d2633` (branch `migrate-read-only-git-to-gix`).",
+      "thread": "Migrate read-only git to gix"
+    }
+  ],
   "created": 1796217100,
   "description": "After introducing `gix` for host-side worktree merge-status probing, migrate other read-only host git subprocesses to `gix` and evaluate exposing async cached host git queries for Wasm plugins where profiling shows repeated work.\n\nCandidates identified during the `gix` evaluation (6–20× speedup over CLI on 20 real worktrees, 0/29 parity mismatches):\n- `src/git.rs::snapshot()` (currently spawns `git rev-parse HEAD` + `git status --porcelain` after every agent turn)\n- `src/plugins/build_info.rs` (currently spawns `git status` for plugin build dirty checks and has its own default-branch heuristic)\n- `src/plugins/skill.rs` / `src/git.rs::exclude_worktrees` (check if read-only parts benefit)\n- Evaluate typed async host git queries for Wasm plugins (`changes`, `files`, `git-history`, `composer`) if profiling shows meaningful subprocess overhead\n\nKeep git mutations (`worktree add`, commits, merges, pushes) and hook/credential-sensitive operations on the `git` CLI.",
   "id": "T-llm6",
@@ -9,7 +16,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Migrate remaining read-only git calls to gix",
-  "updated": 1796217100
+  "updated": 1796246849
 }

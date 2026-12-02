@@ -6,9 +6,11 @@
 //! with their own `HAL_DATA_DIR`, an installed copy), and a thread that gets
 //! this wrong may quit or rebuild the app it's running in.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use gix::bstr::{BStr, BString, ByteSlice as _};
 use gpui::{App, AppContext as _, AsyncApp};
 
 use crate::plugins::{cli, manager, runtime::wit::hal::plugin::host as h, skill};
@@ -101,8 +103,8 @@ pub async fn describe(cx: &mut AsyncApp) -> String {
 
 /// Whether the running host is behind the source tree at `repo`: the host
 /// files that changed between the commit it was built from and the working
-/// tree (uncommitted changes count: a rebuild would pick them up). Runs git,
-/// so keep it off the main thread.
+/// tree (uncommitted changes count: a rebuild would pick them up). Walks the
+/// tree with `gix`, so keep it off the main thread.
 fn host_status(repo: &Path) -> String {
     let dirty = COMMIT.ends_with("-dirty");
     match changed_host_files(repo) {
@@ -116,23 +118,154 @@ fn host_status(repo: &Path) -> String {
 }
 
 /// The host files changed in `repo` since the commit this build came from.
-/// Runs git.
+/// Runs `gix` in-process (read-only, no `git` subprocess).
 fn changed_host_files(repo: &Path) -> Result<Vec<String>, String> {
-    let commit = COMMIT.trim_end_matches("-dirty");
+    changed_host_files_since(repo, COMMIT.trim_end_matches("-dirty"))
+}
+
+/// The host files in `repo_path` whose tracked working-tree state differs from
+/// `commit` (equivalent to `git diff --name-only <commit> -- <HOST_PATHS>`).
+fn changed_host_files_since(repo_path: &Path, commit: &str) -> Result<Vec<String>, String> {
     if commit == "unknown" {
         return Err("this build doesn't know its commit".to_owned());
     }
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["diff", "--name-only", commit, "--"])
-        .args(HOST_PATHS)
-        .output()
-        .map_err(|err| format!("couldn't run git: {err}"))?;
-    if !out.status.success() {
-        return Err(format!("git: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let fmt_err = |ctx: &str, err: anyhow::Error| format!("{ctx}: {err:#}");
+    let repo = crate::git::open_repo_result(repo_path)
+        .map_err(|err| fmt_err(&format!("couldn't open {}", repo_path.display()), err))?;
+    let commit_obj = repo
+        .rev_parse_single(commit)
+        .map_err(|err| fmt_err(&format!("unknown commit {commit}"), err.into()))?
+        .object()
+        .map_err(|err| fmt_err(&format!("couldn't read commit {commit}"), err.into()))?
+        .peel_to_commit()
+        .map_err(|err| fmt_err(&format!("{commit} is not a commit"), err.into()))?;
+    let commit_tree_id = commit_obj
+        .tree_id()
+        .map_err(|err| fmt_err(&format!("couldn't read tree for {commit}"), err.into()))?
+        .detach();
+    // `gix` captures the process's cwd and prepends `repo.prefix()` to
+    // relative pathspecs; `:(top,literal)` anchors `HOST_PATHS` to the
+    // repository root regardless of where the app was launched from.
+    let patterns: Vec<BString> =
+        HOST_PATHS.iter().map(|p| BString::from(format!(":(top,literal){p}"))).collect();
+    let iter = repo
+        .status(gix::progress::Discard)
+        .map_err(|err| fmt_err("couldn't inspect git status", err.into()))?
+        .head_tree(commit_tree_id)
+        .untracked_files(gix::status::UntrackedFiles::None)
+        .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled)
+        .index_worktree_rewrites(None)
+        .index_worktree_submodules(gix::status::Submodule::AsConfigured { check_dirty: true })
+        .into_iter(patterns)
+        .map_err(|err| fmt_err("couldn't walk git status", err.into()))?;
+
+    let mut tree_index: BTreeSet<BString> = BTreeSet::new();
+    let mut index_worktree: BTreeSet<BString> = BTreeSet::new();
+    for item in iter {
+        let item = item.map_err(|err| fmt_err("git status failed", err.into()))?;
+        match item {
+            gix::status::Item::TreeIndex(change) => {
+                tree_index.insert(change.location().to_owned());
+            }
+            gix::status::Item::IndexWorktree(change) => {
+                index_worktree.insert(change.rela_path().to_owned());
+            }
+        }
     }
-    Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::to_owned).collect())
+
+    let mut changed: BTreeSet<BString> = BTreeSet::new();
+    let mut overlap: Vec<BString> = Vec::new();
+    for path in &tree_index {
+        if index_worktree.contains(path) {
+            overlap.push(path.clone());
+        } else {
+            changed.insert(path.clone());
+        }
+    }
+    for path in index_worktree {
+        if !tree_index.contains(&path) {
+            changed.insert(path);
+        }
+    }
+
+    if !overlap.is_empty() {
+        let commit_tree = repo
+            .find_tree(commit_tree_id)
+            .map_err(|err| fmt_err(&format!("couldn't open tree for {commit}"), err.into()))?;
+        let workdir = repo.workdir().unwrap_or(repo_path);
+        let check_filemode = repo.config_snapshot().boolean("core.fileMode").unwrap_or(cfg!(unix));
+        for path in overlap {
+            if !worktree_matches_tree(&commit_tree, workdir, path.as_bstr(), check_filemode) {
+                changed.insert(path);
+            }
+        }
+    }
+
+    Ok(changed.into_iter().map(|p| p.to_str_lossy().into_owned()).collect())
+}
+
+/// Whether `rel_path` in `workdir` has the exact same raw bytes and mode as in
+/// `commit_tree` (used only for the rare path changed in both `commit → index`
+/// and `index → worktree`). Compares raw bytes without applying clean filters
+/// (e.g. `eol`/`text` attributes or LFS), so a filtered file in the overlap
+/// set conservatively reports as changed.
+fn worktree_matches_tree(
+    commit_tree: &gix::Tree<'_>,
+    workdir: &Path,
+    rel_path: &BStr,
+    check_filemode: bool,
+) -> bool {
+    let Ok(rel) = gix::path::from_bstr(rel_path) else {
+        return false;
+    };
+    let abs = workdir.join(rel.as_ref());
+    let Ok(entry) = commit_tree.lookup_entry_by_path(rel.as_ref()) else {
+        return false;
+    };
+    let meta = match std::fs::symlink_metadata(&abs) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return entry.is_none(),
+        Err(_) => return false,
+    };
+    let Some(entry) = entry else {
+        return false;
+    };
+    let mode = entry.mode();
+    #[cfg(not(unix))]
+    let _ = check_filemode;
+    if mode.is_blob() {
+        if !meta.file_type().is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        if check_filemode {
+            use std::os::unix::fs::PermissionsExt as _;
+            let is_exec = meta.permissions().mode() & 0o111 != 0;
+            if is_exec != mode.is_executable() {
+                return false;
+            }
+        }
+        let Ok(obj) = entry.object() else {
+            return false;
+        };
+        if meta.len() != obj.data.len() as u64 {
+            return false;
+        }
+        std::fs::read(&abs).is_ok_and(|bytes| bytes == obj.data)
+    } else if mode.is_link() {
+        if !meta.file_type().is_symlink() {
+            return false;
+        }
+        let Ok(obj) = entry.object() else {
+            return false;
+        };
+        let Ok(target) = std::fs::read_link(&abs) else {
+            return false;
+        };
+        gix::path::into_bstr(target).is_ok_and(|b| b.as_ref() == obj.data.as_bstr())
+    } else {
+        false
+    }
 }
 
 /// How many host files changed since this build, as last asked
@@ -327,7 +460,105 @@ pub fn env() -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{diagrams_skill_for, format_drawing_note, host_summary};
+    use std::path::Path;
+    use std::process::Command;
+
+    use super::{
+        HOST_PATHS, changed_host_files_since, diagrams_skill_for, format_drawing_note, host_summary,
+    };
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn cli_changed_host_files(dir: &Path, commit: &str) -> Vec<String> {
+        let mut args = vec!["diff", "--name-only", commit, "--"];
+        args.extend_from_slice(HOST_PATHS);
+        let mut files: Vec<String> = git(dir, &args).lines().map(str::to_owned).collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn changed_host_files_matches_git_diff_across_states() {
+        let tmp = crate::git::tests::tmp();
+        let repo = &tmp.0;
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("plugins/a")).unwrap();
+        std::fs::write(repo.join("src/a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(repo.join("Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(repo.join("build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(repo.join("plugins/a/lib.rs"), "// plugin\n").unwrap();
+
+        git(repo, &["init", "-q", "-b", "main"]);
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "base"]);
+        let base_full = git(repo, &["rev-parse", "HEAD"]).trim().to_owned();
+        let base_short = base_full.get(..10).expect("sha");
+
+        let check = |label: &str| {
+            let got = changed_host_files_since(repo, base_short).unwrap();
+            let want = cli_changed_host_files(repo, base_short);
+            assert_eq!(got, want, "{label}");
+        };
+
+        // 1. Clean checkout at base commit.
+        check("clean");
+        assert!(changed_host_files_since(repo, base_short).unwrap().is_empty());
+
+        // 2. Committed change outside HOST_PATHS does not count.
+        std::fs::write(repo.join("plugins/a/lib.rs"), "// updated plugin\n").unwrap();
+        git(repo, &["commit", "-qam", "plugin only"]);
+        check("plugin only commit");
+        assert!(changed_host_files_since(repo, base_short).unwrap().is_empty());
+
+        // 3. Committed change inside HOST_PATHS counts.
+        std::fs::write(repo.join("src/a.rs"), "fn a() { let _ = 1; }\n").unwrap();
+        git(repo, &["commit", "-qam", "host change"]);
+        check("committed host change");
+
+        // 4. Untracked file inside HOST_PATHS is NOT reported by `git diff <commit>`.
+        std::fs::write(repo.join("src/untracked.rs"), "// new\n").unwrap();
+        check("untracked file ignored");
+
+        // 5. Unstaged edit to tracked host file counts.
+        std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        check("unstaged host edit");
+
+        // 6. Staged new host file counts.
+        std::fs::write(repo.join("src/staged.rs"), "// staged\n").unwrap();
+        git(repo, &["add", "src/staged.rs"]);
+        check("staged new host file");
+
+        // 7. Overlap: worktree edit reverting `src/a.rs` back to base commit's exact bytes.
+        std::fs::write(repo.join("src/a.rs"), "fn a() {}\n").unwrap();
+        check("worktree reverts committed change back to base");
+
+        // 8. Overlap: staged new file deleted from worktree (absent in base and worktree).
+        std::fs::remove_file(repo.join("src/staged.rs")).unwrap();
+        check("staged new file deleted in worktree");
+
+        // 9. Deleted tracked file in index with untracked file recreated at same path.
+        git(repo, &["rm", "-q", "build.rs"]);
+        std::fs::write(repo.join("build.rs"), "fn main() {}\n").unwrap();
+        check("deleted in index, recreated untracked");
+
+        // 10. Unknown commit and `"unknown"` return Err.
+        assert!(changed_host_files_since(repo, "unknown").is_err());
+        assert!(changed_host_files_since(repo, "deadbeefdeadbeef").is_err());
+        assert!(changed_host_files_since(&repo.join("missing"), base_short).is_err());
+    }
 
     #[test]
     fn drawing_note_matches_provider_skill_support() {
