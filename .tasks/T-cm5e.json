@@ -3,7 +3,14 @@
     "T-tekg",
     "T-mxmq"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796243738,
+      "by": "Paulius Imbrasas",
+      "text": "From 1a's code review (T-tekg, /tmp/t-tekg-review-1.md): a plugin that keeps one timer and re-arms it from render now has that timer owned by whichever view drew last. When a phone or computer view draws last, B's own tick runs as that view's: active_thread() is A's thread, and a notify goes to A, or nowhere once the view is gone. Check Background and Agents (both poll per thread) for this; if it bites, arm per-view tokens.",
+      "thread": "Pairing Macs for session sharing"
+    }
+  ],
   "created": 1796237624,
   "description": "Stage 1c of T-4e3o; the design is `docs/design/desktop-remote-panels.md`. It needs 1a (T-tekg) and 1b (T-mxmq).\n\n- Background: move from B's cached chords (`plugins/background/src/lib.rs:425`) to logical keys.\n- Background acceptance, on two test instances paired with each other:\n  - access switch off, then on;\n  - B's window and two of A's panes on the same thread, which agree (mirrored selection) with no loop;\n  - reconnect and restart in place;\n  - idle: no repeated flushes or redraws on either side with remote panels open;\n  - release-build measurements of main-thread time, draws, rows and bytes under load (a large Changes list and an unrelated streaming thread).\n- Then check Agents, Changes, Files with the viewer (opening through the mount), Git history and Tasks the same way. Fix each, or opt it out with `.not_on_computers`.\n- Screenshots of each panel drawn remotely, shown to the user before merging.",
   "id": "T-cm5e",
@@ -14,5 +21,5 @@
   "size": "l",
   "status": "todo",
   "title": "Remote panels 1c/3: Background end to end, and the built-in panels checked",
-  "updated": 1796237624
+  "updated": 1796243738
 }
