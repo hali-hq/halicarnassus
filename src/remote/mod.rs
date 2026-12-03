@@ -2035,7 +2035,7 @@ pub fn pairing_secret_live(cx: &App) -> bool {
 }
 
 /// Why a plugin's screenshot was refused ([`pairing_secret_live`]).
-pub const PAIRING_ON_SCREEN: &str = "Not while Settings → Mobile shows a pairing code or digits: \
+pub const PAIRING_ON_SCREEN: &str = "Not while Settings → Remote shows a pairing code or digits: \
                                      plugins can't capture the window then.";
 
 /// Whether the user can answer prompt `request` (its id) now.

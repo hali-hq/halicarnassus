@@ -2666,7 +2666,7 @@ fn readonly_message(is_remote: bool, server_name: Option<&str>) -> String {
             format!("Read-only — this thread can't take messages on {name} any more.")
         }
         (true, None) => "Read-only — that computer isn't paired any more. \
-                         Pair it again in Settings → Computers to send."
+                         Pair it again in Settings → Remote to send."
             .to_owned(),
         (false, _) => "Read-only — sending messages isn't available for this thread.".to_owned(),
     }
@@ -3502,7 +3502,7 @@ mod tests {
         assert_eq!(
             readonly_message(true, None),
             "Read-only — that computer isn't paired any more. \
-             Pair it again in Settings → Computers to send."
+             Pair it again in Settings → Remote to send."
         );
         assert_eq!(
             readonly_message(false, None),

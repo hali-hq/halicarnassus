@@ -340,10 +340,10 @@ pub enum Effect {
     Changed(super::interests::Topics),
     /// `set-log-to-disk` did.
     LogToDiskChanged,
-    /// `remote` (Settings → Mobile's actions), or `remote-status` finding
+    /// `remote` (Settings → Remote's server actions), or `remote-status` finding
     /// what Tailscale said stale.
     Remote(crate::remote::Action),
-    /// `remote-computers-act` (Settings → Computers' actions).
+    /// `remote-computers-act` (Settings → Remote's client actions).
     Computers(crate::computers::Action),
 }
 

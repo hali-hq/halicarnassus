@@ -20,8 +20,12 @@ pub const PREFIX: &str = "remote:";
 /// its connection state or name changed, or its project list changed.
 pub const SERVERS_CHANNEL: &str = "hal.remote/servers";
 
-/// Panel id of Settings → Computers, for [`crate::open_settings`].
-pub const COMPUTERS_SETTINGS: &str = "hal.remote/computers";
+/// Panel id of Settings → Remote, for [`crate::open_settings`].
+pub const REMOTE_SETTINGS: &str = "hal.remote/settings";
+
+/// Compatibility alias of [`REMOTE_SETTINGS`] for callers written before
+/// Settings → Mobile and Settings → Computers merged into Settings → Remote.
+pub const COMPUTERS_SETTINGS: &str = REMOTE_SETTINGS;
 
 /// Whether `id` (a thread id, a project id or a folder) is another
 /// computer's.

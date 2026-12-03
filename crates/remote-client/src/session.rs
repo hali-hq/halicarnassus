@@ -55,7 +55,7 @@ fn refusal_text(reason: secure::RefusalReason) -> &'static str {
     match reason {
         secure::RefusalReason::UnknownDevice => {
             "The Mac said it doesn't know this phone. If you removed it in the Mac's \
-             Settings → Mobile, pair it again."
+             Settings → Remote, pair it again."
         }
         secure::RefusalReason::NoPairing => {
             "The Mac has no pairing code on offer (it was used, taken back or expired). \

@@ -8,6 +8,12 @@
       "by": "Paulius Imbrasas",
       "text": "The \"Can use panels\" switch was dropped before T-tekg merged (pairing a computer gives it panels, with a warning at pairing). So the device list has no switch: ignore that part of the description. The Pair a device flow keeps the computer warning T-tekg adds.",
       "thread": "Pairing Macs for session sharing"
+    },
+    {
+      "at": 1796303395,
+      "by": "Paulius Imbrasas",
+      "text": "Settings → Mobile and Settings → Computers are one Settings → Remote section (hal.remote/settings) in plugins/remote: remote access (access.rs), devices that connect here (one Pair a device, one list of phones and computers with badges, the computer warning kept), computers this Mac connects to (computers.rs). Clash-free keys with tooltips; old saved references migrate in plugins/settings; ⌘K/Settings search by remote, mobile, phone, computer, pair, device, Tailscale (palette matches section keywords as whole words or prefixes); ⌘K Pair a Device from off waits up to 30 s for a way in and says why when there's none. Messages and docs say Settings → Remote; the sidebar's wording follows with T-68vw. Branch remote-settings, reviewed by Opus (code) and Neon (visual).",
+      "thread": "Pairing Macs for session sharing"
     }
   ],
   "created": 1796243373,
@@ -19,7 +25,7 @@
   ],
   "priority": 3,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Settings: merge Mobile and Computers into one Remote section",
-  "updated": 1796246516
+  "updated": 1796303395
 }

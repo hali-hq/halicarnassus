@@ -8,9 +8,9 @@
 const SENTENCES: &[(&str, &str)] = &[
     (
         "The Mac said it doesn't know this phone. If you removed it in the Mac's Settings → \
-         Mobile, pair it again.",
+         Remote, pair it again.",
         "That computer said it doesn't know this one. If it was removed there (Settings → \
-         Mobile, or `hal remote forget`), pair it again.",
+         Remote, or `hal remote forget`), pair it again.",
     ),
     (
         "Show a new code on your Mac and scan again.",

@@ -150,7 +150,7 @@ pair the emulator with a test instance. Same rule: emulator only, with
    `HAL_DATA_DIR=/tmp/hal-e2e hal whoami` answers. If it shows the welcome
    screen, get past it (`hal click key:next hal.onboarding`, then `key:skip`).
 2. **Turn remote access on and offer a code:** `"remote_enabled": true` in
-   `/tmp/hal-e2e/settings.json` (or Settings → Mobile), then
+   `/tmp/hal-e2e/settings.json` (or Settings → Remote), then
    `hal run hal.remote/pair`.
 3. **Read the link from the log:** a test instance logs the whole link, already
    offering `lan=10.0.2.2:47490`, which the emulator dials:

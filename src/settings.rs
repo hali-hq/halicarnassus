@@ -146,7 +146,7 @@ pub struct Settings {
     /// Per-project overrides keyed by project root path.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub projects: BTreeMap<PathBuf, ProjectSettings>,
-    /// Remote access for the mobile apps (Settings → Mobile; `src/remote/`).
+    /// Remote access for paired devices (Settings → Remote; `src/remote/`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remote_enabled: bool,
     /// The port `tailscale serve` takes for it on the Mac's tailnet name.
@@ -163,16 +163,15 @@ pub struct Settings {
     /// With `remote_listen: "tcp"`, the port. `None`: 47444.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_tcp_port: Option<u16>,
-    /// Remote access on the local network too (Settings → Mobile): a
+    /// Remote access on the local network too (Settings → Remote): a
     /// listener on every interface, advertised with Bonjour. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub remote_lan: bool,
     /// Its port. `None`: 47442.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_lan_port: Option<u16>,
-    /// Other computers this one connects to as a client (Settings →
-    /// Computers; `src/computers/`). Their keys are in the Keychain, never
-    /// here.
+    /// Other computers this one connects to as a client (Settings → Remote;
+    /// `src/computers/`). Their keys are in the Keychain, never here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub computers: Vec<crate::computers::Saved>,
     /// Threads pinned in other computers' projects, by qualified project

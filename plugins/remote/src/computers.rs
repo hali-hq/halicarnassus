@@ -1,20 +1,17 @@
-//! Settings → Computers: this Mac as a client of other Halicarnassus
-//! instances (such as a headless Linux server or another Mac).
+//! Part 3 of Settings → Remote: computers this Mac connects to (such as a
+//! headless Linux server or another Mac).
 //!
 //! Uses the host's `remote-computers()` and `remote-computers-act(..)` calls
 //! (redrawing on the `settings` topic):
 //! - Lists paired computers with their state (status dot and words), project
 //!   and thread counts, last connected time, and any note.
 //! - "Add a computer" accepts a one-time pairing link (`hal remote pair` on a
-//!   server, or Settings → Mobile on another Mac), immediately clears the
+//!   server, or Settings → Remote on another computer), immediately clears the
 //!   input so the link is never shown or logged after submission, and shows
 //!   the six digits to compare with Match / Doesn't match once the other
 //!   computer answers.
 //! - Rename, Forget (with inline confirmation), Retry, and Pair again when a
 //!   computer no longer recognises this one.
-//! - Keyboard-first: A adds, M/N confirm digits, ↑/↓ pick a paired computer,
-//!   E renames, R retries, P pairs again, ⌫ forgets (Enter confirms, Esc
-//!   cancels), and Esc cancels an open form or pairing.
 
 use hal_sdk::host::{
     RemoteComputer, RemoteComputerAction, RemoteComputerDigits, RemoteComputerName,
@@ -22,19 +19,18 @@ use hal_sdk::host::{
 };
 use hal_sdk::*;
 
-/// The Computers Settings section panel name.
-pub(crate) const SETTINGS: &str = "computers";
 /// Text input for pasting a one-time pairing link.
 pub(crate) const LINK_INPUT: &str = "computer-link";
 /// Text input for renaming a paired computer.
 pub(crate) const RENAME_INPUT: &str = "computer-rename";
-
-/// Base view keys claimed while the Computers section has focus.
-const BASE_KEYS: [&str; 9] = ["a", "m", "n", "up", "down", "e", "r", "p", "backspace"];
+/// Node id for Part 3's heading, used with `scroll_to_node`.
+pub(crate) const SECTION_ID: &str = "section-computers";
+/// Node id for the "Add a computer" / "Pair again" link card.
+const ADD_CARD_ID: &str = "computer-add-card";
 
 /// Why the "Add a computer" link form is open.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Adding {
+pub(crate) enum Adding {
     /// Adding a new computer.
     New,
     /// Re-pairing an already listed computer (its id; name is looked up live).
@@ -53,32 +49,20 @@ struct Renaming {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PendingFocus {
     Link { delay_ms: u32 },
-    Rename(String),
+    Rename { id: String, name: String },
 }
 
 /// What a one-shot focus timer should do when it fires.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TimerKind {
     FocusLink,
-    FocusRename(String),
+    FocusRename { id: String, name: String },
 }
 
-/// What pressing Escape at view level should close first.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum EscapeTarget {
-    ConfirmForget,
-    Adding,
-    Renaming,
-    Pairing(String),
-    None,
-}
-
-/// View-local state for Settings → Computers; paired computer state itself
-/// lives in the host (`host::remote_computers()`).
+/// View-local state for Part 3 ("Computers this Mac connects to"); paired
+/// computer state itself lives in the host (`host::remote_computers()`).
 #[derive(Default)]
 pub(crate) struct Computers {
-    /// Last rendered view id, for returning focus from inputs on Escape/Enter.
-    view_id: Option<u64>,
     /// Whether the "Add a computer" link form is open.
     adding: Option<Adding>,
     /// Live text in [`LINK_INPUT`]; cleared immediately on submit and cancel,
@@ -95,8 +79,6 @@ pub(crate) struct Computers {
     rename_touched: bool,
     /// Computer id currently awaiting confirmation to forget.
     confirm_forget: Option<String>,
-    /// Paired computer id picked with the keyboard (↑/↓).
-    picked: Option<String>,
     /// `(computer_id, digits)` for every pairing prompt drawn on the last
     /// render: Match/Doesn't match only confirm digits the user actually saw.
     shown_digits: Vec<(String, String)>,
@@ -142,7 +124,7 @@ fn note_color(computer: &RemoteComputer) -> &'static str {
 }
 
 /// Whether the paired computer should offer "Pair again".
-fn needs_repair(computer: &RemoteComputer) -> bool {
+pub(crate) fn needs_repair(computer: &RemoteComputer) -> bool {
     computer.unknown || computer.state == RemoteComputerState::Unpaired
 }
 
@@ -176,33 +158,6 @@ fn meta_line(computer: &RemoteComputer, now: u64) -> String {
     parts.join(" · ")
 }
 
-/// Move keyboard selection through `paired`.
-fn step_picked(paired: &[RemoteComputer], current: Option<&str>, forward: bool) -> Option<String> {
-    if paired.is_empty() {
-        return None;
-    }
-    let idx = current.and_then(|id| paired.iter().position(|c| c.id == id));
-    let next = match (idx, forward) {
-        (None, true) => 0,
-        (None, false) => paired.len() - 1,
-        (Some(i), true) => (i + 1).min(paired.len() - 1),
-        (Some(i), false) => i.saturating_sub(1),
-    };
-    Some(paired[next].id.clone())
-}
-
-/// Which paired computer a keyboard shortcut (`E`, `R`, `P`, `⌫`) targets:
-/// the picked one, or the sole paired computer when there is only one.
-fn target_for_key<'a>(
-    paired: &'a [RemoteComputer],
-    picked: Option<&str>,
-) -> Option<&'a RemoteComputer> {
-    if let Some(id) = picked {
-        return paired.iter().find(|c| c.id == id);
-    }
-    (paired.len() == 1).then(|| &paired[0])
-}
-
 /// Warning text when the user opened "Pair again" for one computer but pasted
 /// another computer's pairing link.
 fn repair_mismatch_notice(mode: Option<&Adding>, added_id: &str) -> Option<String> {
@@ -212,20 +167,6 @@ fn repair_mismatch_notice(mode: Option<&Adding>, added_id: &str) -> Option<Strin
         }
         _ => None,
     }
-}
-
-/// View keys claimed for the current section state. Escape is claimed only
-/// while an inline form, forget confirmation, or pairing card is active so
-/// Escape still closes the Settings dialog when idle.
-fn view_keys(has_cancelable: bool, confirming_forget: bool) -> Vec<String> {
-    let mut keys: Vec<String> = BASE_KEYS.iter().map(|k| (*k).to_owned()).collect();
-    if confirming_forget {
-        keys.push("enter".to_owned());
-    }
-    if has_cancelable {
-        keys.push("escape".to_owned());
-    }
-    keys
 }
 
 /// Small solid status dot.
@@ -262,126 +203,77 @@ fn danger_button(label: &str) -> El {
 }
 
 /// Stable DOM id for a paired computer card (used with `scroll_to_node`).
-fn card_id(id: &str) -> String {
+pub(crate) fn card_id(id: &str) -> String {
     format!("computer-{id}")
 }
 
-impl Computers {
-    /// Invoked by the `add-computer` command (⌘K): open Settings → Computers
-    /// with the link input open and focused.
-    pub(crate) fn open_add_from_command(&mut self) {
-        // Delay slightly past Settings' own 30 ms `focus-search` timer so the
-        // link input receives focus when Settings opens fresh.
-        self.open_add(Adding::New, 60);
-        open_settings(Some(&format!("hal.remote/{SETTINGS}")));
-    }
-
-    /// Whether `event` belongs to the Computers section.
-    pub(crate) fn handles(&self, view: Option<&ViewInfo>, event: &UiEvent) -> bool {
-        match event {
-            UiEvent::Command(c) => c == "add-computer",
-            UiEvent::Action(a) => match view {
-                Some(v) => v.surface == SETTINGS,
-                None => a.starts_with("c-"),
-            },
-            UiEvent::InputChanged(s) | UiEvent::InputSubmit(s) => {
-                s.id == LINK_INPUT || s.id == RENAME_INPUT
-            }
-            UiEvent::InputFocus((id, _)) => id == LINK_INPUT || id == RENAME_INPUT,
-            UiEvent::InputKey((s, _)) => {
-                if s.id == LINK_INPUT || s.id == RENAME_INPUT {
-                    true
-                } else {
-                    s.id.is_empty() && view.is_some_and(|v| v.surface == SETTINGS)
-                }
-            }
-            UiEvent::Timer(token) => self.focus_timer.as_ref().is_some_and(|(t, _)| t == token),
-            _ => false,
-        }
-    }
-
-    pub(crate) fn render(&mut self, view: &ViewInfo) -> El {
-        self.view_id = Some(view.id);
-        let (pairings, paired) = split_computers(host::remote_computers());
-        self.reconcile_state(&pairings, &paired);
-
-        let highlighted = highlighted_setting(view);
-        let now = host::now();
-
-        let intro = text(
-            "Connect to Halicarnassus running on another computer — such as a headless Linux \
-             server or another Mac — over Tailscale or your local network.",
-        )
-        .text_sm()
-        .text_color("text-muted");
-
-        let is_empty = paired.is_empty() && pairings.is_empty() && self.adding.is_none();
-        let top_add_button = (!is_empty && self.adding.is_none()).then(|| {
-            div().flex_row().child(button("Add a computer").on_click("c-add").tooltip("A"))
-        });
-
-        let add_card = self.adding.as_ref().map(|mode| self.render_add_card(mode, &paired));
-
-        let pairing_cards = (!pairings.is_empty())
-            .then(|| div().flex_col().gap(8.).children(pairings.iter().map(render_pairing_card)));
-
-        let list_section = if is_empty {
-            render_empty_state(highlighted.as_deref() == Some("add-computer"))
-        } else if paired.is_empty() {
-            div()
+pub(crate) fn split_computers(
+    all: Vec<RemoteComputer>,
+) -> (Vec<RemoteComputer>, Vec<RemoteComputer>) {
+    let mut pairings = Vec::new();
+    let mut paired = Vec::new();
+    for c in all {
+        if c.pairing {
+            pairings.push(c);
         } else {
-            div()
-                .flex_col()
-                .gap(8.)
-                .child(settings_heading(
-                    "Paired computers",
-                    highlighted.as_deref() == Some("computers"),
-                ))
-                .children(paired.iter().map(|c| self.render_computer_card(c, now)))
-        };
+            paired.push(c);
+        }
+    }
+    (pairings, paired)
+}
 
-        // Show errors outside the add card when the add card isn't showing them.
-        let standalone_error = self.adding.is_none().then(|| self.error.clone()).flatten();
+pub(crate) fn paired_computers() -> Vec<RemoteComputer> {
+    host::remote_computers().into_iter().filter(|c| !c.pairing).collect()
+}
 
-        div()
-            .size_full()
-            .id("computers-scroll")
-            .scroll_y()
-            .p(18.)
-            .flex_col()
-            .gap(14.)
-            .child(settings_heading(
-                "Remote computers",
-                highlighted.as_deref() == Some("computers")
-                    || highlighted.as_deref() == Some("add-computer"),
-            ))
-            .child(intro)
-            .when_some(top_add_button, El::child)
-            .when_some(add_card, El::child)
-            .when_some(pairing_cards, El::child)
-            .when_some(self.notice.clone(), |d, msg| {
-                d.child(text(msg).text_sm().text_color("warning"))
-            })
-            .when_some(standalone_error, |d, err| d.child(text(err).text_sm().text_color("danger")))
-            .child(list_section)
-            .child(
-                text(
-                    "Keys: A adds a computer · M or N confirms digits · ↑ ↓ pick one · E renames \
-                     · R retries · P pairs again · ⌫ forgets · Esc cancels",
-                )
-                .text_xs()
-                .text_color("text-faint"),
-            )
+impl Computers {
+    /// Whether `self` owns the input id `id`.
+    pub(crate) fn owns_input(id: &str) -> bool {
+        id == LINK_INPUT || id == RENAME_INPUT
     }
 
-    /// Prune stale view-local pointers, record drawn pairings/digits, arm any
-    /// one-shot focus timer, and claim view keys for the current state.
-    fn reconcile_state(&mut self, pairings: &[RemoteComputer], paired: &[RemoteComputer]) {
-        if let Some(id) = &self.picked
-            && !paired.iter().any(|c| c.id == *id)
-        {
-            self.picked = None;
-        }
+    /// Whether `token` is this section's active focus timer.
+    pub(crate) fn is_focus_timer(&self, token: &str) -> bool {
+        self.focus_timer.as_ref().is_some_and(|(t, _)| t == token)
+    }
+
+    pub(crate) fn is_confirming_forget(&self) -> bool {
+        self.confirm_forget.is_some()
+    }
+
+    pub(crate) fn is_adding(&self) -> bool {
+        self.adding.is_some()
+    }
+
+    pub(crate) fn is_renaming(&self) -> bool {
+        self.renaming.is_some()
+    }
+
+    pub(crate) fn first_shown_pairing(&self) -> Option<String> {
+        self.shown_pairings.first().cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_escape_flags_for_test(
+        &mut self,
+        confirm_forget: Option<&str>,
+        adding: bool,
+        renaming: bool,
+        pairing: Option<&str>,
+    ) {
+        self.confirm_forget = confirm_forget.map(str::to_owned);
+        self.adding = adding.then_some(Adding::New);
+        self.renaming = renaming.then(|| Renaming { id: "c1".into(), original: "box".into() });
+        self.shown_pairings = pairing.into_iter().map(str::to_owned).collect();
+    }
+
+    /// Prune stale view-local pointers, arm any one-shot focus timer, and
+    /// record drawn pairings/digits for the current render.
+    pub(crate) fn reconcile_state(
+        &mut self,
+        pairings: &[RemoteComputer],
+        paired: &[RemoteComputer],
+    ) {
         if let Some(id) = &self.confirm_forget
             && !paired.iter().any(|c| c.id == *id)
         {
@@ -407,10 +299,10 @@ impl Computers {
                     host::set_timer(delay_ms, &token);
                     self.focus_timer = Some((token, TimerKind::FocusLink));
                 }
-                PendingFocus::Rename(name) if self.renaming.is_some() => {
+                PendingFocus::Rename { id, name } if self.renaming.is_some() => {
                     let token = timer_token("focus-rename");
                     host::set_timer(30, &token);
-                    self.focus_timer = Some((token, TimerKind::FocusRename(name)));
+                    self.focus_timer = Some((token, TimerKind::FocusRename { id, name }));
                 }
                 _ => {}
             }
@@ -429,9 +321,64 @@ impl Computers {
                 self.shown_digits.push((p.id.clone(), digits.clone()));
             }
         }
+    }
 
-        let has_cancelable = self.escape_target() != EscapeTarget::None;
-        host::set_view_keys(&view_keys(has_cancelable, self.confirm_forget.is_some()));
+    /// Render Part 3: Computers this Mac connects to.
+    pub(crate) fn render_section(
+        &self,
+        pairings: &[RemoteComputer],
+        paired: &[RemoteComputer],
+        picked_computer: Option<&str>,
+        highlighted: Option<&str>,
+        now: u64,
+    ) -> El {
+        let intro = text(
+            "Connect to Halicarnassus running on another computer — such as a headless Linux \
+             server or another Mac — over Tailscale or your local network.",
+        )
+        .text_sm()
+        .text_color("text-muted");
+
+        let is_empty = paired.is_empty() && pairings.is_empty() && self.adding.is_none();
+        let top_add_button = (!is_empty && self.adding.is_none()).then(|| {
+            div().flex_row().child(button("Add a computer").on_click("c-add").tooltip("A"))
+        });
+
+        let add_card = self.adding.as_ref().map(|mode| self.render_add_card(mode, paired));
+
+        let pairing_cards = (!pairings.is_empty())
+            .then(|| div().flex_col().gap(8.).children(pairings.iter().map(render_pairing_card)));
+
+        let list = if is_empty {
+            Some(render_empty_state(highlighted == Some("add-computer")))
+        } else if paired.is_empty() {
+            None
+        } else {
+            Some(div().flex_col().gap(8.).children(paired.iter().map(|c| {
+                self.render_computer_card(c, picked_computer == Some(c.id.as_str()), now)
+            })))
+        };
+
+        // Show errors outside the add card when the add card isn't showing them.
+        let standalone_error = self.adding.is_none().then(|| self.error.clone()).flatten();
+
+        div()
+            .id(SECTION_ID)
+            .flex_col()
+            .gap(10.)
+            .child(settings_heading(
+                "Computers this Mac connects to",
+                highlighted == Some("computers") || highlighted == Some("add-computer"),
+            ))
+            .child(intro)
+            .when_some(top_add_button, El::child)
+            .when_some(add_card, El::child)
+            .when_some(pairing_cards, El::child)
+            .when_some(self.notice.clone(), |d, msg| {
+                d.child(text(msg).text_sm().text_color("warning"))
+            })
+            .when_some(standalone_error, |d, err| d.child(text(err).text_sm().text_color("danger")))
+            .when_some(list, El::child)
     }
 
     fn render_add_card(&self, mode: &Adding, paired: &[RemoteComputer]) -> El {
@@ -443,6 +390,7 @@ impl Computers {
             },
         };
         div()
+            .id(ADD_CARD_ID)
             .flex_col()
             .gap(8.)
             .p(12.)
@@ -454,7 +402,7 @@ impl Computers {
             .child(
                 text(
                     "Paste the one-time pairing link from the other computer: run hal remote \
-                     pair on a server, or copy it from Settings → Mobile on another Mac.",
+                     pair on a server, or copy it from Settings → Remote on another computer.",
                 )
                 .text_xs()
                 .text_color("text-muted"),
@@ -468,14 +416,14 @@ impl Computers {
             .child(
                 div()
                     .flex_row()
+                    .flex_wrap()
                     .gap(8.)
                     .child(primary_button("Pair").on_click("c-add-submit").tooltip("Enter"))
                     .child(ghost_button("Cancel").on_click("c-add-cancel").tooltip("Esc")),
             )
     }
 
-    fn render_computer_card(&self, computer: &RemoteComputer, now: u64) -> El {
-        let picked = self.picked.as_deref() == Some(computer.id.as_str());
+    fn render_computer_card(&self, computer: &RemoteComputer, picked: bool, now: u64) -> El {
         let (dot_color, status_label) = status_display(computer);
         let border_color: Color = if picked {
             "accent".into()
@@ -487,6 +435,7 @@ impl Computers {
 
         let header = div()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(8.)
@@ -496,7 +445,7 @@ impl Computers {
                     .items_center()
                     .gap(8.)
                     .flex_1()
-                    .min_w_0()
+                    .min_w(140.)
                     .child(status_dot(dot_color))
                     .child(text(computer.name.clone()).text_sm().semibold().truncate()),
             )
@@ -549,6 +498,7 @@ impl Computers {
                 .child(
                     div()
                         .flex_row()
+                        .flex_wrap()
                         .gap(8.)
                         .child(primary_button("Save").on_click("c-rename-save").tooltip("Enter"))
                         .child(ghost_button("Cancel").on_click("c-rename-cancel").tooltip("Esc")),
@@ -574,6 +524,7 @@ impl Computers {
                 .child(
                     div()
                         .flex_row()
+                        .flex_wrap()
                         .gap(8.)
                         .child(
                             danger_button("Forget")
@@ -595,7 +546,7 @@ impl Computers {
                 d.child(
                     primary_button("Pair again")
                         .on_click(action("c-pair-again", &computer.id))
-                        .tooltip("P"),
+                        .tooltip("G"),
                 )
             })
             .when(show_retry, |d| {
@@ -605,30 +556,83 @@ impl Computers {
             .child(ghost_button("Forget").on_click(action("c-forget", &computer.id)).tooltip("⌫"))
     }
 
-    pub(crate) fn handle(&mut self, event: UiEvent) {
+    pub(crate) fn handle_action(&mut self, action_str: &str, view_id: Option<u64>) {
+        let (name, arg) = action_str.split_once(':').unwrap_or((action_str, ""));
+        match name {
+            "c-add" => self.open_add(Adding::New, 30),
+            "c-add-submit" => self.submit_link(None, view_id),
+            "c-add-cancel" => self.cancel_add(view_id),
+            "c-pair-again" => {
+                let target =
+                    if arg.is_empty() { Adding::New } else { Adding::Repair(arg.to_owned()) };
+                self.open_add(target, 30);
+            }
+            "c-match" => self.confirm_digits(arg, true),
+            "c-mismatch" => self.confirm_digits(arg, false),
+            "c-cancel" => self.act(&RemoteComputerAction::Cancel(arg.to_owned())),
+            "c-retry" => self.act(&RemoteComputerAction::Retry(arg.to_owned())),
+            "c-rename" => {
+                if let Some(computer) =
+                    host::remote_computers().into_iter().find(|c| !c.pairing && c.id == arg)
+                {
+                    self.start_rename(computer.id, computer.name);
+                }
+            }
+            "c-rename-save" => self.submit_rename(None, view_id),
+            "c-rename-cancel" => self.cancel_rename(view_id),
+            "c-forget" => self.ask_forget(arg.to_owned()),
+            "c-forget-confirm" => self.confirm_forget_now(arg.to_owned()),
+            "c-forget-cancel" => self.cancel_forget(),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_input(&mut self, event: UiEvent, view_id: Option<u64>) {
         match event {
-            UiEvent::Command(c) if c == "add-computer" => self.open_add_from_command(),
-            UiEvent::Action(a) => self.handle_action(&a),
             UiEvent::InputChanged(state) if state.id == LINK_INPUT => {
                 self.on_link_changed(state.text);
             }
             UiEvent::InputSubmit(state) if state.id == LINK_INPUT => {
-                self.submit_link(Some(&state.text));
+                self.submit_link(Some(&state.text), view_id);
             }
             UiEvent::InputKey((state, key)) if state.id == LINK_INPUT && key == "escape" => {
-                self.cancel_add();
+                self.cancel_add(view_id);
             }
             UiEvent::InputChanged(state) if state.id == RENAME_INPUT => {
                 self.on_rename_changed(state.text);
             }
             UiEvent::InputSubmit(state) if state.id == RENAME_INPUT => {
-                self.submit_rename(Some(&state.text));
+                self.submit_rename(Some(&state.text), view_id);
             }
             UiEvent::InputKey((state, key)) if state.id == RENAME_INPUT && key == "escape" => {
-                self.cancel_rename();
+                self.cancel_rename(view_id);
             }
-            UiEvent::Timer(token) => self.handle_timer(&token),
-            UiEvent::InputKey((state, key)) if state.id.is_empty() => self.handle_view_key(&key),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_timer(&mut self, token: &str) {
+        let Some((active, kind)) = self.focus_timer.as_ref() else { return };
+        if active != token {
+            return;
+        }
+        let kind = kind.clone();
+        self.focus_timer = None;
+        match kind {
+            TimerKind::FocusLink if self.adding.is_some() => {
+                if !self.link_touched {
+                    host::set_input_text(LINK_INPUT, "");
+                }
+                host::scroll_to_node(ADD_CARD_ID);
+                host::focus_input(LINK_INPUT);
+            }
+            TimerKind::FocusRename { id, name } if self.renaming.is_some() => {
+                if !self.rename_touched {
+                    host::set_input_text(RENAME_INPUT, &name);
+                }
+                host::scroll_to_node(&card_id(&id));
+                host::select_input(RENAME_INPUT);
+            }
             _ => {}
         }
     }
@@ -653,145 +657,36 @@ impl Computers {
         }
     }
 
-    fn handle_timer(&mut self, token: &str) {
-        let Some((active, kind)) = self.focus_timer.as_ref() else { return };
-        if active != token {
-            return;
-        }
-        let kind = kind.clone();
-        self.focus_timer = None;
-        match kind {
-            TimerKind::FocusLink if self.adding.is_some() => {
-                if !self.link_touched {
-                    host::set_input_text(LINK_INPUT, "");
-                }
-                host::focus_input(LINK_INPUT);
-            }
-            TimerKind::FocusRename(name) if self.renaming.is_some() => {
-                if !self.rename_touched {
-                    host::set_input_text(RENAME_INPUT, &name);
-                }
-                host::select_input(RENAME_INPUT);
-            }
-            _ => {}
+    pub(crate) fn confirm_first_digits(&mut self, matches: bool) {
+        if let Some((id, _)) = self.shown_digits.first().cloned() {
+            self.confirm_digits(&id, matches);
         }
     }
 
-    fn handle_action(&mut self, action_str: &str) {
-        let (name, arg) = action_str.split_once(':').unwrap_or((action_str, ""));
-        match name {
-            "c-add" => self.open_add(Adding::New, 30),
-            "c-add-submit" => self.submit_link(None),
-            "c-add-cancel" => self.cancel_add(),
-            "c-pair-again" => {
-                let target =
-                    if arg.is_empty() { Adding::New } else { Adding::Repair(arg.to_owned()) };
-                self.open_add(target, 30);
-            }
-            "c-match" => self.confirm_digits(arg, true),
-            "c-mismatch" => self.confirm_digits(arg, false),
-            "c-cancel" => self.act(&RemoteComputerAction::Cancel(arg.to_owned())),
-            "c-retry" => self.act(&RemoteComputerAction::Retry(arg.to_owned())),
-            "c-rename" => {
-                if let Some(computer) =
-                    host::remote_computers().into_iter().find(|c| !c.pairing && c.id == arg)
-                {
-                    self.start_rename(computer.id, computer.name);
-                }
-            }
-            "c-rename-save" => self.submit_rename(None),
-            "c-rename-cancel" => self.cancel_rename(),
-            "c-forget" => self.ask_forget(arg.to_owned()),
-            "c-forget-confirm" => self.confirm_forget_now(arg.to_owned()),
-            "c-forget-cancel" => {
-                self.confirm_forget = None;
-                self.error = None;
-            }
-            _ => {}
+    pub(crate) fn confirm_pending_forget(&mut self) {
+        if let Some(id) = self.confirm_forget.clone() {
+            self.confirm_forget_now(id);
         }
     }
 
-    fn handle_view_key(&mut self, key: &str) {
-        match key {
-            "a" => self.open_add(Adding::New, 30),
-            "m" | "n" => {
-                if let Some((id, _)) = self.shown_digits.first().cloned() {
-                    self.confirm_digits(&id, key == "m");
-                }
-            }
-            "enter" => {
-                if let Some(id) = self.confirm_forget.clone() {
-                    self.confirm_forget_now(id);
-                }
-            }
-            "escape" => match self.escape_target() {
-                EscapeTarget::ConfirmForget => {
-                    self.confirm_forget = None;
-                    self.error = None;
-                }
-                EscapeTarget::Adding => self.cancel_add(),
-                EscapeTarget::Renaming => self.cancel_rename(),
-                EscapeTarget::Pairing(id) => self.act(&RemoteComputerAction::Cancel(id)),
-                EscapeTarget::None => {}
-            },
-            "down" | "up" => {
-                let paired = paired_computers();
-                if let Some(next) = step_picked(&paired, self.picked.as_deref(), key == "down") {
-                    host::scroll_to_node(&card_id(&next));
-                    self.picked = Some(next);
-                }
-            }
-            "e" => {
-                let paired = paired_computers();
-                if let Some(c) = target_for_key(&paired, self.picked.as_deref()) {
-                    self.start_rename(c.id.clone(), c.name.clone());
-                }
-            }
-            "r" => {
-                let paired = paired_computers();
-                if let Some(c) = target_for_key(&paired, self.picked.as_deref())
-                    && c.state == RemoteComputerState::Offline
-                {
-                    self.act(&RemoteComputerAction::Retry(c.id.clone()));
-                }
-            }
-            "p" => {
-                let paired = paired_computers();
-                if let Some(c) = target_for_key(&paired, self.picked.as_deref())
-                    && needs_repair(c)
-                {
-                    self.open_add(Adding::Repair(c.id.clone()), 30);
-                }
-            }
-            "backspace" => {
-                let paired = paired_computers();
-                if let Some(c) = target_for_key(&paired, self.picked.as_deref()) {
-                    self.ask_forget(c.id.clone());
-                }
-            }
-            _ => {}
-        }
+    pub(crate) fn cancel_forget(&mut self) {
+        self.confirm_forget = None;
+        self.error = None;
     }
 
-    fn escape_target(&self) -> EscapeTarget {
-        if self.confirm_forget.is_some() {
-            EscapeTarget::ConfirmForget
-        } else if self.adding.is_some() {
-            EscapeTarget::Adding
-        } else if self.renaming.is_some() {
-            EscapeTarget::Renaming
-        } else if let Some(id) = self.shown_pairings.first() {
-            EscapeTarget::Pairing(id.clone())
-        } else {
-            EscapeTarget::None
-        }
+    pub(crate) fn cancel_pairing(&mut self, id: String) {
+        self.act(&RemoteComputerAction::Cancel(id));
+    }
+
+    pub(crate) fn retry(&mut self, id: String) {
+        self.act(&RemoteComputerAction::Retry(id));
     }
 
     fn digits_for_shown(&self, computer: &str) -> Option<String> {
         self.shown_digits.iter().find(|(id, _)| id == computer).map(|(_, d)| d.clone())
     }
 
-    fn open_add(&mut self, target: Adding, delay_ms: u32) {
+    pub(crate) fn open_add(&mut self, target: Adding, delay_ms: u32) {
         self.renaming = None;
         self.rename_draft.clear();
         self.rename_touched = false;
@@ -807,7 +702,7 @@ impl Computers {
         self.pending_focus = Some(PendingFocus::Link { delay_ms });
     }
 
-    fn submit_link(&mut self, submitted: Option<&str>) {
+    fn submit_link(&mut self, submitted: Option<&str>, view_id: Option<u64>) {
         // Take and clear the link immediately so it is never shown again or
         // left in the input buffer, whether pairing succeeds or fails.
         let link = submitted.unwrap_or(self.link_draft.as_str()).trim().to_owned();
@@ -816,6 +711,7 @@ impl Computers {
         host::set_input_text(LINK_INPUT, "");
         if link.is_empty() {
             self.error = Some("Paste a pairing link first.".into());
+            host::scroll_to_node(ADD_CARD_ID);
             host::focus_input(LINK_INPUT);
             return;
         }
@@ -824,26 +720,27 @@ impl Computers {
                 self.notice = repair_mismatch_notice(self.adding.as_ref(), &added_id);
                 self.adding = None;
                 self.error = None;
-                self.focus_view();
+                focus_view(view_id);
             }
             Err(err) => {
                 self.error = Some(err);
+                host::scroll_to_node(ADD_CARD_ID);
                 host::focus_input(LINK_INPUT);
             }
         }
     }
 
-    fn cancel_add(&mut self) {
+    pub(crate) fn cancel_add(&mut self, view_id: Option<u64>) {
         self.adding = None;
         self.link_draft.clear();
         self.link_touched = false;
         self.error = None;
         self.notice = None;
         host::set_input_text(LINK_INPUT, "");
-        self.focus_view();
+        focus_view(view_id);
     }
 
-    fn start_rename(&mut self, id: String, current_name: String) {
+    pub(crate) fn start_rename(&mut self, id: String, current_name: String) {
         if self.adding.is_some() {
             self.adding = None;
             self.link_draft.clear();
@@ -855,11 +752,12 @@ impl Computers {
         self.notice = None;
         self.rename_draft.clone_from(&current_name);
         self.rename_touched = false;
-        self.pending_focus = Some(PendingFocus::Rename(current_name.clone()));
+        self.pending_focus =
+            Some(PendingFocus::Rename { id: id.clone(), name: current_name.clone() });
         self.renaming = Some(Renaming { id, original: current_name });
     }
 
-    fn submit_rename(&mut self, submitted: Option<&str>) {
+    fn submit_rename(&mut self, submitted: Option<&str>, view_id: Option<u64>) {
         let Some(renaming) = self.renaming.as_ref() else { return };
         let name = submitted.unwrap_or(self.rename_draft.as_str()).trim().to_owned();
         if name.is_empty() {
@@ -867,7 +765,7 @@ impl Computers {
             return;
         }
         if name == renaming.original {
-            self.cancel_rename();
+            self.cancel_rename(view_id);
             return;
         }
         let id = renaming.id.clone();
@@ -880,22 +778,22 @@ impl Computers {
                 self.rename_draft.clear();
                 self.rename_touched = false;
                 self.error = None;
-                self.focus_view();
+                focus_view(view_id);
             }
             Err(err) => self.error = Some(err),
         }
     }
 
-    fn cancel_rename(&mut self) {
+    pub(crate) fn cancel_rename(&mut self, view_id: Option<u64>) {
         if self.renaming.take().is_some() {
             self.rename_draft.clear();
             self.rename_touched = false;
             self.error = None;
-            self.focus_view();
+            focus_view(view_id);
         }
     }
 
-    fn ask_forget(&mut self, id: String) {
+    pub(crate) fn ask_forget(&mut self, id: String) {
         if self.adding.is_some() {
             self.adding = None;
             self.link_draft.clear();
@@ -928,33 +826,16 @@ impl Computers {
         self.notice = None;
         self.error = host::remote_computers_act(action).err();
     }
-
-    fn focus_view(&self) {
-        if let Some(view_id) = self.view_id {
-            host::focus_view_itself(view_id);
-        }
-    }
 }
 
-fn split_computers(all: Vec<RemoteComputer>) -> (Vec<RemoteComputer>, Vec<RemoteComputer>) {
-    let mut pairings = Vec::new();
-    let mut paired = Vec::new();
-    for c in all {
-        if c.pairing {
-            pairings.push(c);
-        } else {
-            paired.push(c);
-        }
+fn focus_view(view_id: Option<u64>) {
+    if let Some(view_id) = view_id {
+        host::focus_view_itself(view_id);
     }
-    (pairings, paired)
-}
-
-fn paired_computers() -> Vec<RemoteComputer> {
-    host::remote_computers().into_iter().filter(|c| !c.pairing).collect()
 }
 
 /// Empty state explaining how to get a one-time pairing link on a server or
-/// another Mac.
+/// another computer.
 fn render_empty_state(highlighted: bool) -> El {
     let command_pill = div()
         .px(6.)
@@ -985,6 +866,7 @@ fn render_empty_state(highlighted: bool) -> El {
                 .child(
                     div()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(6.)
                         .child(text("On a server:").text_xs().text_color("text-muted"))
@@ -993,10 +875,11 @@ fn render_empty_state(highlighted: bool) -> El {
                 .child(
                     div()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(6.)
-                        .child(text("On another Mac:").text_xs().text_color("text-muted"))
-                        .child(text("Settings → Mobile").text_xs().medium().text_color("text")),
+                        .child(text("On another computer:").text_xs().text_color("text-muted"))
+                        .child(text("Settings → Remote").text_xs().medium().text_color("text")),
                 ),
         )
         .child(
@@ -1030,6 +913,7 @@ fn render_pairing_card(computer: &RemoteComputer) -> El {
                     .child(
                         div()
                             .flex_row()
+                            .flex_wrap()
                             .gap(8.)
                             .child(
                                 primary_button("Match")
@@ -1078,8 +962,9 @@ fn render_pairing_card(computer: &RemoteComputer) -> El {
                 .child(
                     div()
                         .flex_row()
+                        .flex_wrap()
                         .gap(8.)
-                        .child(button("Try another link").on_click("c-add"))
+                        .child(button("Try another link").on_click("c-add").tooltip("A"))
                         .child(
                             ghost_button("Dismiss")
                                 .on_click(action("c-cancel", &computer.id))
@@ -1135,28 +1020,6 @@ mod tests {
             threads: 0,
             paired_at: Some(1000),
             last_connected: None,
-        }
-    }
-
-    fn view_on(surface: &str) -> ViewInfo {
-        ViewInfo {
-            id: 1,
-            surface: surface.into(),
-            reference: String::new(),
-            props: String::new(),
-            width: 800.,
-            height: 600.,
-            form_factor: FormFactor::Desktop,
-            project: None,
-            thread: None,
-        }
-    }
-
-    fn input_state(id: &str, text: &str) -> InputState {
-        InputState {
-            id: id.into(),
-            text: text.into(),
-            cursor: u32::try_from(text.len()).unwrap_or(u32::MAX),
         }
     }
 
@@ -1259,46 +1122,6 @@ mod tests {
     }
 
     #[test]
-    fn keyboard_selection_steps_and_targets_lone_computer() {
-        let empty: Vec<RemoteComputer> = Vec::new();
-        assert_eq!(step_picked(&empty, None, true), None);
-        assert!(target_for_key(&empty, None).is_none());
-
-        let one = vec![computer("a", RemoteComputerState::Connected)];
-        assert_eq!(target_for_key(&one, None).map(|c| c.id.as_str()), Some("a"));
-        assert_eq!(step_picked(&one, None, true).as_deref(), Some("a"));
-        assert_eq!(step_picked(&one, Some("a"), true).as_deref(), Some("a"));
-
-        let two = vec![
-            computer("a", RemoteComputerState::Connected),
-            computer("b", RemoteComputerState::Offline),
-        ];
-        // With two computers, require picking one before acting.
-        assert!(target_for_key(&two, None).is_none());
-        assert_eq!(step_picked(&two, None, true).as_deref(), Some("a"));
-        assert_eq!(step_picked(&two, Some("a"), true).as_deref(), Some("b"));
-        assert_eq!(step_picked(&two, Some("b"), true).as_deref(), Some("b"));
-        assert_eq!(step_picked(&two, Some("b"), false).as_deref(), Some("a"));
-        assert_eq!(step_picked(&two, None, false).as_deref(), Some("b"));
-        assert_eq!(target_for_key(&two, Some("b")).map(|c| c.id.as_str()), Some("b"));
-    }
-
-    #[test]
-    fn escape_and_enter_are_only_claimed_when_needed() {
-        let idle = view_keys(false, false);
-        assert!(!idle.iter().any(|k| k == "escape"));
-        assert!(!idle.iter().any(|k| k == "enter"));
-
-        let pairing = view_keys(true, false);
-        assert!(pairing.iter().any(|k| k == "escape"));
-        assert!(!pairing.iter().any(|k| k == "enter"));
-
-        let confirming = view_keys(true, true);
-        assert!(confirming.iter().any(|k| k == "escape"));
-        assert!(confirming.iter().any(|k| k == "enter"));
-    }
-
-    #[test]
     fn clear_echo_keeps_error_until_user_types() {
         let mut ui = Computers::default();
         // Simulated failed submit: draft cleared and error set, then host
@@ -1327,72 +1150,11 @@ mod tests {
     }
 
     #[test]
-    fn routing_separates_computers_and_mobile_events() {
-        let ui = Computers {
-            focus_timer: Some(("focus-link:1".into(), TimerKind::FocusLink)),
-            ..Computers::default()
-        };
-        let comp_view = view_on(SETTINGS);
-        let mobile_view = view_on(crate::mobile::SETTINGS);
-
-        // Commands.
-        assert!(ui.handles(None, &UiEvent::Command("add-computer".into())));
-        assert!(!ui.handles(None, &UiEvent::Command("pair".into())));
-
-        // Actions route by surface (even if Mobile adds a `c-` action later).
-        assert!(ui.handles(Some(&comp_view), &UiEvent::Action("c-add".into())));
-        assert!(!ui.handles(Some(&mobile_view), &UiEvent::Action("c-future".into())));
-        assert!(!ui.handles(Some(&mobile_view), &UiEvent::Action("cancel-pair".into())));
-        assert!(!ui.handles(Some(&mobile_view), &UiEvent::Action("copy-link".into())));
-        assert!(ui.handles(None, &UiEvent::Action("c-add".into())));
-        assert!(!ui.handles(None, &UiEvent::Action("pair".into())));
-
-        // Inputs belong to Computers regardless of view.
-        assert!(ui.handles(None, &UiEvent::InputChanged(input_state(LINK_INPUT, "x"))));
-        assert!(ui.handles(None, &UiEvent::InputSubmit(input_state(RENAME_INPUT, "y"))));
-        assert!(
-            ui.handles(None, &UiEvent::InputKey((input_state(LINK_INPUT, ""), "escape".into())))
-        );
-        assert!(!ui.handles(None, &UiEvent::InputChanged(input_state("other", "x"))));
-
-        // View-level keys route strictly by surface.
-        assert!(
-            ui.handles(Some(&comp_view), &UiEvent::InputKey((input_state("", ""), "a".into())))
-        );
-        assert!(
-            !ui.handles(Some(&mobile_view), &UiEvent::InputKey((input_state("", ""), "a".into())))
-        );
-        assert!(!ui.handles(None, &UiEvent::InputKey((input_state("", ""), "a".into()))));
-
-        // Timers match only Computers' own active token.
-        assert!(ui.handles(None, &UiEvent::Timer("focus-link:1".into())));
-        assert!(!ui.handles(None, &UiEvent::Timer("expiry:1".into())));
-    }
-
-    #[test]
     fn confirm_digits_only_accepts_drawn_id() {
         let mut ui = Computers::default();
         ui.shown_digits.push(("aaaa".into(), "123 456".into()));
         assert_eq!(ui.digits_for_shown("aaaa").as_deref(), Some("123 456"));
         assert_eq!(ui.digits_for_shown("bbbb"), None);
-    }
-
-    #[test]
-    fn escape_closes_innermost_prompt_first() {
-        let mut ui = Computers::default();
-        assert_eq!(ui.escape_target(), EscapeTarget::None);
-
-        ui.shown_pairings.push("p1".into());
-        assert_eq!(ui.escape_target(), EscapeTarget::Pairing("p1".into()));
-
-        ui.renaming = Some(Renaming { id: "c1".into(), original: "box".into() });
-        assert_eq!(ui.escape_target(), EscapeTarget::Renaming);
-
-        ui.adding = Some(Adding::New);
-        assert_eq!(ui.escape_target(), EscapeTarget::Adding);
-
-        ui.confirm_forget = Some("c1".into());
-        assert_eq!(ui.escape_target(), EscapeTarget::ConfirmForget);
     }
 
     #[test]

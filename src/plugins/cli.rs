@@ -262,7 +262,7 @@ hal: drive the running Halicarnassus app.
   hal remote pair                   pair a phone: shows a QR code to scan, then asks you to
                                     compare the digits the phone shows (a terminal only)
   hal remote forget <device>        unpair a device (its id or name, as `hal remote` lists them)
-  hal computers                     computers this one is a client of (Settings → Computers):
+  hal computers                     computers this one is a client of (Settings → Remote):
                                     their state and how many projects and threads they share
   hal project                       the projects: name, folder and how many threads
   hal project add <folder>          open a folder as a project, so clients can start threads in it

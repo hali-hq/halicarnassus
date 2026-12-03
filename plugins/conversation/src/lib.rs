@@ -1154,7 +1154,7 @@ impl Conversation {
             // No project yet: the empty state's button.
             "add-project" => return host::open_folder(),
             "open-computers" => {
-                open_settings(Some(hal_sdk::remote::COMPUTERS_SETTINGS));
+                open_settings(Some(hal_sdk::remote::REMOTE_SETTINGS));
                 return;
             }
             "load-earlier" => {

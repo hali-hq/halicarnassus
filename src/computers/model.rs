@@ -54,7 +54,7 @@ pub enum Out {
     PathsChanged(ServerPaths),
 }
 
-/// What Settings → Computers (or `hal computers` on a test instance) does.
+/// What Settings → Remote (or `hal computers` on a test instance) does.
 /// Its `Debug` leaves the pairing link out: it holds the code.
 pub enum Action {
     /// Pair with the computer a pairing link names. The digits to compare
@@ -408,7 +408,7 @@ impl Computers {
             Action::Add(link) => {
                 let Some(parsed) = proto::PairingLink::parse(link, hosts) else {
                     return Err("That isn't a pairing link. On the other computer, run `hal \
-                                remote pair` (or open Settings → Mobile) and copy the link it \
+                                remote pair` (or open Settings → Remote) and copy the link it \
                                 shows."
                         .into());
                 };

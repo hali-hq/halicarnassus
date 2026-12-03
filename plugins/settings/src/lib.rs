@@ -392,15 +392,7 @@ impl Settings {
             ) {
                 self.projects_ui.select(project);
             }
-            // Restore links and saved tabs from before providers contributed their own sections.
-            if self.section == "hal.settings/claude" {
-                self.section = if self.highlight.as_deref() == Some("idle-sessions") {
-                    "hal.settings/sessions"
-                } else {
-                    "hal.claude/settings"
-                }
-                .into();
-            }
+            migrate_section(&mut self.section, &mut self.highlight);
             self.query.clear();
             host::set_timer(30, "focus-search");
         }
@@ -993,6 +985,32 @@ fn field(input: El) -> El {
         .child(input)
 }
 
+/// Map saved or deep-linked section ids from older versions onto their
+/// current sections (before providers had their own sections, and before
+/// Settings → Mobile and Settings → Computers merged into Settings → Remote).
+fn migrate_section(section: &mut String, highlight: &mut Option<String>) {
+    match section.as_str() {
+        "hal.settings/claude" => {
+            *section = if highlight.as_deref() == Some("idle-sessions") {
+                "hal.settings/sessions"
+            } else {
+                "hal.claude/settings"
+            }
+            .into();
+        }
+        "hal.remote/computers" => {
+            *section = "hal.remote/settings".into();
+            if highlight.is_none() {
+                *highlight = Some("computers".into());
+            }
+        }
+        "hal.remote/mobile" => {
+            *section = "hal.remote/settings".into();
+        }
+        _ => {}
+    }
+}
+
 /// Which project Settings → Projects should preselect on a fresh window open:
 /// an explicit `"project"` prop always wins; otherwise the current workspace's
 /// local owning project if it matches one of the open projects.
@@ -1191,5 +1209,33 @@ mod tests {
         let empty =
             initial_project(None, || None, || unreachable!("empty workspace returns early"));
         assert_eq!(empty, None);
+    }
+
+    #[test]
+    fn migrate_section_maps_legacy_remote_and_claude_panels() {
+        use super::migrate_section;
+
+        let mut sec = "hal.remote/computers".to_owned();
+        let mut hl = None;
+        migrate_section(&mut sec, &mut hl);
+        assert_eq!(sec, "hal.remote/settings");
+        assert_eq!(hl.as_deref(), Some("computers"));
+
+        let mut sec = "hal.remote/computers".to_owned();
+        let mut hl = Some("add-computer".to_owned());
+        migrate_section(&mut sec, &mut hl);
+        assert_eq!(sec, "hal.remote/settings");
+        assert_eq!(hl.as_deref(), Some("add-computer"));
+
+        let mut sec = "hal.remote/mobile".to_owned();
+        let mut hl = None;
+        migrate_section(&mut sec, &mut hl);
+        assert_eq!(sec, "hal.remote/settings");
+        assert_eq!(hl, None);
+
+        let mut sec = "hal.settings/claude".to_owned();
+        let mut hl = Some("idle-sessions".to_owned());
+        migrate_section(&mut sec, &mut hl);
+        assert_eq!(sec, "hal.settings/sessions");
     }
 }

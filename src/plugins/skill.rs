@@ -533,7 +533,7 @@ Read these before writing code:
   `.phone_layout("<panel>")` gives a panel a phone layout without listing it on the phone,
   for one shown only inside others. A panel can't show inside itself there, and slots nest 4
   deep at most.
-- Panels on another computer: a computer paired with this Mac (Settings → Mobile, or
+- Panels on another computer: a computer paired with this Mac (Settings → Remote, or
   `hal remote pair` on a headless server) is offered every panel the pane picker lists and every extension (`host::extend`), drawn here with the desktop layout and shown
   there: `view.form_factor` is `Desktop`, and `view.project` / `view.thread` are what it's
   shown for there. While it renders or handles an event (or a timer or worker reply it led to),

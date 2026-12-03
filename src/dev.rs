@@ -79,7 +79,7 @@
 //!   modifiers with `hal modifiers cmd-shift`
 //! - `HAL_GRANT_ALL=1`                 allow every capability a plugin asks for ("process", "read-files", "threads"…)
 //! - `HAL_DEV_COMPUTERS=1`            let `hal computers` pair, confirm, rename and forget computers
-//!   (Settings → Computers' actions), so two test instances pair without the UI:
+//!   (Settings → Remote's actions), so two test instances pair without the UI:
 //!   `hal computers add <file>` reads the pairing link from a file, so it's never in a command
 //!   or its output; `hal computers` then shows the digits to compare (`src/computers/`).
 //!   A release build then takes loopback links too, as a debug build does, so two release
@@ -92,7 +92,7 @@
 //! - `HAL_REMOTE_TCP=47490`            remote access (`remote`) listens on 127.0.0.1 at that
 //!   port instead of its Unix socket, and leaves Tailscale alone (no `tailscale serve`, no
 //!   user check): for testing the mobile apps' API with a local client. Still off until
-//!   turned on (Settings → Mobile, or `"remote_enabled": true` in settings.json).
+//!   turned on (Settings → Remote, or `"remote_enabled": true` in settings.json).
 //!   `HAL_REMOTE_LINK_HOST=10.0.2.2` puts that host in the pairing link instead of
 //!   127.0.0.1 (the Android emulator reaches the Mac's loopback as 10.0.2.2). The link
 //!   offers the test listener as `lan=` as well as `ts=` (an emulator isn't on a

@@ -289,7 +289,7 @@ fn an_unauthenticated_refusal_keeps_the_key() {
         attempt: 1,
         retry_in_ms: 500,
         error: "The Mac said it doesn't know this phone. If you removed it in the Mac's \
-                Settings → Mobile, pair it again."
+                Settings → Remote, pair it again."
             .into(),
         unknown_device: true,
     };

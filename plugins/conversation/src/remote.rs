@@ -163,7 +163,7 @@ pub fn status_banner(server_name: &str, kind: &BannerKind) -> El {
                         .hover(|s| s.bg("surface-hover"))
                         .cursor_pointer()
                         .on_click("open-computers")
-                        .child("Settings → Computers"),
+                        .child("Settings → Remote"),
                 )
             }),
     )
@@ -186,7 +186,7 @@ pub fn empty_state(
             false,
             "cpu",
             "Computer forgotten".to_owned(),
-            "Pair that computer again in Settings → Computers to see its threads.".to_owned(),
+            "Pair that computer again in Settings → Remote to see its threads.".to_owned(),
             true,
         ),
         Some(BannerKind::Removed) => (
@@ -200,14 +200,14 @@ pub fn empty_state(
             false,
             "cpu",
             format!("{server_name} isn't recognised"),
-            "Pair again in Settings → Computers to load this thread.".to_owned(),
+            "Pair again in Settings → Remote to load this thread.".to_owned(),
             true,
         ),
         Some(BannerKind::Unpaired) => (
             false,
             "cpu",
             format!("{server_name} needs pairing"),
-            "Pair again in Settings → Computers to load this thread.".to_owned(),
+            "Pair again in Settings → Remote to load this thread.".to_owned(),
             true,
         ),
         Some(BannerKind::Offline) => (
@@ -248,9 +248,7 @@ pub fn empty_state(
             )
         })
         .when(show_settings, |d| {
-            d.child(
-                div().mt(4.).child(button("Open Settings → Computers").on_click("open-computers")),
-            )
+            d.child(div().mt(4.).child(button("Open Settings → Remote").on_click("open-computers")))
         })
 }
 
@@ -273,7 +271,7 @@ pub fn draft_notice(
             false,
         )),
         RemoteServerState::Offline if unknown => Some((
-            format!("{server_name} isn't recognised — pair again in Settings → Computers."),
+            format!("{server_name} isn't recognised — pair again in Settings → Remote."),
             "warning",
             "warning-soft",
             true,
@@ -287,7 +285,7 @@ pub fn draft_notice(
             false,
         )),
         RemoteServerState::Unpaired => Some((
-            format!("{server_name} needs pairing again in Settings → Computers."),
+            format!("{server_name} needs pairing again in Settings → Remote."),
             "danger",
             "danger-soft",
             true,
@@ -397,7 +395,7 @@ pub fn draft_greeting(
                                 .hover(|s| s.bg("surface-hover"))
                                 .cursor_pointer()
                                 .on_click("open-computers")
-                                .child("Settings → Computers"),
+                                .child("Settings → Remote"),
                         )
                     }),
             )

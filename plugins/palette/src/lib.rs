@@ -231,6 +231,9 @@ struct Entry {
     recent: bool,
     /// More words it's found by (its `keywords`), not shown.
     keywords: String,
+    /// Settings item keywords matched only as whole words or word prefixes
+    /// (never as fuzzy subsequences across unrelated words).
+    exact_keywords: Vec<String>,
 }
 
 impl Entry {
@@ -253,6 +256,7 @@ impl Entry {
             target,
             recent: false,
             keywords: String::new(),
+            exact_keywords: Vec::new(),
         }
     }
 }
@@ -524,15 +528,7 @@ impl Palette {
         let mut scored: Vec<(i32, Entry)> = all
             .into_iter()
             .filter_map(|e| {
-                haystack.clear();
-                haystack.push_str(&e.look.title);
-                haystack.push(' ');
-                haystack.push_str(&e.look.detail);
-                if !e.keywords.is_empty() {
-                    haystack.push(' ');
-                    haystack.push_str(&e.keywords);
-                }
-                let score = util::fuzzy_score(query, &haystack)?;
+                let score = entry_match_score(query, &e, &mut haystack)?;
                 Some((score + util::recency_bonus(rank(&e)), e))
             })
             .collect();
@@ -1141,7 +1137,64 @@ fn settings_entry(section: &SettingsSection, group: Option<&str>) -> Entry {
     {
         entry.keywords.clone_from(&section.plugin_name);
     }
+    for item in &section.items {
+        for word in item.keywords.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+            let lower = word.to_lowercase();
+            if !entry.exact_keywords.contains(&lower) {
+                entry.exact_keywords.push(lower);
+            }
+        }
+    }
     entry
+}
+
+/// Score an entry against `query`: fuzzy subsequence match on title/detail/keywords,
+/// falling back to whole-word / word-prefix matching against `exact_keywords`
+/// (plus the entry's own title/detail/keywords words) so long settings keyword
+/// bags never produce spurious fuzzy-subsequence hits on unrelated queries.
+fn entry_match_score(query: &str, entry: &Entry, haystack: &mut String) -> Option<i32> {
+    haystack.clear();
+    haystack.push_str(&entry.look.title);
+    haystack.push(' ');
+    haystack.push_str(&entry.look.detail);
+    if !entry.keywords.is_empty() {
+        haystack.push(' ');
+        haystack.push_str(&entry.keywords);
+    }
+    let fuzzy = util::fuzzy_score(query, haystack);
+    let exact = word_prefix_score(query, haystack, &entry.exact_keywords);
+    fuzzy.into_iter().chain(exact).max()
+}
+
+fn word_prefix_score(query: &str, haystack: &str, exact_keywords: &[String]) -> Option<i32> {
+    if exact_keywords.is_empty() {
+        return None;
+    }
+    let query_lower = query.to_lowercase();
+    let mut query_words =
+        query_lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).peekable();
+    query_words.peek()?;
+    let haystack_lower = haystack.to_lowercase();
+    let mut score = 0;
+    for qw in query_words {
+        let mut best = 0;
+        for word in haystack_lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .chain(exact_keywords.iter().map(String::as_str))
+        {
+            if word == qw {
+                best = best.max(20);
+            } else if word.starts_with(qw) {
+                best = best.max(12);
+            }
+        }
+        if best == 0 {
+            return None;
+        }
+        score += best;
+    }
+    Some(score)
 }
 
 /// Where row `ix` sits among the rows box's children, given which rows are
@@ -1320,6 +1373,71 @@ mod tests {
         let titles: Vec<&str> = entries.iter().map(|e| e.look.title.as_str()).collect();
         assert_eq!(titles, ["Settings › A", "Settings › B", "Settings › B › C"]);
         assert_eq!(entries[0].look.icon, "sliders");
+    }
+
+    #[test]
+    fn settings_entries_index_item_keywords_for_palette_search() {
+        let mut remote = section("hal.remote/settings", "Remote", "globe", "Remote");
+        remote.items = vec![
+            SettingsItem {
+                id: "remote".into(),
+                title: "Remote access".into(),
+                keywords: "remote mobile phone computer pair device tailscale local network lan access"
+                    .into(),
+            },
+            SettingsItem {
+                id: "devices".into(),
+                title: "Devices that connect here".into(),
+                keywords: "remote mobile phone computer pair device qr devices revoke forget panels tailscale"
+                    .into(),
+            },
+            SettingsItem {
+                id: "computers".into(),
+                title: "Computers this Mac connects to".into(),
+                keywords: "remote computer computers server linux headless tailscale paired device mobile phone"
+                    .into(),
+            },
+            SettingsItem {
+                id: "add-computer".into(),
+                title: "Add a computer".into(),
+                keywords: "remote add computer pair link connect server device tailscale".into(),
+            },
+        ];
+        let entries = settings_entries(vec![remote], Vec::new());
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].keywords.is_empty());
+        let mut haystack = String::new();
+        for query in [
+            "remote",
+            "mobile",
+            "phone",
+            "computer",
+            "pair",
+            "device",
+            "Tailscale",
+            "settings phone",
+            "tail",
+        ] {
+            assert!(
+                entry_match_score(query, &entries[0], &mut haystack).is_some(),
+                "expected ⌘K query {query:?} to match Settings › Remote"
+            );
+        }
+        for unrelated in ["theme", "font", "git", "model", "codex", "tasks", "usage", "term"] {
+            assert!(
+                entry_match_score(unrelated, &entries[0], &mut haystack).is_none(),
+                "expected unrelated ⌘K query {unrelated:?} NOT to match Settings › Remote"
+            );
+        }
+        // A typo-tier fuzzy hit on the title (negative score) must not shadow
+        // an exact keyword hit (positive score): "zremote" has no 'z' in
+        // "Settings › Remote" and only matches via the typo tier (dropping 'z').
+        let mut with_typo_overlap = entries;
+        let typo_only = util::fuzzy_score("zremote", "Settings › Remote ").unwrap();
+        assert!(typo_only < 0, "expected typo-tier score, got {typo_only}");
+        with_typo_overlap[0].exact_keywords.push("zremote".into());
+        let combined = entry_match_score("zremote", &with_typo_overlap[0], &mut haystack).unwrap();
+        assert!(combined > 0, "expected exact keyword hit to beat typo-tier hit, got {combined}");
     }
 
     #[test]

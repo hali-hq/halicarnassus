@@ -83,7 +83,7 @@ pub async fn remote(args: &[String], caller: Option<&str>, cx: &mut AsyncApp) ->
 /// for one of the app's threads (`caller`).
 fn may_let_in(headless: bool, caller: Option<&str>) -> Result<(), String> {
     if !headless {
-        return Err("Letting phones in is done in Settings → Mobile while the app has a window. \
+        return Err("Letting devices in is done in Settings → Remote while the app has a window. \
                     `hal remote` does it for a headless server (`halicarnassus --headless`)."
             .into());
     }
@@ -556,7 +556,7 @@ mod tests {
 }
 
 /// `hal computers …`: the computers this one is a client of. Listing is
-/// for anyone. Pairing and the rest are Settings → Computers' (pairing
+/// for anyone. Pairing and the rest are Settings → Remote's (pairing
 /// trusts another computer), except on a test instance started with
 /// `HAL_DEV_COMPUTERS=1`, where they let tests pair without the UI:
 ///
@@ -573,7 +573,7 @@ pub async fn computers(args: &[String], cx: &mut AsyncApp) -> Reply {
             return ok(cx.update(|cx| describe_computers(&crate::computers::list(cx), dev)));
         }
         _ if !dev => {
-            return fail("Pair, rename and forget computers in Settings → Computers.");
+            return fail("Pair, rename and forget computers in Settings → Remote.");
         }
         (Some("add"), Some(file)) => {
             let file = PathBuf::from(file);
@@ -614,7 +614,7 @@ pub async fn computers(args: &[String], cx: &mut AsyncApp) -> Reply {
 fn describe_computers(list: &[crate::computers::Listed], digits: bool) -> String {
     use crate::computers::State;
     if list.is_empty() {
-        return "No computers: pair one in Settings → Computers.".to_owned();
+        return "No computers: pair one in Settings → Remote.".to_owned();
     }
     let lines = list.iter().map(|c| {
         let state = match &c.state {

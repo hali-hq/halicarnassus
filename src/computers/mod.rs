@@ -429,7 +429,7 @@ fn hosts() -> hal_remote_proto::Hosts {
 
 // ---- What the host calls and `hal computers` use ------------------------------------------
 
-/// The computers and pairings, for Settings → Computers.
+/// The computers and pairings, for Settings → Remote.
 pub fn list(cx: &App) -> Vec<Listed> {
     cx.try_global::<Global_>().map(|g| g.model.list()).unwrap_or_default()
 }
