@@ -22,6 +22,7 @@ mod drawer;
 mod groups;
 mod hal_call;
 mod images;
+mod preview_card;
 mod remote;
 mod subthreads;
 mod time;
@@ -57,6 +58,8 @@ struct Conversation {
     /// is to `groups`). Saves refetching unchanged items on every render.
     live: HashMap<String, (u64, Follows, Kind)>,
     images: images::Gallery,
+    /// What agents showed with `hal call preview show`, drawn as cards.
+    cards: preview_card::Cards,
     /// Threads whose drawer is open → the section picked there (a
     /// qualified panel; empty: the first).
     drawers: HashMap<String, String>,
@@ -449,6 +452,9 @@ impl Plugin for Conversation {
                 thinking(thread, id, text, streaming, expanded)
             }
             Item::Tool(tool) if tool.name == "AskUserQuestion" => self.question(thread, id, &tool),
+            Item::Tool(_) if let Some(show) = self.cards.get(&format!("{thread}|{id}")) => {
+                preview_card::card(&format!("{thread}|{id}"), show)
+            }
             Item::Tool(tool) => {
                 let running =
                     host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
@@ -1096,7 +1102,12 @@ impl Conversation {
             Some(Item::User((text, _))) if mentions_plugins(text) => Follows::Mentions,
             _ => Follows::Nothing,
         };
-        let kind = item.as_ref().map_or(Kind::Other, item_kind);
+        // A preview card stands on its own, out of any group of calls.
+        let kind = if self.cards.note(&slot, item.as_ref()) {
+            Kind::Other
+        } else {
+            item.as_ref().map_or(Kind::Other, item_kind)
+        };
         self.images.note(&slot, item.as_ref());
         self.live.insert(slot, (key.rev, follows, kind));
         (follows, kind)
@@ -1258,6 +1269,8 @@ impl Conversation {
                 }
             }
             "fork-at" => fork_at(thread, id),
+            // "preview-card:<thread>|<item>[|<n>]": a preview card's set again.
+            "preview-card" => self.cards.open(&slot, parts.next().and_then(|n| n.parse().ok())),
             // "preview:<thread>|<item>|<n>": the item's n-th image, full size.
             "preview" => {
                 self.preview_images(

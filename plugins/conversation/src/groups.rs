@@ -1,7 +1,8 @@
 //! Back-to-back tool calls fold into one row as they arrive: "4 calls ·
 //! Bash cargo test …". A group is a run of at least [`MIN_CALLS`] tool calls
-//! and their adjacent thoughts. A message, question card or turn boundary
-//! ends the group.
+//! and their adjacent thoughts. A message, question card, preview card (a
+//! finished `hal call preview show`, `preview_card`) or turn boundary ends
+//! the group.
 //!
 //! Groups start folded even while calls run or after one fails. A pending
 //! approval starts its group open so its controls are visible. Clicking the
@@ -18,7 +19,8 @@ pub enum Kind {
     Call(Call),
     /// Thinking, or text with nothing in it: part of a group it falls in.
     Quiet,
-    /// Anything else (text, a message, a question card): ends a group.
+    /// Anything else (text, a message, a question card, a preview card):
+    /// ends a group.
     Other,
 }
 
