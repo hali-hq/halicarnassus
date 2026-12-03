@@ -9,7 +9,7 @@ import com.halicarnassus.core.PermissionState
  * `plugins/conversation/src/groups.rs`:
  * - A group is a run of at least [MIN_TOOL_GROUP_CALLS] tool calls and their
  *   adjacent thoughts (or empty assistant blocks). A message, question card,
- *   notice, or turn boundary ends the group.
+ *   preview card, notice, or turn boundary ends the group.
  * - Groups start folded even while calls run or after one fails. A pending
  *   approval starts its group open so its controls are visible.
  * - Tapping the header overrides the default for the life of the group, keyed
@@ -65,7 +65,8 @@ sealed interface TranscriptRow {
 fun itemGroupKind(item: ItemView): GroupItemKind = when (val body = item.body) {
     is ItemBody.Tool -> {
         val tool = body.tool
-        if (tool.questions.isNotEmpty()) {
+        // A question card, or a preview card of pictures: shown on its own, as a message is.
+        if (tool.questions.isNotEmpty() || tool.preview != null) {
             GroupItemKind.Other
         } else {
             val status = when {

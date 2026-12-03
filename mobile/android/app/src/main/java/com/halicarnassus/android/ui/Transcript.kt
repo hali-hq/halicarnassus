@@ -105,13 +105,14 @@ interface TranscriptActions {
 }
 
 const val CONTENT_TYPE_GROUP_HEADER = 7
+private const val CONTENT_TYPE_PREVIEW = 8
 
 /** Lazy list content types, so rows of a kind reuse each other's layout. */
-fun contentType(item: ItemView): Int = when (item.body) {
+fun contentType(item: ItemView): Int = when (val body = item.body) {
     is ItemBody.User -> 0
     is ItemBody.Assistant -> 1
     is ItemBody.Thinking -> 2
-    is ItemBody.Tool -> 3
+    is ItemBody.Tool -> if (body.tool.preview != null) CONTENT_TYPE_PREVIEW else 3
     is ItemBody.TurnEnd -> 4
     is ItemBody.Notice -> 5
     ItemBody.Unknown -> 6
@@ -281,7 +282,10 @@ fun TranscriptItem(
             if (body.images.isNotEmpty()) ThumbnailStrip(body.images, Modifier.padding(top = 8.dp))
         }
         is ItemBody.Thinking -> Thinking(body, padded)
-        is ItemBody.Tool -> ToolRow(item.id, body.tool, actions, inRunningTurn, padded)
+        is ItemBody.Tool -> when (val card = body.tool.preview) {
+            null -> ToolRow(item.id, body.tool, actions, inRunningTurn, padded)
+            else -> PreviewCard(card, padded.padding(vertical = 2.dp))
+        }
         is ItemBody.TurnEnd -> TurnEnd(body, item.at, actions.stoppedByUser(item), padded.padding(vertical = 4.dp))
         is ItemBody.Notice -> Notice(body, padded)
         ItemBody.Unknown -> Unit

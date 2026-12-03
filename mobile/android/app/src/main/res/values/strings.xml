@@ -164,6 +164,9 @@
     <!-- The full-screen viewer's place among a thread's pictures: "3 / 7". -->
     <string name="image_page">%1$d / %2$d</string>
     <string name="action_view_image">View image</string>
+    <string name="action_view_images">View pictures</string>
+    <!-- A card of pictures an agent showed, before its title: "Preview · Tab bar fix". -->
+    <string name="preview_card_label">Preview</string>
     <string name="image_failed">Couldn\'t load this image.</string>
     <string name="cd_remove_photo">Remove photo</string>
     <string name="cd_tool_failed">Failed</string>

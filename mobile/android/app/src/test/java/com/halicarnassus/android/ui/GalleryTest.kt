@@ -2,6 +2,8 @@ package com.halicarnassus.android.ui
 
 import com.halicarnassus.core.ItemBody
 import com.halicarnassus.core.ItemView
+import com.halicarnassus.core.PictureView
+import com.halicarnassus.core.PreviewCardView
 import com.halicarnassus.core.ToolOutputView
 import com.halicarnassus.core.ToolView
 import org.junit.Assert.assertEquals
@@ -23,7 +25,34 @@ class GalleryTest {
                 questions = emptyList(),
                 answers = emptyList(),
                 images = images.toList(),
+                imageCaptions = images.map { "" },
                 halCall = null,
+                preview = null,
+            ),
+        ),
+    )
+
+    /** A `hal call preview show --title Tabs` of [pictures] (ref to caption, "" for none). */
+    private fun shown(id: Long, vararg pictures: Pair<String, String>) = item(
+        id,
+        ItemBody.Tool(
+            ToolView(
+                name = "mcp__hal__hal",
+                summary = "hal call preview show",
+                input = "{}",
+                output = ToolOutputView(text = "Showing", error = false, truncated = false),
+                permission = null,
+                questions = emptyList(),
+                answers = emptyList(),
+                images = pictures.map { it.first },
+                imageCaptions = pictures.map { it.second },
+                halCall = null,
+                preview = PreviewCardView(
+                    title = "Tabs",
+                    about = "Tabs",
+                    start = 0u,
+                    pictures = pictures.map { PictureView(it.first, it.second.ifEmpty { null }) },
+                ),
             ),
         ),
     )
@@ -38,7 +67,34 @@ class GalleryTest {
 
     @Test
     fun aThreadsPicturesAreInOrderOnceEach() {
-        assertEquals(listOf("a:1.png", "f:shot1", "f:shot2", "f:other"), threadImages(items))
+        assertEquals(listOf("a:1.png", "f:shot1", "f:shot2", "f:other"), threadImages(items).map { it.ref })
+    }
+
+    @Test
+    fun aShownPictureKeepsItsCaptionAndTitleWhereverItOpens() {
+        val transcript = items + shown(5, "f:shot1" to "Dark: check contrast", "f:new" to "")
+        val pictures = threadImages(transcript)
+        // Read first without one, shown later with one: the caption wins.
+        assertEquals(GalleryPicture("f:shot1", "Dark: check contrast", "Tabs"), pictures[1])
+        assertEquals(GalleryPicture("f:new", null, "Tabs"), pictures.last())
+        assertEquals(GalleryPicture("a:1.png"), pictures[0])
+    }
+
+    @Test
+    fun aPreviewCardOpensJustItsSetAtThePictureTapped() {
+        val card = shown(5, "f:a" to "One", "f:b" to "Two")
+        val gallery = GalleryState { threadImages(items + card) }
+        val preview = ((card.body as ItemBody.Tool).tool.preview)!!
+        gallery.open(preview.galleryPictures(), 1)
+        assertEquals(listOf("f:a", "f:b"), gallery.shown.map { it.ref })
+        assertEquals(1, gallery.page)
+        assertEquals("Two", gallery.shown[gallery.page].caption)
+        assertEquals("Tabs", gallery.shown[gallery.page].title)
+    }
+
+    @Test
+    fun aPreviewCardEndsAToolGroup() {
+        assertEquals(GroupItemKind.Other, itemGroupKind(shown(5, "f:a" to "")))
     }
 
     @Test
@@ -58,11 +114,11 @@ class GalleryTest {
         // Read when it opens: a picture that arrived since is among them.
         transcript += read(5, "f:new")
         gallery.open("f:new")
-        assertEquals(listOf("a:1.png", "f:shot1", "f:shot2", "f:other", "f:new"), gallery.shown)
+        assertEquals(listOf("a:1.png", "f:shot1", "f:shot2", "f:other", "f:new"), gallery.shown.map { it.ref })
         assertEquals(4, gallery.page)
         // A picture the transcript doesn't list (scrolled out, say): alone.
         gallery.open("f:elsewhere")
-        assertEquals(listOf("f:elsewhere"), gallery.shown)
+        assertEquals(listOf(GalleryPicture("f:elsewhere")), gallery.shown)
         assertEquals(0, gallery.page)
         gallery.close()
         assertTrue(!gallery.open)

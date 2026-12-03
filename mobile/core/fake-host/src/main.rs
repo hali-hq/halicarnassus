@@ -619,8 +619,8 @@ impl World {
     }
 
     /// Pictures as the Mac sends them: back-to-back `Read`s of screenshots
-    /// (which the app folds into one row), a `hal call preview show`, and a
-    /// reply linking to some of them.
+    /// (which the app folds into one row), a captioned `hal call preview show`
+    /// of three (its own card), and a reply linking to some of them.
     fn seed_screenshots(&mut self, thread: &str, project: &str) {
         self.push(
             thread,
@@ -639,14 +639,37 @@ impl World {
             read.images = vec![ImageRef(format!("shot:{name}"))];
             self.push(thread, ItemKind::Tool(read));
         }
-        let args = format!(r#"{{"args":["call","preview","show","{}"]}}"#, path(SHOTS[4].0));
+        // Captioned, as the preview skill asks: one short, one long, one without.
+        let shown = [
+            ("workspace-dark", "Dark workspace: check the sidebar's contrast"),
+            // A light picture, so the viewer's caption band is seen over one.
+            (
+                "palette-light",
+                "Palette, light: the command list should read before the editor does, and \
+                 the selected row's highlight shouldn't fight the window's accent color at \
+                 this size",
+            ),
+            ("tiling-complex", ""),
+        ];
+        let mut args = vec!["call", "preview", "show", "--title", "Landing page: the picks"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        for (name, caption) in shown {
+            if !caption.is_empty() {
+                args.extend(["--caption".to_owned(), caption.to_owned()]);
+            }
+            args.push(path(name));
+        }
+        let input = serde_json::json!({ "args": args }).to_string();
         let mut show = tool(
             HAL_TOOL,
-            "hal call preview show shots/workspaces-project.png",
-            &args,
-            "Showing workspaces-project.png.",
+            "hal call preview show --title 'Landing page: the picks' --caption …",
+            &input,
+            "Showing 3 files.",
         );
-        show.images = vec![ImageRef(format!("shot:{}", SHOTS[4].0))];
+        show.images = shown.iter().map(|(name, _)| ImageRef(format!("shot:{name}"))).collect();
+        show.image_captions = shown.iter().map(|(_, caption)| (*caption).to_owned()).collect();
         self.push(thread, ItemKind::Tool(show));
         let text = format!(
             "The two strongest are [the dark workspace]({dark}) and [tiling]({tiling}): \

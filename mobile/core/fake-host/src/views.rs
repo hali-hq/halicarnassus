@@ -46,6 +46,8 @@ pub fn catalog() -> Catalog {
         fences: vec![claim("mermaid"), claim("vega-lite")],
         panels: panels::offers(),
         links: vec![notes],
+        // Phones get no published entries: those are a computer's.
+        entries: Vec::new(),
     }
 }
 

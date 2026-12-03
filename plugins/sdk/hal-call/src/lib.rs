@@ -259,8 +259,8 @@ pub fn preview_show(method: &str, args: &[String]) -> Result<PreviewShow, String
 /// The words `show` takes as options.
 const OPTIONS: [&str; 3] = ["--title", "--caption", "--"];
 
-/// A path's last part.
-fn file_name(path: &str) -> &str {
+/// A path's last part ("a.png" for "/tmp/shots/a.png").
+pub fn file_name(path: &str) -> &str {
     path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
 }
 

@@ -4,7 +4,7 @@ import Foundation
 // `plugins/conversation/src/groups.rs` and Android's `ToolGroups.kt` do:
 // - A group is a run of at least `minToolGroupCalls` tool calls and their
 //   adjacent thoughts (or empty assistant blocks). A message, question card,
-//   notice or turn boundary ends it.
+//   preview card, notice or turn boundary ends it.
 // - Groups start folded, even while calls run or after one fails. A pending
 //   approval starts its group open, so its controls show.
 // - Tapping the header overrides that for the life of the group, keyed by
@@ -49,7 +49,8 @@ enum TranscriptIndexRow: Equatable {
 func itemGroupKind(_ body: ItemBody) -> GroupItemKind {
     switch body {
     case .tool(let tool):
-        if !tool.questions.isEmpty { return .other }
+        // A question card, or a preview card of pictures: shown on its own, as a message is.
+        if !tool.questions.isEmpty || tool.preview != nil { return .other }
         if case .pending = tool.permission { return .call(.pending) }
         if tool.permission == .denied || tool.output?.error == true { return .call(.failed) }
         return .call(tool.output != nil ? .ok : .running)
@@ -131,11 +132,37 @@ func itemImages(_ body: ItemBody) -> [String] {
     }
 }
 
+/// `itemImages`, each with its caption and its set's title, if the agent gave them.
+func itemPictures(_ body: ItemBody) -> [GalleryPicture] {
+    guard case .tool(let tool) = body else { return itemImages(body).map { GalleryPicture(ref: $0) } }
+    return tool.images.enumerated().map { i, ref in
+        let caption = i < tool.imageCaptions.count ? tool.imageCaptions[i] : ""
+        return GalleryPicture(ref: ref, caption: caption.isBlank ? nil : caption, title: tool.preview?.title)
+    }
+}
+
 /// Every picture in `items`, in order, each once: a message's attachments,
-/// the pictures tools read or showed, the ones replies link to.
-func threadImages(_ items: [ItemView]) -> [String] {
-    var seen = Set<String>()
-    return items.flatMap { itemImages($0.body) }.filter { seen.insert($0).inserted }
+/// the pictures tools read or showed, the ones replies link to. Each has the
+/// first caption it was shown with.
+func threadImages(_ items: [ItemView]) -> [GalleryPicture] {
+    var at: [String: Int] = [:]
+    var pictures: [GalleryPicture] = []
+    for picture in items.flatMap({ itemPictures($0.body) }) {
+        if let i = at[picture.ref] {
+            if pictures[i].caption == nil && picture.caption != nil { pictures[i] = picture }
+        } else {
+            at[picture.ref] = pictures.count
+            pictures.append(picture)
+        }
+    }
+    return pictures
+}
+
+extension PreviewCardView {
+    /// Its pictures, as the viewer pages through them.
+    var galleryPictures: [GalleryPicture] {
+        pictures.map { GalleryPicture(ref: $0.image, caption: $0.caption, title: title) }
+    }
 }
 
 /// The pictures in `range` of `items` (a folded group's), each once.

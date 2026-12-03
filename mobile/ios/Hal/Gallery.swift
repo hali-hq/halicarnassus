@@ -1,6 +1,14 @@
 import Observation
 import SwiftUI
 
+/// A picture the viewer pages through, with what the agent said it shows
+/// (`hal call preview show --caption`) and the set it was shown in (`--title`).
+struct GalleryPicture: Equatable {
+    let ref: String
+    var caption: String?
+    var title: String?
+}
+
 /// Where a thread's pictures open: one full-screen viewer that pages through
 /// them all (Android's `GalleryState`). `images` lists the thread's pictures
 /// now; it's read only when the viewer opens.
@@ -8,13 +16,13 @@ import SwiftUI
 @Observable
 final class GalleryState {
     /// What the viewer pages through while open: the pictures as they were when it opened.
-    private(set) var shown: [String] = []
+    private(set) var shown: [GalleryPicture] = []
     /// The page on screen.
     var page = 0
     var isOpen = false
-    @ObservationIgnored private let images: () -> [String]
+    @ObservationIgnored private let images: () -> [GalleryPicture]
 
-    init(images: @escaping () -> [String]) {
+    init(images: @escaping () -> [GalleryPicture]) {
         self.images = images
     }
 
@@ -34,16 +42,29 @@ final class GalleryState {
     /// Open the viewer at `ref`, among the thread's pictures (or alone, if it isn't one).
     func open(_ ref: String) {
         let list = images()
-        if let at = list.firstIndex(of: ref) {
+        if let at = list.firstIndex(where: { $0.ref == ref }) {
             shown = list
             page = at
         } else {
-            shown = [ref]
+            shown = [GalleryPicture(ref: ref)]
             page = 0
         }
         isOpen = true
     }
+
+    /// Open the viewer on just `set` (one preview call's pictures), at `at`.
+    func open(_ set: [GalleryPicture], at: Int) {
+        guard !set.isEmpty else { return }
+        shown = set
+        page = min(max(at, 0), set.count - 1)
+        isOpen = true
+    }
 }
+
+/// How dark the viewer's bands are: enough for white text over a light picture.
+private let scrimOpacity = 0.75
+/// The most of the screen's height a caption takes before it scrolls.
+private let captionMaxHeight = 0.28
 
 /// Pictures full screen: swipe between them, pinch or double-tap to zoom
 /// (and drag about while zoomed: paging stops until it's back to fitted),
@@ -55,6 +76,8 @@ struct ImageViewer: View {
     /// The page on screen is zoomed: drags pan it, not the pager.
     @State private var zoomed = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.verticalSizeClass) private var verticalSize
 
     var body: some View {
         let images = gallery.shown
@@ -62,9 +85,9 @@ struct ImageViewer: View {
             Color.black.ignoresSafeArea()
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 0) {
-                    ForEach(Array(images.enumerated()), id: \.offset) { index, ref in
+                    ForEach(Array(images.enumerated()), id: \.offset) { index, picture in
                         ZoomablePage(
-                            ref: ref, current: index == (page ?? gallery.page),
+                            picture: picture, current: index == (page ?? gallery.page), captionShown: chrome,
                             onZoomed: { zoomed = $0 }, onTap: { chrome.toggle() }
                         )
                         .containerRelativeFrame([.horizontal, .vertical])
@@ -80,15 +103,34 @@ struct ImageViewer: View {
             .onAppear { page = gallery.page }
             .onChange(of: page) { _, now in if let now { gallery.page = now } }
             if chrome {
-                ZStack {
-                    if images.count > 1 {
-                        Text(Strings.imagePage((page ?? gallery.page) + 1, images.count))
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(.black.opacity(0.55), in: Capsule())
-                            .accessibilityIdentifier("gallery.page")
+                let current = min(max(page ?? gallery.page, 0), max(images.count - 1, 0))
+                let picture = images.indices.contains(current) ? images[current] : nil
+                // Large text, or a phone on its side: the title keeps to one line.
+                let titleLines = typeSize.isAccessibilitySize || verticalSize == .compact ? 1 : 2
+                ZStack(alignment: .top) {
+                    // The set's title above the page count, clear of Close on either side.
+                    if picture?.title != nil || images.count > 1 {
+                        VStack(spacing: 2) {
+                            if let title = picture?.title {
+                                Text(title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white)
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(titleLines)
+                                    .accessibilityAddTraits(.isHeader)
+                                    .accessibilityIdentifier("gallery.title")
+                            }
+                            if images.count > 1 {
+                                Text(Strings.imagePage(current + 1, images.count))
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.white.opacity(picture?.title == nil ? 1 : 0.8))
+                                    .accessibilityIdentifier("gallery.page")
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(scrimOpacity), in: RoundedRectangle(cornerRadius: HalRadii.card))
+                        .padding(.horizontal, 56)
                     }
                     HStack {
                         Spacer()
@@ -96,28 +138,66 @@ struct ImageViewer: View {
                             Haptics.click()
                             dismiss()
                         } label: {
+                            // A fixed glyph: the button stays 44 points at any text size.
                             Image(systemName: "xmark")
-                                .font(.body.weight(.semibold))
+                                .font(.system(size: 16, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .frame(width: 44, height: 44)
-                                .background(.black.opacity(0.55), in: Circle())
+                                .background(.black.opacity(scrimOpacity), in: Circle())
                         }
                         .accessibilityLabel(Strings.close)
                         .accessibilityIdentifier("gallery.close")
                     }
                 }
                 .padding(8)
+                // What the picture shows, under it: the agent's caption, when it
+                // gave one. A long one scrolls rather than covering the picture.
+                if let caption = picture?.caption {
+                    GeometryReader { geometry in
+                        VStack {
+                            Spacer()
+                            // Short, it's as tall as its lines; long, it scrolls in the cap.
+                            ViewThatFits(in: .vertical) {
+                                captionText(caption)
+                                ScrollView { captionText(caption) }
+                            }
+                            .frame(maxHeight: geometry.size.height * captionMaxHeight)
+                            .background(.black.opacity(scrimOpacity), in: RoundedRectangle(cornerRadius: HalRadii.card))
+                            .frame(maxWidth: 600)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 12)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityIdentifier("gallery.caption")
+                            // A new view per picture: the next caption starts at its top.
+                            .id(picture?.ref)
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
             }
         }
         .statusBarHidden(!chrome)
+    }
+
+    private func captionText(_ caption: String) -> some View {
+        Text(caption)
+            .font(.subheadline)
+            .foregroundStyle(.white)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
     }
 }
 
 /// One picture, fitted, that zooms about the fingers (or the double-tapped
 /// point), and pans while zoomed. Scrolled away, it's back to fitted.
 private struct ZoomablePage: View {
-    let ref: String
+    let picture: GalleryPicture
+    private var ref: String { picture.ref }
     let current: Bool
+    /// The viewer's caption band is on screen: the picture leaves the caption to it.
+    let captionShown: Bool
     let onZoomed: (Bool) -> Void
     let onTap: () -> Void
 
@@ -139,7 +219,7 @@ private struct ZoomablePage: View {
                     .frame(width: size.width, height: size.height)
                     .scaleEffect(scale)
                     .offset(offset)
-                    .accessibilityLabel(Strings.image)
+                    .accessibilityLabel(captionShown ? Strings.image : picture.caption ?? Strings.image)
                     .accessibilityIdentifier("gallery.image")
             } placeholder: { failed in
                 VStack(spacing: 8) {

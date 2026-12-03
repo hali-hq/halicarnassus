@@ -14,7 +14,21 @@ final class ThreadTests: XCTestCase {
             tool: ToolView(
                 name: "Bash", summary: "ls", input: "", output: output
                     ? ToolOutputView(text: "ok", error: error, truncated: false) : nil,
-                permission: permission, questions: [], answers: [], images: [], halCall: nil))
+                permission: permission, questions: [], answers: [], images: [], imageCaptions: [], halCall: nil,
+                preview: nil))
+    }
+
+    /// A `hal call preview show --title Tabs` of `pictures` (ref and caption, "" for none).
+    private func shown(_ pictures: [(String, String)]) -> ItemBody {
+        .tool(
+            tool: ToolView(
+                name: "mcp__hal__hal", summary: "hal call preview show", input: "{}",
+                output: ToolOutputView(text: "Showing", error: false, truncated: false),
+                permission: nil, questions: [], answers: [], images: pictures.map(\.0),
+                imageCaptions: pictures.map(\.1), halCall: nil,
+                preview: PreviewCardView(
+                    title: "Tabs", about: "Tabs", start: 0,
+                    pictures: pictures.map { PictureView(image: $0.0, caption: $0.1.isEmpty ? nil : $0.1) })))
     }
 
     private func item(_ ix: Int64, _ body: ItemBody, id: Int64? = nil) -> ItemView {
@@ -65,8 +79,33 @@ final class ThreadTests: XCTestCase {
             item(0, .user(text: "", images: ["a", "b"], sender: nil, fromOther: false)),
             item(1, .assistant(blocks: [], streaming: false, images: ["b", "c"])),
         ]
-        XCTAssertEqual(threadImages(items), ["a", "b", "c"])
+        XCTAssertEqual(threadImages(items).map(\.ref), ["a", "b", "c"])
         XCTAssertEqual(groupImages(items, 1...1), ["b", "c"])
+    }
+
+    func testAShownPictureKeepsItsCaptionAndTitleWhereverItOpens() {
+        let items = [
+            item(0, .user(text: "", images: ["a", "b"], sender: nil, fromOther: false)),
+            item(1, shown([("b", "Dark: check contrast"), ("c", "")])),
+        ]
+        let pictures = threadImages(items)
+        // Attached first without one, shown later with one: the caption wins.
+        XCTAssertEqual(pictures[1], GalleryPicture(ref: "b", caption: "Dark: check contrast", title: "Tabs"))
+        XCTAssertEqual(pictures[2], GalleryPicture(ref: "c", caption: nil, title: "Tabs"))
+        XCTAssertEqual(pictures[0], GalleryPicture(ref: "a"))
+    }
+
+    func testAPreviewCardOpensJustItsSetAndEndsAGroup() {
+        let body = shown([("a", "One"), ("b", "Two")])
+        guard case .tool(let tool) = body, let card = tool.preview else { return XCTFail("no card") }
+        let gallery = GalleryState { [] }
+        gallery.open(card.galleryPictures, at: 1)
+        XCTAssertTrue(gallery.isOpen)
+        XCTAssertEqual(gallery.shown.map(\.ref), ["a", "b"])
+        XCTAssertEqual(gallery.page, 1)
+        XCTAssertEqual(gallery.shown[1].caption, "Two")
+        XCTAssertEqual(gallery.shown[1].title, "Tabs")
+        XCTAssertEqual(itemGroupKind(body), .other)
     }
 
     // The transcript

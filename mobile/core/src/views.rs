@@ -618,9 +618,39 @@ pub struct ToolView {
     pub questions: Vec<QuestionView>,
     pub answers: Vec<AnswerInfo>,
     pub images: Vec<String>,
+    /// What each of `images` shows, as the agent captioned it: always the
+    /// same length as `images`, "" for one without.
+    pub image_captions: Vec<String>,
     /// For a call of the Mac's own `hal` tool: how it reads, as the Mac's
     /// row does. Draw it instead of the name and summary.
     pub hal_call: Option<HalCallView>,
+    /// For a finished, successful `hal call preview show` (or `show-at`)
+    /// that showed pictures: draw it as a card of them instead of a tool row.
+    /// The card ends a tool group (as a question card does), so it's always
+    /// a row of its own, as the Mac's card is.
+    pub preview: Option<PreviewCardView>,
+}
+
+/// The pictures an agent showed the user with `hal call preview show`.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct PreviewCardView {
+    /// What the whole set is (`--title`), when the agent named it.
+    pub title: Option<String>,
+    /// The card's heading after "Preview · ": the title, else the picture's
+    /// file name when it's one, else how many ("3 pictures").
+    pub about: String,
+    /// The picture the heading opens at, as the Mac's does: the call's start
+    /// (`show-at`'s index), else 0.
+    pub start: u32,
+    pub pictures: Vec<PictureView>,
+}
+
+/// An image ref and what it shows.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct PictureView {
+    pub image: String,
+    /// The agent's caption (`--caption`), if it gave one.
+    pub caption: Option<String>,
 }
 
 /// A `hal` call read as what it does (see the `hal-call` crate).
@@ -723,9 +753,15 @@ pub(crate) fn item_view(
 fn tool_view(tool: &proto::Tool, plugins: &[proto::PluginName]) -> ToolView {
     // `None` when it isn't whole JSON (cut short, or still streaming in).
     let input = serde_json::from_str::<serde_json::Value>(&tool.input).ok();
+    let call = (tool.name == hal_call::TOOL).then(|| hal_call_words(tool, input.as_ref()));
+    // Older Macs send no captions; a newer one sends them aligned.
+    let image_captions: Vec<String> = (0..tool.images.len())
+        .map(|i| tool.image_captions.get(i).cloned().unwrap_or_default())
+        .collect();
     ToolView {
-        hal_call: (tool.name == hal_call::TOOL)
-            .then(|| hal_call_view(tool, input.as_ref(), plugins)),
+        preview: call.as_ref().and_then(|call| preview_card(tool, call, &image_captions)),
+        hal_call: call.map(|call| hal_call_view(call.words, call.command_line, plugins)),
+        image_captions,
         name: tool.name.clone(),
         summary: tool.summary.clone(),
         // Indented for reading; anything else as it came.
@@ -769,27 +805,86 @@ fn tool_view(tool: &proto::Tool, plugins: &[proto::PluginName]) -> ToolView {
     }
 }
 
-/// How a `hal` call reads: from its input's words, or, when the input was
-/// cut short or isn't there, from the summary (the Mac's own command line,
-/// itself cut short past a line's worth).
+/// A `hal` call's words and its command line.
+struct HalWords {
+    words: Vec<String>,
+    command_line: String,
+    /// The words are the input's. Otherwise they're the summary's, which
+    /// keeps the shell's quotes (`--title 'Tab bar'` is two words there).
+    exact: bool,
+}
+
+/// A `hal` call's words: from its input, or, when the input was cut short
+/// or isn't there, from the summary (the Mac's own command line, itself cut
+/// short past a line's worth).
+fn hal_call_words(tool: &proto::Tool, input: Option<&serde_json::Value>) -> HalWords {
+    match input.and_then(hal_words) {
+        Some(words) => {
+            let command_line = hal_call::command_line(&words);
+            HalWords { words, command_line, exact: true }
+        }
+        None => HalWords {
+            words: hal_call::words_from_summary(&tool.summary),
+            command_line: tool.summary.clone(),
+            exact: false,
+        },
+    }
+}
+
+/// How a `hal` call reads.
 fn hal_call_view(
-    tool: &proto::Tool,
-    input: Option<&serde_json::Value>,
+    words: Vec<String>,
+    command_line: String,
     plugins: &[proto::PluginName],
 ) -> HalCallView {
-    let (words, command_line) = match input.and_then(hal_words) {
-        Some(words) => {
-            let line = hal_call::command_line(&words);
-            (words, line)
-        }
-        None => (hal_call::words_from_summary(&tool.summary), tool.summary.clone()),
-    };
     // The first match, as `hal call` picks one.
     let name = |given: &str| {
         plugins.iter().find(|p| hal_call::plugin_matches(&p.id, given)).map(|p| p.name.clone())
     };
     let call = hal_call::describe(&words, &name);
     HalCallView { title: call.title, detail: call.detail, command_line }
+}
+
+/// The card for `hal call preview show|show-at` once it succeeded and showed
+/// pictures. Its title comes from the input's words; when there are none
+/// (cut short) or they don't read, the card has no title.
+fn preview_card(
+    tool: &proto::Tool,
+    call: &HalWords,
+    captions: &[String],
+) -> Option<PreviewCardView> {
+    let [word, plugin, method, rest @ ..] = call.words.as_slice() else { return None };
+    let is_show = word == "call"
+        && hal_call::is_preview(plugin)
+        && matches!(method.as_str(), "show" | "show-at");
+    if !is_show || tool.output.as_ref().is_none_or(|o| o.error) || tool.images.is_empty() {
+        return None;
+    }
+    // The summary's words keep shell quotes: they'd make a title of `'Tab`.
+    let show = call.exact.then(|| hal_call::preview_show(method, rest).ok()).flatten();
+    let pictures: Vec<PictureView> = tool
+        .images
+        .iter()
+        .zip(captions)
+        .map(|(image, caption)| PictureView {
+            image: image.0.clone(),
+            caption: Some(caption.trim().to_owned()).filter(|c| !c.is_empty()),
+        })
+        .collect();
+    let title = show.as_ref().and_then(|s| s.title.clone());
+    let about = match (&title, show.as_ref().map(|s| s.files.as_slice())) {
+        (Some(title), _) => title.clone(),
+        (None, Some([file])) if pictures.len() == 1 => hal_call::file_name(&file.path).to_owned(),
+        _ if pictures.len() == 1 => "1 picture".to_owned(),
+        _ => format!("{} pictures", pictures.len()),
+    };
+    // The Mac's start counts every file; a phone may have dropped some (a
+    // PDF, a file it can't have), so the index only holds when none was.
+    let start = show
+        .as_ref()
+        .filter(|s| s.files.len() == pictures.len())
+        .map_or(0, |s| s.start.min(pictures.len() - 1));
+    Some(PreviewCardView { title, about, start: u32::try_from(start).unwrap_or(0), pictures })
 }
 
 /// The command's words, from the tool's input (`{"args": [...]}`). `None`

@@ -693,7 +693,7 @@ fun HalThumbnail(ref: String, size: Dp, modifier: Modifier = Modifier) {
                 if (gallery != null) gallery.open(ref) else viewing = true
             },
     )
-    if (viewing) ImageViewer(listOf(ref), 0, onDismiss = { viewing = false })
+    if (viewing) ImageViewer(listOf(GalleryPicture(ref)), 0, onDismiss = { viewing = false })
 }
 
 /** A centered message for an empty or failed screen. */

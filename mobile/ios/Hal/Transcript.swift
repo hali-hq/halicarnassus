@@ -36,7 +36,11 @@ struct TranscriptItemView: View {
             case .thinking(let text, let streaming):
                 ThinkingRow(text: text, streaming: streaming)
             case .tool(let tool):
-                ToolRow(id: item.id, tool: tool, actions: actions, inRunningTurn: inRunningTurn)
+                if let card = tool.preview {
+                    PreviewCard(card: card).padding(.vertical, 2)
+                } else {
+                    ToolRow(id: item.id, tool: tool, actions: actions, inRunningTurn: inRunningTurn)
+                }
             case .turnEnd(let error, let subtype, let durationMs, let costUsd):
                 TurnEndRow(
                     error: error, subtype: subtype, durationMs: durationMs, costUsd: costUsd,

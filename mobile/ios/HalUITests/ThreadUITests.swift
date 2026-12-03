@@ -5,9 +5,9 @@ import XCTest
 /// it, with `HAL_PAIR_LINK_4`, its pairing text, and the screenshot
 /// settings as `HalUITests`; its replies stream slowly, `--chunk-ms 800`): a long
 /// transcript and loading further back, tool groups and markdown, a message
-/// sent and streamed, Stop, the model and context sheets, an approval and a
-/// question answered, a draft kept across a restart, and a new thread
-/// started.
+/// sent and streamed, Stop, the model and context sheets, a captioned preview
+/// card and its pictures, an approval and a question answered, a draft kept
+/// across a restart, and a new thread started.
 final class ThreadUITests: XCTestCase {
     private let env = ProcessInfo.processInfo.environment
     private let timeout: TimeInterval = 30
@@ -269,10 +269,63 @@ final class ThreadUITests: XCTestCase {
         shot("thread-gallery-second")
         app.buttons["gallery.close"].tap()
         XCTAssertTrue(waitUntil { !page.exists }, "the viewer didn't close")
+        checkPreviewCard()
         openAndCloseModelSheet()
     }
 
     // Steps
+
+    /// A captioned `hal call preview show`: its own card, never folded; a
+    /// picture tapped opens just that set at it, with its title and caption.
+    /// In "Review the landing page screenshots", at its end.
+    private func checkPreviewCard() {
+        XCTAssertTrue(
+            app.staticTexts["Worked for 12s · $0.08"].waitForExistence(timeout: timeout), "the transcript isn't at its end")
+        // Scrolled back a little at a time until the card's heading is clear of
+        // the bar (on a small screen at a large text size, until it's made at all).
+        let heading = app.buttons["preview.heading"]
+        let window = app.windows.firstMatch
+        for _ in 0..<16 where !heading.exists || heading.frame.minY < window.frame.height * 0.15 {
+            let from = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+            from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: 120)))
+        }
+        XCTAssertTrue(heading.waitForExistence(timeout: 5), "no preview card")
+        XCTAssertTrue(heading.label.contains("Landing page: the picks"), "heading reads \(heading.label)")
+        // Off screen, a lazy list hasn't made them yet: looked for once it shows.
+        let thumbnails = app.buttons.matching(identifier: "preview.thumbnail")
+        XCTAssertTrue(thumbnails.firstMatch.waitForExistence(timeout: 5), "no thumbnails")
+        XCTAssertEqual(thumbnails.firstMatch.label, "Dark workspace: check the sidebar's contrast")
+        shot("thread-preview-card")
+        thumbnails.element(boundBy: 1).tap()
+        let page = app.staticTexts["gallery.page"]
+        XCTAssertTrue(page.waitForExistence(timeout: 5), "the viewer didn't open")
+        XCTAssertEqual(page.label, "2 / 3", "not just the card's set, at the picture tapped")
+        XCTAssertEqual(app.descendants(matching: .any)["gallery.title"].label, "Landing page: the picks")
+        // The band is one element (a long caption scrolls), whatever its type.
+        let caption = app.descendants(matching: .any)["gallery.caption"]
+        XCTAssertTrue(caption.label.hasPrefix("Palette, light"), "caption reads \(caption.label)")
+        shot("thread-preview-gallery")
+        // Swiped to a picture without a caption: none shows.
+        app.swipeLeft()
+        XCTAssertTrue(waitUntil { page.label == "3 / 3" }, "didn't page")
+        XCTAssertFalse(caption.exists)
+        app.buttons["gallery.close"].tap()
+        XCTAssertTrue(waitUntil { !page.exists }, "the viewer didn't close")
+        // A link in the reply opens the thread's pictures, the caption still with
+        // its picture. Scrolled to it first: at large text sizes it's below.
+        let link = app.links.matching(NSPredicate(format: "label == %@", "the dark workspace")).firstMatch
+        for _ in 0..<12 where !(link.exists && link.isHittable) {
+            let from = window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+            from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: -120)))
+        }
+        XCTAssertTrue(link.isHittable, "the reply's link to the dark workspace isn't on screen")
+        link.tap()
+        XCTAssertTrue(caption.waitForExistence(timeout: 5), "the picture opened from a link has no caption")
+        XCTAssertEqual(caption.label, "Dark workspace: check the sidebar's contrast")
+        shot("thread-preview-gallery-from-link")
+        app.buttons["gallery.close"].tap()
+        XCTAssertTrue(waitUntil { !page.exists }, "the viewer didn't close")
+    }
 
     private func pair(_ link: String) {
         let field = app.textFields["pair.link"]

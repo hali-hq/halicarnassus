@@ -92,6 +92,118 @@ fn other_tools_have_no_hal_call() {
     assert_eq!(bash.hal_call, None);
 }
 
+/// A finished `hal call preview …` call (`args` as JSON) that showed
+/// `images` with `captions` (as the Mac sends them).
+fn shown(args: &str, images: &[&str], captions: &[&str]) -> ToolView {
+    let mut call = tool(hal_call::TOOL, &format!(r#"{{"args": {args}}}"#), "");
+    call.output =
+        Some(proto::ToolOutput { text: "Showing".into(), error: false, truncated: false });
+    call.images = images.iter().map(|i| proto::ImageRef((*i).into())).collect();
+    call.image_captions = captions.iter().map(|c| (*c).into()).collect();
+    tool_view(&call, &[])
+}
+
+#[test]
+fn a_captioned_preview_is_a_card_of_its_pictures() {
+    let view = shown(
+        r#"["call", "preview", "show", "--title", "Tab bar fix", "--caption", "6 tabs, dark", "a.png", "b.png"]"#,
+        &["f:a", "f:b"],
+        &["6 tabs, dark", ""],
+    );
+    assert_eq!(view.image_captions, ["6 tabs, dark", ""]);
+    let card = view.preview.expect("a card");
+    assert_eq!(card.title.as_deref(), Some("Tab bar fix"));
+    assert_eq!(card.about, "Tab bar fix");
+    assert_eq!(
+        card.pictures,
+        [
+            PictureView { image: "f:a".into(), caption: Some("6 tabs, dark".into()) },
+            PictureView { image: "f:b".into(), caption: None },
+        ]
+    );
+    // It still reads as a hal call, for a row that wants it.
+    assert_eq!(view.hal_call.unwrap().detail, "Tab bar fix");
+}
+
+#[test]
+fn an_untitled_preview_is_about_its_file_or_how_many() {
+    let one = shown(r#"["call", "hal.preview", "show-at", 0, "/tmp/shot.png"]"#, &["f:a"], &[]);
+    let card = one.preview.unwrap();
+    assert_eq!((card.title, card.about.as_str()), (None, "shot.png"));
+    // An older Mac sends no captions: each picture has none.
+    assert_eq!(one.image_captions, [""]);
+    assert_eq!(card.pictures[0].caption, None);
+    let two = shown(r#"["call", "preview", "show", "a.png", "b.png"]"#, &["f:a", "f:b"], &[]);
+    assert_eq!(two.preview.unwrap().about, "2 pictures");
+}
+
+#[test]
+fn only_a_finished_successful_show_of_pictures_is_a_card() {
+    let args = r#"["call", "preview", "show", "a.png"]"#;
+    assert!(shown(args, &["f:a"], &[]).preview.is_some());
+    // Nothing a phone may have (a PDF, a file elsewhere).
+    assert_eq!(shown(args, &[], &[]).preview, None);
+    // Another method, another plugin.
+    assert_eq!(shown(r#"["call", "preview", "close"]"#, &["f:a"], &[]).preview, None);
+    assert_eq!(shown(r#"["call", "tasks", "show", "a.png"]"#, &["f:a"], &[]).preview, None);
+    // Running, or failed.
+    let mut call = tool(hal_call::TOOL, &format!(r#"{{"args": {args}}}"#), "");
+    call.images = vec![proto::ImageRef("f:a".into())];
+    assert_eq!(tool_view(&call, &[]).preview, None);
+    call.output =
+        Some(proto::ToolOutput { text: "No such file".into(), error: true, truncated: false });
+    assert_eq!(tool_view(&call, &[]).preview, None);
+    // A Bash call that happens to have the same words.
+    let mut bash = call.clone();
+    bash.name = "Bash".into();
+    bash.output = Some(proto::ToolOutput { text: String::new(), error: false, truncated: false });
+    assert_eq!(tool_view(&bash, &[]).preview, None);
+}
+
+#[test]
+fn a_preview_whose_words_dont_read_has_no_title() {
+    // Two --title: an error, so the card falls back to its pictures.
+    let view = shown(
+        r#"["call", "preview", "show", "--title", "a", "--title", "b", "x.png"]"#,
+        &["f:a"],
+        &[],
+    );
+    let card = view.preview.unwrap();
+    assert_eq!((card.title, card.about.as_str()), (None, "1 picture"));
+}
+
+#[test]
+fn a_cut_short_input_leaves_the_title_to_the_quoted_summary_unread() {
+    // Cut at TEXT_LIMIT: not whole JSON, so the words come from the summary,
+    // whose quotes would make a title of `'Tab`.
+    let mut call = tool(
+        hal_call::TOOL,
+        r#"{"args": ["call", "preview", "show", "--title", "Tab bar", "a.png"#,
+        "hal call preview show --title 'Tab bar' a.png b.png",
+    );
+    call.output =
+        Some(proto::ToolOutput { text: "Showing".into(), error: false, truncated: false });
+    call.images = vec![proto::ImageRef("f:a".into()), proto::ImageRef("f:b".into())];
+    let card = tool_view(&call, &[]).preview.expect("still a card");
+    assert_eq!((card.title, card.about.as_str(), card.start), (None, "2 pictures", 0));
+}
+
+#[test]
+fn the_heading_opens_where_the_call_started_when_nothing_was_dropped() {
+    let args = r#"["call", "preview", "show-at", 1, "a.png", "b.png"]"#;
+    assert_eq!(shown(args, &["f:a", "f:b"], &[]).preview.unwrap().start, 1);
+    // A file the phone can't have: the index no longer lines up.
+    let args = r#"["call", "preview", "show-at", 2, "x.pdf", "a.png", "b.png"]"#;
+    assert_eq!(shown(args, &["f:a", "f:b"], &[]).preview.unwrap().start, 0);
+    // A blank path names nothing: the parser drops it and moves the start
+    // back with the files after it, as the Mac's pictures do.
+    let args = r#"["call", "preview", "show-at", 2, "", "a.png", "b.png"]"#;
+    assert_eq!(shown(args, &["f:a", "f:b"], &[]).preview.unwrap().start, 1);
+    // Past the end: the last, as the preview clamps it.
+    let args = r#"["call", "preview", "show-at", 9, "a.png", "b.png"]"#;
+    assert_eq!(shown(args, &["f:a", "f:b"], &[]).preview.unwrap().start, 1);
+}
+
 #[test]
 fn replies_link_their_pictures_once_each() {
     let image = |target: &str, r: &str| proto::LinkedImage {

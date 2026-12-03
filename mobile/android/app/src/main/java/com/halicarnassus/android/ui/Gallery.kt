@@ -11,16 +11,20 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.outlined.Close
@@ -34,6 +38,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,9 +54,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -63,17 +72,30 @@ import com.halicarnassus.android.R
 import com.halicarnassus.android.data.HalImage
 import com.halicarnassus.core.ItemBody
 import com.halicarnassus.core.ItemView
+import com.halicarnassus.core.PreviewCardView
 import kotlin.math.abs
+
+/**
+ * A picture the viewer pages through, with what the agent said it shows
+ * (`hal call preview show --caption`) and the set it was shown in (`--title`).
+ */
+data class GalleryPicture(val ref: String, val caption: String? = null, val title: String? = null)
 
 /**
  * Every picture in a thread's transcript, in order, as the Mac's gallery has
  * them (`plugins/conversation/src/images.rs`): a message's attachments, the
- * pictures tools read or showed, the ones replies link to. Each once.
+ * pictures tools read or showed, the ones replies link to. Each once, with
+ * the first caption it was shown with.
  */
-fun threadImages(items: List<ItemView>): List<String> {
-    val seen = LinkedHashSet<String>()
-    items.forEach { seen += itemImages(it) }
-    return seen.toList()
+fun threadImages(items: List<ItemView>): List<GalleryPicture> {
+    val seen = LinkedHashMap<String, GalleryPicture>()
+    items.forEach { item ->
+        itemPictures(item).forEach { picture ->
+            val had = seen[picture.ref]
+            if (had == null || (had.caption == null && picture.caption != null)) seen[picture.ref] = picture
+        }
+    }
+    return seen.values.toList()
 }
 
 /** The pictures in [range] of [items] (a folded group's), each once. */
@@ -90,6 +112,19 @@ fun itemImages(item: ItemView): List<String> = when (val body = item.body) {
     else -> emptyList()
 }
 
+/** [itemImages], each with its caption and its set's title, if the agent gave them. */
+fun itemPictures(item: ItemView): List<GalleryPicture> {
+    val tool = (item.body as? ItemBody.Tool)?.tool ?: return itemImages(item).map { GalleryPicture(it) }
+    val title = tool.preview?.title
+    return tool.images.mapIndexed { i, ref ->
+        GalleryPicture(ref, tool.imageCaptions.getOrNull(i)?.takeIf { it.isNotBlank() }, title)
+    }
+}
+
+/** A preview card's pictures, as the viewer pages through them. */
+fun PreviewCardView.galleryPictures(): List<GalleryPicture> =
+    pictures.map { GalleryPicture(it.image, it.caption, title) }
+
 /**
  * Where a thread's pictures open: one full-screen viewer that pages through
  * them all. Kept by the thread's view model, so the viewer stays open on the
@@ -97,9 +132,9 @@ fun itemImages(item: ItemView): List<String> = when (val body = item.body) {
  * pictures now; it's read only when the viewer opens.
  */
 @Stable
-class GalleryState(private val images: () -> List<String>) {
+class GalleryState(private val images: () -> List<GalleryPicture>) {
     /** What the viewer pages through while open: the pictures as they were when it opened. */
-    var shown: List<String> by mutableStateOf(emptyList())
+    var shown: List<GalleryPicture> by mutableStateOf(emptyList())
         private set
 
     /** The page on screen (the viewer keeps it up to date as the user swipes). */
@@ -111,9 +146,18 @@ class GalleryState(private val images: () -> List<String>) {
     /** Open the viewer at [ref], among the thread's pictures (or alone, if it isn't one). */
     fun open(ref: String) {
         val list = images()
-        val at = list.indexOf(ref)
-        shown = if (at >= 0) list else listOf(ref)
-        page = at.coerceAtLeast(0)
+        val at = list.indexOfFirst { it.ref == ref }
+        show(if (at >= 0) list else listOf(GalleryPicture(ref)), at)
+    }
+
+    /** Open the viewer on just [set] (one preview call's pictures), at [at]. */
+    fun open(set: List<GalleryPicture>, at: Int) {
+        if (set.isNotEmpty()) show(set, at)
+    }
+
+    private fun show(set: List<GalleryPicture>, at: Int) {
+        shown = set
+        page = at.coerceIn(0, set.lastIndex)
         open = true
     }
 
@@ -153,7 +197,7 @@ private const val DOUBLE_TAP_ZOOM = 2.5f
  * Back closes it. [onPage] hears each page the user lands on.
  */
 @Composable
-fun ImageViewer(images: List<String>, start: Int, onDismiss: () -> Unit, onPage: (Int) -> Unit = {}) {
+fun ImageViewer(images: List<GalleryPicture>, start: Int, onDismiss: () -> Unit, onPage: (Int) -> Unit = {}) {
     if (images.isEmpty()) return
     Dialog(
         onDismissRequest = onDismiss,
@@ -165,35 +209,61 @@ fun ImageViewer(images: List<String>, start: Int, onDismiss: () -> Unit, onPage:
         var zoomed by remember { mutableStateOf(false) }
         val view = LocalView.current
         LaunchedEffect(pager) { snapshotFlow { pager.currentPage }.collect(onPage) }
-        Box(Modifier.fillMaxSize().background(Color.Black)) {
+        BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
             HorizontalPager(
                 state = pager,
                 userScrollEnabled = !zoomed,
                 // A picture can be in a thread twice.
-                key = { "$it:${images[it]}" },
+                key = { "$it:${images[it].ref}" },
                 pageSpacing = 16.dp,
                 modifier = Modifier.fillMaxSize(),
             ) { page ->
                 val current = page == pager.currentPage
                 ZoomablePage(
-                    ref = images[page],
+                    picture = images[page],
                     current = current,
+                    captionShown = chrome,
                     onZoomed = { if (page == pager.currentPage) zoomed = it },
                     onTap = { chrome = !chrome },
                 )
             }
+            val viewport = maxHeight
             if (chrome) {
+                val picture = images[pager.currentPage.coerceIn(0, images.lastIndex)]
+                val scrim = Color.Black.copy(alpha = SCRIM_ALPHA)
+                // Large text, or a phone on its side: the title keeps to one line.
+                val roomy = LocalDensity.current.fontScale < 1.5f && viewport >= 480.dp
                 Box(Modifier.fillMaxWidth().safeDrawingPadding().padding(8.dp)) {
-                    if (images.size > 1) {
-                        Text(
-                            stringResource(R.string.image_page, pager.currentPage + 1, images.size),
-                            style = MaterialTheme.typography.labelLarge,
-                            color = Color.White,
+                    // The set's title above the page count, clear of Close on either side.
+                    val pageCount = images.size > 1
+                    if (picture.title != null || pageCount) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier
-                                .align(Alignment.Center)
-                                .background(Color.Black.copy(alpha = 0.55f), HalTheme.shapes.pill)
+                                .align(Alignment.TopCenter)
+                                .padding(horizontal = 56.dp)
+                                .background(scrim, HalTheme.shapes.card)
                                 .padding(horizontal = 12.dp, vertical = 6.dp),
-                        )
+                        ) {
+                            picture.title?.let {
+                                Text(
+                                    it,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = Color.White,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = if (roomy) 2 else 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.semantics { heading() },
+                                )
+                            }
+                            if (pageCount) {
+                                Text(
+                                    stringResource(R.string.image_page, pager.currentPage + 1, images.size),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (picture.title != null) Color.White.copy(alpha = 0.8f) else Color.White,
+                                )
+                            }
+                        }
                     }
                     IconButton(
                         onClick = {
@@ -201,13 +271,41 @@ fun ImageViewer(images: List<String>, start: Int, onDismiss: () -> Unit, onPage:
                             onDismiss()
                         },
                         colors = IconButtonDefaults.iconButtonColors(
-                            containerColor = Color.Black.copy(alpha = 0.55f),
+                            containerColor = scrim,
                             contentColor = Color.White,
                         ),
                         shape = HalTheme.shapes.pill,
-                        modifier = Modifier.align(Alignment.CenterEnd),
+                        modifier = Modifier.align(Alignment.TopEnd),
                     ) {
                         Icon(Icons.Outlined.Close, stringResource(R.string.action_close))
+                    }
+                }
+                // What the picture shows, under it: the agent's caption, when it
+                // gave one. A long one scrolls rather than covering the picture.
+                picture.caption?.let { caption ->
+                    // Keyed by the picture: the next one's caption starts at its top.
+                    key(picture.ref) {
+                        Box(
+                            Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .safeDrawingPadding()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            contentAlignment = Alignment.BottomCenter,
+                        ) {
+                            Text(
+                                caption,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .widthIn(max = 600.dp)
+                                    .heightIn(max = viewport * CAPTION_MAX_HEIGHT)
+                                    .background(scrim, HalTheme.shapes.card)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -215,14 +313,28 @@ fun ImageViewer(images: List<String>, start: Int, onDismiss: () -> Unit, onPage:
     }
 }
 
+/** How dark the viewer's bands are: enough for white text over a light picture. */
+private const val SCRIM_ALPHA = 0.75f
+
+/** The most of the screen's height a caption takes before it scrolls. */
+private const val CAPTION_MAX_HEIGHT = 0.28f
+
 /**
  * One picture, fitted, that zooms about the fingers (or the double-tapped
  * point). Gestures move it only past the touch slop, so a tap with a little
  * drift still taps. [current]: it's the page on screen; it tells [onZoomed]
- * whether it's zoomed whenever that changes or it becomes current.
+ * whether it's zoomed whenever that changes or it becomes current. [captionShown]:
+ * the viewer's caption band is on screen, so the picture leaves the caption to it.
  */
 @Composable
-private fun ZoomablePage(ref: String, current: Boolean, onZoomed: (Boolean) -> Unit, onTap: () -> Unit) {
+private fun ZoomablePage(
+    picture: GalleryPicture,
+    current: Boolean,
+    captionShown: Boolean,
+    onZoomed: (Boolean) -> Unit,
+    onTap: () -> Unit,
+) {
+    val ref = picture.ref
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var size by remember { mutableStateOf(IntSize.Zero) }
@@ -325,7 +437,8 @@ private fun ZoomablePage(ref: String, current: Boolean, onZoomed: (Boolean) -> U
         }
         AsyncImage(
             model = HalImage(ref, LocalHostId.current),
-            contentDescription = stringResource(R.string.cd_image),
+            // The caption, unless the band under it is reading it out already.
+            contentDescription = picture.caption?.takeUnless { captionShown } ?: stringResource(R.string.cd_image),
             contentScale = ContentScale.Fit,
             onState = { state = it },
             modifier = Modifier

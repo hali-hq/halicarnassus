@@ -29,6 +29,9 @@ extension Strings {
     static let undo = String(localized: "Undo")
     static let draftNewThread = String(localized: "Not started")
     static let image = String(localized: "Image")
+    static let viewPictures = String(localized: "View pictures")
+    /// A card of pictures an agent showed, before its title: "Preview · Tab bar fix".
+    static let previewCardLabel = String(localized: "Preview")
     static let imageFailed = String(localized: "Couldn't load this image.")
     static let removePhoto = String(localized: "Remove photo")
     static let toolFailed = String(localized: "Failed")
