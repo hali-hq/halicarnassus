@@ -3,7 +3,7 @@
     {
       "at": 1795394338,
       "by": "Paulius Imbrasas",
-      "text": "A restart in place now hands over the focused view (by its plugin/surface/slot/reference path) and the widget with the keyboard; the new build puts both back once drawn (src/plugins/screen.rs, src/handoff.rs; merge bcf2f0c).",
+      "text": "A restart in place now hands over the focused view (by its plugin/surface/slot/reference path) and the widget with the keyboard; the new build puts both back once drawn (src/plugins/screen.rs, src/handoff.rs; merge 9d612f5).",
       "thread": "Refocus Input and Pane After Restart"
     }
   ],

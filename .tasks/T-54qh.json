@@ -3,7 +3,7 @@
     {
       "at": 1795585246,
       "by": "Paulius Imbrasas",
-      "text": "Done (merge a102897). Claude Code's stream gives each message a uuid; the thread keeps the latest as a checkpoint and notes it on each message (`Item::fork_from`, the point before it) and turn end. A fork from there resumes the original session with `--fork-session --resume-session-at <uuid>` (hidden CLI flag; both the native path and hal.claude). Hover fork buttons under messages and on turn-end lines in the conversation view, plus the command \"Fork thread from its last finished turn\". Works while the thread runs. Forking from before a message puts it in the fork's composer (composer method `draft`). Forks, whole ones included, now nest under their original in the sidebar (`parent`). WIT: `item-forkable`, `fork-thread-at`. Items from before this change have no fork point, so they get no button.",
+      "text": "Done (merge bd1707b). Claude Code's stream gives each message a uuid; the thread keeps the latest as a checkpoint and notes it on each message (`Item::fork_from`, the point before it) and turn end. A fork from there resumes the original session with `--fork-session --resume-session-at <uuid>` (hidden CLI flag; both the native path and hal.claude). Hover fork buttons under messages and on turn-end lines in the conversation view, plus the command \"Fork thread from its last finished turn\". Works while the thread runs. Forking from before a message puts it in the fork's composer (composer method `draft`). Forks, whole ones included, now nest under their original in the sidebar (`parent`). WIT: `item-forkable`, `fork-thread-at`. Items from before this change have no fork point, so they get no button.",
       "thread": "Fork from any message"
     }
   ],

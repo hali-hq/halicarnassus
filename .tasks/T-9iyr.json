@@ -3,7 +3,7 @@
     {
       "at": 1795532813,
       "by": "Paulius Imbrasas",
-      "text": "Before starting this: the ~30 epochs a second seen while idle were two render loops, now fixed (merge 4e006d7). Files' render asked for EnsureProject, which counted as a change, and Changes re-armed a 0 ms timer while waiting for permission to run git. Idle with Files and Task Manager open is now ~3 epochs a second and the main thread ~0.9% busy. So the render calls this task would skip mostly cost while something really changes (a reply streaming, timers); measure that case first. `HAL_TRACE_EPOCH=1` shows where epochs come from.",
+      "text": "Before starting this: the ~30 epochs a second seen while idle were two render loops, now fixed (merge 850b939). Files' render asked for EnsureProject, which counted as a change, and Changes re-armed a 0 ms timer while waiting for permission to run git. Idle with Files and Task Manager open is now ~3 epochs a second and the main thread ~0.9% busy. So the render calls this task would skip mostly cost while something really changes (a reply streaming, timers); measure that case first. `HAL_TRACE_EPOCH=1` shows where epochs come from.",
       "thread": "Input lag on external monitor"
     },
     {

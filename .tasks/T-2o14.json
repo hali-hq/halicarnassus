@@ -15,7 +15,7 @@
     {
       "at": 1795924822,
       "by": "Paulius Imbrasas",
-      "text": "Merged to main (2026-11-28): plumbing in 74b142b3; Android in this commit: the drawer's Panels section (app-wide panels with their icons, hidden while none), a full-screen panel screen in the conversation's place, and conversation panels in the right-hand pane mounted with their thread. Token usage is the first app-wide panel (T-vhzx).",
+      "text": "Merged to main (2026-11-28): plumbing in b88c3cc3; Android in this commit: the drawer's Panels section (app-wide panels with their icons, hidden while none), a full-screen panel screen in the conversation's place, and conversation panels in the right-hand pane mounted with their thread. Token usage is the first app-wide panel (T-vhzx).",
       "thread": "Plugin Support in Mobile App"
     }
   ],

@@ -3,7 +3,7 @@
     {
       "at": 1795443412,
       "by": "Paulius Imbrasas",
-      "text": "Fixed on branch worktree-quick-wins (c74db7c): the tiling layout tells the composer which pane its accent marks (call_plugin hal.composer focused-pane <slot>, sent when the slot of command_pane changes; Tiling::command_slot), so focusing an empty pane's picker (split, ⌘P, ⌘N in place) or a header the layout draws clears the old composer's outline. The composer still follows focus-changed as before. plugins/composer/src/lib.rs, plugins/layouts/src/lib.rs, tiling/focus.rs.",
+      "text": "Fixed on branch worktree-quick-wins (58efca8): the tiling layout tells the composer which pane its accent marks (call_plugin hal.composer focused-pane <slot>, sent when the slot of command_pane changes; Tiling::command_slot), so focusing an empty pane's picker (split, ⌘P, ⌘N in place) or a header the layout draws clears the old composer's outline. The composer still follows focus-changed as before. plugins/composer/src/lib.rs, plugins/layouts/src/lib.rs, tiling/focus.rs.",
       "thread": "Next issues to pick up"
     }
   ],

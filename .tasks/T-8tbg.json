@@ -8,7 +8,7 @@
     {
       "at": 1795625053,
       "by": "Paulius Imbrasas",
-      "text": "Merged as 00c3f37 from worktree-diagram-inline-polish. src/instance.rs drawing_note: one always-on line for every provider (Claude via --append-system-prompt, Codex as developerInstructions, Local keeps it), only while a plugin claims mermaid; it names the kinds and the skill only when hal.diagrams is that plugin. plugins/diagrams/src/skill.md: the halicarnassus:diagrams skill (what each of flowchart, sequence and Vega-Lite accepts, what falls back to source or is ignored, look tips), checked against the parsers by an independent review. Not tried by hand: asking each provider for a diagram after the change.",
+      "text": "Merged as a3dcde1 from worktree-diagram-inline-polish. src/instance.rs drawing_note: one always-on line for every provider (Claude via --append-system-prompt, Codex as developerInstructions, Local keeps it), only while a plugin claims mermaid; it names the kinds and the skill only when hal.diagrams is that plugin. plugins/diagrams/src/skill.md: the halicarnassus:diagrams skill (what each of flowchart, sequence and Vega-Lite accepts, what falls back to source or is ignored, look tips), checked against the parsers by an independent review. Not tried by hand: asking each provider for a diagram after the change.",
       "thread": "Visualization tool for providers"
     }
   ],

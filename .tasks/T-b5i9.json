@@ -9,7 +9,7 @@
     {
       "at": 1795382715,
       "by": "Paulius Imbrasas",
-      "text": "Done: a new built-in plugin, hal.idle-compact (plugins/idle-compact), sends /compact to an idle thread 2 minutes before a 1-hour cache expires (1 minute for 5-minute caches), never later than 20 s before. Off by default. Settings › Compact when idle picks the minimum context: over 50k, 100k or 200k tokens. Skips running threads, threads waiting on the user, threads with an outbox, and threads whose last message was already /compact. No host or WIT changes. Tested on a separate instance: one compact at expiry minus 60 s, none after it. Merged from let-s-build-task-t-2 (4f5b42c).",
+      "text": "Done: a new built-in plugin, hal.idle-compact (plugins/idle-compact), sends /compact to an idle thread 2 minutes before a 1-hour cache expires (1 minute for 5-minute caches), never later than 20 s before. Off by default. Settings › Compact when idle picks the minimum context: over 50k, 100k or 200k tokens. Skips running threads, threads waiting on the user, threads with an outbox, and threads whose last message was already /compact. No host or WIT changes. Tested on a separate instance: one compact at expiry minus 60 s, none after it. Merged from let-s-build-task-t-2 (0914697).",
       "thread": "Compact Before Cache Expiry Setting"
     }
   ],

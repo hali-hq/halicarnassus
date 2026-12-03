@@ -3,7 +3,7 @@
     {
       "at": 1795570359,
       "by": "Paulius Imbrasas",
-      "text": "Done, merged f171e4c (branch worktree-git-panels-on-files-changed, commit 95e0a70). A Changes pane has the host index its checkout (search_files) and scans again on files-changed (settled by SETTLE_MS as before); STALE_SECS, the stale timer and scanned_at are gone (plugins/changes/src/lib.rs, pane.rs). Measured with Changes and Git history open on a test repo: 18 git runs and 52 epochs per 40 s idle before, 0 and 28 after; an outside edit shows within seconds. A pane on a folder the host can't watch (home, /) no longer refreshes on its own.",
+      "text": "Done, merged 47f16c2 (branch worktree-git-panels-on-files-changed, commit 290b617). A Changes pane has the host index its checkout (search_files) and scans again on files-changed (settled by SETTLE_MS as before); STALE_SECS, the stale timer and scanned_at are gone (plugins/changes/src/lib.rs, pane.rs). Measured with Changes and Git history open on a test repo: 18 git runs and 52 epochs per 40 s idle before, 0 and 28 after; an outside edit shows within seconds. A pane on a folder the host can't watch (home, /) no longer refreshes on its own.",
       "thread": "Pick up T-n1kp"
     }
   ],

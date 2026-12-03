@@ -8,7 +8,7 @@
     }
   ],
   "created": 1795311135,
-  "description": "Merged in `ba24705`, but switching from the Settings tab with threads open hasn't been\nclicked through. In that path, idle threads drop their process, running turns finish first,\nand models and commands are probed again. Do it once UI driving (`hal click`) exists, or by\nhand.\n\n_Moved from docs/planned.md (Next)._",
+  "description": "Merged in `730c6ad`, but switching from the Settings tab with threads open hasn't been\nclicked through. In that path, idle threads drop their process, running turns finish first,\nand models and commands are probed again. Do it once UI driving (`hal click`) exists, or by\nhand.\n\n_Moved from docs/planned.md (Next)._",
   "id": "T-0hgb",
   "labels": [
     "settings",

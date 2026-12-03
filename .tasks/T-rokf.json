@@ -1,7 +1,7 @@
 {
   "comments": [],
   "created": 1795375896,
-  "description": "Let the plugin manager offer every plugin as a composer mention (`host::set_mentionables`, kind `plugin`), so \"@plugin:cliproxy is erroring, fix it\" works in one step.\n\n**Context per plugin:** its id and name, kind (built-in, user, project), state, source folder (what `hal customize` would edit), and its last build or crash error, if any. `open-method` opens it in Settings → Plugins.\n\nOffer them again on `plugins-changed`. The list changes rarely, so there's no need for a timer.\n\nFollows the plugin mentions work (merged as `9447754`).",
+  "description": "Let the plugin manager offer every plugin as a composer mention (`host::set_mentionables`, kind `plugin`), so \"@plugin:cliproxy is erroring, fix it\" works in one step.\n\n**Context per plugin:** its id and name, kind (built-in, user, project), state, source folder (what `hal customize` would edit), and its last build or crash error, if any. `open-method` opens it in Settings → Plugins.\n\nOffer them again on `plugins-changed`. The list changes rarely, so there's no need for a timer.\n\nFollows the plugin mentions work (merged as `ef0de32`).",
   "id": "T-rokf",
   "labels": [
     "composer"

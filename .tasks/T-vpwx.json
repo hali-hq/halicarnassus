@@ -3,7 +3,7 @@
     {
       "at": 1795582277,
       "by": "Paulius Imbrasas",
-      "text": "Fixed in src/plugins/view.rs (reveal_row): GPUI's scroll_to_reveal_item leaves tail-following on, so the next layout snapped the list back to its end. reveal_row now pauses following first; it resumes if the row ends at the bottom. Unit test plus a test instance on a 1525-item thread: reveal 156 moves the transcript and it stays. Merged to main (1f5d203).",
+      "text": "Fixed in src/plugins/view.rs (reveal_row): GPUI's scroll_to_reveal_item leaves tail-following on, so the next layout snapped the list back to its end. reveal_row now pauses following first; it resumes if the row ends at the bottom. Unit test plus a test instance on a 1525-item thread: reveal 156 moves the transcript and it stays. Merged to main (06632f3).",
       "thread": "T-vpwx: Conversation reveal doesn't scroll the transcript"
     }
   ],

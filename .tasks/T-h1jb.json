@@ -9,7 +9,7 @@
     {
       "at": 1795372595,
       "by": "Paulius Imbrasas",
-      "text": "Merged in 9602f9f (branch worktree-threads). The host follows where each thread's session works (the cwd from the end of its transcript, so a cd or a move into a worktree counts) and that folder's branch (src/git.rs, read from .git files, refreshed off the main thread after tool calls). New WIT thread-location / work-location. The conversation header has a branch chip beside the project chip, accented in a linked worktree; the project chip names the project. Sidebar rows in a worktree show their branch. hal thread show says where a thread works.",
+      "text": "Merged in 2fada10 (branch worktree-threads). The host follows where each thread's session works (the cwd from the end of its transcript, so a cd or a move into a worktree counts) and that folder's branch (src/git.rs, read from .git files, refreshed off the main thread after tool calls). New WIT thread-location / work-location. The conversation header has a branch chip beside the project chip, accented in a linked worktree; the project chip names the project. Sidebar rows in a worktree show their branch. hal thread show says where a thread works.",
       "thread": "Next-task triage"
     }
   ],

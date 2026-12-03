@@ -3,7 +3,7 @@
     {
       "at": 1796237625,
       "by": "Paulius Imbrasas",
-      "text": "Design revised and decided (78e0de6e): access is one switch per paired computer on B; every desktop panel is offered automatically, with an opt-out; Background first, with the main built-ins checked in the same stage. Stage 1 is T-tekg (B side), T-mxmq (A side) and T-wapu (Background and built-ins, after both).",
+      "text": "Design revised and decided (cff910ea): access is one switch per paired computer on B; every desktop panel is offered automatically, with an opt-out; Background first, with the main built-ins checked in the same stage. Stage 1 is T-tekg (B side), T-mxmq (A side) and T-wapu (Background and built-ins, after both).",
       "thread": "Pairing Macs for session sharing"
     },
     {
@@ -15,7 +15,7 @@
     {
       "at": 1796263423,
       "by": "Paulius Imbrasas",
-      "text": "Stage 1 is complete on main: T-tekg (84bcac2c), T-mxmq (ec0b09e3) and T-cm5e. Remaining, each its own issue: T-ughg (one Remote section in Settings), T-68vw (a computer's app panels in its sidebar section), T-ap35 (fidelity), T-w0ki (interactive terminals), T-o5k4 (keys by name everywhere, hints follow focus), T-8x4m (launchers declared by plugins), T-f6zw (tab strip keeps the current tab in view), and T-hbpb (per-view state, backlog).",
+      "text": "Stage 1 is complete on main: T-tekg (7e667708), T-mxmq (9f4fb0e0) and T-cm5e. Remaining, each its own issue: T-ughg (one Remote section in Settings), T-68vw (a computer's app panels in its sidebar section), T-ap35 (fidelity), T-w0ki (interactive terminals), T-o5k4 (keys by name everywhere, hints follow focus), T-8x4m (launchers declared by plugins), T-f6zw (tab strip keeps the current tab in view), and T-hbpb (per-view state, backlog).",
       "thread": "Pairing Macs for session sharing"
     }
   ],

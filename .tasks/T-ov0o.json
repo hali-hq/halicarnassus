@@ -3,7 +3,7 @@
     {
       "at": 1795491225,
       "by": "Paulius Imbrasas",
-      "text": "Fixed on worktree-fix-sdk-api, merged 06b144d: Default for the SDK's host input records (built-ins use ..Default::default() where they don't set every field), JSON surrogate pairing and MAX_DEPTH 512, Persist 64-bit documented, rt.rs SAFETY comments, capability/WIT doc drift fixed (doc-only WIT change), slot() deprecated, #![warn(missing_docs)] (el/agent/import follow up in T-eyhz). #[non_exhaustive] left for the next breaking change.",
+      "text": "Fixed on worktree-fix-sdk-api, merged 75f117d: Default for the SDK's host input records (built-ins use ..Default::default() where they don't set every field), JSON surrogate pairing and MAX_DEPTH 512, Persist 64-bit documented, rt.rs SAFETY comments, capability/WIT doc drift fixed (doc-only WIT change), slot() deprecated, #![warn(missing_docs)] (el/agent/import follow up in T-eyhz). #[non_exhaustive] left for the next breaking change.",
       "thread": "Code Cleanup and Review"
     }
   ],

@@ -9,7 +9,7 @@
     {
       "at": 1795372729,
       "by": "Paulius Imbrasas",
-      "text": "Merged in 289bf22 (branch composer-mentions). $ at the start of a word opens a Skills popup and inserts /name. The CLI doesn't tag skills among its commands, so: the probe asks reload_skills after initialize, and live sessions take system/init.skills each turn (project.rs ProjectInfo.skills; WIT skills(cwd)). Caveat: Claude Code only runs a skill when /name starts the message; mid-message it's a hint.",
+      "text": "Merged in af0c18d (branch composer-mentions). $ at the start of a word opens a Skills popup and inserts /name. The CLI doesn't tag skills among its commands, so: the probe asks reload_skills after initialize, and live sessions take system/init.skills each turn (project.rs ProjectInfo.skills; WIT skills(cwd)). Caveat: Claude Code only runs a skill when /name starts the message; mid-message it's a hint.",
       "thread": "Next-task triage"
     }
   ],

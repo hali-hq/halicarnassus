@@ -3,7 +3,7 @@
     {
       "at": 1795493030,
       "by": "Paulius Imbrasas",
-      "text": "Fixed on worktree-fix-perf-ui, merged ce709c4: soft wrap by display width; glass placed again on height change; webview-open keeps its bad-address error; set_zoom ignores non-finite; Page::drop answers a dialog first; isSynthetic replays aren't echoes; a process's group outlives its leader only until it's signalled (leader reaped once its group is empty; quit ends background jobs). Echo matching by position in thread.rs left (T-ub1r).",
+      "text": "Fixed on worktree-fix-perf-ui, merged 1c1d302: soft wrap by display width; glass placed again on height change; webview-open keeps its bad-address error; set_zoom ignores non-finite; Page::drop answers a dialog first; isSynthetic replays aren't echoes; a process's group outlives its leader only until it's signalled (leader reaped once its group is empty; quit ends background jobs). Echo matching by position in thread.rs left (T-ub1r).",
       "thread": "Code Cleanup and Review"
     }
   ],

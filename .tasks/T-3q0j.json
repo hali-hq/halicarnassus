@@ -6,7 +6,7 @@
     {
       "at": 1796097851,
       "by": "Paulius Imbrasas",
-      "text": "Split on 2026-12-01: this task is the host side only (Opus worker). The Settings → Computers section is T-inue (a Neon UI worker, after this lands). Here: expose host calls for that section (list servers with state and counts, add by link, the digits to compare, confirm or cancel, rename, forget) and test them without the UI: unit tests, plus a dev hook or hal-driven path on test instances. Stage 1's crates/remote-client is the client to drive (see 05f1cb13 and the stage 1 report in its history entry). Its user-facing texts still say \"the Mac\"/\"this phone\": word them for a desktop client where the desktop shows them.",
+      "text": "Split on 2026-12-01: this task is the host side only (Opus worker). The Settings → Computers section is T-inue (a Neon UI worker, after this lands). Here: expose host calls for that section (list servers with state and counts, add by link, the digits to compare, confirm or cancel, rename, forget) and test them without the UI: unit tests, plus a dev hook or hal-driven path on test instances. Stage 1's crates/remote-client is the client to drive (see db43626e and the stage 1 report in its history entry). Its user-facing texts still say \"the Mac\"/\"this phone\": word them for a desktop client where the desktop shows them.",
       "thread": "Desktop remote session support"
     },
     {

@@ -3,7 +3,7 @@
     {
       "at": 1796303916,
       "by": "Paulius Imbrasas",
-      "text": "Settings → Mobile and Settings → Computers are now one Settings → Remote on the desktop (T-ughg, 91fedc02). The iOS app still says Settings → Mobile: mobile/ios/Hal/SettingsStrings.swift:86, 90, 94 and Strings.swift:23, 37, 100 (and check Android). Update those with this issue's wording pass.",
+      "text": "Settings → Mobile and Settings → Computers are now one Settings → Remote on the desktop (T-ughg, 56129a30). The iOS app still says Settings → Mobile: mobile/ios/Hal/SettingsStrings.swift:86, 90, 94 and Strings.swift:23, 37, 100 (and check Android). Update those with this issue's wording pass.",
       "thread": "Pairing Macs for session sharing"
     }
   ],

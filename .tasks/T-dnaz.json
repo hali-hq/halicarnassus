@@ -8,7 +8,7 @@
     {
       "at": 1795317844,
       "by": "thread:df91c9ed-19bd-488e-81bc-30a05c24dff2",
-      "text": "The host catalog now sorts every project's threads by updated_at in one list (newest_first in src/plugins/screen.rs), so the pane picker's Conversations section is newest first across projects, and each row still names its project. ⌘K and the plugin manager are unaffected. Test: threads_are_newest_first_across_projects; checked on a test instance with two projects interleaved. Worker thread 8cde4bb3, branch picker-recency (e92aad4), merged into main as 1a1a278 by \"Visualising Hal task tool calls\". Live after the next install."
+      "text": "The host catalog now sorts every project's threads by updated_at in one list (newest_first in src/plugins/screen.rs), so the pane picker's Conversations section is newest first across projects, and each row still names its project. ⌘K and the plugin manager are unaffected. Test: threads_are_newest_first_across_projects; checked on a test instance with two projects interleaved. Worker thread 8cde4bb3, branch picker-recency (4b873c1), merged into main as 4bfa844 by \"Visualising Hal task tool calls\". Live after the next install."
     }
   ],
   "created": 1795315701,

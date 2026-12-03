@@ -9,7 +9,7 @@
     {
       "at": 1795397016,
       "by": "Paulius Imbrasas",
-      "text": "Merged as 9e01b90 (branch implement-task-t-f1jx-mentions-chips). Composer writes a <mention-context> block for every plugin mention, with label, icon and open method (SDK mention::SentMention). The conversation draws them as chips from the plugin's live mentionables (label, icon, title + detail on hover), falling back to the block, redraws on the new host-event mentionables-changed, and routes clicks through a new event-kind link on markdown nodes to the open method of the plugin offering the kind. Host markdown gained inline icons (![](icon:name)) and link-title tooltips. Instead of a separate status field, mentionable got only icon: detail already carries the status text (shown on hover), and Tasks shows status as the chip's icon.",
+      "text": "Merged as f6f1bc6 (branch implement-task-t-f1jx-mentions-chips). Composer writes a <mention-context> block for every plugin mention, with label, icon and open method (SDK mention::SentMention). The conversation draws them as chips from the plugin's live mentionables (label, icon, title + detail on hover), falling back to the block, redraws on the new host-event mentionables-changed, and routes clicks through a new event-kind link on markdown nodes to the open method of the plugin offering the kind. Host markdown gained inline icons (![](icon:name)) and link-title tooltips. Instead of a separate status field, mentionable got only icon: detail already carries the status text (shown on hover), and Tasks shows status as the chip's icon.",
       "thread": "Implement task T-f1jx mentions chips"
     }
   ],

@@ -3,7 +3,7 @@
     {
       "at": 1795394943,
       "by": "Paulius Imbrasas",
-      "text": "New host.capability(name) -> capability-state { allowed, waiting, unasked, declined, unavailable } in the WIT (additive: the gated calls keep their string errors, worded as before, for older plugins). grants.rs splits gate into standing/state/gate; waiting means the question is up or queued by this call. Terminal, viewer, files, changes, browser and the Tasks plugin use it instead of matching error text. Merged in 424f401.",
+      "text": "New host.capability(name) -> capability-state { allowed, waiting, unasked, declined, unavailable } in the WIT (additive: the gated calls keep their string errors, worded as before, for older plugins). grants.rs splits gate into standing/state/gate; waiting means the question is up or queued by this call. Terminal, viewer, files, changes, browser and the Tasks plugin use it instead of matching error text. Merged in 3d850b8.",
       "thread": "Typed Capability Errors Task"
     }
   ],

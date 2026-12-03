@@ -9,7 +9,7 @@
     {
       "at": 1795626977,
       "by": "Paulius Imbrasas",
-      "text": "Done on main (merge 41f16c4). New built-in plugin hal.onboarding: a first-run welcome over the whole window (host open-blocking) that switches providers (Claude Code, Codex, local models; detection via provider.detect, one must stay on, default for new threads), then picks a project folder or skips. Claude Code gained an off switch (settings.claude_off, set-claude-enabled, Settings › Claude). Local models gained one too. The ~/ and cwd fallbacks in main.rs are gone. With no project, the conversation pane shows 'No project yet' + Add project (⌘O), and new-thread asks for a folder.",
+      "text": "Done on main (merge d105491). New built-in plugin hal.onboarding: a first-run welcome over the whole window (host open-blocking) that switches providers (Claude Code, Codex, local models; detection via provider.detect, one must stay on, default for new threads), then picks a project folder or skips. Claude Code gained an off switch (settings.claude_off, set-claude-enabled, Settings › Claude). Local models gained one too. The ~/ and cwd fallbacks in main.rs are gone. With no project, the conversation pane shows 'No project yet' + Add project (⌘O), and new-thread asks for a folder.",
       "thread": "Onboarding Flow Provider Selection"
     }
   ],

@@ -3,7 +3,7 @@
     {
       "at": 1795716673,
       "by": "Paulius Imbrasas",
-      "text": "Shared Agents card and provider SDK contract landed in 7feba542. Verified live Stop and saved transcript lookup in an isolated app, along with partial usage and unsupported actions.",
+      "text": "Shared Agents card and provider SDK contract landed in 10ef4bd0. Verified live Stop and saved transcript lookup in an isolated app, along with partial usage and unsupported actions.",
       "thread": "Design the shared subagent drawer"
     }
   ],

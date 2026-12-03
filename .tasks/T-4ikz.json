@@ -9,7 +9,7 @@
     {
       "at": 1795354275,
       "by": "Paulius Imbrasas",
-      "text": "Fixed in src/ui/text_input.rs (041d157, merged in aee3b11): the input captures its font size and line height (TextMetrics) before request_measured_layout instead of reading the window's text style at layout time, so measured and painted line heights match (21pt in the composer).",
+      "text": "Fixed in src/ui/text_input.rs (5d48388, merged in 6d4c35b): the input captures its font size and line height (TextMetrics) before request_measured_layout instead of reading the window's text style at layout time, so measured and painted line heights match (21pt in the composer).",
       "thread": "Chat input padding bug"
     }
   ],

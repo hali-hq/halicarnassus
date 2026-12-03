@@ -3,7 +3,7 @@
     {
       "at": 1795493028,
       "by": "Paulius Imbrasas",
-      "text": "Fixed on worktree-fix-perf-ui, merged ce709c4: toolchain detect() off the main thread; Claude stdin through a writer thread (restart waits for it to be idle); webview snapshot pixel conversion on a thread. Left (T-ub1r): async import_attachment and prepare_resume, and the snapshot's TIFF round trip still on the main thread.",
+      "text": "Fixed on worktree-fix-perf-ui, merged 1c1d302: toolchain detect() off the main thread; Claude stdin through a writer thread (restart waits for it to be idle); webview snapshot pixel conversion on a thread. Left (T-ub1r): async import_attachment and prepare_resume, and the snapshot's TIFF round trip still on the main thread.",
       "thread": "Code Cleanup and Review"
     }
   ],

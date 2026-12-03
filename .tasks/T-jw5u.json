@@ -3,7 +3,7 @@
     {
       "at": 1795444876,
       "by": "Paulius Imbrasas",
-      "text": "Done on branch worktree-browser-improvements (48c6a61, 2d24e67, 60fb047): downloads go to ~/Downloads under a free name (src/ui/webview/downloads.rs), with progress, cancel, Show in Finder and dismiss in the browser pane (⌥⌘L, ⌥⌘K). Additive contract: record webview-download, webview-downloads/-cancel/-reveal/-forget. Finished files are quarantined as web downloads with agent Halicarnassus; a closed page's downloads report through another of the plugin's pages. Test hook HAL_DOWNLOADS_DIR.",
+      "text": "Done on branch worktree-browser-improvements (767ab0a, ea38f02, a6717e3): downloads go to ~/Downloads under a free name (src/ui/webview/downloads.rs), with progress, cancel, Show in Finder and dismiss in the browser pane (⌥⌘L, ⌥⌘K). Additive contract: record webview-download, webview-downloads/-cancel/-reveal/-forget. Finished files are quarantined as web downloads with agent Halicarnassus; a closed page's downloads report through another of the plugin's pages. Test hook HAL_DOWNLOADS_DIR.",
       "thread": "Next issues to pick up"
     }
   ],

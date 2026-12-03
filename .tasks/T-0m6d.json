@@ -3,7 +3,7 @@
     {
       "at": 1795395296,
       "by": "Paulius Imbrasas",
-      "text": "The pane picker has an Active section above Recent: threads that are working, waiting for you, or were started or updated in the last 30 minutes (util::live_threads in the SDK; LIVE_FOR_SECS, SHOWN_LIVE = 6). Active and Recent leave out anything a pane or tab shows, in any workspace (Tiling::open_references, elsewhere). Picking something already open goes to it, in another workspace too (Workspaces::follow_jump), and closes the empty pane or tab it was picked in. ⌘K lists live threads right after where you are, keeping open items. No WIT change: thread-summary.updated_at is bumped on creation, messages and turn ends. Tested on an isolated instance (/tmp/hal-picker). Branch pane-picker-recent-ranking-fix (dbdd5a4), merged into main.",
+      "text": "The pane picker has an Active section above Recent: threads that are working, waiting for you, or were started or updated in the last 30 minutes (util::live_threads in the SDK; LIVE_FOR_SECS, SHOWN_LIVE = 6). Active and Recent leave out anything a pane or tab shows, in any workspace (Tiling::open_references, elsewhere). Picking something already open goes to it, in another workspace too (Workspaces::follow_jump), and closes the empty pane or tab it was picked in. ⌘K lists live threads right after where you are, keeping open items. No WIT change: thread-summary.updated_at is bumped on creation, messages and turn ends. Tested on an isolated instance (/tmp/hal-picker). Branch pane-picker-recent-ranking-fix (aa85121), merged into main.",
       "thread": "Pane picker Recent ranking fix"
     }
   ],

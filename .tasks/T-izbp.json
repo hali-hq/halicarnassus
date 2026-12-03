@@ -3,7 +3,7 @@
     {
       "at": 1795491223,
       "by": "Paulius Imbrasas",
-      "text": "Fixed on worktree-fix-sdk-api, merged 06b144d: SDK mention::thread_by_slug and sdk::models replace the composer/conversation copies; composer thread mentions use mention::parse (trailing punctuation no longer drops the context); thread_context walks back within its budget; drafts pruned on settle (only once the question is really no longer pending), deletion and load.",
+      "text": "Fixed on worktree-fix-sdk-api, merged 75f117d: SDK mention::thread_by_slug and sdk::models replace the composer/conversation copies; composer thread mentions use mention::parse (trailing punctuation no longer drops the context); thread_context walks back within its budget; drafts pruned on settle (only once the question is really no longer pending), deletion and load.",
       "thread": "Code Cleanup and Review"
     }
   ],

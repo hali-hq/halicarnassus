@@ -3,7 +3,7 @@
     {
       "at": 1795493027,
       "by": "Paulius Imbrasas",
-      "text": "Fixed on worktree-fix-perf-ui, merged ce709c4: theme accessors cache by generation (no per-call allocation); SelCtx::new removes only that item's text; apply_effects bumps the epoch only for effects that change what plugins render (this also ended a ~280 renders/s loop from repeated capability requests on a fresh install); find_surface by id; file view finder borrows; markdown shares text; highlight cache prefers exact hits. Layouts' repeated catalog/threads fetches left for plugin work.",
+      "text": "Fixed on worktree-fix-perf-ui, merged 1c1d302: theme accessors cache by generation (no per-call allocation); SelCtx::new removes only that item's text; apply_effects bumps the epoch only for effects that change what plugins render (this also ended a ~280 renders/s loop from repeated capability requests on a fresh install); find_surface by id; file view finder borrows; markdown shares text; highlight cache prefers exact hits. Layouts' repeated catalog/threads fetches left for plugin work.",
       "thread": "Code Cleanup and Review"
     }
   ],

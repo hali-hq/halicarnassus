@@ -3,7 +3,7 @@
     {
       "at": 1795359252,
       "by": "Paulius Imbrasas",
-      "text": "Pane: Move can come back where it started: both halves of the moving pane are its own place again (a stop whose preview is the original layout exactly; Enter there changes nothing), and spots that would rebuild the same arrangement another way are skipped. From there an arrow starts from the half facing its way, and the opposite of the ghost's last step always goes straight back (⌘P's ghost too). Tests: → then ← in three side by side, every arrow and its opposite in three layouts, Enter at the start. plugins/layouts/src/tiling.rs, 79f190d.",
+      "text": "Pane: Move can come back where it started: both halves of the moving pane are its own place again (a stop whose preview is the original layout exactly; Enter there changes nothing), and spots that would rebuild the same arrangement another way are skipped. From there an arrow starts from the half facing its way, and the opposite of the ghost's last step always goes straight back (⌘P's ghost too). Tests: → then ← in three side by side, every arrow and its opposite in three layouts, Enter at the start. plugins/layouts/src/tiling.rs, 48808bb.",
       "thread": "T-omz8: Pane: Move can return to its start"
     }
   ],

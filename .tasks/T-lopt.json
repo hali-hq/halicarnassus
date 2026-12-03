@@ -3,7 +3,7 @@
     {
       "at": 1795354159,
       "by": "Paulius Imbrasas",
-      "text": "⌘Enter / ⌘-click in ⌘K now open the pick through ⌘P's ghost pane: the palette runs hal.layouts/new-pane:<reference> (/ and % escaped, as the host splits command ids on the last /), the layout's new_pane_showing starts the ghost carrying it, Enter places a pane showing it, Escape opens nothing; non-tiling layouts fall back to Beside. Hint is '⌘↵ choose pane'. plugins/palette, plugins/layouts (5571689). Sidebar ⌘-click not changed (its file had others' uncommitted edits); the command-name argument relies on the host not validating command names, worth a real arg in the contract later.",
+      "text": "⌘Enter / ⌘-click in ⌘K now open the pick through ⌘P's ghost pane: the palette runs hal.layouts/new-pane:<reference> (/ and % escaped, as the host splits command ids on the last /), the layout's new_pane_showing starts the ghost carrying it, Enter places a pane showing it, Escape opens nothing; non-tiling layouts fall back to Beside. Hint is '⌘↵ choose pane'. plugins/palette, plugins/layouts (c62471c). Sidebar ⌘-click not changed (its file had others' uncommitted edits); the command-name argument relies on the host not validating command names, worth a real arg in the contract later.",
       "thread": "T-lopt: ⌘Enter places the pick with the ghost pane"
     }
   ],

@@ -3,7 +3,7 @@
     {
       "at": 1795495027,
       "by": "Paulius Imbrasas",
-      "text": "Fixed on worktree-fix-plugin-bugs, merged 2f274f6: Tasks drops claims on issues closed in the main checkout after the claim; the sidebar is one pane per layout (place/put/open-in-tab/drop bring up the existing one, the picker hides it); a failed browser page breaks only its pane and clears on PluginsChanged; timer chains use per-arm tokens so reloads don't double them; a bad layout tile or tree loses only itself and `active` is remapped; panes of deleted off-screen threads are blanked. The fresh_token helper copies move to the SDK in T-m82o.",
+      "text": "Fixed on worktree-fix-plugin-bugs, merged 0c73659: Tasks drops claims on issues closed in the main checkout after the claim; the sidebar is one pane per layout (place/put/open-in-tab/drop bring up the existing one, the picker hides it); a failed browser page breaks only its pane and clears on PluginsChanged; timer chains use per-arm tokens so reloads don't double them; a bad layout tile or tree loses only itself and `active` is remapped; panes of deleted off-screen threads are blanked. The fresh_token helper copies move to the SDK in T-m82o.",
       "thread": "Code Cleanup and Review"
     }
   ],

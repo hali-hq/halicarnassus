@@ -3,7 +3,7 @@
     {
       "at": 1795696979,
       "by": "Paulius Imbrasas",
-      "text": "Added `hal_sdk::panes::Panes<T>` (`plugins/sdk/src/panes.rs`) and moved per-pane UI state to layout-slot keying (with scoped input/list/scroll/scene IDs and shared caches) across `git-history`, `changes`, `viewer`, `browser`, `usage`, `task-manager`, `terminal`, `notifications`, `plugin-manager` logs, `github-pr`, and `.halicarnassus/plugins/tasks`. Verified via two independent `rust-review` passes, live multi-workspace testing on a background instance, and full plugin tests & `wasm32-wasip2` builds. Merged to `main` in `39c3c2fa` (branch `pane-state-per-slot`).",
+      "text": "Added `hal_sdk::panes::Panes<T>` (`plugins/sdk/src/panes.rs`) and moved per-pane UI state to layout-slot keying (with scoped input/list/scroll/scene IDs and shared caches) across `git-history`, `changes`, `viewer`, `browser`, `usage`, `task-manager`, `terminal`, `notifications`, `plugin-manager` logs, `github-pr`, and `.halicarnassus/plugins/tasks`. Verified via two independent `rust-review` passes, live multi-workspace testing on a background instance, and full plugin tests & `wasm32-wasip2` builds. Merged to `main` in `6917fab8` (branch `pane-state-per-slot`).",
       "thread": "Pane state per slot"
     }
   ],

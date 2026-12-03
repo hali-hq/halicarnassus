@@ -12,7 +12,7 @@
     {
       "at": 1795624624,
       "by": "Paulius Imbrasas",
-      "text": "Merged as d672989 from worktree-diagrams-vegalite (7a1cc05, 1f03e08, c1cdbd2): plugins/diagrams/src/vegalite/{spec,data,encode,format,scale,layout,marks}.rs. Inline data and datasets; bar/line/trail/area/point/circle/square/arc/rule/text/tick/rect; x/y/x2/y2/color/theta/size/text/offsets/detail/order/href/tooltip; aggregates, bin, timeUnit, stacking, sort, filter/fold/aggregate/timeUnit transforms, layers; linear/log/sqrt/pow/time scales; axes, legends, titles. Theme series colors in a CVD-safer order. Falls back to source (with what) for facet/repeat/concat, maps, URL data, other transforms, boxplot/errorbar, dual axes. Reviewed independently twice. Follow-ups: T-7uel (rotated text), T-tm2i (shaped hotspots), T-w63t (series palette).",
+      "text": "Merged as 6c1893f from worktree-diagrams-vegalite (def8842, 3f47691, 0013c76): plugins/diagrams/src/vegalite/{spec,data,encode,format,scale,layout,marks}.rs. Inline data and datasets; bar/line/trail/area/point/circle/square/arc/rule/text/tick/rect; x/y/x2/y2/color/theta/size/text/offsets/detail/order/href/tooltip; aggregates, bin, timeUnit, stacking, sort, filter/fold/aggregate/timeUnit transforms, layers; linear/log/sqrt/pow/time scales; axes, legends, titles. Theme series colors in a CVD-safer order. Falls back to source (with what) for facet/repeat/concat, maps, URL data, other transforms, boxplot/errorbar, dual axes. Reviewed independently twice. Follow-ups: T-7uel (rotated text), T-tm2i (shaped hotspots), T-w63t (series palette).",
       "thread": "Visualization tool for providers"
     }
   ],

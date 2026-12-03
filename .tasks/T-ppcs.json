@@ -3,7 +3,7 @@
     {
       "at": 1795382921,
       "by": "Paulius Imbrasas",
-      "text": "New threads with no folder given take the active thread's project (AppState::default_folder), not its cwd. A gone folder leads to its repository's main checkout (live_folder, src/app_state.rs), else the first project, so ensure_project never names a project after a dead folder; start_thread_with uses it too. On load, projects at a gone .claude/worktrees/ folder fold their threads into the repository's project (gone_worktree_main) instead of being dropped. Checked on a test instance. Merged to main in fb65bfc.",
+      "text": "New threads with no folder given take the active thread's project (AppState::default_folder), not its cwd. A gone folder leads to its repository's main checkout (live_folder, src/app_state.rs), else the first project, so ensure_project never names a project after a dead folder; start_thread_with uses it too. On load, projects at a gone .claude/worktrees/ folder fold their threads into the repository's project (gone_worktree_main) instead of being dropped. Checked on a test instance. Merged to main in 02de6c6.",
       "thread": "Implement two tasks"
     }
   ],

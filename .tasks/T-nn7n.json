@@ -3,7 +3,7 @@
     {
       "at": 1795528307,
       "by": "Paulius Imbrasas",
-      "text": "A restart in place now shows a \"Restarting…\" pill in the middle of the window, in the theme's colours. The window draws it only into the curtain picture (src/handoff/curtain.rs draw_with_pill; Root renders restart_pill in src/plugins/root.rs), so it fades with the picture. Its pixels are kept over web pages pasted in after. Merged in 5156e69.",
+      "text": "A restart in place now shows a \"Restarting…\" pill in the middle of the window, in the theme's colours. The window draws it only into the curtain picture (src/handoff/curtain.rs draw_with_pill; Root renders restart_pill in src/plugins/root.rs), so it fades with the picture. Its pixels are kept over web pages pasted in after. Merged in df23542.",
       "thread": "T-nn7n: Show that a restart in place is under way"
     }
   ],

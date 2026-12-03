@@ -6,7 +6,7 @@
       "files": [
         "files/T-89hl/1795726057-d568-workspace-menu.png"
       ],
-      "text": "Merged in 99519f1c. The sidebar search menu and command palette can follow the workspace project. Verified tagged and untagged workspaces, search, foreign pane focus, keyboard selection and persistence on a background test copy.",
+      "text": "Merged in e04baa97. The sidebar search menu and command palette can follow the workspace project. Verified tagged and untagged workspaces, search, foreign pane focus, keyboard selection and persistence on a background test copy.",
       "thread": "Sidebar Workspace Project Filtering"
     }
   ],

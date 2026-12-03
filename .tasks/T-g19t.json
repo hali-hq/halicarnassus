@@ -15,7 +15,7 @@
     {
       "at": 1795388621,
       "by": "Paulius Imbrasas",
-      "text": "Phase 1 is on main (merge cb59de9): the drawer in the conversation pane (docked from 880px, hanging from the header button below; cmd-alt-b), sections from plugins via the new extend / extensions host functions at hal.conversation/drawer (one tab each, summaries in the header as panels, no push badges needed), and the Background section (T-jg32). Left: changed files, subagents, PRs, artifacts.",
+      "text": "Phase 1 is on main (merge ec2cdf9): the drawer in the conversation pane (docked from 880px, hanging from the header button below; cmd-alt-b), sections from plugins via the new extend / extensions host functions at hal.conversation/drawer (one tab each, summaries in the header as panels, no push badges needed), and the Background section (T-jg32). Left: changed files, subagents, PRs, artifacts.",
       "thread": "Thread Panes Unified View"
     },
     {
@@ -27,7 +27,7 @@
     {
       "at": 1795393337,
       "by": "Paulius Imbrasas",
-      "text": "Phase 2 on main (merge da0ba84): hal.changes, a Changes section (files with status and +/- counts, keys up/down, enter, r), a header summary (\"3 files +8 -1\"), and a diff view (hal.changes:<thread>, one pane per thread showing the picked file; [ ] previous/next file). What counts: on a branch of its own, everything since it left the main checkout's branch (committed or not, new files too); on the main checkout's branch, only the files the thread's edit tools wrote, against HEAD. git runs as the user (process capability, asked once). Left: subagents, PRs, artifacts.",
+      "text": "Phase 2 on main (merge 5e44a15): hal.changes, a Changes section (files with status and +/- counts, keys up/down, enter, r), a header summary (\"3 files +8 -1\"), and a diff view (hal.changes:<thread>, one pane per thread showing the picked file; [ ] previous/next file). What counts: on a branch of its own, everything since it left the main checkout's branch (committed or not, new files too); on the main checkout's branch, only the files the thread's edit tools wrote, against HEAD. git runs as the user (process capability, asked once). Left: subagents, PRs, artifacts.",
       "thread": "Thread Panes Unified View"
     },
     {
@@ -39,7 +39,7 @@
     {
       "at": 1795394105,
       "by": "Paulius Imbrasas",
-      "text": "Phase 3 on main (merge 8092e20): hal.agents, an Agents section (each Agent/Task call: type, status, tools, tokens, time, what it's doing; the selected one shows its prompt, latest steps and result; go to call, transcript, stop) and \"N agents\" in the header while any work. Host: subagent hand-backs name their task (senderTaskId) and carry the bare report (handbackReportText); the thread keeps it on the task and the new task-report function reads it, so background agents show their real result. Background now lists commands and monitors only. Left: PRs, artifacts.",
+      "text": "Phase 3 on main (merge 7d64067): hal.agents, an Agents section (each Agent/Task call: type, status, tools, tokens, time, what it's doing; the selected one shows its prompt, latest steps and result; go to call, transcript, stop) and \"N agents\" in the header while any work. Host: subagent hand-backs name their task (senderTaskId) and carry the bare report (handbackReportText); the thread keeps it on the task and the new task-report function reads it, so background agents show their real result. Background now lists commands and monitors only. Left: PRs, artifacts.",
       "thread": "Thread Panes Unified View"
     }
   ],

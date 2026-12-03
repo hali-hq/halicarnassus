@@ -3,7 +3,7 @@
     {
       "at": 1795495025,
       "by": "Paulius Imbrasas",
-      "text": "Fixed on worktree-fix-plugin-bugs, merged 2f274f6: a send with no thread (start failed, or a thread answer without an id) reports the failure and ends the turn; Stop while turn/start is pending interrupts once the turn has an id (persisted flag), Stop with no thread ends the turn, and Stop drops queued input; a failed steer waits for the turn to end.",
+      "text": "Fixed on worktree-fix-plugin-bugs, merged 0c73659: a send with no thread (start failed, or a thread answer without an id) reports the failure and ends the turn; Stop while turn/start is pending interrupts once the turn has an id (persisted flag), Stop with no thread ends the turn, and Stop drops queued input; a failed steer waits for the turn to end.",
       "thread": "Code Cleanup and Review"
     }
   ],

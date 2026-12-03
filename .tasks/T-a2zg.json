@@ -3,7 +3,7 @@
     {
       "at": 1795625434,
       "by": "Paulius Imbrasas",
-      "text": "Merged as dd6fe8e from worktree-markdown-tables (51a0976, 287e12f, 70f84b7): src/ui/markdown/table.rs plus parser/selection/view changes. Every GFM table: content-sized columns with wrapping at 336 px, written alignment honored and number columns right-aligned in tabular figures, semibold header pinned while a tall table scrolls, zebra rows, click a header to sort (asc/desc/written, numeric-aware, kept in view state), hover buttons copy TSV/CSV/MD in the shown order, sideways scroll for wide tables, selection across cells. Reviewed independently (and the merge resolution). Headless draw of a 300-row table ~4.7 ms vs 3.5 ms before (loaded machine). Follow-up: T-f7qb (keyboard sort/copy, unit-aware sort).",
+      "text": "Merged as e002204 from worktree-markdown-tables (d961fc5, a7a933b, d1d8bb4): src/ui/markdown/table.rs plus parser/selection/view changes. Every GFM table: content-sized columns with wrapping at 336 px, written alignment honored and number columns right-aligned in tabular figures, semibold header pinned while a tall table scrolls, zebra rows, click a header to sort (asc/desc/written, numeric-aware, kept in view state), hover buttons copy TSV/CSV/MD in the shown order, sideways scroll for wide tables, selection across cells. Reviewed independently (and the merge resolution). Headless draw of a 300-row table ~4.7 ms vs 3.5 ms before (loaded machine). Follow-up: T-f7qb (keyboard sort/copy, unit-aware sort).",
       "thread": "Visualization tool for providers"
     }
   ],

@@ -3,7 +3,7 @@
     {
       "at": 1795382921,
       "by": "Paulius Imbrasas",
-      "text": "With the worktree tick, the Haiku title now comes first and names the worktree and branch (Thread::move_to_titled_worktree, git::name_from_title: up to 6 words, 48 chars, free_worktree_name's -2 kept). The message waits in the outbox meanwhile (about 5 s in testing); after 12 s or on failure it falls back to git::name_from. Apostrophes no longer split words. The composer asks after appending mention contexts. WIT move-to-new-worktree now returns the worktrees folder (signature unchanged). Merged to main in fb65bfc (branch commit d9a0c10).",
+      "text": "With the worktree tick, the Haiku title now comes first and names the worktree and branch (Thread::move_to_titled_worktree, git::name_from_title: up to 6 words, 48 chars, free_worktree_name's -2 kept). The message waits in the outbox meanwhile (about 5 s in testing); after 12 s or on failure it falls back to git::name_from. Apostrophes no longer split words. The composer asks after appending mention contexts. WIT move-to-new-worktree now returns the worktrees folder (signature unchanged). Merged to main in 02de6c6 (branch commit a046fcb).",
       "thread": "Implement two tasks"
     }
   ],

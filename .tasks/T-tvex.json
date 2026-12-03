@@ -3,7 +3,7 @@
     {
       "at": 1795488473,
       "by": "Paulius Imbrasas",
-      "text": "rustfmt half done on worktree-code-cleanup-and-review: root `rustfmt.toml` (max_width 100, use_small_heuristics = \"Max\", picked by the user as closest to how the code was written), whole repo formatted in its own commit 06a6718 and listed in `.git-blame-ignore-revs`. The rust-lint skill and AGENTS.md now say the repo is rustfmt-clean. The clippy `[workspace.lints]` policy is still open: a full review-tier run finds 655 warnings, mostly let_underscore_must_use, unwrap_used, casts and string_slice.",
+      "text": "rustfmt half done on worktree-code-cleanup-and-review: root `rustfmt.toml` (max_width 100, use_small_heuristics = \"Max\", picked by the user as closest to how the code was written), whole repo formatted in its own commit 10e9eb9 and listed in `.git-blame-ignore-revs`. The rust-lint skill and AGENTS.md now say the repo is rustfmt-clean. The clippy `[workspace.lints]` policy is still open: a full review-tier run finds 655 warnings, mostly let_underscore_must_use, unwrap_used, casts and string_slice.",
       "thread": "Code Cleanup and Review"
     },
     {

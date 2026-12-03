@@ -3,7 +3,7 @@
     {
       "at": 1795317844,
       "by": "thread:df91c9ed-19bd-488e-81bc-30a05c24dff2",
-      "text": "inputs::focus now also records the view that drew the input as focused (screen::focus_widget), so hal views' *, focused-view, FocusChanged and the layout's accent follow a plugin's focus_input. When several views draw the same input, focus stays on the focused view if it's one of them. It's a no-op when focus is already there (screen::focus returns early), so it can't loop. The Focused-event path uses the same function. Test: a_focused_widget_moves_focus_to_the_view_that_drew_it; reproduced and fixed on a test instance. Worker thread 76ea5e0c, branch focus-input-record (e21390d), merged into main as f17b097. Live after the next install."
+      "text": "inputs::focus now also records the view that drew the input as focused (screen::focus_widget), so hal views' *, focused-view, FocusChanged and the layout's accent follow a plugin's focus_input. When several views draw the same input, focus stays on the focused view if it's one of them. It's a no-op when focus is already there (screen::focus returns early), so it can't loop. The Focused-event path uses the same function. Test: a_focused_widget_moves_focus_to_the_view_that_drew_it; reproduced and fixed on a test instance. Worker thread 76ea5e0c, branch focus-input-record (454ac78), merged into main as bdb417f. Live after the next install."
     }
   ],
   "created": 1795316476,

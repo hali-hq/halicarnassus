@@ -12,7 +12,7 @@
     {
       "at": 1795666146,
       "by": "Paulius Imbrasas",
-      "text": "Merged to main (59e1ffdf, branch follow-ups-for-github-pr-plugin) and published via `hal build hal.github-pr`. Added PR-to-thread linking (checked-out head branch + incremental transcript URL and `gh pr checkout` scanning), conversation drawer section (`hal.conversation/drawer`) with header summary pill (`#N · checks · conflicts`) and clickable PR cards, linked-thread pill / Review button in the PR list rows, and \"Review in thread\" worktree thread creation (`gh pr checkout N`). Added `plugins/github-pr/src/{drawer.rs,threads.rs}` and updated `{gh.rs,lib.rs,list.rs,view.rs}`.",
+      "text": "Merged to main (6ae29197, branch follow-ups-for-github-pr-plugin) and published via `hal build hal.github-pr`. Added PR-to-thread linking (checked-out head branch + incremental transcript URL and `gh pr checkout` scanning), conversation drawer section (`hal.conversation/drawer`) with header summary pill (`#N · checks · conflicts`) and clickable PR cards, linked-thread pill / Review button in the PR list rows, and \"Review in thread\" worktree thread creation (`gh pr checkout N`). Added `plugins/github-pr/src/{drawer.rs,threads.rs}` and updated `{gh.rs,lib.rs,list.rs,view.rs}`.",
       "thread": "Follow-ups for GitHub PR plugin"
     }
   ],

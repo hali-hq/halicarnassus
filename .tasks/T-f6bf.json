@@ -3,7 +3,7 @@
     {
       "at": 1795354867,
       "by": "Paulius Imbrasas",
-      "text": "Merged as f610c2e (not installed yet). Thread mentions show '@<title>' instead of @thread:<slug>: in the composer via a new additive host.set-input-chips (input-chip with a label; set-input-spans unchanged and now sets unlabelled chips), drawn through a text/display map so layout, clicks, cursor, selection and IME use the label's width; copy keeps the @thread:<slug> text. Sent messages use the title as link text. Also fixed: a chip starting a wrapped line drew its outline offset. Worker thread 75a79962, branch chip-labels (bc940a6, b85d8f5); merge conflict with T-4ikz's TextMetrics resolved in favour of main's struct.",
+      "text": "Merged as 659f3c6 (not installed yet). Thread mentions show '@<title>' instead of @thread:<slug>: in the composer via a new additive host.set-input-chips (input-chip with a label; set-input-spans unchanged and now sets unlabelled chips), drawn through a text/display map so layout, clicks, cursor, selection and IME use the label's width; copy keeps the @thread:<slug> text. Sent messages use the title as link text. Also fixed: a chip starting a wrapped line drew its outline offset. Worker thread 75a79962, branch chip-labels (5204338, f94c753); merge conflict with T-4ikz's TextMetrics resolved in favour of main's struct.",
       "thread": "Visualising Hal task tool calls"
     }
   ],

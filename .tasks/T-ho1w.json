@@ -3,7 +3,7 @@
     {
       "at": 1795443406,
       "by": "Paulius Imbrasas",
-      "text": "Fixed on branch worktree-quick-wins (d4b8a18): the peak and the footprint come from one proc_pid_rusage call, but the kernel updates its lifetime maximum lazily, so the live footprint could read above it. The sample now reports footprint_peak = max(lifetime max, footprint) (src/usage.rs), which is also right for the UI.",
+      "text": "Fixed on branch worktree-quick-wins (30ad07f): the peak and the footprint come from one proc_pid_rusage call, but the kernel updates its lifetime maximum lazily, so the live footprint could read above it. The sample now reports footprint_peak = max(lifetime max, footprint) (src/usage.rs), which is also right for the UI.",
       "thread": "Next issues to pick up"
     }
   ],

@@ -3,7 +3,7 @@
     {
       "at": 1795444875,
       "by": "Paulius Imbrasas",
-      "text": "Done on branch worktree-browser-improvements (39d03b5): a page that had the keyboard when something covered it (⌘K, Settings, a toast) takes it back once it's uncovered, if GPUI's focus came back to its view; not if focus moved on or a press landed elsewhere. src/ui/webview.rs (end_frame, regain_keyboard).",
+      "text": "Done on branch worktree-browser-improvements (b630d21): a page that had the keyboard when something covered it (⌘K, Settings, a toast) takes it back once it's uncovered, if GPUI's focus came back to its view; not if focus moved on or a press landed elsewhere. src/ui/webview.rs (end_frame, regain_keyboard).",
       "thread": "Next issues to pick up"
     }
   ],

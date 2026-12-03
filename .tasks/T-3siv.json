@@ -3,7 +3,7 @@
     {
       "at": 1795320221,
       "by": "Paulius Imbrasas",
-      "text": "When the app starts waiting on a thread it tells hal (new 'resume' handshake; old binaries unaffected). If the connection drops, hal reconnects for up to 2 minutes and waits again for the rest of the limit, keeping the original reply's first line; if the app doesn't come back it exits 2 saying the thread may still be working. Covers thread wait and --wait on new/send. Tested across restarts on a test instance. src/bin/hal/main.rs, src/plugins/cli.rs, cli_thread.rs. Worker thread 1af248ea, branch hal-cli-fixes (362cc72), merged as ace2a7b. Live after the next install.",
+      "text": "When the app starts waiting on a thread it tells hal (new 'resume' handshake; old binaries unaffected). If the connection drops, hal reconnects for up to 2 minutes and waits again for the rest of the limit, keeping the original reply's first line; if the app doesn't come back it exits 2 saying the thread may still be working. Covers thread wait and --wait on new/send. Tested across restarts on a test instance. src/bin/hal/main.rs, src/plugins/cli.rs, cli_thread.rs. Worker thread 1af248ea, branch hal-cli-fixes (45bf3d4), merged as e55fe97. Live after the next install.",
       "thread": "Visualising Hal task tool calls"
     }
   ],

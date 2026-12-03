@@ -3,7 +3,7 @@
     {
       "at": 1795495028,
       "by": "Paulius Imbrasas",
-      "text": "Fixed on worktree-fix-plugin-bugs, merged 2f274f6: Git history refresh reads through the selection (up to 12000 commits, then pages until it's found), treats a truncated output as a failure, caches row keys, keeps git's stderr out of DETAIL, carries whole paths in open-file and saves its splits; Changes runs git with core.quotePath=false.",
+      "text": "Fixed on worktree-fix-plugin-bugs, merged 0c73659: Git history refresh reads through the selection (up to 12000 commits, then pages until it's found), treats a truncated output as a failure, caches row keys, keeps git's stderr out of DETAIL, carries whole paths in open-file and saves its splits; Changes runs git with core.quotePath=false.",
       "thread": "Code Cleanup and Review"
     }
   ],

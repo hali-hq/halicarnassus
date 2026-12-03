@@ -6,7 +6,7 @@
     {
       "at": 1795666142,
       "by": "Paulius Imbrasas",
-      "text": "Merged to main (59e1ffdf, branch follow-ups-for-github-pr-plugin) and published via `hal build hal.github-pr`. Added PR review bar (Approve / Request changes / Comment with body, hidden when viewer is the PR author), Timeline comment box on every PR, Merge confirmation card with repo-allowed methods and snapshotted `--match-head-commit`, and Resolve conflicts action (sends to linked thread or starts a worktree thread). Changed `plugins/github-pr/src/{gh.rs,lib.rs,view.rs,threads.rs}`.",
+      "text": "Merged to main (6ae29197, branch follow-ups-for-github-pr-plugin) and published via `hal build hal.github-pr`. Added PR review bar (Approve / Request changes / Comment with body, hidden when viewer is the PR author), Timeline comment box on every PR, Merge confirmation card with repo-allowed methods and snapshotted `--match-head-commit`, and Resolve conflicts action (sends to linked thread or starts a worktree thread). Changed `plugins/github-pr/src/{gh.rs,lib.rs,view.rs,threads.rs}`.",
       "thread": "Follow-ups for GitHub PR plugin"
     }
   ],

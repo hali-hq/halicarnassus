@@ -3,7 +3,7 @@
     {
       "at": 1795374408,
       "by": "Paulius Imbrasas",
-      "text": "Fixed in 183a563 (plugins/layouts/src/tiling.rs). Reproduced on a test instance: the failing path was running Pane: Split right (or any new-pane command) from ⌘K while a composer had the keyboard. Closing the palette handed the keyboard back to the old composer, so the layout focused the old pane. The new pane's picker field then took the keyboard, but focus landed on the layout's own view, which focus_view ignores. Splitting with ⌘D, the header button or ⌘P worked already. Now the layout handles input-focus for its picker fields and focuses that pane (focus_picker; a ghost being placed stays). Test: a_picker_taking_the_keyboard_makes_its_pane_the_target. The old composer still keeps its accent outline in this case: filed as T-j933.",
+      "text": "Fixed in 14c5bf8 (plugins/layouts/src/tiling.rs). Reproduced on a test instance: the failing path was running Pane: Split right (or any new-pane command) from ⌘K while a composer had the keyboard. Closing the palette handed the keyboard back to the old composer, so the layout focused the old pane. The new pane's picker field then took the keyboard, but focus landed on the layout's own view, which focus_view ignores. Splitting with ⌘D, the header button or ⌘P worked already. Now the layout handles input-focus for its picker fields and focuses that pane (focus_picker; a ghost being placed stays). Test: a_picker_taking_the_keyboard_makes_its_pane_the_target. The old composer still keeps its accent outline in this case: filed as T-j933.",
       "thread": "T-32sf: New pane doesn't take focus, so a sidebar click doesn't open the thread in it"
     }
   ],

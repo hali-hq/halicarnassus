@@ -3,7 +3,7 @@
     {
       "at": 1795358918,
       "by": "Paulius Imbrasas",
-      "text": "Fixed in src/plugins/view.rs (e06daf4, merged with list-scroll): sync_list now re-measures rows whose key changed in place (ListState::remeasure_items, which keeps the scroll anchor) and splices only inserted/removed rows; a plugin rebuild calls remeasure() instead of splicing every row. Unit test for the diff (list_changes). Live after the next install.",
+      "text": "Fixed in src/plugins/view.rs (e6f7e27, merged with list-scroll): sync_list now re-measures rows whose key changed in place (ListState::remeasure_items, which keeps the scroll anchor) and splices only inserted/removed rows; a plugin rebuild calls remeasure() instead of splicing every row. Unit test for the diff (list_changes). Live after the next install.",
       "thread": "Visualising Hal task tool calls"
     }
   ],

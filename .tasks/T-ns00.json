@@ -18,7 +18,7 @@
     {
       "at": 1795723147,
       "by": "Paulius Imbrasas",
-      "text": "Implemented in 8a4d16f and merged into main. Welcome and Settings share prerequisite descriptions and gate activation. One editable setup thread collects wanted plugins, supports a local-only provider, and waits for a project. Verified the release build with missing, signed-out, ready and offline GitHub fixtures.",
+      "text": "Implemented in 8cb8bb5 and merged into main. Welcome and Settings share prerequisite descriptions and gate activation. One editable setup thread collects wanted plugins, supports a local-only provider, and waits for a project. Verified the release build with missing, signed-out, ready and offline GitHub fixtures.",
       "thread": "Plugin Onboarding Design"
     }
   ],

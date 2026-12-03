@@ -2,4 +2,4 @@
 # `git config blame.ignoreRevsFile .git-blame-ignore-revs` once.
 
 # rustfmt everything: max_width 100, use_small_heuristics = "Max"
-06a67184fdfb3fc43d8ee4efe5a91f4a52578050
+10e9eb9e18fba2575a1f0855b6624f17d238b8a3

@@ -3,7 +3,7 @@
     {
       "at": 1795392468,
       "by": "Paulius Imbrasas",
-      "text": "Landed on main (merge of open-task-t-7wk6-workspace-pane, commit 6730e89). hal open <ref> --workspace <n|name|new> | --pane <pane-id> [--beside|--replace|--tab] [--focus] places things without switching workspace or taking the focus (unless --focus) and prints where they landed. hal views now ends with every workspace's panes and tabs. hal thread new --workspace/--pane shows the new thread there in a tab, checking the target before starting it. Host reaches the tiling layout via its call export (open-at, workspaces; registry::call_layout), no WIT change. Plugin: Tiling::put, Workspaces::open_at/locate/describe.",
+      "text": "Landed on main (merge of open-task-t-7wk6-workspace-pane, commit 8b13981). hal open <ref> --workspace <n|name|new> | --pane <pane-id> [--beside|--replace|--tab] [--focus] places things without switching workspace or taking the focus (unless --focus) and prints where they landed. hal views now ends with every workspace's panes and tabs. hal thread new --workspace/--pane shows the new thread there in a tab, checking the target before starting it. Host reaches the tiling layout via its call export (open-at, workspaces; registry::call_layout), no WIT change. Plugin: Tiling::put, Workspaces::open_at/locate/describe.",
       "thread": "Open task T-7wk6 workspace pane targeting"
     }
   ],

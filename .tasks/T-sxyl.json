@@ -3,13 +3,13 @@
     {
       "at": 1795537546,
       "by": "Paulius Imbrasas",
-      "text": "Implemented on branch worktree-host-http (6c1e86e contract, f7a90a7 host, cb0089b review fixes, b77bd57 history); not merged. Tested on a test instance against Ollama qwen3.5:4b (streaming, 404, refused, not local, timeout, cancel). Waiting for the coordinator's independent review and merge.",
+      "text": "Implemented on branch worktree-host-http (f5cccfa contract, b9dbce7 host, 68af47b review fixes, af2edf7 history); not merged. Tested on a test instance against Ollama qwen3.5:4b (streaming, 404, refused, not local, timeout, cancel). Waiting for the coordinator's independent review and merge.",
       "thread": "T-sxyl: host HTTP(S) for plugins"
     },
     {
       "at": 1795538728,
       "by": "Paulius Imbrasas",
-      "text": "Merged in caf5c81 (branch worktree-host-http, three independent review rounds, the last clean). Plugins with the new \"local-network\" capability (built-ins have it) make streamed HTTP(S) requests via http-request/state/read/cancel/forget and hal_sdk::http (builder, Response, Lines, Sse, status_error). Only this Mac and the local network: names are judged before any lookup (localhost, *.local, *.lan, *.home.arpa, *.internal, single labels; everything else refused), and the addresses are checked. ureq + rustls + platform verifier in src/http.rs; 8 live workers per plugin, 4 MB ring, 32 finished kept.",
+      "text": "Merged in 904405d (branch worktree-host-http, three independent review rounds, the last clean). Plugins with the new \"local-network\" capability (built-ins have it) make streamed HTTP(S) requests via http-request/state/read/cancel/forget and hal_sdk::http (builder, Response, Lines, Sse, status_error). Only this Mac and the local network: names are judged before any lookup (localhost, *.local, *.lan, *.home.arpa, *.internal, single labels; everything else refused), and the addresses are checked. ureq + rustls + platform verifier in src/http.rs; 8 live workers per plugin, 4 MB ring, 32 finished kept.",
       "thread": "Mini agent"
     }
   ],

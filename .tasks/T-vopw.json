@@ -3,7 +3,7 @@
     {
       "at": 1795443412,
       "by": "Paulius Imbrasas",
-      "text": "Fixed on branch worktree-quick-wins (4e674a3, 513fc38): the terminal tracks the views showing the tabbed panel (panel_views) and starts a shell the first time it sees a new one with no tabs, no permission ask pending and no error, from views-changed or render; views on screen across a hot reload count as seen. The original bug didn't reproduce, so this makes it robust rather than fixing a seen failure. The preset's awaiting_terminal workaround is gone (plugins/layouts/src/tiling.rs, presets.rs, open.rs, persist.rs). plugins/terminal/src/lib.rs.",
+      "text": "Fixed on branch worktree-quick-wins (37bc6fd, 4b44a05): the terminal tracks the views showing the tabbed panel (panel_views) and starts a shell the first time it sees a new one with no tabs, no permission ask pending and no error, from views-changed or render; views on screen across a hot reload count as seen. The original bug didn't reproduce, so this makes it robust rather than fixing a seen failure. The preset's awaiting_terminal workaround is gone (plugins/layouts/src/tiling.rs, presets.rs, open.rs, persist.rs). plugins/terminal/src/lib.rs.",
       "thread": "Next issues to pick up"
     }
   ],

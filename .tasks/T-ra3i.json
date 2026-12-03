@@ -3,7 +3,7 @@
     {
       "at": 1795633281,
       "by": "Paulius Imbrasas",
-      "text": "Fixed more broadly than filed: anything a thread opens (`hal open`, a pane a plugin opens during the thread's `hal call`, such as git history, and `hal new`'s panel) now lands in the workspace showing that thread, beside it, without switching workspace or moving the focus (unless --focus). Layout: `open-at --near` (`Workspaces::open_near`, `Tiling::spot_near`); host: `registry::open_near`. Merge 04a18b31.",
+      "text": "Fixed more broadly than filed: anything a thread opens (`hal open`, a pane a plugin opens during the thread's `hal call`, such as git history, and `hal new`'s panel) now lands in the workspace showing that thread, beside it, without switching workspace or moving the focus (unless --focus). Layout: `open-at --near` (`Workspaces::open_near`, `Tiling::spot_near`); host: `registry::open_near`. Merge 871f9499.",
       "thread": "Pane opens jump to wrong workspace"
     }
   ],

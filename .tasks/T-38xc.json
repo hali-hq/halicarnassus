@@ -15,25 +15,25 @@
     {
       "at": 1795402686,
       "by": "Paulius Imbrasas",
-      "text": "Phase 1 (T-nw97) merged to main in 94732e6. Next: T-8pmq, provider plugins in the contract.",
+      "text": "Phase 1 (T-nw97) merged to main in 503482e. Next: T-8pmq, provider plugins in the contract.",
       "thread": "Implement task T-38xc"
     },
     {
       "at": 1795404064,
       "by": "Paulius Imbrasas",
-      "text": "Phase 2 (T-8pmq) merged to main in 012f3f6. Next: T-hybh, Claude Code as the hal.claude plugin.",
+      "text": "Phase 2 (T-8pmq) merged to main in 5e12e42. Next: T-hybh, Claude Code as the hal.claude plugin.",
       "thread": "Implement task T-38xc"
     },
     {
       "at": 1795404899,
       "by": "Paulius Imbrasas",
-      "text": "Phase 3 (T-hybh) merged to main in 412c42f. Next: T-3nn9, Codex.",
+      "text": "Phase 3 (T-hybh) merged to main in 90130e9. Next: T-3nn9, Codex.",
       "thread": "Implement task T-38xc"
     },
     {
       "at": 1795405703,
       "by": "Paulius Imbrasas",
-      "text": "Phase 4 (T-3nn9) merged to main in f8b55fd. Next: T-r8qn, the ACP plugin for Antigravity and Gemini CLI.",
+      "text": "Phase 4 (T-3nn9) merged to main in df8d2ff. Next: T-r8qn, the ACP plugin for Antigravity and Gemini CLI.",
       "thread": "Implement task T-38xc"
     },
     {
@@ -45,7 +45,7 @@
     {
       "at": 1795526212,
       "by": "Paulius Imbrasas",
-      "text": "Closed in a task-list cleanup: phases 1-4 are on main (agent sessions, provider plugins in the WIT contract, hal.claude, hal.codex; phase 4 merged in f8b55fd). The one phase left, the ACP plugin for Antigravity and Gemini CLI, is its own issue, T-r8qn.",
+      "text": "Closed in a task-list cleanup: phases 1-4 are on main (agent sessions, provider plugins in the WIT contract, hal.claude, hal.codex; phase 4 merged in df8d2ff). The one phase left, the ACP plugin for Antigravity and Gemini CLI, is its own issue, T-r8qn.",
       "thread": "Task List Cleanup Review"
     }
   ],

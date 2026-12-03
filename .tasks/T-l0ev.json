@@ -3,7 +3,7 @@
     {
       "at": 1795357803,
       "by": "Paulius Imbrasas",
-      "text": "While choosing (⌘P, Pane: Move, ⌘K ⌘Enter, sidebar ⌘-click) the panes are drawn as Enter would leave them: Tiling::chosen derives the tree from the untouched root plus the spot on each render, and Enter commits that same tree. The new pane shows as the ghost's glass; a moved pane keeps its id and view under the glass. The real tree never changes until Enter, so Escape restores it exactly and round trips don't drift. Dragging a divider while choosing gives up on the ghost. Tests: preview == Enter, Escape after random walks, no drift on round trips. plugins/layouts/src/tiling.rs, 9a9adca.",
+      "text": "While choosing (⌘P, Pane: Move, ⌘K ⌘Enter, sidebar ⌘-click) the panes are drawn as Enter would leave them: Tiling::chosen derives the tree from the untouched root plus the spot on each render, and Enter commits that same tree. The new pane shows as the ghost's glass; a moved pane keeps its id and view under the glass. The real tree never changes until Enter, so Escape restores it exactly and round trips don't drift. Dragging a divider while choosing gives up on the ghost. Tests: preview == Enter, Escape after random walks, no drift on round trips. plugins/layouts/src/tiling.rs, 2766249.",
       "thread": "T-l0ev: ghost previews the final layout"
     }
   ],

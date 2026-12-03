@@ -3,7 +3,7 @@
     {
       "at": 1795372456,
       "by": "Paulius Imbrasas",
-      "text": "Merged in 1fcc3b7 (branch layout-presets). Four presets in ⌘K and the pane menu's new Layout section, as rebindable commands with no default keys: Layout: One conversation / Two conversations side by side / Conversation with a terminal below / Conversation with Files beside. They reuse panes that already show the right thing and keep the sidebar as it is. plugins/layouts/src/tiling.rs (arrange, apply_preset).",
+      "text": "Merged in e12bf3b (branch layout-presets). Four presets in ⌘K and the pane menu's new Layout section, as rebindable commands with no default keys: Layout: One conversation / Two conversations side by side / Conversation with a terminal below / Conversation with Files beside. They reuse panes that already show the right thing and keep the sidebar as it is. plugins/layouts/src/tiling.rs (arrange, apply_preset).",
       "thread": "Next-task triage"
     }
   ],

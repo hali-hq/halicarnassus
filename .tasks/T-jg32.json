@@ -15,7 +15,7 @@
     {
       "at": 1795388621,
       "by": "Paulius Imbrasas",
-      "text": "Done on main (merge cb59de9, branch thread-drawer). The host follows background work from Claude Code's stream (src/background.rs; protocol.rs parses task_started / task_updated / task_notification / task_progress / background_tasks_changed), saves it with the thread, and marks it stopped when the session ends. Plugins read it with thread-tasks and stop it with stop-task (Claude Code's stop_task). The new hal.background plugin shows it as the first section of the thread drawer (T-g19t): status, run time, exit code, go to the tool call, open the output, stop; keys up/down, enter, o, x. The header shows \"N running\"; the sidebar marks idle threads with work still running; hal thread show lists it.",
+      "text": "Done on main (merge ec2cdf9, branch thread-drawer). The host follows background work from Claude Code's stream (src/background.rs; protocol.rs parses task_started / task_updated / task_notification / task_progress / background_tasks_changed), saves it with the thread, and marks it stopped when the session ends. Plugins read it with thread-tasks and stop it with stop-task (Claude Code's stop_task). The new hal.background plugin shows it as the first section of the thread drawer (T-g19t): status, run time, exit code, go to the tool call, open the output, stop; keys up/down, enter, o, x. The header shows \"N running\"; the sidebar marks idle threads with work still running; hal thread show lists it.",
       "thread": "Thread Panes Unified View"
     }
   ],

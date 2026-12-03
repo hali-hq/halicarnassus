@@ -3,7 +3,7 @@
     {
       "at": 1795572011,
       "by": "Paulius Imbrasas",
-      "text": "Fixed in the composer (plugins/composer/src/lib.rs): `thread-created` only queues focus for the thread that's active when it arrives, i.e. one the user made. Threads from `hal thread new` (with --pane, or a plugin's start-thread) no longer take the keyboard when they draw; --focus still goes there through the layout. Merged in 4250281.",
+      "text": "Fixed in the composer (plugins/composer/src/lib.rs): `thread-created` only queues focus for the thread that's active when it arrives, i.e. one the user made. Threads from `hal thread new` (with --pane, or a plugin's start-thread) no longer take the keyboard when they draw; --focus still goes there through the layout. Merged in 4495a7f.",
       "thread": "Focus-stealing fix for hal --pane"
     }
   ],

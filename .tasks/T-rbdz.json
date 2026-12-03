@@ -29,7 +29,7 @@
     {
       "at": 1796172807,
       "by": "Paulius Imbrasas",
-      "text": "All five stages are on main: T-ngqq (b1e0d416), T-4pwj (cfdf1f2f), T-5owc (30b65b70), T-1fxf (f7ff10e1), T-m88d (32768c19). Tested on the iOS Simulator only (no device yet): QR scanning, Local Network permission, real haptics and pinch+pan together still need a device. Follow-ups: T-b5pd (design pass), T-d253 (faster smoke test), T-jjx6 (read-back flake), T-pulb (APNs, backlog), T-bavn and T-s3qb (logic shared with Android into the core).",
+      "text": "All five stages are on main: T-ngqq (b511813d), T-4pwj (56b9d9b6), T-5owc (118f7e35), T-1fxf (9fe8309c), T-m88d (83efdb66). Tested on the iOS Simulator only (no device yet): QR scanning, Local Network permission, real haptics and pinch+pan together still need a device. Follow-ups: T-b5pd (design pass), T-d253 (faster smoke test), T-jjx6 (read-back flake), T-pulb (APNs, backlog), T-bavn and T-s3qb (logic shared with Android into the core).",
       "thread": "Building iOS Apps Without iPhone"
     }
   ],

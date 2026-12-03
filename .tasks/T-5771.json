@@ -3,7 +3,7 @@
     {
       "at": 1795567219,
       "by": "Paulius Imbrasas",
-      "text": "Middle-click (press and release on the same tab, as browsers) closes a pane's tab, a workspace's tab and a terminal panel tab; left and right clicks are unchanged. New `middle-click` event kind in the WIT (El::on_middle_click), drawn with GPUI's aux-click in src/plugins/view.rs; `hal mouse click --middle` to test it. Merged as 56457fd.",
+      "text": "Middle-click (press and release on the same tab, as browsers) closes a pane's tab, a workspace's tab and a terminal panel tab; left and right clicks are unchanged. New `middle-click` event kind in the WIT (El::on_middle_click), drawn with GPUI's aux-click in src/plugins/view.rs; `hal mouse click --middle` to test it. Merged as 7eb5f51.",
       "thread": "T-hhzl: Composer reads views() and every shown thread on each render"
     }
   ],

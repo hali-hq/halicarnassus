@@ -6,7 +6,7 @@
     {
       "at": 1796259139,
       "by": "Paulius Imbrasas",
-      "text": "Parked behind T-qwnq after Astra's v2 adversarial review (`705bcd0a`). With T-llm6 (host read-only git → `gix`, `2019e448`) and Item #1 (`hal.changes` -39.6%, `hal.files` -23.4%, `8f6dd9a8`) already shipped, `hal.changes` no longer benefits from a shared worktree service, and building custom nonce/provenance/timeout/admission-guard plumbing over untyped `call_plugin` just for Composer+Files worktree listing is better served once WASI 0.3 typed async plugin interfaces (`T-qwnq`) are evaluated.",
+      "text": "Parked behind T-qwnq after Astra's v2 adversarial review (`705bcd0a`). With T-llm6 (host read-only git → `gix`, `c64a148c`) and Item #1 (`hal.changes` -39.6%, `hal.files` -23.4%, `3dd96a53`) already shipped, `hal.changes` no longer benefits from a shared worktree service, and building custom nonce/provenance/timeout/admission-guard plumbing over untyped `call_plugin` just for Composer+Files worktree listing is better served once WASI 0.3 typed async plugin interfaces (`T-qwnq`) are evaluated.",
       "thread": "Migrate read-only git to gix"
     }
   ],

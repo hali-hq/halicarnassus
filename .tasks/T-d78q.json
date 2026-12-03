@@ -3,7 +3,7 @@
     {
       "at": 1795499168,
       "by": "Paulius Imbrasas",
-      "text": "Fixed on worktree-fix-terminal-hal-keys, merged d9bc842: processes::spawn refuses while driven (except agent providers), so hal-driven clicks can't start programs; a new additive host function refuse-hal-input(doing) lets a plugin refuse hal-driven changes, and the terminal's shell field uses it (a refused change is put back, not saved). No other built-in has a setting that becomes a command line; Claude's config dir was already built-in-only under hal. Side effect: hal-driven clicks that start processes in git-history, changes or files fail while driven (HAL_GRANT_ALL test instances unaffected).",
+      "text": "Fixed on worktree-fix-terminal-hal-keys, merged 64fa08b: processes::spawn refuses while driven (except agent providers), so hal-driven clicks can't start programs; a new additive host function refuse-hal-input(doing) lets a plugin refuse hal-driven changes, and the terminal's shell field uses it (a refused change is put back, not saved). No other built-in has a setting that becomes a command line; Claude's config dir was already built-in-only under hal. Side effect: hal-driven clicks that start processes in git-history, changes or files fail while driven (HAL_GRANT_ALL test instances unaffected).",
       "thread": "Code Cleanup and Review"
     }
   ],

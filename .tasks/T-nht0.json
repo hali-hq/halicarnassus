@@ -21,7 +21,7 @@
     {
       "at": 1795487893,
       "by": "Paulius Imbrasas",
-      "text": "Restart in place no longer flashes the window. Before the exec, the app renders its window and hal-curtain (src/bin/hal-curtain.rs; Contents/Helpers in the bundle) shows that picture at the same frame; the new build opens its window under it and, once it has drawn a real frame, closes the helper's stdin so the picture fades out (src/handoff/curtain.rs, wired in src/handoff.rs, src/main.rs, src/plugins/root.rs). Falls back to the Restarting… screen with no helper or a full-screen/hidden window. The exec stays, so processes and permissions are untouched; the ⌘-Tab bounce (needs a fresh process) remains separate. Merged to main in 8f8e045.",
+      "text": "Restart in place no longer flashes the window. Before the exec, the app renders its window and hal-curtain (src/bin/hal-curtain.rs; Contents/Helpers in the bundle) shows that picture at the same frame; the new build opens its window under it and, once it has drawn a real frame, closes the helper's stdin so the picture fades out (src/handoff/curtain.rs, wired in src/handoff.rs, src/main.rs, src/plugins/root.rs). Falls back to the Restarting… screen with no helper or a full-screen/hidden window. The exec stays, so processes and permissions are untouched; the ⌘-Tab bounce (needs a fresh process) remains separate. Merged to main in 9314ec4.",
       "thread": "Handover instead of restart"
     }
   ],

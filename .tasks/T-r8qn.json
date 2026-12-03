@@ -12,7 +12,7 @@
     {
       "at": 1795648793,
       "by": "Paulius Imbrasas",
-      "text": "Antigravity only (Gemini CLI dropped: deprecated). New built-in plugins/antigravity (hal.antigravity), an ACP client for `agy acp`, merged to main in f4d535fe. Off until turned on in Settings › Providers › Antigravity. Notes in docs/design/agent-providers.md, phase 5.",
+      "text": "Antigravity only (Gemini CLI dropped: deprecated). New built-in plugins/antigravity (hal.antigravity), an ACP client for `agy acp`, merged to main in 8feaf5e2. Off until turned on in Settings › Providers › Antigravity. Notes in docs/design/agent-providers.md, phase 5.",
       "thread": "Adding Antigravity CLI Provider"
     }
   ],

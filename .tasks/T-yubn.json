@@ -3,7 +3,7 @@
     {
       "at": 1795576664,
       "by": "Paulius Imbrasas",
-      "text": "Project plugins now build from a tree of the instance's own (`<data>/project-plugin-tree/<hash>/.halicarnassus/{plugins → project's, sdk → <data>/sdk}`), so `../../sdk` resolves to that instance's SDK whatever the shared link says. Only the app's own data dir (no HAL_DATA_DIR) still makes `<project>/.halicarnassus/sdk`, for editors. src/plugins/manager.rs (`project_build_tree`, `link_project_sdk`, `build_all`), commit c7018b9 on worktree-effect-render-test-and-sdk-link. Tested on a HAL_DATA_DIR instance: Tasks built against /tmp/hal-yubn/sdk, the main checkout's link stayed on the app's SDK, the worktree got no link.",
+      "text": "Project plugins now build from a tree of the instance's own (`<data>/project-plugin-tree/<hash>/.halicarnassus/{plugins → project's, sdk → <data>/sdk}`), so `../../sdk` resolves to that instance's SDK whatever the shared link says. Only the app's own data dir (no HAL_DATA_DIR) still makes `<project>/.halicarnassus/sdk`, for editors. src/plugins/manager.rs (`project_build_tree`, `link_project_sdk`, `build_all`), commit 794dcba on worktree-effect-render-test-and-sdk-link. Tested on a HAL_DATA_DIR instance: Tasks built against /tmp/hal-yubn/sdk, the main checkout's link stayed on the app's SDK, the worktree got no link.",
       "thread": "Effect-from-render test + T-yubn: SDK link"
     }
   ],

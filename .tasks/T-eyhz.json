@@ -3,7 +3,7 @@
     {
       "at": 1795496291,
       "by": "Paulius Imbrasas",
-      "text": "Done on worktree-sdk-docs-timer-token, merged 1779546: all 258 remaining public items in el, agent and import documented; the allow(missing_docs) exceptions are gone, so #![warn(missing_docs)] covers the whole SDK and `cargo doc -p hal-sdk --no-deps` is warning-free (a broken intra-doc link fixed; 19 rustdoc html-tag warnings from WIT doc text allowed on the generated bindings module).",
+      "text": "Done on worktree-sdk-docs-timer-token, merged d3850e5: all 258 remaining public items in el, agent and import documented; the allow(missing_docs) exceptions are gone, so #![warn(missing_docs)] covers the whole SDK and `cargo doc -p hal-sdk --no-deps` is warning-free (a broken intra-doc link fixed; 19 rustdoc html-tag warnings from WIT doc text allowed on the generated bindings module).",
       "thread": "Code Cleanup and Review"
     }
   ],

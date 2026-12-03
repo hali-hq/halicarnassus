@@ -3,7 +3,7 @@
     {
       "at": 1795708907,
       "by": "Paulius Imbrasas",
-      "text": "Checked main at f30fe106. Thread naming still invokes Haiku directly and worktree dispatch can wait up to 12s. T-88ry (summaries) and T-qz5l (semantic search) are future consumers of utility model selection. T-jxfc concerns continuity of the interactive mini-agent conversation. T-gnvh owns the shared drawer and provider-supplied child details; coordinate unknown vs zero cost with T-xrxj, whose turn coverage feeds T-3r71 analytics. T-d5jb and T-6zde cover provider-specific permission behavior worth preserving as provider setup moves. These are cross-references, not blockers.",
+      "text": "Checked main at e22e9ca6. Thread naming still invokes Haiku directly and worktree dispatch can wait up to 12s. T-88ry (summaries) and T-qz5l (semantic search) are future consumers of utility model selection. T-jxfc concerns continuity of the interactive mini-agent conversation. T-gnvh owns the shared drawer and provider-supplied child details; coordinate unknown vs zero cost with T-xrxj, whose turn coverage feeds T-3r71 analytics. T-d5jb and T-6zde cover provider-specific permission behavior worth preserving as provider setup moves. These are cross-references, not blockers.",
       "thread": "Audit Claude Code hardcoding in host"
     },
     {
@@ -21,7 +21,7 @@
     {
       "at": 1795711213,
       "by": "Paulius Imbrasas",
-      "text": "Merged in f5651d47. Hal owns conversations and new .hal/worktrees checkouts. Claude is a peer provider and owns its discovery, preferences and catalog. The mini-agent and background naming share the thread provider's advertised fast model or an explicit selection. Codex samples a completed turn. Verified legacy preferences and composer worktree dispatch with Claude enabled and disabled. T-tan9 tracks switching providers during a conversation.",
+      "text": "Merged in c0aeaba6. Hal owns conversations and new .hal/worktrees checkouts. Claude is a peer provider and owns its discovery, preferences and catalog. The mini-agent and background naming share the thread provider's advertised fast model or an explicit selection. Codex samples a completed turn. Verified legacy preferences and composer worktree dispatch with Claude enabled and disabled. T-tan9 tracks switching providers during a conversation.",
       "thread": "Audit Claude Code hardcoding in host"
     }
   ],

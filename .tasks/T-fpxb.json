@@ -3,7 +3,7 @@
     {
       "at": 1795472470,
       "by": "Paulius Imbrasas",
-      "text": "Done on main (merge b83266f): a new hal.preview plugin shows a file full size over the whole window. Clicking an attached image, an image a Read call looked at, or a composer attachment chip opens it; arrows step through a message's images, Space/Esc close, O/F/C open, reveal, copy path. Video, audio, PDF, SVG and HEIC show in a WebKit page inside the preview. Other plugins call hal.preview show/show-at; Claude uses hal call preview show <path>. Host: additive open-fullscreen WIT function, pages a modal's own panel shows stay visible (webview Cover::AllBut), new web views start at 800x600 so local PDFs/videos fit. Not done: zoom to 100%/pan, copying the image.",
+      "text": "Done on main (merge 620bdf8): a new hal.preview plugin shows a file full size over the whole window. Clicking an attached image, an image a Read call looked at, or a composer attachment chip opens it; arrows step through a message's images, Space/Esc close, O/F/C open, reveal, copy path. Video, audio, PDF, SVG and HEIC show in a WebKit page inside the preview. Other plugins call hal.preview show/show-at; Claude uses hal call preview show <path>. Host: additive open-fullscreen WIT function, pages a modal's own panel shows stay visible (webview Cover::AllBut), new web views start at 800x600 so local PDFs/videos fit. Not done: zoom to 100%/pan, copying the image.",
       "thread": "Fullscreen Media Preview Feature"
     }
   ],

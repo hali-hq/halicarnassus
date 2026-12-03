@@ -3,7 +3,7 @@
     {
       "at": 1795570359,
       "by": "Paulius Imbrasas",
-      "text": "Done, merged f171e4c (branch worktree-git-panels-on-files-changed, commit 95e0a70). Decided on a separate additive host event, git-changed(folder), sent right after files-changed when the repository's state moves or events were lost (src/project.rs, the WIT, bindings regenerated): changing files-changed's payload would have broken plugin source. Git history indexes each shown repository (search_files) and reads it again on git-changed (now if on screen, else when drawn); the after-a-turn REFRESH_MS timer is gone. Tested: an outside commit shows within seconds.",
+      "text": "Done, merged 47f16c2 (branch worktree-git-panels-on-files-changed, commit 290b617). Decided on a separate additive host event, git-changed(folder), sent right after files-changed when the repository's state moves or events were lost (src/project.rs, the WIT, bindings regenerated): changing files-changed's payload would have broken plugin source. Git history indexes each shown repository (search_files) and reads it again on git-changed (now if on screen, else when drawn); the after-a-turn REFRESH_MS timer is gone. Tested: an outside commit shows within seconds.",
       "thread": "Pick up T-n1kp"
     }
   ],

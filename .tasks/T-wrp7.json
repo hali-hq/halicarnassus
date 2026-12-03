@@ -8,7 +8,7 @@
     {
       "at": 1795531014,
       "by": "Paulius Imbrasas",
-      "text": "Done on main (merge 808bbd6). A turn that ends while you're not in the thread (the window in the background, or the focus in another pane) marks it finished but unseen, saved with the thread. The pane's header gets a green wash and \"✓ Finished\", the sidebar row a green dot, and tabs, ⌘K and workspace tabs the catalog's `done` status. A click in the thread, going to it (sidebar, header, pane keys, opening it) or its next turn clears it. Host: `Thread::finished_unseen`, `AppState::mark_seen`/`mark_unseen`, `screen::in_thread`/`seen_at`, new host function `thread-finished-unseen`. Plugins: layouts (`tiling/render.rs`, `events.rs`, `focus.rs`), sidebar.",
+      "text": "Done on main (merge 559ffaa). A turn that ends while you're not in the thread (the window in the background, or the focus in another pane) marks it finished but unseen, saved with the thread. The pane's header gets a green wash and \"✓ Finished\", the sidebar row a green dot, and tabs, ⌘K and workspace tabs the catalog's `done` status. A click in the thread, going to it (sidebar, header, pane keys, opening it) or its next turn clears it. Host: `Thread::finished_unseen`, `AppState::mark_seen`/`mark_unseen`, `screen::in_thread`/`seen_at`, new host function `thread-finished-unseen`. Plugins: layouts (`tiling/render.rs`, `events.rs`, `focus.rs`), sidebar.",
       "thread": "Start work on two tasks"
     }
   ],

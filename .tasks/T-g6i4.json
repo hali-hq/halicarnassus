@@ -3,7 +3,7 @@
     {
       "at": 1795380439,
       "by": "Paulius Imbrasas",
-      "text": "Done in the host: where dividers of several splits meet, one handle drags them all (upright ones follow x, the rest y). Geometry in src/plugins/dividers.rs, wiring in src/plugins/view.rs (build_split, junction_handles). Branch what-would-you-recommend-picking, commit 6ed2850. WIT unchanged.",
+      "text": "Done in the host: where dividers of several splits meet, one handle drags them all (upright ones follow x, the rest y). Geometry in src/plugins/dividers.rs, wiring in src/plugins/view.rs (build_split, junction_handles). Branch what-would-you-recommend-picking, commit d1a8adf. WIT unchanged.",
       "thread": "Resize drag at pane junctions"
     }
   ],

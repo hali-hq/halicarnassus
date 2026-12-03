@@ -19,7 +19,7 @@
     {
       "at": 1795368435,
       "by": "Paulius Imbrasas",
-      "text": "Merged as b49f801. Threads in the app get one MCP tool, hal {args: [string]}, served by 'hal mcp' (stdio, same client path as the CLI incl. reconnect) and added to every session with --mcp-config; Claude Code defers its schema (checked: one line of context until used). Per-command rules (hal(thread send), Bash(hal …) twins) enforced by a PreToolUse hook and by the app itself for denies; the skill teaches the tool; the conversation draws calls as rows like 'Tasks · list', 'Thread · send d7faea42'. Built by b4b9e261; independently reviewed by 7415fb65, which fixed a deny bypass via a leading '--' (b877139), '*' rules, log summaries and long row text. Open for the user: apply their own ~/.claude Bash(hal …) denies to the tool (see the follow-up task).",
+      "text": "Merged as e7cbebd. Threads in the app get one MCP tool, hal {args: [string]}, served by 'hal mcp' (stdio, same client path as the CLI incl. reconnect) and added to every session with --mcp-config; Claude Code defers its schema (checked: one line of context until used). Per-command rules (hal(thread send), Bash(hal …) twins) enforced by a PreToolUse hook and by the app itself for denies; the skill teaches the tool; the conversation draws calls as rows like 'Tasks · list', 'Thread · send d7faea42'. Built by b4b9e261; independently reviewed by 7415fb65, which fixed a deny bypass via a leading '--' (5e03a51), '*' rules, log summaries and long row text. Open for the user: apply their own ~/.claude Bash(hal …) denies to the tool (see the follow-up task).",
       "thread": "Visualising Hal task tool calls"
     }
   ],

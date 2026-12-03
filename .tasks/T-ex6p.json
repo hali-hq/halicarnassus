@@ -30,7 +30,7 @@
     {
       "at": 1795921155,
       "by": "Paulius Imbrasas",
-      "text": "Merged to main (2026-11-28). The phone app has a panels pane: drag a conversation left (or the top-bar button) to see the current project's phone panels as tabs; on the Fold's inner screen and tablets it sits beside the conversation. Only panels that opt in (`on_phone`) are listed; colors follow the phone's theme. Tasks has a read-only phone and tablet layout: open/closed counts, Sort, Done toggle, paginated rows, issue detail with dependencies, description and comments. Views waiting on a restarting Mac show code or loading and come back by themselves. Plumbing: 4b3f473e. Android + Tasks: this commit. Editing in panels is T-egkd; iOS waits for T-rbdz.",
+      "text": "Merged to main (2026-11-28). The phone app has a panels pane: drag a conversation left (or the top-bar button) to see the current project's phone panels as tabs; on the Fold's inner screen and tablets it sits beside the conversation. Only panels that opt in (`on_phone`) are listed; colors follow the phone's theme. Tasks has a read-only phone and tablet layout: open/closed counts, Sort, Done toggle, paginated rows, issue detail with dependencies, description and comments. Views waiting on a restarting Mac show code or loading and come back by themselves. Plumbing: 02e9444e. Android + Tasks: this commit. Editing in panels is T-egkd; iOS waits for T-rbdz.",
       "thread": "Plugin Support in Mobile App"
     }
   ],

@@ -3,7 +3,7 @@
     {
       "at": 1795320237,
       "by": "Paulius Imbrasas",
-      "text": "--help/-h prints that command's usage for every hal subcommand (including each hal thread <sub>) before anything runs, and unknown --options are refused with the usage instead of being sent as a prompt; -- ends options. src/plugins/cli.rs, cli_thread.rs. Worker thread 1af248ea, branch hal-cli-fixes (aa7ec67), merged into main as ace2a7b. Live after the next install; until then the real app still starts a thread for hal thread new --help.",
+      "text": "--help/-h prints that command's usage for every hal subcommand (including each hal thread <sub>) before anything runs, and unknown --options are refused with the usage instead of being sent as a prompt; -- ends options. src/plugins/cli.rs, cli_thread.rs. Worker thread 1af248ea, branch hal-cli-fixes (b75cd07), merged into main as e55fe97. Live after the next install; until then the real app still starts a thread for hal thread new --help.",
       "thread": "Visualising Hal task tool calls"
     }
   ],

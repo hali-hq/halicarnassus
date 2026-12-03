@@ -3,7 +3,7 @@
     {
       "at": 1795354675,
       "by": "Paulius Imbrasas",
-      "text": "Pane: Move (⇧⌘P, in ⌘K) lifts the focused pane into ⌘P's ghost: arrows move it (never beside itself), Enter moves the pane there keeping its id, what it shows, its history and the focus; its old spot closes like closing it; Escape changes nothing. The sidebar stays put (from it, the pane commands act on moves). plugins/layouts/src/{lib.rs,tiling.rs}, commit 27fa373.",
+      "text": "Pane: Move (⇧⌘P, in ⌘K) lifts the focused pane into ⌘P's ghost: arrows move it (never beside itself), Enter moves the pane there keeping its id, what it shows, its history and the focus; its old spot closes like closing it; Escape changes nothing. The sidebar stays put (from it, the pane commands act on moves). plugins/layouts/src/{lib.rs,tiling.rs}, commit 445b6d5.",
       "thread": "T-ltno: Pane: Move with the ghost pane"
     }
   ],

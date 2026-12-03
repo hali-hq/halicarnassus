@@ -3,7 +3,7 @@
     {
       "at": 1795366801,
       "by": "Paulius Imbrasas",
-      "text": "Merged (modal-focus, 29fa0dd). Root remembers what had the keyboard (widget and Screen.focused) when a modal opens (modal layer: ⌘K, window panels; or an approval card) and, one render after it closes, gives it back via screen::return_keyboard: the remembered widget if still drawn, else focus_view(remembered view); left alone if the modal's action moved the keyboard somewhere drawn; Screen.focused never stays on the gone modal. Host only, no contract change. Worker thread 28886c3d; reviewed by the coordinator. Live after the next install.",
+      "text": "Merged (modal-focus, a388f9a). Root remembers what had the keyboard (widget and Screen.focused) when a modal opens (modal layer: ⌘K, window panels; or an approval card) and, one render after it closes, gives it back via screen::return_keyboard: the remembered widget if still drawn, else focus_view(remembered view); left alone if the modal's action moved the keyboard somewhere drawn; Screen.focused never stays on the gone modal. Host only, no contract change. Worker thread 28886c3d; reviewed by the coordinator. Live after the next install.",
       "thread": "Visualising Hal task tool calls"
     }
   ],

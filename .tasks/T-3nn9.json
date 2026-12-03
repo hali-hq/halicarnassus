@@ -6,7 +6,7 @@
     {
       "at": 1795405703,
       "by": "Paulius Imbrasas",
-      "text": "Codex runs threads through the built-in hal.codex plugin (plugins/codex): codex app-server per session, models from a probe, steering via turn/steer, approvals (commands, file changes, MCP elicitations) as permission cards, the hal tool via -c mcp_servers.hal. Tested end to end with Codex 0.171. Merged to main in f8b55fd.",
+      "text": "Codex runs threads through the built-in hal.codex plugin (plugins/codex): codex app-server per session, models from a probe, steering via turn/steer, approvals (commands, file changes, MCP elicitations) as permission cards, the hal tool via -c mcp_servers.hal. Tested end to end with Codex 0.171. Merged to main in df8d2ff.",
       "thread": "Implement task T-38xc"
     }
   ],

@@ -3,7 +3,7 @@
     {
       "at": 1795493360,
       "by": "Paulius Imbrasas",
-      "text": "Fixed on worktree-fix-persistence, merged a1b47da: unreadable threads keep their place in the index; corrupt index.json is moved aside and settings/ui.json/kv copied aside (logged) instead of silently reset; unknown permission modes read leniently; unique temp names, one batch writing at a time with seqs so a late save can't put an older copy back; failed thread saves retry with backoff (5 s to 5 min) and one notification; failed archived writes stay reachable for unarchive and restart; plugin kv retries every 5 s, saves on unload, quit and restart, never from a failed init; adopted block indices checked after restart. Two narrow races while writes fail (stale or in-flight archived copy on unarchive) are being closed in a follow-up on the same branch.",
+      "text": "Fixed on worktree-fix-persistence, merged 1f3ef1d: unreadable threads keep their place in the index; corrupt index.json is moved aside and settings/ui.json/kv copied aside (logged) instead of silently reset; unknown permission modes read leniently; unique temp names, one batch writing at a time with seqs so a late save can't put an older copy back; failed thread saves retry with backoff (5 s to 5 min) and one notification; failed archived writes stay reachable for unarchive and restart; plugin kv retries every 5 s, saves on unload, quit and restart, never from a failed init; adopted block indices checked after restart. Two narrow races while writes fail (stale or in-flight archived copy on unarchive) are being closed in a follow-up on the same branch.",
       "thread": "Code Cleanup and Review"
     }
   ],

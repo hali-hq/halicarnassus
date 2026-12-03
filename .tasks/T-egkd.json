@@ -12,13 +12,13 @@
     {
       "at": 1796010515,
       "by": "Paulius Imbrasas",
-      "text": "Plumbing merged to main (b0ded5bc), pushed and installed: text inputs, overlays, lazy lists (UiKind::LazyList), titled splits, terminal/file read-only, phone-opt-in panel commands (command-info.form-factors, SDK .command_on_phone), CapabilityRefused for phone origins, OpenThread to the phone. Design: docs/design/phone-plugin-views.md 'Interactive panels (T-egkd)'. Android draws the new kinds as placeholders for now. Next: Android UI + Tasks editing (Neon), Agents/Background Stop (separate worker). Flaky LAN test filed as T-ysv8.",
+      "text": "Plumbing merged to main (3df96cd6), pushed and installed: text inputs, overlays, lazy lists (UiKind::LazyList), titled splits, terminal/file read-only, phone-opt-in panel commands (command-info.form-factors, SDK .command_on_phone), CapabilityRefused for phone origins, OpenThread to the phone. Design: docs/design/phone-plugin-views.md 'Interactive panels (T-egkd)'. Android draws the new kinds as placeholders for now. Next: Android UI + Tasks editing (Neon), Agents/Background Stop (separate worker). Flaky LAN test filed as T-ysv8.",
       "thread": "Implementing T egkd Benefits"
     },
     {
       "at": 1796046673,
       "by": "Paulius Imbrasas",
-      "text": "Phone plugin panels are interactive. Plumbing (b0ded5bc): text inputs, overlays, lazy lists, titled splits, read-only terminal/file, phone-opt-in commands, refused capabilities, OpenThread. Android (PluginInteractive.kt, PluginView.kt, panel hosts): inputs with debounced sync, bottom sheet <660dp / anchored popover >=660dp, lazy rows, split tabs/side by side, ⋮ commands sheet, capability-refused banner, open_thread. Tasks edits on the phone: new issue, title/description, status/priority/size pickers, comment, done/reopen, claim, start a thread. Agents/Background: Stop on the phone. Branches phone-interactive-plumbing, phone-interactive-android (incl. phone-interactive-stop); squash-merged on main.",
+      "text": "Phone plugin panels are interactive. Plumbing (3df96cd6): text inputs, overlays, lazy lists, titled splits, read-only terminal/file, phone-opt-in commands, refused capabilities, OpenThread. Android (PluginInteractive.kt, PluginView.kt, panel hosts): inputs with debounced sync, bottom sheet <660dp / anchored popover >=660dp, lazy rows, split tabs/side by side, ⋮ commands sheet, capability-refused banner, open_thread. Tasks edits on the phone: new issue, title/description, status/priority/size pickers, comment, done/reopen, claim, start a thread. Agents/Background: Stop on the phone. Branches phone-interactive-plumbing, phone-interactive-android (incl. phone-interactive-stop); squash-merged on main.",
       "thread": "Implementing T egkd Benefits"
     }
   ],

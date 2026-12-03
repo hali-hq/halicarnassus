@@ -8,7 +8,7 @@
     {
       "at": 1795526213,
       "by": "Paulius Imbrasas",
-      "text": "Half done: dragging projects (and threads) in the sidebar landed with T-0f0e (caf2178, 2026-11-22: drag a project's header, or ⌃⌥⇧↑/↓). Still to do: removing a project, and a section for threads whose project is gone.",
+      "text": "Half done: dragging projects (and threads) in the sidebar landed with T-0f0e (7befcdf, 2026-11-22: drag a project's header, or ⌃⌥⇧↑/↓). Still to do: removing a project, and a section for threads whose project is gone.",
       "thread": "Task List Cleanup Review"
     }
   ],

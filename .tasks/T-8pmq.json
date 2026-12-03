@@ -6,7 +6,7 @@
     {
       "at": 1795404064,
       "by": "Paulius Imbrasas",
-      "text": "Provider plugins are in the contract: agent-provider capability, agent-provide/agent-emit, agent.start/command/stop through call, providers()/thread-provider(), qualified model values, sdk::agent with shared JSON fixtures, plugin processes in the leftover list, composer groups models by provider. Merged to main in 012f3f6. Tested end to end with a throwaway provider plugin.",
+      "text": "Provider plugins are in the contract: agent-provider capability, agent-provide/agent-emit, agent.start/command/stop through call, providers()/thread-provider(), qualified model values, sdk::agent with shared JSON fixtures, plugin processes in the leftover list, composer groups models by provider. Merged to main in 5e12e42. Tested end to end with a throwaway provider plugin.",
       "thread": "Implement task T-38xc"
     }
   ],

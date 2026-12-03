@@ -9,7 +9,7 @@
     {
       "at": 1795362726,
       "by": "Paulius Imbrasas",
-      "text": "Merged as c10b59d (not installed yet). New built-in plugin hal.key-helper draws the card (Settings: Show / Don't show); the host watches modifier holds (src/plugins/hint.rs) and after 500 ms mounts the plugin's passive panel at the bottom with {modifiers:[…]}; hides on release, any key (which still runs), click, focus loss, modals, shortcut recording, the ⌘P ghost, approval cards. Additive contract: set-modifier-hint(panel, delay-ms). Root focus fallback for when nothing rendered has focus. hal modifiers <…> and HAL_ASSUME_FOCUSED for testing. Built by thread 56da4f94; independently reviewed and updated by cba8c8f8 (fixed: clicking the card took the keyboard, d7e8834; a hold after an unreported modifier press showed nothing, 7a9aef4).",
+      "text": "Merged as f7c3ee0 (not installed yet). New built-in plugin hal.key-helper draws the card (Settings: Show / Don't show); the host watches modifier holds (src/plugins/hint.rs) and after 500 ms mounts the plugin's passive panel at the bottom with {modifiers:[…]}; hides on release, any key (which still runs), click, focus loss, modals, shortcut recording, the ⌘P ghost, approval cards. Additive contract: set-modifier-hint(panel, delay-ms). Root focus fallback for when nothing rendered has focus. hal modifiers <…> and HAL_ASSUME_FOCUSED for testing. Built by thread 56da4f94; independently reviewed and updated by cba8c8f8 (fixed: clicking the card took the keyboard, 6aeb19d; a hold after an unreported modifier press showed nothing, d11d866).",
       "thread": "Visualising Hal task tool calls"
     }
   ],

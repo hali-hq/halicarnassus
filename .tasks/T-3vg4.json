@@ -12,7 +12,7 @@
     {
       "at": 1795624594,
       "by": "Paulius Imbrasas",
-      "text": "Merged as 5d1387f from worktree-diagrams-flowchart (4b27e8c, f74c446, 224126f, 6faea28): plugins/diagrams/src/mermaid/flowchart/{mod,parse,layout,solve,paint}.rs. Layered layout with lanes for rank-skipping edges, ports spread along node sides, clusters kept as boxes (VPSC), titles kept clear of edges, independent subgraphs laid out in their own direction, disconnected parts side by side, wrapped labels, self-loops; all Mermaid shapes, edge kinds/lengths/ids, linkStyle, class/style on subgraphs. Reviewed independently twice; 43 flowchart tests incl. 2000 random clustered charts. Not drawn: direction on subgraphs edges cross (as Mermaid), icon/image shapes, edge animation.",
+      "text": "Merged as 178166b from worktree-diagrams-flowchart (bfa3809, 8679ee2, 91ff2db, 8ef6e56): plugins/diagrams/src/mermaid/flowchart/{mod,parse,layout,solve,paint}.rs. Layered layout with lanes for rank-skipping edges, ports spread along node sides, clusters kept as boxes (VPSC), titles kept clear of edges, independent subgraphs laid out in their own direction, disconnected parts side by side, wrapped labels, self-loops; all Mermaid shapes, edge kinds/lengths/ids, linkStyle, class/style on subgraphs. Reviewed independently twice; 43 flowchart tests incl. 2000 random clustered charts. Not drawn: direction on subgraphs edges cross (as Mermaid), icon/image shapes, edge animation.",
       "thread": "Visualization tool for providers"
     }
   ],

@@ -3,7 +3,7 @@
     {
       "at": 1795402686,
       "by": "Paulius Imbrasas",
-      "text": "Threads hold an agent::AgentSession and exchange AgentCommand/AgentEvent (src/agent/), with the native Claude engine behind it; provider field on threads (None = Claude Code). No change in behavior. Merged to main in 94732e6 (branch implement-task-t-38xc).",
+      "text": "Threads hold an agent::AgentSession and exchange AgentCommand/AgentEvent (src/agent/), with the native Claude engine behind it; provider field on threads (None = Claude Code). No change in behavior. Merged to main in 503482e (branch implement-task-t-38xc).",
       "thread": "Implement task T-38xc"
     }
   ],

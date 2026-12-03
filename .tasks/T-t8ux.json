@@ -3,7 +3,7 @@
     {
       "at": 1795444875,
       "by": "Paulius Imbrasas",
-      "text": "Done on branch worktree-browser-improvements (34735a4): runOpenPanelWithParameters shows GPUI's prompt_for_paths (NSOpenPanel) with multiple selection and folders as the page asks; a FilesReply guard calls WebKit's handler exactly once (files, or none on cancel or drop). src/ui/webview.rs. Choosing files in the real panel wasn't driven by hand; the path back to the page was tested.",
+      "text": "Done on branch worktree-browser-improvements (2bc53c5): runOpenPanelWithParameters shows GPUI's prompt_for_paths (NSOpenPanel) with multiple selection and folders as the page asks; a FilesReply guard calls WebKit's handler exactly once (files, or none on cancel or drop). src/ui/webview.rs. Choosing files in the real panel wasn't driven by hand; the path back to the page was tested.",
       "thread": "Next issues to pick up"
     }
   ],

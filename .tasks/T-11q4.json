@@ -3,7 +3,7 @@
     {
       "at": 1795448742,
       "by": "Paulius Imbrasas",
-      "text": "Done on branch worktree-keyboard-panels (1de9930): the Tasks list takes rebindable keys while it has the keyboard: ↑↓/j k, PgUp/PgDn, Home/End (⌘↑/⌘↓), ⏎/o open, / or n filter, a show done, s next sort, Esc clear the filter. A faint hint line shows them, the selection scrolls into view (headings counted), and it stays on the same issue across reloads, toggling done, and back from an issue. .halicarnassus/plugins/tasks/src/lib.rs.",
+      "text": "Done on branch worktree-keyboard-panels (6273b8c): the Tasks list takes rebindable keys while it has the keyboard: ↑↓/j k, PgUp/PgDn, Home/End (⌘↑/⌘↓), ⏎/o open, / or n filter, a show done, s next sort, Esc clear the filter. A faint hint line shows them, the selection scrolls into view (headings counted), and it stays on the same issue across reloads, toggling done, and back from an issue. .halicarnassus/plugins/tasks/src/lib.rs.",
       "thread": "Next issues to pick up"
     }
   ],

@@ -3,7 +3,7 @@
     {
       "at": 1795699647,
       "by": "Paulius Imbrasas",
-      "text": "Pivoted to live submitted-review notifications on your open PRs (and any bell-watched PR) while open in a pane or tab, via `gh event listen` (`com.github.pull_request.review.submitted.v1`). Added Settings › Pull requests global toggle, PR header bell toggle (`bell`/`bell-off` icons in `src/ui/icons.rs`), `gh::new_reviews` diffing skipping self-reviews, and `host::notify` toasts. Merged to main (`d2d21148`, branch `follow-ups-for-github-pr-plugin`).",
+      "text": "Pivoted to live submitted-review notifications on your open PRs (and any bell-watched PR) while open in a pane or tab, via `gh event listen` (`com.github.pull_request.review.submitted.v1`). Added Settings › Pull requests global toggle, PR header bell toggle (`bell`/`bell-off` icons in `src/ui/icons.rs`), `gh::new_reviews` diffing skipping self-reviews, and `host::notify` toasts. Merged to main (`223277f1`, branch `follow-ups-for-github-pr-plugin`).",
       "thread": "Follow-ups for GitHub PR plugin"
     }
   ],

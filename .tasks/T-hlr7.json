@@ -3,7 +3,7 @@
     {
       "at": 1795499166,
       "by": "Paulius Imbrasas",
-      "text": "Fixed on worktree-fix-terminal-hal-keys, merged d9bc842: every path from hal input to a terminal's PTY (keys, IME text, ⌘V paste, mouse reports, alt-scroll) goes through processes::write_native, which refuses while driven_by_hal(); plugin process writes refuse too except agent providers; the terminal's automatic answers to its program use an ungated path that only sends fixed replies. All hal input commands fail with the refusal; a refused hal mouse still sends every step so no button is left held. The composer-draft point was already fixed in cc07c7c.",
+      "text": "Fixed on worktree-fix-terminal-hal-keys, merged 64fa08b: every path from hal input to a terminal's PTY (keys, IME text, ⌘V paste, mouse reports, alt-scroll) goes through processes::write_native, which refuses while driven_by_hal(); plugin process writes refuse too except agent providers; the terminal's automatic answers to its program use an ungated path that only sends fixed replies. All hal input commands fail with the refusal; a refused hal mouse still sends every step so no button is left held. The composer-draft point was already fixed in 6de127c.",
       "thread": "Code Cleanup and Review"
     }
   ],
