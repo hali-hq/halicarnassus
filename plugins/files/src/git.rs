@@ -12,13 +12,33 @@ use std::collections::BTreeMap;
 /// The repository's worktrees, the main checkout first.
 pub const WORKTREES: [&str; 4] = ["git", "worktree", "list", "--porcelain"];
 
-/// The branch's changes, relative to the folder it runs in. Prints nothing
-/// outside git, or on the main checkout's branch. stderr is dropped: the
-/// plugin's output merges it in, where a warning would read as a path.
+/// The branch's changes, relative to the folder it runs in. Optional `$1` is
+/// the main checkout's branch (when already known from [`WORKTREES`]); when
+/// empty, it asks git for the worktrees. Prints nothing outside git, or on
+/// the main checkout's branch. stderr is dropped: the plugin's output merges
+/// it in, where a warning would read as a path.
 pub const CHANGES: &str = r#"
-git rev-parse --is-inside-work-tree >/dev/null 2>&1 || exit 0
-head=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
-main=$(git worktree list --porcelain | sed -n '1,/^$/s#^branch refs/heads/##p')
+info=$(git rev-parse --is-inside-work-tree --abbrev-ref HEAD 2>/dev/null) || exit 0
+case "$info" in
+  "true
+"*) head=${info#true
+} ;;
+  *) exit 0 ;;
+esac
+main=$1
+if [ -z "$main" ]; then
+  wt=$(git worktree list --porcelain 2>/dev/null) || exit 0
+  bare=""
+  while IFS= read -r line; do
+    case "$line" in
+      bare) bare=1 ;;
+      "branch refs/heads/"*) main=${line#branch refs/heads/}; break ;;
+      "") [ -n "$bare" ] && { bare=""; continue; }; break ;;
+    esac
+  done <<EOF
+$wt
+EOF
+fi
 [ -n "$main" ] && [ "$head" != "$main" ] || exit 0
 base=$(git merge-base HEAD "$main" 2>/dev/null) || exit 0
 echo "@@STATUS"
@@ -165,5 +185,114 @@ mod tests {
         assert_eq!(get("link"), Mark::Modified);
         assert_eq!(get("src/old.rs"), Mark::None);
         assert!(parse_changes("").is_empty());
+    }
+
+    fn run_git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn run_changes(dir: &std::path::Path, main: Option<&str>) -> BTreeMap<String, Mark> {
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", CHANGES]);
+        if let Some(main) = main {
+            cmd.args(["sh", main]);
+        }
+        let out = cmd
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        parse_changes(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    #[test]
+    fn changes_script_matches_with_and_without_cached_main_branch() {
+        let root = std::env::temp_dir().join(format!("hal-files-changes-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        // Non-git folder.
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(run_changes(&plain, None).is_empty());
+        assert!(run_changes(&plain, Some("main")).is_empty());
+
+        // Unborn repo.
+        let unborn = root.join("unborn");
+        std::fs::create_dir_all(&unborn).unwrap();
+        run_git(&unborn, &["init", "-q"]);
+        std::fs::write(unborn.join("a.txt"), "hi\n").unwrap();
+        assert!(run_changes(&unborn, None).is_empty());
+        assert!(run_changes(&unborn, Some("main")).is_empty());
+
+        // Main checkout + linked worktree.
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        run_git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("src/lib.rs"), "one\n").unwrap();
+        std::fs::write(repo.join("old.txt"), "old\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-qm", "init"]);
+
+        // Bare repo.
+        let bare = root.join("bare.git");
+        run_git(&root, &["clone", "--bare", "-q", repo.to_str().unwrap(), bare.to_str().unwrap()]);
+        assert!(run_changes(&bare, None).is_empty());
+        assert!(run_changes(&bare, Some("main")).is_empty());
+
+        // Main checkout: never marks anything.
+        std::fs::write(repo.join("src/lib.rs"), "dirty\n").unwrap();
+        assert!(run_changes(&repo, None).is_empty());
+        assert!(run_changes(&repo, Some("main")).is_empty());
+
+        // Linked worktree on topic branch.
+        let wt = root.join("wt-topic");
+        run_git(&repo, &["worktree", "add", "-q", "-b", "topic", wt.to_str().unwrap()]);
+        std::fs::write(wt.join("src/lib.rs"), "changed\n").unwrap();
+        std::fs::write(wt.join("src/new file.rs"), "added\n").unwrap();
+        std::fs::remove_file(wt.join("old.txt")).unwrap();
+        run_git(&wt, &["add", "."]);
+        run_git(&wt, &["commit", "-qm", "topic"]);
+        std::fs::write(wt.join("src/é.txt"), "untracked\n").unwrap();
+
+        let without_arg = run_changes(&wt, None);
+        let with_arg = run_changes(&wt, Some("main"));
+        assert_eq!(without_arg, with_arg);
+        assert_eq!(with_arg.get("src/lib.rs"), Some(&Mark::Modified));
+        assert_eq!(with_arg.get("src/new file.rs"), Some(&Mark::Added));
+        assert_eq!(with_arg.get("src/é.txt"), Some(&Mark::Added));
+        assert_eq!(with_arg.get("src"), Some(&Mark::Modified));
+        assert_eq!(with_arg.get("old.txt"), None);
+
+        // Subdirectory inside linked worktree: paths are relative to it.
+        let sub_without = run_changes(&wt.join("src"), None);
+        let sub_with = run_changes(&wt.join("src"), Some("main"));
+        assert_eq!(sub_without, sub_with);
+        assert_eq!(sub_with.get("lib.rs"), Some(&Mark::Modified));
+        assert_eq!(sub_with.get("é.txt"), Some(&Mark::Added));
+
+        // Detached HEAD in linked worktree still diffs against `main`.
+        run_git(&wt, &["checkout", "-q", "--detach"]);
+        assert_eq!(run_changes(&wt, None), run_changes(&wt, Some("main")));
+        assert_eq!(run_changes(&wt, Some("main")).get("src/lib.rs"), Some(&Mark::Modified));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

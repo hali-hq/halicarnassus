@@ -32,6 +32,12 @@ const FILTER_PREFIX: &str = "filter:";
 const LIST_PREFIX: &str = "files:";
 /// How long a thread's folder is trusted before asking the host again (s).
 const CWD_SECS: u64 = 3;
+/// How long the cached worktree list's main branch is trusted before asking
+/// git again on a mark refresh (s). If the main checkout switches branches
+/// elsewhere, linked worktrees keep using the cached main branch name until
+/// the first mark refresh after this TTL expires (or Refresh / opening the
+/// header menu).
+const WORKTREES_TTL_SECS: u64 = 60;
 /// A listing not back from the worker after this long is taken as lost.
 const LISTING_LOST_SECS: u64 = 10;
 
@@ -233,6 +239,7 @@ pub fn pane_of_id(id: &str) -> Option<&str> {
     id.strip_prefix(FILTER_PREFIX).or_else(|| id.strip_prefix(LIST_PREFIX))
 }
 
+#[allow(clippy::struct_excessive_bools, reason = "independent pane UI and dirty flags")]
 #[derive(Default)]
 pub struct Pane {
     pub key: String,
@@ -271,6 +278,9 @@ pub struct Pane {
     pub focus_filter: bool,
     /// The shown folder's repository's worktrees, for the menu.
     worktrees: Vec<Worktree>,
+    /// The folder `worktrees` was fetched for, and when (Unix seconds).
+    worktrees_root: Option<String>,
+    worktrees_at: u64,
     /// What the shown folder's branch changed: relative path → mark, folders
     /// holding changes included. Empty on the main checkout's branch.
     marks: BTreeMap<String, Mark>,
@@ -445,6 +455,8 @@ impl Pane {
             self.menu = None;
             self.marks.clear();
             self.marks_stale = true;
+            self.worktrees_root = None;
+            self.worktrees_at = 0;
             self.worktrees_stale = true;
             self.gone = false;
             // A selection restored after a reload belongs to this root.
@@ -465,7 +477,13 @@ impl Pane {
         if self.gone {
             return;
         }
-        if std::mem::take(&mut self.worktrees_stale) {
+        if self.marks_stale
+            && self.worktrees_root.as_deref() == self.root.as_deref()
+            && host::now().saturating_sub(self.worktrees_at) >= WORKTREES_TTL_SECS
+        {
+            self.worktrees_stale = true;
+        }
+        if self.worktrees_stale {
             self.run_git(sh, Job::Worktrees);
         }
         if self.marks_stale {
@@ -480,15 +498,40 @@ impl Pane {
         if sh.git_blocked || sh.jobs.values().any(|(j, pane, _)| *j == job && *pane == self.key) {
             return;
         }
-        if job == Job::Marks {
-            self.marks_stale = false;
+        // Wait for our own worktree query to finish so Marks can reuse its
+        // main branch (or skip on the main checkout) instead of running a
+        // parallel fallback `git worktree list`.
+        if job == Job::Marks
+            && sh.jobs.values().any(|(j, pane, _)| *j == Job::Worktrees && *pane == self.key)
+        {
+            return;
         }
-        sh.job_seq += 1;
-        let id = format!("git-{}", sh.job_seq);
+        match job {
+            Job::Worktrees => self.worktrees_stale = false,
+            Job::Marks => self.marks_stale = false,
+        }
         let spawn = match job {
             Job::Worktrees => Spawn::new(git::WORKTREES),
-            Job::Marks => Spawn::sh(git::CHANGES),
+            Job::Marks => {
+                let fresh =
+                    self.worktrees_root.as_deref() == Some(root.as_str()) && !self.worktrees_stale;
+                match marks_plan(&root, fresh, &self.worktrees) {
+                    MarksPlan::SkipMain => {
+                        if !self.marks.is_empty() {
+                            self.marks.clear();
+                            self.rows_dirty = true;
+                        }
+                        return;
+                    }
+                    MarksPlan::WithMain(main) => {
+                        Spawn::new(["/bin/sh", "-c", git::CHANGES, "sh", main])
+                    }
+                    MarksPlan::Fallback => Spawn::sh(git::CHANGES),
+                }
+            }
         };
+        sh.job_seq += 1;
+        let id = format!("git-{}", sh.job_seq);
         match spawn.cwd(&root).start(&id) {
             Ok(()) => {
                 sh.jobs.insert(id, (job, self.key.clone(), root));
@@ -508,13 +551,24 @@ impl Pane {
         process::forget(id);
         // An answer about a folder no longer shown.
         if self.root.as_deref() != Some(root) {
-            if job == Job::Marks {
-                self.marks_stale = true;
+            match job {
+                Job::Marks => self.marks_stale = true,
+                Job::Worktrees => self.worktrees_stale = true,
             }
             return;
         }
         match job {
-            Job::Worktrees => self.worktrees = git::parse_worktrees(&out),
+            Job::Worktrees => {
+                let prev_main = self.worktrees.first().and_then(|w| w.branch.clone());
+                let had_root = self.worktrees_root.as_deref() == Some(root);
+                self.worktrees = git::parse_worktrees(&out);
+                self.worktrees_root = Some(root.to_owned());
+                self.worktrees_at = host::now();
+                let new_main = self.worktrees.first().and_then(|w| w.branch.as_deref());
+                if had_root && new_main != prev_main.as_deref() {
+                    self.marks_stale = true;
+                }
+            }
             Job::Marks => {
                 let marks = git::parse_changes(&out);
                 if marks != self.marks {
@@ -1421,6 +1475,49 @@ pub fn panel_shown() -> bool {
     shown(PANEL)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MarksPlan<'a> {
+    /// Known to be inside the main checkout: marks are always empty.
+    SkipMain,
+    /// Pass the cached main checkout branch as `$1` to [`git::CHANGES`].
+    WithMain(&'a str),
+    /// Main branch isn't cached (or is being refreshed): let [`git::CHANGES`] ask git.
+    Fallback,
+}
+
+/// Which entry of `worktrees` owns `root`: the longest matching path prefix
+/// so a linked worktree nested inside the main checkout (`.hal/worktrees/…`)
+/// resolves to itself rather than to the main checkout.
+fn owning_worktree(root: &str, worktrees: &[Worktree]) -> Option<usize> {
+    let root = root.trim_end_matches('/');
+    worktrees
+        .iter()
+        .enumerate()
+        .filter_map(|(ix, wt)| {
+            let path = wt.path.trim_end_matches('/');
+            let inside =
+                root == path || root.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'));
+            inside.then_some((ix, path.len()))
+        })
+        .max_by_key(|&(_, len)| len)
+        .map(|(ix, _)| ix)
+}
+
+/// How [`Pane::run_git`] should compute marks for `root` given `worktrees`.
+fn marks_plan<'a>(root: &str, worktrees_fresh: bool, worktrees: &'a [Worktree]) -> MarksPlan<'a> {
+    if !worktrees_fresh {
+        return MarksPlan::Fallback;
+    }
+    match owning_worktree(root, worktrees) {
+        Some(0) => MarksPlan::SkipMain,
+        Some(_) => match worktrees.first().and_then(|w| w.branch.as_deref()) {
+            Some(main) if !main.is_empty() => MarksPlan::WithMain(main),
+            _ => MarksPlan::Fallback,
+        },
+        None => MarksPlan::Fallback,
+    }
+}
+
 /// The tree's keys, as bound now, in a faint line.
 fn key_hints(sh: &Shared) -> El {
     let key = |name: &str| {
@@ -1598,5 +1695,38 @@ mod tests {
             seen: 42,
         };
         assert_eq!(Saved::from_json(&saved.to_json()), Some(saved));
+    }
+
+    #[test]
+    fn marks_plan_reuses_cached_main_branch_safely() {
+        let wt = |path: &str, branch: Option<&str>| Worktree {
+            path: path.into(),
+            branch: branch.map(str::to_owned),
+        };
+        let worktrees = vec![
+            wt("/r", Some("main")),
+            wt("/r/.hal/worktrees/a", Some("topic")),
+            wt("/other/wt-b", None),
+        ];
+        // Stale or unknown worktrees always fall back to asking git.
+        assert_eq!(marks_plan("/r/.hal/worktrees/a", false, &worktrees), MarksPlan::Fallback);
+        assert_eq!(marks_plan("/r", false, &worktrees), MarksPlan::Fallback);
+        // Main checkout (or a subfolder of it) never has marks.
+        assert_eq!(marks_plan("/r", true, &worktrees), MarksPlan::SkipMain);
+        assert_eq!(marks_plan("/r/src", true, &worktrees), MarksPlan::SkipMain);
+        // Nested linked worktree resolves to itself, not to `/r`, and passes `main`.
+        assert_eq!(
+            marks_plan("/r/.hal/worktrees/a", true, &worktrees),
+            MarksPlan::WithMain("main")
+        );
+        assert_eq!(
+            marks_plan("/r/.hal/worktrees/a/src", true, &worktrees),
+            MarksPlan::WithMain("main")
+        );
+        assert_eq!(marks_plan("/other/wt-b", true, &worktrees), MarksPlan::WithMain("main"));
+        // Unmatched path (e.g. via symlink) or detached main falls back.
+        assert_eq!(marks_plan("/symlink/wt", true, &worktrees), MarksPlan::Fallback);
+        let detached_main = vec![wt("/r", None), wt("/r/.hal/worktrees/a", Some("topic"))];
+        assert_eq!(marks_plan("/r/.hal/worktrees/a", true, &detached_main), MarksPlan::Fallback);
     }
 }

@@ -21,13 +21,33 @@
 pub const SCAN: &str = r#"
 all=""
 [ "$1" = --all ] && { all=1; shift; }
-git rev-parse --is-inside-work-tree >/dev/null 2>&1 || { echo NOGIT; exit 0; }
-top=$(git rev-parse --show-toplevel) || exit 1
+has_head=""
+if info=$(git rev-parse --show-toplevel --abbrev-ref HEAD 2>/dev/null); then
+  top=${info%
+*}
+  head=${info#*
+}
+  has_head=1
+else
+  [ -n "$info" ] || { echo NOGIT; exit 0; }
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || { echo NOGIT; exit 0; }
+  head=""
+fi
 cd "$top" || exit 1
-head=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
-main=$(git worktree list --porcelain | sed -n 's#^branch refs/heads/##p' | head -n 1)
+worktrees=$(git worktree list --porcelain)
+main=""
+bare=""
+while IFS= read -r line; do
+  case "$line" in
+    bare) bare=1 ;;
+    "branch refs/heads/"*) main=${line#branch refs/heads/}; break ;;
+    "") [ -n "$bare" ] && { bare=""; continue; }; break ;;
+  esac
+done <<EOF
+$worktrees
+EOF
 base=""
-if [ -n "$main" ] && [ "$head" != "$main" ]; then
+if [ -n "$main" ] && [ -n "$head" ] && [ "$head" != "$main" ]; then
   base=$(git merge-base HEAD "$main" 2>/dev/null)
 fi
 echo "HEAD $head"
@@ -37,11 +57,11 @@ if [ -n "$base" ]; then
   set --
 elif [ -n "$all" ]; then
   echo "MODE working"
-  if git rev-parse --verify -q HEAD >/dev/null; then base=HEAD; else base=$(git hash-object -t tree /dev/null); fi
+  if [ -n "$has_head" ]; then base=HEAD; else base=$(git hash-object -t tree /dev/null); fi
   echo "BASE $base HEAD"
 else
   echo "MODE edited"
-  if git rev-parse --verify -q HEAD >/dev/null; then base=HEAD; else base=$(git hash-object -t tree /dev/null); fi
+  if [ -n "$has_head" ]; then base=HEAD; else base=$(git hash-object -t tree /dev/null); fi
   echo "BASE $base HEAD"
   # Only edits inside this checkout: git rejects the whole list over one
   # outside it (a script in /tmp). `top` is a physical path, so try a path's
@@ -56,20 +76,64 @@ else
     esac
   done
   shift "$n"
-  [ $# -eq 0 ] && { echo "TOP $top"; exit 0; }
+  if [ $# -eq 0 ]; then
+    echo "TOP $top"
+    echo "@@WORKTREES"
+    [ -n "$worktrees" ] && printf '%s\n' "$worktrees"
+    exit 0
+  fi
 fi
 echo "TOP $top"
-echo "@@NUMSTAT"
-git -c core.quotePath=false diff --no-renames --numstat "$base" -- "$@"
-echo "@@STATUS"
-git -c core.quotePath=false diff --no-renames --name-status "$base" -- "$@"
+git -c core.quotePath=false diff --no-renames --raw --numstat "$base" -- "$@" | awk '
+  BEGIN { mode = 0 }
+  /^:/ {
+    if (mode != 1) { print "@@STATUS"; mode = 1 }
+    t = index($0, "\t")
+    if (t > 0) {
+      n = split(substr($0, 1, t - 1), a, " ")
+      print a[n] "\t" substr($0, t + 1)
+    }
+    next
+  }
+  {
+    if (mode != 2) { print "@@NUMSTAT"; mode = 2 }
+    print
+  }
+'
 echo "@@UNTRACKED"
-git -c core.quotePath=false ls-files --others --exclude-standard -- "$@" | head -n 500 | while IFS= read -r f; do
-  n=$(wc -l < "$f" 2>/dev/null | tr -d ' ')
-  printf '%s\t%s\n' "${n:-0}" "$f"
-done
+untracked=$(git -c core.quotePath=false ls-files --others --exclude-standard -- "$@" | head -n 500)
+if [ -n "$untracked" ]; then
+  {
+    printf '%s\n\n' "$untracked"
+    printf '%s\n' "$untracked" | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done \
+      | tr '\n' '\0' | LC_ALL=C.UTF-8 xargs -0 wc -l -- /dev/null 2>/dev/null
+  } | awk '
+    !wc {
+      if ($0 == "") { wc = 1; next }
+      files[++n] = $0
+      next
+    }
+    {
+      line = $0
+      sub(/^[[:space:]]*/, "", line)
+      sp = index(line, " ")
+      if (sp <= 0) next
+      cnt = substr(line, 1, sp - 1)
+      name = substr(line, sp + 1)
+      if (name == "/dev/null") { has_prev = 0; next }
+      if (has_prev) seen[prev_name] = prev_cnt
+      prev_cnt = cnt; prev_name = name; has_prev = 1
+    }
+    END {
+      for (i = 1; i <= n; i++) {
+        f = files[i]
+        printf "%s\t%s\n", (f in seen ? seen[f] : 0), f
+      }
+    }
+  '
+fi
 echo "@@WORKTREES"
-git worktree list --porcelain
+[ -n "$worktrees" ] && printf '%s\n' "$worktrees"
 "#;
 
 /// One file's diff: `$1` the base, `$2` the path (from the top), `$3`
@@ -418,6 +482,7 @@ mod tests {
         std::fs::write(repo.join("é.txt"), "two\n").unwrap();
         let outside = std::env::temp_dir().join("hal-changes-outside.txt");
         std::fs::write(repo.join("c.txt"), "new\n").unwrap();
+        std::fs::write(repo.join("with space.txt"), "line1\nline2\n").unwrap();
         let scan = |edited: &[&std::path::Path]| {
             let out = Command::new("sh")
                 .args(["-c", SCAN, "sh"])
@@ -434,11 +499,329 @@ mod tests {
         assert_eq!(scan(&[&repo.join("a.txt"), &outside]), ["a.txt"]);
         // Not quoted (`"\303\251.txt"`).
         assert_eq!(scan(&[&repo.join("é.txt")]), ["é.txt"]);
-        // Nothing left inside: no files, not every change in the checkout.
-        assert!(scan(&[&outside]).is_empty());
+        // Untracked files and filenames with spaces in edited mode.
+        assert_eq!(
+            scan(&[&repo.join("c.txt"), &repo.join("with space.txt")]),
+            ["c.txt", "with space.txt"]
+        );
+        // Nothing left inside: no files, not every change in the checkout,
+        // and worktrees are still reported.
+        let out = Command::new("sh")
+            .args(["-c", SCAN, "sh"])
+            .arg(&outside)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        let early = parse_scan(&String::from_utf8_lossy(&out.stdout)).unwrap().unwrap();
+        assert!(early.files.is_empty());
+        assert_eq!(early.worktrees.len(), 1);
+        assert_eq!(early.worktrees[0].branch.as_deref(), Some("main"));
         // The pane's scan: every change not committed yet, new files too.
-        assert_eq!(scan(&[std::path::Path::new("--all")]), ["a.txt", "b.txt", "c.txt", "é.txt"]);
+        assert_eq!(
+            scan(&[std::path::Path::new("--all")]),
+            ["a.txt", "b.txt", "c.txt", "with space.txt", "é.txt"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn run_git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn run_scan_with_env(
+        dir: &std::path::Path,
+        args: &[&std::ffi::OsStr],
+        c_locale: bool,
+    ) -> Result<Option<Scan>, String> {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", SCAN, "sh"])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        if c_locale {
+            cmd.env_remove("LANG").env_remove("LC_CTYPE").env("LC_ALL", "C");
+        }
+        let out = cmd.output().unwrap();
+        parse_scan(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    fn run_scan(dir: &std::path::Path, args: &[&std::ffi::OsStr]) -> Result<Option<Scan>, String> {
+        run_scan_with_env(dir, args, false)
+    }
+
+    #[test]
+    fn scan_handles_non_git_unborn_and_bare_repos() {
+        let root = std::env::temp_dir().join(format!("hal-changes-edge-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        // Non-git folder.
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(run_scan(&plain, &[std::ffi::OsStr::new("--all")]), Ok(None));
+
+        // Unborn repo (no commits yet): working mode with staged + untracked.
+        let unborn = root.join("unborn");
+        std::fs::create_dir_all(&unborn).unwrap();
+        run_git(&unborn, &["init", "-q"]);
+        std::fs::write(unborn.join("staged.txt"), "one\ntwo\n").unwrap();
+        run_git(&unborn, &["add", "staged.txt"]);
+        std::fs::write(unborn.join("fresh.txt"), "hello\n").unwrap();
+        let scan = run_scan(&unborn, &[std::ffi::OsStr::new("--all")]).unwrap().unwrap();
+        assert_eq!(scan.mode, Mode::Working);
+        assert_eq!(scan.branch, "");
+        assert_eq!(
+            scan.files
+                .iter()
+                .map(|f| (f.path.as_str(), f.status, f.added, f.removed))
+                .collect::<Vec<_>>(),
+            [("fresh.txt", 'N', Some(1), Some(0)), ("staged.txt", 'A', Some(2), Some(0)),]
+        );
+
+        // Bare repo: treated as not a work tree.
+        let bare = root.join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        run_git(&bare, &["init", "--bare", "-q"]);
+        assert_eq!(run_scan(&bare, &[std::ffi::OsStr::new("--all")]), Ok(None));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn scan_handles_branch_and_tricky_untracked_files() {
+        let root = std::env::temp_dir().join(format!("hal-changes-wt-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let main_dir = root.join("main");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        run_git(&main_dir, &["init", "-q"]);
+        std::fs::write(main_dir.join("keep.txt"), "a\nb\n").unwrap();
+        std::fs::write(main_dir.join("drop.txt"), "bye\n").unwrap();
+        run_git(&main_dir, &["add", "."]);
+        run_git(&main_dir, &["commit", "-qm", "init"]);
+
+        // Linked worktree on its own branch.
+        let wt = root.join("wt-topic");
+        run_git(&main_dir, &["worktree", "add", "-q", "-b", "topic", wt.to_str().unwrap()]);
+        std::fs::write(wt.join("keep.txt"), "a\nb\nc\n").unwrap();
+        std::fs::remove_file(wt.join("drop.txt")).unwrap();
+        std::fs::write(wt.join("img.bin"), b"\x00\x01\x02").unwrap();
+        run_git(&wt, &["add", "."]);
+        run_git(&wt, &["commit", "-qm", "topic commit"]);
+
+        // Tricky untracked files in the worktree (tested under default and C locales).
+        let untracked = [
+            ("my file.txt", "1\n2\n3\n", 3),
+            ("é.txt", "cafe\n", 1),
+            ("你好.txt", "a\nb\n", 2),
+            ("-dash.txt", "x\ny\n", 2),
+            ("total", "a\nb\nc\nd\n", 4),
+            ("  lead.txt", "z\n", 1),
+            ("no-nl.txt", "abc", 0),
+        ];
+        for (name, content, _) in untracked {
+            std::fs::write(wt.join(name), content).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::os::unix::fs::symlink("missing-target", wt.join("broken-link")).unwrap();
+            let secret = wt.join("secret.txt");
+            std::fs::write(&secret, "hidden\n").unwrap();
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        for c_locale in [false, true] {
+            let scan = run_scan_with_env(&wt, &[std::ffi::OsStr::new("--all")], c_locale)
+                .unwrap()
+                .unwrap();
+            assert_eq!(scan.mode, Mode::Branch);
+            assert_eq!(scan.branch, "topic");
+            assert_eq!(scan.base_name, "main");
+            assert_eq!(scan.worktrees.len(), 2);
+            assert_eq!(scan.worktrees[0].branch.as_deref(), Some("main"));
+            assert_eq!(scan.worktrees[1].branch.as_deref(), Some("topic"));
+
+            let by_path = |p: &str| scan.files.iter().find(|f| f.path == p).cloned().unwrap();
+            assert_eq!(
+                by_path("keep.txt"),
+                FileChange {
+                    path: "keep.txt".into(),
+                    status: 'M',
+                    added: Some(1),
+                    removed: Some(0)
+                }
+            );
+            assert_eq!(
+                by_path("drop.txt"),
+                FileChange {
+                    path: "drop.txt".into(),
+                    status: 'D',
+                    added: Some(0),
+                    removed: Some(1)
+                }
+            );
+            assert_eq!(
+                by_path("img.bin"),
+                FileChange { path: "img.bin".into(), status: 'A', added: None, removed: None }
+            );
+            for (path, _, lines) in untracked {
+                assert_eq!(by_path(path).added, Some(lines), "{path} (c_locale={c_locale})");
+            }
+            #[cfg(unix)]
+            {
+                assert_eq!(by_path("broken-link").added, Some(0));
+                assert_eq!(by_path("secret.txt").added, Some(0));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(wt.join("secret.txt"), std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn scan_handles_detached_head() {
+        let root = std::env::temp_dir().join(format!("hal-changes-detach-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let main_dir = root.join("main");
+        std::fs::create_dir_all(&main_dir).unwrap();
+        run_git(&main_dir, &["init", "-q"]);
+        std::fs::write(main_dir.join("keep.txt"), "a\nb\n").unwrap();
+        run_git(&main_dir, &["add", "."]);
+        run_git(&main_dir, &["commit", "-qm", "init"]);
+
+        let wt = root.join("wt-topic");
+        run_git(&main_dir, &["worktree", "add", "-q", "-b", "topic", wt.to_str().unwrap()]);
+        std::fs::write(wt.join("keep.txt"), "a\nb\nc\n").unwrap();
+        run_git(&wt, &["add", "."]);
+        run_git(&wt, &["commit", "-qm", "topic commit"]);
+
+        // Detached HEAD in the linked worktree still diffs against `main`.
+        run_git(&wt, &["checkout", "-q", "--detach"]);
+        let detached_wt = run_scan(&wt, &[std::ffi::OsStr::new("--all")]).unwrap().unwrap();
+        assert_eq!(detached_wt.mode, Mode::Branch);
+        assert_eq!(detached_wt.branch, "HEAD");
+        assert_eq!(detached_wt.base_name, "main");
+
+        // Detached HEAD in the main checkout: `main` is empty (does not borrow
+        // another worktree's branch), so `--all` uses working mode against HEAD.
+        run_git(&main_dir, &["checkout", "-q", "--detach"]);
+        std::fs::write(main_dir.join("keep.txt"), "changed\n").unwrap();
+        let detached_main = run_scan(&main_dir, &[std::ffi::OsStr::new("--all")]).unwrap().unwrap();
+        assert_eq!(detached_main.mode, Mode::Working);
+        assert_eq!(detached_main.branch, "HEAD");
+        assert_eq!(detached_main.base_name, "HEAD");
+        assert_eq!(detached_main.files.len(), 1);
+        assert_eq!(detached_main.files[0].path, "keep.txt");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_does_not_hang_on_fifo_symlink() {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let root = std::env::temp_dir().join(format!("hal-changes-fifo-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+
+        let fifo = root.join("pipe");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("init.txt"), "ok\n").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-qm", "init"]);
+
+        std::os::unix::fs::symlink(&fifo, repo.join("fifo-link")).unwrap();
+        std::fs::write(repo.join("regular.txt"), "one\ntwo\n").unwrap();
+
+        let mut child = Command::new("sh")
+            .args(["-c", SCAN, "sh", "--all"])
+            .current_dir(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let exited = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(exited.is_some(), "SCAN hung on untracked symlink to FIFO");
+
+        let mut stdout = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
+        let scan = parse_scan(&stdout).unwrap().unwrap();
+        assert_eq!(
+            scan.files,
+            [
+                FileChange {
+                    path: "fifo-link".into(),
+                    status: 'N',
+                    added: Some(0),
+                    removed: Some(0),
+                },
+                FileChange {
+                    path: "regular.txt".into(),
+                    status: 'N',
+                    added: Some(2),
+                    removed: Some(0),
+                },
+            ]
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
