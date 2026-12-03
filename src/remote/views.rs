@@ -1688,7 +1688,11 @@ fn on_desktop<'e>(effect: &'e Effect, view: u64, mount: &MountContext) -> OnDesk
         }))
     };
     match effect {
-        Effect::Open(reference, _) | Effect::OpenChoosing(reference) if elsewhere(reference) => {
+        Effect::Open(reference, _)
+        | Effect::OpenChoosing(reference)
+        | Effect::OpenNavigate(reference)
+            if elsewhere(reference) =>
+        {
             open(reference, false)
         }
         Effect::OpenInTab(reference) if elsewhere(reference) => open(reference, true),
@@ -1785,6 +1789,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         Effect::SelectThread(id) => OnPhone::OpenThread(id),
         Effect::Open(reference, _)
         | Effect::OpenChoosing(reference)
+        | Effect::OpenNavigate(reference)
         | Effect::OpenInTab(reference)
             if thread(reference).is_some() =>
         {
@@ -1793,6 +1798,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         Effect::OpenUrl(url) if web(url) => OnPhone::OpenUrl(url, true),
         Effect::Open(reference, _)
         | Effect::OpenChoosing(reference)
+        | Effect::OpenNavigate(reference)
         | Effect::OpenInTab(reference)
             if web(reference) =>
         {
@@ -1823,6 +1829,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::OpenUrl(_)
         | Effect::Open(..)
         | Effect::OpenChoosing(_)
+        | Effect::OpenNavigate(_)
         | Effect::OpenInTab(_)
         | Effect::Close(_)
         | Effect::Visit(_)

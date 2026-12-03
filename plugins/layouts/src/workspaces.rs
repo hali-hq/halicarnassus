@@ -20,6 +20,8 @@
 //! with `host::set_offscreen`, so the host keeps it alive (empty threads over
 //! a restart, the views of their panes) and the sidebar can mark it.
 
+mod thread_open;
+
 use hal_sdk::{
     json::{Persist, Value},
     *,
@@ -66,6 +68,8 @@ pub struct Workspaces {
     pub list: Vec<Workspace>,
     /// Index into `list` of the one on screen.
     pub active: usize,
+    /// Workspace IDs in visit order, with the most recent first.
+    recent: Vec<u32>,
     /// The workspace whose tab menu is open, and the highlighted row in it
     /// (none: the name field).
     menu: Option<(u32, Option<usize>)>,
@@ -107,6 +111,7 @@ impl Workspaces {
         Workspaces {
             list: vec![Workspace::new(0, tiling)],
             active: 0,
+            recent: vec![0],
             menu: None,
             mover: None,
             sent_offscreen: None,
@@ -152,7 +157,22 @@ impl Workspaces {
 
     /// Another workspace whose panes show `reference`.
     pub fn elsewhere(&self, reference: &str) -> Option<usize> {
-        (0..self.list.len()).find(|&ix| ix != self.active && self.list[ix].tiling.shows(reference))
+        self.others_by_recency().find(|&ix| self.list[ix].tiling.shows(reference))
+    }
+
+    /// Other workspaces, most recently visited first, then unvisited tabs in order.
+    fn others_by_recency(&self) -> impl Iterator<Item = usize> + '_ {
+        self.recent
+            .iter()
+            .filter_map(|&id| self.index_of(id))
+            .chain(
+                self.list
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, ws)| !self.recent.contains(&ws.id))
+                    .map(|(ix, _)| ix),
+            )
+            .filter(|&ix| ix != self.active)
     }
 
     /// Go to workspace `ix`: the keyboard goes to its focused pane. Returns whether it changed.
@@ -253,7 +273,14 @@ impl Workspaces {
         self.tiling_mut().settle();
         self.menu = None;
         self.mover = None;
+        let previous = self.active_id();
+        if !self.recent.contains(&previous) {
+            self.recent.insert(0, previous);
+        }
         self.active = ix;
+        let active = self.active_id();
+        self.recent.retain(|&id| id != active);
+        self.recent.insert(0, active);
         if sidebar.is_some() && self.tiling().sidebar_width().is_some() {
             self.tiling_mut().match_sidebar(sidebar);
         }
@@ -306,7 +333,8 @@ impl Workspaces {
             // To the one on its left, as browsers do (the right one if it's first).
             self.go(if ix == 0 { 1 } else { ix - 1 });
         }
-        self.list.remove(ix);
+        let removed = self.list.remove(ix);
+        self.recent.retain(|&id| id != removed.id);
         if self.active > ix {
             self.active -= 1;
         }
@@ -1162,6 +1190,7 @@ impl Persist for Workspaces {
         let mut map = std::collections::BTreeMap::new();
         map.insert("active".into(), self.active.to_json());
         map.insert("list".into(), Value::Array(list));
+        map.insert("recent".into(), self.recent.to_json());
         Value::Object(map)
     }
 
@@ -1199,9 +1228,14 @@ impl Persist for Workspaces {
             return None;
         }
         let active = active.unwrap_or(0).min(list.len() - 1);
+        let mut seen = std::collections::BTreeSet::from([list[active].id]);
+        let mut recent = value.get("recent").and_then(Vec::<u32>::from_json).unwrap_or_default();
+        recent.retain(|id| list.iter().any(|ws| ws.id == *id) && seen.insert(*id));
+        recent.insert(0, list[active].id);
         Some(Workspaces {
             list,
             active,
+            recent,
             menu: None,
             mover: None,
             sent_offscreen: None,
@@ -1232,6 +1266,41 @@ mod tests {
         w.list.push(Workspace::new(1, Tiling::for_workspace(SPAN, None)));
         w.list.push(Workspace::new(2, Tiling::for_workspace(2 * SPAN, None)));
         w
+    }
+
+    #[test]
+    fn workspace_recency_survives_saving_reordering_and_removal() {
+        let mut ws = three();
+        assert!(ws.go(2));
+        assert!(ws.go(1));
+        assert!(ws.reorder(0, 2, true));
+        assert_eq!(ws.recent, [1, 2, 0]);
+        let mut restored = Workspaces::from_json(&ws.to_json()).unwrap();
+        assert_eq!(restored.active_id(), 1);
+        assert_eq!(restored.recent, [1, 2, 0]);
+        assert_eq!(
+            restored.others_by_recency().map(|ix| restored.list[ix].id).collect::<Vec<_>>(),
+            [2, 0]
+        );
+        assert!(restored.remove(restored.index_of(2).unwrap()));
+        assert_eq!(restored.recent, [1, 0]);
+        assert!(restored.remove(restored.active));
+        assert_eq!(restored.recent, [0]);
+    }
+
+    #[test]
+    fn workspace_recency_loads_from_old_layout_and_repairs_stale_ids() {
+        let mut ws = three();
+        ws.go(2);
+        let Value::Object(mut saved) = ws.to_json() else { panic!() };
+        saved.remove("recent");
+        let old = Workspaces::from_json(&Value::Object(saved.clone())).unwrap();
+        assert_eq!(old.recent, [2]);
+        assert_eq!(old.others_by_recency().collect::<Vec<_>>(), [0, 1]);
+        saved.insert("recent".into(), vec![101u32, 1, 2, 1].to_json());
+        let repaired = Workspaces::from_json(&Value::Object(saved)).unwrap();
+        assert_eq!(repaired.recent, [2, 1]);
+        assert_eq!(repaired.others_by_recency().collect::<Vec<_>>(), [1, 0]);
     }
 
     #[test]

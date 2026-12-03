@@ -9,6 +9,7 @@
 //! Layouts are still plugins, so someone can write another one and switch to
 //! it in Settings → Layout.
 
+mod settings;
 mod tiling;
 mod workspaces;
 
@@ -17,6 +18,7 @@ use hal_sdk::{
     json::{Persist, Value},
     *,
 };
+use settings::{OPEN_THREAD_PLACEMENT, OpenThreadPlacement};
 
 const ID: &str = "hal.layouts";
 const LAYOUT: &str = "hal.layouts/tiling";
@@ -24,9 +26,17 @@ const TITLEBAR_H: f32 = 44.;
 /// Room for the window's traffic lights when nothing else is at the top left.
 const TRAFFIC_LIGHTS_W: f32 = 88.;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenOrigin {
+    General,
+    Navigate,
+}
+
 #[derive(Default)]
 struct Layouts {
     ws: workspaces::Workspaces,
+    open_thread_placement: OpenThreadPlacement,
+    open_thread_placement_menu: bool,
     loaded: bool,
     /// The first render made sure the active thread is on screen.
     started: bool,
@@ -67,7 +77,7 @@ struct CommandStates {
     focus_mode: bool,
     sidebar: bool,
 }
-persist!(Layouts { ws });
+persist!(Layouts { ws, open_thread_placement });
 
 /// How long the last-pane notice stays, as long as ⌘Q's.
 const NOTICE_MS: u32 = 1500;
@@ -113,6 +123,10 @@ impl Layouts {
     fn load(&mut self) {
         if !self.loaded {
             self.loaded = true;
+            self.open_thread_placement = host::kv_get(OPEN_THREAD_PLACEMENT)
+                .as_deref()
+                .and_then(OpenThreadPlacement::parse)
+                .unwrap_or_default();
             let saved = |key: &str| host::kv_get(key).and_then(|s| Value::parse(&s));
             if let Some(ws) =
                 saved("workspaces").and_then(|v| workspaces::Workspaces::from_json(&v))
@@ -150,15 +164,49 @@ impl Layouts {
         }
     }
 
-    /// Show `reference` (an `open` request). Concrete resources another
-    /// workspace shows are revealed there; workspace-local references (panels,
-    /// `:new` launchers, `hal.github-pr:list`, `hal.usage:overview`) and
-    /// explicit replace/beside requests open in the workspace on screen.
-    fn open(&mut self, reference: &str, placement: Placement) -> bool {
+    /// Show `reference` from an open request. Only automatic thread opens
+    /// consider ancestors, project tags, and the opening preference.
+    fn open(&mut self, reference: &str, placement: Placement, origin: OpenOrigin) -> bool {
+        if placement == Placement::Auto
+            && let Some(thread) = reference.strip_prefix("thread:").filter(|id| !id.is_empty())
+        {
+            let Some(landed) = self.ws.place_thread(
+                thread,
+                reference,
+                origin,
+                self.open_thread_placement,
+                |id| {
+                    if hal_sdk::is_remote(id) {
+                        host::remote_thread_info(id).and_then(|remote| remote.summary.parent)
+                    } else {
+                        host::thread(id).and_then(|local| local.parent)
+                    }
+                },
+                |id| {
+                    thread_project(id, host::projects, |id| {
+                        host::remote_thread_info(id).map(|remote| remote.project)
+                    })
+                },
+            ) else {
+                return false;
+            };
+            tiling::after_replace_in_pane(landed.pane, reference);
+            return landed.changed;
+        }
         if let Some(ix) = self.open_target_workspace(reference, placement) {
             return self.ws.reveal_in(ix, reference);
         }
         self.tiling().open(reference, placement)
+    }
+
+    fn finish_event(&mut self, changed: bool) {
+        if changed {
+            self.save();
+        }
+        self.sync_interests();
+        self.note_visit();
+        self.publish_accent();
+        self.publish_command_states();
     }
 
     /// Subscribe to the topics this layout reads. `Topic::Files` is only
@@ -393,6 +441,18 @@ fn opens_in_current_workspace(reference: &str) -> bool {
         || matches!(reference, "hal.github-pr:list" | "hal.usage:overview")
 }
 
+fn thread_project(
+    id: &str,
+    local_projects: impl FnOnce() -> Vec<Project>,
+    remote_project: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    if hal_sdk::is_remote(id) {
+        remote_project(id)
+    } else {
+        tiling::project_holding(&local_projects(), id)
+    }
+}
+
 /// Parse a pane argument (`pane-<id>` as `hal views` names them, or `<id>`).
 fn parse_pane_id(pane: &str) -> Result<u32, String> {
     let id = pane.strip_prefix("pane-").unwrap_or(pane);
@@ -471,6 +531,12 @@ impl Plugin for Layouts {
         let manifest = manifest(ID, "Layouts")
             .description("The tiling layout: panes split any way you like")
             .layout("tiling", "Tiling", "Panes split any way you like; drag to move and resize")
+            .settings(settings::SURFACE, "Workspaces", "columns")
+            .setting(
+                OPEN_THREAD_PLACEMENT,
+                "Opening threads",
+                "workspace notification pane tab replace auto jump parent child",
+            )
             .panel(tiling::PICKER_PANEL, "New pane")
             // A pane's picker is the window's own.
             .not_on_computers(tiling::PICKER_PANEL)
@@ -566,6 +632,13 @@ impl Plugin for Layouts {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        host::extend(&[settings_subsection(
+            "hal.plugins/layout",
+            settings::SURFACE,
+            "Workspaces",
+            "columns",
+            1,
+        )]);
         // Tabs and workspaces reorder along their strips: a line shows where.
         host::list_drops(&[
             ("tab-drop".into(), Axis::Horizontal),
@@ -608,7 +681,8 @@ impl Plugin for Layouts {
 
     /// `open-choosing` (the host's, for `host::open_choosing`): ⌘P's ghost
     /// carrying the reference, so the user places its pane. `open-in-tab`
-    /// (`host::open_in_tab`): a new tab in the pane last used.
+    /// (`host::open_in_tab`): a new tab in the pane last used. `open-navigate`
+    /// (`host::open_navigate`): reveal or open as from the sidebar.
     /// `show-instead <old> <new>` (the Files panel's click): `new` in the
     /// pane showing `old`, else beside. `open-at <reference> [options]`
     /// (`hal open --workspace/--pane`, see [`OpenAt`]) and `workspaces`
@@ -636,6 +710,12 @@ impl Plugin for Layouts {
                 self.load();
                 self.tiling().open_in_tab(reference);
                 self.save();
+                Ok(String::new())
+            }
+            ("open-navigate", [reference]) if Self::showing() => {
+                self.load();
+                let changed = self.open(reference, Placement::Auto, OpenOrigin::Navigate);
+                self.finish_event(changed);
                 Ok(String::new())
             }
             // Show `new` in the pane showing `old` (launchers, preview panes).
@@ -693,8 +773,8 @@ impl Plugin for Layouts {
                 self.load();
                 Ok(self.ws.describe())
             }
-            // Another layout is shown: the host opens it beside instead.
-            ("open-choosing" | "open-in-tab", [_])
+            // Another layout is shown: the host uses the fallback placement.
+            ("open-choosing" | "open-in-tab" | "open-navigate", [_])
             | ("show-instead", [_, _])
             | ("replace-in-pane", [_, _, _] | [_, _, _, _])
             | ("preview-in-tab", [_, _] | [_, _, _])
@@ -707,7 +787,7 @@ impl Plugin for Layouts {
                     .into(),
             ),
             ("workspaces", _) => Err("workspaces takes nothing.".into()),
-            ("open-choosing" | "open-in-tab", _) => Err(format!("{method} takes one reference.")),
+            ("open-choosing" | "open-in-tab" | "open-navigate", _) => Err(format!("{method} takes one reference.")),
             ("show-instead", _) => Err("show-instead takes two references: the one shown, and the one to show instead.".into()),
             ("replace-in-pane", _) => Err("replace-in-pane takes a pane slot, the expected old reference, the new reference, and optionally “focus”.".into()),
             ("preview-in-tab", _) => Err("preview-in-tab takes a pane, the new reference, and optionally the previous one.".into()),
@@ -785,6 +865,13 @@ impl Plugin for Layouts {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         self.load();
+        if view.surface == settings::SURFACE {
+            return settings::render(
+                self.open_thread_placement,
+                self.open_thread_placement_menu,
+                highlighted_setting(view).as_deref() == Some(OPEN_THREAD_PLACEMENT),
+            );
+        }
         self.sync_interests();
         if view.surface == tiling::PICKER_PANEL {
             let pane = Value::parse(&view.props)
@@ -843,7 +930,28 @@ impl Plugin for Layouts {
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         self.load();
         let changed = match event {
-            UiEvent::OpenRequested(request) => self.open(&request.reference, request.placement),
+            UiEvent::OpenRequested(request) => {
+                self.open(&request.reference, request.placement, OpenOrigin::General)
+            }
+            UiEvent::Action(action) if action == settings::TOGGLE_PLACEMENT_MENU => {
+                self.open_thread_placement_menu = !self.open_thread_placement_menu;
+                return;
+            }
+            UiEvent::Action(action) if action == settings::CLOSE_PLACEMENT_MENU => {
+                self.open_thread_placement_menu = false;
+                return;
+            }
+            UiEvent::Action(action)
+                if let Some((OPEN_THREAD_PLACEMENT, value)) = action.split_once(':')
+                    && let Some(mode) = OpenThreadPlacement::parse(value) =>
+            {
+                self.open_thread_placement_menu = false;
+                if self.open_thread_placement != mode {
+                    self.open_thread_placement = mode;
+                    host::kv_set(OPEN_THREAD_PLACEMENT, Some(mode.as_str()));
+                }
+                return;
+            }
             // Closed wherever it's shown, in every workspace.
             UiEvent::CloseRequested(reference) => {
                 let mut closed = false;
@@ -994,13 +1102,7 @@ impl Plugin for Layouts {
                 }
             },
         };
-        if changed {
-            self.save();
-        }
-        self.sync_interests();
-        self.note_visit();
-        self.publish_accent();
-        self.publish_command_states();
+        self.finish_event(changed);
     }
 }
 

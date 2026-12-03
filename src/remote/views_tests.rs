@@ -270,6 +270,7 @@ fn a_phones_copy_reaches_the_phone_and_nothing_lands_on_the_macs_screen() {
                 Effect::Copy("graph TD".into()),
                 Effect::OpenModal("p/x".into(), "{}".into()),
                 Effect::Open("thread:t".into(), t::Placement::Auto),
+                Effect::OpenNavigate("thread:sidebar".into()),
                 Effect::Open("panel:p/x".into(), t::Placement::Auto),
                 Effect::RequestCapability(
                     crate::processes::grants::Grantee::Builtin("x".into()),
@@ -293,6 +294,7 @@ fn a_phones_copy_reaches_the_phone_and_nothing_lands_on_the_macs_screen() {
         vec![
             serde_json::json!({"message": "event", "event": "copy_text", "text": "graph TD"}),
             serde_json::json!({"message": "event", "event": "open_thread", "thread": "t"}),
+            serde_json::json!({"message": "event", "event": "open_thread", "thread": "sidebar"}),
         ],
         "a conversation opens on the phone; other references are dropped"
     );

@@ -735,18 +735,38 @@ impl Tiling {
     }
 
     /// Focus the pane showing `reference`, bringing its tab to the front.
-    /// Returns the pane, if one shows it.
-    pub(crate) fn bring_forward(&mut self, reference: &str) -> Option<u32> {
-        let id = self.showing(reference).or_else(|| self.reveal_hidden_tab(reference))?;
-        self.focus(id);
-        Some(id)
+    /// Returns its pane and whether the selected pane or tab changed.
+    pub(crate) fn bring_forward(&mut self, reference: &str) -> Option<(u32, bool)> {
+        if let Some(id) = self.showing(reference) {
+            let changed = self.focused != id;
+            self.focus(id);
+            return Some((id, changed));
+        }
+        self.reveal_hidden_tab(reference).map(|id| (id, true))
     }
 
     /// Show `reference` in this tree without host side effects (see
     /// [`Tiling::open`]).
     pub(crate) fn place_auto(&mut self, reference: &str) -> Option<u32> {
         self.place(reference, Placement::Auto);
-        self.bring_forward(reference)
+        self.bring_forward(reference).map(|(id, _)| id)
+    }
+
+    /// Place an unshown thread, filling an empty picker before adding a pane
+    /// or tab. Leaves the landed pane focused without calling the host.
+    pub(crate) fn place_thread(&mut self, reference: &str, how: How) -> Option<u32> {
+        let how = if self
+            .target_pane()
+            .and_then(|id| self.root.pane(id))
+            .is_some_and(|pane| pane.show.is_empty())
+        {
+            How::Replace
+        } else {
+            how
+        };
+        let pane = self.put_focusing(reference, how, None).ok()?;
+        self.focus(pane);
+        Some(pane)
     }
 
     /// The workspace was tagged with a project: if the pane commands act on
@@ -831,6 +851,6 @@ pub(super) fn sole_project_in(projects: &[Project], remote_projects: &[String]) 
 /// The folder of the project that holds `thread`: where a thread started
 /// from beside it goes. Not the thread's own folder, which may be a git
 /// worktree made for that thread's work alone.
-pub(super) fn project_holding(projects: &[Project], thread: &str) -> Option<String> {
+pub(crate) fn project_holding(projects: &[Project], thread: &str) -> Option<String> {
     projects.iter().find(|p| p.threads.iter().any(|t| t == thread)).map(|p| p.path.clone())
 }

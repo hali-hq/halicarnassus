@@ -1594,19 +1594,30 @@ pub fn open(reference: String, placement: t::Placement, from: &str, cx: &mut App
 /// a new pane the user places (its `call("open-choosing", [reference])`).
 /// One that can't, or has no such method, errs: open it beside instead.
 pub fn open_choosing(reference: String, from: &str, cx: &mut App) {
-    open_through_layout(reference, OPEN_CHOOSING, from, cx);
+    open_through_layout(reference, OPEN_CHOOSING, t::Placement::Beside, from, cx);
 }
 
 /// Show something in a new tab of the pane last used (`host::open-in-tab`).
 pub fn open_in_tab(reference: String, from: &str, cx: &mut App) {
-    open_through_layout(reference, OPEN_IN_TAB, from, cx);
+    open_through_layout(reference, OPEN_IN_TAB, t::Placement::Beside, from, cx);
+}
+
+/// Navigate as from the sidebar, with ordinary automatic routing as fallback.
+pub fn open_navigate(reference: String, from: &str, cx: &mut App) {
+    open_through_layout(reference, OPEN_NAVIGATE, t::Placement::Auto, from, cx);
 }
 
 /// Ask the current layout to show `reference` its own way, through its
 /// `call` export (`method`). A layout that can't (an `Err`, as one without
-/// the method answers) gets `open(reference, beside)` instead. A panel
+/// the method answers) gets `open(reference, fallback)` instead. A panel
 /// that's a window opens over everything.
-fn open_through_layout(reference: String, method: &str, from: &str, cx: &mut App) {
+fn open_through_layout(
+    reference: String,
+    method: &str,
+    fallback: t::Placement,
+    from: &str,
+    cx: &mut App,
+) {
     if refuse_phone_only(&reference, from, cx) {
         return;
     }
@@ -1624,11 +1635,10 @@ fn open_through_layout(reference: String, method: &str, from: &str, cx: &mut App
     let answer = call(&plugin, cx, |p, s| p.call_call(s, method, &args, &caller));
     match answer {
         Ok(Ok(_)) => bump_epoch(cx),
-        // The layout can't (or has no such method): beside the pane last used.
-        Ok(Err(_)) => open(reference, t::Placement::Beside, from, cx),
+        Ok(Err(_)) => open(reference, fallback, from, cx),
         Err(why) => {
             plugin_log!(plugin, "[plugins] {plugin} failed {method} {reference}: {why}");
-            open(reference, t::Placement::Beside, from, cx);
+            open(reference, fallback, from, cx);
         }
     }
 }
@@ -1808,10 +1818,10 @@ fn host_caller() -> t::Caller {
     t::Caller { plugin: None, thread: None, cwd: String::new() }
 }
 
-/// The `call` methods `open-choosing` and `open-in-tab` reach layouts by
-/// (see the WIT).
+/// The `call` methods the host uses to request placement (see the WIT).
 const OPEN_CHOOSING: &str = "open-choosing";
 const OPEN_IN_TAB: &str = "open-in-tab";
+const OPEN_NAVIGATE: &str = "open-navigate";
 
 pub use hal_remote_proto::{link_matches, link_pattern_ok};
 
@@ -2707,6 +2717,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::OpenFullscreen(..)
         | Effect::OpenBlocking(..)
         | Effect::OpenInTab(..)
+        | Effect::OpenNavigate(..)
         | Effect::OpenModal(..)
         | Effect::QueueMessage { .. }
         | Effect::ReloadPlugin(..)
@@ -3299,6 +3310,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 }
             }
             Effect::OpenChoosing(reference) => open_choosing(reference, plugin_id, cx),
+            Effect::OpenNavigate(reference) => open_navigate(reference, plugin_id, cx),
             Effect::OpenInTab(reference) => {
                 let near = thread.map(|t| open_near(&reference, Some("--tab"), t, false, cx));
                 if !matches!(near, Some(Ok(_))) {

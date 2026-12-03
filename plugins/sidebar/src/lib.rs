@@ -954,7 +954,7 @@ impl Plugin for Sidebar {
                     _ => None,
                 });
                 if let Some(id) = first_thread {
-                    host::open(&Ref::thread(&id).as_string(), Placement::Auto);
+                    host::open_navigate(&Ref::thread(&id).as_string());
                     host::set_timer(30, "leave");
                 } else if let Some(reference) = self.entries.iter().find_map(|(e, _)| match e {
                     Entry::RemotePanel(r) => Some(r.clone()),
@@ -1021,15 +1021,17 @@ impl Plugin for Sidebar {
                 self.remote_project_menu = None;
                 host::new_thread(Some(arg));
             }
-            // Where it's shown already (another workspace too), else here;
+            // Follow layout routing, replacing the pane when staying here;
             // ⌥-click: here, even if another workspace shows it.
             "select" => {
                 self.menu = None;
                 let here = host::click_modifiers().iter().any(|m| m == "alt");
-                host::open(
-                    &Ref::thread(arg).as_string(),
-                    if here { Placement::Replace } else { Placement::Auto },
-                );
+                let reference = Ref::thread(arg).as_string();
+                if here {
+                    host::open(&reference, Placement::Replace);
+                } else {
+                    host::open_navigate(&reference);
+                }
             }
             "open-here" => {
                 self.menu = None;
@@ -1207,7 +1209,7 @@ impl Plugin for Sidebar {
             "restore-open" => {
                 self.archive = None;
                 host::unarchive_thread(arg);
-                host::open(&Ref::thread(arg).as_string(), Placement::Auto);
+                host::open_navigate(&Ref::thread(arg).as_string());
             }
             // Restore it, staying in the archive.
             "restore" => host::unarchive_thread(arg),

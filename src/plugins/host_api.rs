@@ -1127,6 +1127,10 @@ impl Host for HostState {
         self.effects.push(Effect::OpenInTab(reference));
     }
 
+    fn open_navigate(&mut self, reference: String) {
+        self.effects.push(Effect::OpenNavigate(reference));
+    }
+
     fn close(&mut self, reference: String) {
         self.effects.push(Effect::Close(reference));
     }

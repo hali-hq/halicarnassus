@@ -291,6 +291,7 @@ pub enum Effect {
     /// `open-choosing`: a new pane the user places, if the layout can.
     OpenChoosing(String),
     OpenInTab(String),
+    OpenNavigate(String),
     /// Stop showing a reference.
     Close(String),
     /// Replace the plugin's catalog entries.

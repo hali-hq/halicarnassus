@@ -55,6 +55,7 @@ mod tree;
 mod undo;
 
 pub use self::ghost::{GHOST_INPUT, Landed};
+pub(crate) use self::open::project_holding;
 use self::{
     drag::*, focus::*, ghost::*, picker::*, render::*, resize::*, tabs::*, tree::*, undo::History,
 };

@@ -2890,7 +2890,8 @@ interface host {
     // ---- What's shown --------------------------------------------------------
     /// Ask for something to be shown. The current layout decides where
     /// (`ui-event::open-requested`); the tiling layout reveals a pane that
-    /// already shows it, else uses the pane you last used. A panel that's a
+    /// already shows it, and routes unshown threads by ancestry, project
+    /// workspace, and the user's placement preference. A panel that's a
     /// window opens over everything instead (see `open-modal`), and `close`
     /// closes it.
     open: func(reference: reference, placement: placement);
@@ -2910,6 +2911,12 @@ interface host {
     /// answers `Ok` and adds the tab. A layout that answers `Err` (as one
     /// without tabs does) gets `open(reference, beside)` instead.
     open-in-tab: func(reference: reference);
+    /// Navigate to a reference as from the sidebar. The host asks the layout
+    /// through `call("open-navigate", [reference], caller)`. The tiling layout
+    /// routes it as for `open(reference, auto)`, but replaces the last used pane
+    /// when opening a thread in the current workspace without an open ancestor.
+    /// A layout without this method gets `open(reference, auto)` instead.
+    open-navigate: func(reference: reference);
     /// Ask for something to stop being shown: the layout closes the panes
     /// that show it (`ui-event::close-requested`). What they showed keeps
     /// running (a thread, a terminal…).
@@ -4720,8 +4727,8 @@ world plugin {
     export save-state: func() -> option<string>;
     /// `hal call <your-id> <method> [args…]`: usually Claude, taught by your
     /// skill. `Ok` text is printed for the caller; `Err` text too, and `hal`
-    /// exits non-zero. Layouts: the host also calls `open-choosing` and
-    /// `open-in-tab` here (see `host.open-choosing`, `host.open-in-tab`).
+    /// exits non-zero. Layouts: the host also calls `open-choosing`,
+    /// `open-in-tab`, and `open-navigate` here.
     export call: func(method: string, args: list<string>, caller: caller) -> result<string, string>;
     /// In a worker (see `host.worker-post`): a message for the worker `name`.
     /// Never called on your plugin itself.

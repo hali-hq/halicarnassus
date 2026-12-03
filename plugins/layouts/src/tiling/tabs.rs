@@ -163,6 +163,14 @@ impl Tiling {
         Ok(pane)
     }
 
+    /// Add the unshown child beside the ancestor's tabs, even if the selected
+    /// tab in this pane is a picker.
+    pub(crate) fn tab_with_ancestor(&mut self, pane: u32, reference: &str) -> Option<u32> {
+        self.root.pane_mut(pane)?.add_tab(reference);
+        self.focus(pane);
+        Some(pane)
+    }
+
     /// A reference dropped on `pane`'s tab strip, or its header when it has
     /// no strip: a new tab showing it, at strip place `ix` (the end if none).
     /// A tab that shows it already comes to the front instead, and a pane
