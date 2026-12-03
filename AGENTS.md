@@ -44,6 +44,36 @@ piece of guidance they all read. Claude's skills and memory don't reach the othe
   rather than retrying. A test that fails only inside the sandbox isn't
   a flake: rerun it outside before calling it one.
 
+## The repo is public: nothing private goes in
+
+Everything committed is published: code, tests and fixtures, `.tasks/` (issues, comments and
+attachments), `docs/history/`, screenshots and commit messages. History can't be taken back. The user works
+on other projects in this same app, so private material is always close at hand. Keep it out.
+
+- **Never commit** any of these, in code, comments, tests, issues, notes or messages:
+  - Other projects: the names of employers, clients or the user's other projects, their repo
+    names, PR or issue numbers, URLs, internal tools and workspaces, or anything about how
+    they work (architecture, script and function names, pipelines).
+  - The user's machines and network: computer and host names (including the forms in log and
+    crash-report file names), phone and device names, real IP addresses, tailnet names,
+    serials.
+  - People: names other than the git author's, and email addresses. The repo's git config
+    sets the commit email to the GitHub noreply address; don't override it.
+  - Secrets: keys, tokens, pairing secrets, signing material, `.env` files.
+- **Make examples up,** even when real work inspired them. Use `example-org/example-app` and
+  made-up PR numbers, "Ada's MacBook Pro", `/Users/me`, `192.168.1.x`, or `10.0.2.2` for the
+  emulator. A test built from real model output (a diagram, a transcript, a recorded
+  response) gets new labels and a new domain before it's committed; renaming identifiers
+  isn't enough if the shape still describes someone's system.
+- **Notes and issues describe, they don't name.** Write "checked on a large real PR (204
+  files)", not which PR in which repo. Don't paste thread titles, transcripts or paths from
+  other projects.
+- **Screenshots come from test instances with demo data,** never the user's own window or
+  data dir. Before attaching one, look at every visible thread title, project name and path.
+- **Check before you commit:** read `git diff --cached` for the above. If something private
+  has already landed on `main`, stop and tell the user before pushing more: removing it
+  means rewriting history.
+
 ## Vague feature requests: ask first
 
 When the user asks for a feature in a sentence or two and it could be built more than one way,
