@@ -96,6 +96,7 @@ extension Strings {
     static func turnWorkedFor(_ duration: String) -> String { String(localized: "Worked for \(duration)") }
     static func turnStoppedFor(_ duration: String) -> String { String(localized: "Interrupted after \(duration)") }
     static func turnFailed(_ why: String) -> String { String(localized: "Ended: \(why)") }
+    static func yesterdayTime(_ clock: String) -> String { String(localized: "Yesterday \(clock)") }
     static func modelHint(_ label: String) -> String { String(localized: "Model: \(label). Change model or effort") }
     static func contextHint(_ percent: Int) -> String {
         String(localized: "Context window \(percent)% full. Show breakdown")

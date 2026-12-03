@@ -446,7 +446,8 @@ private fun PairedNav(
     // suppressed: the foreground one, unless something covers it.
     val openThread = foreground as? OpenForeground.Thread
     val threadOnScreen = openThread?.takeIf {
-        backStack.lastOrNull() == HomeKey && !showProjects && currentPanel == null &&
+        pendingOpen == null &&
+            backStack.lastOrNull() == HomeKey && !showProjects && currentPanel == null &&
             !pane.drawerOpen && !(!pane.sideBySide && pane.panelsOpen)
     }
     LaunchedEffect(threadOnScreen) {

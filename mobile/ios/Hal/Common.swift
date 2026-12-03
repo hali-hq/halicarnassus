@@ -372,6 +372,58 @@ func shortRelativeTime(_ seconds: Int64, now: Date = .now) -> String {
         ?? Date(timeIntervalSince1970: TimeInterval(seconds)).formatted(.dateTime.day().month(.abbreviated))
 }
 
+/// Transcript timestamp matching desktop `plugins/conversation/src/time.rs`:
+/// "14:32" today, "Yesterday 14:32", "Mon 14:32" this past week, "Nov 21,
+/// 14:32" this year, else "Nov 21, 2025, 14:32" (using the user's locale
+/// 12/24-hour clock).
+func transcriptTime(
+    _ seconds: Int64,
+    now: Date = .now,
+    calendar: Calendar = .current,
+    locale: Locale = .current
+) -> String {
+    let date = Date(timeIntervalSince1970: TimeInterval(seconds))
+    var timeStyle = Date.FormatStyle(time: .shortened)
+    timeStyle.calendar = calendar
+    timeStyle.timeZone = calendar.timeZone
+    timeStyle.locale = locale
+    let clock = date.formatted(timeStyle)
+    // Use era-relative day ordinality rather than startOfDay subtraction:
+    // on midnight-less DST spring-forward days (e.g. America/Havana),
+    // startOfDay is 01:00 so the span to the next day's 00:00 is 23h (0 days).
+    let days: Int? =
+        if calendar.component(.era, from: date) == calendar.component(.era, from: now),
+            let thenDay = calendar.ordinality(of: .day, in: .era, for: date),
+            let nowDay = calendar.ordinality(of: .day, in: .era, for: now)
+        {
+            nowDay - thenDay
+        } else {
+            nil
+        }
+    switch days {
+    case .some(0):
+        return clock
+    case .some(1):
+        return Strings.yesterdayTime(clock)
+    case .some(2...6):
+        var style = Date.FormatStyle().weekday(.abbreviated)
+        style.calendar = calendar
+        style.timeZone = calendar.timeZone
+        style.locale = locale
+        return "\(date.formatted(style)) \(clock)"
+    default:
+        let sameYear =
+            calendar.component(.era, from: date) == calendar.component(.era, from: now)
+            && calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        var style = Date.FormatStyle().month(.abbreviated).day()
+        if !sameYear { style = style.year() }
+        style.calendar = calendar
+        style.timeZone = calendar.timeZone
+        style.locale = locale
+        return "\(date.formatted(style)), \(clock)"
+    }
+}
+
 /// A centered message for an empty screen.
 struct EmptyState: View {
     let title: String

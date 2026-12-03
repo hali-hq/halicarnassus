@@ -232,9 +232,16 @@ final class Hub: MachineOwner {
         if visible { notifications.cancelThread(hostId: hostId, threadId: threadId) }
     }
 
+    /// Delays `becameActive()`'s clearing of `onScreenThread`'s alert by one
+    /// main-actor turn so a notification tap (`didReceive`) that arrives right
+    /// after `.active` can set `openRequest` first.
+    @ObservationIgnored private var clearOnScreenTask: Task<Void, Never>?
+
     /// A notification was tapped: its thread opens (once the Macs are loaded,
     /// when it launched the app).
     func requestOpenThread(hostId: String, threadId: String) {
+        clearOnScreenTask?.cancel()
+        clearOnScreenTask = nil
         notifications.cancelThread(hostId: hostId, threadId: threadId)
         openRequest = .thread(hostId: hostId, threadId: threadId)
     }
@@ -344,8 +351,16 @@ final class Hub: MachineOwner {
         visible = true
         discover()
         notifications.refreshPermission()
-        if let shown = onScreenThread {
-            notifications.cancelThread(hostId: shown.hostId, threadId: shown.threadId)
+        // Defer clearing the previously open thread's alert by one turn: iOS
+        // can deliver `.active` right before `didReceive` for a tapped
+        // notification on another thread.
+        clearOnScreenTask?.cancel()
+        clearOnScreenTask = Task { @MainActor [weak self] in
+            await Task.yield()
+            guard let self, !Task.isCancelled, self.visible, self.openRequest == nil,
+                let shown = self.onScreenThread
+            else { return }
+            self.notifications.cancelThread(hostId: shown.hostId, threadId: shown.threadId)
         }
         guard paused else { return }
         paused = false
@@ -361,6 +376,8 @@ final class Hub: MachineOwner {
     /// background: Control Center, the app switcher or a permission alert
     /// (`.inactive`) leave them alone.
     func enteredBackground() {
+        clearOnScreenTask?.cancel()
+        clearOnScreenTask = nil
         visible = false
         discover()
         guard pauseTask == nil, !paused else { return }

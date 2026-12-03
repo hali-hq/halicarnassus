@@ -131,4 +131,43 @@ class NotificationsTest {
         // Cancelling host removes all its tags.
         assertEquals(0, adjustedActiveThreadCount(listOf("m1:t1", "m1:t2"), removedTags = setOf("m1:t1", "m1:t2")))
     }
+
+    @Test
+    fun summaryActionNeverCancelsSummaryWhileChildrenRemain() {
+        // First thread arrives with no summary yet: no summary needed, and don't cancel.
+        assertEquals(SummaryAction.LEAVE_ALONE, summaryAction(activeThreads = 1, summaryActive = false))
+        // Second thread arrives: post the group summary.
+        assertEquals(SummaryAction.POST_OR_UPDATE, summaryAction(activeThreads = 2, summaryActive = false))
+        // Tapping one of two threads leaves 1 child while summary is active: update summary,
+        // NEVER cancel it (cancelling the summary wipes all remaining children on Android).
+        assertEquals(SummaryAction.POST_OR_UPDATE, summaryAction(activeThreads = 1, summaryActive = true))
+        // Tapping one of three threads leaves 2 children: update summary.
+        assertEquals(SummaryAction.POST_OR_UPDATE, summaryAction(activeThreads = 2, summaryActive = true))
+        // Last thread cleared (0 children left): safe to cancel the summary.
+        assertEquals(SummaryAction.CANCEL, summaryAction(activeThreads = 0, summaryActive = true))
+        assertEquals(SummaryAction.CANCEL, summaryAction(activeThreads = 0, summaryActive = false))
+    }
+
+    @Test
+    fun pickRemainingChannelPrefersHighestImportanceDeterministically() {
+        assertEquals(null, pickRemainingChannel(emptyList()))
+        assertEquals(
+            HalNotifications.CHANNEL_FINISHED,
+            pickRemainingChannel(listOf(HalNotifications.CHANNEL_FINISHED)),
+        )
+        assertEquals(
+            HalNotifications.CHANNEL_FAILED,
+            pickRemainingChannel(listOf(HalNotifications.CHANNEL_FINISHED, HalNotifications.CHANNEL_FAILED)),
+        )
+        assertEquals(
+            HalNotifications.CHANNEL_NEEDS_INPUT,
+            pickRemainingChannel(
+                listOf(
+                    HalNotifications.CHANNEL_FINISHED,
+                    HalNotifications.CHANNEL_FAILED,
+                    HalNotifications.CHANNEL_NEEDS_INPUT,
+                ),
+            ),
+        )
+    }
 }

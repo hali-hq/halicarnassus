@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.format.DateFormat
 import android.text.format.DateUtils
 import android.view.HapticFeedbackConstants
 import android.view.View
@@ -89,6 +90,11 @@ import com.halicarnassus.android.data.Machine
 import com.halicarnassus.core.ConnectionState
 import com.halicarnassus.core.ProjectInfo
 import com.halicarnassus.core.ThreadInfo
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+import java.util.Locale
 
 /** Subtle system haptics (automatically respects Android's touch-feedback setting). */
 object HalHaptics {
@@ -613,6 +619,54 @@ fun shortRelativeTime(seconds: Long): String {
         null,
         seconds * 1000,
         DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_NO_YEAR or DateUtils.FORMAT_ABBREV_MONTH,
+    )
+}
+
+private val FMT_24H: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+private val FMT_12H: DateTimeFormatter = DateTimeFormatter.ofPattern("h:mm a")
+private val FMT_WEEKDAY: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE")
+private val FMT_MONTH_DAY: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d")
+private val FMT_MONTH_DAY_YEAR: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d yyyy")
+
+/**
+ * Transcript timestamp matching desktop `plugins/conversation/src/time.rs`:
+ * "14:32" today, "Yesterday 14:32", "Mon 14:32" this past week, "Nov 21,
+ * 14:32" this year, else "Nov 21 2025, 14:32" (using 12-hour clock when
+ * [is24Hour] is false). Returns empty string for out-of-range epoch seconds.
+ */
+internal fun formatTranscriptTime(
+    seconds: Long,
+    nowSeconds: Long,
+    zone: ZoneId = ZoneId.systemDefault(),
+    is24Hour: Boolean = true,
+    locale: Locale = Locale.getDefault(),
+    formatYesterday: (String) -> String = { "Yesterday $it" },
+): String {
+    val then = runCatching { Instant.ofEpochSecond(seconds).atZone(zone) }.getOrNull() ?: return ""
+    val today = runCatching { Instant.ofEpochSecond(nowSeconds).atZone(zone) }.getOrNull() ?: return ""
+    val clock = then.format(if (is24Hour) FMT_24H else FMT_12H.withLocale(locale))
+    return when (ChronoUnit.DAYS.between(then.toLocalDate(), today.toLocalDate())) {
+        0L -> clock
+        1L -> formatYesterday(clock)
+        in 2L..6L -> "${then.format(FMT_WEEKDAY.withLocale(locale))} $clock"
+        else -> if (then.year == today.year) {
+            "${then.format(FMT_MONTH_DAY.withLocale(locale))}, $clock"
+        } else {
+            "${then.format(FMT_MONTH_DAY_YEAR.withLocale(locale))}, $clock"
+        }
+    }
+}
+
+/** Formatted timestamp for a transcript turn-end divider, respecting system 12/24-hour clock. */
+@Composable
+fun transcriptTime(seconds: Long): String {
+    val context = LocalContext.current
+    val is24Hour = DateFormat.is24HourFormat(context)
+    return formatTranscriptTime(
+        seconds = seconds,
+        nowSeconds = System.currentTimeMillis() / 1000L,
+        is24Hour = is24Hour,
+        formatYesterday = { clock -> context.getString(R.string.time_yesterday_at, clock) },
     )
 }
 

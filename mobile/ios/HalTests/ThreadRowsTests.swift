@@ -183,6 +183,59 @@ final class ThreadRowsTests: XCTestCase {
         XCTAssertNil(shortAge(now - 7 * 86_400, now: now))
     }
 
+    func testTranscriptTimeMatchesDesktopShortForms() {
+        // 2026-11-23 14:32:00 UTC, a Monday.
+        let nowSec: Int64 = 1_795_444_320
+        let now = Date(timeIntervalSince1970: TimeInterval(nowSec))
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        let gb = Locale(identifier: "en_GB")
+
+        XCTAssertEqual(transcriptTime(nowSec - 60, now: now, calendar: utc, locale: gb), "14:31")
+        XCTAssertEqual(transcriptTime(nowSec - 86_400, now: now, calendar: utc, locale: gb), "Yesterday 14:32")
+        XCTAssertEqual(transcriptTime(nowSec - 3 * 86_400, now: now, calendar: utc, locale: gb), "Fri 14:32")
+        XCTAssertEqual(transcriptTime(nowSec - 30 * 86_400, now: now, calendar: utc, locale: gb), "24 Oct, 14:32")
+        XCTAssertEqual(transcriptTime(nowSec - 365 * 86_400, now: now, calendar: utc, locale: gb), "23 Nov 2025, 14:32")
+
+        // Local midnight decides the day: 14:32 UTC is 01:32 next day at UTC+11;
+        // 23:00 UTC the day before is 10:00 there, so it's yesterday.
+        var plus11 = Calendar(identifier: .gregorian)
+        plus11.timeZone = TimeZone(secondsFromGMT: 11 * 3600)!
+        XCTAssertEqual(
+            transcriptTime(nowSec - 15 * 3600 - 32 * 60, now: now, calendar: plus11, locale: gb),
+            "Yesterday 10:00"
+        )
+        XCTAssertEqual(transcriptTime(nowSec, now: now, calendar: plus11, locale: gb), "1:32")
+
+        // 12-hour locale (en_US) uses AM/PM clock.
+        let us = Locale(identifier: "en_US")
+        let usToday = transcriptTime(nowSec - 60, now: now, calendar: utc, locale: us)
+        XCTAssertTrue(usToday.hasPrefix("2:31") && usToday.hasSuffix("PM"), "unexpected 12h time: \(usToday)")
+
+        // Weekday/date boundaries (days == 2, 6, 7), future clock skew across midnight (days == -1),
+        // year boundary within 6 days, and midnight-less DST spring-forward (America/Havana).
+        XCTAssertEqual(transcriptTime(nowSec - 2 * 86_400, now: now, calendar: utc, locale: gb), "Sat 14:32")
+        XCTAssertEqual(transcriptTime(nowSec - 6 * 86_400, now: now, calendar: utc, locale: gb), "Tue 14:32")
+        XCTAssertEqual(transcriptTime(nowSec - 7 * 86_400, now: now, calendar: utc, locale: gb), "16 Nov, 14:32")
+        XCTAssertEqual(transcriptTime(nowSec + 10 * 3600, now: now, calendar: utc, locale: gb), "24 Nov, 0:32")
+
+        let jan2 = utc.date(from: DateComponents(year: 2027, month: 1, day: 2, hour: 10, minute: 0))!
+        let dec30 = utc.date(from: DateComponents(year: 2026, month: 12, day: 30, hour: 14, minute: 32))!
+        XCTAssertEqual(
+            transcriptTime(Int64(dec30.timeIntervalSince1970), now: jan2, calendar: utc, locale: gb),
+            "Wed 14:32"
+        )
+
+        var havana = Calendar(identifier: .gregorian)
+        havana.timeZone = TimeZone(identifier: "America/Havana")!
+        let dstDay = havana.date(from: DateComponents(year: 2026, month: 3, day: 8, hour: 12, minute: 0))!
+        let afterDst = havana.date(from: DateComponents(year: 2026, month: 3, day: 9, hour: 9, minute: 0))!
+        XCTAssertEqual(
+            transcriptTime(Int64(dstDay.timeIntervalSince1970), now: afterDst, calendar: havana, locale: gb),
+            "Yesterday 12:00"
+        )
+    }
+
     func testInitialsAndSeriesFollowTheDesktop() {
         XCTAssertEqual(projectInitials("halicarnassus"), "HA")
         XCTAssertEqual(projectInitials("my-site"), "MS")

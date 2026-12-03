@@ -245,8 +245,12 @@ class Hub(
                     it.resume()
                     replayLan(it)
                 }
-                onScreenThread?.let { (hostId, threadId) ->
-                    notifications.cancelThread(hostId, threadId)
+                // If launching from a notification tap for another thread, let Navigation open and
+                // cancel only that thread instead of clearing the previously open thread's alert.
+                if (_pendingOpenThread.value == null) {
+                    onScreenThread?.let { (hostId, threadId) ->
+                        notifications.cancelThread(hostId, threadId)
+                    }
                 }
                 discover()
                 syncNotifications()
@@ -316,7 +320,7 @@ class Hub(
     fun setOnScreenThread(hostId: String?, threadId: String?) {
         val next = if (hostId != null && threadId != null) hostId to threadId else null
         onScreenThread = next
-        if (next != null && visible) {
+        if (next != null && visible && _pendingOpenThread.value == null) {
             notifications.cancelThread(next.first, next.second)
         }
     }

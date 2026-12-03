@@ -40,7 +40,7 @@ struct TranscriptItemView: View {
             case .turnEnd(let error, let subtype, let durationMs, let costUsd):
                 TurnEndRow(
                     error: error, subtype: subtype, durationMs: durationMs, costUsd: costUsd,
-                    stoppedByUser: actions.stoppedTurnEnd == item.id
+                    at: item.at, stoppedByUser: actions.stoppedTurnEnd == item.id
                 )
                 .padding(.vertical, 4)
             case .notice(let text, let error):
@@ -748,6 +748,7 @@ private struct TurnEndRow: View {
     let subtype: String
     let durationMs: Int64?
     let costUsd: Double?
+    let at: Int64?
     let stoppedByUser: Bool
 
     var body: some View {
@@ -765,11 +766,15 @@ private struct TurnEndRow: View {
                 durationMs.map { Strings.turnWorkedFor(formatDuration($0)) } ?? Strings.turnWorked
             }
         let cost = costUsd.flatMap { $0 > 0 ? String(format: "$%.2f", $0) : nil }
+        let when = at.flatMap { $0 > 0 ? transcriptTime($0) : nil }
+        let parts = [lead, cost, when].compactMap { $0 }
         HStack(spacing: 10) {
             Rectangle().fill(HalColors.borderStrong).frame(width: 16, height: 1)
-            Text(([lead] + (cost.map { [$0] } ?? [])).joined(separator: " · "))
+            Text(parts.joined(separator: " · "))
                 .font(.caption)
                 .foregroundStyle(failed ? HalColors.danger : HalColors.textFaint)
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
                 .accessibilityIdentifier("transcript.turnEnd")
             Rectangle().fill(HalColors.border).frame(height: 1)
         }

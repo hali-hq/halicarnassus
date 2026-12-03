@@ -282,7 +282,7 @@ fun TranscriptItem(
         }
         is ItemBody.Thinking -> Thinking(body, padded)
         is ItemBody.Tool -> ToolRow(item.id, body.tool, actions, inRunningTurn, padded)
-        is ItemBody.TurnEnd -> TurnEnd(body, actions.stoppedByUser(item), padded.padding(vertical = 4.dp))
+        is ItemBody.TurnEnd -> TurnEnd(body, item.at, actions.stoppedByUser(item), padded.padding(vertical = 4.dp))
         is ItemBody.Notice -> Notice(body, padded)
         ItemBody.Unknown -> Unit
     }
@@ -1070,7 +1070,7 @@ private fun AnsweredQuestions(tool: ToolView, modifier: Modifier) {
 }
 
 @Composable
-private fun TurnEnd(body: ItemBody.TurnEnd, stoppedByUser: Boolean, modifier: Modifier) {
+private fun TurnEnd(body: ItemBody.TurnEnd, at: Long?, stoppedByUser: Boolean, modifier: Modifier) {
     val colors = HalTheme.colors
     // A stop the user asked for isn't a failure.
     val stopped = body.subtype == "interrupted" || stoppedByUser
@@ -1086,6 +1086,7 @@ private fun TurnEnd(body: ItemBody.TurnEnd, stoppedByUser: Boolean, modifier: Mo
     val parts = buildList {
         add(lead)
         body.costUsd?.takeIf { it > 0.0 }?.let { add(String.format(Locale.US, "$%.2f", it)) }
+        at?.takeIf { it > 0L }?.let { transcriptTime(it) }?.takeIf { it.isNotEmpty() }?.let(::add)
     }
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.width(16.dp).height(1.dp).background(colors.borderStrong))

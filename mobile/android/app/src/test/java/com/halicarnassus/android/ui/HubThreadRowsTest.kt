@@ -2,6 +2,10 @@ package com.halicarnassus.android.ui
 
 import com.halicarnassus.core.ProjectInfo
 import com.halicarnassus.core.ThreadInfo
+import java.time.ZoneId
+import java.time.ZoneOffset
+import java.time.ZonedDateTime
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -255,5 +259,44 @@ class ShortAgeTest {
         assertEquals("2h", shortAge(now - 2 * 3600 - 59, now))
         assertEquals("6d", shortAge(now - 6 * 86_400, now))
         assertEquals(null, shortAge(now - 7 * 86_400, now))
+    }
+
+    @Test
+    fun transcriptTimeMatchesDesktopShortFormsAndRespectsClockFormat() {
+        // 2026-11-23 14:32:00 UTC, a Monday.
+        val now = 1_795_444_320L
+        val utc = ZoneOffset.UTC
+        assertEquals("14:31", formatTranscriptTime(now - 60, now, utc, is24Hour = true, locale = Locale.US))
+        assertEquals("2:31 PM", formatTranscriptTime(now - 60, now, utc, is24Hour = false, locale = Locale.US))
+        assertEquals("Yesterday 14:32", formatTranscriptTime(now - 86_400, now, utc, is24Hour = true, locale = Locale.US))
+        assertEquals("Fri 14:32", formatTranscriptTime(now - 3 * 86_400, now, utc, is24Hour = true, locale = Locale.US))
+        assertEquals("Oct 24, 14:32", formatTranscriptTime(now - 30 * 86_400, now, utc, is24Hour = true, locale = Locale.US))
+        assertEquals("Nov 23 2025, 14:32", formatTranscriptTime(now - 365 * 86_400, now, utc, is24Hour = true, locale = Locale.US))
+
+        // Local midnight decides the day: 14:32 UTC is 01:32 next day at UTC+11;
+        // 23:00 UTC the day before is 10:00 there, so it's yesterday.
+        val plus11 = ZoneOffset.ofHours(11)
+        assertEquals("Yesterday 10:00", formatTranscriptTime(now - 15 * 3600 - 32 * 60, now, plus11, is24Hour = true, locale = Locale.US))
+        assertEquals("01:32", formatTranscriptTime(now, now, plus11, is24Hour = true, locale = Locale.US))
+
+        // Weekday/date boundaries (days == 2, 6, 7), future clock skew across midnight (days == -1),
+        // year boundary within 6 days, midnight-less DST spring-forward, and out-of-range saturation.
+        assertEquals("Sat 14:32", formatTranscriptTime(now - 2 * 86_400, now, utc, is24Hour = true, locale = Locale.US))
+        assertEquals("Tue 14:32", formatTranscriptTime(now - 6 * 86_400, now, utc, is24Hour = true, locale = Locale.US))
+        assertEquals("Nov 16, 14:32", formatTranscriptTime(now - 7 * 86_400, now, utc, is24Hour = true, locale = Locale.US))
+        assertEquals("Nov 24, 00:32", formatTranscriptTime(now + 10 * 3600, now, utc, is24Hour = true, locale = Locale.US))
+
+        val jan2 = ZonedDateTime.of(2027, 1, 2, 10, 0, 0, 0, utc).toEpochSecond()
+        val dec30 = ZonedDateTime.of(2026, 12, 30, 14, 32, 0, 0, utc).toEpochSecond()
+        assertEquals("Wed 14:32", formatTranscriptTime(dec30, jan2, utc, is24Hour = true, locale = Locale.US))
+
+        // America/Havana springs forward at 00:00 -> 01:00 (2026-03-08).
+        val havana = ZoneId.of("America/Havana")
+        val dstDay = ZonedDateTime.of(2026, 3, 8, 12, 0, 0, 0, havana).toEpochSecond()
+        val afterDst = ZonedDateTime.of(2026, 3, 9, 9, 0, 0, 0, havana).toEpochSecond()
+        assertEquals("Yesterday 12:00", formatTranscriptTime(dstDay, afterDst, havana, is24Hour = true, locale = Locale.US))
+
+        // Out-of-range saturated epoch seconds never throw.
+        assertEquals("", formatTranscriptTime(Long.MAX_VALUE, now, utc, is24Hour = true, locale = Locale.US))
     }
 }

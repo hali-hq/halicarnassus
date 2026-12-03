@@ -117,6 +117,40 @@ internal class NotificationDeduper(
 /** Unique notification tag for one thread on one Mac. */
 internal fun threadTag(hostId: String, threadId: String): String = "$hostId:$threadId"
 
+/** Action to take on the Android notification group summary after a thread post or cancel. */
+internal enum class SummaryAction {
+    POST_OR_UPDATE,
+    CANCEL,
+    LEAVE_ALONE,
+}
+
+/**
+ * Decide how to update [HalNotifications.SUMMARY_NOTIFICATION_ID] after a post or cancel.
+ *
+ * Never cancel the group summary while any child notification remains active: on Android,
+ * cancelling a summary notification cancels every remaining child in that group
+ * (`NotificationManagerService.cancelGroupChildrenLocked`).
+ */
+internal fun summaryAction(activeThreads: Int, summaryActive: Boolean): SummaryAction = when {
+    activeThreads <= 0 -> SummaryAction.CANCEL
+    activeThreads >= 2 || summaryActive -> SummaryAction.POST_OR_UPDATE
+    else -> SummaryAction.LEAVE_ALONE
+}
+
+/**
+ * Pick the highest-priority notification channel among remaining thread notifications
+ * so summary updates after a cancel stay deterministic instead of depending on
+ * `NotificationManager.activeNotifications` order.
+ */
+internal fun pickRemainingChannel(channels: Collection<String>): String? {
+    val priority = listOf(
+        HalNotifications.CHANNEL_NEEDS_INPUT,
+        HalNotifications.CHANNEL_FAILED,
+        HalNotifications.CHANNEL_FINISHED,
+    )
+    return priority.firstOrNull { it in channels } ?: channels.firstOrNull { it.isNotBlank() }
+}
+
 /**
  * Compute how many thread notifications are active after applying a local
  * post or cancel delta, avoiding Android's async Binder IPC lag when reading
@@ -250,7 +284,7 @@ class HalNotifications(
         deduper.forgetHost(hostId)
         val prefix = "$hostId:"
         val removed = HashSet<String>()
-        val active = runCatching { manager.activeNotifications }.getOrNull().orEmpty()
+        val active = runCatching { manager.activeNotifications }.getOrNull() ?: return
         for (sbn in active) {
             val tag = sbn.tag
             if (sbn.id == THREAD_NOTIFICATION_ID && tag != null && tag.startsWith(prefix)) {
@@ -258,7 +292,9 @@ class HalNotifications(
                 removed.add(tag)
             }
         }
-        updateSummary(removedTags = removed)
+        if (removed.isNotEmpty()) {
+            updateSummary(removedTags = removed)
+        }
     }
 
     /** Build the quiet persistent notification shown while [NotificationService] runs. */
@@ -312,46 +348,63 @@ class HalNotifications(
         removedTags: Set<String> = emptySet(),
         preferredChannel: String? = null,
     ) {
-        val existingTags = runCatching { manager.activeNotifications }
-            .getOrNull()
-            .orEmpty()
+        // If reading activeNotifications fails transiently, skip touching the summary:
+        // treating failure as 0 children would cancel the summary and wipe every child.
+        val active = runCatching { manager.activeNotifications }.getOrNull() ?: return
+        val existingTags = active
             .filter { it.id == THREAD_NOTIFICATION_ID }
             .mapNotNull { it.tag }
+        val summaryActive = active.any { it.id == SUMMARY_NOTIFICATION_ID && it.tag == null }
         val activeThreads = adjustedActiveThreadCount(existingTags, addedTag, removedTags)
-        if (activeThreads >= 2) {
-            val openApp = Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
-                    Intent.FLAG_ACTIVITY_NEW_TASK
-            }
-            val openPending = PendingIntent.getActivity(
-                context,
-                SUMMARY_REQUEST_CODE,
-                openApp,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            val summary = NotificationCompat.Builder(context, pickSummaryChannel(preferredChannel))
-                .setSmallIcon(R.drawable.ic_notification)
-                .setColor(BRAND_COLOR)
-                .setContentTitle(context.getString(R.string.app_name))
-                .setContentText(
-                    context.resources.getQuantityString(
-                        R.plurals.notif_summary_count,
-                        activeThreads,
-                        activeThreads,
-                    ),
+        when (summaryAction(activeThreads, summaryActive)) {
+            SummaryAction.POST_OR_UPDATE -> {
+                val remainingChannel = pickRemainingChannel(
+                    active.mapNotNull { sbn ->
+                        val tag = sbn.tag
+                        if (sbn.id == THREAD_NOTIFICATION_ID && tag != null && tag !in removedTags) {
+                            sbn.notification.channelId
+                        } else {
+                            null
+                        }
+                    },
                 )
-                .setGroup(GROUP_THREADS)
-                .setGroupSummary(true)
-                .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
-                .setAutoCancel(true)
-                .setSilent(true)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setContentIntent(openPending)
-                .build()
-            manager.notify(SUMMARY_NOTIFICATION_ID, summary)
-        } else {
-            manager.cancel(SUMMARY_NOTIFICATION_ID)
+                val openApp = Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                val openPending = PendingIntent.getActivity(
+                    context,
+                    SUMMARY_REQUEST_CODE,
+                    openApp,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                val summary = NotificationCompat.Builder(
+                    context,
+                    pickSummaryChannel(preferredChannel ?: remainingChannel),
+                )
+                    .setSmallIcon(R.drawable.ic_notification)
+                    .setColor(BRAND_COLOR)
+                    .setContentTitle(context.getString(R.string.app_name))
+                    .setContentText(
+                        context.resources.getQuantityString(
+                            R.plurals.notif_summary_count,
+                            activeThreads,
+                            activeThreads,
+                        ),
+                    )
+                    .setGroup(GROUP_THREADS)
+                    .setGroupSummary(true)
+                    .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_CHILDREN)
+                    .setAutoCancel(false)
+                    .setSilent(true)
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    .setContentIntent(openPending)
+                    .build()
+                manager.notify(SUMMARY_NOTIFICATION_ID, summary)
+            }
+            SummaryAction.CANCEL -> manager.cancel(SUMMARY_NOTIFICATION_ID)
+            SummaryAction.LEAVE_ALONE -> Unit
         }
     }
 

@@ -245,6 +245,7 @@
     <string name="turn_stopped_for">Interrupted after %1$s</string>
     <string name="turn_max_turns">Stopped: max turns</string>
     <string name="turn_failed">Ended: %1$s</string>
+    <string name="time_yesterday_at">Yesterday %1$s</string>
     <string name="composer_message">Message</string>
     <string name="composer_steer">Steer the agent</string>
     <string name="composer_model_cd">Model: %1$s. Change model or effort</string>

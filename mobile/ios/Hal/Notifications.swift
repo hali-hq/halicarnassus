@@ -306,11 +306,16 @@ extension HalNotifications: UNUserNotificationCenterDelegate {
         let opened = response.actionIdentifier == UNNotificationDefaultActionIdentifier
         let hostId = info[Keys.hostId] as? String ?? ""
         let threadId = info[Keys.threadId] as? String ?? ""
-        DispatchQueue.main.async {
+        let handle = {
             MainActor.assumeIsolated {
                 if opened, !hostId.isEmpty, !threadId.isEmpty { self.onOpen(hostId, threadId) }
                 completionHandler()
             }
+        }
+        if Thread.isMainThread {
+            handle()
+        } else {
+            DispatchQueue.main.async(execute: handle)
         }
     }
 }
