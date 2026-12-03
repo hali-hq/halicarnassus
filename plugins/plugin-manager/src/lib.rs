@@ -60,6 +60,8 @@ impl Plugin for Manager {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        // Remote views going (`PhoneViewsChanged`) prune their state.
+        hal_sdk::panes::hear_remote_views();
         // A log pane's lines need none: its own timer fetches them.
         interests::subscribe(&[
             // Plugins, their source and builds, layouts and panels, a log
@@ -138,7 +140,7 @@ impl Plugin for Manager {
                 self.logs.keybindings_changed();
                 host::request_render();
             }
-            HostEvent::ViewsChanged => self.logs.views_changed(),
+            HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => self.logs.views_changed(),
             _ => {}
         }
     }

@@ -504,6 +504,9 @@ struct Remote {
     uploads: VecDeque<(String, String, Attachment)>,
     tailscale: Ts,
     devices_loaded: bool,
+    /// A rebuild of the catalogs is deferred to the end of this pass
+    /// ([`published_changed`]).
+    catalog_pending: bool,
     /// Where pairing a phone stands.
     pairing: pairing::Pairing,
     /// The last save of the paired phones failed: shown, and retried, until
@@ -561,6 +564,7 @@ impl Remote {
             uploads: VecDeque::new(),
             tailscale: Ts::default(),
             devices_loaded: false,
+            catalog_pending: false,
             pairing: pairing::Pairing::default(),
             copied_link: None,
             save_failed: false,
@@ -695,6 +699,43 @@ pub fn plugins_changed(cx: &mut App) {
     let Some(remote) = cx.try_global::<Remote>() else { return };
     let event = ServerMessage::Event(proto::Event::Plugins { plugins });
     for conn in remote.conns.values().filter(|c| c.mode == Mode::Full) {
+        conn.out.send(&event);
+    }
+}
+
+/// A plugin published other entries for the pane picker: the computer
+/// catalog lists them. Once per pass of the app, for every plugin that
+/// published in it.
+pub fn published_changed(cx: &mut App) {
+    if !cx.has_global::<Remote>()
+        || std::mem::replace(&mut cx.global_mut::<Remote>().catalog_pending, true)
+    {
+        return;
+    }
+    cx.defer(|cx| {
+        if cx.has_global::<Remote>() {
+            cx.global_mut::<Remote>().catalog_pending = false;
+        }
+        computer_catalog_changed(cx);
+    });
+}
+
+/// [`catalog_changed`] for the computer catalog alone: what a plugin
+/// publishes doesn't change a phone's.
+fn computer_catalog_changed(cx: &mut App) {
+    let computer = views::computer_catalog(cx);
+    {
+        let mut shared = SHARED.computer_catalog.lock().unwrap_or_else(|e| e.into_inner());
+        if *shared == computer {
+            return;
+        }
+        shared.clone_from(&computer);
+    }
+    let phone = views::phone_catalog(cx);
+    views::set_catalog(phone, computer.clone(), cx);
+    let Some(remote) = cx.try_global::<Remote>() else { return };
+    let event = ServerMessage::Event(proto::Event::ComputerCatalog(computer));
+    for conn in remote.conns.values().filter(|c| c.mode == Mode::Full && c.granted.desktop) {
         conn.out.send(&event);
     }
 }
@@ -2775,15 +2816,17 @@ async fn answer(
             .await
         }
         Request::FileLines { view, file, start, count } => {
-            let plugin = cx.update(|cx| {
+            let (plugin, language) = cx.update(|cx| {
                 allowed(conn, &device, cx)?;
-                views::file(conn, view, file, cx)
+                let plugin = views::file(conn, view, file, cx)?;
+                let language = crate::ui::file_view::language(&plugin, file, cx);
+                Ok::<_, String>((plugin, language))
             })?;
             // A read of the file: off the main thread, one at a time per file.
             let serving = views::Serving::claim(conn, view, format!("file:{file}"))?;
             on_own_thread(move || {
                 let _serving = serving;
-                views::file_lines(&plugin, file, start, count)
+                views::file_lines(&plugin, file, start, count, language)
             })
             .await
         }

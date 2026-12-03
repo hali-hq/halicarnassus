@@ -286,6 +286,21 @@ impl Mounts {
         Some(self.mount(spec).1)
     }
 
+    /// Mount again, under its own handle, a view the host ended
+    /// ([`Self::view_gone`], refused): the caller asks once more, as it
+    /// is. `None` if `view` is mounted now, or was never one of the
+    /// caller's handles.
+    pub fn remount_as(&mut self, view: u64, spec: MountSpec) -> Option<Request> {
+        if view == 0 || self.views.contains_key(&view) || view > self.next {
+            return None;
+        }
+        let next = self.next;
+        self.next = view - 1;
+        let (_, request) = self.mount(spec);
+        self.next = next;
+        Some(request)
+    }
+
     /// What `view` was mounted with.
     pub fn spec(&self, view: u64) -> Option<&MountSpec> {
         self.views.get(&view).map(|v| &v.spec)

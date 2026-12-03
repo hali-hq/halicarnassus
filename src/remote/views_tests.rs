@@ -278,6 +278,8 @@ fn a_phones_copy_reaches_the_phone_and_nothing_lands_on_the_macs_screen() {
                 Effect::FocusView(3),
                 Effect::RequestRender,
                 Effect::SetTimer(2000, "uncopy".into()),
+                // A launcher asking the window's layout to swap it.
+                Effect::CallPlugin("hal.layouts".into(), "show-instead".into(), Vec::new()),
             ],
             cx,
         );
@@ -503,6 +505,7 @@ fn offer_panels(cx: &mut App) {
                 scoped("hal.changes", "changes", None, proto::PanelScope::Thread),
             ],
             links: Vec::new(),
+            entries: Vec::new(),
         },
         proto::Catalog::default(),
         cx,
@@ -588,7 +591,7 @@ fn app_and_thread_panels_mount_by_their_scope() {
         mount("panel:hal.usage/usage", None, None, cx).unwrap();
         // A thread panel: only with a thread the Mac sent.
         let err = hard(mount("panel:hal.changes/changes", Some("/site"), Some("t-9"), cx));
-        assert!(err.contains("no conversation t-9"), "{err}");
+        assert!(err.contains("isn't on this computer any more"), "{err}");
         let err = hard(mount("panel:hal.changes/changes", Some("/site"), None, cx));
         assert!(err.contains("shown for a conversation"), "{err}");
         let err = hard(mount("panel:hal.changes/changes", Some("/other"), Some("t-1"), cx));
@@ -1256,6 +1259,7 @@ fn computer_offers() -> proto::Catalog {
             offer("site.checks", "checks", Some("/site")),
         ],
         links: Vec::new(),
+        entries: Vec::new(),
     }
 }
 
@@ -1313,9 +1317,20 @@ fn only_a_computers_connection_mounts_desktop_views() {
         // yet: its plugins are still loading), not by the catalog.
         let file = super::mount(4, 6, desktop("file:/site/a.rs", Some("/site"), None), cx);
         assert!(matches!(&file, Err(Refused::NotOffered(e)) if e.contains("starting")), "{file:?}");
+        // Not a new terminal: a computer's terminals don't take input yet.
+        let e = err(super::mount(4, 9, desktop("terminal:new", Some("/site"), None), cx));
+        assert!(e.contains("new terminal"), "{e}");
         // A computer's phone-layout mount goes by the phone catalog.
         let phone = super::mount(4, 5, mounting("panel:hal.files/pane", Some("/site")), cx);
         assert!(matches!(phone, Err(Refused::NotOffered(_))), "{phone:?}");
+        // Shown for a thread that has gone since: a project's pane shows
+        // its project, the thread's own drawer section is refused, saying
+        // so without the id.
+        super::mount(4, 7, desktop("panel:hal.files/pane", Some("/site"), Some("gone")), cx)
+            .unwrap();
+        let m = desktop("panel:hal.background/drawer", Some("/site"), Some("gone"));
+        let e = err(super::mount(4, 8, m, cx));
+        assert!(e.contains("isn't on this computer any more"), "{e}");
     });
 }
 
@@ -1438,7 +1453,7 @@ fn view_keys_are_a_desktop_views_only_and_only_those_it_was_sent() {
         assert!(e.contains("doesn't take that key"), "{e}");
         // Its plugin isn't running here, so its views take no keys now.
         let e = super::view_key(2, 1, "stop", cx).unwrap_err();
-        assert!(e.contains("doesn't take that key now"), "{e}");
+        assert!(e.contains("isn't running"), "{e}");
         // Not while the computer may not use panels.
         let device = cx.global::<Remote>().conns[&2].device.clone();
         super::super::SHARED.devices.peek().as_mut().unwrap().revoke(&device);
@@ -1605,4 +1620,19 @@ fn a_phones_copy_for_a_view_it_unmounted_is_dropped() {
         assert!(kept.is_empty());
     });
     assert!(sent(&rx).is_empty());
+}
+
+/// A paired computer's picker gets what plugins published, but no launcher
+/// that does something when drawn (a new terminal would be a shell here
+/// that computer can't type into): only those that resolve in place.
+#[test]
+fn a_computer_is_offered_no_launcher_that_acts_when_drawn() {
+    assert!(super::offered_entry("hal.changes", "hal.changes.pane:new"));
+    assert!(super::offered_entry("hal.git-history", "hal.git-history:new"));
+    assert!(super::offered_entry("hal.git-history", "hal.git-history:/srv/repo"));
+    assert!(!super::offered_entry("hal.terminal", "terminal:new"));
+    assert!(super::offered_entry("hal.terminal", "terminal:t-3"), "a terminal: read-only");
+    assert!(!super::offered_entry("hal.browser", "about:new"));
+    assert!(!super::offered_entry("hal.github-pr", "hal.github-pr:new"));
+    assert!(!super::offered_entry("me.thing", "me.thing:new"));
 }

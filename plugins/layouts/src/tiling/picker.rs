@@ -101,9 +101,18 @@ impl Tiling {
     /// Show `reference` in `pane` (picked from its menu or picker), even if
     /// another pane shows it already: you picked it here, so it goes here.
     pub(super) fn show_in(&mut self, pane: u32, reference: &str) -> bool {
+        // Picked again where it's shown: another computer's view the
+        // computer refused (a project not there yet) asks again, as
+        // opening it does (the host remounts it; shown here, it stays here).
+        let again = hal_sdk::remote::computer_reference(reference).is_some()
+            && (self.root.pane(pane))
+                .is_some_and(|p| p.tab_shows().get(p.current_tab()) == Some(&reference));
         let shown = self.put_in(pane, reference);
         if shown {
             select_thread_of(reference);
+        }
+        if again {
+            host::open(reference, Placement::Auto);
         }
         shown
     }
@@ -120,6 +129,9 @@ impl Tiling {
             && let Ok(panels) = host::computer_panels(&place, "")
         {
             with_computer_panels(&mut catalog, panels);
+            if let Ok(entries) = host::computer_entries(&place) {
+                with_computer_entries(&mut catalog, entries);
+            }
         }
         catalog
     }
@@ -281,21 +293,17 @@ impl Tiling {
         if let Some(note) = self.computer_panels_note() {
             list = list.child(note_banner(note));
         }
-        // The Panels section all from one computer: its chip once, beside
-        // the heading, not on every row.
-        let one_computer = if searching { None } else { panels_of_one_computer(&rows) };
+        // A section all from one computer: its chip once, beside the
+        // heading, not on every row.
+        let one_computer = |section| if searching { None } else { of_one_computer(&rows, section) };
         let mut section = None;
         for (ix, row) in rows.iter().enumerate() {
             if !searching && section != Some(row.section) {
                 section = Some(row.section);
                 if let Some(heading) = row.section.heading() {
-                    let chip = (row.section == Section::Panels)
-                        .then(|| {
-                            // Beside "Panels", in what the list's width leaves.
-                            let room = cx.width(id).unwrap_or(0.) - 110.;
-                            one_computer.and_then(|r| cx.chip_in(r, room))
-                        })
-                        .flatten();
+                    // Beside the heading, in what the list's width leaves.
+                    let room = cx.width(id).unwrap_or(0.) - 110.;
+                    let chip = one_computer(row.section).and_then(|r| cx.chip_in(r, room));
                     list = list.child(
                         div()
                             .flex_row()
@@ -317,8 +325,12 @@ impl Tiling {
                 Pick::Item(item) => last_active(cx.threads(), &item.entry.reference, now),
                 Pick::NewThread => None,
             };
+            let headed = row.section.heading().is_some();
             let chip = match row.pick {
-                Pick::Item(_) if row.section == Section::Panels && one_computer.is_some() => None,
+                Pick::Item(_) if headed && one_computer(row.section).is_some() => None,
+                // Launchers have no heading: the compact chip, which leaves
+                // their titles room.
+                Pick::Item(item) if !headed => cx.dot(&item.entry.reference),
                 Pick::Item(item) => {
                     // Beside the title, in what the row leaves (its icon,
                     // padding and a detail's share).
@@ -424,14 +436,13 @@ impl Tiling {
     }
 }
 
-/// The reference of a row of the Panels section when every one there is
+/// The reference of a row of `section` when every one there is
 /// from the same other computer (so the heading names it once), if so.
-fn panels_of_one_computer<'a>(rows: &[PickRow<'a>]) -> Option<&'a str> {
-    let mut panels =
-        rows.iter().filter(|r| r.section == Section::Panels).filter_map(|r| match r.pick {
-            Pick::Item(item) => Some(item.entry.reference.as_str()),
-            Pick::NewThread => None,
-        });
+fn of_one_computer<'a>(rows: &[PickRow<'a>], section: Section) -> Option<&'a str> {
+    let mut panels = rows.iter().filter(|r| r.section == section).filter_map(|r| match r.pick {
+        Pick::Item(item) => Some(item.entry.reference.as_str()),
+        Pick::NewThread => None,
+    });
     let first = panels.next()?;
     let server = hal_sdk::remote::pane_server(first)?;
     panels.all(|r| hal_sdk::remote::pane_server(r) == Some(server)).then_some(first)
@@ -541,7 +552,9 @@ pub(super) const SHOWN_CONVERSATIONS: usize = 30;
 /// terminal"). The plugin that shows its kind swaps a pane asked to show it
 /// for the new thing (`show-instead`), so it's never a place of its own.
 pub fn is_launcher(reference: &str) -> bool {
-    Ref::parse(reference).is_some_and(|r| r.id == "new")
+    // Another computer's launcher (`remote:<server>:<kind>:new`) too.
+    let inner = hal_sdk::remote::computer_reference(reference).map_or(reference, |(_, i)| i);
+    Ref::parse(inner).is_some_and(|r| r.id == "new")
 }
 
 /// Whether a pane's history keeps `reference` for ⌘[ / ⌘]: an empty pane
@@ -788,6 +801,22 @@ pub(super) fn with_computer_panels(catalog: &mut Vec<CatalogItem>, panels: Vec<E
             keywords: vec![p.plugin],
         },
     }));
+}
+
+/// What another computer's plugins published for its pane picker
+/// (`entries`, references on it), in place of what this Mac's plugins
+/// published of the same kinds, which would open this Mac's for a
+/// workspace on that computer (a Changes launcher, a repository's history).
+pub(super) fn with_computer_entries(catalog: &mut Vec<CatalogItem>, entries: Vec<CatalogItem>) {
+    let kind = |reference: &str| reference.split_once(':').map(|(k, _)| k.to_owned());
+    let theirs: Vec<String> = (entries.iter())
+        .filter_map(|e| hal_sdk::remote::computer_reference(&e.entry.reference))
+        .filter_map(|(_, inner)| kind(inner))
+        .collect();
+    catalog.retain(|i| {
+        i.plugin == "hal" || kind(&i.entry.reference).is_none_or(|k| !theirs.contains(&k))
+    });
+    catalog.extend(entries);
 }
 
 /// Whether `reference` is another computer's panel (`remote:<server>:panel:…`).

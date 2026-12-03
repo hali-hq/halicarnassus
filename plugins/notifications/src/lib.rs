@@ -413,6 +413,8 @@ impl Plugin for Notifications {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        // Remote views going (`PhoneViewsChanged`) prune their state.
+        hal_sdk::panes::hear_remote_views();
         host::set_toast_panel(Some(TOASTS));
         // The toasts and History draw the list (`notifications`); History
         // shows its keys (`keybindings`) and its selection only while it
@@ -549,7 +551,9 @@ impl Plugin for Notifications {
                 self.history.keybindings_changed();
                 host::request_render();
             }
-            HostEvent::ViewsChanged => self.history.views_changed(),
+            HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => {
+                self.history.views_changed();
+            }
             HostEvent::ThreadInput(input) if input.pending => {
                 needs_input(&input.thread, input.item, input.question)
             }

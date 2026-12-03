@@ -853,7 +853,13 @@ interface types {
         input-changed(input-state),
         /// Enter pressed (shift-enter inserts a newline).
         input-submit(input-state),
-        /// An intercepted keystroke: (input, keystroke).
+        /// An intercepted keystroke: (input, keystroke). For a key your
+        /// view took (`set-view-keys`, input id empty), `text` is the
+        /// declared key's name (`manifest.keys`) when a paired computer
+        /// pressed it in its view of yours: its own keymap picked the key,
+        /// so match the name, not the keystroke, which is what this
+        /// computer binds the name to (empty if it binds it to nothing).
+        /// Empty otherwise.
         input-key(tuple<input-state, string>),
         /// Images pasted into an input, already imported: (input id, images).
         input-attachments(tuple<string, list<attachment>>),
@@ -2704,6 +2710,14 @@ interface host {
     /// this Mac's own panels then, as before, saying so. A local `place` is
     /// an error too. Reading it subscribes to `catalog`.
     computer-panels: func(place: string, point: string) -> result<list<extension-ref>, string>;
+    /// What another computer's plugins published for its own pane picker
+    /// (`publish-catalog`: Changes, Git history, a repository's history…)
+    /// that a pane in a workspace about `place` may show, in that
+    /// computer's order. Each `reference` is one to open as it is
+    /// (`remote:<server>:<reference>`, with that computer's own ids for
+    /// `place`); `plugin` is the plugin there that published it. Errors as
+    /// `computer-panels`. Reading it subscribes to `catalog`.
+    computer-entries: func(place: string) -> result<list<catalog-item>, string>;
 
     /// A value published on a channel (`published`).
     record channel-value {
@@ -2776,7 +2790,13 @@ interface host {
     /// is composited over `app-bg` so the result stays opaque). Main thread
     /// only (a worker can't call it).
     rasterize-vector-scene: func(scene: vector-scene, scale: f32, background: option<color>) -> result<list<u8>, string>;
-    /// Fire `ui-event::timer(token)` after `ms` milliseconds.
+    /// Fire `ui-event::timer(token)` after `ms` milliseconds. One set while
+    /// handling an event of a view another device mounted (a phone's, a
+    /// paired computer's) fires as that view's: what you ask for then goes
+    /// to that device, and "where am I" (`active-thread`, the workspace)
+    /// answers from its view. One set while rendering any view is this
+    /// Mac's own: a poll re-armed from `render` fires once whoever drew
+    /// last, and "where am I" is this Mac's window.
     set-timer: func(ms: u32, token: string);
     /// Show a panel ("<plugin-id>/<panel>") in a modal layer over everything,
     /// mounted with `props`. A panel declared as a window gets its frame

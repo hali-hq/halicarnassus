@@ -51,6 +51,12 @@ pub struct Catalog {
     /// Empty from an older Mac.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub links: Vec<LinkOffer>,
+    /// Only in a computer catalog: what running plugins publish for the
+    /// host's own pane picker (`publish-catalog`), each a reference one of
+    /// its panels shows (`hal.changes.pane:new`, `hal.git-history:<repo>`),
+    /// in the order they published them. A phone's catalog never has them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<EntryOffer>,
 }
 
 impl Catalog {
@@ -118,6 +124,19 @@ impl Catalog {
     /// an extension point), in catalog order.
     pub fn picker_panels(&self) -> impl Iterator<Item = &PanelOffer> {
         self.panels.iter().filter(|p| p.extension_point.is_none())
+    }
+
+    /// The published entries a pane picker in `project` lists (all of them
+    /// without one), as [`Self::desktop_offer`] goes for panels.
+    pub fn entries_for<'a>(
+        &'a self,
+        project: Option<&'a str>,
+    ) -> impl Iterator<Item = &'a EntryOffer> {
+        self.entries.iter().filter(move |e| match (&e.project, project) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(own), Some(q)) => std::path::Path::new(q).starts_with(own),
+        })
     }
 
     /// The plugin claim a web link follows, as the Mac picks it: the first
@@ -190,6 +209,32 @@ impl PanelScope {
     fn is_project(&self) -> bool {
         *self == PanelScope::Project
     }
+}
+
+/// Something a plugin published for the host's pane picker
+/// (`publish-catalog`), offered to a paired computer
+/// ([`Catalog::entries`]): mount [`Self::reference`] as a view, which the
+/// host shows with the plugin's panel for that kind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryOffer {
+    /// The plugin that published it.
+    pub plugin: String,
+    /// What it shows, as the host has it (`hal.changes.pane:new`).
+    pub reference: String,
+    pub title: String,
+    /// A built-in icon's name. None: the app's own fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// A second line: a folder, a status…
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// More words to find it by, not shown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
+    /// The project a project plugin's entries belong to, as for
+    /// [`PanelOffer::project`]. None: listed in every project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// A plugin panel the phone may mount ([`crate::Request::MountView`]).

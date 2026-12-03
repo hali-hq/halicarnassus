@@ -285,8 +285,22 @@ pub fn set_wrap(plugin: &str, handle: u32, wrap: bool, cx: &mut App) {
 /// `file-view-language`: what `plugin`'s view of file `handle` is
 /// highlighted as; none for plain text or before it's drawn.
 pub fn language(plugin: &str, handle: u32, cx: &App) -> Option<String> {
-    let view = cx.try_global::<Store>()?.views.get(&(plugin.to_owned(), handle))?.read(cx);
-    view.highlights.as_ref().map(|h| h.language().name().to_owned())
+    let key = (plugin.to_owned(), handle);
+    let store = cx.try_global::<Store>();
+    if let Some(view) = store.and_then(|s| s.views.get(&key)) {
+        return view.read(cx).highlights.as_ref().map(|h| h.language().name().to_owned());
+    }
+    // Not drawn here (another device's view of it; a headless Mac draws
+    // none): what was set for it, else what its name says. Not its first
+    // line: that's a read of the disk, and this runs on the main thread.
+    let language = match store.and_then(|s| s.languages.get(&key)) {
+        Some(Choice::Set(language)) => Some(*language),
+        Some(Choice::Off) => None,
+        Some(Choice::Auto) | None => {
+            textfiles::get(plugin, handle).and_then(|f| Language::detect(f.path(), ""))
+        }
+    };
+    language.map(|l| l.name().to_owned())
 }
 
 /// `file-view-state`: where `plugin`'s view of file `handle` is.

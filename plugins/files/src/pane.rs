@@ -816,9 +816,20 @@ impl Pane {
             .find(works_here)
     }
 
+    /// Another device's view of this Mac's files (a paired computer's
+    /// pane): what acts on this Mac's own window, Finder or composer
+    /// (opening a file with its app, choosing a folder, mentioning) means
+    /// nothing there, so it isn't offered.
+    pub fn remote(&self) -> bool {
+        self.key.starts_with(crate::REMOTE_PANE)
+    }
+
     /// Put an `@mention` of `rel` in the active thread's composer (it makes
     /// the path relative to that thread's folder).
     pub fn mention(&self, rel: &str) {
+        if self.remote() {
+            return;
+        }
         if let Some(path) = self.absolute(rel) {
             host::call_plugin("hal.composer", "mention", &[path]);
         }
@@ -1253,8 +1264,8 @@ impl Pane {
                         .child("Showing the first 30,000 files"),
                 )
             })
-            .when_some(self.saved.selected.clone(), |d, sel| d.child(footer(&sel)))
-            .when(focused, |d| d.child(key_hints(sh)))
+            .when_some(self.saved.selected.clone(), |d, sel| d.child(footer(&sel, self.remote())))
+            .when(focused, |d| d.child(key_hints(sh, self.remote())))
     }
 
     /// What the header says it shows besides the folder: "pinned",
@@ -1289,12 +1300,14 @@ impl Pane {
             .hover(|s| s.bg("surface-hover"))
             .on_click("projects-menu")
             .when_some(self.root.clone(), |d, root| d.tooltip(root))
-            .child(icon("folder-open").size(14.).text_color("accent"))
-            .child(div().flex_none().max_w(180.).truncate().child(name))
+            .child(icon("folder-open").size(14.).text_color("accent").flex_none())
+            // The name gives way before the buttons beside the title do: in a
+            // narrow pane, or with large text, it truncates.
+            .child(div().min_w_0().max_w(180.).truncate().child(name))
             .when_some(self.shows_what(), |d, what| {
                 d.child(div().min_w_0().truncate().text_xs().text_color("text-faint").child(what))
             })
-            .child(icon("chevron-down").size(12.).text_color("text-faint"));
+            .child(icon("chevron-down").size(12.).text_color("text-faint").flex_none());
         if self.projects_menu {
             title = title.child(self.projects_menu(sh));
         }
@@ -1355,29 +1368,40 @@ impl Pane {
                     .on_click(action("pin", &worktree.path)),
             );
         }
+        if self.remote() {
+            return menu;
+        }
         menu.child(menu_separator())
             .child(ui::menu_item("Open folder…").icon("folder-open").on_click("open-project"))
     }
 
     fn context_menu(&self, path: &str, dir: bool, mark: Mark) -> El {
+        let here = !self.remote();
         let mut menu = menu_box(OverlayAnchor::BelowLeft, "close-menu", "row-menu")
             .child(menu_item("Copy relative path", false, action("copy-rel", path)))
             .child(menu_item("Copy full path", false, action("copy-abs", path)))
-            .child(menu_item("Mention in composer", false, action("mention", path)));
-        menu = menu.child(menu_separator()).child(menu_item(
-            if dir { "Open in Finder" } else { "Open with default app" },
-            false,
-            action("open", path),
-        ));
+            .when(here, |m| {
+                m.child(menu_item("Mention in composer", false, action("mention", path)))
+            });
+        menu = menu.child(menu_separator());
+        if here {
+            menu = menu.child(menu_item(
+                if dir { "Open in Finder" } else { "Open with default app" },
+                false,
+                action("open", path),
+            ));
+        }
         if !dir && mark != Mark::None {
             menu = menu.child(menu_item("Show diff", false, action("show-diff", path)));
         }
-        if !dir {
+        if !dir && here {
             menu = menu.child(menu_item(
                 "Open containing folder",
                 false,
                 action("open-folder-of", path),
             ));
+        }
+        if !dir {
             menu = menu.child(menu_item("Open in a new pane", false, action("open-in-pane", path)));
             menu = menu.child(menu_item("Open in a new tab", false, action("open-in-tab", path)));
         }
@@ -1439,14 +1463,14 @@ impl Pane {
                 self.close_menu();
             }
             "open" => {
-                if let Some(path) = self.absolute(arg) {
+                if let Some(path) = self.absolute(arg).filter(|_| !self.remote()) {
                     host::open_url(&file_url(&path));
                 }
                 self.close_menu();
             }
             "open-folder-of" => {
                 let parent = arg.rsplit_once('/').map_or("", |(dir, _)| dir);
-                if let Some(path) = self.absolute(parent) {
+                if let Some(path) = self.absolute(parent).filter(|_| !self.remote()) {
                     host::open_url(&file_url(&path));
                 }
                 self.close_menu();
@@ -1519,20 +1543,21 @@ fn marks_plan<'a>(root: &str, worktrees_fresh: bool, worktrees: &'a [Worktree]) 
 }
 
 /// The tree's keys, as bound now, in a faint line.
-fn key_hints(sh: &Shared) -> El {
+fn key_hints(sh: &Shared, remote: bool) -> El {
     let key = |name: &str| {
         sh.tree_keys_of(name).first().map(|k| util::pretty_keys(k)).unwrap_or_default()
     };
     let mention =
         sh.mention_keys.iter().flatten().next().map(|k| util::pretty_keys(k)).unwrap_or_default();
     let hints = [
-        format!("{}{} move", key("prev"), key("next")),
-        format!("{} open", key("open")),
-        format!("{}{} fold", key("fold"), key("unfold")),
-        format!("{mention} mention"),
-        format!("{} diff", key("diff")),
-        format!("{} filter", key("filter")),
+        Some(format!("{}{} move", key("prev"), key("next"))),
+        Some(format!("{} open", key("open"))),
+        Some(format!("{}{} fold", key("fold"), key("unfold"))),
+        (!remote).then(|| format!("{mention} mention")),
+        Some(format!("{} diff", key("diff"))),
+        Some(format!("{} filter", key("filter"))),
     ];
+    let hints: Vec<String> = hints.into_iter().flatten().collect();
     div()
         .flex_none()
         .px(10.)
@@ -1543,7 +1568,7 @@ fn key_hints(sh: &Shared) -> El {
         .child(hints.join(" · "))
 }
 
-fn footer(selected: &str) -> El {
+fn footer(selected: &str, remote: bool) -> El {
     div()
         .flex_none()
         .flex_row()
@@ -1556,12 +1581,14 @@ fn footer(selected: &str) -> El {
         .text_xs()
         .text_color("text-faint")
         .child(div().flex_1().min_w_0().truncate().mono().child(sel_text(selected.to_owned())))
-        .child(
-            icon_button("message")
-                .size(20.)
-                .tooltip("Mention in composer")
-                .on_click(action("mention", selected)),
-        )
+        .when(!remote, |d| {
+            d.child(
+                icon_button("message")
+                    .size(20.)
+                    .tooltip("Mention in composer")
+                    .on_click(action("mention", selected)),
+            )
+        })
         .child(
             icon_button("copy")
                 .size(20.)

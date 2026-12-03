@@ -266,6 +266,9 @@ impl Plugin for Browser {
             .viewer("https", "page")
             .viewer("http", "page")
             .viewer("about", "page")
+            // Web views aren't drawn in another computer's view (a page's
+            // link opens in that computer's own browser instead).
+            .not_on_computers("page")
             .settings(SETTINGS, "Browser", "globe")
             .setting("default-page", "Default page", "homepage home new page start page browser")
             .setting("search-engine", "Search engine", "search duckduckgo google kagi perplexity browser")
@@ -287,6 +290,8 @@ impl Plugin for Browser {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        // Remote views going (`PhoneViewsChanged`) prune their state.
+        hal_sdk::panes::hear_remote_views();
         self.pages = session::load(PAGES_KEY).unwrap_or_default();
         self.history = util::restore(host::kv_get(HISTORY_KEY)).unwrap_or_default();
         self.default_page = host::kv_get(DEFAULT_PAGE_KEY).unwrap_or_default();
@@ -487,7 +492,7 @@ impl Plugin for Browser {
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
-            HostEvent::ViewsChanged => self.close_unshown(),
+            HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => self.close_unshown(),
             HostEvent::PluginsChanged => {
                 // Maybe the user answered the "web" question: try again.
                 self.waiting = false;
@@ -1523,7 +1528,7 @@ impl Browser {
     /// Close the pages nothing shows any more (here or in another workspace),
     /// and forget views that are gone.
     fn close_unshown(&mut self) {
-        let views = host::views();
+        let views = hal_sdk::panes::all_views();
         let settings_open = views.iter().any(|v| v.plugin == ID && v.surface == SETTINGS);
         if !settings_open {
             self.settings_synced = false;

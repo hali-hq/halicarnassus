@@ -117,6 +117,8 @@ struct PaneUi {
 
 #[derive(Default)]
 struct Viewer {
+    /// Views another device mounted (`mounted_elsewhere`), as first asked.
+    elsewhere: BTreeMap<u64, bool>,
     previews: preview::Previews,
     /// Open files: absolute path → handle.
     files: BTreeMap<String, u32>,
@@ -165,6 +167,8 @@ impl Plugin for Viewer {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        // Remote views going (`PhoneViewsChanged`) prune their state.
+        hal_sdk::panes::hear_remote_views();
         self.files = session::load(FILES_KEY).unwrap_or_default();
         self.wrap = host::kv_get(WRAP_KEY).is_some();
         // The commands are about the file in front of you: their keys work
@@ -267,8 +271,14 @@ impl Plugin for Viewer {
                 info.as_ref(),
                 current_lang,
                 lang_menu,
-                self.wrap,
-                available.then_some(preview),
+                Shown {
+                    wrap: self.wrap,
+                    preview: available.then_some(preview),
+                    remote: *self
+                        .elsewhere
+                        .entry(view.id)
+                        .or_insert_with(|| hal_sdk::remote::mounted_elsewhere(view)),
+                },
             ))
             .when(goto, |d| d.child(goto_bar(&key)))
             .when(find, |d| d.child(find_bar(view.id, &key, found.as_ref(), case_sensitive)))
@@ -282,7 +292,7 @@ impl Plugin for Viewer {
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
-            HostEvent::ViewsChanged => self.close_unshown(),
+            HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => self.close_unshown(),
             // Maybe the user answered the "read files" question: try again.
             HostEvent::PluginsChanged => self.waiting = false,
             HostEvent::KeybindingsChanged => self.send_keys(),
@@ -521,7 +531,8 @@ impl Viewer {
         if let Some(path) = self.views.get(&id) {
             return Some(path.clone());
         }
-        let view = host::views().into_iter().find(|v| v.id == id && v.plugin == ID)?;
+        let view =
+            hal_sdk::panes::all_views().into_iter().find(|v| v.id == id && v.plugin == ID)?;
         let r = Ref::parse(&view.reference)?;
         let path = markdown_location(r.id_of(Ref::FILE)?).0.to_owned();
         self.views.insert(id, path.clone());
@@ -807,7 +818,8 @@ impl Viewer {
     /// Forget views that are gone, and close the files no view shows any
     /// more (another workspace's panes count: their views come back).
     fn close_unshown(&mut self) {
-        let views = host::views();
+        // A paired computer's (or phone's) view of a file counts as shown.
+        let views = hal_sdk::panes::all_views();
         self.panes.sync_views(&views, ID);
         let on_screen: BTreeSet<&str> = views
             .iter()
@@ -824,6 +836,7 @@ impl Viewer {
         }
         let ours: BTreeSet<u64> = views.iter().filter(|v| v.plugin == ID).map(|v| v.id).collect();
         self.views.retain(|id, _| ours.contains(id));
+        self.elsewhere.retain(|id, _| ours.contains(id));
         let shown: BTreeSet<String> = views
             .into_iter()
             .filter(|v| v.plugin == ID)
@@ -886,14 +899,21 @@ impl Viewer {
 
 /// The file's name and folder, its size and line count, and buttons.
 /// The path, size and lines, the language (a menu), and buttons.
+/// How the header's file is shown: soft wrap, the markdown preview (none
+/// when there's none), and in another device's view.
+struct Shown {
+    wrap: bool,
+    preview: Option<bool>,
+    remote: bool,
+}
+
 fn header(
     view: u64,
     path: &str,
     info: Option<&FileInfo>,
     language: Option<String>,
     menu: Option<El>,
-    wrap: bool,
-    preview: Option<bool>,
+    Shown { wrap, preview, remote }: Shown,
 ) -> El {
     let status = match info {
         Some(info) if !info.done => {
@@ -928,7 +948,8 @@ fn header(
                 .child(sel_text(path.to_owned()))
                 .tooltip(path.to_owned()),
         )
-        .child(div().flex_none().child(status))
+        // Gives way before the buttons do, in a narrow pane.
+        .child(div().min_w_0().truncate().child(status))
         .when_some(preview, |d, active| {
             d.child(
                 div()
@@ -976,12 +997,15 @@ fn header(
                     .on_click(format!("go-to-line:{view}")),
             )
         })
-        .child(
-            icon_button("message")
-                .size(20.)
-                .tooltip("Mention in composer")
-                .on_click(format!("mention:{view}")),
-        )
+        // Another device's view: this Mac's composer isn't where it is.
+        .when(!remote, |d| {
+            d.child(
+                icon_button("message")
+                    .size(20.)
+                    .tooltip("Mention in composer")
+                    .on_click(format!("mention:{view}")),
+            )
+        })
         .child(
             icon_button("copy")
                 .size(20.)

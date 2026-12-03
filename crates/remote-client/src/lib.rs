@@ -35,17 +35,17 @@ mod wire;
 mod words;
 
 pub use client::{Action, Client};
-pub use mounts::{MountSpec, Mounts, Policy};
 pub use detail::{DetailKey, DetailState, DetailUpdate, MAX_HELD_BYTES as MAX_DETAIL_BYTES_HELD};
+pub use mounts::{MountSpec, Mounts, Policy};
 pub use session::{
-    Changes, Clock, Connection, Credentials, EARLIER_ITEMS, Effect, ExtOut, Extension, HeldOp,
-    HANDSHAKE_TIMEOUT_MS, HOLD_MS, MAX_HELD, OPEN_ITEMS, Options, PAIRING_CANCELLED,
+    Changes, Clock, Connection, Credentials, EARLIER_ITEMS, Effect, ExtOut, Extension,
+    HANDSHAKE_TIMEOUT_MS, HOLD_MS, HeldOp, MAX_HELD, OPEN_ITEMS, Options, PAIRING_CANCELLED,
     PAIRING_INTERRUPTED, PAIRING_MAX_MESSAGE, PAIRING_TIMED_OUT, PAIRING_TIMEOUT_MS, Responder,
     ServerPaths, Session,
 };
 pub use transcript::{MAX_HELD_ITEMS, RawPatch};
-pub use words::for_computer;
 pub use wire::WRITE_WINDOW;
+pub use words::for_computer;
 
 /// A secret (a pairing code, a device's token). Its `Debug` doesn't show it.
 #[derive(Clone, PartialEq, Eq)]

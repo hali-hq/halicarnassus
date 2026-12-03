@@ -18,6 +18,7 @@ fn diagrams() -> Catalog {
         }],
         panels: Vec::new(),
         links: Vec::new(),
+        entries: Vec::new(),
     }
 }
 

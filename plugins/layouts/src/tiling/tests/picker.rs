@@ -325,3 +325,37 @@ fn has_picker_query_tracks_active_picker_search() {
     t.menu = Some(3);
     assert!(t.has_picker_query());
 }
+
+/// In a workspace on another computer, what its plugins published for its
+/// picker replaces this Mac's entries of the same kinds; this Mac's other
+/// entries and the host's own items stay. A launcher there is an action.
+#[test]
+fn a_computers_published_entries_replace_this_macs_of_their_kinds() {
+    let mine = |plugin: &str, reference: &str| CatalogItem {
+        plugin: plugin.into(),
+        ..item(reference, "x")
+    };
+    let mut catalog = vec![
+        item("thread:t1", "A thread"),
+        mine("hal.changes", "hal.changes.pane:new"),
+        mine("hal.git-history", "hal.git-history:/here/repo"),
+        mine("hal.browser", "browser:new"),
+    ];
+    let theirs = vec![
+        mine("hal.changes", "remote:b1:hal.changes.pane:new#ctx={\"project\":\"/p\"}"),
+        mine("hal.git-history", "remote:b1:hal.git-history:/there/repo#ctx={\"project\":\"/p\"}"),
+    ];
+    with_computer_entries(&mut catalog, theirs);
+    let shown: Vec<&str> = catalog.iter().map(|i| i.entry.reference.as_str()).collect();
+    assert_eq!(
+        shown,
+        [
+            "thread:t1",
+            "browser:new",
+            "remote:b1:hal.changes.pane:new#ctx={\"project\":\"/p\"}",
+            "remote:b1:hal.git-history:/there/repo#ctx={\"project\":\"/p\"}",
+        ]
+    );
+    assert!(is_launcher(shown[2]) && !is_place(shown[2]));
+    assert!(!is_launcher(shown[3]));
+}

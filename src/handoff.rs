@@ -109,6 +109,11 @@ pub struct Handoff {
     /// Older builds didn't put one up.
     #[serde(default)]
     curtain: Option<curtain::CurtainHandoff>,
+    /// The thread on another computer the user was in (it isn't saved, so
+    /// it lasts only across a restart in place). Older builds didn't hand
+    /// it over.
+    #[serde(default)]
+    remote_active: Option<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -423,6 +428,11 @@ pub fn discard_unclaimed() {
     }
 }
 
+/// The thread on another computer the user was in before the restart.
+pub fn take_remote_active() -> Option<String> {
+    take(|h| h.remote_active.take()).flatten()
+}
+
 pub fn take_processes() -> Vec<processes::ProcHandoff> {
     take(|h| std::mem::take(&mut h.processes)).unwrap_or_default()
 }
@@ -673,6 +683,7 @@ fn hand_over_and_exec(
         log: crate::log::export(),
         scrolls: plugins::scrolls::export(cx),
         curtain,
+        remote_active: app_state::get(cx).read(cx).remote_active().map(str::to_owned),
     };
     let path = dir.join("handoff.json");
     let json = serde_json::to_vec(&handoff).map_err(|err| err.to_string())?;

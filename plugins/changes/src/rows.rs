@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 /// How the list is laid out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Layout {
     /// In git's order, each file with its folder.
     Flat,
@@ -20,7 +20,7 @@ pub enum Layout {
 }
 
 /// One row of the list.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Row {
     /// A folder's heading (grouped): the folder ("" for the top) and how
     /// many files it has.
@@ -32,7 +32,7 @@ pub enum Row {
 }
 
 /// A folder's row in the tree.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Folder {
     /// From the top: what folding goes by.
     pub path: String,

@@ -196,6 +196,8 @@ impl Plugin for Terminal {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        // Remote views going (`PhoneViewsChanged`) prune their launchers.
+        hal_sdk::panes::hear_remote_views();
         if let Some(saved) = util::restore::<Terminal>(previous) {
             *self = saved;
         }
@@ -228,6 +230,21 @@ impl Plugin for Terminal {
         let id = Ref::of(view)
             .and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned))
             .unwrap_or_default();
+        // Another device's view of the launcher: no shell here that it
+        // can't type into (its terminals are read-only until T-w0ki).
+        if id == "new" && hal_sdk::remote::mounted_elsewhere(view) {
+            return div()
+                .size_full()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .p(16.)
+                .text_sm()
+                .text_color("text-muted")
+                .child(
+                    "Open a terminal on that computer: here its terminals can only be watched.",
+                );
+        }
         let id = if id == "new" { self.launch(view.id) } else { id };
         self.take_focus(view.id, &id);
         self.single(view.id, &id)
@@ -543,15 +560,14 @@ impl Terminal {
                     }
                 }
             }
+            HostEvent::PhoneViewsChanged => self.forget_launched(),
             HostEvent::ViewsChanged => {
                 // If a command opened LAUNCHER only to display an error and
                 // revealed an existing launcher instead of mounting a new one,
                 // don't leave this flag stuck for the next brand-new launcher.
                 self.pending_error_opening = false;
                 let views = host::views();
-                if !self.launched.is_empty() {
-                    self.launched.retain(|view, _| views.iter().any(|v| v.id == *view));
-                }
+                self.forget_launched();
                 if !self.pending_launches.is_empty() {
                     let offscreen = host::offscreen();
                     self.sync_pending_views(&views, &offscreen);
@@ -686,6 +702,15 @@ impl Terminal {
     /// shell, which the pane then shows instead (once per view). Returns its
     /// id; "" if it couldn't start, and the pane says why. While a launcher
     /// waits for permission or shows an error, it doesn't try again.
+    /// Forget the launchers no view shows any more: this window's, and
+    /// those other devices mounted (`all_views`).
+    fn forget_launched(&mut self) {
+        if !self.launched.is_empty() {
+            let views = hal_sdk::panes::all_views();
+            self.launched.retain(|view, _| views.iter().any(|v| v.id == *view));
+        }
+    }
+
     fn launch(&mut self, view: u64) -> String {
         if let Some(id) = self.launched.get(&view) {
             return id.clone();

@@ -758,6 +758,8 @@ pub fn publish(plugin: &str, entries: Vec<t::CatalogEntry>, cx: &mut App) {
         screen.catalogs.insert(plugin.to_owned(), entries);
     }
     registry::broadcast(t::HostEvent::CatalogChanged, cx);
+    // Paired computers' pane pickers list them too.
+    crate::remote::published_changed(cx);
 }
 
 fn same_status(a: Option<&t::EntryStatus>, b: Option<&t::EntryStatus>) -> bool {
@@ -900,20 +902,19 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
             }));
         }
     }
-    let loaded: Vec<String> = registry.loaded_ids(config);
-    if let Some(screen) = cx.try_global::<Screen>() {
-        for (plugin, entries) in &screen.catalogs {
-            if loaded.contains(plugin) {
-                out.extend(
-                    entries
-                        .iter()
-                        .cloned()
-                        .map(|entry| t::CatalogItem { plugin: plugin.clone(), entry }),
-                );
-            }
-        }
-    }
+    out.extend(published(cx).into_iter().map(|(plugin, entry)| t::CatalogItem { plugin, entry }));
     out
+}
+
+/// What loaded plugins published for the pane picker (`publish-catalog`),
+/// by plugin, in the order [`catalog`] lists them.
+pub fn published(cx: &App) -> Vec<(String, t::CatalogEntry)> {
+    let Some(screen) = cx.try_global::<Screen>() else { return Vec::new() };
+    let loaded = cx.global::<PluginRegistry>().loaded_ids(cx.global::<super::config::UiConfig>());
+    (screen.catalogs.iter())
+        .filter(|(plugin, _)| loaded.contains(plugin))
+        .flat_map(|(plugin, entries)| entries.iter().map(|e| (plugin.clone(), e.clone())))
+        .collect()
 }
 
 /// Forget what a plugin published (it was disabled or removed).

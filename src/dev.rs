@@ -81,7 +81,9 @@
 //! - `HAL_DEV_COMPUTERS=1`            let `hal computers` pair, confirm, rename and forget computers
 //!   (Settings → Computers' actions), so two test instances pair without the UI:
 //!   `hal computers add <file>` reads the pairing link from a file, so it's never in a command
-//!   or its output; `hal computers` then shows the digits to compare (`src/computers/`)
+//!   or its output; `hal computers` then shows the digits to compare (`src/computers/`).
+//!   A release build then takes loopback links too, as a debug build does, so two release
+//!   test instances pair with each other for measuring
 //! - `HAL_SECRETS_FILE=1`             keep paired computers' keys in `<data>/remote/computer-keys.json`
 //!   (0600), as off the Mac, instead of the login Keychain: a test instance's debug build would
 //!   otherwise leave items there that a rebuild must ask the user to unlock

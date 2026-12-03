@@ -15,10 +15,18 @@
 //!
 //! Subscribe to [`crate::interests::Topic::Views`] and call [`Panes::sync`] (or
 //! [`Panes::sync_views`] / [`Panes::sync_views_matching`]) on
-//! [`crate::HostEvent::ViewsChanged`], and [`Panes::learn`] at the start of
+//! [`crate::HostEvent::ViewsChanged`] and
+//! [`crate::HostEvent::PhoneViewsChanged`], and [`Panes::learn`] at the start of
 //! `render` and `handle`. Multi-surface plugins (those with drawer sections or
 //! summaries alongside panes) should use [`Panes::sync_matching`] or
 //! [`Panes::sync_views_matching`] so non-pane views aren't tracked as panes.
+//!
+//! Views another device mounted (a paired computer's pane, a phone's; they're
+//! in `host::phone_views()`, with slot [`REMOTE_SLOT`]) have no slot here:
+//! each keeps its state under its view id (its [`Panes::key`] is
+//! `view-<id>`, [`Panes::slot`] stays `None`) for as long as it's mounted.
+//! Pass [`all_views`] to the sync so they count as live, and sync on
+//! `PhoneViewsChanged` too: unmounting one sends that, not `ViewsChanged`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,6 +38,31 @@ pub const DEFAULT_MAX_KEPT: usize = 64;
 /// Prefix of an interim key before a view's slot is known (`view-<id>`).
 const INTERIM_PREFIX: &str = "view-";
 
+/// The slot `host::phone_views()` gives every view another device mounted.
+pub const REMOTE_SLOT: &str = "phone";
+
+/// Every view of yours that's live: this window's (`host::views()`) and
+/// those other devices mounted (`host::phone_views()`), for
+/// [`Panes::sync_views`] and [`Panes::sync_views_matching`].
+pub fn all_views() -> Vec<ViewEntry> {
+    let mut views = host::views();
+    views.extend(host::phone_views());
+    views
+}
+
+/// Hear [`crate::HostEvent::PhoneViewsChanged`] from now on: the host
+/// sends it only to a plugin that has read `host::phone_views()`. Call it
+/// in `init` if you sync on that event, so a view another device mounts
+/// and unmounts before this Mac's window changes is still forgotten.
+pub fn hear_remote_views() {
+    host::phone_views();
+}
+
+/// Whether `view` is in a slot of this window (not mounted by another device).
+fn slotted(view: &ViewEntry) -> bool {
+    !view.slot.is_empty() && view.slot != REMOTE_SLOT
+}
+
 /// Per-pane UI state `T`, keyed by layout slot with first-render fallback and
 /// bounded pruning of closed panes.
 #[derive(Debug, Clone)]
@@ -39,7 +72,8 @@ pub struct Panes<T> {
     /// State for panes whose slot is known, keyed by slot.
     panes: BTreeMap<String, T>,
     /// State for views seen on their first render before `host::views()` listed
-    /// them; moved into `panes` once the slot is learned.
+    /// them, moved into `panes` once the slot is learned; and for views
+    /// another device mounted, for as long as they're mounted.
     interim: BTreeMap<u64, T>,
     /// Monotonic touch order per slot, so pruning drops the oldest off-screen
     /// panes first.
@@ -126,16 +160,18 @@ impl<T> Panes<T> {
     /// fetched, or in tests).
     pub fn learn_from(&mut self, view: u64, views: &[ViewEntry]) -> Option<&str> {
         if !self.slots.contains_key(&view)
-            && let Some(entry) = views.iter().find(|v| v.id == view && !v.slot.is_empty())
+            && let Some(entry) = views.iter().find(|v| v.id == view && slotted(v))
         {
             self.bind(view, entry.slot.clone());
         }
         self.slots.get(&view).map(String::as_str)
     }
 
-    /// Reconcile with `host::views()` on [`crate::HostEvent::ViewsChanged`]:
-    /// learn slots for `plugin`'s newly mounted views, forget dead view ids,
-    /// and prune the oldest off-screen panes past `max_kept`.
+    /// Reconcile with [`all_views`] (this window's views and those other
+    /// devices mounted) on [`crate::HostEvent::ViewsChanged`] and
+    /// [`crate::HostEvent::PhoneViewsChanged`]: learn slots for `plugin`'s
+    /// newly mounted views, forget dead view ids, and prune the oldest
+    /// off-screen panes past `max_kept`.
     ///
     /// Returns any `(key, state)` entries that were dropped (pruned off-screen
     /// slots, dead interim views, and interim entries superseded by existing
@@ -144,7 +180,7 @@ impl<T> Panes<T> {
     /// Multi-surface plugins should use [`Self::sync_matching`] instead so
     /// non-pane surfaces (e.g. summaries or drawer sections) aren't tracked.
     pub fn sync(&mut self, plugin: &str) -> Vec<(String, T)> {
-        let views = host::views();
+        let views = all_views();
         self.sync_views(&views, plugin)
     }
 
@@ -156,7 +192,7 @@ impl<T> Panes<T> {
     /// Like [`Self::sync`], tracking only views for which `keep` returns `true`
     /// (for multi-surface plugins that only want pane surfaces in `Panes`).
     pub fn sync_matching(&mut self, keep: impl FnMut(&ViewEntry) -> bool) -> Vec<(String, T)> {
-        let views = host::views();
+        let views = all_views();
         self.sync_views_matching(&views, keep)
     }
 
@@ -173,7 +209,7 @@ impl<T> Panes<T> {
     ) -> Vec<(String, T)> {
         let matched: Vec<&ViewEntry> = views.iter().filter(|v| keep(v)).collect();
         let mut dropped = Vec::new();
-        for v in matched.iter().filter(|v| !v.slot.is_empty()) {
+        for v in matched.iter().filter(|v| slotted(v)) {
             if !self.slots.contains_key(&v.id) {
                 let (_, discarded) = self.bind_inner(v.id, v.slot.clone());
                 if let Some(state) = discarded {
@@ -191,7 +227,7 @@ impl<T> Panes<T> {
             }
         }
         let on_screen: BTreeSet<&str> =
-            matched.iter().filter(|v| !v.slot.is_empty()).map(|v| v.slot.as_str()).collect();
+            matched.iter().filter(|v| slotted(v)).map(|v| v.slot.as_str()).collect();
         for slot in &on_screen {
             if self.panes.contains_key(*slot) {
                 self.touch(slot);
@@ -217,7 +253,7 @@ impl<T> Panes<T> {
     }
 
     /// The learned slot of `view`, or `None` before it has been seen in
-    /// `host::views()`.
+    /// `host::views()`, and always for a view another device mounted.
     pub fn slot(&self, view: u64) -> Option<&str> {
         self.slots.get(&view).map(String::as_str)
     }
@@ -511,6 +547,26 @@ mod tests {
         assert_eq!(pruned, vec![("pane-3".to_owned(), 13)]);
         assert_eq!(panes.by_slot("pane-1"), Some(&11));
         assert_eq!(panes.by_slot("pane-4"), Some(&4));
+    }
+
+    #[test]
+    fn a_remote_view_keeps_its_own_state_while_mounted() {
+        let mut panes: Panes<u32> = Panes::new();
+        let views = [entry(1, "hal.test", "pane-1"), entry(9, "hal.test", REMOTE_SLOT)];
+        *panes.get_or_default(9) = 5;
+        *panes.get_or_default(1) = 3;
+        panes.sync_views(&views, "hal.test");
+        // Not bound to the shared "phone" slot: its own, by view id.
+        assert_eq!(panes.slot(9), None);
+        assert_eq!(panes.key(9), "view-9");
+        assert_eq!(panes.get(9), Some(&5));
+        assert_eq!(panes.slot(1), Some("pane-1"));
+        // A second remote view doesn't share the first's state.
+        assert_eq!(panes.get(10), None);
+        // Unmounted: forgotten.
+        panes.sync_views(&views[..1], "hal.test");
+        assert_eq!(panes.get(9), None);
+        assert_eq!(panes.get(1), Some(&3));
     }
 
     #[test]

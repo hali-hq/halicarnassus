@@ -295,6 +295,30 @@ impl Lines {
     }
 }
 
+/// Spans for each of `lines` (a file's first lines, in order) in
+/// `language` (a name or an extension). None if it isn't a known language,
+/// or the lines are too big to do at once (more than [`MAX_LINES_TEXT`]).
+pub fn lines<S: AsRef<str>>(language: &str, lines: &[S]) -> Option<Vec<Spans>> {
+    let size: usize = lines.iter().map(|l| l.as_ref().len()).sum();
+    if size > MAX_LINES_TEXT {
+        return None;
+    }
+    let mut state = Lines::new(Language::named(language)?);
+    Some(
+        lines
+            .iter()
+            .map(|line| {
+                let mut spans = Spans::new();
+                state.line(line.as_ref(), 0, &mut spans);
+                spans
+            })
+            .collect(),
+    )
+}
+
+/// The most text [`lines`] highlights at once.
+const MAX_LINES_TEXT: usize = 256 << 10;
+
 // ---- Code blocks ---------------------------------------------------------------------
 
 /// A code block highlighted before, kept so the same text (a message drawn

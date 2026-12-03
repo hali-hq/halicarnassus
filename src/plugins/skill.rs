@@ -524,6 +524,8 @@ Read these before writing code:
   `prop(view, "link")`); without it the phone's browser. `host::phone_views()` lists your views
   a phone has mounted (`views()` lists only the Mac's window), and
   `HostEvent::PhoneViewsChanged` says when that changed: stop work for views that went.
+  A timer set while handling one of their events fires as that view's; one set while
+  rendering is this Mac's own, and answers "where am I" from this Mac's window.
 - Panels in panels on the phone: a `mount(..)` in a phone view works there too, for a panel
   with a phone layout (others show "has no phone layout"). The app mounts that panel as a
   view of its own (its `view.form_factor`, `view.project` and `view.thread` its parent's),

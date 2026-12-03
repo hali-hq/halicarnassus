@@ -399,7 +399,13 @@ impl Views {
         }
         let count = count.min(hal_remote_proto::MAX_FILE_LINES);
         let lines = tracker::file_lines(start, count);
-        Ok(Response::FileLines { start, lines, total: tracker::FILE_LINES, done: true })
+        Ok(Response::FileLines {
+            start,
+            lines,
+            total: tracker::FILE_LINES,
+            done: true,
+            language: None,
+        })
     }
 
     /// Every two seconds: the consoles' terminals have new output. Each

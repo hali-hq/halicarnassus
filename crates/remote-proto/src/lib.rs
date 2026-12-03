@@ -195,8 +195,9 @@ pub use rich::{
 };
 
 pub use view::{
-    Catalog, FenceClaim, FormFactor, InputEvent, KeyOffer, LinkOffer, LinkOrigin, ListRow,
-    PanelOffer, PanelScope, VectorScene, ViewCommand, ViewNode, link_matches, link_pattern_ok,
+    Catalog, EntryOffer, FenceClaim, FormFactor, InputEvent, KeyOffer, LinkOffer, LinkOrigin,
+    ListRow, PanelOffer, PanelScope, VectorScene, ViewCommand, ViewNode, link_matches,
+    link_pattern_ok,
 };
 
 /// The protocol version both sides must speak. See "Compatibility" above.
@@ -649,6 +650,11 @@ pub enum Response {
         lines: Vec<String>,
         total: u64,
         done: bool,
+        /// The language the host highlights the file as (`Rust`), as its
+        /// viewer says; none for plain text. A computer draws the lines in
+        /// its colours. Absent from an older host.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
     },
     /// Done, nothing to say.
     Done,
@@ -1360,7 +1366,9 @@ pub enum Hosts {
     /// private address ([`lan_addr_ok`]).
     Strict,
     /// Also loopback and any `<name>:<port>` for `ts` (`127.0.0.1`, the
-    /// emulator's `10.0.2.2`): debug builds only.
+    /// emulator's `10.0.2.2`): debug builds, and a release build started
+    /// with `HAL_DEV_COMPUTERS` (a test instance, to pair two release
+    /// builds for measuring). Nothing a plugin or a client does sets it.
     Any,
 }
 

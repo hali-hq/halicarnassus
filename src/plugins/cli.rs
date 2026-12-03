@@ -983,6 +983,7 @@ pub(super) fn open(opts: &OpenArgs, thread: Option<&str>, cx: &mut App) -> Resul
         None => opts,
     };
     let reference = &opts.reference;
+    crate::computers::panels::reopened(reference, cx);
     // Another computer's panel is resolved there, never by a plugin here:
     // it goes in a pane, as any reference does.
     let remote = crate::computers::panels::parse(reference).is_some();

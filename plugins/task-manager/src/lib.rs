@@ -190,6 +190,8 @@ impl Plugin for TaskManager {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        // Remote views going (`PhoneViewsChanged`) prune their state.
+        hal_sdk::panes::hear_remote_views();
         // The figures refresh on the panel's own timer. Rows are named
         // after their threads (`threads`), panes are keyed by slot (`views`),
         // and the footer shows the keys (`keybindings`).
@@ -292,7 +294,7 @@ impl Plugin for TaskManager {
                 self.keys = None;
                 host::request_render();
             }
-            HostEvent::ViewsChanged => {
+            HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => {
                 self.panes.sync(ID);
             }
             _ => {}

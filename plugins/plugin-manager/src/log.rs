@@ -267,7 +267,7 @@ impl Logs {
             return;
         }
         self.ticking = None;
-        let on_screen: Vec<String> = host::views()
+        let on_screen: Vec<String> = hal_sdk::panes::all_views()
             .iter()
             .filter(|v| v.plugin == ID)
             .filter_map(|v| shown_key(&v.reference))

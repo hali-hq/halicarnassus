@@ -299,6 +299,20 @@ impl AppState {
     /// line) gets a fresh thread; otherwise we return to the last active thread,
     /// else a new one in the first project, else there's none.
     pub fn new(explicit_project: Option<PathBuf>, index: Index, cx: &mut Context<Self>) -> Self {
+        // A thread on another computer the user was in before a restart in
+        // place, unless a project was asked for.
+        let remote = explicit_project.is_none().then(crate::handoff::take_remote_active).flatten();
+        Self::new_with(explicit_project, index, remote, cx)
+    }
+
+    /// [`AppState::new`], with the remote thread the user was in before a
+    /// restart in place (`remote`): still the one they're in.
+    fn new_with(
+        explicit_project: Option<PathBuf>,
+        index: Index,
+        remote: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut this = AppState {
             projects: Vec::new(),
             active: None,
@@ -358,7 +372,10 @@ impl AppState {
         let restored = index.active_thread.as_deref().and_then(|id| this.thread(id, cx));
         match (explicit_project, restored) {
             (Some(path), _) => this.add_project(path, cx),
+            // The last local thread stays the local one under a remote one.
             (None, Some(thread)) => this.activate(thread, cx),
+            // In a remote thread: no new local one to go to instead.
+            (None, None) if remote.is_some() => {}
             // No project: none until the user picks a folder (onboarding,
             // or the empty state's "Add project…"), never the home folder.
             (None, None) => {
@@ -366,6 +383,11 @@ impl AppState {
                     this.add_project(path, cx);
                 }
             }
+        }
+        // Still the one they're in (its computer reconnects soon). After
+        // activating, which leaves a remote thread.
+        if let Some(id) = remote {
+            this.remote_active = Some(id);
         }
         this
     }
@@ -3063,6 +3085,37 @@ mod tests {
         );
         assert_eq!(r.model.as_deref(), Some("hal.codex:gpt-5.4"));
         assert_eq!(r.effort.as_deref(), Some("low"));
+    }
+
+    /// The remote thread the user was in before a restart in place stays
+    /// the active one: with a local project open and no local thread saved
+    /// as active, no new local thread takes its place, now or once what
+    /// opening the project defers has run.
+    #[test]
+    fn a_restart_in_place_keeps_a_remote_active_thread_over_a_local_project() {
+        let app = gpui::TestAppContext::single();
+        let project =
+            std::env::temp_dir().join(format!("hal-remote-active-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&project).unwrap();
+        let index = Index {
+            projects: vec![store::ProjectEntry {
+                path: project.clone(),
+                threads: Vec::new(),
+                icon: None,
+                pinned: Vec::new(),
+            }],
+            ..Index::default()
+        };
+        let remote = "remote:0123456789abcdef:t-1".to_owned();
+        let state =
+            app.update(|cx| cx.new(|cx| AppState::new_with(None, index, Some(remote.clone()), cx)));
+        app.run_until_parked();
+        app.update(|cx| {
+            let state = state.read(cx);
+            assert_eq!(state.active_id(cx).as_deref(), Some(remote.as_str()));
+            assert!(state.active.is_none(), "no new local thread opened for it");
+        });
+        std::fs::remove_dir_all(&project).ok();
     }
 
     #[test]

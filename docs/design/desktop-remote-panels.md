@@ -108,6 +108,13 @@ Today one catalog feeds Welcome, every connection's updates, mount checks and pr
   B's window would, so placement needs no new declaration. `PanelOffer` gains
   those as optional fields. Windows, layouts, `desktop: false` panels and panels with
   `computers: false` are never offered.
+- The computer catalog also lists what B's plugins published for B's own pane picker
+  (`publish-catalog`: Changes' and Git history's launchers, a repository's history), as
+  `entries` with their reference, title, icon, detail and a project plugin's project. B
+  rebuilds it when they change, not per connection. A's picker lists them under B in place of
+  A's own entries of the same kinds, opening `remote:<B>:<reference>` with the workspace's
+  context (stage 1c). A mount of such a reference goes through B's check for references, as
+  a file a remote view opened does.
 - Every send, mount and prune picks the connection's own catalog. A test runs an old phone
   and a new desktop on one B at the same time, across a hot swap and a restart in place
   before plugins load.

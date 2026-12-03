@@ -595,7 +595,7 @@ impl HalClient {
     ) -> Result<FileLines, ClientError> {
         let count = count.min(proto::MAX_FILE_LINES);
         match self.call(Request::FileLines { view, file, start, count }).await? {
-            Response::FileLines { start, lines, total, done } => {
+            Response::FileLines { start, lines, total, done, .. } => {
                 Ok(FileLines { start, lines, total, done })
             }
             _ => Err(ClientError::Unexpected),

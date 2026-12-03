@@ -336,7 +336,19 @@ pub fn session(info: &ThreadInfo) -> El {
                 None => row("Cost", sel_text(format!("${:.4}", info.total_cost))),
             })
         })
+        // A thread on another computer: what that computer's plugins add
+        // here (its Token usage's cost, which has the thread's usage; this
+        // Mac's has none), drawn by it. Nothing when it has none, or
+        // doesn't share its panels.
+        .when_some(is_remote.then(|| remote_cost(&info.id)).flatten(), |d, cost| d.child(cost))
         .child(row("Folder", faint_mono(display_folder)))
+}
+
+/// The Session section's cost for a thread on another computer: the part
+/// that computer's plugins add at [`SESSION_POINT`], mounted from there.
+fn remote_cost(thread: &str) -> Option<El> {
+    let cost = host::computer_panels(thread, SESSION_POINT).ok()?.into_iter().next()?;
+    Some(mount(section_ref(&cost.panel), "session-cost", thread_props(thread)).h_auto())
 }
 
 fn resume_hint(provider: Option<&str>) -> Option<&'static str> {

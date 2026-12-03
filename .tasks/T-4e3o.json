@@ -11,6 +11,12 @@
       "by": "Paulius Imbrasas",
       "text": "Correction: the third stage 1 issue is T-cm5e (not T-wapu).",
       "thread": "Pairing Macs for session sharing"
+    },
+    {
+      "at": 1796263423,
+      "by": "Paulius Imbrasas",
+      "text": "Stage 1 is complete on main: T-tekg (84bcac2c), T-mxmq (ec0b09e3) and T-cm5e. Remaining, each its own issue: T-ughg (one Remote section in Settings), T-68vw (a computer's app panels in its sidebar section), T-ap35 (fidelity), T-w0ki (interactive terminals), T-o5k4 (keys by name everywhere, hints follow focus), T-8x4m (launchers declared by plugins), T-f6zw (tab strip keeps the current tab in view), and T-hbpb (per-view state, backlog).",
+      "thread": "Pairing Macs for session sharing"
     }
   ],
   "created": 1796235704,
@@ -23,5 +29,5 @@
   "size": "xl",
   "status": "todo",
   "title": "Remote panels: a paired computer's thread and project panels drawn by that computer",
-  "updated": 1796237628
+  "updated": 1796263423
 }

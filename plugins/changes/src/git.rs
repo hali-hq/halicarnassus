@@ -157,7 +157,7 @@ pub enum Mode {
     Working,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FileChange {
     /// From the top of the checkout.
     pub path: String,

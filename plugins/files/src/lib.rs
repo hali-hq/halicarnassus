@@ -102,6 +102,11 @@ const TREE_KEYS: [(&str, &str, &[&str]); 7] = [
 ];
 /// The plugin with the diff view (`show-diff <thread> <file>`).
 const CHANGES: &str = "hal.changes";
+/// Pane keys of views another device mounted (`host::phone_views`: a paired
+/// computer's pane, or a phone's), by view id: they aren't in this window's
+/// slots. Never saved: the view's id is gone after a restart, and the
+/// device mounts it again as a new one.
+pub(crate) const REMOTE_PANE: &str = "remote/";
 const INDENT: f32 = 14.;
 
 /// What survives reloads and restarts.
@@ -209,6 +214,11 @@ impl Plugin for Files {
         if let Some(state) = state {
             self.load(state);
         }
+        // Another device's panes, carried over a hot swap: only those still
+        // mounted (after a restart in place none are, and ids start over).
+        let mounted: BTreeSet<String> =
+            host::phone_views().iter().map(|v| format!("{REMOTE_PANE}{}", v.id)).collect();
+        self.panes.retain(|key, _| !key.starts_with(REMOTE_PANE) || mounted.contains(key));
         if self.panes.is_empty() {
             self.legacy = session::load::<Saved>(LEGACY_KEY).or_else(|| util::restore(previous));
         }
@@ -254,8 +264,10 @@ impl Plugin for Files {
             return div().size_full();
         };
         let Files { sh, panes, legacy, focus_filter, .. } = self;
-        let pane =
-            panes.entry(key.clone()).or_insert_with(|| Pane::new(key, &sh.here(), legacy.take()));
+        // The one panel's state from before panes had their own goes to a
+        // pane of this Mac's, not to another device's view.
+        let legacy = if key.starts_with(REMOTE_PANE) { None } else { legacy.take() };
+        let pane = panes.entry(key.clone()).or_insert_with(|| Pane::new(key, &sh.here(), legacy));
         pane.view = Some(view.id);
         let now = host::now();
         if now.saturating_sub(pane.saved.seen) >= SEEN_SECS {
@@ -365,6 +377,7 @@ impl Plugin for Files {
             // You picked a thread (the sidebar, ⌘K, a pane's picker); one an
             // agent opened doesn't count.
             HostEvent::ActiveThreadChanged(Some(thread)) if by_user() => self.note_thread(thread),
+            HostEvent::PhoneViewsChanged => self.forget_remote_panes(),
             _ => {}
         }
     }
@@ -382,11 +395,21 @@ impl Files {
             .collect();
     }
 
+    /// Every pane's state, for a hot swap (`save_state`): view ids last
+    /// through it, so another device's panes carry on too.
     fn state(&self) -> State {
         State {
             panes: self.panes.iter().map(|(key, pane)| (key.clone(), pane.saved.clone())).collect(),
             last_thread: self.sh.last_thread.clone(),
         }
+    }
+
+    /// What's written to session state and disk: this Mac's panes only.
+    /// Another device's view is mounted again as a new one after a restart.
+    fn saved_state(&self) -> State {
+        let mut state = self.state();
+        state.panes.retain(|key, _| !key.starts_with(REMOTE_PANE));
+        state
     }
 
     /// Write the state if a pane's changed.
@@ -401,7 +424,7 @@ impl Files {
     }
 
     fn save(&mut self) {
-        let state = self.state();
+        let state = self.saved_state();
         session::save(STATE_KEY, &state);
         let lasting = util::save(&state.lasting());
         if lasting.is_some() && self.on_disk != lasting {
@@ -422,9 +445,19 @@ impl Files {
         if let Some(key) = self.keys.get(&id) {
             return Some(key.clone());
         }
-        let key = pane_key(&host::views(), id)?;
+        let key =
+            pane_key(&host::views(), id).or_else(|| remote_pane_key(&host::phone_views(), id))?;
         self.keys.insert(id, key.clone());
         Some(key)
+    }
+
+    /// Forget the panes of remote views that were unmounted.
+    fn forget_remote_panes(&mut self) {
+        let mounted: BTreeSet<u64> = host::phone_views().iter().map(|v| v.id).collect();
+        self.keys.retain(|id, key| !key.starts_with(REMOTE_PANE) || mounted.contains(id));
+        let keys = &self.keys;
+        self.panes
+            .retain(|key, _| !key.starts_with(REMOTE_PANE) || keys.values().any(|k| k == key));
     }
 
     /// The pane commands act on: the Files pane with the keyboard, else the
@@ -524,7 +557,11 @@ impl Files {
                     pane.stale = true;
                 }
             }
-            "open-project" => host::open_folder(),
+            // This Mac's folder chooser: not for another device's pane.
+            "open-project" if !from.as_deref().is_some_and(|k| k.starts_with(REMOTE_PANE)) => {
+                host::open_folder();
+            }
+            "open-project" => {}
             _ => {
                 let Some(key) = from.or_else(|| self.command_pane()) else {
                     // No Files pane on screen: the worktree keys show one.
@@ -900,9 +937,47 @@ fn menu_separator() -> El {
 
 export_plugin!(Files, worker: listing::Lister);
 
+/// The pane key of view `id` if another device mounted it (it's in
+/// `host::phone_views`, not in this window's slots): one pane per view.
+fn remote_pane_key(remote: &[ViewEntry], id: u64) -> Option<String> {
+    remote.iter().any(|v| v.id == id).then(|| format!("{REMOTE_PANE}{id}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(id: u64, slot: &str, parent: Option<u64>) -> ViewEntry {
+        ViewEntry {
+            id,
+            plugin: ID.into(),
+            surface: "files".into(),
+            reference: PANEL.into(),
+            props: String::new(),
+            parent,
+            slot: slot.into(),
+        }
+    }
+
+    #[test]
+    fn a_remote_view_is_its_own_pane_and_isnt_saved() {
+        // Not in this window's slots, but another device mounted it.
+        assert_eq!(pane_key(&[], 7), None);
+        let remote = [entry(7, "phone", None)];
+        assert_eq!(remote_pane_key(&remote, 7).as_deref(), Some("remote/7"));
+        assert_eq!(remote_pane_key(&remote, 8), None);
+
+        let mut files = Files::default();
+        files.panes.insert("remote/7".into(), Pane::restored("remote/7".into(), Saved::default()));
+        files.panes.insert(
+            "hal.layouts/pane-1".into(),
+            Pane::restored("hal.layouts/pane-1".into(), Saved::default()),
+        );
+        let saved: Vec<String> = files.saved_state().panes.into_keys().collect();
+        assert_eq!(saved, ["hal.layouts/pane-1"]);
+        // A hot swap carries both over.
+        assert_eq!(files.state().panes.len(), 2);
+    }
 
     fn paths(list: &[&str]) -> Vec<String> {
         let mut v: Vec<String> = list.iter().map(|s| (*s).to_owned()).collect();

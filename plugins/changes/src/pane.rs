@@ -146,10 +146,11 @@ pub fn rows_id(pane_key: &str) -> String {
     format!("pane-rows:{pane_key}")
 }
 
-/// What the panes on screen and in tabs behind others show.
+/// What the panes on screen, in tabs behind others and mounted by another
+/// device show.
 pub fn shown_sources() -> Vec<Source> {
     let prefix = format!("{PANE_KIND}:");
-    let mut sources: Vec<Source> = host::views()
+    let mut sources: Vec<Source> = hal_sdk::panes::all_views()
         .into_iter()
         .map(|v| v.reference)
         .chain(host::offscreen())
@@ -192,11 +193,15 @@ impl Changes {
                     // Have the pane show what the workspace is about instead.
                     None => {
                         if let Some(here) = Source::here() {
-                            host::call_plugin(
-                                LAYOUTS,
-                                "show-instead",
-                                &[reference, here.reference()],
-                            );
+                            // Another device's view stays a launcher showing
+                            // it: this Mac's window isn't where it is.
+                            if !hal_sdk::remote::mounted_elsewhere(view) {
+                                host::call_plugin(
+                                    LAYOUTS,
+                                    "show-instead",
+                                    &[reference, here.reference()],
+                                );
+                            }
                             pane.launched = Some(here.clone());
                             focus = true;
                             source = here;
@@ -270,16 +275,38 @@ impl Changes {
             Some(Scanned::Ready(scan)) if scan.files.is_empty() => {
                 Err(message("No changes.", Some(no_changes_hint(scan.mode))))
             }
-            Some(Scanned::Ready(scan)) => Ok(self.file_rows(folder, Some(view.id), scan, |ix| {
-                action("pick", format!("{folder}|{ix}"))
-            })),
+            Some(Scanned::Ready(_)) => Ok(()),
         };
-        let rows = match rows {
-            Ok(rows) => rows,
-            Err(shown) => return shown,
-        };
+        if let Err(shown) = rows {
+            self.pane_rows.remove(&rows_id(&self.panes.key(view.id)));
+            return shown;
+        }
         let key = self.panes.key(view.id);
-        let list = div().id(rows_id(&key)).size_full().scroll_y().flex_col().py(6.).children(rows);
+        let list_id = rows_id(&key);
+        // A virtual list: only the rows on screen are drawn (and sent, to a
+        // paired computer), however many files changed. Built again only
+        // when what they show changed.
+        let fingerprint = self.rows_fingerprint(folder, view.id);
+        let keys = match self.pane_rows.get(&list_id) {
+            Some((built, keys, _)) if *built == fingerprint => keys.clone(),
+            _ => {
+                let Some(Some(Scanned::Ready(scan))) = self.subjects.get(folder).map(|s| &s.scan)
+                else {
+                    return div();
+                };
+                let rows = self.keyed_file_rows(folder, Some(view.id), scan, |ix| {
+                    action("pick", format!("{folder}|{ix}"))
+                });
+                let (keys, rows): (Vec<String>, Vec<El>) = rows.into_iter().unzip();
+                self.pane_rows.insert(list_id.clone(), (fingerprint, keys.clone(), rows));
+                keys
+            }
+        };
+        let list = div()
+            .size_full()
+            .flex_col()
+            .py(6.)
+            .child(div().flex_1().min_h_0().child(list(list_id, keys, false)));
         let diff =
             self.diff_panel(folder, Some(view.id), format!("pane-diff:{key}")).unwrap_or_else(div);
         let wide = view.width == 0. || view.width >= WIDE;

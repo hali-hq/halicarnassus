@@ -447,6 +447,12 @@ impl Plugin for Prs {
             .phone_only(phone::PROJECT_PANEL)
             .panel_icon(phone::THREAD_PANEL, "git-branch")
             .panel_icon(phone::PROJECT_PANEL, "git-branch")
+            // Not in a paired computer's views yet: they reach this plugin
+            // as phone views (`phone_views`), so it would draw its phone
+            // layout there. A computer shows its own pull requests panels.
+            .not_on_computers(PANE)
+            .not_on_computers(drawer::SECTION)
+            .not_on_computers(drawer::SUMMARY)
             .settings(SETTINGS, "Pull requests", "git-branch")
             .setting(
                 "review-notifications",

@@ -27,6 +27,12 @@
       "by": "Paulius Imbrasas",
       "text": "Found by 1b (T-mxmq): B's Files plugin keys its panes by host::views(), which lists only B's own screen. A remote view isn't there, so key_of is None: Files draws an empty div and calls retry_soon() on every render, a polling loop on B for as long as A's Files pane is open. Fix: key a pane by view id when it isn't on B's screen, or have host::views() list remote views (check what else reads host::views() first). Must be fixed (or Files opted out) before stage 1 is called done.",
       "thread": "Pairing Macs for session sharing"
+    },
+    {
+      "at": 1796263421,
+      "by": "Paulius Imbrasas",
+      "text": "Merged on main (squash of remote-panels-1c at db896761). Remote Files works (it polled on B: 179 calls in 10 s; now 0 idle), and every plugin that keeps per-pane state treats a remote view as a pane of its own, cleaned up when it closes. Timers armed while rendering a remote view stay B's own. Background and Agents match keys by name. B's published catalog entries reach A's picker (computer catalog only); launchers that would act on B when drawn are kept out, and Terminal refuses remote launches. Changes uses a virtual list (3,000-file checkouts). A remote thread's Session shows B's Token usage. A remote active thread survives A's restart in place; refused panes remount when reopened; drafts give their panels their project; an unrecognised computer says so. Browser's page and GitHub PR opted out of computers. Measured on release builds: idle with four remote panels open, 0 plugin calls on either side in 30 s; remote Changes on 3,000 files with another thread streaming on B, 210 ms of B CPU (was 5.4 s). Reviewed: code (thread fe4e13d6) and visual (thread bebe9b55), both signed off on db896761. Follow-ups filed: T-o5k4, T-8x4m.",
+      "thread": "Pairing Macs for session sharing"
     }
   ],
   "created": 1796237624,
@@ -37,7 +43,7 @@
   ],
   "priority": 2,
   "size": "l",
-  "status": "todo",
+  "status": "done",
   "title": "Remote panels 1c/3: Background end to end, and the built-in panels checked",
-  "updated": 1796248683
+  "updated": 1796263421
 }

@@ -90,6 +90,9 @@ mod tests {
             "Pairing was interrupted. Make a new pairing link on that computer and add it again."
         );
         assert_eq!(for_computer("The Mac didn't answer"), "That computer didn't answer");
-        assert_eq!(for_computer("Couldn't send to the Mac (x)"), "Couldn't send to that computer (x)");
+        assert_eq!(
+            for_computer("Couldn't send to the Mac (x)"),
+            "Couldn't send to that computer (x)"
+        );
     }
 }

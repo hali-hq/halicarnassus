@@ -196,7 +196,7 @@ impl Plugin for Background {
                 }
             }
             UiEvent::Action(action) => self.action(&action),
-            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&input.text, &key),
             _ => {}
         }
     }
@@ -471,12 +471,23 @@ impl Background {
                     .children(rows)
                     .when_some(empty, |d, e| d.child(e)),
             )
-            .when(!tasks.is_empty(), |d| d.child(self.hints(selected.and_then(|i| tasks.get(i)))))
+            .when(!tasks.is_empty(), |d| {
+                d.child(self.hints(on_computer(view), selected.and_then(|i| tasks.get(i))))
+            })
     }
 
-    /// A faint line of the keys.
-    fn hints(&self, selected: Option<&BackgroundTask>) -> El {
-        let key = |name: &str| self.keys_of(name).first().map(|k| key_label(k)).unwrap_or_default();
+    /// A faint line of the keys. In a paired computer's view, the keys it
+    /// binds by default (its own keymap picks them; this Mac's bindings
+    /// mean nothing there).
+    fn hints(&self, on_computer: bool, selected: Option<&BackgroundTask>) -> El {
+        let key = |name: &str| {
+            let first = if on_computer {
+                KEYS.iter().find(|(n, ..)| *n == name).and_then(|(.., d)| d.first().copied())
+            } else {
+                self.keys_of(name).first().map(String::as_str)
+            };
+            first.map(key_label).unwrap_or_default()
+        };
         let mut parts = vec![
             format!("{}{} select", key("prev"), key("next")),
             format!("{} go to call", key("reveal")),
@@ -548,11 +559,13 @@ impl Background {
         }
     }
 
-    /// A key the section took while it had the keyboard.
-    fn key(&mut self, key: &str) {
-        let Some((name, ..)) =
-            KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
-        else {
+    /// A key the section took while it had the keyboard: by its `name`
+    /// when a paired computer pressed it (its keymap picked it), else by
+    /// the keystroke this Mac binds.
+    fn key(&mut self, name: &str, key: &str) {
+        let Some((name, ..)) = KEYS.iter().find(|(n, ..)| {
+            if name.is_empty() { self.keys_of(n).iter().any(|k| k == key) } else { *n == name }
+        }) else {
             return;
         };
         let Some((_, thread)) = self.view.clone() else { return };
@@ -580,6 +593,12 @@ fn thread_of(view: &ViewInfo) -> Option<String> {
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
         .or_else(|| prop(view, "thread").filter(|t| !t.is_empty()))
+}
+
+/// Whether `view` is a paired computer's view of a section here: only those
+/// come with the thread they're shown for (`view.thread`).
+fn on_computer(view: &ViewInfo) -> bool {
+    view.form_factor == FormFactor::Desktop && view.thread.as_deref().is_some_and(|t| !t.is_empty())
 }
 
 fn declare_desktop_view(view: u64) {

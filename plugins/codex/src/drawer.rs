@@ -59,7 +59,7 @@ impl DrawerReads {
         if self.views.is_empty() {
             return;
         }
-        let mounted = host::views();
+        let mounted = hal_sdk::panes::all_views();
         let closed: Vec<_> =
             self.views.keys().filter(|id| !mounted.iter().any(|v| v.id == **id)).copied().collect();
         for id in closed {

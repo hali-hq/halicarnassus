@@ -459,7 +459,13 @@ fn a_lost_or_unsent_request_keeps_the_last_screen_and_draws_nothing() {
 
 #[test]
 fn a_thread_on_another_computer_is_a_reference_of_its_too() {
-    for r in ["remote:04b55bf110a55376:thing:x1", "remote:04b55bf110a55376:file:/private/tmp/a"] {
+    for r in [
+        "remote:04b55bf110a55376:thing:x1",
+        "remote:04b55bf110a55376:file:/private/tmp/a",
+        // A plugin's own kind, qualified by its id.
+        "remote:04b55bf110a55376:hal.changes.pane:new",
+        "remote:04b55bf110a55376:hal.git-history:/srv/repo",
+    ] {
         assert!(parse(r).is_some(), "{r}");
     }
     let r = format!("remote:{S}:thread:a2f02242-8f03-4b1c-82ac-56458713411f");

@@ -474,7 +474,14 @@ impl Tiling {
             .when(!cx.previewing_reference(), |d| d.reference_drop_target(action("tab-strip", id)));
         let menu = self.tab_menu_target();
         let landing = self.landing_tab(pane);
-        for (ix, (show, name)) in pane.tab_shows().into_iter().zip(pane.tab_names()).enumerate() {
+        // Every tab on one other computer: the pane's title names it once,
+        // and the tabs keep their room for their titles.
+        let shows = pane.tab_shows();
+        let one_computer =
+            shows.first().and_then(|s| hal_sdk::remote::pane_server(s)).is_some_and(|first| {
+                shows.iter().all(|s| hal_sdk::remote::pane_server(s) == Some(first))
+            });
+        for (ix, (show, name)) in shows.into_iter().zip(pane.tab_names()).enumerate() {
             let current = ix == pane.current_tab();
             let shown = cx.title(show);
             // A name the user gave it; the tooltip still says what it shows.
@@ -490,7 +497,7 @@ impl Tiling {
             };
             // Another computer's: its compact chip (the pane's title has the
             // whole one), and a tab wide enough for it.
-            let chip = cx.dot(show);
+            let chip = if one_computer { None } else { cx.dot(show) };
             let min_w = if chip.is_some() { REMOTE_TAB_MIN_W } else { 48. };
             // The shown tab too, so a tab doesn't change width as it's picked.
             let status = cx

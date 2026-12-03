@@ -106,6 +106,8 @@ enum Scanned {
 #[derive(Default)]
 struct Subject {
     scan: Option<Scanned>,
+    /// Counts the scans set: what a pane's cached rows go by.
+    scans: u64,
     /// A scan is running.
     running: bool,
     /// Something changed since the running (or last) scan started.
@@ -157,6 +159,11 @@ enum Job {
 
 #[derive(Default)]
 struct Changes {
+    /// Each pane's file list (by its list id, [`pane::rows_id`]): the rows
+    /// as it last drew them, for `render_item`, their keys, and what they
+    /// were built from ([`Changes::rows_fingerprint`]): a render with
+    /// nothing new (a thread elsewhere streaming) reuses them.
+    pane_rows: HashMap<String, (u64, Vec<String>, Vec<El>)>,
     subjects: HashMap<String, Subject>,
     /// (subject, path) → its diff.
     diffs: HashMap<(String, String), DiffState>,
@@ -211,6 +218,8 @@ impl Plugin for Changes {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        // Remote views going (`PhoneViewsChanged`) prune their state.
+        hal_sdk::panes::hear_remote_views();
         // Restore drawer selected files per thread and per-slot Changes pane
         // state, accepting both the structured format and the legacy flat
         // `{ "<thread>": "<path>" }` object.
@@ -360,7 +369,12 @@ impl Plugin for Changes {
         self.render_view(view)
     }
 
-    fn render_item(&mut self, _view: &ViewInfo, _list: &str, key: &str) -> El {
+    fn render_item(&mut self, _view: &ViewInfo, list: &str, key: &str) -> El {
+        // A pane's file list: the row as its pane last drew it.
+        if let Some((_, _, rows)) = self.pane_rows.get(list) {
+            let ix = key.split_once('|').and_then(|(ix, _)| ix.parse::<usize>().ok());
+            return ix.and_then(|ix| rows.get(ix)).cloned().unwrap_or_else(div);
+        }
         let Some((rev, ix)) = key.split_once('#') else { return div() };
         let (Ok(rev), Ok(ix)) = (rev.parse::<u64>(), ix.parse::<usize>()) else { return div() };
         let Some(id) = self.revs.get(&rev) else { return div() };
@@ -433,8 +447,8 @@ impl Plugin for Changes {
                     self.settle();
                 }
             }
-            HostEvent::ViewsChanged => {
-                let views = host::views();
+            HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => {
+                let views = hal_sdk::panes::all_views();
                 let is_pane = |v: &ViewEntry| {
                     v.plugin == ID
                         && (v.surface == PANE
@@ -455,6 +469,9 @@ impl Plugin for Changes {
                         pane.menu = false;
                     }
                 }
+                let live: HashSet<String> =
+                    self.panes.live_keys().iter().map(|k| pane::rows_id(k)).collect();
+                self.pane_rows.retain(|list, _| live.contains(list));
                 self.forget_checkouts();
                 self.publish();
                 // The last pane closed: back to the threads followed.
@@ -651,6 +668,7 @@ impl Changes {
                     // Waiting for the user: tried again once they answer.
                     if !self.waiting {
                         state.scan = Some(Scanned::Failed(err));
+                        state.scans += 1;
                     }
                 }
             }
@@ -729,6 +747,7 @@ impl Changes {
                     Ok(None) => Scanned::NoGit,
                     Err(err) => Scanned::Failed(err),
                 });
+                state.scans += 1;
                 let again = state.dirty;
                 // Diffs of files whose numbers moved are stale: load them again.
                 let stale: Vec<String> = match &state.scan {
@@ -861,6 +880,21 @@ impl Changes {
     }
 
     /// How the list is laid out now (for a Changes pane, or for drawer sections).
+    /// What pane `pane`'s rows of `subject` are built from: the scan, the
+    /// layout, the folded folders, the highlight and the pick.
+    fn rows_fingerprint(&self, subject: &str, pane: u64) -> u64 {
+        use std::hash::{Hash as _, Hasher as _};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (subject, self.subjects.get(subject).map(|s| s.scans), self.layout(Some(pane)))
+            .hash(&mut hash);
+        if let Some(p) = self.panes.get(pane) {
+            let mut folded: Vec<&String> = p.collapsed.iter().collect();
+            folded.sort();
+            (folded, &p.cursor, &p.selected).hash(&mut hash);
+        }
+        hash.finish()
+    }
+
     fn layout(&self, pane: Option<u64>) -> Layout {
         let (grouped, tree) = match pane.and_then(|v| self.panes.get(v)) {
             Some(p) => (p.grouped, p.tree),
@@ -1391,12 +1425,32 @@ impl Changes {
         scan: &Scan,
         click: impl Fn(usize) -> String,
     ) -> Vec<El> {
+        self.keyed_file_rows(subject, pane, scan, click).into_iter().map(|(_, row)| row).collect()
+    }
+
+    /// [`Self::file_rows`], each with a key that changes whenever what the
+    /// row draws does (its place, what it shows, whether it's highlighted):
+    /// a virtual list's rows are kept by key.
+    fn keyed_file_rows(
+        &self,
+        subject: &str,
+        pane: Option<u64>,
+        scan: &Scan,
+        click: impl Fn(usize) -> String,
+    ) -> Vec<(String, El)> {
+        use std::hash::{Hash as _, Hasher as _};
         let layout = self.layout(pane);
         let rows = self.rows(subject, pane);
         let at = self.at(subject, pane, &rows);
         let rows = rows.into_iter().enumerate().map(|(i, row)| {
             let on = Some(i) == at;
-            match row {
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            (subject, &scan.top, layout, &row, on).hash(&mut hash);
+            if let Row::File { ix, .. } = &row {
+                (&scan.files[*ix], click(*ix)).hash(&mut hash);
+            }
+            let key = format!("{i}|{:x}", hash.finish());
+            let el = match row {
                 Row::Heading { dir, files } => {
                     folder_row(if dir.is_empty() { file_name(&scan.top) } else { &dir }, files)
                 }
@@ -1412,7 +1466,8 @@ impl Changes {
                     };
                     file_row(click(ix), &scan.files[ix], on, indent)
                 }
-            }
+            };
+            (key, el)
         });
         rows.collect()
     }
@@ -1566,18 +1621,34 @@ impl Changes {
                     .flex_row()
                     .items_baseline()
                     .gap(6.)
-                    .child(text(name.to_owned()).text_sm().medium().text_color("text"))
+                    // The name gives way before the counts and buttons beside it.
                     .child(
                         div()
                             .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .medium()
+                            .text_color("text")
+                            .child(name.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            // The folder goes before the name does.
+                            .shrink(100.)
                             .truncate()
                             .text_xs()
                             .text_color("text-faint")
                             .child(dir.to_owned()),
                     ),
             )
-            .child(counts(&file))
-            .child(text(format!("{} of {count}", at + 1)).text_xs().text_color("text-faint"))
+            .child(counts(&file).flex_none())
+            .child(
+                text(format!("{} of {count}", at + 1))
+                    .flex_none()
+                    .text_xs()
+                    .text_color("text-faint"),
+            )
             .child(
                 arrow_button("↑", "Previous file ([)")
                     .on_click(action("step", format!("{subject}|-1"))),
@@ -1732,7 +1803,7 @@ fn file_row(click: String, file: &git::FileChange, selected: bool, indent: Optio
                         .child(dir.to_owned()),
                 ),
         )
-        .child(counts(file))
+        .child(counts(file).flex_none())
 }
 
 fn status_mark(status: char) -> El {

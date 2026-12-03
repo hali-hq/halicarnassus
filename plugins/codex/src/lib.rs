@@ -1752,6 +1752,8 @@ impl Plugin for Codex {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        // Remote views going (`PhoneViewsChanged`) prune their state.
+        hal_sdk::panes::hear_remote_views();
         // Nothing of the app's: its settings draw only what it knows, and it
         // hears about its own processes whatever it lists.
         interests::subscribe(&[
@@ -1935,7 +1937,7 @@ impl Plugin for Codex {
             }
             HostEvent::ProcessOutput((id, _)) if id.starts_with(RESET) => self.reset_output(&id),
             HostEvent::ProcessExited((id, _)) if id.starts_with(RESET) => self.reset_exited(&id),
-            HostEvent::ViewsChanged => self.drawer.forget_closed(),
+            HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => self.drawer.forget_closed(),
             HostEvent::ProcessOutput((id, _)) if drawer::owns(&id) => self.drawer.output(&id),
             HostEvent::ProcessExited((id, _)) if drawer::owns(&id) => self.drawer.exited(&id),
             HostEvent::ProcessOutput((id, _)) if id == PROBE => self.probe_output(),

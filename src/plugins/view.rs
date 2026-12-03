@@ -2503,15 +2503,48 @@ impl PluginView {
         if let Some(error) = text.error {
             return unavailable(&error);
         }
+        // A file as this Mac's viewer draws one: on the code background,
+        // with a gutter of line numbers and the lines in the colours of the
+        // language its computer highlights it as. A terminal's screen, plain.
+        let gutter = file.is_some().then(|| text.lines.len().max(1).to_string().len());
         // Shared strings: drawing again copies no line.
-        let lines: Vec<AnyElement> = (text.lines.iter())
-            .map(|line| div().whitespace_nowrap().child(line.clone()).into_any_element())
+        let lines: Vec<AnyElement> = (text.lines.iter().enumerate())
+            .map(|(ix, line)| {
+                let spans = text.colours.as_ref().and_then(|c| c.get(ix));
+                let content = match spans.filter(|s| !s.is_empty()) {
+                    Some(spans) => gpui::StyledText::new(line.clone())
+                        .with_highlights(spans.iter().map(|(range, kind)| {
+                            (range.clone(), gpui::HighlightStyle::color(kind.color()))
+                        }))
+                        .into_any_element(),
+                    None => line.clone().into_any_element(),
+                };
+                div()
+                    .flex()
+                    .flex_row()
+                    .whitespace_nowrap()
+                    .when_some(gutter, |d, digits| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .w(gpui::rems(digits as f32 * 0.6 + 1.2))
+                                .pr_3()
+                                .flex()
+                                .justify_end()
+                                .text_color(theme::text_faint())
+                                .child((ix + 1).to_string()),
+                        )
+                    })
+                    .child(content)
+                    .into_any_element()
+            })
             .collect();
         div()
             .id("remote-text")
             .size_full()
             .overflow_scroll()
             .p_2()
+            .when(file.is_some(), |d| d.bg(theme::code_bg()).text_color(theme::text()))
             .font_family(fonts::mono())
             .text_size(fonts::scaled_mono(fonts::DEFAULT_MONO_SIZE))
             .children(lines)
@@ -3268,6 +3301,7 @@ impl Render for PluginView {
                             .top_2()
                             .left_0()
                             .right_0()
+                            .px_2()
                             .flex()
                             .justify_center()
                             .child(offline_banner(&why)),
@@ -4385,10 +4419,13 @@ fn offline_banner(why: &str) -> impl IntoElement {
         .bg(theme::surface_raised())
         .border_1()
         .border_color(theme::border())
+        .min_w_0()
         .text_xs()
         .text_color(theme::text_muted())
-        .child(Icon::Alert.svg().size_3().text_color(theme::text_muted()))
-        .child(why.to_owned())
+        .child(Icon::Alert.svg().size_3().flex_none().text_color(theme::text_muted()))
+        // A long one (a computer that doesn't recognise this Mac) wraps
+        // inside a narrow pane rather than running past its sides.
+        .child(div().min_w_0().child(why.to_owned()))
 }
 
 /// In place of a slot whose reference nothing can show.

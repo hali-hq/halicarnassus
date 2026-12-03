@@ -9,10 +9,7 @@ fn panel(show: &str) -> MountSpec {
 }
 
 fn child(parent: u64, slot: &str) -> MountSpec {
-    MountSpec {
-        slot: Some(proto::SlotOf { parent, id: slot.into() }),
-        ..panel("panel:p/child")
-    }
+    MountSpec { slot: Some(proto::SlotOf { parent, id: slot.into() }), ..panel("panel:p/child") }
 }
 
 fn offering(shows: &[(&str, &str)]) -> proto::Catalog {
@@ -184,4 +181,21 @@ fn released_rows_are_asked_for_again() {
     m.release_rows(view, "l", &HashSet::from(["k3"]), 0);
     let asked = m.list_rows(view, "l", 0, 3);
     assert!(matches!(&asked[..], [Request::ListRows { keys, .. }] if keys == &["k1", "k2"]));
+}
+
+/// A view its host refused mounts again under its own handle when asked
+/// (its pane opened it again); one mounted now, or a handle never issued,
+/// doesn't, and handles issued later are unaffected.
+#[test]
+fn a_refused_view_mounts_again_under_its_own_handle() {
+    let mut m = Mounts::new(Policy::default());
+    let (a, _) = m.mount(panel("panel:p/a"));
+    let (b, _) = m.mount(panel("panel:p/b"));
+    assert!(m.remount_as(a, panel("panel:p/a")).is_none(), "mounted now");
+    assert!(m.view_gone(a, "no project there".into(), false));
+    let again = m.remount_as(a, panel("panel:p/a")).expect("asks again");
+    assert!(matches!(again, Request::MountView { view, .. } if view == a), "{again:?}");
+    assert!(m.remount_as(b + 5, panel("panel:p/x")).is_none(), "never issued");
+    let (c, _) = m.mount(panel("panel:p/c"));
+    assert_eq!(c, b + 1);
 }

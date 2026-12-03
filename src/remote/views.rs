@@ -260,6 +260,11 @@ pub(super) fn init(cx: &mut App) {
 /// and `not_offered`: the client mounts it again if a later catalog offers
 /// it. Each view goes by its own catalog: a desktop view by the computer
 /// catalog, the rest by the phone's.
+/// The phone catalog as last built (`set_catalog`).
+pub(super) fn phone_catalog(cx: &App) -> proto::Catalog {
+    cx.try_global::<RemoteViews>().map(|v| v.catalog.clone()).unwrap_or_default()
+}
+
 pub(super) fn set_catalog(catalog: proto::Catalog, computer: proto::Catalog, cx: &mut App) {
     if !cx.has_global::<RemoteViews>() {
         return;
@@ -480,9 +485,25 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
     {
         return Err(Refused::Error(format!("There's no project at {project}.")));
     }
+    // A paired computer's pane shown for a thread that has gone since (it
+    // was deleted, or a restart lost a draft): a panel that isn't the
+    // thread's own (Files, Changes) still shows its project.
+    let gone =
+        m.thread.as_ref().is_some_and(|t| !cx.global::<Remote>().sent_threads.contains_key(t));
+    if gone && desktop && m.project.is_some() {
+        let catalog = &cx.global::<RemoteViews>().computer_catalog;
+        let threads = catalog
+            .desktop_offer(&m.show, m.project.as_deref())
+            .is_some_and(|(offer, _)| offer.scope == proto::PanelScope::Thread);
+        if !threads {
+            m.thread = None;
+        }
+    }
     if let Some(thread) = &m.thread {
         let Some(summary) = cx.global::<Remote>().sent_threads.get(thread) else {
-            return Err(Refused::Error(format!("There's no conversation {thread}.")));
+            return Err(Refused::Error(
+                "That conversation isn't on this computer any more.".into(),
+            ));
         };
         // The plugin is told the thread and its project, whatever the phone said.
         if m.project.as_ref().is_some_and(|p| *p != summary.project) {
@@ -494,6 +515,12 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
     let remote = cx.global::<RemoteViews>();
     if m.show.split_once(':').is_none_or(|(kind, _)| kind.is_empty()) {
         return Err(Refused::Error(format!("“{}” isn't a reference (kind:id).", m.show)));
+    }
+    if desktop && m.show == NEW_TERMINAL {
+        // Not until a computer's terminals take input (T-w0ki).
+        return Err(Refused::Error(
+            "A new terminal can't be opened from another computer yet.".into(),
+        ));
     }
     if desktop && !m.show.starts_with("panel:") {
         // A file, a terminal or another reference one of this Mac's panels
@@ -1022,6 +1049,7 @@ pub fn file_lines(
     file: u32,
     start: u64,
     count: u32,
+    language: Option<String>,
 ) -> Result<proto::Response, String> {
     let text = crate::textfiles::get(plugin, file).ok_or("That file isn't open any more.")?;
     let count = count.min(proto::MAX_FILE_LINES) as usize;
@@ -1031,6 +1059,7 @@ pub fn file_lines(
         lines,
         total: text.line_count(),
         done: text.is_indexed(),
+        language,
     })
 }
 
@@ -1243,9 +1272,11 @@ fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<St
     Ok(messages)
 }
 
-/// `Request::ViewKey`: a key a desktop view's keys listed (by name), as the
-/// keystroke the plugin asked for on this Mac: delivered as `input-key`
-/// with an empty input id, as when one of its views has the keyboard here.
+/// `Request::ViewKey`: a key a desktop view's keys listed (by name),
+/// delivered as `input-key` with an empty input id, as when one of its
+/// views has the keyboard here: the keystroke this Mac binds the name to
+/// (empty if none) and, in the input's `text`, the name, which the
+/// computer's own keymap picked.
 pub(super) fn view_key(conn: u64, handle: u64, key: &str, cx: &mut App) -> Result<(), String> {
     let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
     if view.form_factor != t::FormFactor::Desktop {
@@ -1256,11 +1287,15 @@ pub(super) fn view_key(conn: u64, handle: u64, key: &str, cx: &mut App) -> Resul
         return Err("The view doesn't take that key.".into());
     }
     let config = cx.global::<crate::plugins::config::UiConfig>();
+    if registry::generation(&view.plugin, cx) == 0 {
+        return Err(format!("The plugin “{}” isn't running.", view.plugin));
+    }
+    // Unbound here (or not claimed now) is fine: the name says which key.
     let stroke = (cx.global::<registry::PluginRegistry>())
         .view_keystroke(&view.plugin, key, config)
-        .ok_or("The view doesn't take that key now.")?;
+        .unwrap_or_default();
     let (plugin, info, origin) = (view.plugin.clone(), view.info(), view.origin(conn, handle));
-    let state = t::InputState { id: String::new(), text: String::new(), cursor: 0 };
+    let state = t::InputState { id: String::new(), text: key.to_owned(), cursor: 0 };
     let event = t::UiEvent::InputKey((state, stroke));
     registry::dispatch_remote(origin, &plugin, &info, event, cx);
     Ok(())
@@ -1552,6 +1587,13 @@ pub fn phone_effects(
                 }
             }
         }
+        // The window's layout arranges this Mac's window (a launcher asking
+        // it to `show-instead`): nothing a remote view may move.
+        if let Effect::CallPlugin(target, ..) = &effect
+            && *target == layout_plugin(cx)
+        {
+            continue;
+        }
         match on_phone(&effect) {
             OnPhone::Keep => kept.push(effect),
             OnPhone::Drop => {}
@@ -1716,6 +1758,17 @@ enum OnPhone<'e> {
 
 /// Where an effect of a phone's tap goes. No `_` arm: a new effect must be
 /// placed by hand.
+/// The plugin drawing this Mac's window's layout (`hal.layouts` unless the
+/// user picked another's).
+fn layout_plugin(cx: &App) -> String {
+    let layout =
+        cx.try_global::<registry::PluginRegistry>().and_then(|_| registry::current_layout(cx));
+    layout
+        .as_deref()
+        .and_then(registry::split_qualified)
+        .map_or_else(|| "hal.layouts".to_owned(), |(plugin, _)| plugin.to_owned())
+}
+
 fn on_phone(effect: &Effect) -> OnPhone<'_> {
     use OnPhone::{Drop, Keep};
     fn thread(reference: &str) -> Option<&str> {
@@ -1951,7 +2004,7 @@ pub(super) fn catalog(cx: &App) -> proto::Catalog {
         })
         .collect();
     let links = registry.link_offers(config);
-    proto::Catalog { fences, panels, links }
+    proto::Catalog { fences, panels, links, entries: Vec::new() }
 }
 
 /// What a computer that may use panels is offered (`Welcome` and
@@ -2002,7 +2055,56 @@ pub(super) fn computer_catalog(cx: &App) -> proto::Catalog {
             }
         })
         .collect();
-    proto::Catalog { fences: Vec::new(), panels, links: Vec::new() }
+    proto::Catalog { fences: Vec::new(), panels, links: Vec::new(), entries: computer_entries(cx) }
+}
+
+/// The terminal plugin's launcher (`terminal:new`).
+const NEW_TERMINAL: &str = "terminal:new";
+
+/// Plugins whose launcher (`<kind>:new`) a computer's view resolves in place
+/// (it shows what the view's context is about), rather than by asking this
+/// Mac's layout to swap it, which a remote view may not.
+const LAUNCHERS_IN_PLACE: [&str; 3] = ["hal.changes", "hal.git-history", "hal.usage"];
+
+/// Whether `plugin`'s published `reference` is offered to a paired
+/// computer: anything but a launcher, unless its plugin resolves one in
+/// place. A launcher that does something when drawn would do it here for
+/// a view nobody here sees: a new terminal would be a shell the computer can
+/// only watch until its terminals take input (T-w0ki).
+fn offered_entry(plugin: &str, reference: &str) -> bool {
+    let launcher = reference.split_once(':').is_some_and(|(_, id)| id == "new");
+    !launcher || (LAUNCHERS_IN_PLACE.contains(&plugin) && reference != NEW_TERMINAL)
+}
+
+/// What running plugins published for this Mac's pane picker, as a paired
+/// computer's picker lists them: those a panel a computer may have shows
+/// (the same check a mount of the reference goes through), each with the
+/// project a project plugin's belong to.
+fn computer_entries(cx: &App) -> Vec<proto::EntryOffer> {
+    let registry = cx.global::<registry::PluginRegistry>();
+    let config = cx.global::<crate::plugins::config::UiConfig>();
+    crate::plugins::screen::published(cx)
+        .into_iter()
+        .filter(|(plugin, entry)| offered_entry(plugin, &entry.reference))
+        .filter_map(|(plugin, entry)| {
+            let project = (registry.active(&plugin, config))
+                .filter(|e| e.scoped())
+                .and_then(|e| e.project_root())
+                .map(|p| p.display().to_string());
+            let panel = registry::resolve_reference(&entry.reference, cx).ok()?;
+            let root = project.as_deref().map(std::path::Path::new);
+            registry.computer_slot_panel(config, &panel, root).ok()?;
+            Some(proto::EntryOffer {
+                plugin,
+                reference: entry.reference,
+                title: entry.title,
+                icon: entry.icon,
+                detail: entry.detail,
+                keywords: entry.keywords,
+                project,
+            })
+        })
+        .collect()
 }
 
 /// The conversation's drawer: extensions there are mounted with a thread.

@@ -53,6 +53,20 @@ pub fn server_id(qualified: &str) -> Option<&str> {
     (!server.is_empty() && !tail.is_empty()).then_some(server)
 }
 
+/// Whether `view` was mounted by another device (a paired computer's pane,
+/// a phone's) rather than in a slot of this Mac's window. Don't rearrange
+/// this Mac's window for one (a launcher that swaps itself with
+/// `hal.layouts` `show-instead`): resolve it in place; and don't offer what
+/// acts on this Mac's own window, composer or Finder. Only such a view comes
+/// with a project or thread; one with neither (an app panel, a tab it
+/// opened) is looked up in `host::phone_views`, a host call: from `render`,
+/// keep the answer per view id.
+pub fn mounted_elsewhere(view: &crate::ViewInfo) -> bool {
+    view.project.is_some()
+        || view.thread.is_some()
+        || host::phone_views().iter().any(|v| v.id == view.id)
+}
+
 /// Another computer's panel or file (`remote:<server>:<reference>`, with
 /// its context after `#ctx=`): its server's id and the reference as that
 /// computer has it (`panel:hal.usage/card`). `None` for a thread (an id,

@@ -250,6 +250,8 @@ impl Plugin for UsagePlugin {
     }
 
     fn init(&mut self, _previous: Option<String>) {
+        // Remote views going (`PhoneViewsChanged`) prune their state.
+        hal_sdk::panes::hear_remote_views();
         self.tokens = host::kv_get(UNITS_KEY).is_some();
         host::extend(&[Extension {
             point: SESSION.into(),
@@ -349,8 +351,8 @@ impl Plugin for UsagePlugin {
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
-            HostEvent::ViewsChanged => {
-                let views = host::views();
+            HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => {
+                let views = hal_sdk::panes::all_views();
                 let dropped =
                     self.panes.sync_views_matching(&views, |v| v.plugin == ID && v.surface == PANE);
                 for (_, mut pane) in dropped {

@@ -106,7 +106,9 @@ pub fn parse(reference: &str) -> Option<RemoteRef> {
     let remote = ids::remote(base)?;
     let inner = remote.id;
     let (kind, _) = inner.split_once(':')?;
-    let is_kind = !kind.is_empty() && kind.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    // A plugin's own kinds are qualified by its id (`hal.changes.pane`).
+    let is_kind = !kind.is_empty()
+        && kind.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'));
     (is_kind && !inner.starts_with('/')).then(|| RemoteRef::new(remote.server, inner, context))
 }
 
@@ -454,6 +456,13 @@ impl Desktop {
         }
     }
 
+    /// Mount again a view its computer refused ([`reopened`]).
+    pub fn remount(s: &mut Session, view: u64, spec: MountSpec) {
+        if let Some(request) = s.ext_mut().mounts.remount_as(view, spec) {
+            s.send_tagged(request, Some(view));
+        }
+    }
+
     pub fn unmount(s: &mut Session, view: u64) {
         s.ext_mut().keys.remove(&view);
         if let Some(request) = s.ext_mut().mounts.unmount(view) {
@@ -640,6 +649,9 @@ struct Held {
 #[derive(Clone, Debug, Default)]
 pub struct Text {
     pub lines: Arc<[SharedString]>,
+    /// For a file: each line's colours, in the language its computer
+    /// highlights it as; none for plain text (or an older computer).
+    pub colours: Option<Arc<[crate::highlight::Spans]>>,
     /// For a file: the lines it has (so far).
     pub total: u64,
     /// Why it couldn't be had, as the computer said.
@@ -735,6 +747,38 @@ pub fn mount(
     }
     on_session(&remote.server, move |s| Desktop::mount(s, view, spec), cx);
     view
+}
+
+/// `reference` is being opened again: a view of it whose mount its computer
+/// refused (not one waiting to be offered, which mounts by itself) asks
+/// again, in its pane as it is. What was wrong may be right now (a project
+/// opened there, a plugin that loaded).
+pub fn reopened(reference: &str, cx: &mut App) {
+    let Some(remote) = parse(reference) else { return };
+    if !cx.has_global::<Panels>() {
+        return;
+    }
+    let panels = cx.global_mut::<Panels>();
+    let refused: Vec<(u64, MountSpec, WeakEntity<PluginView>)> = (panels.held.iter_mut())
+        .filter(|(_, h)| {
+            h.server == remote.server
+                && h.spec.show == remote.reference
+                && h.spec.slot.is_none()
+                && matches!(h.gone, Some((_, false)))
+        })
+        .map(|(id, h)| {
+            h.gone = None;
+            // Its view reads the change (it goes by the version).
+            h.version += 1;
+            (*id, h.spec.clone(), h.owner.clone())
+        })
+        .collect();
+    for (view, spec, owner) in refused {
+        on_session(&remote.server, move |s| Desktop::remount(s, view, spec), cx);
+        if let Some(owner) = owner.upgrade() {
+            owner.update(cx, |_, cx| cx.notify());
+        }
+    }
 }
 
 /// Computer `server` has a new link (loaded at launch, paired again): its
@@ -929,6 +973,10 @@ pub fn unavailable_state(server: &str, cx: &App) -> Option<(String, String)> {
             format!("{name} isn't paired with this Mac"),
             "Pair it again in Settings → Computers to see its panels.".to_owned(),
         ),
+        Some(ServerState::Offline) if unrecognised(server, cx) => (
+            format!("{name} doesn't recognise this Mac"),
+            "It was unpaired there: pair it again in Settings → Computers.".to_owned(),
+        ),
         Some(ServerState::Offline) => {
             (format!("{name} is offline"), "Its panels show here again once it's back.".to_owned())
         }
@@ -945,6 +993,14 @@ pub fn unavailable_state(server: &str, cx: &App) -> Option<(String, String)> {
     })
 }
 
+/// Whether `server` said it doesn't know this Mac (it was unpaired there),
+/// rather than being out of reach.
+fn unrecognised(server: &str, cx: &App) -> bool {
+    super::list(cx)
+        .iter()
+        .any(|c| c.id == server && matches!(c.state, super::State::Offline { unknown: true, .. }))
+}
+
 /// The name of computer `server`, as this Mac calls it.
 pub fn server_name(server: &str, cx: &App) -> String {
     super::actions::server_name(server, cx)
@@ -957,6 +1013,9 @@ pub fn unavailable(server: &str, cx: &App) -> Option<String> {
     let name = super::actions::server_name(server, cx);
     match state {
         None | Some(ServerState::Unpaired) => Some(format!("{name} isn't paired with this Mac.")),
+        Some(ServerState::Offline) if unrecognised(server, cx) => {
+            Some(format!("{name} doesn't recognise this Mac: pair it again."))
+        }
         Some(ServerState::Offline) => Some(format!("{name} is offline.")),
         Some(ServerState::Connecting) => Some(format!("Connecting to {name}…")),
         Some(ServerState::Connected) => {
@@ -974,7 +1033,11 @@ pub fn unavailable(server: &str, cx: &App) -> Option<String> {
 /// connecting isn't: its views wait, greyed.
 fn refused(server: &str, cx: &App) -> Option<String> {
     let state = super::mirror(cx).and_then(|m| m.server(server)).map(|s| s.info.state);
-    if matches!(state, None | Some(ServerState::Unpaired)) {
+    // Not paired, or no longer recognised there: that, whatever it last
+    // said it shares.
+    if matches!(state, None | Some(ServerState::Unpaired))
+        || (state == Some(ServerState::Offline) && unrecognised(server, cx))
+    {
         return unavailable(server, cx);
     }
     let access = cx.try_global::<Panels>().and_then(|p| p.access.get(server).copied());
@@ -997,21 +1060,7 @@ fn older(server: &str, cx: &App) -> String {
 /// last sent: its views stay, greyed, rather than this Mac's taking their
 /// place.
 pub fn computer_panels(place: &str, point: &str, cx: &App) -> Result<Vec<t::ExtensionRef>, String> {
-    let remote =
-        ids::remote(place).ok_or("That's on this Mac: it has no other computer's panels.")?;
-    let server = remote.server;
-    if let Some(why) = refused(server, cx) {
-        return Err(why);
-    }
-    let catalog = catalog(server, cx).ok_or_else(|| "That computer has no panels.".to_owned())?;
-    // A thread's id, or a project's (a path): the context its panels get,
-    // in that computer's own ids.
-    let (thread, project) = if remote.id.starts_with('/') {
-        (None, Some(remote.id.to_owned()))
-    } else {
-        let project = super::mirror(cx).and_then(|m| m.summary(remote)).map(|s| s.project.clone());
-        (Some(remote.id.to_owned()), project)
-    };
+    let Place { server, catalog, thread, project } = place_catalog(place, cx)?;
     // A thread's extensions (its drawer's sections and their summaries) are
     // mounted with `{"thread": "<id>"}` as the point's own are, in that
     // computer's id; its panes take none.
@@ -1045,6 +1094,67 @@ pub fn computer_panels(place: &str, point: &str, cx: &App) -> Result<Vec<t::Exte
         .collect())
 }
 
+/// `host.computer-entries`: what `place`'s computer published for its pane
+/// picker, for a pane about `place`, each opening as a remote reference
+/// with `place`'s context (as [`computer_panels`]' panes have it).
+pub fn computer_entries(place: &str, cx: &App) -> Result<Vec<t::CatalogItem>, String> {
+    let Place { server, catalog, thread, project } = place_catalog(place, cx)?;
+    let context = RemoteProps { project: project.clone(), thread, props: String::new() };
+    Ok(catalog
+        .entries_for(project.as_deref())
+        .map(|e| t::CatalogItem {
+            plugin: e.plugin.clone(),
+            entry: t::CatalogEntry {
+                reference: RemoteRef::new(server, &e.reference, context.clone()).qualified(),
+                title: e.title.clone(),
+                icon: e.icon.clone(),
+                detail: e.detail.clone(),
+                busy: false,
+                status: None,
+                keywords: e.keywords.clone(),
+            },
+        })
+        .collect())
+}
+
+/// A thread or project on another computer, as [`place_catalog`] finds it.
+struct Place<'a> {
+    server: &'a str,
+    /// Its computer's catalog.
+    catalog: Arc<proto::Catalog>,
+    /// The thread and project there it's about, in that computer's own ids.
+    thread: Option<String>,
+    project: Option<String>,
+}
+
+/// For `place` (a qualified remote thread or project): its computer, that
+/// computer's catalog when it shares its panels (else why not), and the
+/// thread and project there it's about.
+fn place_catalog<'a>(place: &'a str, cx: &App) -> Result<Place<'a>, String> {
+    let remote =
+        ids::remote(place).ok_or("That's on this Mac: it has no other computer's panels.")?;
+    let server = remote.server;
+    if let Some(why) = refused(server, cx) {
+        return Err(why);
+    }
+    let catalog = catalog(server, cx).ok_or_else(|| "That computer has no panels.".to_owned())?;
+    // A thread's id, or a project's (a path): the context its panels get,
+    // in that computer's own ids.
+    let draft =
+        super::sends::is_draft(remote.id).then(|| super::actions::draft(place, cx)).flatten();
+    let (thread, project) = if remote.id.starts_with('/') {
+        (None, Some(remote.id.to_owned()))
+    } else if let Some(draft) = draft {
+        // A thread not started there yet (a draft): its project's panels,
+        // and the thread its first message started, once it has.
+        (draft.thread.and_then(|t| ids::remote(&t).map(|r| r.id.to_owned())), Some(draft.path))
+    } else {
+        let project = super::mirror(cx).and_then(|m| m.summary(remote)).map(|s| s.project.clone());
+        (Some(remote.id.to_owned()), project)
+    };
+    Ok(Place { server, catalog, thread, project })
+}
+
 /// The computer catalog of `server`, when it shares its panels.
 pub fn catalog(server: &str, cx: &App) -> Option<Arc<proto::Catalog>> {
     let panels = cx.try_global::<Panels>()?;
@@ -1069,7 +1179,8 @@ pub fn terminal(view: u64, process: &str, ask: bool, cx: &mut App) -> Option<Tex
     if ask {
         let process = process.to_owned();
         let request = Request::TerminalScreen { view, process: process.clone() };
-        fetch(&server, request, cx, move |panels, reply| {
+        let nothing = |_: &Response| None::<()>;
+        fetch(&server, request, cx, nothing, move |panels, reply, _| {
             let Some(text) = panels
                 .held
                 .get_mut(&view)
@@ -1104,7 +1215,14 @@ pub fn file(view: u64, file: u32, ask: bool, cx: &mut App) -> Option<Text> {
     let (server, generation) = (held.server.clone(), held.generation);
     if ask {
         let request = Request::FileLines { view, file, start: 0, count: proto::MAX_FILE_LINES };
-        fetch(&server, request, cx, move |panels, reply| {
+        // The lines' colours, worked out off the main thread.
+        let colour = |response: &Response| match response {
+            Response::FileLines { lines, language: Some(language), .. } => {
+                crate::highlight::lines(language, lines).map(Arc::<[_]>::from)
+            }
+            _ => None,
+        };
+        fetch(&server, request, cx, colour, move |panels, reply, colours| {
             let Some(text) = panels
                 .held
                 .get_mut(&view)
@@ -1115,7 +1233,7 @@ pub fn file(view: u64, file: u32, ask: bool, cx: &mut App) -> Option<Text> {
             };
             settle(text, reply, |text, response| match response {
                 Response::FileLines { lines, total, .. } => {
-                    *text = Text { lines: shared(lines), total, ..Text::default() };
+                    *text = Text { lines: shared(lines), colours, total, ..Text::default() };
                     true
                 }
                 _ => false,
@@ -1163,13 +1281,14 @@ fn shared(lines: Vec<String>) -> Arc<[SharedString]> {
     lines.into_iter().map(SharedString::from).collect()
 }
 
-/// Ask `server` `request`; `then` takes the reply on the main thread and
-/// says whether to redraw the view.
-fn fetch(
+/// Ask `server` `request`; `prepare` works on the reply off the main
+/// thread, and `then` takes both on it and says whether to redraw the view.
+fn fetch<P: Send + 'static>(
     server: &str,
     request: Request,
     cx: &mut App,
-    then: impl FnOnce(&mut Panels, Fetched) -> bool + 'static,
+    prepare: impl FnOnce(&Response) -> Option<P> + Send + 'static,
+    then: impl FnOnce(&mut Panels, Fetched, Option<P>) -> bool + 'static,
 ) {
     let view = match &request {
         Request::TerminalScreen { view, .. } | Request::FileLines { view, .. } => *view,
@@ -1180,8 +1299,18 @@ fn fetch(
     cx.spawn(async move |cx| {
         // Cancelled: the closure was dropped with no link to run on.
         let reply = rx.await.map_or(Fetched::NoLink, Fetched::Reply);
+        let (reply, prepared) = cx
+            .background_executor()
+            .spawn(async move {
+                let prepared = match &reply {
+                    Fetched::Reply(Ok(response)) => prepare(response),
+                    _ => None,
+                };
+                (reply, prepared)
+            })
+            .await;
         cx.update(|cx| {
-            if then(panels(cx), reply) {
+            if then(panels(cx), reply, prepared) {
                 notify_view(view, cx);
             }
         });

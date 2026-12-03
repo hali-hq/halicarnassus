@@ -934,6 +934,10 @@ impl Host for HostState {
         self.reads("computer-panels", &[Topic::Catalog], Read::List);
         crate::computers::panels::computer_panels(&place, &point, self.app())
     }
+    fn computer_entries(&mut self, place: String) -> Result<Vec<t::CatalogItem>, String> {
+        self.reads("computer-entries", &[Topic::Catalog], Read::List);
+        crate::computers::panels::computer_entries(&place, self.app())
+    }
     fn mentionables(&mut self, cwd: String) -> Vec<t::MentionSource> {
         self.reads("mentionables", &[Topic::Mentionables], Read::List);
         // Nothing of this computer's plugins is about another's folder.

@@ -804,6 +804,7 @@ fn view_events_round_trip() {
         }],
         panels: Vec::new(),
         links: Vec::new(),
+        entries: Vec::new(),
     };
     assert_eq!(catalog.fences[0].reference(), "panel:hal.diagrams/fence");
     assert_eq!(
@@ -838,6 +839,7 @@ fn view_events_round_trip() {
             },
         ],
         links: Vec::new(),
+        entries: Vec::new(),
     };
     assert_eq!(panels.panels[0].reference(), "panel:halicarnassus.tasks/tasks");
     assert!(panels.panels[0].serves("/anything"));
@@ -906,6 +908,7 @@ fn panels_mount_and_list_by_scope() {
             offer("future", None, PanelScope::Unknown),
         ],
         links: Vec::new(),
+        entries: Vec::new(),
     };
     // App: neither a project nor a thread.
     assert!(catalog.offers("panel:usage/p", None, None));
@@ -1036,7 +1039,13 @@ fn interactive_view_requests_round_trip() {
     }
     for response in [
         Response::TerminalScreen { lines: vec!["$ ls".into()], cols: 80, rows: 24 },
-        Response::FileLines { start: 0, lines: vec!["a".into()], total: 9, done: false },
+        Response::FileLines {
+            start: 0,
+            lines: vec!["a".into()],
+            total: 9,
+            done: false,
+            language: None,
+        },
     ] {
         round_trip(&ServerMessage::Reply { id: 4, result: ReplyResult::Ok(response) });
     }
@@ -1491,7 +1500,12 @@ fn computer_catalog() -> Catalog {
         summary: None,
         order: Some(-5),
     };
-    Catalog { fences: vec![], panels: vec![files, background, tasks], links: vec![] }
+    Catalog {
+        fences: vec![],
+        panels: vec![files, background, tasks],
+        links: vec![],
+        entries: Vec::new(),
+    }
 }
 
 #[test]
@@ -1697,4 +1711,53 @@ fn a_phones_copy_and_opens_read_as_before_and_a_desktop_views_name_it() {
     assert_eq!(round_trip(&ServerMessage::Event(copy))["view"], 3);
     let url = Event::OpenUrl { url: "https://a.b/".into(), browser: false, view: Some(3) };
     assert_eq!(round_trip(&ServerMessage::Event(url))["view"], 3);
+}
+
+/// A computer catalog's published entries (`Catalog::entries`) go only to a
+/// computer: a phone's catalog, which never has any, is the same bytes as
+/// before they existed, and a project plugin's entries list only in its
+/// project.
+#[test]
+fn published_entries_are_a_computers_and_a_phones_catalog_is_unchanged() {
+    let phone = Catalog {
+        fences: vec![FenceClaim {
+            language: "mermaid".into(),
+            plugin: "hal.diagrams".into(),
+            panel: "fence".into(),
+        }],
+        panels: computer_catalog().panels[..1].to_vec(),
+        links: Vec::new(),
+        entries: Vec::new(),
+    };
+    assert_eq!(
+        serde_json::to_string(&ServerMessage::Event(Event::Catalog(phone))).unwrap(),
+        concat!(
+            r#"{"message":"event","event":"catalog","fences":[{"language":"mermaid","#,
+            r#""plugin":"hal.diagrams","panel":"fence"}],"panels":[{"plugin":"hal.files","#,
+            r#""panel":"pane","title":"Files","icon":"folder"}]}"#
+        )
+    );
+    let entry = |reference: &str, project: Option<&str>| EntryOffer {
+        plugin: "hal.changes".into(),
+        reference: reference.into(),
+        title: "Changes".into(),
+        icon: Some("diff".into()),
+        detail: None,
+        keywords: Vec::new(),
+        project: project.map(Into::into),
+    };
+    let mut computer = computer_catalog();
+    computer.entries = vec![entry("hal.changes.pane:new", None), entry("site.x:a", Some("/site"))];
+    let wire = round_trip(&ServerMessage::Event(Event::ComputerCatalog(computer.clone())));
+    assert_eq!(
+        wire["entries"][0],
+        json!({"plugin": "hal.changes", "reference": "hal.changes.pane:new", "title": "Changes",
+               "icon": "diff"})
+    );
+    let listed = |project| -> Vec<&str> {
+        computer.entries_for(project).map(|e| e.reference.as_str()).collect()
+    };
+    assert_eq!(listed(None), ["hal.changes.pane:new"]);
+    assert_eq!(listed(Some("/site/docs")), ["hal.changes.pane:new", "site.x:a"]);
+    assert_eq!(listed(Some("/other")), ["hal.changes.pane:new"]);
 }

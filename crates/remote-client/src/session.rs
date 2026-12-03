@@ -1644,9 +1644,8 @@ impl<E: Extension> Session<E> {
         // host): details held from the last one are out of date.
         self.details.outdate_all();
         let mut out = ExtOut::default();
-        let computer_catalog = welcome
-            .computer_catalog
-            .filter(|_| self.granted.contains(&Feature::DesktopViews));
+        let computer_catalog =
+            welcome.computer_catalog.filter(|_| self.granted.contains(&Feature::DesktopViews));
         self.ext.computer_catalog(computer_catalog);
         self.ext.welcome(&welcome.host_version, welcome.catalog, &mut out);
         for which in std::mem::take(&mut out.redraw) {

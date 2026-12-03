@@ -44,11 +44,8 @@ pub fn image_size_ok(width: u32, height: u32) -> bool {
 /// the length of. Fixed-size fields are left out.
 pub fn summary_bytes(summary: &proto::ThreadSummary) -> usize {
     let opt = |text: &Option<String>| text.as_ref().map_or(0, String::len);
-    let outbox: usize = summary
-        .outbox
-        .iter()
-        .map(|out| out.text.len() + opt(&out.sender) + 32)
-        .sum();
+    let outbox: usize =
+        summary.outbox.iter().map(|out| out.text.len() + opt(&out.sender) + 32).sum();
     let efforts: usize = summary.effort_levels.iter().map(String::len).sum();
     summary.id.len()
         + opt(&summary.title)

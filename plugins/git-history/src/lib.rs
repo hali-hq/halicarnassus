@@ -380,6 +380,8 @@ impl Plugin for History {
     }
 
     fn init(&mut self, previous: Option<String>) {
+        // Remote views going (`PhoneViewsChanged`) prune their state.
+        hal_sdk::panes::hear_remote_views();
         self.all = host::kv_get(ALL_KEY).is_some();
         self.split = vec![0.45, 0.55];
         self.detail_split = vec![0.4, 0.6];
@@ -471,7 +473,11 @@ impl Plugin for History {
                 LaunchOutcome::AlreadyLaunched(dir) => dir,
                 LaunchOutcome::Resolved(dir) => {
                     let was_waiting = self.waiting_launchers.remove(&view.id);
-                    self.swap_launcher(view.id, &dir, was_waiting);
+                    // Another device's view stays a launcher showing it:
+                    // this Mac's window isn't where it is.
+                    if !hal_sdk::remote::mounted_elsewhere(view) {
+                        self.swap_launcher(view.id, &dir, was_waiting);
+                    }
                     dir
                 }
                 LaunchOutcome::Remote(detail) => {
@@ -643,7 +649,8 @@ impl Plugin for History {
                     pane.restart();
                     any = true;
                 }
-                if any && shown(&Ref::new(ID, dir).as_string()) {
+                let reference = Ref::new(ID, dir).as_string();
+                if any && hal_sdk::panes::all_views().iter().any(|v| v.reference == reference) {
                     self.kick(0);
                 }
             }
@@ -659,7 +666,7 @@ impl Plugin for History {
                 self.keys = None;
                 host::request_render();
             }
-            HostEvent::ViewsChanged => self.forget_closed(),
+            HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => self.forget_closed(),
             _ => {}
         }
     }
@@ -1188,15 +1195,21 @@ impl History {
 
     /// Stop following repositories no pane shows any more.
     fn forget_closed(&mut self) {
-        let views = host::views();
+        let views = hal_sdk::panes::all_views();
         self.panes.sync_views(&views, ID);
         self.launched.retain(|id, _| views.iter().any(|v| v.id == *id));
         self.waiting_launchers.retain(|id| views.iter().any(|v| v.id == *id));
         let offscreen = host::offscreen();
         let before = self.repos.len();
+        // Views another device mounted count too (`all_views`), and so do
+        // launchers that resolved to a repository without being swapped.
+        let launched = &self.launched;
         self.repos.retain(|dir, repo| {
             let reference = Ref::new(ID, dir.clone()).as_string();
-            !repo.drawn || shown(&reference) || offscreen.contains(&reference)
+            !repo.drawn
+                || views.iter().any(|v| v.reference == reference)
+                || offscreen.contains(&reference)
+                || launched.values().any(|d| d == dir)
         });
         if self.repos.len() != before {
             self.publish();
@@ -1889,19 +1902,31 @@ fn diff_pane(
                 .flex_row()
                 .items_baseline()
                 .gap(6.)
-                .child(text(name.to_owned()).text_sm().medium().text_color("text"))
+                // The name gives way before the counts and buttons beside it.
                 .child(
                     div()
                         .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .medium()
+                        .text_color("text")
+                        .child(name.to_owned()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        // The folder goes before the name does.
+                        .shrink(100.)
                         .truncate()
                         .text_xs()
                         .text_color("text-faint")
                         .child(folder.to_owned()),
                 ),
         )
-        .child(counts(file))
+        .child(counts(file).flex_none())
         .child(
             text(format!("{} of {}", ix + 1, detail.files.len()))
+                .flex_none()
                 .text_xs()
                 .text_color("text-faint"),
         )
@@ -2066,7 +2091,7 @@ fn file_row(ix: usize, file: &FileChange, selected: bool) -> El {
                     },
                 )),
         )
-        .child(counts(file))
+        .child(counts(file).flex_none())
 }
 
 /// The graph's part of a row: a line per lane, the commit's dot, and the

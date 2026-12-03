@@ -1556,6 +1556,7 @@ pub fn open(reference: String, placement: t::Placement, from: &str, cx: &mut App
     if refuse_phone_only(&reference, from, cx) {
         return;
     }
+    crate::computers::panels::reopened(&reference, cx);
     // Windows open over everything, not in the layout.
     if let Some(panel) = window_panel(&reference, cx) {
         super::root::open_modal(panel, "{}".into(), cx);
@@ -1585,6 +1586,7 @@ fn open_through_layout(reference: String, method: &str, from: &str, cx: &mut App
     if refuse_phone_only(&reference, from, cx) {
         return;
     }
+    crate::computers::panels::reopened(&reference, cx);
     if let Some(panel) = window_panel(&reference, cx) {
         super::root::open_modal(panel, "{}".into(), cx);
         return;
@@ -1634,6 +1636,7 @@ pub fn open_near(
     if window_panel(reference, cx).is_some() {
         return Err(format!("{reference} opens in a window."));
     }
+    crate::computers::panels::reopened(reference, cx);
     let mut args = vec![reference.to_owned()];
     args.extend(how.map(str::to_owned));
     args.extend(["--near".to_owned(), format!("thread:{thread}")]);
@@ -1656,6 +1659,9 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// A view is rendering for the phone (see [`rendering_for_phone`]).
     static PHONE_RENDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The effects applying now were asked for while rendering a remote
+    /// view, not while handling one of its events (see [`timer_origin`]).
+    static RENDER_EFFECTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The desktop view of a paired computer being rendered, or whose
     /// event, timer or worker reply is being handled: where "where am I"
     /// is answered from (see [`mount_context`]).
@@ -1736,6 +1742,16 @@ pub fn rendering_for_phone<R>(f: impl FnOnce() -> R) -> R {
     let result = f();
     PHONE_RENDER.set(outer);
     result
+}
+
+/// Whose a timer set now is: the remote view whose event is being handled
+/// (a click's delayed effect goes to that view), but nobody remote's while
+/// one renders, or while what its render asked for applies. A plugin that
+/// keeps one timer and re-arms it from `render` (a poll) would otherwise
+/// have it owned by whichever view drew last, so this Mac's own tick would
+/// run as a phone's or computer's view, and go nowhere once it's gone.
+fn timer_origin() -> Option<RemoteOrigin> {
+    if PHONE_RENDER.get() || RENDER_EFFECTS.get() { None } else { remote_origin() }
 }
 
 /// Whether the plugin called now works for the phone: it renders a view for
@@ -2006,6 +2022,7 @@ fn defer_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
     let thread = CALLING_THREAD.with_borrow(Clone::clone);
     let principal = super::drive::for_plugin();
     let remote = remote_origin();
+    let rendering = PHONE_RENDER.get();
     cx.defer(move |cx| {
         let effects = match &remote {
             Some(remote) => crate::remote::views::phone_effects(&id, remote, effects, cx),
@@ -2013,12 +2030,14 @@ fn defer_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
         };
         // Still the phone's (or computer's view's) while they apply: a
         // command or a call to a plugin they run is filtered too, and a
-        // timer they set fires as theirs.
+        // timer an event of theirs set fires as theirs ([`timer_origin`]).
+        let outer = RENDER_EFFECTS.replace(rendering);
         as_remote(remote, || {
             super::drive::as_plugin(principal, || {
                 apply_effects_for(&id, effects, thread.as_deref(), cx);
             });
         });
+        RENDER_EFFECTS.set(outer);
     });
 }
 
@@ -3075,10 +3094,11 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::SetTimer(ms, token) => {
                 let id = plugin_id.to_owned();
                 // A timer set for another plugin's request fires for it too,
-                // and one a remote view's render or event set fires as that
-                // view's (its effects go there, or nowhere if it's gone).
+                // and one a remote view's event set fires as that view's (its
+                // effects go there, or nowhere if it's gone). One its render
+                // set is this Mac's own ([`timer_origin`]).
                 let principal = super::drive::for_plugin();
-                let remote = remote_origin();
+                let remote = timer_origin();
                 cx.spawn(async move |cx| {
                     cx.background_executor().timer(Duration::from_millis(ms as u64)).await;
                     cx.update(|cx| {
@@ -3651,23 +3671,37 @@ pub(crate) mod tests {
         assert_eq!(mount_context(), None);
     }
 
-    /// A timer armed while rendering a phone's view fires as that phone's:
-    /// what it asks for goes to the phone (or nowhere), not B's screen.
+    /// A timer armed while rendering a remote view is this Mac's own (T-cm5e):
+    /// a plugin that re-arms one poll from `render` mustn't have it owned by
+    /// whichever view drew last. Its render's effects, deferred, apply the
+    /// same way; an event's timer is still the view's.
     #[test]
-    fn a_phone_renders_timer_fires_as_the_phones() {
+    fn a_remote_renders_timer_is_this_macs_own() {
         let app = bare_app();
-        let origin = RemoteOrigin { origin: PhoneOrigin { conn: 3, view: 6 }, mount: None };
+        let origin = RemoteOrigin {
+            origin: PhoneOrigin { conn: 3, view: 6 },
+            mount: Some(MountContext { view_id: 9, project: None, thread: Some("t".into()) }),
+        };
         app.update(|cx| {
             rendering_for_phone(|| {
                 as_remote(Some(origin.clone()), || {
                     apply_effects("hal.palette", vec![Effect::SetTimer(1, "a".into())], cx);
+                    // As a render's effects go: deferred, applied after it.
+                    defer_effects("hal.palette", vec![Effect::SetTimer(1, "b".into())], cx);
                 });
             });
+            as_remote(Some(origin.clone()), || {
+                defer_effects("hal.palette", vec![Effect::SetTimer(1, "c".into())], cx);
+            });
         });
+        app.run_until_parked();
+        assert!(!RENDER_EFFECTS.get(), "nothing left behind");
         tests::DISPATCHED.take();
         app.executor().advance_clock(Duration::from_millis(10));
         app.run_until_parked();
-        assert_eq!(tests::DISPATCHED.take(), [Some(origin)]);
+        let mut fired = tests::DISPATCHED.take();
+        fired.sort_by_key(Option::is_some);
+        assert_eq!(fired, [None, None, Some(origin)]);
     }
 
     #[test]

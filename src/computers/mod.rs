@@ -417,9 +417,10 @@ fn options() -> hal_remote_client::Options {
 
 /// Which addresses pairing links may have: `.ts.net` names and private
 /// addresses in release builds; anything (loopback, plain names) in debug
-/// builds, for test instances.
+/// builds and with `HAL_DEV_COMPUTERS`, for test instances (two release
+/// builds paired over loopback, to measure them).
 fn hosts() -> hal_remote_proto::Hosts {
-    if cfg!(debug_assertions) {
+    if cfg!(debug_assertions) || std::env::var_os("HAL_DEV_COMPUTERS").is_some() {
         hal_remote_proto::Hosts::Any
     } else {
         hal_remote_proto::Hosts::Strict
