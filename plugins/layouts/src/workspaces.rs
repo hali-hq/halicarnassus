@@ -7,7 +7,8 @@
 //!
 //! Workspaces are free-form: you make and name them. One can be tagged with a
 //! project, which names its tab and is where new threads its panes start go.
-//! The tab bar sits in the title bar and only shows with two or more.
+//! The tab bar sits in the title bar, even with a single workspace (hidden
+//! only in focus mode).
 //!
 //! A pane moves to another workspace by Pane: Move to another workspace…
 //! (⌘K, or the pane's menu), which lists where to, or by dragging its name
@@ -144,16 +145,9 @@ impl Workspaces {
         changed
     }
 
-    /// The tab bar shows (and the trees lose the title bar) with two or more.
+    /// Whether there are multiple workspaces (so one can be closed).
     pub fn has_tabs(&self) -> bool {
         self.list.len() > 1
-    }
-
-    /// Whether the title bar shows the workspaces' tabs: with several, and
-    /// while a tab's menu is open (Workspace: Rename with only one, which
-    /// otherwise has no tab to hang the menu on).
-    pub fn shows_bar(&self) -> bool {
-        self.has_tabs() || self.menu.is_some() || self.mover.is_some()
     }
 
     /// Another workspace whose panes show `reference`.
@@ -1008,7 +1002,7 @@ impl Workspaces {
             .gap(6.)
             .h(28.)
             .pl(10.)
-            .pr(4.)
+            .pr(if self.has_tabs() { 4. } else { 10. })
             .min_w(64.)
             .max_w(MAX_TAB_W)
             .rounded(7.)
@@ -1047,20 +1041,22 @@ impl Workspaces {
                 d.child(project_icon_with_initials(&name, initials, image, 16.))
             })
             .child(div().flex_1().min_w_0().truncate().child(title.clone()))
-            .child(
-                div()
-                    .flex_none()
-                    .size(18.)
-                    .rounded(4.)
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .text_color("text-faint")
-                    .hover(|s| s.bg("surface-hover").text_color("text"))
-                    .tooltip("Close workspace")
-                    .on_click(action("ws-close", ws.id))
-                    .child(icon("x").size(11.)),
-            )
+            .when(self.has_tabs(), |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .size(18.)
+                        .rounded(4.)
+                        .flex_row()
+                        .items_center()
+                        .justify_center()
+                        .text_color("text-faint")
+                        .hover(|s| s.bg("surface-hover").text_color("text"))
+                        .tooltip("Close workspace")
+                        .on_click(action("ws-close", ws.id))
+                        .child(icon("x").size(11.)),
+                )
+            })
             .when(self.menu.is_some_and(|(m, _)| m == ws.id), |d| d.child(self.menu(ws, &title)))
             .when(active && self.mover.is_some(), |d| d.child(self.mover_menu(catalog, projects)))
     }
@@ -1577,6 +1573,25 @@ mod tests {
         assert_eq!(tooltip(8), "W9  ⇧⌘9");
         assert_eq!(tooltip(9), "W10  ⇧⌘0");
         assert_eq!(tooltip(10), "W11");
+    }
+
+    #[test]
+    fn single_workspace_tab_omits_close_button_until_multiple_exist() {
+        let has_close = |w: &Workspaces, ix: usize| {
+            let close = action("ws-close", w.list[ix].id);
+            w.tab(ix, &[], &[], &[])
+                .into_nodes()
+                .into_iter()
+                .any(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == close))
+        };
+        let mut w = Workspaces::default();
+        assert!(!w.has_tabs());
+        assert!(!has_close(&w, 0));
+
+        w.insert_new();
+        assert!(w.has_tabs());
+        assert!(has_close(&w, 0));
+        assert!(has_close(&w, 1));
     }
 
     #[test]

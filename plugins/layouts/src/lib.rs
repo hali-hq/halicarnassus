@@ -814,11 +814,11 @@ impl Plugin for Layouts {
         self.ws.publish_context();
         self.publish_accent();
         self.publish_command_states();
-        // With several workspaces, their tabs take the title bar (not in
-        // focus mode: the pane's own tabs do). That takes a little of the
-        // height, which a drag card, scaled down, doesn't show.
+        // The workspaces' tabs take the title bar (not in focus mode: the
+        // pane's own tabs do). That takes a little of the height, which a
+        // drag card, scaled down, doesn't show.
         let size = (view.width, view.height);
-        let (layout, cards) = if self.ws.shows_bar() && !self.ws.tiling().in_focus_mode() {
+        let (layout, cards) = if !self.ws.tiling().in_focus_mode() {
             let (panes, cards) =
                 self.ws.tiling().render(size, false, self.numbered, self.ws.active_id());
             let layout = div()
