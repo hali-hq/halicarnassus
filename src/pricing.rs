@@ -585,11 +585,6 @@ fn fetch_cached(
             .build(),
     );
     let mut req = agent.get(url).header("User-Agent", "Halicarnassus");
-    if url.starts_with("https://raw.githubusercontent.com/")
-        && let Some(token) = github_env_token()
-    {
-        req = req.header("Authorization", &format!("Bearer {token}"));
-    }
     if let Some(etag) = meta.etag.as_deref().filter(|_| data_path.is_file()) {
         req = req.header("If-None-Match", etag);
     }
@@ -621,14 +616,6 @@ fn fetch_cached(
         log!("[pricing] cache meta write failed: {err:#}");
     }
     Ok(true)
-}
-
-fn github_env_token() -> Option<String> {
-    std::env::var("GH_TOKEN")
-        .or_else(|_| std::env::var("GITHUB_TOKEN"))
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {

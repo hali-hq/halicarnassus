@@ -1,7 +1,14 @@
+// Adapted from Zed's GPUI text input example
+// (https://github.com/zed-industries/zed/blob/da3a2740330a76c4c5985a4e34186962b5486db4/crates/gpui/examples/input.rs).
+// Copyright 2022 - 2025 Zed Industries, Inc.
+// Licensed under the Apache License, Version 2.0 (see `lints/third_party/zed-LICENSE-APACHE`).
+// Modified for Halicarnassus: multi-line soft-wrapping layout, scrolling, undo/redo history,
+// inline chips/spans, clipboard media handling, key interception, and focus events.
+
 //! Multi-line, soft-wrapping text input with IME support.
 //!
-//! Grown out of GPUI's single-line `examples/input.rs`: the same
-//! `EntityInputHandler` plumbing, but laid out as one `WrappedLine` per
+//! Adapted from GPUI's single-line `input.rs` example: the same
+//! `EntityInputHandler` plumbing, laid out as one `WrappedLine` per
 //! paragraph so the composer can hold multi-line prompts.
 
 use std::ops::Range;

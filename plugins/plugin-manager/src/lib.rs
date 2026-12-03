@@ -1019,7 +1019,7 @@ export_plugin!(Manager);
 
 // ---- Build info --------------------------------------------------------------------
 
-/// "tasks worktree, tasks @ 1a2b3c4" or "main @ 7a83742".
+/// "tasks worktree, tasks @ 1a2b3c4" or "main @ abcdef0".
 fn checkout_label(git: &SourceGit) -> String {
     let at = format!("{} @ {}", git.branch.as_deref().unwrap_or("detached"), git.commit);
     match &git.main_checkout {

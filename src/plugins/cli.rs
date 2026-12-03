@@ -1326,7 +1326,7 @@ fn source_newer(build: &t::PluginBuild) -> bool {
     matches!((build.source_modified_at, build.built_at), (Some(src), Some(bin)) if src > bin)
 }
 
-/// "tasks worktree, tasks @ 1a2b3c4" or "main @ 7a83742".
+/// "tasks worktree, tasks @ 1a2b3c4" or "main @ abcdef0".
 fn checkout_label(git: &t::SourceGit) -> String {
     let at = format!("{} @ {}", git.branch.as_deref().unwrap_or("detached"), git.commit);
     match &git.main_checkout {

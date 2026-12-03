@@ -7,6 +7,7 @@ name = "hal_lints"
 version = "0.1.0"
 description = "Halicarnassus's own lints (Dylint)"
 edition = "2024"
+license = "MIT"
 publish = false
 
 [lib]

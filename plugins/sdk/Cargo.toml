@@ -3,6 +3,7 @@ name = "hal-sdk"
 description = "Write Halicarnassus plugins in Rust"
 edition.workspace = true
 version.workspace = true
+license = "MIT"
 publish.workspace = true
 
 # Deliberately none but crates in this folder, which the SDK copy carries:

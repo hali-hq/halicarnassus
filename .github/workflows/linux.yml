@@ -3,11 +3,23 @@ name: Linux
 # The host must keep building on Linux, where it runs headless as a server
 # (docs/linux-server.md), though nobody builds it there day to day: code that
 # only macOS compiles, or that only macOS calls (dead code, so a warning
-# here), slips in unnoticed. This checks every push to main that touches the
-# host, with warnings as errors, and runs the host's tests (T-w46e). The
-# release (release.yml) builds the real tarballs.
+# here), slips in unnoticed. This checks every push to main and pull request
+# touching the host, with warnings as errors, and runs the host's tests
+# (T-w46e). The release (release.yml) builds the real tarballs.
 on:
   push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "crates/**"
+      - "assets/**"
+      - "plugins/sdk/**"
+      - "build.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "pricing.json"
+      - ".github/workflows/linux.yml"
+  pull_request:
     branches: [main]
     paths:
       - "src/**"

@@ -1453,7 +1453,7 @@ mod tests {
         assert_eq!(rows[0].review, Some(Verdict::Approved));
         assert!(rows[1].draft && rows[1].checks.is_none() && rows[1].review.is_none());
         assert!(parse_search("gh: Bad credentials (HTTP 401)").is_err());
-        assert!(is_repo("CremboC/halicarnassus") && !is_repo("feature/x y") && !is_repo("main"));
+        assert!(is_repo("hali-hq/halicarnassus") && !is_repo("feature/x y") && !is_repo("main"));
     }
 
     #[test]

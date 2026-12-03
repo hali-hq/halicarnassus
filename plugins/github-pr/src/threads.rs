@@ -516,12 +516,12 @@ mod tests {
 
     #[test]
     fn extracts_urls_from_prose_and_markdown() {
-        let text = "Opened `https://github.com/CremboC/halicarnassus/pull/42`.\n\
-                    See [diff](https://github.com/CremboC/halicarnassus/pull/42/files) and \
+        let text = "Opened `https://github.com/hali-hq/halicarnassus/pull/42`.\n\
+                    See [diff](https://github.com/hali-hq/halicarnassus/pull/42/files) and \
                     https://github.com/cli/cli/pull/9000#issuecomment-1, \
                     ignoring https://github.com/cli/cli/issues/10.";
         let got: Vec<String> = extract_pr_urls(text).into_iter().map(|k| k.to_string()).collect();
-        assert_eq!(got, ["CremboC/halicarnassus#42", "cli/cli#9000"]);
+        assert_eq!(got, ["hali-hq/halicarnassus#42", "cli/cli#9000"]);
     }
 
     #[test]
@@ -721,7 +721,7 @@ mod tests {
             Some("https://github.com/example-org/example-app/pull/4321\n"),
         );
         cross.scan_shell_for_test("gh pr checkout 4321 --repo example-org/example-app", None);
-        assert!(cross.strong_resolved(Some("CremboC/halicarnassus")).is_empty());
-        assert!(cross.mentioned_resolved(Some("CremboC/halicarnassus")).is_empty());
+        assert!(cross.strong_resolved(Some("hali-hq/halicarnassus")).is_empty());
+        assert!(cross.mentioned_resolved(Some("hali-hq/halicarnassus")).is_empty());
     }
 }

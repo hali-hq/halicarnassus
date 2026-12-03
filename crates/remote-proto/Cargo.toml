@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 description = "What Halicarnassus and its mobile apps say to each other over the remote API"
+license = "MIT"
 publish = false
 
 [dependencies]

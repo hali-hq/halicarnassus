@@ -8,6 +8,7 @@ name = "hal-call"
 version = "0.1.0"
 description = "How a call of Halicarnassus's `hal` tool reads in a transcript row"
 edition = "2024"
+license = "MIT"
 publish = false
 
 [dependencies]

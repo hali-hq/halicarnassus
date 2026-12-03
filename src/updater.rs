@@ -28,15 +28,13 @@
 //! A copy built from a source tree never updates itself: that's what
 //! `scripts/install.sh` is for.
 //!
-//! The repo is private, so requests carry the user's GitHub token: `GH_TOKEN`
-//! or `GITHUB_TOKEN`, else what `gh auth token` says. Requests go through
-//! `curl` (always on macOS), with the token on its stdin, not its command line.
-//! A download through our own client isn't quarantined, so the ad-hoc signed
-//! build runs without Gatekeeper asking.
+//! Requests go through `curl` (always on macOS) without authentication, since
+//! the releases repository is public. A download through our own client isn't
+//! quarantined, so the ad-hoc signed build runs without Gatekeeper asking.
 //!
 //! Testing hook: `HAL_UPDATE_FEED=http://127.0.0.1:<port>` turns updates on in
-//! any build and asks `<feed>/releases/latest` (GitHub's JSON) instead, with
-//! no token, a few seconds after start.
+//! any build and asks `<feed>/releases/latest` (GitHub's JSON) instead, a few
+//! seconds after start.
 
 use std::{
     io::Write as _,
@@ -999,7 +997,7 @@ struct GhRelease {
 struct GhAsset {
     name: String,
     /// The API's URL for it: with `Accept: application/octet-stream`, it
-    /// redirects to the file (and takes a token, unlike the browser's URL).
+    /// redirects to the file.
     url: String,
 }
 
@@ -1039,76 +1037,60 @@ fn feed() -> String {
     test_feed().unwrap_or_else(|| format!("https://api.github.com/repos/{REPO}"))
 }
 
-/// The token to ask GitHub with (none for the testing hook's feed). It may
-/// run `gh`: not on the main thread.
-fn token() -> Option<String> {
-    if test_feed().is_some() { None } else { github_token() }
+#[derive(Debug)]
+enum FetchError {
+    NotFound(String),
+    Other(String),
+}
+
+impl FetchError {
+    fn into_message(self) -> String {
+        match self {
+            Self::NotFound(msg) | Self::Other(msg) => msg,
+        }
+    }
 }
 
 /// The latest published release (not drafts or pre-releases); none when the
 /// repo has none yet. On a background thread.
 fn latest() -> Result<Option<Release>, String> {
-    let token = token();
-    let url = format!("{}/releases/latest", feed());
-    match curl(&url, "application/vnd.github+json", token.as_deref(), None) {
+    latest_from(&feed(), |url| curl(url, "application/vnd.github+json", None))
+}
+
+fn latest_from(
+    feed: &str,
+    fetch: impl Fn(&str) -> Result<Vec<u8>, FetchError>,
+) -> Result<Option<Release>, String> {
+    let url = format!("{feed}/releases/latest");
+    match fetch(&url) {
         Ok(json) => parse_release(&json).map(Some),
-        // GitHub says 404 both for "no release yet" and for a private repo
-        // the token can't see: the repo itself tells them apart.
-        Err(err) if err.contains("404") => {
-            match curl(&feed(), "application/vnd.github+json", token.as_deref(), None) {
-                Ok(_) => Ok(None),
-                Err(err) if err.contains("404") => Err(format!(
-                    "this Mac can't see {REPO}: sign in with `gh auth login` (or set GH_TOKEN) \
-                     as someone who can read it"
-                )),
-                Err(err) => Err(err),
-            }
-        }
-        Err(err) => Err(err),
+        // GitHub returns 404 both when the repo has no published release yet
+        // and when the repo itself is gone: probing the repo tells them apart.
+        Err(FetchError::NotFound(_)) => match fetch(feed) {
+            Ok(_) => Ok(None),
+            Err(FetchError::NotFound(_)) => Err(format!(
+                "couldn't find release repository {REPO}: it may have moved or been removed"
+            )),
+            Err(err) => Err(err.into_message()),
+        },
+        Err(err) => Err(err.into_message()),
     }
 }
 
-fn github_token() -> Option<String> {
-    let from_env = ["GH_TOKEN", "GITHUB_TOKEN"]
-        .into_iter()
-        .find_map(|name| std::env::var(name).ok().filter(|t| !t.trim().is_empty()));
-    if from_env.is_some() {
-        return from_env;
-    }
-    let out = Command::new("gh")
-        .args(["auth", "token", "--hostname", "github.com"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    let token = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (out.status.success() && !token.is_empty()).then_some(token)
-}
-
-/// GET `url` with curl: its body, or written to `output`. The headers go on
-/// curl's stdin (`--config -`), so the token isn't on its command line.
-fn curl(
-    url: &str,
-    accept: &str,
-    token: Option<&str>,
-    output: Option<&Path>,
-) -> Result<Vec<u8>, String> {
-    let quoted = |value: &str| -> Result<String, String> {
+/// GET `url` with curl: its body, or written to `output`.
+fn curl(url: &str, accept: &str, output: Option<&Path>) -> Result<Vec<u8>, FetchError> {
+    let quoted = |value: &str| -> Result<String, FetchError> {
         if value.contains(['"', '\\', '\n', '\r']) {
-            return Err(format!("can't pass {value:?} to curl"));
+            return Err(FetchError::Other(format!("can't pass {value:?} to curl")));
         }
         Ok(format!("\"{value}\""))
     };
-    let mut config = format!(
+    let config = format!(
         "url = {}\nheader = {}\nheader = \"X-GitHub-Api-Version: 2022-11-28\"\nuser-agent = {}\n",
         quoted(url)?,
         quoted(&format!("Accept: {accept}"))?,
         quoted(&format!("Halicarnassus/{VERSION}"))?,
     );
-    if let Some(token) = token {
-        // curl drops it when the download redirects to another host.
-        let header = quoted(&format!("Authorization: Bearer {token}"))?;
-        config = format!("{config}header = {header}\n");
-    }
     let mut cmd = Command::new("/usr/bin/curl");
     cmd.args(["--silent", "--show-error", "--fail", "--location", "--max-time"])
         .arg(if output.is_some() { "900" } else { "30" })
@@ -1121,16 +1103,21 @@ fn curl(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("couldn't run curl: {err}"))?;
+        .map_err(|err| FetchError::Other(format!("couldn't run curl: {err}")))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(config.as_bytes())
-            .map_err(|err| format!("couldn't talk to curl: {err}"))?;
+            .map_err(|err| FetchError::Other(format!("couldn't talk to curl: {err}")))?;
     }
-    let out = child.wait_with_output().map_err(|err| format!("curl failed: {err}"))?;
+    let out =
+        child.wait_with_output().map_err(|err| FetchError::Other(format!("curl failed: {err}")))?;
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-        return Err(format!("couldn't download {url}: {why}"));
+        let msg = format!("couldn't download {url}: {why}");
+        if out.status.code() == Some(22) && why.contains("404") {
+            return Err(FetchError::NotFound(msg));
+        }
+        return Err(FetchError::Other(msg));
     }
     Ok(out.stdout)
 }
@@ -1182,9 +1169,8 @@ const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Fram
                           LaunchServices.framework/Support/lsregister";
 
 fn download_and_stage(asset: &str, version: &str, app: &Path, dir: &Path) -> Result<(), String> {
-    let token = token();
     let zip = dir.join("update.zip");
-    curl(asset, "application/octet-stream", token.as_deref(), Some(&zip))?;
+    curl(asset, "application/octet-stream", Some(&zip)).map_err(FetchError::into_message)?;
     let unpacked = dir.join("unpacked");
     run("/usr/bin/ditto", &["-x".as_ref(), "-k".as_ref(), zip.as_os_str(), unpacked.as_os_str()])?;
     let new_app = find_app(&unpacked)?;
@@ -1383,5 +1369,112 @@ mod tests {
         let bare = parse_release(br#"{"tag_name":"v1","html_url":"u","body":null}"#).unwrap();
         assert_eq!((bare.notes.as_str(), bare.asset), ("", None));
         assert!(parse_release(b"{}").is_err());
+    }
+
+    #[test]
+    fn latest_distinguishes_no_release_from_missing_repo() {
+        let feed = "https://api.github.com/repos/hali-hq/halicarnassus";
+        let release_json = br#"{"tag_name":"v0.2.0","html_url":"https://example.test/v0.2.0"}"#;
+
+        // 200 on /releases/latest returns the release without probing the repo.
+        let got = latest_from(feed, |url| {
+            assert_eq!(url, format!("{feed}/releases/latest"));
+            Ok(release_json.to_vec())
+        })
+        .unwrap();
+        assert_eq!(got.map(|r| r.version), Some("0.2.0".to_owned()));
+
+        // 404 on /releases/latest + 200 on repo means no release has been published yet.
+        let none = latest_from(feed, |url| {
+            if url.ends_with("/releases/latest") {
+                Err(FetchError::NotFound("404".into()))
+            } else {
+                assert_eq!(url, feed);
+                Ok(b"{}".to_vec())
+            }
+        });
+        assert_eq!(none, Ok(None));
+
+        // 404 on both means the repo moved or was removed (no auth prompt).
+        let missing = latest_from(feed, |_| Err(FetchError::NotFound("404".into()))).unwrap_err();
+        assert!(missing.contains(REPO), "{missing}");
+        assert!(missing.contains("moved") || missing.contains("removed"), "{missing}");
+        assert!(!missing.contains("gh auth"), "{missing}");
+        assert!(!missing.contains("GH_TOKEN"), "{missing}");
+
+        // Non-404 errors propagate directly without probing the repo.
+        let err = latest_from(feed, |url| {
+            assert_eq!(url, format!("{feed}/releases/latest"));
+            Err(FetchError::Other("HTTP 500".into()))
+        })
+        .unwrap_err();
+        assert_eq!(err, "HTTP 500");
+    }
+
+    #[test]
+    fn curl_sends_no_auth_header_and_classifies_404() {
+        use std::{
+            io::{BufRead as _, BufReader, Write as _},
+            net::TcpListener,
+        };
+
+        if !Path::new("/usr/bin/curl").is_file() {
+            return;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Serve 5 requests:
+        // 1. /releases/latest -> 200 JSON
+        // 2. /no-release/releases/latest -> 404, 3. /no-release -> 200
+        // 4. /gone/releases/latest -> 404, 5. /gone -> 404
+        let server = std::thread::spawn(move || {
+            let mut seen_headers = Vec::new();
+            for _ in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    seen_headers.push(line.trim().to_ascii_lowercase());
+                }
+
+                let (status, body) = match path {
+                    "/releases/latest" => (
+                        "200 OK",
+                        r#"{"tag_name":"v0.9.0","html_url":"https://example.test/v0.9.0"}"#,
+                    ),
+                    "/no-release" => ("200 OK", "{}"),
+                    _ => ("404 Not Found", r#"{"message":"Not Found"}"#),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+            seen_headers
+        });
+
+        let fetch = |url: &str| curl(url, "application/vnd.github+json", None);
+        let release = latest_from(&format!("http://{addr}"), fetch).unwrap().unwrap();
+        assert_eq!(release.version, "0.9.0");
+        assert_eq!(latest_from(&format!("http://{addr}/no-release"), fetch), Ok(None));
+        let err = latest_from(&format!("http://{addr}/gone"), fetch).unwrap_err();
+        assert!(err.contains(REPO), "{err}");
+
+        let headers = server.join().unwrap();
+        assert!(!headers.is_empty());
+        assert!(
+            headers.iter().all(|h| !h.starts_with("authorization:")),
+            "unexpected Authorization header: {headers:?}"
+        );
     }
 }
