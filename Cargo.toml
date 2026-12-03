@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 description = "A native desktop harness for coding agents, built with GPUI"
+license = "MIT"
 publish = false
 
 [[bin]]
