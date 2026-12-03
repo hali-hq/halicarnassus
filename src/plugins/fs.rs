@@ -43,15 +43,19 @@ fn gate_write(host: &mut HostState) -> Result<(), String> {
 }
 
 /// Plugins pass absolute paths; anything else would depend on the app's cwd.
-/// Never one of the app's secrets ([`crate::remote::is_secret`]): the paired
-/// phones' tokens, and the folder remote access listens in.
+/// Never one of the app's protected folders ([`crate::remote::is_secret`]):
+/// paired phones' tokens, the remote socket folder, and `plugin-cache`.
 fn absolute(path: &str) -> Result<PathBuf, String> {
+    absolute_with(path, crate::remote::is_secret)
+}
+
+fn absolute_with(path: &str, is_protected: impl Fn(&Path) -> bool) -> Result<PathBuf, String> {
     crate::computers::ids::refuse_path(path)?;
     let path = PathBuf::from(path);
     if !path.is_absolute() {
         return Err(format!("{}: use an absolute path.", path.display()));
     }
-    if crate::remote::is_secret(&path) {
+    if is_protected(&path) {
         return Err(format!("{}: the app's own, not for plugins.", path.display()));
     }
     Ok(path)
@@ -507,5 +511,17 @@ mod tests {
         file.set_len(MAX_READ + 1).unwrap();
         let err = read_file_at(&big).unwrap_err();
         assert!(err.contains("16 MB"), "{err}");
+    }
+
+    #[test]
+    fn absolute_refuses_protected_app_folders() {
+        let dir = TempDir::new("protected");
+        let cache = super::super::compile_cache::dir_in(dir.path());
+        let entry = cache.join("0123456789abcdef.cwasm");
+        let err = absolute_with(entry.to_str().unwrap(), |p| p.starts_with(&cache)).unwrap_err();
+        assert!(err.contains("not for plugins"), "{err}");
+
+        let ok = dir.path().join("notes.txt");
+        assert_eq!(absolute_with(ok.to_str().unwrap(), |p| p.starts_with(&cache)).unwrap(), ok);
     }
 }

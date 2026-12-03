@@ -322,31 +322,46 @@ pub(crate) fn save_private(path: &std::path::Path, json: &str) -> std::io::Resul
     devices::save(path, json)
 }
 
+/// The host-internal folders plugins mustn't reach into (remote secrets, the
+/// remote socket folder, and `plugin-cache`, whose precompiled native code is
+/// deserialized into the host).
+fn secret_dir_list(data_dir: &std::path::Path, socket: &std::path::Path) -> [Option<PathBuf>; 3] {
+    [
+        Some(data_dir.join("remote")),
+        socket.parent().map(PathBuf::from),
+        Some(crate::plugins::compile_cache::dir_in(data_dir)),
+    ]
+}
+
+fn collect_secret_dirs(dirs: &[Option<PathBuf>]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in dirs.iter().flatten() {
+        if let Err(err) = server::ensure_private_dir(dir) {
+            log!("[remote] {err}");
+        }
+        out.push(folded(dir));
+        if let Ok(real) = dir.canonicalize() {
+            out.push(folded(&real));
+        }
+    }
+    out
+}
+
 /// The folders plugins mustn't reach into, made if they're missing (so they
 /// resolve) and resolved once: as written, and through any symlinks.
 fn secret_dirs() -> &'static [PathBuf] {
     static DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
     DIRS.get_or_init(|| {
         let socket = socket_path();
-        let dirs = [Some(private_dir()), socket.parent().map(PathBuf::from)];
-        let mut out = Vec::new();
-        for dir in dirs.into_iter().flatten() {
-            if let Err(err) = server::ensure_private_dir(&dir) {
-                log!("[remote] {err}");
-            }
-            out.push(folded(&dir));
-            if let Ok(real) = dir.canonicalize() {
-                out.push(folded(&real));
-            }
-        }
-        out
+        collect_secret_dirs(&secret_dir_list(&crate::store::data_dir(), &socket))
     })
 }
 
 /// Whether `path` is one plugins mustn't read or write: anything in the
-/// folders that hold the paired phones' tokens and the socket. Fails closed:
-/// a path with `..` in it, or one that can't be resolved, counts. Compared
-/// without regard to case, as the Mac's disks are.
+/// folders that hold the paired phones' tokens, the remote socket, or the
+/// compiled-plugin cache (`plugin-cache`). Fails closed: a path with `..` in
+/// it, or one that can't be resolved, counts. Compared without regard to case,
+/// as the Mac's disks are.
 pub fn is_secret(path: &std::path::Path) -> bool {
     is_secret_in(path, secret_dirs())
 }
@@ -3628,13 +3643,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         let data = base.join("data");
         let secret = data.join("remote");
-        std::fs::create_dir_all(&secret).unwrap();
-        let dirs = [folded(&secret), folded(&secret.canonicalize().unwrap())];
+        let cache = crate::plugins::compile_cache::dir_in(&data);
+        let socket = base.join("sock").join("remote.sock");
+        let dirs = collect_secret_dirs(&secret_dir_list(&data, &socket));
         let check = |path: &std::path::Path| is_secret_in(path, &dirs);
         // The file (there or not yet), its temporary files, other case.
         assert!(check(&secret.join("devices.json")));
         assert!(check(&secret.join(".devices.json.1.2.tmp")));
         assert!(check(&data.join("REMOTE").join("Devices.json")));
+        // The compiled-plugin cache (native code deserialized into the host).
+        assert!(check(&cache.join("0123456789abcdef.cwasm")));
+        assert!(check(&data.join("PLUGIN-CACHE").join("0123456789abcdef.cwasm")));
+        assert!(check(&data.join("nope").join("..").join("plugin-cache").join("a.cwasm")));
         // `..`, even through a folder that doesn't exist yet (which writing
         // would make).
         assert!(check(&data.join("nope").join("..").join("remote").join("devices.json")));
@@ -3643,8 +3663,12 @@ mod tests {
         std::fs::create_dir_all(&links).unwrap();
         std::os::unix::fs::symlink(secret.join("devices.json"), links.join("file")).unwrap();
         std::os::unix::fs::symlink(&secret, links.join("folder")).unwrap();
+        std::os::unix::fs::symlink(&cache, links.join("cache-folder")).unwrap();
+        std::os::unix::fs::symlink(cache.join("x.cwasm"), links.join("cache-file")).unwrap();
         assert!(check(&links.join("file")));
         assert!(check(&links.join("folder").join("devices.json")));
+        assert!(check(&links.join("cache-folder").join("x.cwasm")));
+        assert!(check(&links.join("cache-file")));
         // A dangling link on the way can't be resolved: refused.
         std::os::unix::fs::symlink(base.join("missing"), links.join("dangling")).unwrap();
         assert!(check(&links.join("dangling").join("x")));

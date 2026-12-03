@@ -70,18 +70,24 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-# Sign the whole bundle, so Info.plist is bound to it and macOS can tell one
-# build from the next. With a stable certificate ("Halicarnassus Dev", see
-# CONTRIBUTOR.md) it keeps the Local Network, Camera and Microphone grants
-# across rebuilds; ad hoc, it asks again after each one. HAL_SIGN_IDENTITY
-# picks the identity (`-` for ad hoc, or a certificate's name or SHA-1).
-# No Hardened Runtime (`--options runtime`): Wasmtime's JIT needs writable
-# executable memory, which it would forbid without an entitlement (T-a0wk).
-# Release builds are signed again by .github/workflows/release.yml.
+# Sign the whole bundle inside-out (no `--deep`), so Info.plist is bound to it
+# and macOS can tell one build from the next. With a stable certificate
+# ("Halicarnassus Dev", see CONTRIBUTOR.md) it keeps the Local Network, Camera
+# and Microphone grants across rebuilds; ad hoc, it asks again after each one.
+# HAL_SIGN_IDENTITY picks the identity (`-` for ad hoc, or a certificate's name
+# or SHA-1). HAL_KEYCHAIN optionally pins the keychain for `codesign`.
+#
+# Developer ID Application certificates (or HAL_HARDENED_RUNTIME=1) turn on
+# Hardened Runtime (`--options runtime`) with `assets/entitlements.plist` on the
+# app bundle (only `allow-unsigned-executable-memory` for Wasmtime's JIT plus
+# camera/mic for the WebKit browser pane; T-a0wk), and `--timestamp` when signed
+# with a CA-issued certificate.
+#
 # Unset, a source build looks for "Halicarnassus Dev", then the first Apple
 # Development certificate (by SHA-1, which stays unambiguous when there are
-# several), then signs ad hoc. A release build signs ad hoc unless asked.
-identities=$(security find-identity -v -p codesigning 2>/dev/null || true)
+# several), then signs ad hoc. A release build signs ad hoc unless
+# HAL_SIGN_IDENTITY is set.
+identities=$(security find-identity -v -p codesigning ${HAL_KEYCHAIN:+"$HAL_KEYCHAIN"} 2>/dev/null || true)
 label=
 if [ -n "${HAL_SIGN_IDENTITY:-}" ]; then
   identity=$HAL_SIGN_IDENTITY
@@ -97,10 +103,73 @@ else
     identity=-
   fi
 fi
-codesign --force --deep --sign "$identity" "$app"
+
+id_line=
+if [ "$identity" != - ]; then
+  id_line=$(printf '%s\n' "$identities" | awk -v id="$identity" '
+    BEGIN { id_up = toupper(id) }
+    {
+      if ($2 == id_up) { print; exit }
+      q = index($0, "\"")
+      if (q > 0 && substr($0, q) == "\"" id "\"") { print; exit }
+    }
+  ')
+fi
+if [ -z "$label" ] && [ -n "$id_line" ]; then
+  label=$(printf '%s\n' "$id_line" | sed -n 's/^.*"\(.*\)"$/\1/p')
+fi
+
+hardened=0
+timestamp=0
+case "$identity|$label" in
+  *"Developer ID Application:"*) hardened=1; timestamp=1 ;;
+esac
+if [ "${HAL_HARDENED_RUNTIME:-0}" = 1 ]; then
+  hardened=1
+  case "${label:-$identity}" in
+    -|"Halicarnassus Dev") ;;
+    *) timestamp=1 ;;
+  esac
+fi
+
+sign_bin() {
+  target=$1
+  entitlements=${2:-}
+  set -- --force
+  if [ "$hardened" = 1 ]; then
+    set -- "$@" --options runtime
+  fi
+  if [ "$timestamp" = 1 ]; then
+    set -- "$@" --timestamp
+  fi
+  if [ -n "$entitlements" ]; then
+    set -- "$@" --entitlements "$entitlements"
+  fi
+  if [ -n "${HAL_KEYCHAIN:-}" ]; then
+    set -- "$@" --keychain "$HAL_KEYCHAIN"
+  fi
+  codesign "$@" --sign "$identity" "$target"
+}
+
+# Inner executables first (no entitlements needed for `hal` or `hal-curtain`),
+# then the outer `.app` bundle (which signs `Contents/MacOS/halicarnassus` and
+# seals `Info.plist` and `Resources/`).
+sign_bin "$app/Contents/MacOS/hal"
+sign_bin "$app/Contents/Helpers/hal-curtain"
+if [ "$hardened" = 1 ]; then
+  sign_bin "$app" "assets/entitlements.plist"
+else
+  sign_bin "$app"
+fi
 codesign --verify --deep --strict "$app"
 if [ "$identity" = - ]; then
-  echo "signed $app (ad-hoc)"
+  if [ "$hardened" = 1 ]; then
+    echo "signed $app (ad-hoc, hardened runtime)"
+  else
+    echo "signed $app (ad-hoc)"
+  fi
+elif [ "$hardened" = 1 ]; then
+  echo "signed $app (${label:-$identity}, hardened runtime)"
 else
   echo "signed $app (${label:-$identity})"
 fi

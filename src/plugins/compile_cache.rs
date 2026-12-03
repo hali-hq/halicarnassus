@@ -5,9 +5,8 @@
 //!
 //! An entry this run is using, or is about to, is never deleted: [`claim`]
 //! marks it before it's read or written, under the same lock [`prune`] holds
-//! while it deletes. (A loaded component maps its file; on macOS unlinking a
-//! mapped file is harmless, but truncating it in place is not, hence
-//! [`write`] goes through a temp file and a rename.)
+//! while it deletes. [`write`] goes through a temp file and a rename so a
+//! concurrent load never reads a half-written file.
 
 use std::{
     collections::HashSet,
@@ -23,6 +22,16 @@ pub const KEEP_UNUSED: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The cache entries this run has used or is about to.
 static IN_USE: Mutex<Option<HashSet<PathBuf>>> = Mutex::new(None);
+
+/// The host-owned compiled-plugin cache directory inside `data_dir`.
+pub fn dir_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("plugin-cache")
+}
+
+/// The host-owned compiled-plugin cache directory for this instance.
+pub fn dir() -> PathBuf {
+    dir_in(&crate::store::data_dir())
+}
 
 /// The entry for a hash of the wasm and the engine.
 pub fn entry(dir: &Path, hash: u64) -> PathBuf {
@@ -47,9 +56,18 @@ pub fn claim(path: &Path) {
 }
 
 /// Write an entry whole or not at all: beside it, then renamed over it, so
-/// a concurrent load never reads half of one, and a component that mapped
-/// the old file keeps its (unchanged) pages.
+/// a concurrent load never reads half of one. Creates the cache directory with
+/// mode `0700` on Unix so only this user can read or write precompiled code.
 pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|err| format!("{}: {err}", dir.display()))?;
+    }
     super::fs::write_atomic(path, bytes)
 }
 

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Wasmtime 51 maps RW memory and mprotects it RX rather than using MAP_JIT,
+       so Hardened Runtime needs this (and not disable-library-validation once
+       cached plugins are read into memory before deserializing: T-a0wk). -->
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+  <!-- For web pages granted camera/microphone access in the WebKit browser pane
+       (paired with NSCameraUsageDescription / NSMicrophoneUsageDescription). -->
+  <key>com.apple.security.device.camera</key>
+  <true/>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+</dict>
+</plist>

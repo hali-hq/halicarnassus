@@ -610,10 +610,14 @@ impl Runtime {
         &self.engine
     }
 
-    /// Compile a component, reusing a cached native build when the bytes
-    /// haven't changed; the flag says whether it did. Slow on a miss: call
-    /// off the main thread.
-    pub fn compile(&self, wasm: &Path, cache_dir: &Path) -> Result<(Component, bool)> {
+    /// Compile a component, reusing a cached native build from the host-owned
+    /// `plugin-cache` directory when the bytes haven't changed; the flag says
+    /// whether it did. Slow on a miss: call off the main thread.
+    pub(super) fn compile(&self, wasm: &Path) -> Result<(Component, bool)> {
+        self.compile_in(wasm, &compile_cache::dir())
+    }
+
+    fn compile_in(&self, wasm: &Path, cache_dir: &Path) -> Result<(Component, bool)> {
         let bytes = std::fs::read(wasm).with_context(|| format!("reading {}", wasm.display()))?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut hasher);
@@ -621,10 +625,20 @@ impl Runtime {
         let cached = compile_cache::entry(cache_dir, hasher.finish());
         // Before anything reads or writes it: pruning leaves it alone now.
         compile_cache::claim(&cached);
-        if cached.exists() {
-            // SAFETY: we wrote this file ourselves from `precompile_component`
-            // with a compatible engine (the hash covers engine settings).
-            if let Ok(component) = unsafe { Component::deserialize_file(&self.engine, &cached) } {
+        if let Ok(native) = std::fs::read(&cached) {
+            // Read into memory rather than `deserialize_file`: under macOS's
+            // Hardened Runtime, mmap-ing a cached file executable requires
+            // `disable-library-validation`, whereas `deserialize` only needs
+            // `allow-unsigned-executable-memory` (T-a0wk).
+            // SAFETY: `compile` always passes the host-owned `compile_cache::dir()`
+            // (`<data_dir>/plugin-cache`), which is mode 0700 and refused by
+            // `crate::remote::is_secret` across all plugin file APIs
+            // (`plugins::fs::absolute`, `host_api`, `textfiles`, `remote`);
+            // entries are written atomically via temp-file + `sync_all` + rename
+            // (`compile_cache::write` -> `plugins::fs::write_atomic`) solely from
+            // `Engine::precompile_component`; and the filename hashes both the
+            // wasm bytes and `self.engine.precompile_compatibility_hash()`.
+            if let Ok(component) = unsafe { Component::deserialize(&self.engine, &native) } {
                 return Ok((component, true));
             }
         }
@@ -850,6 +864,42 @@ mod tests {
             let events =
                 instance.call(cx, |p, s| p.call_call(s, "events", &[], &caller)).expect("a call");
             assert_eq!(events, Ok("1".to_owned()));
+        });
+    }
+
+    #[test]
+    fn compile_reuses_disk_cache_via_memory_deserialize() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+
+        let rt = Runtime::new().expect("the runtime starts");
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("hal-runtime-cache-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(&dir.0).expect("temp dir");
+        let wasm_path = dir.0.join("compat_probe.wasm");
+        std::fs::write(&wasm_path, include_bytes!("fixtures/compat_probe.wasm"))
+            .expect("write fixture");
+        let cache_dir = dir.0.join("cache");
+
+        // Cold compile populates the cache.
+        let (_, cached) = rt.compile_in(&wasm_path, &cache_dir).expect("cold compile");
+        assert!(!cached, "first compile should miss cache");
+
+        // Warm compile reads cached bytes into memory, deserializes, and runs guest code.
+        let (component, cached) = rt.compile_in(&wasm_path, &cache_dir).expect("warm compile");
+        assert!(cached, "second compile should hit cache");
+
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let (mut instance, manifest) =
+                rt.instantiate(&component, BTreeMap::new(), cx).expect("cached component links");
+            assert_eq!(manifest.id, "test.compat-probe");
+            instance.call_init(cx, None).expect("cached component init runs");
         });
     }
 

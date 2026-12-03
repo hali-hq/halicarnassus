@@ -146,7 +146,14 @@ Without an Apple Development certificate, you can make a self-signed one in **Ke
 2. Name `Halicarnassus Dev`, Identity Type **Self Signed Root**, Certificate Type **Code Signing**. Click **Create**, and it goes in the login keychain.
 3. Run `security find-identity -v -p codesigning` and check that `"Halicarnassus Dev"` is listed. The next `scripts/bundle.sh` prints `signed … (Halicarnassus Dev)`. The first time, macOS may ask to let `codesign` use the key: choose **Always Allow**.
 
-`HAL_SIGN_IDENTITY` overrides the choice: `-` for ad hoc, or a certificate's name or SHA-1. Release builds (`HAL_RELEASE_VERSION`) sign ad hoc unless it's set, and CI signs them again. Bundles never use the Hardened Runtime (`--options runtime`), because Wasmtime's JIT needs writable executable memory (T-a0wk).
+`HAL_SIGN_IDENTITY` overrides the choice: `-` for ad hoc, or a certificate's name or SHA-1, and `HAL_KEYCHAIN` optionally pins the keychain for `codesign`. Signing runs inside-out (`Contents/MacOS/hal`, `Contents/Helpers/hal-curtain`, then the `.app` bundle, without `--deep`). Release builds (`HAL_RELEASE_VERSION`) sign ad hoc unless `HAL_SIGN_IDENTITY` is set.
+
+Signing with a `Developer ID Application:` identity (or setting `HAL_HARDENED_RUNTIME=1`) enables the Hardened Runtime (`--options runtime`), adds a secure timestamp (`--timestamp` for CA-issued certificates), and applies [`assets/entitlements.plist`](assets/entitlements.plist) (`com.apple.security.cs.allow-unsigned-executable-memory` for Wasmtime's JIT plus camera/microphone for the WebKit browser pane; cached plugins are read into memory before `Component::deserialize` so `disable-library-validation` is not needed). To notarize and staple a Developer ID bundle locally (and optionally write a distributable zip):
+
+```sh
+HAL_RELEASE_VERSION=0.2.0 HAL_SIGN_IDENTITY="<SHA-1 or name>" ./scripts/bundle.sh
+HAL_NOTARY_PROFILE=hal-notary ./scripts/notarize.sh target/release/Halicarnassus.app /tmp/Halicarnassus.zip
+```
 
 ### Halicarnassus vs. Halicarnassium
 
@@ -282,6 +289,6 @@ Key hooks (see the top of [`src/dev.rs`](src/dev.rs) for the full list):
 
 Releases are built by GitHub Actions:
 - Every push to `main` refreshes a **Next release** draft (`.github/workflows/release-notes.yml`), preserving its handwritten summary and updating the commit list since the last `v*` tag (`scripts/release-notes.sh` reads and updates the draft).
-- Cutting a release runs `.github/workflows/release.yml` on `main` (`gh workflow run release.yml --ref main -f version=X.Y.Z`), builds on macOS with `HAL_RELEASE_VERSION`, signs ad hoc, tags `vX.Y.Z`, and publishes the draft with `Halicarnassus-macos-arm64.zip`.
+- Cutting a release runs `.github/workflows/release.yml` on `main` (`gh workflow run release.yml --ref main -f version=X.Y.Z`), builds on macOS with `HAL_RELEASE_VERSION`, signs with Developer ID + Hardened Runtime (`scripts/bundle.sh`) and notarizes/staples (`scripts/notarize.sh`) when signing secrets (`APPLE_CERT_P12_BASE64`, `APPLE_CERT_PASSWORD`, `APPLE_NOTARY_KEY_BASE64`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`) are set (falling back to ad-hoc signing in forks without them), tags `vX.Y.Z`, and publishes the draft with `Halicarnassus-macos-arm64.zip`.
 - Release builds check for updates (`src/updater.rs`) one minute after startup and every 4 hours against GitHub Releases (no token needed, since the repository is public). By default a newer release downloads at once, is staged next to the app, and goes in (swap + restart in place) at the first idle moment: no input for 10 minutes (2 with the app in the background), nothing asking the user, or right away under the first-run welcome. Settings → About → Install → "Ask first" (`hal update install-mode ask`) offers it in a toast instead. The replaced app is kept as `.Halicarnassus.app.old` until the new build has run for 15 s; if it's launched again before then, `updater::guard_boot` puts the old one back, runs it, and won't install that version by itself again (`update.json` in the data folder). Source builds never self-update.
 - App icons (Original, Pale blue, Blueprint) are generated from one render via `scripts/make-icons.sh` (`scripts/render-icon.swift`, `scripts/blueprint-icon.swift`).

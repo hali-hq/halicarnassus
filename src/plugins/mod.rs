@@ -31,7 +31,7 @@ pub mod cli;
 mod cli_log;
 mod cli_server;
 mod cli_thread;
-mod compile_cache;
+pub(crate) mod compile_cache;
 pub mod config;
 mod dividers;
 pub mod drive;

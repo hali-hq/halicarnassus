@@ -73,8 +73,7 @@ Start with one quiet thread, or arrange arbitrary horizontal and vertical splits
 
 1. Download the latest **`Halicarnassus-macos-arm64.zip`** from [Releases](https://github.com/hali-hq/halicarnassus/releases).
 2. Unzip and drag **Halicarnassus.app** into `/Applications`.
-3. The builds are ad-hoc signed, so macOS blocks the first launch. Open the app once, then go to
-   **System Settings → Privacy & Security** and click **Open Anyway**.
+3. Open **Halicarnassus** — macOS releases are Developer ID signed and notarized by Apple.
 
 Release builds check for updates automatically and can install and restart in place from **Settings → About** without interrupting active conversations.
 

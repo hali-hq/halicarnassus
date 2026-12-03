@@ -178,10 +178,6 @@ pub fn user_target_dir() -> PathBuf {
     store::data_dir().join("plugin-target")
 }
 
-fn cache_dir() -> PathBuf {
-    store::data_dir().join("plugin-cache")
-}
-
 fn wasm_path(target: &Path, crate_name: &str) -> PathBuf {
     target.join(WASM_TARGET).join("release").join(format!("{}.wasm", crate_name.replace('-', "_")))
 }
@@ -736,7 +732,7 @@ pub fn start(cx: &mut App) {
         });
         // Every plugin has claimed its build's cache entry by now.
         cx.background_spawn(async {
-            let (files, bytes) = super::compile_cache::prune(&cache_dir());
+            let (files, bytes) = super::compile_cache::prune(&super::compile_cache::dir());
             if files > 0 {
                 log!("[plugins] pruned {files} unused compiled builds ({} MB)", bytes >> 20);
             }
@@ -948,9 +944,7 @@ async fn load(key: &str, origin: Origin, cx: &mut AsyncApp) {
         })
     });
     let compiled = cx
-        .background_spawn(async move {
-            runtime::runtime().and_then(|rt| rt.compile(&wasm, &cache_dir()))
-        })
+        .background_spawn(async move { runtime::runtime().and_then(|rt| rt.compile(&wasm)) })
         .await;
     let key = key.to_owned();
     cx.update(|cx| {
