@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/CremboC/halicarnassus/releases">Download</a> ·
+  <a href="https://github.com/hali-hq/halicarnassus/releases">Download</a> ·
   <a href="#features">Features</a> ·
   <a href="#simple-or-complex">Layouts &amp; Workspaces</a> ·
   <a href="#install">Install</a> ·
@@ -71,9 +71,10 @@ Start with one quiet thread, or arrange arbitrary horizontal and vertical splits
 
 ### Download for macOS
 
-1. Download the latest **`Halicarnassus-macos-arm64.zip`** from [Releases](https://github.com/CremboC/halicarnassus/releases).
+1. Download the latest **`Halicarnassus-macos-arm64.zip`** from [Releases](https://github.com/hali-hq/halicarnassus/releases).
 2. Unzip and drag **Halicarnassus.app** into `/Applications`.
-3. On first launch, right-click the app and choose **Open** (builds are ad-hoc signed).
+3. The builds are ad-hoc signed, so macOS blocks the first launch. Open the app once, then go to
+   **System Settings → Privacy & Security** and click **Open Anyway**.
 
 Release builds check for updates automatically and can install and restart in place from **Settings → About** without interrupting active conversations.
 

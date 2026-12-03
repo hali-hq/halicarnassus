@@ -15,7 +15,7 @@
 # Needs gh (authenticated) and a full clone, so the last tag can be found.
 set -euo pipefail
 
-REPO=${GITHUB_REPOSITORY:-CremboC/halicarnassus}
+REPO=${GITHUB_REPOSITORY:-hali-hq/halicarnassus}
 DRAFT_TITLE="Next release"
 DRAFT_TAG=next
 PLACEHOLDER="_No summary yet._"

@@ -8,7 +8,7 @@ do on the Mac; nothing is drawn.
 ## Install
 
 Download `Halicarnassus-linux-x86_64.tar.gz` (or `-arm64`) from the
-[releases](https://github.com/CremboC/halicarnassus/releases) and unpack it:
+[releases](https://github.com/hali-hq/halicarnassus/releases) and unpack it:
 
 ```sh
 mkdir -p ~/.local/opt

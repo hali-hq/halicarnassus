@@ -18,6 +18,8 @@ permissions:
 
 jobs:
   draft:
+    # Forks have no use for the draft; only the upstream repo keeps one.
+    if: github.repository == 'hali-hq/halicarnassus'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
