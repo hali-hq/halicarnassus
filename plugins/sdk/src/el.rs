@@ -1174,6 +1174,12 @@ pub trait Styled: Sized {
     fn truncate(self) -> Self {
         self.with(Style::Truncate)
     }
+    /// Wrapping text stops after `lines` lines, the last ending in "…"
+    /// (inherited); what's past them is clipped. For a caption or a
+    /// summary that should stay a few lines whatever its length.
+    fn line_clamp(self, lines: u32) -> Self {
+        self.with(Style::LineClamp(lines))
+    }
     /// Center text in its box.
     fn text_center(self) -> Self {
         self.with(Style::TextCenter)

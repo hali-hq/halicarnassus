@@ -90,6 +90,9 @@ ureq = { version = "3", default-features = false, features = ["rustls", "platfor
 # random codes and tokens.
 hal-remote-proto = { path = "crates/remote-proto" }
 hal-remote-client = { path = "crates/remote-client" }
+# How `hal` tool calls read, and the preview's `show` words (src/remote/convert.rs):
+# the one parser the plugins and the phones use too.
+hal-call = { path = "plugins/sdk/hal-call" }
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 qrcodegen = "1.8"
 getrandom = "0.3"

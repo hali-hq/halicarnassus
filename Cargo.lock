@@ -3881,6 +3881,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hal-call"
+version = "0.1.0"
+
+[[package]]
 name = "hal-remote-client"
 version = "0.1.0"
 dependencies = [
@@ -3933,6 +3937,7 @@ dependencies = [
  "gix",
  "gpui",
  "gpui_platform",
+ "hal-call",
  "hal-remote-client",
  "hal-remote-proto",
  "html5ever",

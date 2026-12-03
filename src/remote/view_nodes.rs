@@ -273,7 +273,11 @@ fn style(style: &t::Style) -> Option<wire::Style> {
         S::Nowrap => W::Nowrap,
         S::Underline => W::Underline,
         S::Strikethrough => W::Strikethrough,
-        S::Cursor(_) | S::WindowDrag | S::Halo(_) | S::FontFamily(_) => return None,
+        // Not on the wire yet: a phone, or a paired computer showing this
+        // computer's desktop views, wraps the text in full.
+        S::Cursor(_) | S::WindowDrag | S::Halo(_) | S::FontFamily(_) | S::LineClamp(_) => {
+            return None;
+        }
     })
 }
 

@@ -1276,6 +1276,12 @@ pub struct Tool {
     /// it previewed with `hal call preview show`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageRef>,
+    /// What each of [`Tool::images`] shows, as the agent captioned it
+    /// (`hal call preview show --caption …`): the same length as `images`,
+    /// "" for one without. Empty when none has a caption (and from older
+    /// Macs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_captions: Vec<String>,
 }
 
 /// How much text one field carries before the host cuts it short and says so.

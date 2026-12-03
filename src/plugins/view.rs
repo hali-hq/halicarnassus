@@ -3726,6 +3726,9 @@ fn apply_styles<E: Styled>(mut e: E, styles: &[t::Style]) -> E {
             S::Italic => e.italic(),
             S::LineHeight(m) => e.line_height(relative(*m)),
             S::Truncate => e.truncate(),
+            S::LineClamp(n) => {
+                e.line_clamp(usize::try_from(*n).unwrap_or(usize::MAX)).text_ellipsis()
+            }
             S::TextCenter => e.text_center(),
             S::TextRight => e.text_right(),
             S::Nowrap => e.whitespace_nowrap(),

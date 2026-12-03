@@ -565,6 +565,17 @@ fn converted(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> (proto:
                 PermissionState::Denied => proto::Permission::Denied,
             });
             let questions = if tool.name == QUESTION_TOOL { questions(&input) } else { Vec::new() };
+            // Captions stay with their pictures: only those a phone may have.
+            let shown: Vec<(proto::ImageRef, Option<String>)> =
+                tool_images(&tool.name, &input, tool.output.as_ref(), cwd)
+                    .into_iter()
+                    .filter_map(|(path, caption)| Some((images.file(&path)?, caption)))
+                    .collect();
+            let image_captions = if shown.iter().any(|(_, caption)| caption.is_some()) {
+                shown.iter().map(|(_, caption)| caption.clone().unwrap_or_default()).collect()
+            } else {
+                Vec::new()
+            };
             proto::ItemKind::Tool(proto::Tool {
                 summary: crate::ui::tool_summary(&tool.name, &input, cwd),
                 name: tool.name.clone(),
@@ -581,10 +592,8 @@ fn converted(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> (proto:
                         answer: answer.clone(),
                     })
                     .collect(),
-                images: tool_images(&tool.name, &input, tool.output.as_ref(), cwd)
-                    .iter()
-                    .filter_map(|path| images.file(path))
-                    .collect(),
+                images: shown.iter().map(|(image, _)| image.clone()).collect(),
+                image_captions,
             })
         }
         ItemKind::TurnEnd { result, turn_cost } => {
@@ -737,16 +746,18 @@ pub fn item_detail(
 }
 
 /// The pictures a tool call read or showed, as the desktop's transcript
-/// shows them: a `Read` (Claude Code's, or Antigravity's `read_file` as the
-/// app names it) of a picture, or `hal call preview show`/`show-at`. Only
-/// once it succeeded. Relative paths are taken from `cwd`, as the preview
-/// takes them; [`Images::file`] decides which a phone may have.
+/// shows them, each with the caption the agent gave it: a `Read` (Claude
+/// Code's, or Antigravity's `read_file` as the app names it) of a picture,
+/// or `hal call preview show`/`show-at` (read by the shared parser,
+/// [`hal_call::preview_show`]). Only once it succeeded. Relative paths are
+/// taken from `cwd`, as the preview takes them; [`Images::file`] decides
+/// which a phone may have.
 fn tool_images(
     name: &str,
     input: &Value,
     output: Option<&crate::thread::ToolOutput>,
     cwd: &Path,
-) -> Vec<PathBuf> {
+) -> Vec<(PathBuf, Option<String>)> {
     if output.is_none_or(|o| o.is_error) {
         return Vec::new();
     }
@@ -755,38 +766,37 @@ fn tool_images(
         (!path.is_empty()).then(|| cwd.join(path))
     };
     let field = |keys: &[&str]| keys.iter().find_map(|k| input.get(*k).and_then(Value::as_str));
+    let uncaptioned = |path: Option<PathBuf>| path.map(|p| (p, None)).into_iter().collect();
     match name {
-        "Read" => field(&["file_path"]).and_then(at).into_iter().collect(),
+        "Read" => uncaptioned(field(&["file_path"]).and_then(at)),
         "read_file" | "view_file" => {
-            field(&["file_path", "Path", "AbsolutePath", "path"]).and_then(at).into_iter().collect()
+            uncaptioned(field(&["file_path", "Path", "AbsolutePath", "path"]).and_then(at))
         }
-        "mcp__hal__hal" => {
+        hal_call::TOOL => {
             let Some(args) = input.get("args").and_then(Value::as_array) else {
                 return Vec::new();
             };
-            // By position: `show-at`'s index may come as a JSON number.
-            let word = Value::as_str;
-            let paths = match args.as_slice() {
+            // `show-at`'s index may come as a JSON number: its word.
+            let words: Vec<String> = args
+                .iter()
+                .map(|a| a.as_str().map_or_else(|| a.to_string(), str::to_owned))
+                .collect();
+            let show = match words.as_slice() {
                 [call, plugin, method, rest @ ..]
-                    if word(call) == Some("call") && word(plugin).is_some_and(is_preview) =>
+                    if call == "call" && hal_call::is_preview(plugin) =>
                 {
-                    match (word(method), rest) {
-                        (Some("show"), paths) => paths,
-                        (Some("show-at"), [_index, paths @ ..]) => paths,
-                        _ => return Vec::new(),
-                    }
+                    hal_call::preview_show(method, rest)
                 }
                 _ => return Vec::new(),
             };
-            paths.iter().filter_map(Value::as_str).filter_map(at).collect()
+            show.map(|show| show.files)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|file| Some((at(&file.path)?, file.caption)))
+                .collect()
         }
         _ => Vec::new(),
     }
-}
-
-/// Whether `hal call <plugin>` names the preview (`preview`, `hal.preview`).
-fn is_preview(plugin: &str) -> bool {
-    plugin == "hal.preview" || plugin == "preview"
 }
 
 /// The pictures on the Mac a reply links to, in order, each with its link's
@@ -1506,6 +1516,44 @@ mod tests {
         );
         assert!(paths(hal(serde_json::json!(["call", "preview", "show-at"]))).is_empty());
         assert!(paths(hal(serde_json::json!(["call", "tasks", "show", "/a.png"]))).is_empty());
+        // Captions stay with their pictures, past the ones a phone can't have.
+        let captioned = hal(serde_json::json!([
+            "call",
+            "preview",
+            "show",
+            "--title",
+            "Tabs",
+            "--caption",
+            "a PDF",
+            "/x.pdf",
+            "--caption",
+            "dark",
+            "/a.png",
+            "/b.png",
+            "--caption",
+            "light",
+            "c.png"
+        ]));
+        let mut images = Images::default();
+        let proto::ItemKind::Tool(tool) = item(&captioned, 0, Path::new("/repo"), &mut images).kind
+        else {
+            panic!("a tool item")
+        };
+        let shown: Vec<_> =
+            tool.images.iter().map(|i| images.get(i).unwrap().to_path_buf()).collect();
+        assert_eq!(shown, ["/a.png", "/b.png", "/repo/c.png"].map(PathBuf::from));
+        assert_eq!(tool.image_captions, ["dark", "", "light"]);
+        // None captioned: no captions at all, as from an older Mac.
+        let plain = hal(serde_json::json!(["call", "preview", "show", "/a.png"]));
+        let proto::ItemKind::Tool(tool) = item(&plain, 0, Path::new("/repo"), &mut images).kind
+        else {
+            panic!("a tool item")
+        };
+        assert_eq!((tool.images.len(), tool.image_captions.len()), (1, 0));
+        // Words the preview wouldn't take show nothing.
+        assert!(
+            paths(hal(serde_json::json!(["call", "preview", "show", "--x", "/a.png"]))).is_empty()
+        );
     }
 
     #[test]

@@ -74,6 +74,7 @@ pub fn hold(plugin_id: &str, thread: &str, effect: Effect, cx: &mut App) {
         .thread(thread, cx)
         .and_then(|t| t.read(cx).title.as_ref().map(ToString::to_string))
         .unwrap_or_else(|| "A thread".to_owned());
+    let effect_about = about(&effect);
     let held = cx.default_global::<Held>();
     held.windows.insert(key.clone(), Window { effect, thread: thread.to_owned() });
     held.fresh.insert(plugin_id.to_owned());
@@ -82,13 +83,49 @@ pub fn hold(plugin_id: &str, thread: &str, effect: Effect, cx: &mut App) {
         kind: "hal.held-window".into(),
         level: t::NotificationLevel::Info,
         title: format!("{title} wants to show something"),
-        body: Some(format!("{plugin}: click to go to the thread and see it.")),
+        body: Some(body(&plugin, effect_about.as_deref())),
         open: None,
         actions: vec![t::NotificationAction { id: SHOW_HERE.into(), label: "Show here".into() }],
         sticky: true,
     };
     let id = notifications::next_id();
     notifications::notify(id, notifications::HAL, "hal", spec, cx);
+}
+
+/// What the window says it shows: the optional string `about` in its
+/// props (`{"about": "Tab bar fix (3 files)"}`), on one line.
+fn about(effect: &Effect) -> Option<String> {
+    let (Effect::OpenModal(_, props)
+    | Effect::OpenFullscreen(_, props)
+    | Effect::OpenBlocking(_, props)) = effect
+    else {
+        return None;
+    };
+    let props: serde_json::Value = serde_json::from_str(props).ok()?;
+    let about = props.get("about")?.as_str()?.split_whitespace().collect::<Vec<_>>().join(" ");
+    if about.is_empty() {
+        return None;
+    }
+    Some(match about.char_indices().nth(ABOUT_MAX) {
+        // After the last word kept: "that should…", not "that should …".
+        Some((cut, _)) => format!("{}…", about.get(..cut).unwrap_or(&about).trim_end()),
+        None => about,
+    })
+}
+
+/// Characters of a window's `about` the notification shows.
+const ABOUT_MAX: usize = 160;
+
+/// The notification's text: what the window shows, when it says.
+fn body(plugin: &str, about: Option<&str>) -> String {
+    match about {
+        // No full stop after one it already ends with.
+        Some(about) if about.ends_with(['…', '.', '!', '?']) => {
+            format!("{plugin}: {about} Click to go to the thread and see it.")
+        }
+        Some(about) => format!("{plugin}: {about}. Click to go to the thread and see it."),
+        None => format!("{plugin}: click to go to the thread and see it."),
+    }
 }
 
 /// The user clicked the app's notification `key` (`action`: one of its
@@ -132,4 +169,45 @@ pub fn dismissed(key: &str, cx: &mut App) {
 /// `hal call` can tell the thread its window waits on the user.
 pub fn just_held(plugin_id: &str, cx: &mut App) -> bool {
     cx.default_global::<Held>().fresh.remove(plugin_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fullscreen(props: &str) -> Effect {
+        Effect::OpenFullscreen("hal.preview/preview".into(), props.into())
+    }
+
+    #[test]
+    fn a_held_window_says_what_it_shows_when_it_can() {
+        let said = |props: &str| body("Preview", about(&fullscreen(props)).as_deref());
+        assert_eq!(
+            said(r#"{"about": "Tab bar fix (3 files)"}"#),
+            "Preview: Tab bar fix (3 files). Click to go to the thread and see it."
+        );
+        // One line, without a doubled full stop.
+        assert_eq!(
+            said(r#"{"about": " Dark\nmode. "}"#),
+            "Preview: Dark mode. Click to go to the thread and see it."
+        );
+        // Without it (or blank, or not text, or not JSON): as before.
+        let plain = "Preview: click to go to the thread and see it.";
+        for props in ["{}", r#"{"about": "  "}"#, r#"{"about": 3}"#, "not json", ""] {
+            assert_eq!(said(props), plain, "{props}");
+        }
+        let long = about(&fullscreen(&format!(r#"{{"about": "{}"}}"#, "x".repeat(500)))).unwrap();
+        assert_eq!(long.chars().count(), ABOUT_MAX + 1);
+        // Cut after a word, and no full stop after the "…" (or a "!").
+        let words = format!(r#"{{"about": "{}"}}"#, "abc ".repeat(100));
+        let cut = said(&words);
+        assert!(cut.contains("abc… Click to go"), "{cut}");
+        assert_eq!(
+            said(r#"{"about": "Done!"}"#),
+            "Preview: Done! Click to go to the thread and see it."
+        );
+        // Any window, not just a full-screen one.
+        let modal = Effect::OpenModal("p/w".into(), r#"{"about": "A"}"#.into());
+        assert_eq!(about(&modal).as_deref(), Some("A"));
+    }
 }

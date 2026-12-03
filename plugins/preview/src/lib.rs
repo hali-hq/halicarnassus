@@ -7,7 +7,9 @@
 //! "show", paths)` (or `show-at` with the index to start at), so the
 //! conversation, the composer and anything else share one viewer, and a
 //! copy of this plugin can replace it. Claude can too: `hal call preview
-//! show <path>…` (see the skill). It opens with `host::open_fullscreen`;
+//! show [--title <t>] [--caption <c>] <path>…` (see the skill; the words are
+//! read by `hal_call::preview_show`, as the transcript and phones read them).
+//! The title heads the top bar and each file's caption shows under it. It opens with `host::open_fullscreen`;
 //! Esc, Space or its close button closes it (a click on the picture or
 //! around it doesn't, so a misclick can't lose it), ← and → step through
 //! the files it was given.
@@ -55,10 +57,22 @@ const SKILL: &str = r#"The app can show the user a file full size, over the whol
 PDFs and SVGs. Use it when you've made or found something the user should look at (a
 screenshot, a rendered chart, a recording), or when they ask to see one.
 
-- `hal call preview show <path> [<path>…]`: show the first; ← and → step through the rest.
-  Relative paths are taken from the folder you run it in.
-- `hal call preview show-at <n> <path>…`: start at the n-th (from 0).
+- `hal call preview show [--title <t>] [--caption <c>] <path> [--caption <c>] <path>…`: show
+  the first; ← and → step through the rest. Relative paths are taken from the folder you run
+  it in.
+  - `--title <t>`: what the whole set is, shown as the heading (once).
+  - `--caption <c>`: what the path right after it shows, under the picture.
+  - `--`: everything after it is a path, even if it starts with `-`.
+- `hal call preview show-at <n> …`: the same, starting at the n-th file (from 0).
 - `hal call preview close`: close it.
+
+Always caption what you show: a title for the set, and for each picture what changed and
+what to look at. A bare file name tells the user nothing, and the title is also what the
+notification says when they're elsewhere. For example:
+
+    hal call preview show --title "Tab bar: overflow fix" \
+      --caption "6 tabs, dark: the last tab fades out instead of clipping" a.png \
+      --caption "Empty pane, light: no tab bar at all" b.png
 
 The user closes it with Esc, Space or its close button. Images you `Read` and images the
 user attaches already open this way when clicked in the conversation."#;
@@ -112,6 +126,11 @@ impl Kind {
 struct Preview {
     /// The files being previewed, as absolute paths.
     items: Vec<String>,
+    /// What each of `items` shows (`--caption`), by position. May be
+    /// shorter than `items` (an older saved state): [`Preview::caption`].
+    captions: Vec<Option<String>>,
+    /// What the whole set is (`--title`).
+    title: Option<String>,
     /// Which one shows.
     index: usize,
     /// The WebKit page showing the current file, if it's one WebKit shows:
@@ -138,7 +157,7 @@ struct Preview {
 
 // The page is kept over a reload (so it can be closed or reused); the host
 // forgets where it was shown, so `shown` starts empty.
-persist!(Preview { items, index, page, seen_open });
+persist!(Preview { items, captions, title, index, page, seen_open });
 
 impl Plugin for Preview {
     fn manifest(&self) -> Manifest {
@@ -180,11 +199,19 @@ impl Plugin for Preview {
                 };
                 return util::save(&clean);
             }
-            let local_items: Vec<String> =
-                self.items.iter().filter(|p| !hal_sdk::is_remote(p)).cloned().collect();
+            // Captions go with the items they're kept with.
+            let (local_items, captions): (Vec<String>, Vec<Option<String>>) = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| !hal_sdk::is_remote(p))
+                .map(|(ix, p)| (p.clone(), self.caption(ix).map(str::to_owned)))
+                .unzip();
             let index = current.and_then(|c| local_items.iter().position(|p| p == c)).unwrap_or(0);
             let clean = Preview {
                 items: local_items,
+                captions,
+                title: self.title.clone(),
                 index,
                 page: self.page.clone(),
                 seen_open: self.seen_open,
@@ -261,6 +288,7 @@ impl Plugin for Preview {
                             .child(side_button("next", "→", "right", self.index + 1 < total))
                     }),
             )
+            .when_some(self.caption(self.index), |d, caption| d.child(caption_band(caption)))
             .when(total > 1, |d| d.child(self.strip()))
             .child(self.hints())
     }
@@ -277,7 +305,9 @@ impl Plugin for Preview {
                     }
                     PAGE_CHANGED => host::request_render(),
                     // From a pane showing one file (`in_pane`).
-                    "show-one" if !arg.is_empty() => self.show(vec![arg.to_owned()], 0),
+                    "show-one" if !arg.is_empty() => {
+                        self.show(Shown::plain(vec![arg.to_owned()]), 0);
+                    }
                     name => self.run(name),
                 }
             }
@@ -325,23 +355,16 @@ impl Plugin for Preview {
     }
 
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
-        let (index, paths) = match method {
+        let show = match method {
             "preview-link" => {
                 let [path] = args.as_slice() else { return Err("Expected one local path.".into()) };
                 if Kind::of(path) == Kind::Other {
                     return Ok("unsupported".into());
                 }
-                self.show(args, 0);
+                self.show(Shown::plain(args), 0);
                 return Ok("shown".into());
             }
-            "show" => (0, args.as_slice()),
-            "show-at" => {
-                let (first, rest) = args.split_first().ok_or("Usage: show-at <n> <path>…")?;
-                let n = first
-                    .parse::<usize>()
-                    .map_err(|_| format!("\"{first}\" isn't an index (0, 1, …)."))?;
-                (n, rest)
-            }
+            "show" | "show-at" => hal_call::preview_show(method, &args)?,
             "close" => {
                 if !is_open() {
                     return Ok("The preview isn't open.".into());
@@ -355,35 +378,93 @@ impl Plugin for Preview {
                 ));
             }
         };
-        let paths: Vec<String> = paths
-            .iter()
-            .filter(|p| !p.trim().is_empty())
-            .map(|p| absolute(p.trim(), &caller.cwd))
-            .collect();
-        if paths.is_empty() {
-            return Err("Name the files to show: show <path> [<path>…].".into());
+        let described = show.is_described();
+        let index = show.start;
+        let shown = Shown::from_call(show, &caller.cwd);
+        if shown.items.is_empty() {
+            return Err(format!("Name the files to show: {}.", hal_call::PREVIEW_USAGE));
         }
-        let shown = paths
-            .get(index.min(paths.len() - 1))
+        let count = shown.items.len();
+        let name = shown
+            .items
+            .get(index.min(count - 1))
             .map(|p| file_name(p).to_owned())
             .unwrap_or_default();
-        let count = paths.len();
-        self.show(paths, index);
-        Ok(if count > 1 {
-            format!("Showing {shown} ({count} files).")
+        self.show(shown, index);
+        let mut reply = if count > 1 {
+            format!("Showing {name} ({count} files).")
         } else {
-            format!("Showing {shown}.")
+            format!("Showing {name}.")
+        };
+        // From Claude (not another plugin): ask for words next time.
+        if caller.plugin.is_none() && !described {
+            reply.push_str(
+                "\nNext time, say what the user is looking at: --title <what this is> and \
+                 --caption <what changed, what to look at> before each path.",
+            );
+        }
+        Ok(reply)
+    }
+}
+
+/// What to show: the files, their captions and the set's title.
+struct Shown {
+    items: Vec<String>,
+    captions: Vec<Option<String>>,
+    title: Option<String>,
+}
+
+impl Shown {
+    /// Files without words about them.
+    fn plain(items: Vec<String>) -> Self {
+        let captions = vec![None; items.len()];
+        Self { items, captions, title: None }
+    }
+
+    /// A `show`'s files, absolute (relative ones from `cwd`). The parser
+    /// has already dropped blank ones, and kept `start` on its file.
+    fn from_call(show: hal_call::PreviewShow, cwd: &str) -> Self {
+        let (items, captions) =
+            show.files.into_iter().map(|f| (absolute(f.path.trim(), cwd), f.caption)).unzip();
+        Self { items, captions, title: show.title }
+    }
+
+    /// What the held-window notification says: the title, else the first
+    /// caption, with the count when there's more than one file.
+    fn about(&self) -> Option<String> {
+        let about =
+            clip(self.title.as_ref().or_else(|| self.captions.iter().flatten().next())?, ABOUT_MAX);
+        Some(if self.items.len() > 1 {
+            format!("{about} ({} files)", self.items.len())
+        } else {
+            about
         })
     }
 }
 
 impl Preview {
-    fn show(&mut self, items: Vec<String>, index: usize) {
-        self.index = index.min(items.len().saturating_sub(1));
-        self.items = items;
+    fn show(&mut self, shown: Shown, index: usize) {
+        let props = match shown.about() {
+            Some(about) => {
+                json::Value::Object([("about".to_owned(), json::Value::String(about))].into())
+                    .to_string()
+            }
+            None => "{}".to_owned(),
+        };
+        self.index = index.min(shown.items.len().saturating_sub(1));
+        self.items = shown.items;
+        // Clipped once here, not on every render of the band.
+        self.captions =
+            shown.captions.into_iter().map(|c| c.map(|c| clip(&c, CAPTION_MAX))).collect();
+        self.title = shown.title;
         self.focused = None;
-        host::open_fullscreen(&format!("{ID}/{PANEL}"), "{}");
+        host::open_fullscreen(&format!("{ID}/{PANEL}"), &props);
         host::request_render();
+    }
+
+    /// The caption of file `ix`, if it has one.
+    fn caption(&self, ix: usize) -> Option<&str> {
+        self.captions.get(ix).and_then(Option::as_deref)
     }
 
     fn go(&mut self, index: usize) {
@@ -463,19 +544,26 @@ impl Preview {
     fn top_bar(&self, path: &str) -> El {
         let total = self.items.len();
         let remote = hal_sdk::is_remote(path);
-        let title = if remote { "Image".to_owned() } else { file_name(path).to_owned() };
-        let subtitle = if remote {
+        let name = if remote { "Image".to_owned() } else { file_name(path).to_owned() };
+        let place = if remote {
             hal_sdk::remote::server_of(path)
                 .map_or_else(|| "On another computer".to_owned(), |s| format!("On {}", s.name))
         } else {
             parent(path).to_owned()
+        };
+        // With a title, it's the heading and the file moves to the line under it.
+        let (title, subtitle) = match &self.title {
+            Some(title) => (title.clone(), format!("{name} · {place}")),
+            None => (name, place),
         };
         div()
             .flex_none()
             .flex_row()
             .items_center()
             .gap(12.)
-            .h(52.)
+            // Taller with large text, rather than cut.
+            .min_h(52.)
+            .py(6.)
             // Clear of the window's traffic lights.
             .pl(84.)
             .pr(12.)
@@ -486,22 +574,40 @@ impl Preview {
                     .flex_col()
                     .items_center()
                     .child(
+                        // As wide as the column, so a long title truncates
+                        // before "2 of 5" rather than pushing it out.
                         div()
+                            .w_full()
                             .flex_row()
+                            .justify_center()
                             .gap(8.)
                             .items_baseline()
                             .min_w_0()
-                            .child(text(title).text_color(rgba(0xffffffff)).semibold().truncate())
+                            .child(
+                                text(title)
+                                    .min_w_0()
+                                    .text_color(rgba(0xffffffff))
+                                    .semibold()
+                                    .truncate(),
+                            )
                             .when(total > 1, |d| {
                                 d.child(
                                     text(format!("{} of {total}", self.index + 1))
+                                        .flex_none()
                                         .text_color(rgba(0xffffff88))
                                         .text_xs()
                                         .nowrap(),
                                 )
                             }),
                     )
-                    .child(text(subtitle).text_color(rgba(0xffffff77)).text_xs().truncate()),
+                    .child(
+                        text(subtitle)
+                            .w_full()
+                            .text_center()
+                            .text_color(rgba(0xffffff77))
+                            .text_xs()
+                            .truncate(),
+                    ),
             )
             .child(
                 div()
@@ -568,7 +674,12 @@ impl Preview {
                         .bg(rgba(0xffffff14))
                         .opacity(if current { 1. } else { 0.6 })
                         .hover(|s| s.opacity(1.))
-                        .tooltip(if hal_sdk::is_remote(path) { "Image" } else { file_name(path) })
+                        .tooltip(match self.caption(ix) {
+                            // Kept narrower than the window: tooltips don't wrap.
+                            Some(caption) => cut(caption, TOOLTIP_MAX),
+                            None if hal_sdk::is_remote(path) => "Image".to_owned(),
+                            None => file_name(path).to_owned(),
+                        })
                         .on_click(format!("go:{ix}"));
                     if kind == Kind::Image {
                         thumb.child(thumbnail(path).size_full().object_cover())
@@ -632,6 +743,45 @@ impl Preview {
             );
             self.keys = Some(keys);
         }
+    }
+}
+
+/// The current file's caption, under the picture: centered, wrapping, at
+/// most three lines.
+fn caption_band(caption: &str) -> El {
+    div().flex_none().flex_row().justify_center().px(24.).pb(8.).child(
+        text(caption)
+            .max_w(960.)
+            .text_sm()
+            .line_height(1.4)
+            .text_center()
+            .line_clamp(3)
+            .text_color(rgba(0xffffffdd)),
+    )
+}
+
+/// Characters of a caption kept ([`Preview::show`]): far more than the
+/// band's three lines hold, only so a runaway one isn't shaped in full on
+/// every frame.
+const CAPTION_MAX: usize = 2000;
+
+/// Characters of a caption a thumbnail's tooltip shows.
+const TOOLTIP_MAX: usize = 90;
+/// Characters of the title or caption the held-window notification gets,
+/// so " (N files)" after it survives the host's cut.
+const ABOUT_MAX: usize = 140;
+
+/// `text` on one line, cut to `max` characters with "…".
+fn clip(text: &str, max: usize) -> String {
+    cut(&text.split_whitespace().collect::<Vec<_>>().join(" "), max)
+}
+
+/// `text` (one line already) cut to `max` characters, with "…" after the
+/// last word kept. Looks at `max` characters at most.
+fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", text.get(..at).unwrap_or(text).trim_end()),
+        None => text.to_owned(),
     }
 }
 
@@ -817,6 +967,71 @@ mod tests {
         assert_eq!(parent("/a.png"), "/");
         assert_eq!(parent("/x/y/a.png"), "/x/y");
         assert_eq!(file_name("/x/y/a.png"), "a.png");
+    }
+
+    fn call_words(words: &[&str]) -> Shown {
+        let words: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+        Shown::from_call(hal_call::preview_show("show", &words).unwrap(), "/w")
+    }
+
+    #[test]
+    fn shows_keep_captions_with_their_files() {
+        let shown = call_words(&[
+            "--caption",
+            "dark",
+            "a.png",
+            "--caption",
+            "gone",
+            " ",
+            "--caption",
+            "light",
+            "/b.png",
+        ]);
+        assert_eq!(shown.items, ["/w/a.png", "/b.png"]);
+        assert_eq!(shown.captions, [Some("dark".to_owned()), Some("light".to_owned())]);
+        assert_eq!(shown.about().as_deref(), Some("dark (2 files)"));
+        let titled = call_words(&["--title", "Tabs", "a.png"]);
+        assert_eq!(titled.about().as_deref(), Some("Tabs"));
+        assert_eq!(call_words(&["a.png", "b.png"]).about(), None);
+        assert_eq!(Shown::plain(vec!["/a".into()]).captions, [None]);
+    }
+
+    #[test]
+    fn saving_drops_remote_files_with_their_captions() {
+        let preview = Preview {
+            items: vec!["/a.png".into(), "remote:0123:image/t/1".into(), "/c.png".into()],
+            captions: vec![Some("a".into()), Some("remote".into()), Some("c".into())],
+            title: Some("T".into()),
+            index: 2,
+            ..Preview::default()
+        };
+        let saved = util::restore::<Preview>(preview.save_state()).unwrap();
+        assert_eq!(saved.items, ["/a.png", "/c.png"]);
+        assert_eq!(saved.captions, [Some("a".to_owned()), Some("c".to_owned())]);
+        assert_eq!((saved.index, saved.title.as_deref()), (1, Some("T")));
+        // A state saved before captions: none, and nothing out of line.
+        let old = Preview { items: vec!["/a.png".into()], ..Preview::default() };
+        assert_eq!(old.caption(0), None);
+    }
+
+    #[test]
+    fn long_words_keep_the_file_count_and_tooltips_stay_short() {
+        let long = format!("{} end", "word ".repeat(100));
+        let shown = Shown { title: Some(long), ..Shown::plain(vec!["/a".into(), "/b".into()]) };
+        let about = shown.about().unwrap();
+        assert!(about.ends_with("… (2 files)"), "{about}");
+        assert!(!about.contains(" …"), "{about}");
+        assert_eq!(cut("abc def", 4), "abc…");
+        assert_eq!(cut("short", TOOLTIP_MAX), "short");
+    }
+
+    #[test]
+    fn long_captions_are_cut() {
+        assert_eq!(clip("a\n b", 10), "a b");
+        assert_eq!(
+            clip(&"x".repeat(CAPTION_MAX + 50), CAPTION_MAX).chars().count(),
+            CAPTION_MAX + 1
+        );
     }
 
     #[test]

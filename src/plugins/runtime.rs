@@ -842,7 +842,8 @@ mod tests {
     }
 
     /// A plugin built against the WIT of 2026-12-01, before remote threads
-    /// (rebuilt 2026-12-02 when `surface-info` gained `computers`, T-tekg)
+    /// (rebuilt 2026-12-02 when `surface-info` gained `computers`, T-tekg,
+    /// and again when `style` gained `line-clamp`, T-xob0)
     /// (`fixtures/compat_probe/`, kept compiled): the host must still link
     /// it, hand it events and take its calls. Additions to the WIT that
     /// change an existing record, variant or function break this.

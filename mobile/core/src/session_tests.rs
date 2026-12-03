@@ -215,6 +215,7 @@ fn hal_calls_name_plugins_as_the_welcome_does() {
         questions: Vec::new(),
         answers: Vec::new(),
         images: Vec::new(),
+        image_captions: Vec::new(),
     };
     let items = vec![Item { id: 1, ix: 0, at: None, kind: ItemKind::Tool(call), meta: None }];
     let transcript = proto::Transcript { thread: "t".into(), items, earlier: 0 };
@@ -241,6 +242,7 @@ fn hal_call_rows_follow_the_macs_plugin_names() {
         questions: Vec::new(),
         answers: Vec::new(),
         images: Vec::new(),
+        image_captions: Vec::new(),
     };
     let items = vec![
         Item { id: 1, ix: 0, at: None, kind: ItemKind::Tool(call), meta: None },

@@ -880,13 +880,18 @@ Rules:
   Esc or a click outside closes it (`host::close_modal()` from code); pass props with
   `host::open_modal(panel, props)`. `host::open_fullscreen(panel, props)` instead gives the
   panel the whole window over the app dimmed nearly to black, with no frame (it draws
-  everything, and handles clicks on its background itself); Esc still closes it.
+  everything, and handles clicks on its background itself); Esc still closes it. When a thread
+  opens a window while the user is elsewhere, the app holds it behind a notification: give
+  the props an optional `"about"` string (`{{"about": "Tab bar fix (3 files)"}}`) and the
+  notification says what it shows.
   `host::open_blocking(panel, props)` is that for something the user must finish (onboarding,
   `hal.onboarding`): Esc doesn't close it, other modals wait, and only your own
   `host::close_modal()` does.
 - To show a file full size (images, video, audio, PDFs), don't build a viewer: call
   `host::call_plugin("hal.preview", "show-at", &[index, path, path, …])` (or `"show"` with just
-  the paths), which ← and → step through. `hal.preview` is the example of `open_fullscreen`.
+  the paths), which ← and → step through. Words before a path say what it is: `--title <t>`
+  once for the set, `--caption <c>` for the path right after it (`--` ends them). `hal.preview`
+  is the example of `open_fullscreen`.
 - A panel shown while the user holds modifier keys (the shortcut helper, `hal.key-helper`):
   `host::set_modifier_hint(Some("<panel>"), delay_ms)` in `init`. The host mounts it at the
   bottom of the window after the delay, with the props `{{"modifiers": ["cmd", "shift"]}}`,

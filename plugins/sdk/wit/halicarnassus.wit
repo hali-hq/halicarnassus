@@ -184,6 +184,9 @@ interface types {
         /// picker. Prefer `mono` and the app's own font otherwise: they follow
         /// Settings → Appearance → Fonts.
         font-family(string),
+        /// Wrapping text stops after this many lines, the last ending in "…"
+        /// (inherited). The node clips what's past them.
+        line-clamp(u32),
     }
 
     // ---- Nodes --------------------------------------------------------------

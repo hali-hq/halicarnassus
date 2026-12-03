@@ -345,7 +345,10 @@ So waste turns into lag, not just into heat.
   their plugin grants.
 - **Show visible changes before merging them.** Screenshot the panel you changed (including
   its overflow case, like a list that now has to scroll) and show it in the conversation with
-  `hal call preview show <png>`, not as a path. Reading the PNG yourself shows it to you, not
+  `hal call preview show <png>`, not as a path. Always say what it is: `--title` for the set
+  and a `--caption` before each picture saying what changed and what to look at
+  (`hal call preview show --title "Tab bar fix" --caption "6 tabs, dark: check the overflow
+  fade" a.png --caption "Empty pane, light" b.png`). Reading the PNG yourself shows it to you, not
   the user. A worker's screenshots count only once the user has seen them: a coordinator
   shows them (or asks the worker to) before merging. If `preview show` says the user isn't
   looking at the thread, they haven't seen it: wait for their reply before merging. Fix

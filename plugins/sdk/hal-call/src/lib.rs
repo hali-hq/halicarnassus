@@ -9,6 +9,10 @@
 //! conversation plugin (as `hal_sdk::hal_call`) and the phone apps' core.
 //! Each reads the words out of the tool's input with its own JSON parser and
 //! says how to name a plugin; the rest is here.
+//!
+//! It also reads what `hal call preview show` was asked to show
+//! ([`preview_show`]): the preview itself, its transcript card, the host's
+//! phone conversion and the phones read those words the same way.
 
 /// The tool's name as Claude Code reports it.
 pub const TOOL: &str = "mcp__hal__hal";
@@ -59,6 +63,12 @@ pub fn describe(words: &[String], plugin_name: &dyn Fn(&str) -> Option<String>) 
             let name = plugin_name(plugin)
                 .unwrap_or_else(|| capitalize(plugin.rsplit('.').next().unwrap_or(plugin)));
             match word(2) {
+                Some(method @ ("show" | "show-at")) if is_preview(plugin) => {
+                    match preview_show(method, words.get(3..).unwrap_or_default()) {
+                        Ok(show) => call(&format!("{name} · show"), &show.about()),
+                        Err(_) => call(&format!("{name} · {method}"), &rest(3)),
+                    }
+                }
                 Some(method) => call(&format!("{name} · {method}"), &rest(3)),
                 None => call(&name, ""),
             }
@@ -103,6 +113,155 @@ pub fn describe(words: &[String], plugin_name: &dyn Fn(&str) -> Option<String>) 
 /// the first plugin that matches; `describe`'s callers do the same.
 pub fn plugin_matches(id: &str, given: &str) -> bool {
     id == given || id.rsplit('.').next() == Some(given)
+}
+
+/// Whether `hal call <given>` names the preview (`preview`, `hal.preview`).
+pub fn is_preview(given: &str) -> bool {
+    plugin_matches(PREVIEW, given)
+}
+
+/// The preview's plugin id.
+pub const PREVIEW: &str = "hal.preview";
+
+/// What `hal call preview show` (or `show-at`) was asked to show.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PreviewShow {
+    /// What the whole set is (`--title`).
+    pub title: Option<String>,
+    /// The files, in order, each with its caption.
+    pub files: Vec<PreviewFile>,
+    /// The file to start at: `show-at`'s index, 0 for `show`. Not checked
+    /// against `files`: the preview clamps it.
+    pub start: usize,
+}
+
+/// One file of a [`PreviewShow`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewFile {
+    /// As given: relative paths are the caller's to resolve.
+    pub path: String,
+    /// What it shows and what to look at (`--caption` before it).
+    pub caption: Option<String>,
+}
+
+impl PreviewShow {
+    /// One line about it: the title, else the captions joined " · ", else
+    /// the files' names.
+    pub fn about(&self) -> String {
+        if let Some(title) = &self.title {
+            return title.clone();
+        }
+        let captions: Vec<&str> = self.files.iter().filter_map(|f| f.caption.as_deref()).collect();
+        if !captions.is_empty() {
+            return captions.join(" · ");
+        }
+        self.files.iter().map(|f| file_name(&f.path)).collect::<Vec<_>>().join(" · ")
+    }
+
+    /// Whether the agent said anything about it: a title or a caption.
+    pub fn is_described(&self) -> bool {
+        self.title.is_some() || self.files.iter().any(|f| f.caption.is_some())
+    }
+}
+
+/// How `show` and `show-at` are written, for errors.
+pub const PREVIEW_USAGE: &str = "show [--title <t>] [--caption <c>] <path> [--caption <c>] <path>…, \
+     or show-at <n> followed by the same";
+
+/// Read `hal call preview <method> <args…>`, where `method` is `show` or
+/// `show-at`:
+///
+/// ```text
+/// show    [--title <t>] [--caption <c>] <path> [--caption <c>] <path> …
+/// show-at <n> [same as above]
+/// ```
+///
+/// `--title` names the set (once). `--caption` is for the path right after
+/// it. `--` ends the options: every word after it is a path. Blank titles
+/// and captions count as none. Paths come back as given, but blank ones are
+/// dropped with their captions, and `start` counts only the files kept.
+pub fn preview_show(method: &str, args: &[String]) -> Result<PreviewShow, String> {
+    let (start, words) = match method {
+        "show" => (0, args),
+        "show-at" => {
+            let (first, rest) = args
+                .split_first()
+                .ok_or_else(|| format!("Name where to start: {PREVIEW_USAGE}."))?;
+            // Why it isn't a number ("invalid digit") says less than this.
+            let Ok(start) = first.trim().parse::<usize>() else {
+                return Err(format!("\"{first}\" isn't an index (0, 1, …): {PREVIEW_USAGE}."));
+            };
+            (start, rest)
+        }
+        _ => return Err(format!("\"{method}\" isn't show or show-at.")),
+    };
+    let text = |word: &String| Some(word.trim().to_owned()).filter(|t| !t.is_empty());
+    // An option's value: the next word, unless it's an option itself (a
+    // value forgotten, more likely than a title starting "--").
+    let value = |next: Option<&String>, flag: &str, what: &str| match next {
+        Some(word) if !OPTIONS.contains(&word.as_str()) => Ok(text(word)),
+        _ => Err(format!("{flag} needs the {what} after it.")),
+    };
+    let mut show = PreviewShow { start, ..PreviewShow::default() };
+    let mut titled = false;
+    let mut caption: Option<Option<String>> = None;
+    // Paths so far, blank ones included: `start` counts those.
+    let mut given = 0;
+    let mut options = true;
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if !(options && word.starts_with("--")) {
+            let caption = caption.take().flatten();
+            // A blank path names nothing: it goes, with its caption, and
+            // the start moves with the files after it.
+            if word.trim().is_empty() {
+                if given < start {
+                    show.start -= 1;
+                }
+            } else {
+                show.files.push(PreviewFile { path: word.clone(), caption });
+            }
+            given += 1;
+            continue;
+        }
+        match word.as_str() {
+            "--" => options = false,
+            "--title" => {
+                let title = value(words.next(), "--title", "title")?;
+                if std::mem::replace(&mut titled, true) {
+                    return Err("--title is given twice: the set has one title.".into());
+                }
+                show.title = title;
+            }
+            "--caption" => {
+                let text = value(words.next(), "--caption", "caption")?;
+                if caption.is_some() {
+                    return Err(
+                        "Two --caption in a row: each is for the path right after it.".into()
+                    );
+                }
+                caption = Some(text);
+            }
+            other => {
+                return Err(format!(
+                    "Unknown option \"{other}\": show takes --title <t>, --caption <c> (for the \
+                     path after it) and -- (only paths after it)."
+                ));
+            }
+        }
+    }
+    if caption.is_some() {
+        return Err("--caption has no path after it: it's for the path right after it.".into());
+    }
+    Ok(show)
+}
+
+/// The words `show` takes as options.
+const OPTIONS: [&str; 3] = ["--title", "--caption", "--"];
+
+/// A path's last part.
+fn file_name(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or(path)
 }
 
 /// A row titled "Halicarnassus · `title`".
@@ -241,6 +400,155 @@ mod tests {
         assert!(call.detail.ends_with('…'));
         let call = describe(&["build".into(), "x".repeat(500)], &names);
         assert_eq!(call.title.chars().count(), "Halicarnassus · ".chars().count() + TITLE_MAX + 1);
+    }
+
+    fn show(method: &str, args: &[&str]) -> Result<PreviewShow, String> {
+        preview_show(method, &args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
+    }
+
+    fn file(path: &str, caption: Option<&str>) -> PreviewFile {
+        PreviewFile { path: path.into(), caption: caption.map(Into::into) }
+    }
+
+    #[test]
+    fn preview_shows_read_plain_paths_as_before() {
+        let plain = show("show", &["a.png", "/b/c.png"]).unwrap();
+        assert_eq!(
+            plain,
+            PreviewShow {
+                title: None,
+                files: vec![file("a.png", None), file("/b/c.png", None)],
+                start: 0
+            }
+        );
+        assert!(!plain.is_described());
+        let at = show("show-at", &["2", "/a.png", "/b.png"]).unwrap();
+        assert_eq!((at.start, at.files.len()), (2, 2));
+        // A JSON number arrives as its word.
+        assert_eq!(show("show-at", &[" 1 ", "/a.png"]).unwrap().start, 1);
+        assert!(show("show", &[]).unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn preview_shows_take_a_title_and_captions_anywhere() {
+        let set = show(
+            "show",
+            &[
+                "--caption",
+                "Tabs, dark",
+                "a.png",
+                "b.png",
+                "--title",
+                "Tab bar",
+                "--caption",
+                "Empty",
+                "c.png",
+            ],
+        )
+        .unwrap();
+        assert_eq!(set.title.as_deref(), Some("Tab bar"));
+        assert_eq!(
+            set.files,
+            [file("a.png", Some("Tabs, dark")), file("b.png", None), file("c.png", Some("Empty"))]
+        );
+        assert!(set.is_described());
+        // Title last, after the paths.
+        let last = show("show", &["a.png", "--title", "T"]).unwrap();
+        assert_eq!((last.title.as_deref(), last.files.len()), (Some("T"), 1));
+        // show-at: the index first, then the same.
+        let at =
+            show("show-at", &["1", "--title", "T", "--caption", "x", "/a.png", "/b.png"]).unwrap();
+        assert_eq!(at.start, 1);
+        assert_eq!(at.files, [file("/a.png", Some("x")), file("/b.png", None)]);
+        // Blank ones count as none, and text is trimmed.
+        let blank =
+            show("show", &["--title", " ", "--caption", "", "a.png", "--caption", " y ", "b"])
+                .unwrap();
+        assert_eq!(blank.title, None);
+        assert_eq!(blank.files, [file("a.png", None), file("b", Some("y"))]);
+    }
+
+    #[test]
+    fn preview_shows_drop_blank_paths_and_keep_the_start_on_its_file() {
+        // Index 1 was a.png: still a.png once the blank before it goes.
+        let at = show("show-at", &["1", "", "a.png", "b.png"]).unwrap();
+        assert_eq!((at.start, at.files), (0, vec![file("a.png", None), file("b.png", None)]));
+        // A blank after the start doesn't move it; its caption goes with it.
+        let at = show("show-at", &["1", "a.png", "b.png", "--caption", "x", " ", "c.png"]).unwrap();
+        assert_eq!(at.start, 1);
+        assert_eq!(at.files, [file("a.png", None), file("b.png", None), file("c.png", None)]);
+        // Two blanks before, one after.
+        let at = show("show-at", &["3", "", "a", " ", "b", "", "c"]).unwrap();
+        assert_eq!((at.start, at.files.len()), (1, 3));
+        assert!(show("show", &[" ", ""]).unwrap().files.is_empty());
+    }
+
+    #[test]
+    fn preview_shows_end_options_with_a_double_dash() {
+        let set = show("show", &["--caption", "odd", "--", "--weird.png", "--title"]).unwrap();
+        assert_eq!(set.files, [file("--weird.png", Some("odd")), file("--title", None)]);
+        assert_eq!(set.title, None);
+        // Words that start with one dash are paths.
+        assert_eq!(show("show", &["-a.png"]).unwrap().files, [file("-a.png", None)]);
+    }
+
+    #[test]
+    fn preview_shows_refuse_what_they_cant_read() {
+        let err = |method: &str, args: &[&str]| show(method, args).unwrap_err();
+        assert!(err("show", &["--title", "a", "--title", "b", "x.png"]).contains("twice"));
+        assert!(err("show", &["a.png", "--caption", "dangling"]).contains("no path after"));
+        assert!(err("show", &["--caption", "a", "--caption", "b", "x.png"]).contains("in a row"));
+        assert!(err("show", &["--caption"]).contains("needs"));
+        assert!(err("show", &["a.png", "--title"]).contains("needs"));
+        // A value forgotten: the next option isn't taken as it.
+        assert!(err("show", &["--title", "--caption", "x", "a.png"]).contains("--title needs"));
+        assert!(err("show", &["--caption", "--title", "T", "a.png"]).contains("--caption needs"));
+        assert!(err("show", &["--caption", "--", "a.png"]).contains("--caption needs"));
+        assert!(err("show", &["--title", "--title", "a.png"]).contains("--title needs"));
+        // Once, even if the first was blank.
+        assert!(err("show", &["--title", " ", "--title", "T", "a.png"]).contains("twice"));
+        let unknown = err("show", &["--captions", "x", "a.png"]);
+        assert!(unknown.contains("--captions") && unknown.contains("--title"), "{unknown}");
+        assert!(err("show-at", &[]).contains("where to start"));
+        assert!(err("show-at", &["a.png"]).contains("isn't an index"));
+        assert!(err("show-at", &["-1", "a.png"]).contains("isn't an index"));
+        assert!(err("close", &[]).contains("show or show-at"));
+    }
+
+    #[test]
+    fn preview_names_match() {
+        assert!(is_preview("preview"));
+        assert!(is_preview("hal.preview"));
+        assert!(!is_preview("previews"));
+        assert!(!is_preview("me.preview2"));
+    }
+
+    #[test]
+    fn preview_rows_say_what_they_show() {
+        let names = |p: &str| is_preview(p).then(|| "Preview".to_owned());
+        let row = |words: &str| {
+            let call = describe(&w(words), &names);
+            (call.title.strip_prefix("Halicarnassus · ").unwrap().to_owned(), call.detail)
+        };
+        assert_eq!(
+            row("call preview show --title Tabs --caption dark /a.png /b.png"),
+            ("Preview · show".into(), "Tabs".into())
+        );
+        assert_eq!(
+            row("call hal.preview show-at 1 --caption dark /a.png --caption light b.png"),
+            ("Preview · show".into(), "dark · light".into())
+        );
+        assert_eq!(
+            row("call preview show /x/a.png b.png"),
+            ("Preview · show".into(), "a.png · b.png".into())
+        );
+        // What doesn't parse reads as any call; other methods too.
+        assert_eq!(
+            row("call preview show --bogus a.png"),
+            ("Preview · show".into(), "--bogus a.png".into())
+        );
+        assert_eq!(row("call preview show-at x a.png").0, "Preview · show-at");
+        assert_eq!(row("call preview close"), ("Preview · close".into(), String::new()));
     }
 
     #[test]

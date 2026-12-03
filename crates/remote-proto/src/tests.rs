@@ -159,6 +159,7 @@ fn items_flatten_their_kind() {
                     questions: vec![],
                     answers: vec![],
                     images: vec![],
+                    image_captions: vec![],
                 }),
                 meta: None,
             },
@@ -173,6 +174,37 @@ fn items_flatten_their_kind() {
              "permission": {"state": "pending", "can_remember": true}},
         ]})
     );
+}
+
+#[test]
+fn tool_image_captions_are_optional_both_ways() {
+    // From an older Mac: no captions.
+    let Item { kind: ItemKind::Tool(old), .. } = serde_json::from_value(json!({
+        "id": 1, "ix": 0, "kind": "tool", "name": "mcp__hal__hal", "summary": "", "input": "{}",
+        "images": ["f:1"]
+    }))
+    .unwrap() else {
+        panic!("a tool item")
+    };
+    assert!(old.image_captions.is_empty());
+    let mut item = tool_item(None);
+    let ItemKind::Tool(tool) = &mut item.kind else { unreachable!() };
+    tool.images = vec![ImageRef("f:1".into()), ImageRef("f:2".into())];
+    tool.image_captions = vec!["Tabs, dark".into(), String::new()];
+    let wire = round_trip(&item);
+    assert_eq!(wire["images"], json!(["f:1", "f:2"]));
+    assert_eq!(wire["image_captions"], json!(["Tabs, dark", ""]));
+    // Without captions, the item is what it was.
+    let ItemKind::Tool(tool) = &mut item.kind else { unreachable!() };
+    tool.image_captions.clear();
+    assert!(round_trip(&item).get("image_captions").is_none());
+    // An older app's copy of the type ignores the field it doesn't know.
+    #[derive(Deserialize)]
+    struct OldTool {
+        images: Vec<ImageRef>,
+    }
+    let old: OldTool = serde_json::from_value(wire).unwrap();
+    assert_eq!(old.images.len(), 2);
 }
 
 #[test]
@@ -1346,6 +1378,7 @@ fn tool_item(meta: Option<ItemMeta>) -> Item {
             questions: vec![],
             answers: vec![],
             images: vec![],
+            image_captions: vec![],
         }),
         meta: meta.map(Box::new),
     }

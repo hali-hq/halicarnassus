@@ -998,6 +998,7 @@ fn tool(name: &str, summary: &str, input: &str, output: &str) -> Tool {
         questions: vec![],
         answers: vec![],
         images: vec![],
+        image_captions: Vec::new(),
     }
 }
 
