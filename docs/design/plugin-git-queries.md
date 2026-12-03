@@ -1,165 +1,251 @@
-# Shared `hal.git` plugin over channels (T-xi2b)
+# Shared `hal.git` worktree service with typed Rust client (T-xi2b)
 
-Status: draft design, revised 2026-12-02 (shifted from WIT host queries to a zero-WIT
-built-in plugin after deciding git belongs in plugins, not the host contract).
+Status: revised design (v2), 2026-12-02 — rewritten after the first adversarial review
+(`hal.codex:gpt-6.2-astra`, thread `0f728bc9`) found 5 blockers in the v1 channel-based
+broadcast design.
 
-## The problem
+## Summary of what changed from v1
 
-With `T-llm6` landed (`2019e448`), the native host has zero read-only `git` subprocesses left.
-Three built-in Wasm plugins still independently run overlapping `git` queries:
+The v1 design published worktrees and branch-change scans over app-wide `sdk::channels` and
+hand-read `.git` files via `read_folder`. The adversarial review showed why that breaks:
+- Channels are scoped by publisher (built-in = app-wide), leaking repo paths/branches/files to
+  unrelated project plugins and phone views.
+- `ChannelChanged` is not a completion signal (cache hits emit nothing; disabled/missing
+  services silently drop `call_plugin`).
+- Channel chunking (`MAX_VALUE = 64 KiB`, `MAX_TOTAL = 1 MiB`) is not atomic on refusal and
+  clones every entry across Wasm on every read.
+- `hal.files` (5,000 untracked cap after subdir scope) and `hal.changes` (500 untracked cap after
+  edited-paths + line counts) have incompatible projections.
+- Hand-reading `.git` via `read_folder` misses `.git` in >5,000-entry dirs and diverges from
+  `git worktree list` on symlinks, bare repos, and locked vs prunable entries.
 
-| Plugin | What it runs today | Cadence |
-|---|---|---|
-| `hal.composer` | `git worktree list --porcelain` (~43 ms) | Worktree dropdown open |
-| `hal.files` | `git worktree list --porcelain` (~43 ms) + `sh -c CHANGES` | Pane open, `files-changed`, `git-changed`, turn end |
-| `hal.changes` | `sh -c SCAN` (branch/working/edited diff + worktrees) | Drawer/pane open, 1.2 s after edits or turn end |
+**v2 fixes every blocker by simplifying drastically:**
+1. **No public channels for repo data.** Use **directed request/reply** authenticated by the
+   host-stamped `caller.plugin` field (`plugins/sdk/wit/halicarnassus.wit:1254`).
+2. **Stage 1 scope = shared coalesced worktree discovery only** (`git worktree list --porcelain -z`),
+   shared across `hal.composer`, `hal.files`, and `hal.changes`. Keep `files`'s scoped marks
+   and `changes`'s edited/working scans and single-file diffs local (already sped up ~23–40%
+   and 6.7× on 100 untracked files by Item #1 on branch `plugin-git-cli-fast`).
+3. **Compile-time type safety via a shared Rust client crate (`plugins/git-api`)** — zero Wasm
+   Component Model cross-linking fragility (hot-reloading `hal.git` never disturbs consumers).
+4. **Explicit decision point on transport (for this review):** compare **Option A (zero WIT
+   changes, directed `call_plugin` replies)** vs **Option B (one tiny domain-agnostic WIT
+   primitive: `call-plugin-async` with host-guaranteed reply/unavailable error)**.
 
-Three issues remain even after trimming duplicate subprocesses inside each plugin (Item #1):
+## Goals & Non-goals
 
-1. **Duplicate work across plugins:** With Files and Changes open on a feature branch, each
-   edit burst runs separate git scans for the exact same checkout, and all three plugins
-   independently shell out to `git worktree list --porcelain`.
-2. **Over-broad capability requirement:** `hal.composer` and `hal.files` declare `"process"`
-   *solely* for these read-only git queries.
-3. **Contract discipline:** Git is a domain tool, not a fundamental Halicarnassus host
-   primitive. Baking `hal.changes`'s modes (`branch`/`working`/`edited`, `edited-paths`,
-   `include-stats`) into `plugins/sdk/wit/halicarnassus.wit` would bloat the permanent WIT
-   contract with tool-specific semantics.
-
-## Decision: a built-in `hal.git` service plugin over `sdk::channels`
-
-Keep `plugins/sdk/wit/halicarnassus.wit` **100% untouched**. Introduce a headless built-in
-plugin **`hal.git`** (`plugins/git/`) that centralizes read-only worktree listing and
-checkout change scans, publishing results on versioned channels (`sdk::channels`) for
-`hal.composer`, `hal.files`, and `hal.changes` (and any future plugin) to read.
+### Goals
+- Eliminate duplicate `git worktree list --porcelain` subprocesses across `hal.composer`,
+  `hal.files`, and `hal.changes` (coalesced per repository in `hal.git`).
+- Let **`hal.composer` drop `"process"` capability** completely (today it declares `"process"`
+  solely for `git worktree list`).
+- Preserve 100% parity with `git worktree list --porcelain -z`: bare repos, detached main,
+  locked vs prunable worktrees, submodules, symlinked subdirs, non-ASCII / tab / newline paths.
+- Keep private repository paths strictly confined to authorized callers (never app-wide).
+- Keep the WIT **git-free** (per `AGENTS.md`: *Keep the WIT small and domain-agnostic*).
 
 ### Non-goals
-- **`hal.git-history`** (`git log`, `git show`, commit diffs) stays independent (~34 ms
-  on-demand, rich log/search/rename flags).
-- **Single-file unified diffs** (`changes::DIFF`) stay in `hal.changes` (`"process"`).
-- **Git mutations** stay on the `git` CLI.
+- Moving `hal.files` scoped marks, `hal.changes` edited/working scans or single-file diffs,
+  or `hal.git-history` into `hal.git` (defer until measured overlap justifies it).
+- Wasm Component Model cross-plugin WIT linking / WASI 0.3 async streams (tracked separately
+  as a platform epic).
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    C["hal.composer"] -- "call_plugin(worktrees)" --> G["hal.git (built-in)"]
-    F["hal.files"] -- "call_plugin(worktrees / scan)" --> G
-    H["hal.changes"] -- "call_plugin(scan)" --> G
-    G -- "read_file / read_folder (worker)" --> FS[".git/worktrees/* & HEAD"]
-    G -- "coalesced fast git scan" --> CLI["git CLI (1x per repo)"]
-    G -- "channels::publish" --> CH1["hal.git.worktrees/v1"]
-    G -- "channels::publish" --> CH2["hal.git.changes/v1"]
-    CH1 -- "ChannelChanged" --> C
-    CH1 -- "ChannelChanged" --> F
-    CH1 -- "ChannelChanged" --> H
-    CH2 -- "ChannelChanged" --> F
-    CH2 -- "ChannelChanged" --> H
+### 1. Shared typed Rust crate (`plugins/git-api`, workspace member, no host dependency)
+
+A tiny `no-proc-macro` library crate in `plugins/` (depends only on `hal-sdk`) defines the
+strongly typed wire contract shared by `hal.git`, `hal.composer`, `hal.files`, and `hal.changes`:
+
+```rust
+pub const SERVICE_PLUGIN: &str = "hal.git";
+pub const METHOD_WORKTREES: &str = "worktrees";
+pub const METHOD_WORKTREES_REPLY: &str = "git-worktrees-reply";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Worktree {
+    pub path: String,
+    pub branch: Option<String>,
+    /// True only for the repository's main checkout (never set on linked
+    /// worktrees, even if the repo is bare and a linked worktree comes first).
+    pub main: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreesOutcome {
+    /// Directory is not inside a git work tree.
+    NoGit,
+    /// Worktrees in `git worktree list --porcelain -z` order (bare and
+    /// prunable omitted). `main_branch` is the main checkout's branch if non-bare
+    /// and attached; `None` if bare or detached.
+    Ready {
+        worktrees: Vec<Worktree>,
+        main_branch: Option<String>,
+    },
+    /// Git failed or capability declined/unavailable.
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreesRequest {
+    pub req_id: u64,
+    /// Absolute local folder to inspect (never inferred from `caller.cwd`).
+    pub dir: String,
+    /// Bypass cached result and ensure a fresh `git worktree list` runs after
+    /// this request arrives (e.g. user opened dropdown or hit Refresh).
+    pub force: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorktreesReply {
+    pub req_id: u64,
+    pub outcome: WorktreesOutcome,
+}
 ```
 
-### 1. Zero-subprocess worktree listing (Wasm worker)
+Serialization uses `hal_sdk::json` (cleanly escaping any UTF-8 path including tabs/newlines;
+parses ~15 KiB in < 0.2 ms). All callers encode/decode through `git_api` functions — no raw
+string-array juggling in consumers.
 
-`hal.git` declares `"read-files"` and `"process"` (built-ins get both automatically; third-party
-plugins never need `"process"` just to read git channels).
+### 2. Transport: Option A (zero WIT) vs Option B (domain-agnostic `call-plugin-async`)
 
-Worktree listing runs inside a **`hal_sdk::worker`** using `host::read_file` and
-`host::read_folder` — **zero `git` subprocesses**, ~1–2 ms, works even without Xcode CLT:
-1. Walk ancestors from `dir` looking for `.git` (via `read_folder` / `read_file`).
-2. Resolve `gitdir` and `commondir`:
-   - If `.git` is a directory: main checkout is `root`, `commondir = root/.git`.
-   - If `.git` is a file (`gitdir: <p>`): resolve relative to `root`; read `<gitdir>/commondir`
-     if present to locate `<main>/.git` (skipping bare repos whose `commondir` is not a `.git`
-     subdir of a working tree, matching `src/git.rs::checkout`).
-3. Read main checkout's `HEAD` (extract `refs/heads/<branch>`, or `None` when detached).
-4. List `<commondir>/worktrees/` via `read_folder`; for each entry:
-   - Read `<entry>/gitdir` (points to `<wt>/.git`); verify `<wt>` exists (skipping prunable
-     worktrees whose checkout directory is gone).
-   - Read `<entry>/HEAD` for its branch (`None` when detached).
-5. Emit `[main, ...linked]` sorted deterministically.
+#### Option A (Recommended default — zero WIT changes)
+- Caller sends: `host::call_plugin("hal.git", "worktrees", &[req_json])`.
+- `hal.git` inspects `caller.plugin`:
+  - Must be `Some(id)` in an explicit allowlist of built-in callers (`["hal.composer", "hal.files", "hal.changes"]`, extensible later via capability/policy). Unknown or CLI callers (`None`) are rejected with `Err("not authorized")` without leaking paths.
+  - Validates `req.dir` is a local absolute path (`!dir.starts_with("remote:")`, `dir.starts_with('/')`, no NUL bytes).
+- When the worktree list is ready (immediately on a clean generation hit, or when `git worktree list --porcelain -z` exits), `hal.git` replies directly to that caller only:
+  `host::call_plugin(&caller_id, "git-worktrees-reply", &[reply_json])`.
+- Consumer's `call("git-worktrees-reply", args, caller)` verifies
+  `caller.plugin.as_deref() == Some("hal.git")` before accepting the reply, and matches
+  `reply.req_id` against its active request map (dropping stale replies for closed/repinned
+  panes or superseded requests).
+- **Unavailable / disabled / startup-race recovery (critical for Option A):**
+  - Before sending, consumer checks `host::plugins()` (or tracks whether `"hal.git"` is loaded
+    and enabled). If `"hal.git"` is not loaded/enabled, consumer does not spin: `Composer`
+    keeps its immediate `WorkLocation` fallback; `Files` / `Changes` show empty worktree menu
+    (or fall back cleanly) and retry once when `HostEvent::PluginsChanged` reports `"hal.git"`
+    became active (tracking `service_serial` / enabled transition so unrelated `PluginsChanged`
+    events never trigger retries!).
+  - Bounded per-request timeout (e.g. 5 s timer only while a request is in-flight, armed on
+    send and cleared on reply) marks the request failed/timed-out if `hal.git` crashes mid-job,
+    recovering cleanly when `PluginsChanged` fires on reload.
 
-### 2. Coalesced branch/working/edited change scans
+#### Option B (Alternative — one tiny domain-agnostic WIT primitive)
+Add a generic request/reply call to `interface host` (purely additive, zero breaking WIT types,
+using the existing `on-reply: string` → `ui-event::action` pattern from `kv-commit`/`http`):
+```wit
+call-plugin-async: func(plugin: string, method: string, args: list<string>, on-reply: string) -> u64;
+take-plugin-reply: func(id: u64) -> option<result<string, string>>;
+```
+Wait — notice a subtlety: `Plugin::call` in the callee (`hal.git`) is *synchronous*! A callee
+that spawns a background subprocess (`git worktree list`) cannot return the process output
+synchronously from `Plugin::call` — it still has to reply asynchronously when `ProcessExited`
+fires! So a synchronous-return `call-plugin-async` only tells you "did `hal.git` accept the
+request or is `hal.git` missing/disabled" — it still needs a callback for the actual async
+result (unless the host also introduces a generic `reply(req_id, payload)` host call or WASI
+0.3 `async func`). That makes Option A + `host::plugins()` readiness check much simpler for now,
+while WASI 0.3 async interfaces (filed separately) is the real long-term upgrade.
 
-`hal.git` runs **one** coalesced scan per `(checkout_root, query_key)` using the fast
-single-pass CLI script from Item #1 (no duplicate `worktree list`, batched `wc -l`, single
-`rev-parse`).
+### 3. `hal.git` service internals (`plugins/git/`)
 
-- **Cross-plugin sharing (`hal.files` + `hal.changes`):**
-  - When `hal.files` and `hal.changes` both ask about a feature branch checkout `top`,
-    `hal.git` runs the branch scan **once** (with line counts, which is nearly free once
-    batched) and publishes it under `hal.git.changes/v1`:
-    - `hal.changes` uses `files` (path, status, added, removed) + `base`/`base_name`/`top`/`branch`.
-    - `hal.files` reads the exact same published `files` (ignoring `added`/`removed`) and
-      strips its folder prefix to build `BTreeMap<String, Mark>`!
-  - In-flight coalescing: if a scan for the same key is already running, a second `call_plugin`
-    marks `rerun_if_dirty` only when `force` is set, otherwise joins the in-flight scan.
-  - Short freshness window (~500 ms unless `force` is passed) prevents back-to-back triggers
-    from `files` + `changes` on the same `FilesChanged` / `TurnFinished` event from running
-    twice.
+- **Manifest:** `id: "hal.git"`, capabilities: `["process"]` only (no `"read-files"` needed
+  since `git worktree list --porcelain -z` handles discovery, symlinks, bare repos, locked,
+  and prunable worktrees natively!). No UI panels.
+- **Process execution:**
+  - Runs `git -c core.quotePath=false worktree list --porcelain -z` with `.cwd(&req.dir)`.
+  - `-z` NUL-terminates every record and path, handling spaces, tabs, newlines, and non-ASCII
+    cleanly without C-quoting.
+  - Checks `Output.missed > 0` (4 MiB process ring overflow) and returns `Failed("output truncated")`
+    rather than parsing partial records.
+  - Parses porcelain blocks:
+    - First block is `main` ONLY if it does not have `bare` (if the first block is `bare`,
+      drop it and mark `main = false` on all subsequent linked worktrees, matching
+      `composer::worktree::parse_worktrees`).
+    - Drop blocks with `prunable` (deleted checkout folder). Keep `locked` blocks (unless also
+      `prunable`).
+    - Extract `branch` (`refs/heads/` stripped) or `None` when `detached`.
+    - `main_branch`: the `branch` of the `main == true` entry, if any.
+    - Non-git exit (`fatal: not a git repository` / exit code 128 on non-repo) → `NoGit`;
+      other failures (missing git / capability denied / signal / truncated) → `Failed(...)`.
+- **Dirty-generation coalescing (no TTL!):**
+  - Track per-`dir` (and once discovered, per-`repo_key` = main worktree path or first worktree
+    root) state:
+    - `generation: u64`: bumped whenever `FilesChanged`/`GitChanged` fires for any known checkout
+      of that repo (or when a `force: true` request arrives!).
+    - **In-flight coalescing:** If a `git worktree list` is already running for the same key:
+      - A non-`force` waiter joins the in-flight job's waiter list (`(caller_plugin, req_id)`).
+      - A `force` waiter bumps `generation` and joins the *next* trailing run (`pending_waiters`),
+        so it is guaranteed to receive a snapshot sampled *after* its request arrived (never a
+        stale in-flight result!).
+    - **Warm cache hit:** Only served to non-`force` callers when `cached.generation == generation`
+      AND the repo is being watched / has not received `GitChanged` since `cached` was computed.
+      Even better: because `Composer` only queries on menu open (`force: true`) and `Files`/`Changes`
+      query on open or `GitChanged`/`FilesChanged`, **pure in-flight coalescing + `GitChanged`-invalidated
+      cache (no wall-clock TTL)** means:
+      - Simultaneous open / `GitChanged` across `Files` + `Changes` + `Composer` → **1** subprocess!
+      - Explicit Refresh or dropdown open (`force: true`) → always fresh, coalesced with any
+        other `force` request arriving before the trailing run starts!
+      - Never serves stale data after a branch switch or worktree add/remove!
+  - **Bounded memory & concurrency:**
+    - Cap concurrent `git worktree list` processes at 4 (FIFO queue for overflow).
+    - Cap cached repos at 32 (LRU eviction — harmless because eviction only affects cache hits,
+      never drops an active request or an open pane's UI state!).
+    - On `init`, clean up any leftover exited `wt-*` processes from a prior reload (`process::list`
+      + `kill`/`forget`).
+  - **Capability handling:** If `process` is `Waiting`/`Unasked`, queue pending requests until
+    `PluginsChanged` resolves the prompt (or return `Failed` if `Declined`). Never retry in a
+    tight loop.
 
-### 3. Request API (`call_plugin`) & versioned channels (`sdk::channels`)
+### 4. Consumer changes (Stage 2)
 
-#### Commands (`Plugin::call` on `hal.git`)
-- `worktrees <dir> [force]`: refresh worktree list for `dir`'s repository and publish on
-  `hal.git.worktrees/v1`.
-- `scan <dir> <mode> [force] [edited_paths...]`:
-  - `mode`: `"branch"` (for `hal.files` — branch-only marks; publishes empty files on main
-    branch), `"working"` (`hal.changes` pane `--all`), or `"edited"` (`hal.changes` thread
-    drawer with `edited_paths`).
-  - Also refreshes `hal.git.worktrees/v1` for the same repo when needed (using the zero-subprocess
-    worker, not `git worktree list`!).
+- **`hal.composer` (`plugins/composer/`):**
+  - Removes `"process"` capability from manifest (`plugins/composer/src/lib.rs`).
+  - Replaces `Spawn::new(["git", ...])` in `plugins/composer/src/worktree.rs` with
+    `git_api::request_worktrees(req_id, dir, true)` and handles `git-worktrees-reply` in
+    `Plugin::call`.
+  - Retains its immediate `WorkLocation`/project fallback while waiting or if `hal.git` is
+    unavailable; resyncs `FilterMenu` only if the menu is still open for that thread and `req_id`
+    matches.
+- **`hal.files` (`plugins/files/`):**
+  - Replaces `Job::Worktrees` (`Spawn::new(git::WORKTREES)`) with `git_api::request_worktrees`.
+  - Keeps `Job::Marks` (`CHANGES` with cached `$1` main branch from Item #1) local on `"process"`
+    for now — `files` immediately benefits from shared coalesced worktree discovery and gets
+    the exact `main_branch` cleanly without duplicating `git worktree list`.
+- **`hal.changes` (`plugins/changes/`):**
+  - Keeps `SCAN` (already fast after Item #1) and `DIFF` local for now, OR optionally consumes
+    `hal.git` for worktree list (note: `changes::SCAN` currently needs `main` inside the shell
+    script too, so if `changes` passes cached `main_branch` into `SCAN` just like `files` does,
+    `changes::SCAN` can drop `git worktree list` completely too — saving another ~43 ms per scan!).
 
-#### Channel schemas & host limit safety (`src/plugins/channels.rs`)
-Host channel limits are: `MAX_KEY = 256 B`, `MAX_VALUE = 64 KiB`, `MAX_TOTAL = 1 MiB`.
-- **Keying:** Because absolute paths (plus mode/edited-path hash) can exceed 256 bytes, keys
-  use a compact stable hash (e.g. `w:<16-hex>` for worktrees, `c:<16-hex>` / `c:<16-hex>:<i>`
-  for change chunks), with the full canonical `top` / `root` / `mode` stored inside the JSON.
-- **Chunking (`hal.git.changes/v1`):**
-  - Compact JSON per file (`["path","M",3,1]`, ~30 B/file → ~2,000 files fit in one 64 KiB
-    value).
-  - If a scan exceeds ~56 KiB JSON, `hal.git` splits `files` across chunk keys
-    (`c:<id>:0`, `c:<id>:1`, … with `chunks: N` in chunk `0`) and withdraws any stale extra
-    chunks from a previous larger scan.
-- **Bounded memory (`MAX_TOTAL = 1 MiB`):** `hal.git` keeps an LRU of the most recent 16
-  repos / 24 scans and calls `channels::withdraw` when evicting old keys.
-- **Anti-loop guarantee:** Readers (`composer`, `files`, `changes`) subscribe to
-  `Interest::channels([WORKTREES_CH, CHANGES_CH])` and **only read** on `ChannelChanged` —
-  never calling `hal.git` in response to `ChannelChanged` (only on pane/menu open,
-  `FilesChanged`/`GitChanged`, turn end, or explicit Refresh).
+### 5. Remote panels (`T-4e3o`) & multi-pane safety
+- `dir` is ALWAYS passed explicitly from the pane's local folder (never read from `caller.cwd`).
+- On remote panels (mounted on server B), `composer`/`files`/`changes` and `hal.git` all run
+  together on B; local panes on A following a remote thread already refuse remote paths before
+  calling `hal.git`.
+- Multiple panes / remote mounts in different checkouts each carry their own `req_id`, so late
+  replies for unmounted or repinned views are silently discarded by `req_id` mismatch.
 
-### 4. Capability & consumer cleanup
-- **`hal.composer`:** Drops `"process"` capability completely; removes `git worktree list`
-  subprocess code (~80 lines) and reads `hal.git.worktrees/v1` (calling
-  `host::call_plugin("hal.git", "worktrees", &[dir, "force"])` on menu open).
-- **`hal.files`:** Drops `"process"` capability completely; removes `Job::Worktrees` /
-  `Job::Marks` subprocess code and reads `hal.git.worktrees/v1` + `hal.git.changes/v1`.
-- **`hal.changes`:** Replaces `SCAN` subprocess with `hal.git` channels (keeps `"process"`
-  only for single-file `DIFF`).
-- **Fallback when `hal.git` is unavailable/disabled:** Consumers render gracefully with empty
-  worktree list / "Git service unavailable" note (no crash or retry loop).
-- **Remote panels (`T-4e3o`):** `hal.git` runs on the same host (B) alongside `composer`,
-  `files`, and `changes`, so channels work automatically on remote panels with zero remote
-  protocol changes.
+## Questions for adversarial review (v2)
 
-## Staging Plan
-
-1. **Stage 1 (`hal.git` plugin):** Create `plugins/git/` (registered in `plugins/Cargo.toml`),
-   implement worker-based `.git` worktree reader, coalesced fast CLI scanner, chunked LRU
-   channel publisher, and unit + real-repo parity tests.
-2. **Stage 2 (Consumers — parallelizable after Stage 1):**
-   - **2a:** Migrate `hal.composer` and `hal.files` to `hal.git` channels; drop `"process"`
-     from both manifests.
-   - **2b:** Migrate `hal.changes` `SCAN` to `hal.git` channels (keeping single-file `DIFF`).
-
-## Open questions for adversarial review (if requested)
-1. **Path canonicalization & key matching:** Readers pass `dir` (which might be a subdir or
-   symlink) while `hal.git` publishes keyed by checkout `top` — how should readers match
-   their `dir` to the right published entry reliably without false matches across worktrees?
-2. **Edited-mode churn:** In `hal.changes` edited mode on the main branch, each thread has
-   its own `edited_paths` set. Should edited-mode scans key by `(thread_id)` (or stay
-   per-thread inside `hal.git` with a small per-thread slot)?
-3. **Channel size / chunking atomicity:** Could a reader observe chunk 0 before chunk 1
-   during an update? (Note: all `publish` effects from one plugin turn commit together in the
-   host before `ChannelChanged` is broadcast — verify this host guarantee!)
-4. **Startup race:** If a consumer calls `call_plugin("hal.git", ...)` before `hal.git` has
-   finished loading (or across hot reload of `hal.git`), how does the consumer recover without
-   polling? (`PluginsChanged` triggers a retry!)
+1. **Directed `call_plugin` reliability & reload/disable races:** Does `host::plugins()` exist
+   and expose whether `"hal.git"` is loaded/enabled/reloaded, or how should consumers detect
+   `"hal.git"` unavailability and reload recovery cleanly without polling or false retries on
+   unrelated `PluginsChanged`?
+2. **Cache invalidation without a watcher inside `hal.git`:** Does `hal.git` receive
+   `FilesChanged`/`GitChanged` for folders it didn't call `search_files` on? (CRITICAL CHECK:
+   look at `halicarnassus.wit:951-959` — `GitChanged` is only sent for folders the host indexes!
+   If `hal.git` doesn't reliably receive `GitChanged` for every queried repo, should `hal.git`
+   drop cross-request caching entirely and do **pure in-flight coalescing only**, or how should
+   invalidation work?)
+3. **Option A vs Option B:** Is zero-WIT Option A (`call_plugin` both ways + `git-api` crate)
+   strictly better than adding a host `call-plugin-async`, or is there a subtle failure mode in
+   `call_plugin` queuing/ordering/payload size limits (`src/plugins/host_api.rs` / `registry.rs`)
+   that breaks Option A?
+4. **Parsing `git worktree list --porcelain -z` edge cases:** Any subtle differences between
+   line-delimited `--porcelain` and NUL-delimited `--porcelain -z` (e.g. blank lines become
+   empty NUL fields `\0\0`, `prunable <reason>`, `locked <reason>`, `bare`, `detached`,
+   non-UTF-8 paths)?
+5. **Is `hal.changes` worth wiring in Stage 2 or keep `hal.changes` untouched for now?**
+   If `hal.changes` passes cached `main_branch` into `SCAN` (dropping `git worktree list` from
+   `SCAN`), does it risk stale `main_branch` or complicate `SCAN` more than the ~43 ms saved?

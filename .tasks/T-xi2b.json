@@ -1,7 +1,7 @@
 {
   "comments": [],
   "created": 1796246813,
-  "description": "Replace duplicate plugin git subprocesses (`hal.composer`, `hal.files`, `hal.changes`) with a headless built-in `hal.git` service plugin publishing worktree lists and checkout change scans over `sdk::channels` — zero WIT changes.\n\nSee `docs/design/plugin-git-queries.md` for full design:\n- Worker-based `.git` reader for zero-subprocess worktree lists (~1–2 ms, no Xcode CLT needed)\n- Coalesced fast CLI scanner shared between `hal.files` and `hal.changes`\n- Chunked, LRU-bounded channel publishing (`hal.git.worktrees/v1`, `hal.git.changes/v1`)\n- `hal.composer` and `hal.files` drop `\"process\"` capability completely; `hal.changes` keeps `\"process\"` only for single-file diffs.",
+  "description": "Introduce a headless built-in `hal.git` worktree discovery service + typed Rust client crate (`plugins/git-api`) using directed `call_plugin` request/reply authenticated via `caller.plugin` — zero WIT changes and no public channel leaks.\n\nSee `docs/design/plugin-git-queries.md` (v2, revised after Astra design challenge `0f728bc9`):\n- Shared coalesced `git worktree list --porcelain -z` across `hal.composer`, `hal.files`, and (optionally) `hal.changes`\n- Lets `hal.composer` drop `\"process\"` capability completely\n- Keeps `files` scoped marks and `changes` edited/working scans & diffs local (sped up directly by `plugin-git-cli-fast`).",
   "id": "T-xi2b",
   "labels": [
     "performance",
@@ -10,6 +10,6 @@
   "priority": 4,
   "size": "l",
   "status": "backlog",
-  "title": "Shared hal.git built-in plugin over channels for Composer, Files, and Changes",
-  "updated": 1796254917
+  "title": "Shared hal.git worktree service with typed git-api client crate",
+  "updated": 1796256451
 }
