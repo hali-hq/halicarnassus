@@ -2,7 +2,14 @@
   "blocked-by": [
     "T-cm5e"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796303914,
+      "by": "Paulius Imbrasas",
+      "text": "A paired computer's app-wide panels (Token usage, Schedules, Notification history, Task Manager) are listed under its sidebar section, below its projects, and open as remote panes with the computer chip. host.computer-panels accepts the computer itself (remote:<server>) for its app panels (WIT doc only); SDK ManifestBuilder::panel_scope marks app panels; the sidebar hears the catalog only while a computer is paired, keeps the last list greyed offline, is keyboard-reachable and moves focus into the opened pane. Sidebar and panels wording say Settings → Remote; COMPUTERS_SETTINGS deprecated. Branch remote-app-panels, reviewed by Opus (code) and Neon (visual).",
+      "thread": "Pairing Macs for session sharing"
+    }
+  ],
   "created": 1796246507,
   "description": "Part of T-4e3o, after stage 1. A computer's catalog offers its app-scoped panels (Token usage, Schedules, Notification history…), but A has nowhere to list them: the sidebar has no extension point under a remote computer's section (found by 1b, T-mxmq). Add one, so a paired computer's section lists its app panels beneath its projects, and opening one mounts it as a remote panel (with the computer chip). Keyboard reachable like the rest of the sidebar.",
   "id": "T-68vw",
@@ -11,7 +18,7 @@
   ],
   "priority": 3,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Remote panels: another computer's app panels under its sidebar section",
-  "updated": 1796246507
+  "updated": 1796303914
 }

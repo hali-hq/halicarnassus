@@ -181,6 +181,8 @@ impl Plugin for TaskManager {
         let mut m = manifest(ID, "Task Manager")
             .description("Memory and CPU of the app, its plugins, and every thread's agent session and process")
             .panel(PANEL, "Task Manager")
+            .panel_scope(PANEL, PanelScope::App)
+            .panel_icon(PANEL, "cpu")
             .command("open", "Task Manager", None)
             .capability("process");
         for (name, title, defaults) in KEYS {

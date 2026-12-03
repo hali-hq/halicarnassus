@@ -971,11 +971,11 @@ pub fn unavailable_state(server: &str, cx: &App) -> Option<(String, String)> {
     Some(match state {
         None | Some(ServerState::Unpaired) => (
             format!("{name} isn't paired with this Mac"),
-            "Pair it again in Settings → Computers to see its panels.".to_owned(),
+            "Pair it again in Settings → Remote to see its panels.".to_owned(),
         ),
         Some(ServerState::Offline) if unrecognised(server, cx) => (
             format!("{name} doesn't recognise this Mac"),
-            "It was unpaired there: pair it again in Settings → Computers.".to_owned(),
+            "It was unpaired there: pair it again in Settings → Remote.".to_owned(),
         ),
         Some(ServerState::Offline) => {
             (format!("{name} is offline"), "Its panels show here again once it's back.".to_owned())
@@ -1060,7 +1060,7 @@ fn older(server: &str, cx: &App) -> String {
 /// last sent: its views stay, greyed, rather than this Mac's taking their
 /// place.
 pub fn computer_panels(place: &str, point: &str, cx: &App) -> Result<Vec<t::ExtensionRef>, String> {
-    let Place { server, catalog, thread, project } = place_catalog(place, cx)?;
+    let Place { server, catalog, thread, project, app_only } = place_catalog(place, cx)?;
     // A thread's extensions (its drawer's sections and their summaries) are
     // mounted with `{"thread": "<id>"}` as the point's own are, in that
     // computer's id; its panes take none.
@@ -1069,10 +1069,12 @@ pub fn computer_panels(place: &str, point: &str, cx: &App) -> Result<Vec<t::Exte
         _ => String::new(),
     };
     let context = RemoteProps { project: project.clone(), thread, props };
-    let offers: Vec<&proto::PanelOffer> = if point.is_empty() {
-        catalog.picker_panels().collect()
-    } else {
+    let offers: Vec<&proto::PanelOffer> = if !point.is_empty() {
         catalog.extensions_at(point)
+    } else if app_only {
+        catalog.app_panels().filter(|o| o.extension_point.is_none()).collect()
+    } else {
+        catalog.picker_panels().collect()
     };
     let reference = |plugin: &str, panel: &str| {
         RemoteRef::new(server, &format!("{PANEL}{plugin}/{panel}"), context.clone()).qualified()
@@ -1098,7 +1100,10 @@ pub fn computer_panels(place: &str, point: &str, cx: &App) -> Result<Vec<t::Exte
 /// picker, for a pane about `place`, each opening as a remote reference
 /// with `place`'s context (as [`computer_panels`]' panes have it).
 pub fn computer_entries(place: &str, cx: &App) -> Result<Vec<t::CatalogItem>, String> {
-    let Place { server, catalog, thread, project } = place_catalog(place, cx)?;
+    let Place { server, catalog, thread, project, app_only } = place_catalog(place, cx)?;
+    if app_only {
+        return Err("A computer's own place has no pane picker entries.".to_owned());
+    }
     let context = RemoteProps { project: project.clone(), thread, props: String::new() };
     Ok(catalog
         .entries_for(project.as_deref())
@@ -1117,7 +1122,8 @@ pub fn computer_entries(place: &str, cx: &App) -> Result<Vec<t::CatalogItem>, St
         .collect())
 }
 
-/// A thread or project on another computer, as [`place_catalog`] finds it.
+/// A thread, project, or bare computer on another computer, as
+/// [`place_catalog`] finds it.
 struct Place<'a> {
     server: &'a str,
     /// Its computer's catalog.
@@ -1125,19 +1131,27 @@ struct Place<'a> {
     /// The thread and project there it's about, in that computer's own ids.
     thread: Option<String>,
     project: Option<String>,
+    /// True when `place` named the computer itself (`remote:<server>`), so
+    /// [`computer_panels`] with an empty `point` returns only app-wide panels.
+    app_only: bool,
 }
 
-/// For `place` (a qualified remote thread or project): its computer, that
-/// computer's catalog when it shares its panels (else why not), and the
-/// thread and project there it's about.
+/// For `place` (a qualified remote thread, project, or bare computer
+/// `remote:<server>`): its computer, that computer's catalog when it shares
+/// its panels (else why not), and the thread and project there it's about.
 fn place_catalog<'a>(place: &'a str, cx: &App) -> Result<Place<'a>, String> {
-    let remote =
-        ids::remote(place).ok_or("That's on this Mac: it has no other computer's panels.")?;
-    let server = remote.server;
+    let bare = ids::server_only(place);
+    let remote = bare.is_none().then(|| ids::remote(place)).flatten();
+    let server = bare
+        .or_else(|| remote.map(|r| r.server))
+        .ok_or("That's on this Mac: it has no other computer's panels.")?;
     if let Some(why) = refused(server, cx) {
         return Err(why);
     }
     let catalog = catalog(server, cx).ok_or_else(|| "That computer has no panels.".to_owned())?;
+    let Some(remote) = remote else {
+        return Ok(Place { server, catalog, thread: None, project: None, app_only: true });
+    };
     // A thread's id, or a project's (a path): the context its panels get,
     // in that computer's own ids.
     let draft =
@@ -1152,7 +1166,7 @@ fn place_catalog<'a>(place: &'a str, cx: &App) -> Result<Place<'a>, String> {
         let project = super::mirror(cx).and_then(|m| m.summary(remote)).map(|s| s.project.clone());
         (Some(remote.id.to_owned()), project)
     };
-    Ok(Place { server, catalog, thread, project })
+    Ok(Place { server, catalog, thread, project, app_only: false })
 }
 
 /// The computer catalog of `server`, when it shares its panels.

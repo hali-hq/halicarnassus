@@ -1632,6 +1632,8 @@ fn a_computer_is_offered_no_launcher_that_acts_when_drawn() {
     assert!(super::offered_entry("hal.git-history", "hal.git-history:/srv/repo"));
     assert!(!super::offered_entry("hal.terminal", "terminal:new"));
     assert!(super::offered_entry("hal.terminal", "terminal:t-3"), "a terminal: read-only");
+    assert!(!super::offered_entry("hal.usage", "hal.usage:new"), "offered as an app panel");
+    assert!(super::offered_entry("hal.usage", "hal.usage:t-1"), "open usage tab stays");
     assert!(!super::offered_entry("hal.browser", "about:new"));
     assert!(!super::offered_entry("hal.github-pr", "hal.github-pr:new"));
     assert!(!super::offered_entry("me.thing", "me.thing:new"));

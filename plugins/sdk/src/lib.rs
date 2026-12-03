@@ -428,11 +428,24 @@ impl ManifestBuilder {
         self
     }
     /// The built-in icon (a name as [`NodeKind::Icon`] takes) to list your
-    /// panel `panel` with, declared before this: the phone's drawer shows it
-    /// beside the title. Without it, the app picks its own.
+    /// panel `panel` with, declared before this: the phone's drawer and a
+    /// paired computer's sidebar show it beside the title. Without it, the
+    /// app picks its own.
     pub fn panel_icon(mut self, panel: &str, icon: &str) -> Self {
         if let Some(p) = self.0.panels.iter_mut().find(|p| p.name == panel) {
             p.icon = Some(icon.into());
+        }
+        self
+    }
+    /// Where other devices list your panel `panel` (declared with
+    /// [`Self::panel`] before this), without adding a phone layout.
+    /// [`PanelScope::App`] marks an app-wide panel (Token usage, Schedules,
+    /// Notification history): a paired computer lists it under this
+    /// computer's sidebar section and mounts it with no project or thread.
+    /// Ignored for windows and for panels not declared yet.
+    pub fn panel_scope(mut self, panel: &str, scope: PanelScope) -> Self {
+        if let Some(p) = self.0.panels.iter_mut().find(|p| p.name == panel && p.window.is_none()) {
+            p.phone_scope = scope;
         }
         self
     }
@@ -1003,6 +1016,22 @@ mod tests {
         let panel = |name: &str| m.panels.iter().find(|p| p.name == name).unwrap();
         assert!(panel("files").computers, "offered by default");
         assert!(!panel("local").computers);
+    }
+
+    #[test]
+    fn panel_scope_marks_app_panels_without_adding_phone_form_factor() {
+        let m = manifest("me.t", "T")
+            .panel("schedules", "Schedules")
+            .panel_scope("schedules", PanelScope::App)
+            .panel_icon("schedules", "refresh")
+            .window("win", "Win", WindowSize::Compact)
+            .panel_scope("win", PanelScope::App)
+            .build();
+        let panel = |name: &str| m.panels.iter().find(|p| p.name == name).unwrap();
+        assert_eq!(panel("schedules").phone_scope, PanelScope::App);
+        assert!(panel("schedules").form_factors.is_empty());
+        assert_eq!(panel("schedules").icon.as_deref(), Some("refresh"));
+        assert_eq!(panel("win").phone_scope, PanelScope::Project);
     }
 
     #[test]

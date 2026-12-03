@@ -25,6 +25,7 @@ pub const REMOTE_SETTINGS: &str = "hal.remote/settings";
 
 /// Compatibility alias of [`REMOTE_SETTINGS`] for callers written before
 /// Settings → Mobile and Settings → Computers merged into Settings → Remote.
+#[deprecated(note = "use REMOTE_SETTINGS")]
 pub const COMPUTERS_SETTINGS: &str = REMOTE_SETTINGS;
 
 /// Whether `id` (a thread id, a project id or a folder) is another

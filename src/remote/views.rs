@@ -2039,6 +2039,8 @@ pub(super) fn computer_catalog(cx: &App) -> proto::Catalog {
             };
             let scope = if extension_point.as_deref() == Some(DRAWER_POINT) {
                 proto::PanelScope::Thread
+            } else if extension_point.is_none() && p.scope == t::PanelScope::App {
+                proto::PanelScope::App
             } else {
                 proto::PanelScope::Project
             };
@@ -2064,7 +2066,7 @@ const NEW_TERMINAL: &str = "terminal:new";
 /// Plugins whose launcher (`<kind>:new`) a computer's view resolves in place
 /// (it shows what the view's context is about), rather than by asking this
 /// Mac's layout to swap it, which a remote view may not.
-const LAUNCHERS_IN_PLACE: [&str; 3] = ["hal.changes", "hal.git-history", "hal.usage"];
+const LAUNCHERS_IN_PLACE: [&str; 2] = ["hal.changes", "hal.git-history"];
 
 /// Whether `plugin`'s published `reference` is offered to a paired
 /// computer: anything but a launcher, unless its plugin resolves one in

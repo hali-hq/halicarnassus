@@ -474,3 +474,86 @@ fn a_thread_on_another_computer_is_a_reference_of_its_too() {
         Some("thread:a2f02242-8f03-4b1c-82ac-56458713411f".to_owned())
     );
 }
+
+#[gpui::test]
+fn bare_computer_place_lists_only_app_panels_and_keeps_last_list_offline(
+    cx: &mut gpui::TestAppContext,
+) {
+    let app = crate::plugins::registry::tests::bare_app();
+    let _ = cx;
+    app.update(|cx| {
+        let mut remotes = super::super::Remotes::default();
+        remotes.mirror.set_servers(vec![super::super::mirror::ServerInfo {
+            id: S.into(),
+            name: "Linux box".into(),
+            state: ServerState::Connected,
+            device_id: None,
+        }]);
+        cx.set_global(remotes);
+
+        let mut app_usage = offer("hal.usage", "pane");
+        app_usage.title = "Token usage".into();
+        app_usage.icon = Some("columns".into());
+        let mut app_schedules = offer("hal.schedules", "pane");
+        app_schedules.title = "Schedules".into();
+        app_schedules.icon = Some("refresh".into());
+        let mut proj_files = offer("hal.files", "files");
+        proj_files.title = "Files".into();
+        proj_files.scope = proto::PanelScope::Project;
+        let mut scoped_app = offer("site.tool", "board");
+        scoped_app.project = Some("/srv/site".into());
+        let mut ext_app = offer("hal.mini-agent", "days");
+        ext_app.extension_point = Some("hal.sidebar/sections".into());
+
+        apply(
+            S,
+            Drained {
+                access: Access::Granted,
+                catalog: Some(Arc::new(catalog(vec![
+                    app_schedules,
+                    app_usage,
+                    proj_files,
+                    scoped_app,
+                    ext_app,
+                ]))),
+                ..Drained::default()
+            },
+            cx,
+        );
+
+        let bare = format!("remote:{S}");
+        let listed = computer_panels(&bare, "", cx).expect("app panels");
+        let refs: Vec<(&str, &str, &str)> =
+            listed.iter().map(|p| (p.title.as_str(), p.panel.as_str(), p.icon.as_str())).collect();
+        assert_eq!(
+            refs,
+            [
+                ("Schedules", format!("remote:{S}:panel:hal.schedules/pane").as_str(), "refresh"),
+                ("Token usage", format!("remote:{S}:panel:hal.usage/pane").as_str(), "columns"),
+            ],
+            "only app-wide non-extension, non-project-scoped panels, with no #ctx"
+        );
+
+        // Bare computer place is rejected by computer_entries (no workspace context).
+        assert!(computer_entries(&bare, cx).is_err());
+
+        // Offline: keeps the last list (so the sidebar can keep it greyed).
+        cx.global_mut::<super::super::Remotes>().mirror.set_servers(vec![
+            super::super::mirror::ServerInfo {
+                id: S.into(),
+                name: "Linux box".into(),
+                state: ServerState::Offline,
+                device_id: None,
+            },
+        ]);
+        let while_offline = computer_panels(&bare, "", cx).expect("kept offline");
+        assert_eq!(while_offline.len(), 2);
+
+        // Older computer: returns an error (sidebar shows nothing).
+        apply(S, Drained { access: Access::Older, ..Drained::default() }, cx);
+        assert!(computer_panels(&bare, "", cx).is_err());
+
+        // Local place: still an error.
+        assert!(computer_panels("/Users/me/app", "", cx).is_err());
+    });
+}

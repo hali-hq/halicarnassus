@@ -111,6 +111,8 @@ impl Plugin for Schedules {
         let mut m = manifest(ID, "Schedules")
             .description("Run a prompt on a schedule, in a new background thread each time")
             .panel(PANE, "Schedules")
+            .panel_scope(PANE, PanelScope::App)
+            .panel_icon(PANE, "refresh")
             .command("open", "Schedules", None)
             .command_keywords("open", &["cron", "schedule", "timer", "recurring", "every", "loop"])
             .command("new", "Schedules: New schedule", None)

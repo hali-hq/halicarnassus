@@ -79,6 +79,8 @@ enum Entry {
     RemoteProject(String),
     /// A remote thread row (its qualified id).
     RemoteThread(String),
+    /// A paired computer's app-wide panel row (its qualified reference).
+    RemotePanel(String),
 }
 
 impl Entry {
@@ -87,7 +89,13 @@ impl Entry {
     }
 
     fn is_remote(&self) -> bool {
-        matches!(self, Entry::RemoteServer(_) | Entry::RemoteProject(_) | Entry::RemoteThread(_))
+        matches!(
+            self,
+            Entry::RemoteServer(_)
+                | Entry::RemoteProject(_)
+                | Entry::RemoteThread(_)
+                | Entry::RemotePanel(_)
+        )
     }
 
     fn node_id(&self) -> String {
@@ -97,6 +105,7 @@ impl Entry {
             Entry::More(p) => format!("more-{p}"),
             Entry::RemoteServer(s) => format!("remote-server-{s}"),
             Entry::RemoteProject(p) => format!("remote-project-{p}"),
+            Entry::RemotePanel(r) => format!("remote-panel-{r}"),
         }
     }
 }
@@ -128,6 +137,8 @@ struct Sidebar {
     project_menu: Option<ProjectMenu>,
     /// The remote project (qualified id) whose right-click menu is open.
     remote_project_menu: Option<String>,
+    /// The remote app panel (qualified reference) whose right-click menu is open.
+    remote_panel_menu: Option<String>,
     /// Choosing a project to move a thread to.
     moving: Option<Moving>,
     /// The thread whose title is being edited.
@@ -145,11 +156,15 @@ struct Sidebar {
     /// The threads listed with subthreads, and whether those are folded
     /// away, for the fold keys.
     thread_folds: Vec<(String, bool)>,
-    /// Paired server ids currently needing attention in Settings → Computers
+    /// Paired server ids currently needing attention in Settings → Remote
     /// (unpaired or not recognised), so Enter on their header opens Settings.
     remote_needs_settings: Vec<String>,
     /// What `KEYS` are bound to (read on first render, again once rebound).
     keys: Option<Vec<(&'static str, Vec<String>)>>,
+    /// Whether `Topic::Catalog` is currently in our declared interests (only
+    /// while at least one paired computer is listed, so local catalog changes
+    /// don't redraw the sidebar when no computer is paired).
+    subscribed_catalog: bool,
 }
 
 /// A project header's right-click menu.
@@ -243,16 +258,9 @@ impl Plugin for Sidebar {
         // projects, the active thread and the archive (`threads`); which
         // threads show in a pane or another tab, and whether the list has
         // focus (`views`); the sections other plugins add and their names
-        // (`plugins`); the key hints (`keybindings`). Not what's said in
-        // threads.
-        interests::subscribe(&[
-            Interest::all(Topic::Threads),
-            Interest::all(Topic::Views),
-            Interest::all(Topic::Plugins),
-            Interest::all(Topic::Keybindings),
-            Interest::all(Topic::Settings),
-            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
-        ]);
+        // (`plugins`); the key hints (`keybindings`). `catalog` is added only
+        // while at least one paired computer exists.
+        self.subscribe(!host::remote_servers().is_empty());
     }
 
     fn save_state(&self) -> Option<String> {
@@ -312,13 +320,21 @@ impl Plugin for Sidebar {
         // A section's plugin lists its own threads.
         threads.retain(|t| !owned_by_section(t, &sections));
         let active = host::active_thread();
+        let views = host::views();
+        let offscreen = host::offscreen();
+        let focused_view = host::focused_view();
+        // While a remote panel is the focused view, only its sidebar row is
+        // highlighted as active (never a thread row alongside it).
+        let focused_remote_panel = focused_remote_panel_ref(&views, focused_view);
+        let highlighted_thread =
+            if focused_remote_panel.is_some() { None } else { active.as_deref() };
         // Threads showing in a pane (the active one is highlighted more strongly).
-        let open: Vec<String> = host::views()
+        let open: Vec<String> = views
             .iter()
             .filter_map(|v| Some(Ref::parse(&v.reference)?.id_of(Ref::THREAD)?.to_owned()))
             .collect();
         // Showing in a tab that isn't on screen.
-        let elsewhere: Vec<String> = host::offscreen()
+        let elsewhere: Vec<String> = offscreen
             .iter()
             .filter_map(|r| Some(Ref::parse(r)?.id_of(Ref::THREAD)?.to_owned()))
             .collect();
@@ -332,7 +348,7 @@ impl Plugin for Sidebar {
 
         self.sync_keys();
         // The keyboard's row, drawn while the list has the keyboard.
-        let cursor = (host::focused_view() == Some(view.id)).then(|| self.cursor.clone()).flatten();
+        let cursor = (focused_view == Some(view.id)).then(|| self.cursor.clone()).flatten();
         let on = |entry: &Entry| cursor.as_ref() == Some(entry);
         let mut entries = Vec::new();
         let mut thread_folds = Vec::new();
@@ -449,7 +465,7 @@ impl Plugin for Sidebar {
                     if ix == pinned && pinned > 0 {
                         group = group.child(section_label(&project.path, false));
                     }
-                    let active = active.as_deref() == Some(&thread.id);
+                    let active = highlighted_thread == Some(thread.id.as_str());
                     let location = host::thread_location(&thread.id);
                     let entry = Entry::Thread(thread.id.clone());
                     let shown = Shown::of(&thread.id, &open, &elsewhere);
@@ -514,7 +530,20 @@ impl Plugin for Sidebar {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    if searching && matched_projects.is_empty() {
+                    let srv_collapse_key = remote::server_collapse_key(&server.id);
+                    let srv_collapsed =
+                        !searching && self.remote_collapsed.contains(&srv_collapse_key);
+                    // Read the computer's app-wide panels at most once per
+                    // render, only while its section is open and usable.
+                    let app_panels = if !srv_collapsed && !status.needs_settings {
+                        host::computer_panels(&remote::computer_place(&server.id), "")
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let matched_panels =
+                        remote::filter_app_panels(&server.name, &app_panels, &words);
+                    if searching && matched_projects.is_empty() && matched_panels.is_empty() {
                         continue;
                     }
                     if status.needs_settings {
@@ -523,9 +552,6 @@ impl Plugin for Sidebar {
                     let server_entry = Entry::RemoteServer(server.id.clone());
                     let server_on = on(&server_entry);
                     let server_node_id = server_entry.node_id();
-                    let srv_collapse_key = remote::server_collapse_key(&server.id);
-                    let srv_collapsed =
-                        !searching && self.remote_collapsed.contains(&srv_collapse_key);
                     entries.push((server_entry, group_ix));
                     let mut section = div().flex_col().gap(6.).child(remote::server_header(
                         server_node_id,
@@ -539,7 +565,7 @@ impl Plugin for Sidebar {
                         section = section.child(remote::settings_callout(&server.id, &status));
                     }
                     if !srv_collapsed {
-                        if !matched_projects.is_empty() {
+                        if !matched_projects.is_empty() || !matched_panels.is_empty() {
                             let mut body =
                                 div().flex_col().gap(8.).when(status.greyed, |d| d.opacity(0.55));
                             for (project, rows) in matched_projects {
@@ -633,7 +659,8 @@ impl Plugin for Sidebar {
                                         let Some(&rt) = by_id.get(thread.id.as_str()) else {
                                             continue;
                                         };
-                                        let is_active = active.as_deref() == Some(&thread.id);
+                                        let is_active =
+                                            highlighted_thread == Some(thread.id.as_str());
                                         let shown = Shown::of(&thread.id, &open, &elsewhere);
                                         let entry = Entry::RemoteThread(thread.id.clone());
                                         let row_id = entry.node_id();
@@ -670,6 +697,29 @@ impl Plugin for Sidebar {
                                 }
                                 body = body.child(group);
                             }
+                            if !matched_panels.is_empty() {
+                                let mut panels_group =
+                                    div().flex_col().gap(1.).child(remote::panels_heading());
+                                for panel in matched_panels {
+                                    let entry = Entry::RemotePanel(panel.panel.clone());
+                                    let row_id = entry.node_id();
+                                    let shown = Shown::of_ref(&panel.panel, &views, &offscreen);
+                                    let is_active =
+                                        focused_remote_panel == Some(panel.panel.as_str());
+                                    panels_group = panels_group.child(remote::panel_row(
+                                        row_id,
+                                        panel,
+                                        &server.name,
+                                        is_active,
+                                        shown,
+                                        on(&entry),
+                                        self.remote_panel_menu.as_deref()
+                                            == Some(panel.panel.as_str()),
+                                    ));
+                                    entries.push((entry, group_ix));
+                                }
+                                body = body.child(panels_group);
+                            }
                             section = section.child(body);
                         } else if !searching && !status.empty_note.is_empty() {
                             section = section.child(
@@ -700,6 +750,9 @@ impl Plugin for Sidebar {
         });
         self.remote_project_menu.take_if(|path| {
             !entries.iter().any(|(e, _)| matches!(e, Entry::RemoteProject(p) if p == path))
+        });
+        self.remote_panel_menu.take_if(|reference| {
+            !entries.iter().any(|(e, _)| matches!(e, Entry::RemotePanel(r) if r == reference))
         });
         self.moving.take_if(|moving| {
             !entries.iter().any(|(e, _)| matches!(e, Entry::Thread(t) if *t == moving.thread))
@@ -742,6 +795,10 @@ impl Plugin for Sidebar {
             HostEvent::KeybindingsChanged => self.keys = None,
             HostEvent::ChannelChanged(ch) if ch == hal_sdk::remote::SERVERS_CHANNEL => {
                 let servers = host::remote_servers();
+                let has_servers = !servers.is_empty();
+                if has_servers != self.subscribed_catalog {
+                    self.subscribe(has_servers);
+                }
                 if remote::prune_collapse_keys(&mut self.remote_collapsed, &servers) {
                     self.save_remote_collapsed();
                 }
@@ -850,6 +907,12 @@ impl Plugin for Sidebar {
                 leave();
                 return;
             }
+            UiEvent::Timer(t) if t.starts_with("focus-panel:") => {
+                if let Some(reference) = t.strip_prefix("focus-panel:") {
+                    focus_panel(reference);
+                }
+                return;
+            }
             UiEvent::Timer(t) if t == "focus-search" => {
                 host::focus_input(SEARCH);
                 return;
@@ -884,15 +947,21 @@ impl Plugin for Sidebar {
                 self.focus_first();
                 return;
             }
-            // Enter opens the first thread it matches.
+            // Enter opens the first thread it matches (else the first remote panel).
             UiEvent::InputSubmit(state) if state.id == FILTER => {
-                let first = self.entries.iter().find_map(|(e, _)| match e {
+                let first_thread = self.entries.iter().find_map(|(e, _)| match e {
                     Entry::Thread(id) | Entry::RemoteThread(id) => Some(id.clone()),
                     _ => None,
                 });
-                if let Some(id) = first {
+                if let Some(id) = first_thread {
                     host::open(&Ref::thread(&id).as_string(), Placement::Auto);
                     host::set_timer(30, "leave");
+                } else if let Some(reference) = self.entries.iter().find_map(|(e, _)| match e {
+                    Entry::RemotePanel(r) => Some(r.clone()),
+                    _ => None,
+                }) {
+                    host::open(&reference, Placement::Auto);
+                    host::set_timer(30, &format!("focus-panel:{reference}"));
                 }
                 return;
             }
@@ -981,8 +1050,34 @@ impl Plugin for Sidebar {
                 self.menu = None;
                 host::open_in_tab(&Ref::thread(arg).as_string());
             }
+            "open-remote-panel" => {
+                self.remote_panel_menu = None;
+                let here = host::click_modifiers().iter().any(|m| m == "alt");
+                host::open(arg, if here { Placement::Replace } else { Placement::Auto });
+                host::set_timer(30, &format!("focus-panel:{arg}"));
+            }
+            "open-remote-panel-here" => {
+                self.remote_panel_menu = None;
+                host::open(arg, Placement::Replace);
+                host::set_timer(30, &format!("focus-panel:{arg}"));
+            }
+            "open-remote-panel-choosing" => {
+                self.remote_panel_menu = None;
+                if host::click_modifiers().iter().any(|m| m == "shift") {
+                    host::open_in_tab(arg);
+                    host::set_timer(30, &format!("focus-panel:{arg}"));
+                } else {
+                    host::open_choosing(arg);
+                }
+            }
+            "open-remote-panel-in-tab" => {
+                self.remote_panel_menu = None;
+                host::open_in_tab(arg);
+                host::set_timer(30, &format!("focus-panel:{arg}"));
+            }
             "row-menu" => {
                 self.moving = None;
+                self.remote_panel_menu = None;
                 self.menu =
                     if self.menu.as_deref() == Some(arg) { None } else { Some(arg.to_owned()) };
             }
@@ -1033,6 +1128,8 @@ impl Plugin for Sidebar {
             "project-menu" => {
                 self.menu = None;
                 self.moving = None;
+                self.remote_project_menu = None;
+                self.remote_panel_menu = None;
                 let open = self.project_menu.take().is_some_and(|m| m.path == arg);
                 if !open {
                     self.project_menu = Some(ProjectMenu { path: arg.to_owned(), confirm: false });
@@ -1043,10 +1140,20 @@ impl Plugin for Sidebar {
                 self.menu = None;
                 self.moving = None;
                 self.project_menu = None;
+                self.remote_panel_menu = None;
                 let same = self.remote_project_menu.as_deref() == Some(arg);
                 self.remote_project_menu = (!same).then(|| arg.to_owned());
             }
             "close-remote-project-menu" => self.remote_project_menu = None,
+            "remote-panel-menu" => {
+                self.menu = None;
+                self.moving = None;
+                self.project_menu = None;
+                self.remote_project_menu = None;
+                let same = self.remote_panel_menu.as_deref() == Some(arg);
+                self.remote_panel_menu = (!same).then(|| arg.to_owned());
+            }
+            "close-remote-panel-menu" => self.remote_panel_menu = None,
             "project-settings" => {
                 self.project_menu = None;
                 open_project_settings(arg);
@@ -1215,7 +1322,7 @@ impl Plugin for Sidebar {
                 }
             }
             "settings" => open_settings(None),
-            "open-computers" => open_settings(Some(hal_sdk::remote::COMPUTERS_SETTINGS)),
+            "open-computers" => open_settings(Some(hal_sdk::remote::REMOTE_SETTINGS)),
             "focus" => {
                 self.focus();
             }
@@ -1225,6 +1332,26 @@ impl Plugin for Sidebar {
 }
 
 impl Sidebar {
+    /// Declare the topics the sidebar listens to. `Topic::Catalog` is only
+    /// included while at least one paired computer exists, so local catalog
+    /// churn (busy terminals, browser titles, recent visits) doesn't redraw
+    /// the thread list when no computer is paired.
+    fn subscribe(&mut self, with_catalog: bool) {
+        self.subscribed_catalog = with_catalog;
+        let mut list = vec![
+            Interest::all(Topic::Threads),
+            Interest::all(Topic::Views),
+            Interest::all(Topic::Plugins),
+            Interest::all(Topic::Keybindings),
+            Interest::all(Topic::Settings),
+            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+        ];
+        if with_catalog {
+            list.push(Interest::all(Topic::Catalog));
+        }
+        interests::subscribe(&list);
+    }
+
     /// What one of `KEYS` is bound to now.
     fn keys_of(&self, name: &str) -> &[String] {
         self.keys
@@ -1256,19 +1383,14 @@ impl Sidebar {
         host::set_input_text(FILTER, "");
     }
 
-    /// Give the list the keyboard, on its first thread (from the search field).
+    /// Give the list the keyboard, on its first thread or remote app panel
+    /// (from the search field).
     fn focus_first(&mut self) {
         let list = Ref::panel("hal.sidebar/threads").as_string();
         let Some(view) = host::views().into_iter().find(|v| v.reference == list) else {
             return;
         };
-        self.cursor = self
-            .entries
-            .iter()
-            .map(|(e, _)| e)
-            .find(|e| matches!(e, Entry::Thread(_) | Entry::RemoteThread(_)))
-            .or_else(|| self.entries.first().map(|(e, _)| e))
-            .cloned();
+        self.cursor = first_focus_entry(&self.entries).cloned();
         self.scroll_to_cursor();
         host::focus_view_itself(view.id);
     }
@@ -1303,6 +1425,8 @@ impl Sidebar {
             if self.menu.take().is_none()
                 && self.moving.take().is_none()
                 && self.project_menu.take().is_none()
+                && self.remote_project_menu.take().is_none()
+                && self.remote_panel_menu.take().is_none()
             {
                 leave();
             }
@@ -1385,10 +1509,14 @@ impl Sidebar {
                 Some(key) => action("toggle-remote-collapse", key),
                 None => return,
             },
+            ("open", Entry::RemotePanel(reference)) => action("open-remote-panel", reference),
             ("open", Entry::Project(path)) => action("toggle-project", path),
             ("open", Entry::More(path)) => action("show-more", path),
             ("open-choosing", Entry::Thread(id) | Entry::RemoteThread(id)) => {
                 action("open-choosing", id)
+            }
+            ("open-choosing", Entry::RemotePanel(reference)) => {
+                action("open-remote-panel-choosing", reference)
             }
             ("fold", Entry::Project(path)) if !folded(path) => action("toggle-project", path),
             ("fold", Entry::Thread(id) | Entry::RemoteThread(id))
@@ -1420,6 +1548,13 @@ impl Sidebar {
                 } else {
                     return;
                 }
+            }
+            ("fold", Entry::RemotePanel(_)) => {
+                let parent = rows[..at].iter().rev().find_map(|e| match e {
+                    Entry::RemoteServer(_) => Some((*e).clone()),
+                    _ => None,
+                });
+                return self.move_cursor(parent);
             }
             ("fold", _) => return self.move_cursor(project.map(Entry::Project)),
             ("unfold", Entry::Project(path)) if folded(path) => action("toggle-project", path),
@@ -1473,7 +1608,7 @@ impl Sidebar {
             Some(Entry::RemoteServer(id)) if self.remote_needs_settings.iter().any(|s| s == id) => {
                 vec![
                     format!("{}{} move", key("prev"), key("next")),
-                    format!("{} Settings → Computers", key("open")),
+                    format!("{} Settings → Remote", key("open")),
                 ]
             }
             Some(Entry::RemoteServer(_)) => vec![
@@ -1489,6 +1624,10 @@ impl Sidebar {
                 format!("{}{} move", key("prev"), key("next")),
                 format!("{} open", key("open")),
                 format!("{} new", key("new-in")),
+            ],
+            Some(Entry::RemotePanel(_)) => vec![
+                format!("{}{} move", key("prev"), key("next")),
+                format!("{} open", key("open")),
             ],
             _ => vec![
                 format!("{}{} move", key("prev"), key("next")),
@@ -1525,6 +1664,41 @@ fn leave() {
     if let Some(view) = host::views().into_iter().find(|v| v.reference == thread) {
         host::focus_view(view.id);
     }
+}
+
+/// Hand the keyboard to the pane showing `reference` (if shown on screen).
+fn focus_panel(reference: &str) {
+    if let Some(view) = host::views().into_iter().find(|v| v.reference == reference) {
+        host::focus_view(view.id);
+    }
+}
+
+/// The reference of the focused view if it is a context-free remote app panel
+/// (`remote:<server>:panel:<plugin>/<panel>`, with no `#ctx=`), so only that
+/// sidebar row is highlighted active. Context-carrying panels (e.g. a remote
+/// thread's Files or Changes pane) have no sidebar row and leave the active
+/// thread highlighted.
+fn focused_remote_panel_ref(views: &[ViewEntry], focused: Option<u64>) -> Option<&str> {
+    let fid = focused?;
+    views
+        .iter()
+        .find(|v| {
+            v.id == fid
+                && !v.reference.contains("#ctx=")
+                && hal_sdk::remote::computer_reference(&v.reference)
+                    .is_some_and(|(_, inner)| inner.starts_with("panel:"))
+        })
+        .map(|v| v.reference.as_str())
+}
+
+/// First entry that ↓ from the sidebar search field lands on: the first
+/// matching thread or remote app panel, falling back to the first entry.
+fn first_focus_entry(entries: &[(Entry, usize)]) -> Option<&Entry> {
+    entries
+        .iter()
+        .map(|(e, _)| e)
+        .find(|e| matches!(e, Entry::Thread(_) | Entry::RemoteThread(_) | Entry::RemotePanel(_)))
+        .or_else(|| entries.first().map(|(e, _)| e))
 }
 
 /// Where an interactive sidebar "New thread" command should start its thread.
@@ -1714,9 +1888,9 @@ fn command_local_project_of(
     }
 }
 
-/// Whether a pane shows a thread.
+/// Whether a pane shows a thread or remote panel.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Shown {
+pub(crate) enum Shown {
     /// A pane on screen.
     Here,
     /// Only a tab that isn't on screen: behind another, or in another
@@ -1731,6 +1905,16 @@ impl Shown {
         if has(open) {
             Shown::Here
         } else if has(elsewhere) {
+            Shown::Elsewhere
+        } else {
+            Shown::No
+        }
+    }
+
+    fn of_ref(reference: &str, views: &[ViewEntry], offscreen: &[String]) -> Self {
+        if views.iter().any(|v| v.reference == reference) {
+            Shown::Here
+        } else if offscreen.iter().any(|r| r == reference) {
             Shown::Elsewhere
         } else {
             Shown::No
@@ -3748,6 +3932,44 @@ mod tests {
                 local_project_of,
             ),
             Some("/repo-b".into())
+        );
+    }
+
+    #[test]
+    fn focused_remote_panel_suppresses_thread_active_highlight() {
+        let view = |id: u64, reference: &str| ViewEntry {
+            id,
+            plugin: "remote".into(),
+            surface: "pane".into(),
+            reference: reference.into(),
+            props: "{}".into(),
+            parent: Some(1),
+            slot: format!("pane-{id}"),
+        };
+        let panel_ref = "remote:0123456789abcdef:panel:hal.task-manager/main";
+        let ctx_panel_ref = "remote:0123456789abcdef:panel:hal.files/pane#ctx={\"project\":\"/srv/repo\",\"thread\":\"t1\"}";
+        let views = vec![
+            view(3, "thread:local-1"),
+            view(4, panel_ref),
+            view(5, "remote:0123456789abcdef:file:/srv/a.rs"),
+            view(6, ctx_panel_ref),
+        ];
+        assert_eq!(focused_remote_panel_ref(&views, Some(4)), Some(panel_ref));
+        assert_eq!(focused_remote_panel_ref(&views, Some(3)), None);
+        assert_eq!(focused_remote_panel_ref(&views, Some(5)), None);
+        assert_eq!(focused_remote_panel_ref(&views, Some(6)), None);
+        assert_eq!(focused_remote_panel_ref(&views, None), None);
+    }
+
+    #[test]
+    fn search_down_lands_on_first_matching_remote_panel() {
+        let entries = vec![
+            (Entry::RemoteServer("0123456789abcdef".into()), 0),
+            (Entry::RemotePanel("remote:0123456789abcdef:panel:hal.schedules/pane".into()), 0),
+        ];
+        assert_eq!(
+            first_focus_entry(&entries),
+            Some(&Entry::RemotePanel("remote:0123456789abcdef:panel:hal.schedules/pane".into()))
         );
     }
 }

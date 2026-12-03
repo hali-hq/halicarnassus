@@ -11329,8 +11329,9 @@ pub mod hal {
                 /// `phone-scope` says and may mount it. Only for panels; windows and
                 /// layouts are never offered.
                 pub form_factors: _rt::Vec<FormFactor>,
-                /// Where the mobile app lists the panel, read when `form-factors`
-                /// has `phone`: see `panel-scope`.
+                /// Where other devices list the panel: the mobile app when
+                /// `form-factors` has `phone`, and a paired computer's sidebar
+                /// when `app` (see `panel-scope`).
                 pub phone_scope: PanelScope,
                 /// A built-in icon's name (as `node-kind::icon` takes) to list the
                 /// panel with, e.g. in the phone's drawer. None: the app's own.
@@ -15411,7 +15412,7 @@ pub mod hal {
                         .finish()
                 }
             }
-            /// What Settings → Mobile does (`remote`).
+            /// What Settings → Remote does (`remote`).
             #[derive(Clone)]
             pub enum RemoteAction {
                 /// Turn remote access on or off. On sets `tailscale serve` up for it
@@ -15516,7 +15517,7 @@ pub mod hal {
                         .finish()
                 }
             }
-            /// ---- Computers this one is a client of (Settings → Computers) ---------------
+            /// ---- Computers this one is a client of (Settings → Remote) ------------------
             /// Where a computer stands (`remote-computer`).
             #[repr(u8)]
             #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -15672,11 +15673,11 @@ pub mod hal {
                         .finish()
                 }
             }
-            /// What Settings → Computers does (`remote-computers-act`).
+            /// What Settings → Remote does (`remote-computers-act`).
             #[derive(Clone)]
             pub enum RemoteComputerAction {
                 /// Pair with the computer a pairing link names (`HAL-PAIR-3 …`, as
-                /// `hal remote pair` or Settings → Mobile shows it on that
+                /// `hal remote pair` or Settings → Remote shows it on that
                 /// computer). Returns its id; its entry shows the digits to compare
                 /// once it answers. The link is never kept or logged.
                 Add(_rt::String),
@@ -15776,7 +15777,7 @@ pub mod hal {
                 Connecting,
                 /// Not connected: what it shared last stays readable.
                 Offline,
-                /// Needs pairing again (its key is missing): Settings → Computers.
+                /// Needs pairing again (its key is missing): Settings → Remote.
                 Unpaired,
             }
             impl ::core::fmt::Debug for RemoteServerState {
@@ -24537,15 +24538,17 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// What another computer's window offers for `place`, one of its
-            /// threads or projects (a qualified `remote:` id): the panels its
+            /// threads or projects (a qualified `remote:` id), or the computer
+            /// itself (`remote:<server>`, no project or thread): the panels its
             /// plugins add at extension point `point` (`hal.conversation/drawer`),
             /// in its order, or with `point` empty, the panels its pane picker
-            /// lists. That computer draws them. Each `panel` and `summary` is a
-            /// reference to mount as it is (`remote:<server>:panel:…`, carrying
-            /// that computer's own ids for `place`), never a local panel. An error
-            /// says why there are none (the computer is offline, or older): show
-            /// this Mac's own panels then, as before, saying so. A local `place` is
-            /// an error too. Reading it subscribes to `catalog`.
+            /// lists (for the computer itself, only its app-wide panels). That
+            /// computer draws them. Each `panel` and `summary` is a reference to
+            /// mount as it is (`remote:<server>:panel:…`, carrying that computer's
+            /// own ids for `place`, or none for the computer itself), never a local
+            /// panel. An error says why there are none (the computer is offline,
+            /// or older): show this Mac's own panels then, as before, saying so. A
+            /// local `place` is an error too. Reading it subscribes to `catalog`.
             #[allow(async_fn_in_trait)]
             pub fn computer_panels(
                 place: &str,
@@ -37718,7 +37721,7 @@ pub mod hal {
             /// Save the app window as a PNG at `path`, scaled to at most `max-width`
             /// pixels wide (0: full size). Needs "write-files". The file is written
             /// just after this call returns, once the window has drawn; `watch` it
-            /// to know when. Refused while Settings → Mobile may show a pairing
+            /// to know when. Refused while Settings → Remote may show a pairing
             /// code or the digits to compare (as `remote-status` hides them): an
             /// error here, or no file and a line in your log if one appears before
             /// it's taken.

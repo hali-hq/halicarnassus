@@ -3,6 +3,9 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-02](2026-12-02.md): Remote panels: another computer's panels drawn on this Mac,
+  its app panels in the sidebar, one Settings → Remote section; workspace-aware plugins; iOS
+  design pass and stall fix; worktree merge status icons; host git reads on `gix`.
 - [2026-12-01](2026-12-01.md): The iOS app, stages 1–5, and its parallel smoke test; desktop
   remote client stages 2b–5; mobile subthread folding and the finger-following Projects
   drawer; diagram design and expand; subthreads in the thread header; worker/reviewer roles.

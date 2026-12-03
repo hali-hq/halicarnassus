@@ -2,7 +2,7 @@
 //!
 //! Each paired server shows its name, connection state, its projects (empty
 //! ones included) and their threads. Offline keeps the last list greyed;
-//! unpaired or unrecognised servers point to Settings → Computers.
+//! unpaired or unrecognised servers point to Settings → Remote.
 //!
 //! Unseen marks come from the server; pins (`host::remote_pinned`) and
 //! collapse memory (opaque keys only, never remote paths) are this computer's
@@ -57,9 +57,9 @@ pub(crate) struct ServerStatus {
     pub label: &'static str,
     /// Grey out the cached projects/threads list beneath the header.
     pub greyed: bool,
-    /// Show the inline prompt pointing to Settings → Computers.
+    /// Show the inline prompt pointing to Settings → Remote.
     pub needs_settings: bool,
-    /// Explanation shown above the Settings → Computers link.
+    /// Explanation shown above the Settings → Remote link.
     pub settings_note: Option<&'static str>,
     /// Notice shown when no projects are listed yet (not while searching).
     pub empty_note: &'static str,
@@ -247,6 +247,124 @@ pub(crate) fn row_menu(
         .when(caps.archive, |d| d.child(item("Archive", "", action("archive", id))))
 }
 
+/// Bare computer place (`remote:<server>`), for querying its app-wide panels
+/// via `host::computer_panels`.
+pub(crate) fn computer_place(server_id: &str) -> String {
+    format!("{}{server_id}", hal_sdk::remote::PREFIX)
+}
+
+/// Filter a paired computer's app panels against sidebar search `words`
+/// (empty = all, preserving catalog order).
+pub(crate) fn filter_app_panels<'a>(
+    server_name: &str,
+    panels: &'a [ExtensionRef],
+    words: &[String],
+) -> Vec<&'a ExtensionRef> {
+    if words.is_empty() {
+        return panels.iter().collect();
+    }
+    let server_lc = server_name.to_lowercase();
+    panels
+        .iter()
+        .filter(|p| {
+            let title_lc = p.title.to_lowercase();
+            words.iter().all(|w| title_lc.contains(w.as_str()) || server_lc.contains(w.as_str()))
+        })
+        .collect()
+}
+
+/// Quiet sub-heading above a paired computer's app-wide panels.
+pub(crate) fn panels_heading() -> El {
+    div().px(8.).py(2.).text_xs().medium().text_color("text-faint").child("Panels")
+}
+
+/// Right-click menu for a paired computer's app panel row.
+pub(crate) fn panel_menu(reference: &str, offscreen: bool) -> El {
+    let item = |label: &str, hint: &str, act: String| ui::menu_item(label).hint(hint).on_click(act);
+    ui::menu_frame(OverlayAnchor::BelowLeft, "close-remote-panel-menu")
+        .id(format!("remote-panel-menu-{reference}"))
+        .mt(2.)
+        .w(220.)
+        .child(item("Open", "", action("open-remote-panel", reference)))
+        .when(offscreen, |d| {
+            d.child(item("Open here", "⌥-click", action("open-remote-panel-here", reference)))
+        })
+        .child(item(
+            "Open in a new pane",
+            "⌘-click",
+            action("open-remote-panel-choosing", reference),
+        ))
+        .child(item("Open in a new tab", "⌘⇧-click", action("open-remote-panel-in-tab", reference)))
+}
+
+/// A paired computer's app-wide panel row: matches thread rows' look, with
+/// open/offscreen indicators, icon, keyboard cursor and drag-to-pane support.
+pub(crate) fn panel_row(
+    node_id: String,
+    panel: &ExtensionRef,
+    server_name: &str,
+    active: bool,
+    shown: crate::Shown,
+    cursor: bool,
+    menu_open: bool,
+) -> El {
+    let shown_here = shown == crate::Shown::Here;
+    let shown_elsewhere = shown == crate::Shown::Elsewhere;
+    let icon_name = if panel.icon.is_empty() { "layout" } else { panel.icon.as_str() };
+    let tip = format!("{} · On {server_name}", panel.title);
+    div()
+        .id(node_id)
+        .relative()
+        .flex_row()
+        .items_center()
+        .gap(8.)
+        .pl(28.)
+        .pr(6.)
+        .py(5.)
+        .rounded(6.)
+        .text_sm()
+        .when(active, |d| d.bg("surface-raised").text_color("text"))
+        .when(!active && shown_here, |d| d.text_color("text"))
+        .when(!active && !shown_here, |d| d.text_color("text-muted"))
+        .when(shown_here, |d| {
+            d.child(
+                div().absolute().left(15.).top(0.).bottom(0.).flex_row().items_center().child(
+                    div()
+                        .size(5.)
+                        .rounded_full()
+                        .bg(if active { "accent" } else { "text-faint" })
+                        .tooltip("Open in a pane"),
+                ),
+            )
+        })
+        .when(shown_elsewhere, |d| {
+            d.child(
+                div().absolute().left(14.).top(0.).bottom(0.).flex_row().items_center().child(
+                    div()
+                        .size(7.)
+                        .rounded_full()
+                        .border_1()
+                        .border_color("text-faint")
+                        .tooltip("Open in another tab or workspace (⌥-click opens it here)"),
+                ),
+            )
+        })
+        .hover(|s| s.bg("surface-hover").text_color("text"))
+        .when(cursor, |d| d.bg("selection").text_color("text"))
+        .on_click(action("open-remote-panel", &panel.panel))
+        .on_cmd_click(action("open-remote-panel-choosing", &panel.panel))
+        .on_right_click(action("remote-panel-menu", &panel.panel))
+        .draggable_reference(panel.panel.clone())
+        .tooltip(tip)
+        .child(icon(icon_name).size(13.).flex_none().text_color(if active {
+            "accent"
+        } else {
+            "text-faint"
+        }))
+        .child(div().flex_1().min_w_0().truncate().child(panel.title.clone()))
+        .when(menu_open, |d| d.child(panel_menu(&panel.panel, shown_elsewhere)))
+}
+
 /// Right-click menu for a remote project header.
 pub(crate) fn project_menu(project_id: &str) -> El {
     ui::menu_frame(OverlayAnchor::BelowLeft, "close-remote-project-menu")
@@ -315,7 +433,7 @@ pub(crate) fn server_header(
 }
 
 /// Inline callout shown under an unrecognised or unpaired server, pointing to
-/// Settings → Computers.
+/// Settings → Remote.
 pub(crate) fn settings_callout(server_id: &str, status: &ServerStatus) -> El {
     let note = status.settings_note.unwrap_or("Check this computer in Settings.");
     let (border, bg) = if status.dot == "danger" {
@@ -346,7 +464,7 @@ pub(crate) fn settings_callout(server_id: &str, status: &ServerStatus) -> El {
                 .hover(|s| s.underline())
                 .cursor_pointer()
                 .on_click("open-computers")
-                .child("Open Settings → Computers"),
+                .child("Open Settings → Remote"),
         )
 }
 
@@ -508,5 +626,40 @@ mod tests {
                 .map(|t| t.summary.id.as_str())
                 .collect();
         assert_eq!(by_server, ["remote:s:t2"]);
+    }
+
+    #[test]
+    fn computer_place_and_app_panel_filtering() {
+        assert_eq!(computer_place("0123456789abcdef"), "remote:0123456789abcdef");
+        let panel = |plugin: &str, name: &str, title: &str| ExtensionRef {
+            plugin: plugin.into(),
+            plugin_name: title.into(),
+            panel: format!("remote:0123456789abcdef:panel:{plugin}/{name}"),
+            title: title.into(),
+            icon: "layout".into(),
+            summary: String::new(),
+            order: 0,
+        };
+        let panels = vec![
+            panel("hal.notifications", "history", "Notification history"),
+            panel("hal.schedules", "pane", "Schedules"),
+            panel("hal.usage", "pane", "Token usage"),
+        ];
+        fn titles(list: Vec<&ExtensionRef>) -> Vec<&str> {
+            list.into_iter().map(|p| p.title.as_str()).collect()
+        }
+        assert_eq!(
+            titles(filter_app_panels("Linux box", &panels, &[])),
+            ["Notification history", "Schedules", "Token usage"]
+        );
+        assert_eq!(
+            titles(filter_app_panels("Linux box", &panels, &["usage".into()])),
+            ["Token usage"]
+        );
+        assert_eq!(
+            titles(filter_app_panels("Linux box", &panels, &["linux".into(), "sched".into()])),
+            ["Schedules"]
+        );
+        assert!(filter_app_panels("Linux box", &panels, &["nope".into()]).is_empty());
     }
 }

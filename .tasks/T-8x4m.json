@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796267026,
+      "by": "Paulius Imbrasas",
+      "text": "T-68vw moved Token usage onto the app-panel path (`PanelScope::App` in `computer_catalog.panels`) and removed `hal.usage` from `LAUNCHERS_IN_PLACE`, leaving only `hal.changes` and `hal.git-history` in that host constant.",
+      "thread": "A computer's app panels in its sidebar section (T-68vw)"
+    }
+  ],
   "created": 1796260489,
   "description": "From T-cm5e's code review (/tmp/t-cm5e-review-4.md). The computer catalog keeps `<kind>:new` launchers out unless the plugin resolves them in place, but which plugins do is a host constant, `LAUNCHERS_IN_PLACE`, naming built-in plugin ids (Changes, Git history, Usage). That puts plugin knowledge in the host. A third-party plugin whose launcher resolves in place can't be offered to computers. Let a plugin declare it on its published catalog entry (an optional flag), and drop the host list.\n\nAlso from the same review: `Mounts::remount_as` (crates/remote-client) borrows the handle counter to reuse a view's handle; a private `mount_with(handle, …)` would be sturdier.",
   "id": "T-8x4m",
@@ -10,5 +17,5 @@
   "size": "s",
   "status": "todo",
   "title": "Remote panels: let plugins say a launcher resolves in place, instead of a host list",
-  "updated": 1796260489
+  "updated": 1796267026
 }

@@ -65,6 +65,14 @@ pub fn remote(id: &str) -> Option<Remote<'_>> {
     }
 }
 
+/// The server id of a bare computer place (`remote:<server>`, no project
+/// or thread), if well formed. Never accepted by [`target`], which expects
+/// a thread or folder.
+pub fn server_only(id: &str) -> Option<&str> {
+    let server = id.strip_prefix(PREFIX)?;
+    (!server.contains(':') && proto::mac_id_ok(server)).then_some(server)
+}
+
 /// Whether `id` (or a path) is another computer's, well formed or not.
 pub fn is_remote(id: &str) -> bool {
     id.starts_with(PREFIX)
@@ -141,6 +149,23 @@ mod tests {
         }
         let long = qualify(SERVER, &"x".repeat(MAX_INNER + 1));
         assert!(target(&long).is_err());
+    }
+
+    #[test]
+    fn server_only_accepts_a_bare_computer_place_only() {
+        assert_eq!(server_only("remote:0123456789abcdef"), Some(SERVER));
+        for not_bare in [
+            "remote:",
+            "remote:0123",
+            "remote:not-hex-at-all!!",
+            "remote:0123456789abcdef:",
+            "remote:0123456789abcdef:t1",
+            "remote:0123456789abcdef:/srv/app",
+            "0123456789abcdef",
+            "/Users/me/project",
+        ] {
+            assert_eq!(server_only(not_bare), None, "{not_bare}");
+        }
     }
 
     #[test]

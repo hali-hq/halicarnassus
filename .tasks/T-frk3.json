@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796303916,
+      "by": "Paulius Imbrasas",
+      "text": "Settings → Mobile and Settings → Computers are now one Settings → Remote on the desktop (T-ughg, 91fedc02). The iOS app still says Settings → Mobile: mobile/ios/Hal/SettingsStrings.swift:86, 90, 94 and Strings.swift:23, 37, 100 (and check Android). Update those with this issue's wording pass.",
+      "thread": "Pairing Macs for session sharing"
+    }
+  ],
   "created": 1796079732,
   "description": "A headless Linux server (T-m53m) sends phones messages that say \"the Mac\" (`src/remote/mod.rs`, `src/remote/server.rs`: \"isn't a folder on the Mac\", \"The Mac didn't allow pairing\"…), `hal remote` prints \"This Mac has no address…\" and \"This Mac is a tagged Tailscale device\", and the Android app's own strings call the server \"Mac\" throughout. Say \"computer\" (or its name) when the host isn't macOS; the phone could learn the host's OS from the Welcome.",
   "id": "T-frk3",
@@ -11,5 +18,5 @@
   "size": "m",
   "status": "todo",
   "title": "Say \"computer\", not \"Mac\", when the server isn't a Mac",
-  "updated": 1796079732
+  "updated": 1796303916
 }

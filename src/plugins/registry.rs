@@ -345,6 +345,10 @@ pub struct ComputerPanel {
     pub title: String,
     /// A scoped project plugin's repo: shown in that project only.
     pub project: Option<String>,
+    /// Whether the panel is app-wide, a project's or a thread's
+    /// (`surface-info.phone-scope`, coerced from `App` to `Project` for a
+    /// scoped project plugin, as for the phone).
+    pub scope: t::PanelScope,
     pub icon: Option<String>,
     /// For an extension: its point, its summary panel (unqualified, empty
     /// for none) and its order.
@@ -385,13 +389,28 @@ fn computer_panels_of<'a>(entries: impl Iterator<Item = &'a PluginEntry>) -> Vec
         // own: a summary is only drawn beside its extension.
         let placed =
             |name: &str| entry.extensions.iter().any(|x| x.panel == name || x.summary == name);
-        let pane = |p: &&t::SurfaceInfo| !hidden(&p.name) && !placed(&p.name);
+        let pane = |p: &&t::SurfaceInfo| {
+            !placed(&p.name)
+                && (!hidden(&p.name)
+                    // An app-wide panel that is also a viewer (Token usage,
+                    // which opens on its overview with no reference) is
+                    // offered as an app panel too, unless it's a Settings
+                    // section or fence.
+                    || (p.phone_scope == t::PanelScope::App
+                        && project.is_none()
+                        && !settings_or_fence(m, &p.name)))
+        };
         for p in m.panels.iter().filter(offered).filter(pane) {
+            let scope = match p.phone_scope {
+                t::PanelScope::App if project.is_some() => t::PanelScope::Project,
+                scope => scope,
+            };
             picker.push(ComputerPanel {
                 plugin: m.id.clone(),
                 panel: p.name.clone(),
                 title: p.title.clone(),
                 project: project.clone(),
+                scope,
                 icon: p.icon.clone(),
                 extension: None,
             });
@@ -413,6 +432,7 @@ fn computer_panels_of<'a>(entries: impl Iterator<Item = &'a PluginEntry>) -> Vec
                 panel: p.name.clone(),
                 title: x.title.clone(),
                 project: project.clone(),
+                scope: t::PanelScope::Project,
                 icon: (!x.icon.is_empty()).then(|| x.icon.clone()).or_else(|| p.icon.clone()),
                 extension: Some((x.point.clone(), summary, x.order)),
             });
@@ -430,14 +450,18 @@ fn computer_offered(p: &t::SurfaceInfo) -> bool {
     p.window.is_none() && on_mac(false, p) && p.computers
 }
 
+/// Whether `m`'s panel `name` is a Settings section (lives in Settings) or a
+/// code block's panel (draws the block it's given): never a standalone pane.
+fn settings_or_fence(m: &t::Manifest, name: &str) -> bool {
+    m.settings.iter().any(|s| s.panel == name) || m.fences.iter().any(|f| f.panel == name)
+}
+
 /// Whether `m`'s panel `name` is something other than a pane, wherever it's
-/// mounted: a viewer (it needs a reference), a Settings section (it lives in
-/// Settings) or a code block's panel (it draws the block it's given).
-/// `screen::catalog` leaves the first two out of the Mac's pickers too.
+/// mounted: a viewer (it needs a reference), a Settings section or a code
+/// block's panel. `screen::catalog` leaves the first two out of the Mac's
+/// pickers too.
 fn pane_hidden(m: &t::Manifest, name: &str) -> bool {
-    m.viewers.iter().any(|v| v.panel == name)
-        || m.settings.iter().any(|s| s.panel == name)
-        || m.fences.iter().any(|f| f.panel == name)
+    m.viewers.iter().any(|v| v.panel == name) || settings_or_fence(m, name)
 }
 
 /// [`PluginRegistry::key_offers`] for `plugin`, whose manifest declares
@@ -4012,6 +4036,53 @@ pub(crate) mod tests {
             ]
         );
         assert!(offered.iter().all(|p| p.project.is_none()), "a built-in serves every project");
+    }
+
+    #[test]
+    fn computer_panels_carry_app_scope_including_app_viewers_and_coerce_project_plugins() {
+        let panel = |name: &str, scope: t::PanelScope| t::SurfaceInfo {
+            name: name.into(),
+            title: name.into(),
+            description: String::new(),
+            window: None,
+            form_factors: Vec::new(),
+            phone_scope: scope,
+            icon: None,
+            desktop: true,
+            computers: true,
+        };
+        let mut usage = entry("usage", Origin::Builtin, "hal.usage");
+        let um = usage.manifest.as_mut().expect("a manifest");
+        um.panels = vec![panel("pane", t::PanelScope::App)];
+        um.viewers = vec![t::ViewerInfo { kind: "hal.usage".into(), panel: "pane".into() }];
+
+        let mut schedules = entry("schedules", Origin::Builtin, "hal.schedules");
+        schedules.manifest.as_mut().expect("a manifest").panels =
+            vec![panel("pane", t::PanelScope::App)];
+
+        let mut files = entry("files", Origin::Builtin, "hal.files");
+        files.manifest.as_mut().expect("a manifest").panels =
+            vec![panel("files", t::PanelScope::Project)];
+
+        let mut scoped = project_entry(false);
+        let sm = scoped.manifest.as_mut().expect("a manifest");
+        sm.id = "site.tool".into();
+        sm.panels = vec![panel("board", t::PanelScope::App)];
+
+        let offered = computer_panels_of([&usage, &schedules, &files, &scoped].into_iter());
+        let got: Vec<(&str, &str, t::PanelScope, bool)> = offered
+            .iter()
+            .map(|p| (p.plugin.as_str(), p.panel.as_str(), p.scope, p.project.is_some()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("site.tool", "board", t::PanelScope::Project, true),
+                ("hal.files", "files", t::PanelScope::Project, false),
+                ("hal.schedules", "pane", t::PanelScope::App, false),
+                ("hal.usage", "pane", t::PanelScope::App, false),
+            ]
+        );
     }
 
     #[test]

@@ -403,6 +403,8 @@ impl Plugin for Notifications {
             )
             .panel(TOASTS, "Notifications")
             .panel(history::PANEL, "Notification history")
+            .panel_scope(history::PANEL, PanelScope::App)
+            .panel_icon(history::PANEL, "bell")
             .command("history", "Notification history", Some("cmd-shift-h"))
             .command("open-newest", "Open the newest notification", Some("cmd-shift-j"))
             .command("dismiss-all", "Dismiss all notifications", Some("cmd-shift-x"));
