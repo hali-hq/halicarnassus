@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796400635,
+  "description": "The terminal view always sends ⌥ as Meta (`keys::to_esc(…, true)` in src/ui/terminal.rs). On layouts that type characters like `#`, `@` or `|` with ⌥, those can't be typed in a terminal. Add a Settings → Terminal toggle (off by default, as in Terminal.app), keeping ⌥← ⌥→ and ⌥⌫ mapped either way.",
+  "id": "T-3syb",
+  "labels": [
+    "terminal"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "todo",
+  "title": "Terminal: an \"Option as Meta\" setting",
+  "updated": 1796400635
+}

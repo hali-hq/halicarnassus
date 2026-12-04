@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796400637,
+  "description": "Draw the prompt line with the app's own text editor, as Warp does: click to place the cursor, mouse selection, multi-line editing, completions in a popup. Needs shell integration (OSC 133 prompt marks, hooks for zsh, bash and fish) so the app knows where the prompt and the command start. A smaller first step: click on the prompt line moves the cursor by sending arrow keys, as iTerm does. Design it first.",
+  "id": "T-1pi1",
+  "labels": [
+    "terminal"
+  ],
+  "priority": 0,
+  "size": "xl",
+  "status": "backlog",
+  "title": "Terminal: Warp-style input editing",
+  "updated": 1796400637
+}
