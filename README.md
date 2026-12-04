@@ -13,6 +13,7 @@
   <a href="https://github.com/hali-hq/halicarnassus/releases">Download</a> ·
   <a href="#features">Features</a> ·
   <a href="#simple-or-complex">Layouts &amp; Workspaces</a> ·
+  <a href="#remote">Remote access</a> ·
   <a href="#install">Install</a> ·
   <a href="#shortcuts">Shortcuts</a> ·
   <a href="CONTRIBUTOR.md">Contributing</a>
@@ -28,6 +29,7 @@
 - **Simple when you want it, powerhouse when you need it** — Stay in a single distraction-free pane with Focus mode (`⇧⌘F`), or split horizontally and vertically into nested tiling layouts, tabs, and **project-tagged workspaces** (`⌘1`–`⌘9`) that each remember their own panes, sidebar visibility, and default project.
 - **Built-in developer tools** — Work beside your agents with a fast file viewer, file tree, git diffs and commit history, GitHub pull requests, integrated terminals, a native WebKit browser, full-size media previews, and native Mermaid & Vega-Lite charts.
 - **Everything you see is a live plugin** — Every panel, layout, theme, and provider is a sandboxed WebAssembly plugin. Open **Settings → Plugins** — or just ask an agent in any thread to tweak a panel or build a new one — and watch the window hot-swap while you keep working.
+- **Your agents, from anywhere** — Run Halicarnassus on a Linux server or leave it open on a Mac. Work with its threads and panels from another computer or your phone over an end-to-end encrypted connection. See [Remote access](#remote).
 - **Native speed, tailored to you** — GPU-accelerated rendering, `⌘K` command palette, rebindable shortcuts, **Dark**, **Light**, **OLED Black**, and **Glass** themes with custom fonts and blur, desktop notifications, and scheduled background runs.
 
 <h2 id="simple-or-complex">Simple or complex — your call</h2>
@@ -66,6 +68,46 @@ Start with one quiet thread, or arrange arbitrary horizontal and vertical splits
     </td>
   </tr>
 </table>
+
+<h2 id="remote">Remote access</h2>
+
+Keep your agents running on a server and drive them from wherever you are. On Linux, Halicarnassus runs without a window (`halicarnassus --headless`) with the same threads, agents, plugins, and `hal` CLI as the Mac app. A Mac with the app open can share its sessions the same way.
+
+<p align="center">
+  <img src="assets/screenshots/remote-dark.png" alt="A paired Linux server named build-box in the sidebar, one of its threads in the middle pane, and its Changes and Git history panes on the right, each marked with the server's initials" />
+  <br />
+  <sub><strong>A paired server in your window</strong> — its threads, projects and panels beside your own, each marked with its initials</sub>
+</p>
+
+Once paired, a remote machine works alongside your local sessions:
+
+- **Threads and projects** — Paired machines appear in their own sidebar section. Start, read, steer, and reply to threads as if they were local.
+- **Offline queue** — Messages sent while disconnected wait and go through as soon as you reconnect.
+- **Remote panels** — Open panels like Files, Changes, Git history, Tasks, Agents, and Schedules in your own panes, using your Mac's theme and key bindings.
+- **Marked by machine** — Every remote pane is marked with the server's initials, so you always know which computer it belongs to.
+- **Phone apps** — Android and iOS apps show the same threads and many of the same panels.
+
+### Start a headless server
+
+```sh
+# On your Linux server, after unpacking a release:
+halicarnassus --headless                 # run without a window (or use systemd)
+hal project add ~/code/my-app            # add a project to share
+hal remote on                            # allow paired devices to connect
+hal remote pair                          # print a QR code and pairing link
+```
+
+Scan the QR code in the phone app, or paste the link into **Settings → Remote → Add a computer** on another computer. Confirm that both screens show the same six digits to finish pairing.
+
+To share from a Mac instead, use **Settings → Remote**. See [`docs/linux-server.md`](docs/linux-server.md) for the full Linux setup (install, systemd, Tailscale, and projects).
+
+### Secure by design
+
+- **Verified pairing** — Pair a device once with a one-time QR code or link, then match a six-digit code on both screens to block interception. Pairing a computer also warns you up front that it can use the server's threads and panels as if you were sitting at it.
+- **Per-device tokens** — Each paired device gets its own secret token in secure storage (such as macOS Keychain). Unpair any device anytime with `hal remote forget` or in **Settings → Remote**.
+- **End-to-end encrypted** — Every connection uses fresh session keys mixed with the device's token, keeping traffic private across any network with forward secrecy (Noise `NNpsk0`: X25519, ChaCha20-Poly1305, SHA-256).
+- **Private networks only** — Devices connect over your private [Tailscale](https://tailscale.com) network, or over your local network if you turn that on (off by default). No port needs to be open to the internet.
+- **You decide, not your agents** — Remote access is turned on and paired from a terminal on the server (or **Settings** on a Mac), never by an agent's `hal` call.
 
 ## Install
 
