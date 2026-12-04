@@ -249,7 +249,7 @@ impl Remote {
             "e" => {
                 let paired = computers::paired_computers();
                 if let Some(c) = computer_target(&paired, self.picked.as_ref()) {
-                    self.computers.start_rename(c.id.clone(), c.name.clone());
+                    self.computers.start_rename(c);
                 }
             }
             "r" => {
@@ -478,6 +478,7 @@ mod tests {
         RemoteComputer {
             id: id.into(),
             name: format!("server-{id}"),
+            initials: None,
             state,
             pairing: false,
             digits: None,

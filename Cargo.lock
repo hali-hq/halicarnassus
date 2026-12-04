@@ -3971,6 +3971,7 @@ dependencies = [
  "turso",
  "turso_parser",
  "two-face",
+ "unicode-properties",
  "unicode-segmentation",
  "unicode-width 0.2.3",
  "ureq",

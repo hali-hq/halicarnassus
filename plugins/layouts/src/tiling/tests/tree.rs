@@ -57,6 +57,8 @@ fn narrow_panes_are_cramped() {
         threads: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::new(),
+        computer_titles: OnceCell::new(),
+        incoming_reference: None,
         open: Vec::new(),
         panes: 2,
         focused: 3,

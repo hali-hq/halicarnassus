@@ -1008,6 +1008,33 @@ impl PluginRegistry {
         computer_panels_of(self.active_entries(config).filter(|e| e.running()))
     }
 
+    /// Which panel a computer's concrete reference opens. Use the same
+    /// viewer precedence and sharing checks as a desktop mount.
+    pub fn computer_viewers(&self, config: &UiConfig) -> Vec<hal_remote_proto::ViewerOffer> {
+        let kinds: std::collections::BTreeSet<&str> = self
+            .active_entries(config)
+            .filter_map(|e| e.manifest.as_ref())
+            .flat_map(|m| m.viewers.iter().map(|v| v.kind.as_str()))
+            .collect();
+        kinds
+            .into_iter()
+            .filter_map(|kind| {
+                let panel = self.viewer_for(kind, config)?;
+                let (plugin, _) = split_qualified(&panel)?;
+                let entry = self.active(plugin, config).filter(|e| e.running())?;
+                let project = entry.scoped().then(|| entry.project_root()).flatten();
+                self.computer_slot_panel(config, &panel, project).ok()?;
+                let title = self.panel_for_project(config, &panel, project)?.title.clone();
+                Some(hal_remote_proto::ViewerOffer {
+                    kind: kind.to_owned(),
+                    panel,
+                    title,
+                    project: project.map(|p| p.display().to_string()),
+                })
+            })
+            .collect()
+    }
+
     /// Whether `panel` ("<plugin-id>/<panel>") may show for a paired
     /// computer in a slot of one of its views, for `project`: a running
     /// plugin's panel the Mac's window offers, not a window, and not opted

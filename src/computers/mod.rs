@@ -67,6 +67,9 @@ pub struct Saved {
     /// The user named it: its own name doesn't replace theirs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub renamed: bool,
+    /// The user's initials for this computer on this Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initials: Option<String>,
     /// `<name>.<tailnet>.ts.net:<port>`, if it has a Tailscale path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailnet: Option<String>,
@@ -174,7 +177,8 @@ fn handle(msg: Msg, cx: &mut App) {
         Msg::Lan { server, addr } => model.lan(&server, addr.as_deref()),
     }
     settle(cx);
-    if let Some((server, mut changes, panels)) = shared {
+    if let Some((server, mut changes, mut panels)) = shared {
+        panels.plugin_names = changes.plugins.take();
         let extra = actions::Extra {
             held: changes.held.take(),
             notifications: std::mem::take(&mut changes.notifications),
@@ -279,6 +283,7 @@ fn sync_servers(cx: &mut App) {
             device_id: model.device_id(&c.id).map(str::to_owned),
             id: c.id,
             name: c.name,
+            initials: c.initials,
         })
         .collect();
     let before: Vec<String> =

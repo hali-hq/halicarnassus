@@ -595,7 +595,7 @@ pub async fn computers(args: &[String], cx: &mut AsyncApp) -> Reply {
         (Some("forget"), Some(id)) => Action::Forget(id.to_owned()),
         (Some("retry"), Some(id)) => Action::Retry(id.to_owned()),
         (Some("rename"), Some(id)) if args.len() > 2 => {
-            Action::Rename { server: id.to_owned(), name: args[2..].join(" ") }
+            Action::Rename { server: id.to_owned(), name: args[2..].join(" "), initials: None }
         }
         _ => {
             return fail(

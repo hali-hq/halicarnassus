@@ -261,6 +261,8 @@ fn tab_strip_tooltips_show_cmd_digits_up_to_ten() {
         threads: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::new(),
+        computer_titles: OnceCell::new(),
+        incoming_reference: None,
         open: Vec::new(),
         panes: 2,
         focused: 3,
@@ -306,6 +308,8 @@ fn empty_ctx(widths: Vec<(u32, f32)>) -> Ctx {
         threads: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::new(),
+        computer_titles: OnceCell::new(),
+        incoming_reference: None,
         open: Vec::new(),
         panes: 2,
         focused: 3,
@@ -401,19 +405,21 @@ fn tab_list_rows_omits_computer_from_filter_when_all_tabs_share_one_computer() {
     let title = |s: &str| s.rsplit('/').next().unwrap_or(s).to_owned();
     let computer =
         |s: &str| hal_sdk::remote::pane_server(s).map(|_| "Ada's MacBook Pro".to_owned());
-    // All tabs on one computer: computer name is not shown or matched.
+    // All tabs on one computer: their marks and name matching are omitted.
     let rows = tab_list_rows_with(&remote_only, "ada", title, computer);
     assert!(rows.is_empty());
     let all = tab_list_rows_with(&remote_only, "", title, computer);
     assert_eq!(all.len(), 2);
     assert!(all.iter().all(|r| r.detail.is_none()));
+    assert!(all.iter().all(|r| !r.computer));
 
-    // Mixed local + remote tabs: computer name is shown and matched.
+    // Mixed local + remote tabs: the mark is present and the name matches.
     let mixed = tabbed(&["panel:hal.files/files", "remote:srv1:panel:hal.tasks/tasks"], 0);
     let rows = tab_list_rows_with(&mixed, "ada", title, computer);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].ix, 1);
-    assert_eq!(rows[0].detail.as_deref(), Some("Ada's MacBook Pro"));
+    assert_eq!(rows[0].detail, None);
+    assert!(rows[0].computer);
 }
 
 #[test]

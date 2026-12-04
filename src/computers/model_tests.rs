@@ -84,6 +84,7 @@ fn saved(id: &str) -> Saved {
         id: id.into(),
         name: "Server".into(),
         renamed: false,
+        initials: None,
         tailnet: Some("server.tail.ts.net:47443".into()),
         lan: None,
         paired_at: 1,
@@ -347,7 +348,7 @@ fn pairing_again_replaces_the_key_and_keeps_the_users_name() {
     let mut w = World::new(vec![saved(ID)]);
     w.secrets.keys.lock().unwrap().insert(ID.into(), key("old"));
     w.settle();
-    w.act(Action::Rename { server: ID.into(), name: "  My\tbox ".into() }).unwrap();
+    w.act(Action::Rename { server: ID.into(), name: "  My\tbox ".into(), initials: None }).unwrap();
     w.settle();
     assert_eq!(w.model.list()[0].name, "My box");
     w.pair("new");
@@ -406,11 +407,69 @@ fn a_bad_id_in_settings_is_skipped() {
 #[test]
 fn renaming_needs_a_name_and_a_computer() {
     let mut w = World::new(vec![saved(ID)]);
-    assert!(w.act(Action::Rename { server: ID.into(), name: " \n ".into() }).is_err());
-    assert!(w.act(Action::Rename { server: "ffffffffffffffff".into(), name: "x".into() }).is_err());
+    assert!(
+        w.act(Action::Rename { server: ID.into(), name: " \n ".into(), initials: None }).is_err()
+    );
+    assert!(
+        w.act(Action::Rename {
+            server: "ffffffffffffffff".into(),
+            name: "x".into(),
+            initials: None
+        })
+        .is_err()
+    );
     let long = "x".repeat(200);
-    w.act(Action::Rename { server: ID.into(), name: long }).unwrap();
+    w.act(Action::Rename { server: ID.into(), name: long, initials: None }).unwrap();
     assert_eq!(w.model.list()[0].name.chars().count(), 64);
+}
+
+#[test]
+fn initials_can_be_changed_or_cleared_without_renaming_the_computer() {
+    let old: Saved =
+        serde_json::from_value(serde_json::json!({"id": ID, "name": "Build Mac"})).unwrap();
+    assert_eq!(old.initials, None);
+    let mut w = World::new(vec![old]);
+    let edit = |initials: &str| Action::Rename {
+        server: ID.into(),
+        name: "Build Mac".into(),
+        initials: Some(initials.into()),
+    };
+    assert!(w.act(edit("ABC")).is_err());
+    assert!(w.act(edit("A B")).is_err());
+    assert!(w.act(edit("🚀")).is_err());
+    assert!(w.act(edit("\u{200B}")).is_err());
+    assert!(w.act(edit("a\u{200D}")).is_err());
+    assert!(w.act(edit("1\u{FE0F}\u{20E3}")).is_err());
+    w.act(edit("e\u{301}a")).unwrap();
+    assert_eq!(w.model.list()[0].initials.as_deref(), Some("e\u{301}a"));
+    w.act(edit("  Ω7  ")).unwrap();
+    w.settle();
+    let saved = w.shelf.saved.lock().unwrap()[0].clone();
+    assert_eq!(saved.initials.as_deref(), Some("Ω7"));
+    assert!(!saved.renamed);
+    w.act(Action::Rename { server: ID.into(), name: "Build box".into(), initials: None }).unwrap();
+    assert_eq!(w.model.list()[0].initials.as_deref(), Some("Ω7"));
+    w.act(Action::Rename {
+        server: ID.into(),
+        name: "Build box".into(),
+        initials: Some(String::new()),
+    })
+    .unwrap();
+    w.settle();
+    assert_eq!(w.shelf.saved.lock().unwrap()[0].initials, None);
+}
+
+#[test]
+fn loading_clears_bad_initials_and_keeps_decomposed_letters() {
+    for bad in ["", "  ", "ABC", "🚀", "\u{200B}", "a\u{200D}", "A B"] {
+        let mut entry = saved(ID);
+        entry.initials = Some(bad.into());
+        assert_eq!(Computers::load(vec![entry]).list()[0].initials, None, "{bad:?}");
+    }
+
+    let mut entry = saved(ID);
+    entry.initials = Some("e\u{301}a".into());
+    assert_eq!(Computers::load(vec![entry]).list()[0].initials.as_deref(), Some("e\u{301}a"),);
 }
 
 #[test]
@@ -422,7 +481,7 @@ fn an_entry_settings_cant_keep_says_so_until_a_save_works() {
     assert_eq!(listed.state, State::Connected);
     assert!(listed.problem.as_deref().is_some_and(|p| p.contains("disk full")));
     *w.shelf.fail.lock().unwrap() = false;
-    w.act(Action::Rename { server: ID.into(), name: "Box".into() }).unwrap();
+    w.act(Action::Rename { server: ID.into(), name: "Box".into(), initials: None }).unwrap();
     w.settle();
     assert_eq!(w.model.list()[0].problem, None);
     assert_eq!(w.shelf.saved.lock().unwrap().len(), 1);
@@ -442,4 +501,19 @@ fn the_old_entry_doesnt_save_over_a_pairing_being_kept() {
     w.say(0, None, vec![Out::PathsChanged(paths)]);
     let jobs = w.model.take_jobs();
     assert!(jobs.iter().all(|job| !matches!(job, Job::Save { .. })), "{jobs:?}");
+    w.act(Action::Rename {
+        server: ID.into(),
+        name: "Build Mac".into(),
+        initials: Some("BM".into()),
+    })
+    .unwrap();
+    assert!(w.model.take_jobs().is_empty());
+    for job in jobs {
+        if let Some(done) = run_job(job, &w.secrets, &w.shelf, &|_| {}) {
+            w.model.done(done, &mut World::maker(&mut w.links));
+        }
+    }
+    w.settle();
+    assert_eq!(w.model.list()[0].initials.as_deref(), Some("BM"));
+    assert_eq!(w.shelf.saved.lock().unwrap()[0].initials.as_deref(), Some("BM"));
 }

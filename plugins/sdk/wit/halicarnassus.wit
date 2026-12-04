@@ -2730,6 +2730,10 @@ interface host {
     /// `place`); `plugin` is the plugin there that published it. Errors as
     /// `computer-panels`. Reading it subscribes to `catalog`.
     computer-entries: func(place: string) -> result<list<catalog-item>, string>;
+    /// Titles of qualified references from their computers' catalogs, in
+    /// input order. None while unknown or when the reference isn't a
+    /// remote pane. Reading it subscribes to `catalog`.
+    computer-titles: func(references: list<string>) -> list<option<string>>;
 
     /// A value published on a channel (`published`).
     record channel-value {
@@ -4313,6 +4317,8 @@ interface host {
         id: string,
         /// Its name, or the one the user gave it (`rename`).
         name: string,
+        /// The saved initials override, if the user set one.
+        initials: option<string>,
         state: remote-computer-state,
         /// A pairing under way (or one that stopped, `unpaired`), not yet a
         /// paired computer.
@@ -4351,10 +4357,12 @@ interface host {
         matches: bool,
     }
 
-    /// A new name for a computer (`remote-computer-action::rename`).
+    /// A new name and optional initials edit (`remote-computer-action::rename`).
     record remote-computer-name {
         computer: string,
         name: string,
+        /// None preserves the override. An empty string restores automatic initials.
+        initials: option<string>,
     }
 
     /// What Settings → Remote does (`remote-computers-act`).
@@ -4440,6 +4448,8 @@ interface host {
         id: string,
         /// Its name, or the one the user gave it.
         name: string,
+        /// Initials to display: the user's override or initials from the name.
+        initials: option<string>,
         state: remote-server-state,
         /// Its project list came on the current connection. Until it does
         /// (after launch, after a reconnect) `remote-threads` has what it

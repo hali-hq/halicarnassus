@@ -2140,7 +2140,7 @@ pub(super) fn catalog(cx: &App) -> proto::Catalog {
         })
         .collect();
     let links = registry.link_offers(config);
-    proto::Catalog { fences, panels, links, entries: Vec::new() }
+    proto::Catalog { fences, panels, links, ..proto::Catalog::default() }
 }
 
 /// What a computer that may use panels is offered (`Welcome` and
@@ -2193,7 +2193,12 @@ pub(super) fn computer_catalog(cx: &App) -> proto::Catalog {
             }
         })
         .collect();
-    proto::Catalog { fences: Vec::new(), panels, links: Vec::new(), entries: computer_entries(cx) }
+    proto::Catalog {
+        panels,
+        entries: computer_entries(cx),
+        viewers: registry.computer_viewers(config),
+        ..proto::Catalog::default()
+    }
 }
 
 /// The terminal plugin's launcher (`terminal:new`).

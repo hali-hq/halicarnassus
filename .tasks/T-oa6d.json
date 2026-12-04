@@ -20,6 +20,12 @@
       "by": "Paulius Imbrasas",
       "text": "User (2026-12-03), superseding the earlier comment: don't add the mark to every tab. Replace the full-name chip with the initials only where it shows today, keeping the existing rules (no per-tab mark when every tab in a pane is on one computer). The initials may be custom, set by the user.",
       "thread": "Pairing Macs for session sharing"
+    },
+    {
+      "at": 1796349684,
+      "by": "Paulius Imbrasas",
+      "text": "Where the computer chip showed (pane titles, mixed-pane tabs, the ⌄ tab menu, picker rows, remote thread headers, preview captions), an 18 px initials square in the computer's own colour with a corner connection dot replaces it; full name and status on hover. Defaults from the name (shared plugins/sdk/src/remote/initials.rs, splitting on spaces, - and _); custom 1–2 letter/digit initials in Settings → Remote → Rename, saved as one optional field, invalid saved values ignored. RemoteServer gains initials; third-party plugins importing remote-servers / remote-computers / remote-computers-act need a rebuild. Branch remote-titles-initials, reviewed by Neon (code and visual).",
+      "thread": "Pairing Macs for session sharing"
     }
   ],
   "created": 1796337291,
@@ -30,7 +36,7 @@
   ],
   "priority": 0,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "Remote: a computer's initials as its mark everywhere",
-  "updated": 1796344531
+  "updated": 1796349684
 }

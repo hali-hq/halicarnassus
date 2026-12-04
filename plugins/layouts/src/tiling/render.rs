@@ -21,6 +21,9 @@ pub(super) struct Ctx {
     /// The paired computers, read when a remote pane's chip is first drawn
     /// (`hal_sdk::remote::Computers`), not once per chip.
     pub(super) computers: OnceCell<hal_sdk::remote::Computers>,
+    pub(super) computer_titles: OnceCell<ComputerTitles>,
+    /// The reference previewed by a drag, which may not be open yet.
+    pub(super) incoming_reference: Option<String>,
     /// What the panes show, in every workspace (see
     /// [`Tiling::open_references`]).
     pub(super) open: Vec<String>,
@@ -88,14 +91,18 @@ impl Ctx {
     }
 
     pub(super) fn title(&self, reference: &str) -> String {
-        // Another computer's panel: as that computer's catalog calls it.
-        if hal_sdk::remote::computer_reference(reference).is_some()
-            && let Some(title) =
-                self.computers.get_or_init(hal_sdk::remote::Computers::read).panel_title(reference)
-        {
-            return title;
-        }
-        title_of(&self.catalog, reference)
+        title_of_with_panel(&self.catalog, reference, |show| {
+            self.computer_titles
+                .get_or_init(|| {
+                    ComputerTitles::read(
+                        self.open
+                            .iter()
+                            .map(String::as_str)
+                            .chain(self.incoming_reference.as_deref()),
+                    )
+                })
+                .get(show)
+        })
     }
 }
 
@@ -106,23 +113,15 @@ fn header_controls_min_w(thread: &str, pane_w: Option<f32>, cramped: bool, finis
     if !hal_sdk::is_remote(thread) {
         return CONVERSATION_CONTROLS_MIN_W;
     }
-    let server_name = hal_sdk::remote::server_of(thread).map(|s| s.name);
-    remote_header_min_w(server_name.as_deref(), pane_w, cramped, finished)
+    let paired = hal_sdk::remote::server_of(thread).is_some();
+    remote_header_min_w(paired, pane_w, cramped, finished)
 }
 
-fn remote_header_min_w(
-    server_name: Option<&str>,
-    pane_w: Option<f32>,
-    cramped: bool,
-    finished: bool,
-) -> f32 {
-    let Some(name) = server_name else {
+fn remote_header_min_w(paired: bool, pane_w: Option<f32>, cramped: bool, finished: bool) -> f32 {
+    if !paired {
         return CONVERSATION_CONTROLS_MIN_W;
-    };
-    // Badge: 14px horizontal padding + 11px icon + 10px gaps + 5px dot + 2px
-    // border + ~7.2px/char up to its 140px text cap, plus 12px slack/gap.
-    let text_w = (name.chars().count() as f32 * 7.2).min(140.);
-    let desired = CONVERSATION_CONTROLS_MIN_W + 54. + text_w;
+    }
+    let desired = CONVERSATION_CONTROLS_MIN_W + hal_sdk::remote::COMPUTER_MARK_SIZE + 8.;
     let Some(pane_w) = pane_w else {
         return desired;
     };
@@ -134,49 +133,58 @@ fn remote_header_min_w(
     desired.min((pane_w - chrome_w).max(CONVERSATION_CONTROLS_MIN_W))
 }
 
-/// The room a pane header has for its computer's chip: its width, less its
-/// title (about 7.5 px a letter at the header's size) and its buttons.
-fn chip_room(pane_w: Option<f32>, title: &str) -> f32 {
-    let Some(pane_w) = pane_w else { return 0. };
-    pane_w - title.chars().count() as f32 * 7.5 - PANE_HEADER_CONTROLS_W
-}
-
-/// What a pane header's buttons and padding take beside its title.
-const PANE_HEADER_CONTROLS_W: f32 = 170.;
-
-/// The narrowest a tab of another computer's pane gets: its padding, close
-/// button, gaps, compact chip (32 px), and enough room for a readable title
-/// before the strip scrolls and shows the overflow menu.
-const REMOTE_TAB_MIN_W: f32 = 136.;
+/// Padding, close button, gaps, computer mark and room for a readable tab title.
+const REMOTE_TAB_MIN_W: f32 = 126.;
 
 /// What a pane showing `reference` is called: its catalog title, else (for a
 /// remote thread, which isn't in the local catalog) its remote thread title,
 /// else something readable from the reference (never a bare id like "term-2").
 pub fn title_of(catalog: &[CatalogItem], reference: &str) -> String {
-    // Another computer's panel: as that computer's catalog calls it.
-    if hal_sdk::remote::computer_reference(reference).is_some()
-        && let Some(title) = hal_sdk::remote::Computers::read().panel_title(reference)
-    {
-        return title;
+    title_of_with_panel(catalog, reference, |show| {
+        host::computer_titles(&[show.to_owned()]).into_iter().next().flatten()
+    })
+}
+
+/// One batch of titles for the remote references drawn together.
+pub(super) struct ComputerTitles(std::collections::HashMap<String, String>);
+
+impl ComputerTitles {
+    pub(super) fn read<'a>(references: impl IntoIterator<Item = &'a str>) -> Self {
+        let remote: Vec<_> = references
+            .into_iter()
+            .filter(|r| hal_sdk::remote::computer_reference(r).is_some())
+            .map(str::to_owned)
+            .collect();
+        if remote.is_empty() {
+            return Self(Default::default());
+        }
+        let titles = host::computer_titles(&remote);
+        Self(remote.into_iter().zip(titles).filter_map(|(r, title)| Some((r, title?))).collect())
+    }
+
+    pub(super) fn get(&self, show: &str) -> Option<String> {
+        self.0.get(show).cloned()
+    }
+}
+
+pub(super) fn title_of_with_panel(
+    catalog: &[CatalogItem],
+    reference: &str,
+    computer_title: impl FnOnce(&str) -> Option<String>,
+) -> String {
+    if hal_sdk::remote::computer_reference(reference).is_some() {
+        return computer_title(reference).unwrap_or_else(|| "Remote pane".into());
     }
     title_of_with(catalog, reference, |id| {
         host::thread(id).map(|info| info.title.unwrap_or_else(|| "New thread".into()))
     })
 }
 
-/// Pure core of [`title_of`], parameterized on remote thread lookup for tests.
+/// Pure core for local references and remote conversations.
 pub(super) fn title_of_with(
     catalog: &[CatalogItem],
     reference: &str,
     remote_title: impl FnOnce(&str) -> Option<String>,
-) -> String {
-    title_of_dyn(catalog, reference, &mut Some(remote_title))
-}
-
-fn title_of_dyn(
-    catalog: &[CatalogItem],
-    reference: &str,
-    remote_title: &mut Option<impl FnOnce(&str) -> Option<String>>,
 ) -> String {
     if reference.is_empty() {
         return "New pane".into();
@@ -184,18 +192,13 @@ fn title_of_dyn(
     if let Some(item) = catalog.iter().find(|i| i.entry.reference == reference) {
         return item.entry.title.clone();
     }
-    // Its computer is the pane's chip (`hal_sdk::remote::pane_chip`), not
-    // part of its title.
-    if let Some((_, inner)) = hal_sdk::remote::computer_reference(reference) {
-        return title_of_dyn(catalog, inner, &mut None::<fn(&str) -> Option<String>>);
-    }
     let Some(r) = Ref::parse(reference) else { return reference.to_owned() };
     let last = || r.id.rsplit('/').find(|s| !s.is_empty()).unwrap_or(&r.id).to_owned();
     match r.kind.as_str() {
         Ref::FILE | Ref::PANEL => last(),
         Ref::TERMINAL => "Terminal".into(),
         Ref::THREAD if hal_sdk::is_remote(&r.id) => {
-            remote_title.take().and_then(|f| f(&r.id)).unwrap_or_else(|| "Conversation".into())
+            remote_title(&r.id).unwrap_or_else(|| "Conversation".into())
         }
         Ref::THREAD => "Conversation".into(),
         // A plugin's own kind ("me.todo"): its last part.
@@ -204,17 +207,12 @@ fn title_of_dyn(
 }
 
 impl Ctx {
-    /// The chip of the computer `reference` belongs to, if it's another's,
-    /// in `room` px ([`hal_sdk::remote::computer_chip_in`]).
-    pub(super) fn chip_in(&self, reference: &str, room: f32) -> Option<El> {
+    /// The mark of the computer `reference` belongs to, if it's paired.
+    pub(super) fn computer_mark(&self, reference: &str) -> Option<El> {
         hal_sdk::remote::pane_server(reference)?;
-        self.computers.get_or_init(hal_sdk::remote::Computers::read).chip_in(reference, room)
-    }
-
-    /// Its compact chip, for a tab ([`hal_sdk::remote::Computers::dot`]).
-    pub(super) fn dot(&self, reference: &str) -> Option<El> {
-        hal_sdk::remote::pane_server(reference)?;
-        self.computers.get_or_init(hal_sdk::remote::Computers::read).dot(reference)
+        let (server, unknown) =
+            self.computers.get_or_init(hal_sdk::remote::Computers::read).of(reference)?;
+        Some(hal_sdk::remote::computer_mark(server, unknown))
     }
 
     /// A reference dragged in from elsewhere is showing where it would go:
@@ -246,6 +244,8 @@ impl Tiling {
             threads: OnceCell::new(),
             now: OnceCell::new(),
             computers: OnceCell::new(),
+            computer_titles: OnceCell::new(),
+            incoming_reference: self.ref_hover.as_ref().map(|drag| drag.reference.clone()),
             open: self.open_references(),
             panes: self.pane_count(),
             focused: self.command_pane(),
@@ -257,7 +257,7 @@ impl Tiling {
             dragging: None,
             workspace,
         };
-        let cards = self.drag_cards(&cx.catalog, width, height);
+        let cards = self.drag_cards(&cx, width, height);
         if self.ghost.is_none()
             && let Some(pane) = self.focus_mode_pane().and_then(|id| self.root.pane(id))
         {
@@ -476,6 +476,8 @@ impl Tiling {
             .flex_row()
             .items_center()
             .gap(2.)
+            // Leave room for a computer mark's corner dot at larger text sizes.
+            .py(2.)
             .min_w_0()
             .shrink(1.)
             .scroll_x();
@@ -507,9 +509,8 @@ impl Tiling {
             } else {
                 base_tooltip
             };
-            // Another computer's: its compact chip (the pane's title has the
-            // whole one), and a tab wide enough for it.
-            let chip = if one_computer { None } else { cx.dot(show) };
+            // Tabs on one computer share the mark in the pane header.
+            let chip = if one_computer { None } else { cx.computer_mark(show) };
             let min_w = if chip.is_some() { REMOTE_TAB_MIN_W } else { LOCAL_TAB_MIN_W };
             // The shown tab too, so a tab doesn't change width as it's picked.
             let status = cx
@@ -525,7 +526,9 @@ impl Tiling {
                     .flex_row()
                     .items_center()
                     .gap(6.)
-                    .h(24.)
+                    // Let the tab grow with the label and the mark's corner dot.
+                    .min_h(24.)
+                    .py(2.)
                     .pl(10.)
                     .pr(3.)
                     .min_w(min_w)
@@ -565,8 +568,7 @@ impl Tiling {
                         )
                     })
                     .children(match chip {
-                        // Another computer's: the title at its own width,
-                        // then its chip, which gives way first.
+                        // The computer mark stays beside the truncated title.
                         Some(chip) => {
                             vec![div().min_w_0().truncate().child(title), chip, div().flex_1()]
                         }
@@ -670,8 +672,7 @@ impl Tiling {
     }
 
     /// Render the mounted `hal.layouts/picker` view for empty pane `id`.
-    /// `width`: the picker's view's, as last laid out (0 before), so its
-    /// computer chips fit the room they have.
+    /// `width`: the picker's view's width as last laid out (0 before).
     pub fn render_empty_pane(&self, id: u32, width: f32) -> Option<El> {
         let pane = self.root.pane(id).filter(|p| p.show.is_empty())?;
         let cx = Ctx {
@@ -682,6 +683,8 @@ impl Tiling {
             threads: OnceCell::new(),
             now: OnceCell::new(),
             computers: OnceCell::new(),
+            computer_titles: OnceCell::new(),
+            incoming_reference: None,
             open: self.open_references(),
             panes: 0,
             focused: id,
@@ -869,12 +872,8 @@ impl Tiling {
                         .on_click(action("tile-menu", id))
                         .cursor(CursorStyle::Arrow),
                 )
-                // Another computer's: its chip after the title, giving way
-                // first. (A remote thread's header draws its own.)
-                .when_some(
-                    cx.chip_in(&pane.show, chip_room(cx.width(id), &cx.title(&pane.show))),
-                    |d, chip| d.child(chip),
-                )
+                // A remote thread's header draws its own mark.
+                .when_some(cx.computer_mark(&pane.show), El::child)
                 .when(self.menu == Some(id), |d| d.child(self.menu(pane, cx))),
         };
         // Pane: Rename tab in a pane with one tab (no strip): its menu
@@ -1165,9 +1164,21 @@ impl Tiling {
                 .selected(row.ix == current)
                 .highlighted(row_ix == picked)
                 .on_click(format!("tab-go:{id}:{}", row.ix));
-            if let Some(status) = status {
+            let mark = row.computer.then(|| cx.computer_mark(&row.show)).flatten();
+            if status.is_some() || mark.is_some() {
                 item = item.leading(
-                    div().text_color(status_color(status.kind)).child(status_mark(&status)),
+                    div()
+                        .flex_row()
+                        .items_center()
+                        .gap(6.)
+                        .when_some(status, |d, status| {
+                            d.child(
+                                div()
+                                    .text_color(status_color(status.kind))
+                                    .child(status_mark(&status)),
+                            )
+                        })
+                        .when_some(mark, El::child),
                 );
             }
             if let Some(detail) = row.detail {
@@ -1371,20 +1382,19 @@ mod tests {
 
     #[test]
     fn remote_header_reserves_badge_room_and_clamps_on_narrow_panes() {
-        let wide = remote_header_min_w(Some("Linux Build Box"), Some(520.), false, false);
-        assert!(wide > CONVERSATION_CONTROLS_MIN_W + 100., "wide={wide}");
+        let wide = remote_header_min_w(true, Some(520.), false, false);
+        assert_eq!(wide, CONVERSATION_CONTROLS_MIN_W + hal_sdk::remote::COMPUTER_MARK_SIZE + 8.);
         // Narrow pane clamps down so pane tools and truncated title keep room.
-        let narrow = remote_header_min_w(Some("Linux Build Box"), Some(250.), false, false);
+        let narrow = remote_header_min_w(true, Some(250.), false, false);
         assert!(narrow >= CONVERSATION_CONTROLS_MIN_W);
         assert!(narrow < wide);
         // Finished badge leaves room for itself too.
-        let with_finished = remote_header_min_w(Some("Linux Build Box"), Some(360.), false, true);
-        let without_finished =
-            remote_header_min_w(Some("Linux Build Box"), Some(360.), false, false);
+        let with_finished = remote_header_min_w(true, Some(360.), false, true);
+        let without_finished = remote_header_min_w(true, Some(360.), false, false);
         assert!(with_finished <= without_finished);
         // Unknown server falls back to local controls minimum.
         assert_eq!(
-            remote_header_min_w(None, Some(520.), false, false),
+            remote_header_min_w(false, Some(520.), false, false),
             CONVERSATION_CONTROLS_MIN_W
         );
     }

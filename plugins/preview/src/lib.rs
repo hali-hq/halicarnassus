@@ -541,14 +541,24 @@ impl Preview {
         let total = self.items.len();
         let remote = hal_sdk::is_remote(path);
         let name = if remote { "Image".to_owned() } else { file_name(path).to_owned() };
-        let place = if remote {
-            hal_sdk::remote::server_of(path)
-                .map_or_else(|| "On another computer".to_owned(), |s| format!("On {}", s.name))
+        let computer = if remote {
+            let computers = hal_sdk::remote::Computers::read();
+            computers.of(path).map(|(server, unknown)| {
+                hal_sdk::remote::computer_mark_on(server, unknown, rgba(PREVIEW_BACKDROP))
+            })
+        } else {
+            None
+        };
+        let place = if remote && computer.is_some() {
+            String::new()
+        } else if remote {
+            "On another computer".to_owned()
         } else {
             parent(path).to_owned()
         };
         // With a title, it's the heading and the file moves to the line under it.
         let (title, subtitle) = match &self.title {
+            Some(title) if place.is_empty() => (title.clone(), name),
             Some(title) => (title.clone(), format!("{name} · {place}")),
             None => (name, place),
         };
@@ -597,12 +607,23 @@ impl Preview {
                             }),
                     )
                     .child(
-                        text(subtitle)
+                        div()
                             .w_full()
-                            .text_center()
-                            .text_color(rgba(0xffffff77))
-                            .text_xs()
-                            .truncate(),
+                            .min_w_0()
+                            .flex_row()
+                            .justify_center()
+                            .items_center()
+                            .gap(6.)
+                            .when_some(computer, El::child)
+                            .when(!subtitle.is_empty(), |d| {
+                                d.child(
+                                    text(subtitle)
+                                        .min_w_0()
+                                        .text_color(rgba(0xffffff77))
+                                        .text_xs()
+                                        .truncate(),
+                                )
+                            }),
                     ),
             )
             .child(
@@ -772,8 +793,10 @@ fn is_open() -> bool {
 
 /// The preview's ground: nearly black whatever the theme, since pictures
 /// read best on it (and over the host's dimming it's darker still).
+const PREVIEW_BACKDROP: u32 = 0x0c0c0ef0;
+
 fn backdrop() -> El {
-    div().size_full().flex_col().bg(rgba(0x0c0c0ef0))
+    div().size_full().flex_col().bg(rgba(PREVIEW_BACKDROP))
 }
 
 /// One file in a pane (`hal.preview:<path>`): images here, the rest full size.
@@ -864,6 +887,8 @@ fn side_button(action: &str, glyph: &str, side: &str, enabled: bool) -> El {
 fn subscribe_for(remote_thread: Option<&str>) {
     let mut list = vec![Interest::all(Topic::Views), Interest::all(Topic::Keybindings)];
     if let Some(thread) = remote_thread {
+        list.push(Interest::all(Topic::Settings));
+        list.push(Interest::all(Topic::Threads));
         list.push(Interest::threads(Topic::ThreadItems, [thread]));
     }
     interests::subscribe(&list);

@@ -687,3 +687,24 @@ fn every_kind_of_pane_on_another_computer_names_it_and_local_ones_dont() {
         assert_eq!(pane_server(local), None, "{local}");
     }
 }
+
+#[test]
+fn remote_panel_titles_ignore_local_entries_even_when_the_remote_catalog_is_missing() {
+    let show = "remote:0123456789abcdef:hal.usage:overview";
+    let catalog = [CatalogItem {
+        plugin: "hal.usage".into(),
+        entry: CatalogEntry {
+            reference: "hal.usage:overview".into(),
+            title: "Token usage · Allowance".into(),
+            ..Default::default()
+        },
+    }];
+    assert_eq!(
+        render::title_of_with_panel(&catalog, show, |reference| {
+            assert_eq!(reference, show);
+            Some("Token usage".into())
+        }),
+        "Token usage"
+    );
+    assert_eq!(render::title_of_with_panel(&catalog, show, |_| None), "Remote pane");
+}

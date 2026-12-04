@@ -196,7 +196,7 @@ pub use rich::{
 
 pub use view::{
     Catalog, EntryOffer, FenceClaim, FormFactor, InputEvent, KeyOffer, LinkOffer, LinkOrigin,
-    ListRow, PanelOffer, PanelScope, VectorScene, ViewCommand, ViewNode, link_matches,
+    ListRow, PanelOffer, PanelScope, VectorScene, ViewCommand, ViewNode, ViewerOffer, link_matches,
     link_pattern_ok,
 };
 

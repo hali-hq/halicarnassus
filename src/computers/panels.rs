@@ -453,6 +453,7 @@ impl Desktop {
             gone: taken.gone,
             scenes,
             catalog: taken.catalog,
+            plugin_names: None,
             effects: std::mem::take(&mut self.effects),
             released: taken.released,
         }
@@ -642,6 +643,7 @@ pub struct Drained {
     pub gone: Vec<mounts::Gone>,
     pub scenes: Vec<Scene>,
     pub catalog: Option<Arc<proto::Catalog>>,
+    pub plugin_names: Option<Arc<[proto::PluginName]>>,
     pub effects: Vec<Effect>,
     /// Rows the store let go, by view and list: held here no longer either.
     pub released: Vec<(u64, String, Vec<String>)>,
@@ -656,6 +658,7 @@ impl Drained {
             && self.gone.is_empty()
             && self.scenes.is_empty()
             && self.catalog.is_none()
+            && self.plugin_names.is_none()
             && self.effects.is_empty()
             && self.released.is_empty()
     }
@@ -716,6 +719,7 @@ pub struct Panels {
     scenes: HashMap<(String, String, String), Arc<Stored>>,
     /// Each computer's catalog, and whether it shares its panels.
     catalogs: HashMap<String, Arc<proto::Catalog>>,
+    plugin_names: HashMap<String, Arc<[proto::PluginName]>>,
     access: HashMap<String, Access>,
     /// The remote `(server, mount)` that currently has keyboard focus here.
     focused: Option<(String, u64)>,
@@ -1267,6 +1271,67 @@ pub fn computer_entries(place: &str, cx: &App) -> Result<Vec<t::CatalogItem>, St
         .collect())
 }
 
+/// Titles from each reference's own computer. The rest of a workspace's
+/// catalog, including this Mac's entries with matching ids, is irrelevant.
+pub fn computer_title(reference: &str, cx: &App) -> Option<String> {
+    let remote = parse(reference)?;
+    let panels = cx.try_global::<Panels>()?;
+    let catalog = catalog(&remote.server, cx)?;
+    let project = remote.context.project.as_deref().or_else(|| {
+        let thread = remote.context.thread.as_deref()?;
+        super::mirror(cx)?.server(&remote.server)?.threads.get(thread).map(|t| t.project.as_str())
+    });
+    let names = panels.plugin_names.get(&remote.server).map_or(&[][..], Arc::as_ref);
+    catalog_title(&remote, project, &catalog, names).map(str::to_owned)
+}
+
+fn catalog_title<'a>(
+    remote: &RemoteRef,
+    project: Option<&'a str>,
+    catalog: &'a proto::Catalog,
+    names: &'a [proto::PluginName],
+) -> Option<&'a str> {
+    let (kind, _) = remote.reference.split_once(':')?;
+    let entries = || catalog.entries_for(project);
+    if let Some(entry) = entries().find(|e| e.reference == remote.reference) {
+        return Some(&entry.title);
+    }
+    if remote.panel().is_some() {
+        return catalog
+            .desktop_offer(&remote.reference, project)
+            .map(|(panel, _)| panel.title.as_str());
+    }
+    let in_project = |root: Option<&str>| {
+        root.is_none_or(|root| project.is_some_and(|p| std::path::Path::new(p).starts_with(root)))
+    };
+    if let Some(viewer) = catalog.viewers.iter().find(|v| v.kind == kind) {
+        return in_project(viewer.project.as_deref()).then_some(viewer.title.as_str());
+    }
+    // Older peers didn't advertise a mapping. Use the owner of a published
+    // entry of this kind, or the longest qualified plugin id naming it.
+    let plugin = entries()
+        .find(|e| e.reference.split_once(':').is_some_and(|(k, _)| k == kind))
+        .map(|e| e.plugin.as_str())
+        .or_else(|| {
+            names
+                .iter()
+                .map(|p| p.id.as_str())
+                .chain(catalog.panels.iter().map(|p| p.plugin.as_str()))
+                .filter(|id| {
+                    *id == kind || kind.strip_prefix(id).is_some_and(|s| s.starts_with('.'))
+                })
+                .max_by_key(|id| id.len())
+        })?;
+    let mut offers =
+        catalog.panels.iter().filter(|p| p.plugin == plugin && in_project(p.project.as_deref()));
+    if let Some(first) = offers.next()
+        && offers.all(|p| p.panel == first.panel)
+    {
+        return Some(&first.title);
+    }
+    names.iter().find(|p| p.id == plugin).map(|p| p.name.as_str())
+}
+
 /// A thread, project, or bare computer on another computer, as
 /// [`place_catalog`] finds it.
 struct Place<'a> {
@@ -1515,6 +1580,7 @@ pub fn forget(server: &str, cx: &mut App) {
     let panels = cx.global_mut::<Panels>();
     panels.scenes.retain(|(s, _, _), _| s != server);
     panels.catalogs.remove(server);
+    panels.plugin_names.remove(server);
     panels.access.remove(server);
     if panels.focused.as_ref().is_some_and(|(s, _)| s == server) {
         panels.focused = None;
@@ -1545,9 +1611,13 @@ pub fn apply(server: &str, drained: Drained, cx: &mut App) {
     }
     let mut touched: HashSet<u64> = HashSet::new();
     let mine = |held: &Held| held.server == server;
-    let catalog_changed = drained.catalog.is_some() || access_changed;
+    let catalog_changed =
+        drained.catalog.is_some() || drained.plugin_names.is_some() || access_changed;
     if let Some(catalog) = drained.catalog {
         panels.catalogs.insert(server.to_owned(), catalog);
+    }
+    if let Some(names) = drained.plugin_names {
+        panels.plugin_names.insert(server.to_owned(), names);
     }
     for scene in drained.scenes {
         let key = (server.to_owned(), scene.plugin.clone(), scene.name.clone());

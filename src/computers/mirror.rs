@@ -45,6 +45,7 @@ pub enum ServerState {
 pub struct ServerInfo {
     pub id: String,
     pub name: String,
+    pub initials: Option<String>,
     pub state: ServerState,
     /// This machine's own device id on this server, once loaded or paired.
     pub device_id: Option<String>,

@@ -488,6 +488,7 @@ fn bare_computer_place_lists_only_app_panels_and_keeps_last_list_offline(
             id: S.into(),
             name: "Linux box".into(),
             state: ServerState::Connected,
+            initials: None,
             device_id: None,
         }]);
         cx.set_global(remotes);
@@ -544,6 +545,7 @@ fn bare_computer_place_lists_only_app_panels_and_keeps_last_list_offline(
                 id: S.into(),
                 name: "Linux box".into(),
                 state: ServerState::Offline,
+                initials: None,
                 device_id: None,
             },
         ]);
@@ -592,4 +594,35 @@ fn welcome_sends_focus_none_when_no_remote_view_is_focused() {
         sent.iter().any(|(req, _)| *req == Request::FocusView { view: None }),
         "connect with local focus tells the host no remote view is focused: {sent:?}"
     );
+}
+
+#[test]
+fn remote_titles_prefer_exact_entries_then_the_projects_declared_viewer() {
+    let remote = RemoteRef::new(S, "example.tools.history:/repo", RemoteProps::default());
+    let mut catalog = proto::Catalog {
+        entries: vec![proto::EntryOffer {
+            plugin: "example.tools".into(),
+            reference: remote.reference.clone(),
+            title: "History · Demo".into(),
+            icon: None,
+            detail: None,
+            keywords: Vec::new(),
+            project: Some("/repo".into()),
+        }],
+        viewers: vec![proto::ViewerOffer {
+            kind: "example.tools.history".into(),
+            panel: "example.tools/history".into(),
+            title: "Git history".into(),
+            project: Some("/repo".into()),
+        }],
+        ..Default::default()
+    };
+    assert_eq!(catalog_title(&remote, Some("/repo"), &catalog, &[]), Some("History · Demo"));
+    assert_eq!(catalog_title(&remote, Some("/repo-other"), &catalog, &[]), None);
+    catalog.entries.clear();
+    assert_eq!(catalog_title(&remote, Some("/repo"), &catalog, &[]), Some("Git history"));
+
+    catalog.viewers.clear();
+    let names = [proto::PluginName { id: "example.tools".into(), name: "Example tools".into() }];
+    assert_eq!(catalog_title(&remote, Some("/repo"), &catalog, &names), Some("Example tools"));
 }

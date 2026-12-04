@@ -244,15 +244,18 @@ impl Inner {
     fn drain(&mut self) {
         self.draining = false;
         // Only what the app uses goes to the main thread: the connection,
-        // the lists, the transcripts views show, notifications, held sends
-        // and the details expanding asked for. The server's plugin names
-        // are dropped here, not there.
+        // the lists, the transcripts views show, notifications, held sends,
+        // and panel catalog data. Include the plugin names again with a
+        // catalog since a newly paired link can report it after its Welcome.
         let mut changes = self.client.run(Session::take_changes);
-        changes.plugins = None;
         let panels = self.client.run(|s| {
             let server = s.server_id().unwrap_or_default().to_owned();
             let granted = s.granted(hal_remote_proto::Feature::DesktopViews);
-            s.ext_mut().take(&server, granted)
+            let panels = s.ext_mut().take(&server, granted);
+            if granted && changes.plugins.is_none() && panels.catalog.is_some() {
+                changes.plugins = Some(s.plugins());
+            }
+            panels
         });
         let counts = self.client.session().counts();
         let out = std::mem::take(&mut self.out);

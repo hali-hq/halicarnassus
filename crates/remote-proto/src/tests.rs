@@ -836,6 +836,7 @@ fn view_events_round_trip() {
         }],
         panels: Vec::new(),
         links: Vec::new(),
+        viewers: Vec::new(),
         entries: Vec::new(),
     };
     assert_eq!(catalog.fences[0].reference(), "panel:hal.diagrams/fence");
@@ -871,6 +872,7 @@ fn view_events_round_trip() {
             },
         ],
         links: Vec::new(),
+        viewers: Vec::new(),
         entries: Vec::new(),
     };
     assert_eq!(panels.panels[0].reference(), "panel:halicarnassus.tasks/tasks");
@@ -940,6 +942,7 @@ fn panels_mount_and_list_by_scope() {
             offer("future", None, PanelScope::Unknown),
         ],
         links: Vec::new(),
+        viewers: Vec::new(),
         entries: Vec::new(),
     };
     // App: neither a project nor a thread.
@@ -1537,6 +1540,7 @@ fn computer_catalog() -> Catalog {
         fences: vec![],
         panels: vec![files, background, tasks],
         links: vec![],
+        viewers: Vec::new(),
         entries: Vec::new(),
     }
 }
@@ -1785,6 +1789,7 @@ fn published_entries_are_a_computers_and_a_phones_catalog_is_unchanged() {
         }],
         panels: computer_catalog().panels[..1].to_vec(),
         links: Vec::new(),
+        viewers: Vec::new(),
         entries: Vec::new(),
     };
     assert_eq!(
@@ -1818,4 +1823,29 @@ fn published_entries_are_a_computers_and_a_phones_catalog_is_unchanged() {
     assert_eq!(listed(None), ["hal.changes.pane:new"]);
     assert_eq!(listed(Some("/site/docs")), ["hal.changes.pane:new", "site.x:a"]);
     assert_eq!(listed(Some("/other")), ["hal.changes.pane:new"]);
+}
+
+#[test]
+fn desktop_viewer_titles_round_trip_and_remain_optional() {
+    #[derive(Deserialize)]
+    struct OlderCatalog {
+        panels: Vec<PanelOffer>,
+    }
+
+    let older = computer_catalog();
+    let wire = serde_json::to_value(&older).unwrap();
+    assert!(wire.get("viewers").is_none());
+    assert!(serde_json::from_value::<Catalog>(wire).unwrap().viewers.is_empty());
+
+    let mut current = older.clone();
+    current.viewers.push(ViewerOffer {
+        kind: "example.checks.result".into(),
+        panel: "example.checks/results".into(),
+        title: "Check results".into(),
+        project: Some("/example/repo".into()),
+    });
+    let wire = round_trip(&ServerMessage::Event(Event::ComputerCatalog(current.clone())));
+    assert_eq!(wire["viewers"][0]["title"], "Check results");
+    assert_eq!(serde_json::from_value::<Catalog>(wire.clone()).unwrap(), current);
+    assert_eq!(serde_json::from_value::<OlderCatalog>(wire).unwrap().panels, older.panels);
 }

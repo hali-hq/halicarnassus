@@ -57,6 +57,20 @@ pub struct Catalog {
     /// in the order they published them. A phone's catalog never has them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<EntryOffer>,
+    /// Desktop only: the selected viewer of each offered reference kind.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub viewers: Vec<ViewerOffer>,
+}
+
+/// The panel a paired computer uses for a kind of concrete reference.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewerOffer {
+    pub kind: String,
+    /// Qualified panel, `<plugin>/<panel>`.
+    pub panel: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 impl Catalog {

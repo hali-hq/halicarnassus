@@ -24,6 +24,17 @@ use crate::{
 const SHARED_PATH: &str = "/tmp/hal-remote-boundary/project";
 const SHARED_ID: &str = "11111111-2222-3333-4444-555555555555";
 
+#[test]
+fn automatic_computer_initials_follow_the_display_name() {
+    assert_eq!(name_initials("Ada’s MacBook Pro").as_deref(), Some("AM"));
+    assert_eq!(name_initials("MacBook").as_deref(), Some("MA"));
+    assert_eq!(name_initials("build-box").as_deref(), Some("BB"));
+    assert_eq!(name_initials("mac-studio").as_deref(), Some("MS"));
+    assert_eq!(name_initials("build_box").as_deref(), Some("BB"));
+    assert_eq!(name_initials("  !  É  Box ").as_deref(), Some("ÉB"));
+    assert_eq!(name_initials("!"), None);
+}
+
 /// The app with a local thread `SHARED_ID` in `SHARED_PATH`, and server A
 /// (connected, synced) sharing a project at the same path with a thread of
 /// the same id, shown in a view.

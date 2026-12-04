@@ -23,6 +23,7 @@ use hal_sdk::*;
 pub(crate) const LINK_INPUT: &str = "computer-link";
 /// Text input for renaming a paired computer.
 pub(crate) const RENAME_INPUT: &str = "computer-rename";
+const INITIALS_INPUT: &str = "computer-initials";
 /// Node id for Part 3's heading, used with `scroll_to_node`.
 pub(crate) const SECTION_ID: &str = "section-computers";
 /// Node id for the "Add a computer" / "Pair again" link card.
@@ -42,6 +43,7 @@ pub(crate) enum Adding {
 struct Renaming {
     id: String,
     original: String,
+    initials: String,
 }
 
 /// Deferred focus/text-fill scheduled on the next render so newly mounted
@@ -75,6 +77,7 @@ pub(crate) struct Computers {
     renaming: Option<Renaming>,
     /// Live text in [`RENAME_INPUT`].
     rename_draft: String,
+    initials_draft: String,
     /// Whether the user already edited [`RENAME_INPUT`] since opening it.
     rename_touched: bool,
     /// Computer id currently awaiting confirmation to forget.
@@ -229,7 +232,7 @@ pub(crate) fn paired_computers() -> Vec<RemoteComputer> {
 impl Computers {
     /// Whether `self` owns the input id `id`.
     pub(crate) fn owns_input(id: &str) -> bool {
-        id == LINK_INPUT || id == RENAME_INPUT
+        matches!(id, LINK_INPUT | RENAME_INPUT | INITIALS_INPUT)
     }
 
     /// Whether `token` is this section's active focus timer.
@@ -263,7 +266,11 @@ impl Computers {
     ) {
         self.confirm_forget = confirm_forget.map(str::to_owned);
         self.adding = adding.then_some(Adding::New);
-        self.renaming = renaming.then(|| Renaming { id: "c1".into(), original: "box".into() });
+        self.renaming = renaming.then(|| Renaming {
+            id: "c1".into(),
+            original: "box".into(),
+            initials: String::new(),
+        });
         self.shown_pairings = pairing.into_iter().map(str::to_owned).collect();
     }
 
@@ -284,7 +291,9 @@ impl Computers {
         {
             self.renaming = None;
             self.rename_draft.clear();
+            self.initials_draft.clear();
             self.rename_touched = false;
+            self.error = None;
         }
         if let Some(Adding::Repair(id)) = &self.adding
             && !paired.iter().any(|c| c.id == *id)
@@ -359,8 +368,9 @@ impl Computers {
             })))
         };
 
-        // Show errors outside the add card when the add card isn't showing them.
-        let standalone_error = self.adding.is_none().then(|| self.error.clone()).flatten();
+        let standalone_error = (self.adding.is_none() && self.renaming.is_none())
+            .then(|| self.error.clone())
+            .flatten();
 
         div()
             .id(SECTION_ID)
@@ -488,13 +498,48 @@ impl Computers {
         let is_confirming_forget = self.confirm_forget.as_deref() == Some(computer.id.as_str());
 
         if is_renaming {
+            let label = |name| text(name).text_xs().text_color("text-muted");
+            let automatic = hal_sdk::remote::name_initials(&self.rename_draft)
+                .unwrap_or_else(|| "?".to_owned());
             return div()
                 .flex_col()
-                .gap(8.)
+                .gap(6.)
                 .pt(4.)
-                .child(field(
-                    text_input(RENAME_INPUT, "Computer name").max_lines(1).intercept(&["escape"]),
-                ))
+                .child(
+                    div()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(8.)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(140.)
+                                .flex_col()
+                                .gap(4.)
+                                .child(label("Name"))
+                                .child(field(
+                                    text_input(RENAME_INPUT, "")
+                                        .max_lines(1)
+                                        .intercept(&["escape"]),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(68.)
+                                .flex_col()
+                                .gap(4.)
+                                .child(label("Initials"))
+                                .child(field(
+                                    text_input(INITIALS_INPUT, automatic)
+                                        .max_lines(1)
+                                        .intercept(&["escape"]),
+                                )),
+                        ),
+                )
+                .when_some(self.error.clone(), |d, err| {
+                    d.child(text(err).text_xs().text_color("danger"))
+                })
                 .child(
                     div()
                         .flex_row()
@@ -575,7 +620,7 @@ impl Computers {
                 if let Some(computer) =
                     host::remote_computers().into_iter().find(|c| !c.pairing && c.id == arg)
                 {
-                    self.start_rename(computer.id, computer.name);
+                    self.start_rename(&computer);
                 }
             }
             "c-rename-save" => self.submit_rename(None, view_id),
@@ -601,10 +646,21 @@ impl Computers {
             UiEvent::InputChanged(state) if state.id == RENAME_INPUT => {
                 self.on_rename_changed(state.text);
             }
-            UiEvent::InputSubmit(state) if state.id == RENAME_INPUT => {
-                self.submit_rename(Some(&state.text), view_id);
+            UiEvent::InputChanged(state) if state.id == INITIALS_INPUT => {
+                if self.initials_draft != state.text {
+                    self.initials_draft = state.text;
+                    self.error = None;
+                }
             }
-            UiEvent::InputKey((state, key)) if state.id == RENAME_INPUT && key == "escape" => {
+            UiEvent::InputSubmit(state)
+                if matches!(state.id.as_str(), RENAME_INPUT | INITIALS_INPUT) =>
+            {
+                self.submit_rename(Some((&state.id, &state.text)), view_id);
+            }
+            UiEvent::InputKey((state, key))
+                if matches!(state.id.as_str(), RENAME_INPUT | INITIALS_INPUT)
+                    && key == "escape" =>
+            {
                 self.cancel_rename(view_id);
             }
             _ => {}
@@ -630,6 +686,7 @@ impl Computers {
                 if !self.rename_touched {
                     host::set_input_text(RENAME_INPUT, &name);
                 }
+                host::set_input_text(INITIALS_INPUT, &self.initials_draft);
                 host::scroll_to_node(&card_id(&id));
                 host::select_input(RENAME_INPUT);
             }
@@ -689,6 +746,7 @@ impl Computers {
     pub(crate) fn open_add(&mut self, target: Adding, delay_ms: u32) {
         self.renaming = None;
         self.rename_draft.clear();
+        self.initials_draft.clear();
         self.rename_touched = false;
         self.confirm_forget = None;
         self.adding = Some(target);
@@ -740,7 +798,7 @@ impl Computers {
         focus_view(view_id);
     }
 
-    pub(crate) fn start_rename(&mut self, id: String, current_name: String) {
+    pub(crate) fn start_rename(&mut self, computer: &RemoteComputer) {
         if self.adding.is_some() {
             self.adding = None;
             self.link_draft.clear();
@@ -750,43 +808,58 @@ impl Computers {
         self.confirm_forget = None;
         self.error = None;
         self.notice = None;
-        self.rename_draft.clone_from(&current_name);
+        self.rename_draft.clone_from(&computer.name);
+        self.initials_draft = computer.initials.clone().unwrap_or_default();
         self.rename_touched = false;
         self.pending_focus =
-            Some(PendingFocus::Rename { id: id.clone(), name: current_name.clone() });
-        self.renaming = Some(Renaming { id, original: current_name });
+            Some(PendingFocus::Rename { id: computer.id.clone(), name: computer.name.clone() });
+        self.renaming = Some(Renaming {
+            id: computer.id.clone(),
+            original: computer.name.clone(),
+            initials: self.initials_draft.clone(),
+        });
     }
 
-    fn submit_rename(&mut self, submitted: Option<&str>, view_id: Option<u64>) {
+    fn submit_rename(&mut self, submitted: Option<(&str, &str)>, view_id: Option<u64>) {
         let Some(renaming) = self.renaming.as_ref() else { return };
-        let name = submitted.unwrap_or(self.rename_draft.as_str()).trim().to_owned();
+        let value =
+            |id, draft| submitted.filter(|(field, _)| *field == id).map_or(draft, |(_, text)| text);
+        let name = value(RENAME_INPUT, &self.rename_draft).trim().to_owned();
+        let initials = value(INITIALS_INPUT, &self.initials_draft).trim().to_owned();
         if name.is_empty() {
             self.error = Some("A computer needs a name.".into());
+            host::scroll_to_node(&card_id(&renaming.id));
             return;
         }
-        if name == renaming.original {
+        if name == renaming.original && initials == renaming.initials {
             self.cancel_rename(view_id);
             return;
         }
         let id = renaming.id.clone();
         match host::remote_computers_act(&RemoteComputerAction::Rename(RemoteComputerName {
-            computer: id,
+            computer: id.clone(),
             name,
+            initials: Some(initials),
         })) {
             Ok(_) => {
                 self.renaming = None;
                 self.rename_draft.clear();
+                self.initials_draft.clear();
                 self.rename_touched = false;
                 self.error = None;
                 focus_view(view_id);
             }
-            Err(err) => self.error = Some(err),
+            Err(err) => {
+                self.error = Some(err);
+                host::scroll_to_node(&card_id(&id));
+            }
         }
     }
 
     pub(crate) fn cancel_rename(&mut self, view_id: Option<u64>) {
         if self.renaming.take().is_some() {
             self.rename_draft.clear();
+            self.initials_draft.clear();
             self.rename_touched = false;
             self.error = None;
             focus_view(view_id);
@@ -802,6 +875,7 @@ impl Computers {
         }
         self.renaming = None;
         self.rename_draft.clear();
+        self.initials_draft.clear();
         self.rename_touched = false;
         self.error = None;
         self.notice = None;
@@ -1009,6 +1083,7 @@ mod tests {
         RemoteComputer {
             id: id.into(),
             name: format!("server-{id}"),
+            initials: None,
             state,
             pairing: false,
             digits: None,
@@ -1021,6 +1096,27 @@ mod tests {
             paired_at: Some(1000),
             last_connected: None,
         }
+    }
+
+    #[test]
+    fn rename_validation_appears_once_inside_the_computer_card() {
+        let computer = computer("build-box", RemoteComputerState::Connected);
+        let mut ui = Computers::default();
+        ui.start_rename(&computer);
+        let error = "Enter one or two initials.";
+        ui.error = Some(error.into());
+        let is_error = |node: &Node| matches!(&node.kind, NodeKind::Text(t) if t.content == error);
+
+        let section = ui.render_section(&[], std::slice::from_ref(&computer), None, None, 1000);
+        assert_eq!(section.into_nodes().iter().filter(|node| is_error(node)).count(), 1);
+
+        let card = ui.render_computer_card(&computer, false, 1000).into_nodes();
+        let message = card.iter().position(is_error).expect("inline validation");
+        let save = card
+            .iter()
+            .position(|node| node.on.iter().any(|handler| handler.action == "c-rename-save"))
+            .expect("save button");
+        assert!(message < save);
     }
 
     #[test]

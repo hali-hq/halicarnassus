@@ -284,6 +284,8 @@ fn while_something_is_dragged_the_panes_take_no_drops_of_their_own() {
         threads: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::new(),
+        computer_titles: OnceCell::new(),
+        incoming_reference: None,
         open: Vec::new(),
         panes: 4,
         focused: 3,

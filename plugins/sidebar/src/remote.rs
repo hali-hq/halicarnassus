@@ -474,13 +474,20 @@ mod tests {
     use hal_sdk::host::RemoteComputerState;
 
     fn server(state: RemoteServerState, synced: bool) -> RemoteServer {
-        RemoteServer { id: "0123456789abcdef".into(), name: "Linux box".into(), state, synced }
+        RemoteServer {
+            id: "0123456789abcdef".into(),
+            name: "Linux box".into(),
+            initials: None,
+            state,
+            synced,
+        }
     }
 
     fn computer(unknown: bool) -> RemoteComputer {
         RemoteComputer {
             id: "0123456789abcdef".into(),
             name: "Linux box".into(),
+            initials: None,
             state: RemoteComputerState::Offline,
             pairing: false,
             digits: None,

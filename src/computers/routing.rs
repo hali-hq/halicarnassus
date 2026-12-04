@@ -223,6 +223,7 @@ pub fn servers(cx: &App) -> Vec<h::RemoteServer> {
         .map(|s| h::RemoteServer {
             id: s.info.id.clone(),
             name: s.info.name.clone(),
+            initials: s.info.initials.clone().or_else(|| name_initials(&s.info.name)),
             state: match s.info.state {
                 ServerState::Connected => h::RemoteServerState::Connected,
                 ServerState::Connecting => h::RemoteServerState::Connecting,
@@ -233,6 +234,10 @@ pub fn servers(cx: &App) -> Vec<h::RemoteServer> {
         })
         .collect()
 }
+
+#[path = "../../plugins/sdk/src/remote/initials.rs"]
+mod initials;
+use initials::name_initials;
 
 /// What server `server` shares.
 pub fn share(server: &str, cx: &App) -> Option<h::RemoteShare> {

@@ -29,9 +29,6 @@ mod time;
 
 const ID: &str = "hal.conversation";
 const CONTENT_MAX_W: f32 = 760.;
-/// What a thread header's own controls (drawer, summaries, status) take
-/// beside a remote thread's computer chip.
-const HEADER_CONTROLS_W: f32 = 140.;
 /// The composer's width at most (`CONTENT_MAX_W` in `plugins/composer`).
 const COMPOSER_MAX_W: f32 = 780.;
 /// Subagent steps shown under a collapsed, still-running Agent call.
@@ -3178,7 +3175,7 @@ impl Conversation {
             subscribe_header_view(view, thread, &empty);
             self.subthreads.record_view_threads(view.id, empty);
             return row.when_some(remote_server.as_ref(), |d, srv| {
-                d.child(remote::header_badge_in(srv, remote_unknown, width - HEADER_CONTROLS_W))
+                d.child(hal_sdk::remote::computer_mark(srv, remote_unknown))
             });
         };
         let mut header_threads = BTreeSet::new();
@@ -3197,8 +3194,11 @@ impl Conversation {
         // layout shows it, and keeps room for the button), there's always
         // room for the drawer's button.
         let tiny = titled && width > 0. && width < TINY_HEADER_BELOW;
-        let summaries_min =
-            if remote_server.is_some() { SUMMARIES_BELOW + 160. } else { SUMMARIES_BELOW };
+        let summaries_min = if remote_server.is_some() {
+            SUMMARIES_BELOW + hal_sdk::remote::COMPUTER_MARK_SIZE + 8.
+        } else {
+            SUMMARIES_BELOW
+        };
         let summaries = width <= 0. || width >= summaries_min;
         let (bg_agents, bg_commands) = if running || info.needs_input || summaries {
             (0, 0)
@@ -3236,11 +3236,7 @@ impl Conversation {
                 )
             })
             .when_some(remote_server.as_ref().filter(|_| !tiny), |d, srv| {
-                d.child(if titled {
-                    remote::header_badge(srv, remote_unknown, false)
-                } else {
-                    remote::header_badge_in(srv, remote_unknown, width - HEADER_CONTROLS_W)
-                })
+                d.child(hal_sdk::remote::computer_mark(srv, remote_unknown))
             })
             .when(info.needs_input, |d| d.child(thread_input_mark(info.pending_question)))
             .when(running && !info.needs_input, |d| d.child(thread_working_mark()))

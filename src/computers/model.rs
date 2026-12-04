@@ -13,6 +13,8 @@
 
 use hal_remote_client::{Changes, Connection, Credentials, Secret, ServerPaths, for_computer};
 use hal_remote_proto as proto;
+use unicode_properties::{GeneralCategory, UnicodeEmoji, UnicodeGeneralCategory};
+use unicode_segmentation::UnicodeSegmentation as _;
 
 use super::{
     Saved,
@@ -69,6 +71,8 @@ pub enum Action {
     Rename {
         server: String,
         name: String,
+        /// None preserves the override. An empty string clears it.
+        initials: Option<String>,
     },
     Forget(String),
     Retry(String),
@@ -82,7 +86,7 @@ impl std::fmt::Debug for Action {
                 write!(f, "Confirm {{ server: {server:?}, matches: {matches} }}")
             }
             Action::Cancel(server) => write!(f, "Cancel({server:?})"),
-            Action::Rename { server, name } => write!(f, "Rename({server:?}, {name:?})"),
+            Action::Rename { server, name, .. } => write!(f, "Rename({server:?}, {name:?})"),
             Action::Forget(server) => write!(f, "Forget({server:?})"),
             Action::Retry(server) => write!(f, "Retry({server:?})"),
         }
@@ -122,6 +126,7 @@ pub enum State {
 pub struct Listed {
     pub id: String,
     pub name: String,
+    pub initials: Option<String>,
     pub state: State,
     /// A pairing under way, not (yet) a paired computer.
     pub pairing: bool,
@@ -287,10 +292,15 @@ impl Computers {
     /// Load the kept entries: each reads its key first.
     pub fn load(saved: Vec<Saved>) -> Self {
         let mut computers = Computers::default();
-        for saved in saved {
+        for mut saved in saved {
             if !proto::mac_id_ok(&saved.id) || computers.paired(&saved.id).is_some() {
                 continue;
             }
+            saved.initials = saved
+                .initials
+                .as_deref()
+                .and_then(|text| clean_initials(text).ok().flatten())
+                .map(str::to_owned);
             computers.jobs.push(Job::Load { server: saved.id.clone() });
             computers.entries.push(Entry {
                 saved,
@@ -348,6 +358,7 @@ impl Computers {
             .map(|e| Listed {
                 id: e.saved.id.clone(),
                 name: e.saved.name.clone(),
+                initials: e.saved.initials.clone(),
                 state: e.state.clone(),
                 pairing: e.pairing,
                 projects: e.projects,
@@ -434,9 +445,12 @@ impl Computers {
                 }
                 server.clone()
             }
-            Action::Rename { server, name } => {
+            Action::Rename { server, name, initials } => {
                 if clean_name(name).is_empty() {
                     return Err("A computer needs a name.".into());
+                }
+                if let Some(initials) = initials {
+                    clean_initials(initials)?;
                 }
                 paired(server)?;
                 server.clone()
@@ -477,7 +491,9 @@ impl Computers {
                     self.changed = true;
                 }
             }
-            Action::Rename { server, name } => self.rename(&server, &name),
+            Action::Rename { server, name, initials } => {
+                self.rename(&server, &name, initials.as_deref())?;
+            }
             Action::Forget(server) => self.forget(&server),
             Action::Retry(server) => self.retry(&server),
         }
@@ -508,6 +524,7 @@ impl Computers {
                 id: server,
                 name,
                 renamed: false,
+                initials: None,
                 tailnet: paths.tailnet,
                 lan: paths.lan,
                 paired_at: 0,
@@ -526,16 +543,27 @@ impl Computers {
         self.changed = true;
     }
 
-    fn rename(&mut self, server: &str, name: &str) {
-        let Some(i) = self.paired(server) else { return };
+    fn rename(&mut self, server: &str, name: &str, initials: Option<&str>) -> Result<(), String> {
+        let Some(i) = self.paired(server) else { return Ok(()) };
         let name = clean_name(name);
         let entry = &mut self.entries[i];
-        if entry.saved.name != name || !entry.saved.renamed {
-            entry.saved.name = name;
-            entry.saved.renamed = true;
-            self.save(i);
-            self.changed = true;
+        let renamed = entry.saved.renamed || entry.saved.name != name || initials.is_none();
+        let initials = match initials {
+            Some(text) => clean_initials(text)?.map(str::to_owned),
+            None => entry.saved.initials.clone(),
+        };
+        if entry.saved.name == name
+            && entry.saved.renamed == renamed
+            && entry.saved.initials == initials
+        {
+            return Ok(());
         }
+        entry.saved.name = name;
+        entry.saved.renamed = renamed;
+        entry.saved.initials = initials;
+        self.save(i);
+        self.changed = true;
+        Ok(())
     }
 
     /// Forget `server`: disconnect, delete its key and entry, and stop any
@@ -684,17 +712,34 @@ impl Computers {
         };
 
         // The new link takes the old one's place.
-        if let Some(old) = self.paired(server) {
-            self.entries.remove(old).shut();
-        }
+        let old = self.paired(server).map(|old| {
+            let mut entry = self.entries.remove(old);
+            entry.shut();
+            entry.saved
+        });
         let Some(i) = self.by_link(link) else { return };
         let entry = &mut self.entries[i];
         entry.pairing = false;
         entry.saving = false;
         entry.problem = unsaved.map(|why| unsaved_note(&why));
+        // The user can edit the old entry while the pairing's save is in
+        // flight. Carry those edits forward without overwriting its new key.
+        let before = (entry.saved.renamed, entry.saved.name.clone(), entry.saved.initials.clone());
+        if let Some(old) = old {
+            entry.saved.initials = old.initials;
+            if old.renamed {
+                entry.saved.name = old.name;
+                entry.saved.renamed = true;
+            }
+        }
+        let edited =
+            before != (entry.saved.renamed, entry.saved.name.clone(), entry.saved.initials.clone());
         self.relinked.push(server.to_owned());
         if let Some(connection) = entry.connection.clone() {
             self.connection(i, connection);
+        }
+        if edited {
+            self.save(i);
         }
     }
 
@@ -818,13 +863,12 @@ impl Computers {
                     return;
                 }
                 let link = *link;
-                // Pairing again keeps the name the user gave it.
-                let renamed = self
-                    .paired(&entry.saved.id)
-                    .map(|old| &self.entries[old].saved)
-                    .filter(|old| old.renamed)
-                    .map(|old| old.name.clone());
+                // Pairing again keeps the user's name and initials.
+                let old = self.paired(&entry.saved.id).map(|i| &self.entries[i].saved);
+                let renamed = old.filter(|old| old.renamed).map(|old| old.name.clone());
+                let initials = old.and_then(|old| old.initials.clone());
                 let entry = &mut self.entries[i];
+                entry.saved.initials = initials;
                 match renamed {
                     Some(name) => {
                         entry.saved.name = name;
@@ -895,6 +939,33 @@ fn clean_name(name: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     one_line.chars().take(MAX_NAME).collect()
+}
+
+/// A blank override uses the automatic initials. Otherwise the override
+/// holds one or two visible graphemes, each starting with a letter or digit.
+fn clean_initials(text: &str) -> Result<Option<&str>, &'static str> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let mut graphemes = text.graphemes(true);
+    let valid = graphemes.by_ref().take(2).all(|g| {
+        g.chars().next().is_some_and(char::is_alphanumeric)
+            && g.chars().all(|c| {
+                !c.is_whitespace()
+                    && !c.is_control()
+                    && c.general_category() != GeneralCategory::Format
+                    // ASCII digits are also emoji bases, but are fine by themselves.
+                    && (c.is_ascii_digit() || !c.is_emoji_char_or_emoji_component())
+            })
+    });
+    if valid && graphemes.next().is_none() {
+        Ok(Some(text))
+    } else {
+        Err(
+            "Enter one or two initials starting with letters or numbers, or leave them blank to use the name.",
+        )
+    }
 }
 
 #[cfg(test)]

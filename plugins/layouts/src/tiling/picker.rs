@@ -301,9 +301,7 @@ impl Tiling {
             if !searching && section != Some(row.section) {
                 section = Some(row.section);
                 if let Some(heading) = row.section.heading() {
-                    // Beside the heading, in what the list's width leaves.
-                    let room = cx.width(id).unwrap_or(0.) - 110.;
-                    let chip = one_computer(row.section).and_then(|r| cx.chip_in(r, room));
+                    let chip = one_computer(row.section).and_then(|r| cx.computer_mark(r));
                     list = list.child(
                         div()
                             .flex_row()
@@ -328,16 +326,7 @@ impl Tiling {
             let headed = row.section.heading().is_some();
             let chip = match row.pick {
                 Pick::Item(_) if headed && one_computer(row.section).is_some() => None,
-                // Launchers have no heading: the compact chip, which leaves
-                // their titles room.
-                Pick::Item(item) if !headed => cx.dot(&item.entry.reference),
-                Pick::Item(item) => {
-                    // Beside the title, in what the row leaves (its icon,
-                    // padding and a detail's share).
-                    let title = item.entry.title.chars().count() as f32 * 7.5;
-                    let room = cx.width(id).unwrap_or(0.) * 0.6 - title - 60.;
-                    cx.chip_in(&item.entry.reference, room)
-                }
+                Pick::Item(item) => cx.computer_mark(&item.entry.reference),
                 Pick::NewThread => None,
             };
             let (icon_name, title, detail, status, current, click) = match row.pick {
@@ -363,6 +352,7 @@ impl Tiling {
                     .flex_row()
                     .items_center()
                     .gap(8.)
+                    .min_h(hal_sdk::remote::COMPUTER_MARK_SIZE + 10.)
                     .px(10.)
                     .py(5.)
                     .rounded(6.)
@@ -376,7 +366,7 @@ impl Tiling {
                         "text-faint"
                     }))
                     .child(div().min_w_0().truncate().text_color("text").child(title))
-                    // Another computer's: its chip, which gives way first.
+                    // Keep the computer mark beside the truncated title.
                     .when_some(chip, |d, chip| d.child(chip))
                     .child(
                         div()

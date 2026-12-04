@@ -938,6 +938,11 @@ impl Host for HostState {
         self.reads("computer-entries", &[Topic::Catalog], Read::List);
         crate::computers::panels::computer_entries(&place, self.app())
     }
+    fn computer_titles(&mut self, references: Vec<String>) -> Vec<Option<String>> {
+        self.reads("computer-titles", &[Topic::Catalog], Read::List);
+        let cx = self.app();
+        references.iter().map(|r| crate::computers::panels::computer_title(r, cx)).collect()
+    }
     fn mentionables(&mut self, cwd: String) -> Vec<t::MentionSource> {
         self.reads("mentionables", &[Topic::Mentionables], Read::List);
         // Nothing of this computer's plugins is about another's folder.
@@ -2314,6 +2319,7 @@ impl Host for HostState {
                 h::RemoteComputer {
                     id: c.id,
                     name: c.name,
+                    initials: c.initials,
                     state,
                     pairing: c.pairing,
                     digits,
@@ -2349,8 +2355,8 @@ impl Host for HostState {
                 Action::Confirm { server: computer, digits, matches }
             }
             A::Cancel(computer) => Action::Cancel(computer),
-            A::Rename(h::RemoteComputerName { computer, name }) => {
-                Action::Rename { server: computer, name }
+            A::Rename(h::RemoteComputerName { computer, name, initials }) => {
+                Action::Rename { server: computer, name, initials }
             }
             A::Forget(computer) => Action::Forget(computer),
             A::Retry(computer) => Action::Retry(computer),

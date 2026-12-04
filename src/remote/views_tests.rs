@@ -509,6 +509,7 @@ fn offer_panels(cx: &mut App) {
                 scoped("hal.changes", "changes", None, proto::PanelScope::Thread),
             ],
             links: Vec::new(),
+            viewers: Vec::new(),
             entries: Vec::new(),
         },
         proto::Catalog::default(),
@@ -1263,6 +1264,7 @@ fn computer_offers() -> proto::Catalog {
             offer("site.checks", "checks", Some("/site")),
         ],
         links: Vec::new(),
+        viewers: Vec::new(),
         entries: Vec::new(),
     }
 }

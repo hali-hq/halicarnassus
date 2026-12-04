@@ -13,6 +13,9 @@
 use crate::host::{self, RemoteModel, RemoteServer, RemoteServerState, ThreadInfo};
 use crate::models;
 
+mod initials;
+pub use initials::name_initials;
+
 /// What qualified ids and folders start with.
 pub const PREFIX: &str = "remote:";
 
@@ -85,79 +88,70 @@ pub fn computer_reference(reference: &str) -> Option<(&str, &str)> {
     (inner.contains(':') && !inner.starts_with('/')).then_some((server, inner))
 }
 
-/// The chip that names the computer something is on: a bordered pill with
-/// the cpu icon, the computer's name and its connection dot, and
-/// "On <name> · <state>" as its tooltip. A remote thread's header and a pane
-/// showing anything of another computer's draw it beside their title.
-/// `shrinkable`: in a row with little room it gives way before the title
-/// beside it does, its name truncating (to [`computer_chip_in`]'s fallback
-/// when there's too little room for any of it). Else it keeps its size.
-pub fn computer_chip(server: &RemoteServer, unknown: bool, shrinkable: bool) -> crate::El {
-    use crate::{Styled as _, div, icon};
-    let dot = div().flex_none().size(5.).rounded_full().bg(state_dot(server, unknown));
-    chip_frame(server, unknown)
-        .when(shrinkable, |d| d.min_w_0().shrink(100.))
-        .when(!shrinkable, |d| d.flex_none())
-        .gap(5.)
-        .px(7.)
-        .py(2.)
-        .child(icon("cpu").size(11.).flex_none().text_color("text-faint"))
-        .child(div().min_w(NAME_MIN_W).max_w(NAME_MAX_W).truncate().child(server.name.clone()))
-        .child(dot)
+/// Minimum width and height of a paired computer's initials mark.
+pub const COMPUTER_MARK_SIZE: f32 = 18.;
+
+/// The computer's initials and connection dot, with its full name and
+/// connection state on hover. The mark grows to fit enlarged initials.
+pub fn computer_mark(server: &RemoteServer, unknown: bool) -> crate::El {
+    computer_mark_on(server, unknown, "surface")
 }
 
-/// [`computer_chip`] in `room` px: whole when the name fits, its name cut
-/// short when part of it does, and only its icon and dot
-/// ([`computer_dot`]) when not even a few letters would: never a name
-/// shrunk to a stray "…".
-pub fn computer_chip_in(server: &RemoteServer, unknown: bool, room: f32) -> crate::El {
-    use crate::Styled as _;
-    if room < CHIP_FRAME_W + NAME_MIN_W {
-        return computer_dot(server, unknown);
-    }
-    let name_w = (room - CHIP_FRAME_W).min(NAME_MAX_W);
-    let chip = computer_chip(server, unknown, false);
-    if name_w >= text_w(&server.name) { chip } else { chip.max_w(CHIP_FRAME_W + name_w) }
-}
-
-/// How wide `text` is at the chip's size (12 px text), about.
-fn text_w(text: &str) -> f32 {
-    text.chars().count() as f32 * 6.5
-}
-
-/// The chip without its name: padding, icon, gaps, dot and border.
-const CHIP_FRAME_W: f32 = 40.;
-/// The least of a chip's name shown ("Pau…"); less and it goes.
-const NAME_MIN_W: f32 = 36.;
-const NAME_MAX_W: f32 = 140.;
-
-/// The chip of [`computer_chip`] without the name: its icon and dot, with
-/// the same tooltip, for a tab (the pane's title shows the whole chip).
-pub fn computer_dot(server: &RemoteServer, unknown: bool) -> crate::El {
-    use crate::{Styled as _, div, icon};
-    chip_frame(server, unknown)
-        .flex_none()
-        .gap(4.)
-        .px(5.)
-        .py(2.)
-        .child(icon("cpu").size(11.).flex_none().text_color("text-faint"))
-        .child(div().flex_none().size(5.).rounded_full().bg(state_dot(server, unknown)))
-}
-
-/// What [`computer_chip`] and [`computer_dot`] share: the bordered pill and
-/// its tooltip.
-fn chip_frame(server: &RemoteServer, unknown: bool) -> crate::El {
-    use crate::{Styled as _, div};
+/// A computer mark whose status dot is edged with the surrounding surface color.
+pub fn computer_mark_on(
+    server: &RemoteServer,
+    unknown: bool,
+    cutout: impl Into<crate::Color>,
+) -> crate::El {
+    use crate::{Styled as _, div, faded, project_color};
+    let color = project_color(&server.id);
+    let size = COMPUTER_MARK_SIZE;
     div()
+        .relative()
+        .flex_none()
+        .min_h(size)
+        .min_w(size)
+        .aspect_ratio(1.)
+        .px(2.)
+        .py(4.)
+        .rounded((size * 0.25).round())
         .flex_row()
         .items_center()
-        .rounded(6.)
-        .bg("surface")
-        .border_1()
-        .border_color("border")
-        .text_xs()
-        .text_color("text-muted")
-        .tooltip(format!("On {} · {}", server.name, state_label(server, unknown)))
+        .justify_center()
+        .bg(faded(color, 0.2))
+        .text_color(color)
+        .text_size((size * 0.46).round())
+        .bold()
+        .line_height(1.)
+        .nowrap()
+        .tooltip(format!("{} · {}", server.name, state_label(server, unknown)))
+        .child(server.initials.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("?"))
+        .child(
+            div()
+                .absolute()
+                .right(-2.)
+                .bottom(-2.)
+                .size(6.)
+                .rounded_full()
+                .bg(state_dot(server, unknown))
+                .border_1()
+                .border_color(cutout),
+        )
+}
+
+/// The computer's mark, which always leaves room for its initials.
+pub fn computer_chip(server: &RemoteServer, unknown: bool, _shrinkable: bool) -> crate::El {
+    computer_mark(server, unknown)
+}
+
+/// The computer's mark, which takes the same space in a narrow row.
+pub fn computer_chip_in(server: &RemoteServer, unknown: bool, _room: f32) -> crate::El {
+    computer_mark(server, unknown)
+}
+
+/// The computer's mark in a tab or other compact row.
+pub fn computer_dot(server: &RemoteServer, unknown: bool) -> crate::El {
+    computer_mark(server, unknown)
 }
 
 /// The [`computer_chip`] of the computer a pane's `reference` belongs to
@@ -175,8 +169,6 @@ pub fn pane_chip(reference: &str, shrinkable: bool) -> Option<crate::El> {
 pub struct Computers {
     servers: Vec<RemoteServer>,
     unknown: Vec<String>,
-    /// `host::computer_panels` by place, asked when a title needs it.
-    panels: std::cell::RefCell<std::collections::HashMap<String, Vec<host::ExtensionRef>>>,
 }
 
 impl Computers {
@@ -184,7 +176,7 @@ impl Computers {
     pub fn read() -> Self {
         let unknown =
             (host::remote_computers().into_iter()).filter(|c| c.unknown).map(|c| c.id).collect();
-        Computers { servers: host::remote_servers(), unknown, panels: Default::default() }
+        Computers { servers: host::remote_servers(), unknown }
     }
 
     /// [`pane_chip`], from what was read.
@@ -199,29 +191,11 @@ impl Computers {
         Some(computer_chip_in(server, unknown, room))
     }
 
-    /// The title another computer's catalog gives the panel `reference`
-    /// shows (`remote:<server>:panel:…`), as its pane picker lists it there;
-    /// none for anything else, or a panel it doesn't list (now).
+    /// The title of a paired computer's declared panel.
     pub fn panel_title(&self, reference: &str) -> Option<String> {
-        let (server, inner) = computer_reference(reference)?;
+        let (_, inner) = computer_reference(reference)?;
         inner.starts_with("panel:").then_some(())?;
-        // The place it's shown for, as that computer's catalog is asked
-        // for one: its thread, else its project, else the computer itself.
-        let context =
-            reference.rsplit_once("#ctx=").and_then(|(_, c)| crate::json::Value::parse(c));
-        let id = |key| context.as_ref()?.get(key)?.as_str().map(str::to_owned);
-        let place = format!(
-            "{PREFIX}{server}:{}",
-            id("thread").or_else(|| id("project")).unwrap_or_else(|| "/".into())
-        );
-        let mut panels = self.panels.borrow_mut();
-        let offers = panels
-            .entry(place.clone())
-            .or_insert_with(|| host::computer_panels(&place, "").unwrap_or_default());
-        offers
-            .iter()
-            .find(|o| computer_reference(&o.panel).is_some_and(|(_, theirs)| theirs == inner))
-            .map(|o| o.title.clone())
+        host::computer_titles(&[reference.to_owned()]).into_iter().next().flatten()
     }
 
     /// [`computer_dot`] for `reference`, from what was read.
@@ -424,6 +398,7 @@ mod tests {
         let srv = |state, synced| RemoteServer {
             id: "0123456789abcdef".into(),
             name: "Box".into(),
+            initials: None,
             state,
             synced,
         };

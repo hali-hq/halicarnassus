@@ -15,21 +15,6 @@ pub fn server_name(thread: &str) -> String {
     hal_sdk::remote::server_of(thread).map_or_else(|| "another computer".to_owned(), |s| s.name)
 }
 
-/// Compact server badge shown in the pane header beside the thread's title
-/// ([`hal_sdk::remote::computer_chip`], which panes of the computer's panels
-/// draw too). When `shrinkable` is true (e.g. an untitled header where the
-/// layout already truncated the title), the badge can truncate on very
-/// narrow panes so the drawer button beside it is never clipped.
-pub fn header_badge(server: &RemoteServer, unknown: bool, shrinkable: bool) -> El {
-    hal_sdk::remote::computer_chip(server, unknown, shrinkable)
-}
-
-/// [`header_badge`] in `room` px: whole, its name cut short, or its icon
-/// and dot alone ([`hal_sdk::remote::computer_chip_in`]).
-pub fn header_badge_in(server: &RemoteServer, unknown: bool, room: f32) -> El {
-    hal_sdk::remote::computer_chip_in(server, unknown, room)
-}
-
 /// Banner to display above a remote transcript when it is offline, not
 /// recognised, unpaired, syncing, errored, removed or forgotten.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -646,7 +631,13 @@ mod tests {
     use super::*;
 
     fn srv(state: RemoteServerState, synced: bool) -> RemoteServer {
-        RemoteServer { id: "0123456789abcdef".into(), name: "Build box".into(), state, synced }
+        RemoteServer {
+            id: "0123456789abcdef".into(),
+            name: "Build box".into(),
+            initials: None,
+            state,
+            synced,
+        }
     }
 
     fn ts(earlier: u64, loading_earlier: bool, error: Option<&str>) -> RemoteTranscriptState {

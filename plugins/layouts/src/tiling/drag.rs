@@ -555,26 +555,19 @@ impl Tiling {
     }
 
     /// How dragging each pane, and each tab, looks under the pointer: a
-    /// small window with its icon and name, the pane's shape. `catalog`:
-    /// what the panes show (`host::catalog`); `width` × `height`: the
-    /// layout's size in px.
-    pub(super) fn drag_cards(
-        &self,
-        catalog: &[CatalogItem],
-        width: f32,
-        height: f32,
-    ) -> Vec<DragCard> {
+    /// small window with its icon and name, the pane's shape.
+    /// `width` × `height` is the layout's size in px.
+    pub(super) fn drag_cards(&self, cx: &Ctx, width: f32, height: f32) -> Vec<DragCard> {
         if width <= 0. || height <= 0. {
             return Vec::new();
         }
         let card = |payload, show: &str, name: Option<&str>, w, h| {
-            let item = catalog.iter().find(|i| i.entry.reference == show);
-            let title = match (name, item) {
-                (Some(name), _) => name.to_owned(),
-                (None, Some(item)) => item.entry.title.clone(),
-                (None, None) => title_of(&[], show),
-            };
-            let icon = item.and_then(|i| i.entry.icon.clone());
+            let title = name.map_or_else(|| cx.title(show), str::to_owned);
+            let icon = cx
+                .catalog
+                .iter()
+                .find(|i| i.entry.reference == show)
+                .and_then(|i| i.entry.icon.clone());
             DragCard { payload, icon, title, width: w, height: h }
         };
         let mut cards = Vec::new();

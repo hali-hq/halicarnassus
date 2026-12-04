@@ -4,7 +4,13 @@ pub(crate) const A: &str = "0123456789abcdef";
 pub(crate) const B: &str = "fedcba9876543210";
 
 pub(crate) fn info(id: &str, state: ServerState) -> ServerInfo {
-    ServerInfo { id: id.into(), name: format!("server {id}"), state, device_id: None }
+    ServerInfo {
+        id: id.into(),
+        name: format!("server {id}"),
+        initials: None,
+        state,
+        device_id: None,
+    }
 }
 
 pub(crate) fn project(path: &str, threads: &[&str]) -> proto::Project {

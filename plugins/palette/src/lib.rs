@@ -1524,12 +1524,14 @@ mod tests {
                 id: "0123456789abcdef".into(),
                 name: "Linux box".into(),
                 state: host::RemoteServerState::Connected,
+                initials: None,
                 synced: true,
             },
             host::RemoteServer {
                 id: "fedcba9876543210".into(),
                 name: "Office Mac".into(),
                 state: host::RemoteServerState::Offline,
+                initials: None,
                 synced: false,
             },
         ];
@@ -1616,6 +1618,7 @@ mod tests {
         let unknown_computer = host::RemoteComputer {
             id: "fedcba9876543210".into(),
             name: "Office Mac".into(),
+            initials: None,
             state: host::RemoteComputerState::Offline,
             pairing: false,
             digits: None,

@@ -518,19 +518,11 @@ impl Tiling {
         }
         let catalog = host::catalog();
         let computers = OnceCell::new();
+        let titles = super::render::ComputerTitles::read(p.tab_shows());
         tab_list_rows_with(
             p,
             q,
-            |show| {
-                if hal_sdk::remote::computer_reference(show).is_some()
-                    && let Some(title) =
-                        computers.get_or_init(hal_sdk::remote::Computers::read).panel_title(show)
-                {
-                    title
-                } else {
-                    title_of(&catalog, show)
-                }
-            },
+            |show| super::render::title_of_with_panel(&catalog, show, |r| titles.get(r)),
             |show| {
                 hal_sdk::remote::pane_server(show).and_then(|_| {
                     computers
@@ -554,11 +546,12 @@ pub(super) struct TabListRow {
     pub(super) show: String,
     pub(super) title: String,
     pub(super) detail: Option<String>,
+    pub(super) computer: bool,
 }
 
 /// Build the filtered rows of `pane`'s tab-list menu. `one_computer` is
-/// computed once so the computer name is included in the detail and in filter
-/// matching only when tabs span more than one computer (or local + remote).
+/// computed once so computer marks and name matching appear only when tabs
+/// span multiple computers (including this Mac).
 pub(super) fn tab_list_rows_with(
     pane: &Pane,
     query: &str,
@@ -578,13 +571,17 @@ pub(super) fn tab_list_rows_with(
         if !tab_matches_query(name, &shown, computer.as_deref(), q) {
             continue;
         }
-        let (title, detail) = match (name, computer) {
-            (Some(n), Some(c)) => (n.to_owned(), Some(format!("{shown} · {c}"))),
-            (Some(n), None) => (n.to_owned(), Some(shown)),
-            (None, Some(c)) => (shown, Some(c)),
-            (None, None) => (shown, None),
+        let (title, detail) = match name {
+            Some(name) => (name.to_owned(), Some(shown)),
+            None => (shown, None),
         };
-        rows.push(TabListRow { ix, show: show.to_owned(), title, detail });
+        rows.push(TabListRow {
+            ix,
+            show: show.to_owned(),
+            title,
+            detail,
+            computer: computer.is_some(),
+        });
     }
     rows
 }
