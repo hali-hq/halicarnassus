@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796421635,
+  "description": "Subthreads started with `hal thread new --mode plan` can't run commands, so they can't build, test or even `hal thread send` their report back. Agents kept choosing it for read-only reviewers and challengers. The user wants it gone from `hal thread new`.\n\n- `src/plugins/cli_thread.rs` (the `--mode` parser, ~line 414, and the usage text at line 41): refuse `plan` with a message saying to use `auto` and put \"read-only\" in the brief.\n- `src/plugins/skill.rs:301` and `src/dev.rs:3` list the modes too; update them.\n- Plan mode itself stays for people using the composer; this is only about starting threads from `hal`.\n- Open question for the user: `ask` has a similar problem (a background thread stalls on a prompt for every shell read). Drop it from `hal thread new` too?",
+  "id": "T-h7ys",
+  "labels": [
+    "threads"
+  ],
+  "priority": 3,
+  "size": "xs",
+  "status": "todo",
+  "title": "hal thread new: drop --mode plan",
+  "updated": 1796421635
+}
