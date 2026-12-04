@@ -284,6 +284,7 @@ impl Workspaces {
         if sidebar.is_some() && self.tiling().sidebar_width().is_some() {
             self.tiling_mut().match_sidebar(sidebar);
         }
+        self.tiling().scroll_all_current_tabs_into_view();
         true
     }
 

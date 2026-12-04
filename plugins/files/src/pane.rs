@@ -1377,36 +1377,30 @@ impl Pane {
 
     fn context_menu(&self, path: &str, dir: bool, mark: Mark) -> El {
         let here = !self.remote();
+        let item = |label: &str, act: String| ui::menu_item(label).on_click(act);
         let mut menu = menu_box(OverlayAnchor::BelowLeft, "close-menu", "row-menu")
-            .child(menu_item("Copy relative path", false, action("copy-rel", path)))
-            .child(menu_item("Copy full path", false, action("copy-abs", path)))
-            .when(here, |m| {
-                m.child(menu_item("Mention in composer", false, action("mention", path)))
-            });
+            .child(item("Copy relative path", action("copy-rel", path)))
+            .child(item("Copy full path", action("copy-abs", path)))
+            .when(here, |m| m.child(item("Mention in composer", action("mention", path))));
         menu = menu.child(menu_separator());
         if here {
-            menu = menu.child(menu_item(
+            menu = menu.child(item(
                 if dir { "Open in Finder" } else { "Open with default app" },
-                false,
                 action("open", path),
             ));
         }
         if !dir && mark != Mark::None {
-            menu = menu.child(menu_item("Show diff", false, action("show-diff", path)));
+            menu = menu.child(item("Show diff", action("show-diff", path)));
         }
         if !dir && here {
-            menu = menu.child(menu_item(
-                "Open containing folder",
-                false,
-                action("open-folder-of", path),
-            ));
+            menu = menu.child(item("Open containing folder", action("open-folder-of", path)));
         }
         if !dir {
-            menu = menu.child(menu_item("Open in a new pane", false, action("open-in-pane", path)));
-            menu = menu.child(menu_item("Open in a new tab", false, action("open-in-tab", path)));
+            menu = menu.child(item("Open in a new pane", action("open-in-pane", path)));
+            menu = menu.child(item("Open in a new tab", action("open-in-tab", path)));
         }
         if !self.saved.filter.is_empty() {
-            menu = menu.child(menu_item("Show in tree", false, action("reveal", path)));
+            menu = menu.child(item("Show in tree", action("reveal", path)));
         }
         menu
     }

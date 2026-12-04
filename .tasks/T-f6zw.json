@@ -1,5 +1,12 @@
 {
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796342637,
+      "by": "Paulius Imbrasas",
+      "text": "The pane tab strip (plugins/layouts) scrolls horizontally and keeps the current tab in view on every change (click, keys, new tab, drop, close, undo, preview, split/close/sidebar/focus mode, a subthread opening beside its parent). Tabs stop at a readable width (96 px local, 136 px remote) before the strip scrolls; a ⌄ button (⌥⌘T, hal.layouts/list-tabs) with a hairline opens a filterable menu of all tabs. ui::menu_item's .selected(false) now reserves the check slot so hints align. Known limit: an OS window resize doesn't re-scroll (no host event). Branch tab-overflow, reviewed by Opus (code) and Neon (visual).",
+      "thread": "Pairing Macs for session sharing"
+    }
+  ],
   "created": 1796247090,
   "description": "When a pane has more tabs than fit, the strip clips at its end and the current tab can be the clipped one, so you can't see or click which tab you're on. It was already the case; remote tabs (min width 96 px since T-mxmq, for the computer chip) make it likelier. Found in T-mxmq's code review (/tmp/t-mxmq-review-5.md). Scroll the strip to keep the current tab visible when it changes (keyboard or click), and make the overflow reachable (scroll, or a menu of hidden tabs). Plugin: layouts (tiling tab strip).",
   "id": "T-f6zw",
@@ -8,7 +15,7 @@
   ],
   "priority": 4,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Pane tab strip: keep the current tab in view when tabs overflow",
-  "updated": 1796247090
+  "updated": 1796342637
 }

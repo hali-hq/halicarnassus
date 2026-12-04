@@ -503,6 +503,8 @@ impl Tiling {
         self.drag = None;
         self.resize = None;
         self.menu = None;
+        self.tab_menu = None;
+        self.tab_list = None;
         self.query = None;
         self.confirm_close = None;
     }

@@ -17,6 +17,7 @@ impl Tiling {
             return false;
         }
         self.added = Some(Added { pane: id, before, after: self.shape() });
+        self.scroll_all_current_tabs_into_view();
         true
     }
 
@@ -60,7 +61,10 @@ impl Tiling {
             self.focus(id);
             return Some((id, changed));
         }
-        self.reveal_hidden_tab(SIDEBAR).map(|id| (id, true))
+        self.reveal_hidden_tab(SIDEBAR).map(|id| {
+            self.scroll_current_tab_into_view(id);
+            (id, true)
+        })
     }
 
     pub(super) fn place(&mut self, reference: &str, placement: Placement) -> bool {
@@ -80,7 +84,8 @@ impl Tiling {
                 self.focus(id);
                 return changed;
             }
-            if self.reveal_hidden_tab(reference).is_some() {
+            if let Some(id) = self.reveal_hidden_tab(reference) {
+                self.scroll_current_tab_into_view(id);
                 return true;
             }
             if reference == SIDEBAR {
@@ -97,7 +102,10 @@ impl Tiling {
             return changed;
         }
         // A tab behind another in its pane: brought to the front.
-        if placement == Placement::Auto && self.reveal_hidden_tab(reference).is_some() {
+        if placement == Placement::Auto
+            && let Some(id) = self.reveal_hidden_tab(reference)
+        {
+            self.scroll_current_tab_into_view(id);
             return true;
         }
         match (placement, self.target_pane()) {
@@ -449,6 +457,9 @@ impl Tiling {
     /// stays. ⌘Z reopens it. Returns whether the tree changed.
     pub(super) fn request_close(&mut self, pane: u32) -> bool {
         self.menu = None;
+        if self.tab_list.as_ref().is_some_and(|(id, _)| *id == pane) {
+            self.tab_list = None;
+        }
         // A pane with tabs loses its shown tab; the last one closes the pane.
         if self.is_last(pane) {
             return false;
@@ -521,7 +532,13 @@ impl Tiling {
         let Some(target) = pane else {
             let placement = match how {
                 How::Tab => match self.target_pane() {
-                    Some(id) => return self.put_in_tab(id, reference),
+                    Some(id) => {
+                        let res = self.put_in_tab(id, reference);
+                        if let Ok(p) = res {
+                            self.scroll_current_tab_into_view(p);
+                        }
+                        return res;
+                    }
                     None => Placement::Beside,
                 },
                 How::Auto => Placement::Auto,
@@ -551,14 +568,24 @@ impl Tiling {
                 }
                 Ok(id)
             }
-            How::Tab => self.put_in_tab(target, reference),
+            How::Tab => {
+                let res = self.put_in_tab(target, reference);
+                if let Ok(p) = res {
+                    self.scroll_current_tab_into_view(p);
+                }
+                res
+            }
             How::Auto | How::Replace => {
                 let Some(p) = self.root.pane_mut(target) else { return Err(gone()) };
-                match p.tab_showing(reference) {
-                    Some(ix) if how == How::Auto => {
-                        p.switch_tab(ix);
+                let switched = match p.tab_showing(reference) {
+                    Some(ix) if how == How::Auto => p.switch_tab(ix),
+                    _ => {
+                        p.navigate(reference);
+                        false
                     }
-                    _ => p.navigate(reference),
+                };
+                if switched {
+                    self.scroll_current_tab_into_view(target);
                 }
                 Ok(target)
             }
@@ -672,6 +699,12 @@ impl Tiling {
                 self.restore_sizes(&undo.before);
             }
             self.recent.retain(|&id| id != pane);
+            if self.tab_menu.as_ref().is_some_and(|m| m.pane == pane) {
+                self.tab_menu = None;
+            }
+            if self.tab_list.as_ref().is_some_and(|(id, _)| *id == pane) {
+                self.tab_list = None;
+            }
             if self.focused == pane {
                 // Focus the pane used before it, else the one before it in reading order.
                 let ix = order.iter().position(|&id| id == pane).unwrap_or(0);
@@ -679,6 +712,7 @@ impl Tiling {
                     if ix > 0 { order[ix - 1] } else { order.get(1).copied().unwrap_or(0) };
                 self.focused = self.recent.first().copied().unwrap_or(before);
             }
+            self.scroll_all_current_tabs_into_view();
         }
     }
 
@@ -742,18 +776,22 @@ impl Tiling {
             self.focus(id);
             return Some((id, changed));
         }
-        self.reveal_hidden_tab(reference).map(|id| (id, true))
+        self.reveal_hidden_tab(reference).map(|id| {
+            self.scroll_current_tab_into_view(id);
+            (id, true)
+        })
     }
 
-    /// Show `reference` in this tree without host side effects (see
-    /// [`Tiling::open`]).
+    /// Show `reference` in this tree without host side effects apart from
+    /// scrolling the tab strip (see [`Tiling::open`]).
     pub(crate) fn place_auto(&mut self, reference: &str) -> Option<u32> {
         self.place(reference, Placement::Auto);
         self.bring_forward(reference).map(|(id, _)| id)
     }
 
     /// Place an unshown thread, filling an empty picker before adding a pane
-    /// or tab. Leaves the landed pane focused without calling the host.
+    /// or tab. Leaves the landed pane focused without calling the host apart
+    /// from scrolling the tab strip.
     pub(crate) fn place_thread(&mut self, reference: &str, how: How) -> Option<u32> {
         let how = if self
             .target_pane()

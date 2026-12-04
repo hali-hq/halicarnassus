@@ -37,12 +37,15 @@ impl Tiling {
         self.drop_ghost();
         self.resize = None;
         self.menu = None;
+        self.tab_list = None;
+        self.scroll_current_tab_into_view(pane);
         self.refocus_soon();
         true
     }
 
     pub fn leave_focus_mode(&mut self) {
         self.focus_mode = false;
+        self.scroll_all_current_tabs_into_view();
     }
 
     /// The pane focus mode shows, while it's on.

@@ -130,6 +130,7 @@ const TAB_STRIP_H: f32 = TITLEBAR_H;
 const TAB_STRIP_INSET: f32 = (TAB_STRIP_H - 24.) / 2.;
 
 const MAX_TAB_W: f32 = 180.;
+const LOCAL_TAB_MIN_W: f32 = 96.;
 
 /// Panes are islands: rounded, with a gap between them and round the layout.
 /// The focused one's frame is lit.
@@ -529,6 +530,8 @@ pub struct Tiling {
     menu: Option<u32>,
     /// The tab whose menu is open (its name field and Close tab).
     tab_menu: Option<TabMenu>,
+    /// The pane whose tab-list (overflow) menu is open, and its filter menu state.
+    tab_list: Option<(u32, ui::FilterMenu)>,
     /// The pane whose close is waiting for a confirmation (something runs in it).
     confirm_close: Option<u32>,
     /// The pane whose picker is being typed in, and what's typed there.
@@ -630,6 +633,7 @@ impl Tiling {
             recent: vec![base + 3],
             menu: None,
             tab_menu: None,
+            tab_list: None,
             confirm_close: None,
             query: None,
             picked: 0,

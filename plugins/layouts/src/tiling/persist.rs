@@ -201,6 +201,7 @@ impl Persist for Tiling {
             root,
             menu: None,
             tab_menu: None,
+            tab_list: None,
             confirm_close: None,
             query: None,
             picked: 0,

@@ -28,7 +28,11 @@ impl Tiling {
     /// sidebar keeps its width. Returns whether a size changed.
     pub fn equalize(&mut self) -> bool {
         self.added = None;
-        self.root.equalize()
+        let changed = self.root.equalize();
+        if changed {
+            self.scroll_all_current_tabs_into_view();
+        }
+        changed
     }
 
     /// Pane: Flip split: the panes beside the focused one (in its split)
@@ -43,6 +47,7 @@ impl Tiling {
         self.root.simplify();
         self.resize = None;
         self.added = None;
+        self.scroll_all_current_tabs_into_view();
         true
     }
 
@@ -53,6 +58,8 @@ impl Tiling {
         if std::mem::take(&mut self.focus_mode) {
             if self.showing(SIDEBAR).is_none() {
                 self.dock_sidebar();
+            } else {
+                self.scroll_all_current_tabs_into_view();
             }
             return;
         }

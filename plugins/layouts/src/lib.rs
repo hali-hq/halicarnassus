@@ -138,6 +138,7 @@ impl Layouts {
                 self.ws = workspaces::Workspaces::from_tiling(tiling);
             }
             self.ws.publish();
+            self.ws.tiling().scroll_all_current_tabs_into_view();
         }
     }
 
@@ -561,6 +562,7 @@ impl Plugin for Layouts {
             .command("next-tab", "Pane: Next tab", Some("ctrl-tab"))
             .command("previous-tab", "Pane: Previous tab", Some("ctrl-shift-tab"))
             .command("rename-tab", "Pane: Rename tab…", None)
+            .command("list-tabs", "Pane: List tabs…", Some("cmd-alt-t"))
             .command("back", "Pane: Back to what it showed before", Some("cmd-["))
             .command("forward", "Pane: Forward", Some("cmd-]"))
             .command("focus-left", "Pane: Focus the one to the left", Some("cmd-alt-left"))
@@ -661,6 +663,7 @@ impl Plugin for Layouts {
             *self = saved;
             self.loaded = true;
             self.ws.publish();
+            self.ws.tiling().scroll_all_current_tabs_into_view();
         }
         // Panes are islands: gaps between them rather than the lines the
         // host draws (the `divider` token), so those go; the host then draws
@@ -901,6 +904,7 @@ impl Plugin for Layouts {
         self.ws.publish_context();
         self.publish_accent();
         self.publish_command_states();
+        self.ws.tiling_mut().take_tab_list_focus();
         // The workspaces' tabs take the title bar (not in focus mode: the
         // pane's own tabs do). That takes a little of the height, which a
         // drag card, scaled down, doesn't show.
@@ -972,6 +976,7 @@ impl Plugin for Layouts {
                     "new-thread-pane" => self.command(|t| t.new_thread_pane(None)),
                     "new-tab" => self.command(tiling::Tiling::new_tab),
                     "rename-tab" => self.command(tiling::Tiling::rename_tab),
+                    "list-tabs" => self.command(tiling::Tiling::open_tab_list),
                     "next-tab" => self.command(|t| {
                         t.cycle_tab(true);
                     }),

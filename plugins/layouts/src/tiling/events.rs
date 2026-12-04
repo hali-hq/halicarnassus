@@ -22,12 +22,17 @@ impl Tiling {
             if self.tab_menu.as_ref().is_some_and(|m| m.pane == source) {
                 self.tab_menu = None;
             }
+            if self.tab_list.as_ref().is_some_and(|(id, _)| *id == source) {
+                self.tab_list = None;
+            }
             self.focus(target);
+            self.scroll_current_tab_into_view(target);
             return true;
         };
         if let Some(pane) = self.root.take(source) {
             self.root.insert(target, pane, axis, before, &mut self.next_id);
             self.focus(source);
+            self.scroll_all_current_tabs_into_view();
             return true;
         }
         false
@@ -48,7 +53,11 @@ impl Tiling {
                     return false;
                 }
                 let id = id.strip_prefix("tile-").and_then(|s| s.parse().ok());
-                id.is_some_and(|id| self.root.set_sizes(id, sizes))
+                let changed = id.is_some_and(|id| self.root.set_sizes(id, sizes));
+                if changed {
+                    self.scroll_all_current_tabs_into_view();
+                }
+                changed
             }
             // A tab dragged along its strip, into another pane's strip, or
             // out over a pane (see `drag`).
@@ -75,7 +84,11 @@ impl Tiling {
                     return self.drop_tab_into(tab, to_pane, to, after);
                 }
                 let to = drop_place(from, to, drop.edge);
-                self.root.pane_mut(to_pane).is_some_and(|p| p.move_tab(from, to))
+                let moved = self.root.pane_mut(to_pane).is_some_and(|p| p.move_tab(from, to));
+                if moved {
+                    self.scroll_current_tab_into_view(to_pane);
+                }
+                moved
             }
             // Something dropped on a tab strip: a new tab showing it there.
             UiEvent::ReferenceDropped(drop) if drop.action.starts_with("tab-") => {
@@ -121,6 +134,9 @@ impl Tiling {
             }
             UiEvent::Action(action) => self.action(action),
             UiEvent::InputChanged(state) => {
+                if self.tab_list_input_changed(state) {
+                    return false;
+                }
                 if let Some(changed) = self.tab_menu_input(&state.id, &state.text, None) {
                     return changed;
                 }
@@ -147,19 +163,33 @@ impl Tiling {
             // The keyboard went elsewhere (a click in a pane, ⌥⌘ + arrow):
             // resize mode is over, with the sizes as they are.
             UiEvent::InputFocus((id, false)) if id == RESIZE_INPUT => self.end_resize(true),
-            UiEvent::InputKey((state, key)) if state.id == GHOST_INPUT => self.ghost_key(key),
+            UiEvent::InputKey((state, key)) if state.id == GHOST_INPUT => {
+                let changed = self.ghost_key(key);
+                if changed {
+                    self.scroll_all_current_tabs_into_view();
+                }
+                changed
+            }
             UiEvent::InputKey((state, key)) if state.id == RESIZE_INPUT => {
                 let changed = self.resize_key(key);
+                if changed {
+                    self.scroll_all_current_tabs_into_view();
+                }
                 // Over (Enter, Escape): back to the pane.
                 if self.resize.is_none() {
                     self.give_keyboard(self.focused());
                 }
                 changed
             }
-            UiEvent::InputKey((state, key)) => match picker_input(&state.id) {
-                Some(id) => self.picker_key(id, key),
-                None => self.tab_menu_input(&state.id, &state.text, Some(key)).unwrap_or(false),
-            },
+            UiEvent::InputKey((state, key)) => {
+                if let Some(changed) = self.tab_list_key(state, key) {
+                    return changed;
+                }
+                match picker_input(&state.id) {
+                    Some(id) => self.picker_key(id, key),
+                    None => self.tab_menu_input(&state.id, &state.text, Some(key)).unwrap_or(false),
+                }
+            }
             UiEvent::Timer(token) => {
                 if token.starts_with("tile-focus-resize") {
                     if self.resize.is_some() {
@@ -239,6 +269,9 @@ impl Tiling {
             }
             ("tile-menu", Some(id)) => {
                 self.menu = if self.menu == Some(id) { None } else { Some(id) };
+                if self.menu.is_some() {
+                    self.tab_list = None;
+                }
                 self.focus(id);
                 if self.menu.is_some() {
                     self.start_picking(id);
@@ -305,6 +338,14 @@ impl Tiling {
                 false
             }
             ("tab-menu-pick", _) => rest.parse().is_ok_and(|row| self.pick_tab_menu(row)),
+            ("tab-list", Some(id)) => {
+                self.toggle_tab_list(id);
+                false
+            }
+            ("tab-list-close", _) => {
+                self.close_tab_list();
+                false
+            }
             ("tile-preset", Some(id)) => match Preset::from_command(rest) {
                 Some(preset) => {
                     // Its conversation is the one in this pane.

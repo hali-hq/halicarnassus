@@ -145,10 +145,9 @@ fn chip_room(pane_w: Option<f32>, title: &str) -> f32 {
 const PANE_HEADER_CONTROLS_W: f32 = 170.;
 
 /// The narrowest a tab of another computer's pane gets: its padding, close
-/// button and gaps (about 49 px) and its compact chip (32 px), so in a
-/// crowded strip it never draws over the next tab. The strip clips what
-/// doesn't fit at its end, as it does for too many tabs.
-const REMOTE_TAB_MIN_W: f32 = 84.;
+/// button, gaps, compact chip (32 px), and enough room for a readable title
+/// before the strip scrolls and shows the overflow menu.
+const REMOTE_TAB_MIN_W: f32 = 136.;
 
 /// What a pane showing `reference` is called: its catalog title, else (for a
 /// remote thread, which isn't in the local catalog) its remote thread title,
@@ -460,7 +459,7 @@ impl Tiling {
     pub(super) fn tab_strip(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
         let id = pane.id;
         let height = TAB_STRIP_H;
-        let mut strip = div()
+        let strip = div()
             .h(height)
             .flex_none()
             .flex_row()
@@ -472,15 +471,28 @@ impl Tiling {
             .overflow_hidden()
             .when(top, |d| d.window_drag())
             .when(!cx.previewing_reference(), |d| d.reference_drop_target(action("tab-strip", id)));
+        let mut tabs = div()
+            .id(tab_strip_scroll_id(id))
+            .flex_row()
+            .items_center()
+            .gap(2.)
+            .min_w_0()
+            .shrink(1.)
+            .scroll_x();
         let menu = self.tab_menu_target();
         let landing = self.landing_tab(pane);
         // Every tab on one other computer: the pane's title names it once,
         // and the tabs keep their room for their titles.
         let shows = pane.tab_shows();
+        let tab_count = shows.len();
         let one_computer =
             shows.first().and_then(|s| hal_sdk::remote::pane_server(s)).is_some_and(|first| {
                 shows.iter().all(|s| hal_sdk::remote::pane_server(s) == Some(first))
             });
+        // Floor width estimate for overflow detection: errs toward showing the
+        // overflow button (status marks reserve +16 px) rather than hiding it
+        // when tabs clip.
+        let mut needed_tabs_w = 2. * tab_count.saturating_sub(1) as f32;
         for (ix, (show, name)) in shows.into_iter().zip(pane.tab_names()).enumerate() {
             let current = ix == pane.current_tab();
             let shown = cx.title(show);
@@ -498,14 +510,16 @@ impl Tiling {
             // Another computer's: its compact chip (the pane's title has the
             // whole one), and a tab wide enough for it.
             let chip = if one_computer { None } else { cx.dot(show) };
-            let min_w = if chip.is_some() { REMOTE_TAB_MIN_W } else { 48. };
+            let min_w = if chip.is_some() { REMOTE_TAB_MIN_W } else { LOCAL_TAB_MIN_W };
             // The shown tab too, so a tab doesn't change width as it's picked.
             let status = cx
                 .catalog
                 .iter()
                 .find(|i| i.entry.reference == show)
-                .and_then(|i| i.entry.status.clone());
-            strip = strip.child(
+                .and_then(|i| i.entry.status.clone())
+                .filter(|s| s.kind != StatusKind::Info);
+            needed_tabs_w += min_w + if status.is_some() { 16. } else { 0. };
+            tabs = tabs.child(
                 div()
                     .relative()
                     .flex_row()
@@ -545,7 +559,7 @@ impl Tiling {
                     .when(!cx.previewing_reference(), |d| {
                         d.reference_drop_target(format!("tab-drop:{id}:{ix}"))
                     })
-                    .when_some(status.filter(|s| s.kind != StatusKind::Info), |d, status| {
+                    .when_some(status, |d, status| {
                         d.child(
                             div().text_color(status_color(status.kind)).child(status_mark(&status)),
                         )
@@ -575,8 +589,18 @@ impl Tiling {
                     .when(menu == Some((id, ix)), |d| d.child(self.tab_menu(id, &shown))),
             );
         }
+        let tabs =
+            tabs.when_some(self.incoming_tab(pane), |d, show| d.child(ghost_tab(&cx.title(show))));
+        let tab_list_open = self.tab_list_open(id);
+        let overflows = cx
+            .width(id)
+            .is_some_and(|w| tab_strip_overflows(w, top && left, cx.bare, needed_tabs_w));
         let strip = strip
-            .when_some(self.incoming_tab(pane), |d, show| d.child(ghost_tab(&cx.title(show))))
+            .child(tabs)
+            // When overflowing, visually separate the scrolling tab area from
+            // the pinned `+` / overflow controls so a clipped tab's `×` never
+            // sits flush against `+`.
+            .when(overflows, |d| d.child(div().flex_none().w(1.).h(14.).mx(4.).bg("border")))
             .child(
                 div()
                     .flex_none()
@@ -591,6 +615,31 @@ impl Tiling {
                     .on_click(action("tab-new", id))
                     .child(icon("plus").size(12.)),
             )
+            .when(overflows || tab_list_open, |d| {
+                d.child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(
+                            div()
+                                .flex_none()
+                                .size(22.)
+                                .rounded(5.)
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .when(tab_list_open, |d| d.bg("surface-hover").text_color("text"))
+                                .when(!tab_list_open, |d| {
+                                    d.text_color("text-faint")
+                                        .hover(|s| s.bg("surface-hover").text_color("text"))
+                                })
+                                .tooltip("All tabs  ⌥⌘T")
+                                .on_click(action("tab-list", id))
+                                .child(icon("chevron-down").size(12.)),
+                        )
+                        .when(tab_list_open, |d| d.child(self.tab_list_menu(pane, cx))),
+                )
+            })
             // Focus mode has no header: put the exit button on the right of
             // the tab strip, and hang "Close this pane?" from it too.
             .when(cx.bare, |d| {
@@ -1079,6 +1128,84 @@ impl Tiling {
         }
         menu
     }
+
+    /// The tab-list (overflow) menu for `pane`: filterable list of all tabs in
+    /// strip order, with the current tab checked and ⌘1…⌘0 hints.
+    pub(super) fn tab_list_menu(&self, pane: &Pane, cx: &Ctx) -> El {
+        let Some(menu) = self.tab_list_menu_state(pane.id) else {
+            return div();
+        };
+        let id = pane.id;
+        let current = pane.current_tab();
+        let query = menu.query();
+        let picked = menu.picked();
+        let rows: Vec<_> = tab_list_rows_with(
+            pane,
+            query,
+            |show| cx.title(show),
+            |show| {
+                hal_sdk::remote::pane_server(show).and_then(|_| {
+                    cx.computers
+                        .get_or_init(hal_sdk::remote::Computers::read)
+                        .of(show)
+                        .map(|(s, _)| s.name.clone())
+                })
+            },
+        )
+        .into_iter()
+        .enumerate()
+        .map(|(row_ix, row)| {
+            let status = cx
+                .catalog
+                .iter()
+                .find(|i| i.entry.reference == row.show)
+                .and_then(|i| i.entry.status.clone())
+                .filter(|s| s.kind != StatusKind::Info);
+            let mut item = ui::menu_item(row.title)
+                .selected(row.ix == current)
+                .highlighted(row_ix == picked)
+                .on_click(format!("tab-go:{id}:{}", row.ix));
+            if let Some(status) = status {
+                item = item.leading(
+                    div().text_color(status_color(status.kind)).child(status_mark(&status)),
+                );
+            }
+            if let Some(detail) = row.detail {
+                item = item.detail(detail);
+            }
+            if row.ix < TAB_NUMBERS {
+                item = item.hint(format!("⌘{}", (row.ix + 1) % TAB_NUMBERS));
+            }
+            item
+        })
+        .collect();
+        menu.view_ref(OverlayAnchor::BelowRight, "tab-list-close", "Filter tabs…")
+            .width(280.)
+            .empty("No matching tabs")
+            .rows(rows)
+            .into_el()
+    }
+}
+
+/// Whether `needed_tabs_w` (sum of tab minimum widths plus inter-tab gaps)
+/// exceeds the width available for tabs in a pane of width `pane_w`.
+pub(super) fn tab_strip_overflows(
+    pane_w: f32,
+    traffic_lights: bool,
+    bare: bool,
+    needed_tabs_w: f32,
+) -> bool {
+    let pl = if traffic_lights { TRAFFIC_LIGHTS_W } else { TAB_STRIP_INSET };
+    let pr = TAB_STRIP_INSET;
+    let plus_w = 22. + 2.;
+    let bare_w = if bare { 24. + 2. } else { 0. };
+    // Non-bare panes sit inside a 1 px border on each side, plus up to a few
+    // pixels of split/subpixel rounding; subtract them so the overflow control
+    // appears before a tab clips at the edge.
+    let frame_w = if bare { 0. } else { 2. };
+    let slack_w = 4.;
+    let available = pane_w - pl - pr - plus_w - bare_w - frame_w - slack_w;
+    needed_tabs_w > available
 }
 
 /// The id of pane `pane`'s island in workspace `workspace`: what its focus rim

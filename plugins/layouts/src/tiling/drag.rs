@@ -379,6 +379,10 @@ impl Tiling {
             return false;
         };
         self.focus(pane);
+        self.scroll_current_tab_into_view(pane);
+        if from != pane {
+            self.scroll_current_tab_into_view(from);
+        }
         true
     }
 
@@ -406,6 +410,8 @@ impl Tiling {
             p.insert_tab(onto + usize::from(after), tab, true);
         }
         self.focus(to);
+        self.scroll_current_tab_into_view(to);
+        self.scroll_current_tab_into_view(from);
         true
     }
 

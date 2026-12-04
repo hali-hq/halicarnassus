@@ -2,7 +2,42 @@
 
 use super::*;
 
+/// The scrolling container of pane `pane`'s tab strip, for `scroll_to_child`.
+pub(super) fn tab_strip_scroll_id(pane: u32) -> String {
+    format!("tab-strip-scroll-{pane}")
+}
+
+/// The filter input of pane `pane`'s tab-list (overflow) menu.
+pub(super) fn tab_list_input(pane: u32) -> String {
+    format!("tab-list-{pane}")
+}
+
 impl Tiling {
+    /// Scroll target for `pane`'s current tab, if it has a tab strip.
+    pub(super) fn tab_strip_scroll_target(&self, pane: u32) -> Option<(String, u32)> {
+        let p = self.root.pane(pane)?;
+        (p.tab_count() > 1).then(|| {
+            (tab_strip_scroll_id(pane), u32::try_from(p.current_tab()).unwrap_or(u32::MAX))
+        })
+    }
+
+    /// Scroll `pane`'s tab strip so its current tab is in view (when it has one).
+    pub(super) fn scroll_current_tab_into_view(&self, pane: u32) {
+        let Some((id, ix)) = self.tab_strip_scroll_target(pane) else { return };
+        #[cfg(target_arch = "wasm32")]
+        host::scroll_to_child(&id, ix);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = (id, ix);
+    }
+
+    /// Scroll every multi-tab pane's strip in this tiling to its current tab
+    /// (called on load and workspace switch, never during `render`).
+    pub fn scroll_all_current_tabs_into_view(&self) {
+        for id in self.pane_ids() {
+            self.scroll_current_tab_into_view(id);
+        }
+    }
+
     /// A tab that isn't shown but shows `reference`: its pane and place.
     pub(super) fn hidden_tab_showing(&self, reference: &str) -> Option<(u32, usize)> {
         self.pane_ids().into_iter().find_map(|id| {
@@ -28,6 +63,7 @@ impl Tiling {
         let switched = p.switch_tab(ix);
         let show = p.show.clone();
         self.menu = None;
+        self.tab_list = None;
         self.query = None;
         self.confirm_close = None;
         let focused = self.focus_pane(pane);
@@ -36,8 +72,9 @@ impl Tiling {
     }
 
     /// Pane `pane` shows another tab now (`show`): it becomes the active
-    /// thread if it's one, and gets the keyboard.
+    /// thread if it's one, gets the keyboard, and scrolls its tab into view.
     pub(super) fn after_tab_change(&mut self, pane: u32, show: &str) {
+        self.scroll_current_tab_into_view(pane);
         if show.is_empty() {
             self.start_picking(pane);
             return;
@@ -59,10 +96,17 @@ impl Tiling {
         if !self.close_tab_undoably(pane, ix) {
             return false;
         }
+        if self.root.pane(pane).is_none_or(|p| p.tab_count() < 2)
+            && self.tab_list.as_ref().is_some_and(|(id, _)| *id == pane)
+        {
+            self.tab_list = None;
+        }
         let show = self.root.pane(pane).map(|p| p.show.clone()).unwrap_or_default();
         if shown {
             self.focus(pane);
             self.after_tab_change(pane, &show);
+        } else {
+            self.scroll_current_tab_into_view(pane);
         }
         true
     }
@@ -79,7 +123,9 @@ impl Tiling {
         let Some(p) = self.root.pane_mut(pane) else { return false };
         p.add_last_tab("");
         self.menu = None;
+        self.tab_list = None;
         self.focus(pane);
+        self.scroll_current_tab_into_view(pane);
         self.start_picking(pane);
         true
     }
@@ -104,6 +150,7 @@ impl Tiling {
         let show = p.show.clone();
         self.menu = None;
         self.tab_menu = None;
+        self.tab_list = None;
         self.query = None;
         self.confirm_close = None;
         self.focus_pane(pane);
@@ -168,6 +215,7 @@ impl Tiling {
     pub(crate) fn tab_with_ancestor(&mut self, pane: u32, reference: &str) -> Option<u32> {
         self.root.pane_mut(pane)?.add_tab(reference);
         self.focus(pane);
+        self.scroll_current_tab_into_view(pane);
         Some(pane)
     }
 
@@ -286,6 +334,7 @@ impl Tiling {
         let Some(show) = p.tab_shows().get(ix).map(|s| (*s).to_owned()) else { return };
         let name = p.tab_names()[ix].unwrap_or_default().to_owned();
         self.menu = None;
+        self.tab_list = None;
         self.tab_menu = Some(TabMenu { pane, ix, show, picked: None });
         host::set_input_text(&tab_name_input(pane), &name);
         host::set_timer(30, &format!("tab-focus-name:{pane}"));
@@ -370,6 +419,191 @@ impl Tiling {
             _ => false,
         })
     }
+
+    // ---- Overflow tab list menu ---------------------------------------------
+
+    /// Whether pane `pane`'s tab-list menu is open.
+    pub(super) fn tab_list_open(&self, pane: u32) -> bool {
+        self.tab_list.as_ref().is_some_and(|(id, m)| *id == pane && m.is_open())
+    }
+
+    /// The open tab-list menu for `pane`, if it's open.
+    pub(super) fn tab_list_menu_state(&self, pane: u32) -> Option<&ui::FilterMenu> {
+        self.tab_list.as_ref().and_then(|(id, m)| (*id == pane && m.is_open()).then_some(m))
+    }
+
+    /// Open (or close) pane `pane`'s tab-list menu, highlighting its current tab.
+    pub fn toggle_tab_list(&mut self, pane: u32) {
+        if self.tab_list_open(pane) {
+            self.close_tab_list();
+            return;
+        }
+        let Some(p) = self.root.pane(pane).filter(|p| p.tab_count() > 1) else {
+            return;
+        };
+        let current = p.current_tab();
+        self.menu = None;
+        self.tab_menu = None;
+        self.confirm_close = None;
+        self.focus_pane(pane);
+        let mut menu = ui::FilterMenu::new();
+        menu.open(tab_list_input(pane), current);
+        self.tab_list = Some((pane, menu));
+    }
+
+    /// ⌥⌘T (Pane: List tabs…): open or close the tab-list menu on the pane
+    /// commands act on (when it has more than one tab).
+    pub fn open_tab_list(&mut self) {
+        let pane = self.command_pane();
+        self.toggle_tab_list(pane);
+    }
+
+    /// Close the tab-list menu and return keyboard focus to the pane.
+    pub(super) fn close_tab_list(&mut self) {
+        if let Some((pane, mut menu)) = self.tab_list.take() {
+            menu.close();
+            self.give_keyboard(pane);
+        }
+    }
+
+    /// Consume any pending focus-on-open for the tab-list filter input (called
+    /// from `&mut self` `Plugin::render` before drawing).
+    pub fn take_tab_list_focus(&mut self) {
+        if let Some((_, menu)) = &mut self.tab_list {
+            menu.take_focus();
+        }
+    }
+
+    /// Handle `UiEvent::InputChanged` if it belongs to the tab-list filter.
+    pub(super) fn tab_list_input_changed(&mut self, state: &InputState) -> bool {
+        self.tab_list.as_mut().is_some_and(|(_, menu)| menu.on_input_changed(state))
+    }
+
+    /// Handle `UiEvent::InputKey` if it belongs to the tab-list filter.
+    /// Returns `None` if `state` isn't that filter; else whether the tree changed.
+    pub(super) fn tab_list_key(&mut self, state: &InputState, key: &str) -> Option<bool> {
+        let (pane, query) = {
+            let (pane, menu) = self.tab_list.as_ref()?;
+            if !menu.is_open() || menu.filter_id() != state.id {
+                return None;
+            }
+            (*pane, menu.query().to_owned())
+        };
+        let matched = self.tab_list_matching_indices(pane, &query);
+        let action = self.tab_list.as_mut()?.1.on_key(state, key, matched.len());
+        Some(match action {
+            ui::FilterAction::Submit(row) => {
+                if let Some(&ix) = matched.get(row) {
+                    self.show_tab(pane, ix)
+                } else {
+                    self.close_tab_list();
+                    false
+                }
+            }
+            ui::FilterAction::Close => {
+                self.close_tab_list();
+                false
+            }
+            _ => false,
+        })
+    }
+
+    /// Strip indices of `pane`'s tabs matching `query`. When `query` is empty,
+    /// returns all tabs with no host calls.
+    fn tab_list_matching_indices(&self, pane: u32, query: &str) -> Vec<usize> {
+        let Some(p) = self.root.pane(pane) else { return Vec::new() };
+        let q = query.trim();
+        if q.is_empty() {
+            return (0..p.tab_count()).collect();
+        }
+        let catalog = host::catalog();
+        let computers = OnceCell::new();
+        tab_list_rows_with(
+            p,
+            q,
+            |show| {
+                if hal_sdk::remote::computer_reference(show).is_some()
+                    && let Some(title) =
+                        computers.get_or_init(hal_sdk::remote::Computers::read).panel_title(show)
+                {
+                    title
+                } else {
+                    title_of(&catalog, show)
+                }
+            },
+            |show| {
+                hal_sdk::remote::pane_server(show).and_then(|_| {
+                    computers
+                        .get_or_init(hal_sdk::remote::Computers::read)
+                        .of(show)
+                        .map(|(s, _)| s.name.clone())
+                })
+            },
+        )
+        .into_iter()
+        .map(|row| row.ix)
+        .collect()
+    }
+}
+
+/// One row of a pane's tab-list (overflow) menu, shared between rendering and
+/// keyboard filtering so Enter and arrow counts always match what's drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TabListRow {
+    pub(super) ix: usize,
+    pub(super) show: String,
+    pub(super) title: String,
+    pub(super) detail: Option<String>,
+}
+
+/// Build the filtered rows of `pane`'s tab-list menu. `one_computer` is
+/// computed once so the computer name is included in the detail and in filter
+/// matching only when tabs span more than one computer (or local + remote).
+pub(super) fn tab_list_rows_with(
+    pane: &Pane,
+    query: &str,
+    mut title_for: impl FnMut(&str) -> String,
+    mut computer_for: impl FnMut(&str) -> Option<String>,
+) -> Vec<TabListRow> {
+    let shows = pane.tab_shows();
+    let one_computer = shows
+        .first()
+        .and_then(|s| hal_sdk::remote::pane_server(s))
+        .is_some_and(|first| shows.iter().all(|s| hal_sdk::remote::pane_server(s) == Some(first)));
+    let q = query.trim();
+    let mut rows = Vec::new();
+    for (ix, (show, name)) in shows.into_iter().zip(pane.tab_names()).enumerate() {
+        let shown = title_for(show);
+        let computer = if one_computer { None } else { computer_for(show) };
+        if !tab_matches_query(name, &shown, computer.as_deref(), q) {
+            continue;
+        }
+        let (title, detail) = match (name, computer) {
+            (Some(n), Some(c)) => (n.to_owned(), Some(format!("{shown} · {c}"))),
+            (Some(n), None) => (n.to_owned(), Some(shown)),
+            (None, Some(c)) => (shown, Some(c)),
+            (None, None) => (shown, None),
+        };
+        rows.push(TabListRow { ix, show: show.to_owned(), title, detail });
+    }
+    rows
+}
+
+/// Whether a tab matches the tab-list filter `query` (case-insensitive
+/// substring against its custom name, shown title, or computer name).
+pub(super) fn tab_matches_query(
+    name: Option<&str>,
+    shown: &str,
+    computer: Option<&str>,
+    query: &str,
+) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    name.is_some_and(|n| n.to_lowercase().contains(&q))
+        || shown.to_lowercase().contains(&q)
+        || computer.is_some_and(|c| c.to_lowercase().contains(&q))
 }
 
 /// `<prefix><pane>:<tab>` (a tab's drag payload or drop action).

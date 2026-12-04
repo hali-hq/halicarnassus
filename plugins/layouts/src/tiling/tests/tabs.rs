@@ -296,3 +296,134 @@ fn a_new_tab_goes_at_the_end_of_the_strip() {
         assert_eq!((p.current_tab(), p.show.as_str()), (3, "d"));
     }
 }
+
+fn empty_ctx(widths: Vec<(u32, f32)>) -> Ctx {
+    Ctx {
+        catalog: Vec::new(),
+        recent: OnceCell::new(),
+        active: OnceCell::new(),
+        live: OnceCell::new(),
+        threads: OnceCell::new(),
+        now: OnceCell::new(),
+        computers: OnceCell::new(),
+        open: Vec::new(),
+        panes: 2,
+        focused: 3,
+        ghost: None,
+        widths,
+        glow: None,
+        bare: false,
+        numbered: Vec::new(),
+        workspace: 0,
+        dragging: None,
+    }
+}
+
+#[test]
+fn tab_strip_scroll_box_holds_tabs_in_strip_order_for_scroll_to_child() {
+    let mut t = Tiling::default();
+    let shows = ["t1", "t2", "t3", "t4", "t5"];
+    let mut pane = tabbed(&shows, 3);
+    pane.id = 3;
+    *t.root.pane_mut(3).unwrap() = pane.clone();
+    let cx = empty_ctx(vec![(3, 600.)]);
+    let nodes = t.tab_strip(&pane, false, false, &cx).into_nodes();
+
+    let scroll = nodes
+        .iter()
+        .find(|n| n.id.as_deref() == Some("tab-strip-scroll-3"))
+        .expect("tab strip has a scrolling container");
+    assert!(scroll.style.iter().any(|s| matches!(s, Style::ScrollX)));
+    assert_eq!(scroll.children.len(), shows.len());
+    for (ix, &child_idx) in scroll.children.iter().enumerate() {
+        let child = &nodes[child_idx as usize];
+        let click =
+            child.on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.as_str());
+        assert_eq!(click, Some(format!("tab-go:3:{ix}").as_str()));
+    }
+    assert_eq!(t.tab_strip_scroll_target(3), Some(("tab-strip-scroll-3".into(), 3)));
+}
+
+#[test]
+fn tab_strip_overflow_button_appears_only_when_tabs_overflow() {
+    let mut t = Tiling::default();
+    let shows = ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8"];
+    let mut pane = tabbed(&shows, 7);
+    pane.id = 3;
+    *t.root.pane_mut(3).unwrap() = pane.clone();
+
+    // Wide pane: 8 * 96 + 7 * 2 = 782 px fits easily in 900 px.
+    let wide = t.tab_strip(&pane, false, false, &empty_ctx(vec![(3, 900.)])).into_nodes();
+    assert!(
+        !wide
+            .iter()
+            .any(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == "tab-list:3")),
+        "overflow button should not appear when tabs fit"
+    );
+
+    // Narrow pane: 782 px > 600 - 20 - 24 = 556 px -> overflows.
+    let narrow = t.tab_strip(&pane, false, false, &empty_ctx(vec![(3, 600.)])).into_nodes();
+    let overflow_btn = narrow
+        .iter()
+        .find(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == "tab-list:3"))
+        .expect("overflow button should appear when tabs overflow");
+    assert_eq!(overflow_btn.tooltip.as_deref(), Some("All tabs  ⌥⌘T"));
+}
+
+#[test]
+fn tab_strip_overflows_accounts_for_traffic_lights_and_bare_mode() {
+    // 4 local tabs: 4 * 96 + 3 * 2 = 390 px.
+    let needed = 4. * LOCAL_TAB_MIN_W + 3. * 2.;
+    // 450 px without traffic lights: 450 - 10 - 10 - 24 - 2 (border) - 4 (slack) = 400 px -> fits.
+    assert!(!tab_strip_overflows(450., false, false, needed));
+    // Within 4 px of the raw inner width (438 - 44 = 394 px): border + slack tips it into overflow.
+    assert!(tab_strip_overflows(438., false, false, needed));
+    // With traffic lights (88 px left): 450 - 88 - 10 - 24 - 2 - 4 = 322 px -> overflows.
+    assert!(tab_strip_overflows(450., true, false, needed));
+    // In focus mode (bare, 26 px exit button): 450 - 10 - 10 - 24 - 26 - 4 = 376 px -> overflows.
+    assert!(tab_strip_overflows(450., false, true, needed));
+}
+
+#[test]
+fn tab_matches_query_checks_name_title_and_computer() {
+    assert!(tab_matches_query(None, "Alpha", None, ""));
+    assert!(tab_matches_query(None, "Alpha", None, "alp"));
+    assert!(tab_matches_query(Some("Custom"), "Alpha", None, "cust"));
+    assert!(tab_matches_query(Some("Custom"), "Alpha", None, "ALP"));
+    assert!(tab_matches_query(None, "Alpha", Some("Ada's MacBook"), "macbook"));
+    assert!(!tab_matches_query(Some("Custom"), "Alpha", Some("Ada's MacBook"), "beta"));
+}
+
+#[test]
+fn tab_list_rows_omits_computer_from_filter_when_all_tabs_share_one_computer() {
+    let remote_only =
+        tabbed(&["remote:srv1:panel:hal.files/files", "remote:srv1:panel:hal.tasks/tasks"], 0);
+    let title = |s: &str| s.rsplit('/').next().unwrap_or(s).to_owned();
+    let computer =
+        |s: &str| hal_sdk::remote::pane_server(s).map(|_| "Ada's MacBook Pro".to_owned());
+    // All tabs on one computer: computer name is not shown or matched.
+    let rows = tab_list_rows_with(&remote_only, "ada", title, computer);
+    assert!(rows.is_empty());
+    let all = tab_list_rows_with(&remote_only, "", title, computer);
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().all(|r| r.detail.is_none()));
+
+    // Mixed local + remote tabs: computer name is shown and matched.
+    let mixed = tabbed(&["panel:hal.files/files", "remote:srv1:panel:hal.tasks/tasks"], 0);
+    let rows = tab_list_rows_with(&mixed, "ada", title, computer);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].ix, 1);
+    assert_eq!(rows[0].detail.as_deref(), Some("Ada's MacBook Pro"));
+}
+
+#[test]
+fn tab_with_ancestor_targets_the_new_tab_for_scrolling() {
+    let mut t = Tiling::default();
+    let mut pane = tabbed(&["thread:parent", "thread:other"], 0);
+    pane.id = 3;
+    *t.root.pane_mut(3).unwrap() = pane;
+    assert_eq!(t.tab_with_ancestor(3, "thread:child"), Some(3));
+    let expected = u32::try_from(t.root.pane(3).unwrap().current_tab()).unwrap();
+    assert_eq!(t.root.pane(3).unwrap().show, "thread:child");
+    assert_eq!(t.tab_strip_scroll_target(3), Some(("tab-strip-scroll-3".into(), expected)));
+}

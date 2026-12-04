@@ -135,7 +135,7 @@ pub struct MenuItem {
     description: Option<String>,
     font_family: Option<String>,
     color: Option<String>,
-    selected: bool,
+    selected: Option<bool>,
     highlighted: bool,
     tooltip: Option<String>,
     action: Option<String>,
@@ -153,7 +153,7 @@ impl MenuItem {
             description: None,
             font_family: None,
             color: None,
-            selected: false,
+            selected: None,
             highlighted: false,
             tooltip: None,
             action: None,
@@ -215,10 +215,12 @@ impl MenuItem {
         self
     }
 
-    /// Mark this row as the currently active/chosen value: draws a trailing
-    /// accent checkmark on the right and tints any leading icon `"accent"`.
+    /// Mark whether this row is the currently active/chosen value: draws a
+    /// trailing accent checkmark when `true` and tints any leading icon
+    /// `"accent"`, or reserves the checkmark slot when `false` so right-aligned
+    /// hints stay in one column across rows of a checkable menu.
     pub fn selected(mut self, selected: bool) -> Self {
-        self.selected = selected;
+        self.selected = Some(selected);
         self
     }
 
@@ -247,7 +249,7 @@ impl MenuItem {
     pub fn into_el(self) -> El {
         let two_line = self.description.is_some();
         let label_color = self.color.unwrap_or_else(|| "text".into());
-        let icon_color = if self.selected { "accent" } else { "text-faint" };
+        let icon_color = if self.selected == Some(true) { "accent" } else { "text-faint" };
 
         let mut row = div()
             .flex_none()
@@ -326,14 +328,16 @@ impl MenuItem {
             );
         }
 
-        if self.selected {
-            row = row.child(
+        if let Some(selected) = self.selected {
+            row = row.child(if selected {
                 icon("check")
                     .size(14.)
                     .text_color("accent")
                     .flex_none()
-                    .when(two_line, |d| d.mt(2.)),
-            );
+                    .when(two_line, |d| d.mt(2.))
+            } else {
+                div().w(14.).flex_none()
+            });
         }
 
         row
@@ -1534,6 +1538,20 @@ mod tests {
             .into_el()
             .into_nodes();
         assert!(emp.iter().any(|n| matches!(&n.kind, NodeKind::Text(t) if t.selectable)));
+    }
+
+    #[test]
+    fn menu_item_reserves_check_slot_when_selected_is_set() {
+        let plain = menu_item("Split").hint("⌘D").into_el().into_nodes();
+        let unchecked = menu_item("Tab 2").hint("⌘2").selected(false).into_el().into_nodes();
+        let checked = menu_item("Tab 1").hint("⌘1").selected(true).into_el().into_nodes();
+
+        // Plain row has label + hint (2 children); checkable rows have label + hint + check/spacer (3).
+        assert_eq!(plain.last().unwrap().children.len(), 2);
+        assert_eq!(unchecked.last().unwrap().children.len(), 3);
+        assert_eq!(checked.last().unwrap().children.len(), 3);
+        assert!(checked.iter().any(|n| matches!(&n.kind, NodeKind::Icon(i) if i == "check")));
+        assert!(!unchecked.iter().any(|n| matches!(&n.kind, NodeKind::Icon(i) if i == "check")));
     }
 
     #[test]
