@@ -20,10 +20,19 @@ pub fn to_esc(
 ) -> Option<Cow<'static, str>> {
     let m = &keystroke.modifiers;
     if m.platform {
-        return None;
+        return mac_editing(keystroke).map(Cow::Borrowed);
     }
     let (shift, alt, ctrl) = (m.shift, m.alt, m.control);
     let plain = !shift && !alt && !ctrl;
+    // ⌥← and ⌥→ move by word, as Terminal.app and iTerm send them: the
+    // readline and zsh bindings for meta-b and meta-f.
+    if alt && !shift && !ctrl {
+        match keystroke.key.as_str() {
+            "left" => return Some(Cow::Borrowed("\x1bb")),
+            "right" => return Some(Cow::Borrowed("\x1bf")),
+            _ => {}
+        }
+    }
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
     let key = keystroke.key.as_str();
 
@@ -144,6 +153,23 @@ pub fn to_esc(
     None
 }
 
+/// The line-editing ⌘ keys macOS text fields have, as the control keys a
+/// shell's line editor knows: ⌘← and ⌘→ to the start and end of the line
+/// (ctrl-a, ctrl-e), ⌘⌫ deletes back to its start (ctrl-u). Other ⌘
+/// combinations are the app's.
+fn mac_editing(keystroke: &Keystroke) -> Option<&'static str> {
+    let m = &keystroke.modifiers;
+    if m.control || m.alt || m.shift {
+        return None;
+    }
+    match keystroke.key.as_str() {
+        "left" => Some("\x01"),
+        "right" => Some("\x05"),
+        "backspace" => Some("\x15"),
+        _ => None,
+    }
+}
+
 /// The US-layout character a shifted key types (option-as-meta loses the
 /// platform's own mapping, so do the common ones).
 fn shifted(c: char) -> char {
@@ -201,9 +227,24 @@ mod tests {
         assert_eq!(n("space"), None);
         assert_eq!(n("cmd-k"), None);
         assert_eq!(n("cmd-v"), None);
-        assert_eq!(n("cmd-up"), None);
-        // The app binds ctrl-` (new terminal): leave it to the binding.
+        assert_eq!(n("cmd-up"), None, "scrolls, in the view");
+        // The app binds ctrl-` (toggle terminal) and ctrl-~ (new terminal):
+        // leave them to the bindings.
         assert_eq!(n("ctrl-`"), None);
+        assert_eq!(n("ctrl-shift-`"), None);
+    }
+
+    #[test]
+    fn mac_line_editing_keys() {
+        assert_eq!(n("cmd-left").as_deref(), Some("\x01"));
+        assert_eq!(n("cmd-right").as_deref(), Some("\x05"));
+        assert_eq!(n("cmd-backspace").as_deref(), Some("\x15"));
+        assert_eq!(n("alt-left").as_deref(), Some("\x1bb"));
+        assert_eq!(n("alt-right").as_deref(), Some("\x1bf"));
+        // With more modifiers they stay what they were.
+        assert_eq!(n("cmd-shift-left"), None);
+        assert_eq!(n("alt-shift-left").as_deref(), Some("\x1b[1;4D"));
+        assert_eq!(n("ctrl-alt-right").as_deref(), Some("\x1b[1;7C"));
     }
 
     #[test]
@@ -233,7 +274,9 @@ mod tests {
             assert_eq!(n(key), Some(format!("\x1b[{letter}")));
             assert_eq!(esc(key, TermMode::APP_CURSOR), Some(format!("\x1bO{letter}")));
             assert_eq!(n(&format!("shift-{key}")), Some(format!("\x1b[1;2{letter}")));
-            assert_eq!(n(&format!("alt-{key}")), Some(format!("\x1b[1;3{letter}")));
+            if !matches!(key, "left" | "right") {
+                assert_eq!(n(&format!("alt-{key}")), Some(format!("\x1b[1;3{letter}")));
+            }
             assert_eq!(n(&format!("ctrl-{key}")), Some(format!("\x1b[1;5{letter}")));
             // Modified keys ignore app cursor mode.
             assert_eq!(

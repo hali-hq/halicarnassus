@@ -2928,8 +2928,8 @@ interface host {
     /// A layout without this method gets `open(reference, auto)` instead.
     open-navigate: func(reference: reference);
     /// Ask for something to stop being shown: the layout closes the panes
-    /// that show it (`ui-event::close-requested`). What they showed keeps
-    /// running (a thread, a terminal…).
+    /// that show it (`ui-event::close-requested`). A thread keeps running;
+    /// a terminal no pane shows any more (nor keeps for Back) ends.
     close: func(reference: reference);
     /// Every view on screen as of the last frame: layout, modal, and every
     /// panel mounted in a slot, with what it shows and where. Changes arrive

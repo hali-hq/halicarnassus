@@ -222,6 +222,13 @@ impl Pane {
         self.at
     }
 
+    /// What its tabs' Back and Forward lead to (⌘[ and ⌘]).
+    fn history_shows(&self) -> impl Iterator<Item = &str> {
+        let own = self.back.iter().chain(&self.forward);
+        let tabs = self.tabs.iter().flat_map(|t| t.back.iter().chain(&t.forward));
+        own.chain(tabs).map(String::as_str)
+    }
+
     /// What each tab shows, in strip order.
     pub fn tab_shows(&self) -> Vec<&str> {
         let mut out: Vec<&str> = self.tabs.iter().map(|t| t.show.as_str()).collect();
@@ -780,6 +787,22 @@ impl Tiling {
                     continue;
                 }
                 out.push(show.to_owned());
+            }
+        }
+        out
+    }
+
+    /// What its panes can go back or forward to (⌘[ ⌘]): kept for later,
+    /// though no tab shows it now (see [`hal_sdk::panes::KEPT_CHANNEL`]).
+    /// Not what ⌘Z can reopen: closing is how the user lets something go.
+    pub fn kept_references(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for id in self.pane_ids() {
+            let Some(p) = self.root.pane(id) else { continue };
+            for show in p.history_shows() {
+                if !show.is_empty() && !out.iter().any(|r| r == show) {
+                    out.push(show.to_owned());
+                }
             }
         }
         out

@@ -196,30 +196,9 @@ pub fn init(cx: &mut App) {
         // A key ends a modifier hint; the key itself goes on as usual.
         hint::interrupted(event.keystroke.modifiers, cx);
         screen::note_user_input(Some(&event.keystroke), cx);
-        // Settings recording a shortcut gets the keystroke first; it then
-        // does nothing else.
-        // An approval card covers everything: its keys come first.
-        // Esc gives up a drag (a pane, a tab, a thread from the sidebar):
-        // nothing lands, and what it previewed goes back. Before anything
-        // else that takes Esc, as the drag is what the user is doing.
-        if keys == "escape" && view::cancel_drag(window, cx) {
-            cx.stop_propagation();
-            return;
-        }
-        if root::approval_key(&keys, cx)
-            || keys::captured(&keys, cx)
-            || inputs::intercept(&keys, window, cx)
-            || registry::intercept_view_key(&keys, window, cx)
-        {
-            cx.stop_propagation();
-        } else if keys == "escape" && screen::close_top_popup(cx) {
-            // Esc closes the topmost popup (a menu, the drawer…), as a click
-            // outside it would, before the modal or any binding sees it.
-            cx.stop_propagation();
-        } else if keys == "escape" && root::modal_open(cx) {
-            // Esc closes the modal (Plugins, ⌘K…) before any plugin's
-            // binding sees it: it shouldn't interrupt the thread behind.
-            root::close_modal(cx);
+        let taken = take_key(&keys, window, cx);
+        cx.set_global(KeyTaken(taken));
+        if taken {
             cx.stop_propagation();
         }
     })
@@ -473,4 +452,51 @@ pub(crate) fn items_changed(thread: String, count: u64, cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// Whether the app's keystroke interceptor took the keystroke being
+/// dispatched now. GPUI runs every interceptor even after one stops the
+/// event, so the ones registered later (a terminal's) check this before
+/// acting on it too.
+#[derive(Default)]
+struct KeyTaken(bool);
+
+impl gpui::Global for KeyTaken {}
+
+/// See [`KeyTaken`]. Only meaningful inside a keystroke interceptor
+/// registered after this module's (the app's runs first).
+pub fn key_taken(cx: &App) -> bool {
+    cx.try_global::<KeyTaken>().is_some_and(|t| t.0)
+}
+
+/// The app's own keys, before key bindings: whether `keys` was taken.
+fn take_key(keys: &str, window: &mut gpui::Window, cx: &mut App) -> bool {
+    // Settings recording a shortcut gets the keystroke first; it then
+    // does nothing else.
+    // An approval card covers everything: its keys come first.
+    // Esc gives up a drag (a pane, a tab, a thread from the sidebar):
+    // nothing lands, and what it previewed goes back. Before anything
+    // else that takes Esc, as the drag is what the user is doing.
+    if keys == "escape" && view::cancel_drag(window, cx) {
+        return true;
+    }
+    if root::approval_key(keys, cx)
+        || keys::captured(keys, cx)
+        || inputs::intercept(keys, window, cx)
+        || registry::intercept_view_key(keys, window, cx)
+    {
+        return true;
+    }
+    if keys == "escape" && screen::close_top_popup(cx) {
+        // Esc closes the topmost popup (a menu, the drawer…), as a click
+        // outside it would, before the modal or any binding sees it.
+        return true;
+    }
+    if keys == "escape" && root::modal_open(cx) {
+        // Esc closes the modal (Plugins, ⌘K…) before any plugin's
+        // binding sees it: it shouldn't interrupt the thread behind.
+        root::close_modal(cx);
+        return true;
+    }
+    false
 }

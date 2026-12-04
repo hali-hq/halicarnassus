@@ -38,6 +38,28 @@ pub const DEFAULT_MAX_KEPT: usize = 64;
 /// Prefix of an interim key before a view's slot is known (`view-<id>`).
 const INTERIM_PREFIX: &str = "view-";
 
+/// The layout publishes here what its panes can still bring back: what
+/// Back and Forward (⌘[ ⌘]) lead to, though no tab shows it now. Not
+/// what ⌘Z can reopen. One value, [`KEPT_KEY`], a JSON array of references
+/// (empty when nothing is kept).
+/// A plugin that ends something when its last pane goes (a terminal's
+/// shell) keeps what's listed here, so going back finds it still running.
+pub const KEPT_CHANNEL: &str = "hal.layouts.kept/v1";
+/// The plugin whose [`KEPT_CHANNEL`] value [`kept`] reads: the layout.
+const LAYOUT_PLUGIN: &str = "hal.layouts";
+/// The key of [`KEPT_CHANNEL`]'s one value.
+pub const KEPT_KEY: &str = "references";
+
+/// What the layout's panes keep for later ([`KEPT_CHANNEL`]); `None` until
+/// the layout has said (just loaded, or reloading).
+pub fn kept() -> Option<Vec<String>> {
+    let value = crate::channels::published(KEPT_CHANNEL, None)
+        .into_iter()
+        .find(|v| v.plugin == LAYOUT_PLUGIN && v.key == KEPT_KEY)?;
+    let refs = crate::json::Value::parse(&value.value)?;
+    Some(refs.as_array()?.iter().filter_map(|r| r.as_str().map(str::to_owned)).collect())
+}
+
 /// The slot `host::phone_views()` gives every view another device mounted.
 pub const REMOTE_SLOT: &str = "phone";
 

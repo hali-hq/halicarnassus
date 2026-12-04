@@ -139,3 +139,16 @@ fn history_stays_bounded() {
     }
     assert!(t.history.undo.len() <= 20);
 }
+
+#[test]
+fn kept_references_are_what_back_and_forward_lead_to() {
+    let mut t = nested();
+    // Pane 3 moves on from `file:/notes` to a terminal: Back leads there.
+    t.root.pane_mut(3).unwrap().navigate("terminal:term-1");
+    let back = t.root.pane(3).unwrap().back.clone();
+    assert!(back.iter().any(|r| r == "file:/notes"), "{back:?}");
+    assert_eq!(t.kept_references(), back);
+    // A closed pane's history goes with it, though ⌘Z could reopen it.
+    assert!(t.close_undoably(3));
+    assert!(t.kept_references().is_empty());
+}

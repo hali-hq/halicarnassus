@@ -7,11 +7,17 @@
 //! The terminal list and titles are written to session state as they change,
 //! and carried over hot reloads with `save_state`. After a reload or crash
 //! the plugin picks its processes back up with `host::processes()`.
+//!
+//! Closing the last pane that shows a terminal ends its shell (once the
+//! panes have settled, see [`REAP`]). What a pane's Back can bring back
+//! still counts as shown (`panes::KEPT_CHANNEL`). "Toggle terminal" hides terminals
+//! without ending them: it parks them until it brings them back.
 
 use std::collections::BTreeMap;
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
+    panes::KEPT_CHANNEL,
     workspace, *,
 };
 
@@ -24,6 +30,12 @@ const SETTINGS_PANEL: &str = "panel:hal.terminal/settings";
 /// Timer token, then a view id: give that view the keyboard, now that the
 /// terminal it draws is mounted.
 const FOCUS: &str = "focus:";
+/// Timer token, then a round: end the shells whose panes closed then and
+/// are still gone. A short wait first, so panes that vanish only for a
+/// moment (a layout reloading, the app restarting in place, a workspace
+/// switch's frame) don't take their shells with them.
+const REAP: &str = "reap:";
+const REAP_AFTER_MS: u32 = 1500;
 /// Session-state key for the terminal list.
 const STATE_KEY: &str = "tabs";
 /// Settings, saved with `host::kv_*`: the shell command (empty: the login
@@ -117,6 +129,18 @@ struct Terminal {
     declined: bool,
     /// Processes closed while still running, forgotten once they exit.
     closing: Vec<String>,
+    /// Terminals some pane has shown, on screen or off (another workspace,
+    /// a tab behind another, another device). One no pane shows any more
+    /// is ended, unless it's parked.
+    seen: Vec<String>,
+    /// Terminals "Toggle terminal" hid, kept running until this Mac shows
+    /// them again.
+    parked: Vec<String>,
+    /// Seen terminals no pane shows now, with the [`REAP`] round that ends
+    /// them if they're still gone when it fires. Not saved.
+    missing: BTreeMap<String, u64>,
+    /// The last [`REAP`] round.
+    reap_round: u64,
     attached: bool,
     /// What we last put in the catalog (exit state as in `Term::exited`). `None` until
     /// the first publish, which must happen even with no terminals: the catalog always
@@ -134,7 +158,17 @@ struct Terminal {
     /// draws it.
     focus_next: Option<String>,
 }
-persist!(Terminal { tabs, active, recent, next, closing, pending_launches, pending_opening });
+persist!(Terminal {
+    tabs,
+    active,
+    recent,
+    next,
+    closing,
+    seen,
+    parked,
+    pending_launches,
+    pending_opening
+});
 
 fn codex_login_args(args: &[String]) -> bool {
     let Some((title, command)) = args.split_first() else { return false };
@@ -188,8 +222,9 @@ impl Plugin for Terminal {
             .setting("shell", "Shell", "zsh bash fish login command program")
             .setting("font-size", "Terminal font size", "text size")
             .viewer(Ref::TERMINAL, "single")
-            .command("new-terminal", "New terminal", Some("ctrl-`"))
-            .command("toggle", "Toggle terminal", None)
+            .command("new-terminal", "New terminal", Some("ctrl-~"))
+            .command("toggle", "Toggle terminal", Some("ctrl-`"))
+            .command("close-hidden", "Close hidden terminals", None)
             .build();
         manifest.capabilities = vec!["process".into()];
         manifest
@@ -215,6 +250,8 @@ impl Plugin for Terminal {
             // opens in. Only taken then, but listed so a debug build's check
             // of what render reads stays quiet; threads change rarely.
             Interest::all(Topic::Threads),
+            // What pane history keeps (Back): those shells stay.
+            Interest::channels([KEPT_CHANNEL]),
         ]);
     }
 
@@ -444,6 +481,12 @@ impl Terminal {
                 );
                 return;
             }
+            UiEvent::Timer(token) if token.starts_with(REAP) => {
+                if let Some(round) = token.strip_prefix(REAP).and_then(|r| r.parse().ok()) {
+                    self.reap(round);
+                }
+                return;
+            }
             // A new terminal is drawn now: give it the keyboard.
             UiEvent::Timer(token) => {
                 if let Some(view) = token.strip_prefix(FOCUS).and_then(|v| v.parse().ok()) {
@@ -473,8 +516,16 @@ impl Terminal {
                     .collect();
                 if !shown.is_empty() {
                     for reference in shown {
+                        if let Some(id) = Ref::parse(&reference)
+                            .and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned))
+                            && id != "new"
+                            && !self.parked.contains(&id)
+                        {
+                            self.parked.push(id);
+                        }
                         host::close(&reference);
                     }
+                    self.save_session();
                 } else {
                     match default_cwd() {
                         Ok(cwd) => {
@@ -526,6 +577,19 @@ impl Terminal {
                 Err(err) => self.error = Some(err),
             },
             "close" => self.close(arg),
+            "close-hidden" => {
+                // Kept for Back counts as hidden here.
+                let shown = Shown::read();
+                let hidden: Vec<String> = self
+                    .tabs
+                    .iter()
+                    .filter(|t| !shown.here.contains(&t.id) && !shown.elsewhere.contains(&t.id))
+                    .map(|t| t.id.clone())
+                    .collect();
+                for id in hidden {
+                    self.close(&id);
+                }
+            }
             "restart" => self.restart(arg),
             "dismiss-error" => self.error = None,
             "retry" => self.start_pending(),
@@ -560,8 +624,13 @@ impl Terminal {
                     }
                 }
             }
-            HostEvent::PhoneViewsChanged => self.forget_launched(),
+            HostEvent::ChannelChanged(name) if name == KEPT_CHANNEL => self.track_shown(),
+            HostEvent::PhoneViewsChanged => {
+                self.forget_launched();
+                self.track_shown();
+            }
             HostEvent::ViewsChanged => {
+                self.track_shown();
                 // If a command opened LAUNCHER only to display an error and
                 // revealed an existing launcher instead of mounting a new one,
                 // don't leave this flag stuck for the next brand-new launcher.
@@ -666,7 +735,7 @@ impl Terminal {
         self.published = Some(now);
     }
 
-    /// "New terminal" (ctrl-`): a shell in a new pane beside. If it can't
+    /// "New terminal" (ctrl-~): a shell in a new pane beside. If it can't
     /// start yet, the launcher opens there instead and says why.
     fn new_terminal(&mut self) {
         match default_cwd() {
@@ -953,7 +1022,7 @@ impl Terminal {
                 .text_color("text-faint")
                 .child(if id.is_empty() { "No terminal" } else { "This terminal was closed" })
                 .child(primary_button("New terminal").on_click("new-here"))
-                .child(text("ctrl-`").text_xs()),
+                .child(text("ctrl-~").text_xs()),
         };
         div()
             .size_full()
@@ -1016,12 +1085,18 @@ impl Terminal {
         if let Some(n) = highest {
             self.next = self.next.max(n + 1);
         }
-        self.recent.retain(|id| self.tabs.iter().any(|t| &t.id == id));
+        let tabs = &self.tabs;
+        let live = |id: &String| tabs.iter().any(|t| &t.id == id);
+        self.recent.retain(live);
+        self.seen.retain(live);
+        self.parked.retain(live);
         if !self.active.as_ref().is_some_and(|a| self.tabs.iter().any(|t| &t.id == a)) {
             self.active =
                 self.recent.last().cloned().or_else(|| self.tabs.last().map(|t| t.id.clone()));
         }
         self.save_session();
+        // A terminal whose pane closed while the plugin was away (reloading).
+        self.track_shown();
     }
 
     fn save_session(&mut self) {
@@ -1098,9 +1173,90 @@ impl Terminal {
         Ok(id)
     }
 
+    /// Note which terminals panes show now, and if one that was shown isn't
+    /// any more, check again in a moment ([`REAP`]) and end it then.
+    fn track_shown(&mut self) {
+        if self.tabs.is_empty() {
+            return;
+        }
+        let (changed, arm) = self.note_shown(&Shown::read());
+        if let Some(round) = arm {
+            host::set_timer(REAP_AFTER_MS, &format!("{REAP}{round}"));
+        }
+        if changed {
+            self.save_session();
+        }
+    }
+
+    /// [`Self::track_shown`] without the host: bring `seen`, `parked` and
+    /// `missing` up to date with `shown`. Returns whether `seen` or
+    /// `parked` changed (to save), and the [`REAP`] round to arm if a
+    /// terminal just went missing.
+    fn note_shown(&mut self, shown: &Shown) -> (bool, Option<u64>) {
+        let before = (self.seen.clone(), self.parked.clone());
+        let tabs = &self.tabs;
+        let live = |id: &String| tabs.iter().any(|t| &t.id == id);
+        self.seen.retain(live);
+        // Back on this Mac: no longer parked. Another device looking at it
+        // doesn't count; it would end when they look away.
+        self.parked.retain(|id| live(id) && !shown.here.contains(id));
+        for id in shown.here.iter().chain(&shown.elsewhere) {
+            if live(id) && !self.seen.contains(id) {
+                self.seen.push(id.clone());
+            }
+        }
+        let changed = before != (self.seen.clone(), self.parked.clone());
+        let (seen, parked) = (&self.seen, &self.parked);
+        let gone = |id: &String| seen.contains(id) && !shown.has(id) && !parked.contains(id);
+        self.missing.retain(|id, _| gone(id));
+        // Until the layout says what it keeps, nothing counts as gone.
+        if shown.kept.is_none() {
+            return (changed, None);
+        }
+        let mut arm = None;
+        for id in seen.iter().filter(|id| gone(id)) {
+            if !self.missing.contains_key(id) {
+                let round = *arm.get_or_insert_with(|| {
+                    self.reap_round += 1;
+                    self.reap_round
+                });
+                self.missing.insert(id.clone(), round);
+            }
+        }
+        (changed, arm)
+    }
+
+    /// The terminals [`REAP`] round `round` ends: gone since then, and
+    /// still gone.
+    fn due(&self, round: u64, shown: &Shown) -> Vec<String> {
+        if shown.kept.is_none() {
+            return Vec::new();
+        }
+        self.missing
+            .iter()
+            .filter(|(id, r)| **r == round && !shown.has(id) && !self.parked.contains(id))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// End the shells of terminals whose last pane closed (see
+    /// [`Self::track_shown`]). Not while no layout is mounted: then every
+    /// pane is gone only for the moment, and the next change looks again.
+    fn reap(&mut self, round: u64) {
+        if host::views().iter().any(|v| v.slot == "layout") {
+            for id in self.due(round, &Shown::read()) {
+                self.close(&id);
+            }
+        }
+        self.missing.retain(|_, r| *r != round);
+    }
+
     fn close(&mut self, id: &str) {
         let Some(ix) = self.tabs.iter().position(|t| t.id == id) else { return };
         let term = self.tabs.remove(ix);
+        self.seen.retain(|s| s != id);
+        self.parked.retain(|p| p != id);
+        self.missing.remove(id);
         if term.exited.is_some() {
             host::process_forget(id);
         } else {
@@ -1124,6 +1280,10 @@ impl Terminal {
         let Ok(new_id) = self.spawn(&cwd) else { return };
         host::process_forget(id);
         self.tabs[ix] = Term { id: new_id.clone(), title: None, cwd, exited: None };
+        // The pane switches to the new one: the old id going isn't a close.
+        self.seen.retain(|s| s != id);
+        self.parked.retain(|p| p != id);
+        self.missing.remove(id);
         self.recent.retain(|r| r != id);
         self.note_active(&new_id);
         self.save_session();
@@ -1331,6 +1491,52 @@ fn normalize_cwd(path: &str) -> &str {
 
 fn same_cwd(a: &str, b: &str) -> bool {
     normalize_cwd(a) == normalize_cwd(b)
+}
+
+/// Where terminals are shown now, by id.
+#[derive(Default)]
+struct Shown {
+    /// In this Mac's window, on screen or off (another workspace, a tab
+    /// behind another).
+    here: Vec<String>,
+    /// Mounted by another device (a phone, a paired computer).
+    elsewhere: Vec<String>,
+    /// What pane history (Back) can bring back; `None` until the layout
+    /// says.
+    kept: Option<Vec<String>>,
+}
+
+impl Shown {
+    fn read() -> Self {
+        let mine = |views: Vec<ViewEntry>| -> Vec<String> {
+            views.into_iter().filter(|v| v.plugin == ID).map(|v| v.reference).collect()
+        };
+        let mut here = mine(host::views());
+        here.extend(host::offscreen());
+        Shown {
+            here: terminal_ids(&here),
+            elsewhere: terminal_ids(&mine(host::phone_views())),
+            kept: hal_sdk::panes::kept().as_deref().map(terminal_ids),
+        }
+    }
+
+    fn has(&self, id: &String) -> bool {
+        self.here.contains(id)
+            || self.elsewhere.contains(id)
+            || self.kept.as_ref().is_some_and(|k| k.contains(id))
+    }
+}
+
+/// The terminal ids among `references` (not the launcher's `new`).
+fn terminal_ids(references: &[String]) -> Vec<String> {
+    let mut ids: Vec<String> = references
+        .iter()
+        .filter_map(|r| Ref::parse(r)?.id_of(Ref::TERMINAL).map(str::to_owned))
+        .filter(|id| id != "new" && !id.is_empty())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 /// The non-empty layout slot of `view`, if `views` lists it.
@@ -1542,6 +1748,82 @@ mod workspace_tests {
             "/Users/me"
         );
         assert_eq!(run_command_cwd(Ok("/repo".into()), || "/Users/me".into()), "/repo");
+    }
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn shown(here: &[&str], elsewhere: &[&str], kept: Option<&[&str]>) -> Shown {
+        Shown { here: ids(here), elsewhere: ids(elsewhere), kept: kept.map(ids) }
+    }
+
+    fn with_terms(names: &[&str]) -> Terminal {
+        Terminal {
+            tabs: names.iter().map(|n| term(n, "/repo", None)).collect(),
+            ..Terminal::default()
+        }
+    }
+
+    #[test]
+    fn a_closed_pane_ends_its_terminal_unless_kept_or_parked() {
+        let mut t = with_terms(&["term-1", "term-2", "term-3", "term-4"]);
+        // Never shown yet (a pane still mounting): not gone.
+        assert_eq!(t.note_shown(&shown(&[], &[], Some(&[]))), (false, None));
+        let all = ["term-1", "term-2", "term-3", "term-4"];
+        assert_eq!(t.note_shown(&shown(&all, &[], Some(&[]))), (true, None));
+        assert_eq!(t.seen, ids(&all));
+        // term-1's pane closed; term-2 is only in a pane's Back history;
+        // term-3 is on a phone; term-4 was hidden by "Toggle terminal".
+        t.parked.push("term-4".into());
+        let now = shown(&[], &["term-3"], Some(&["term-2"]));
+        let (_, round) = t.note_shown(&now);
+        let round = round.expect("term-1 went missing");
+        assert_eq!(t.due(round, &now), ids(&["term-1"]));
+        // Until the layout says what it keeps, nothing is due.
+        assert!(t.due(round, &shown(&[], &["term-3"], None)).is_empty());
+    }
+
+    #[test]
+    fn a_terminal_back_for_a_moment_starts_a_new_wait() {
+        let mut t = with_terms(&["term-1"]);
+        t.note_shown(&shown(&["term-1"], &[], Some(&[])));
+        let gone = shown(&[], &[], Some(&[]));
+        let first = t.note_shown(&gone).1.unwrap();
+        // Back (a workspace switch), then gone again in a later frame: the
+        // first round's timer mustn't end it.
+        t.note_shown(&shown(&["term-1"], &[], Some(&[])));
+        let second = t.note_shown(&gone).1.unwrap();
+        assert_ne!(first, second);
+        assert!(t.due(first, &gone).is_empty());
+        assert_eq!(t.due(second, &gone), ids(&["term-1"]));
+        // Still missing: no new round.
+        assert_eq!(t.note_shown(&gone).1, None);
+    }
+
+    #[test]
+    fn only_this_mac_unparks_a_terminal() {
+        let mut t = with_terms(&["term-1"]);
+        t.note_shown(&shown(&["term-1"], &[], Some(&[])));
+        t.parked.push("term-1".into());
+        // A phone opens it and goes back: still parked, never due.
+        t.note_shown(&shown(&[], &["term-1"], Some(&[])));
+        assert_eq!(t.parked, ids(&["term-1"]));
+        assert_eq!(t.note_shown(&shown(&[], &[], Some(&[]))).1, None);
+        // Shown here: unparked, and its pane closing ends it.
+        t.note_shown(&shown(&["term-1"], &[], Some(&[])));
+        assert!(t.parked.is_empty());
+        assert!(t.note_shown(&shown(&[], &[], Some(&[]))).1.is_some());
+    }
+
+    #[test]
+    fn forgotten_terminals_leave_seen_and_parked() {
+        let mut t = with_terms(&["term-1"]);
+        t.seen = ids(&["term-1", "term-9"]);
+        t.parked = ids(&["term-9"]);
+        assert_eq!(t.note_shown(&shown(&["term-1"], &[], Some(&[]))), (true, None));
+        assert_eq!(t.seen, ids(&["term-1"]));
+        assert!(t.parked.is_empty());
     }
 
     #[test]

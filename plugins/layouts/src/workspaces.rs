@@ -78,6 +78,8 @@ pub struct Workspaces {
     mover: Option<(u32, usize)>,
     /// What was last sent with `set_offscreen`.
     sent_offscreen: Option<Vec<String>>,
+    /// What was last published on [`panes::KEPT_CHANNEL`].
+    sent_kept: Option<Vec<String>>,
     /// What was last sent with `set_workspace_context`: (project, thread).
     sent_context: Option<(Option<String>, Option<String>)>,
 }
@@ -115,6 +117,7 @@ impl Workspaces {
             menu: None,
             mover: None,
             sent_offscreen: None,
+            sent_kept: None,
             sent_context: None,
         }
     }
@@ -415,6 +418,26 @@ impl Workspaces {
         if self.sent_offscreen.as_ref() != Some(&refs) {
             host::set_offscreen(&refs);
             self.sent_offscreen = Some(refs);
+        }
+        self.publish_kept();
+    }
+
+    /// Publish what every workspace's pane history keeps, if that
+    /// changed ([`panes::KEPT_CHANNEL`]). An empty list too: readers take
+    /// no value at all to mean the layout hasn't said yet.
+    fn publish_kept(&mut self) {
+        let mut refs: Vec<String> =
+            self.list.iter().flat_map(|ws| ws.tiling.kept_references()).collect();
+        refs.sort_unstable();
+        refs.dedup();
+        if self.sent_kept.as_ref() == Some(&refs) {
+            return;
+        }
+        let json = Value::Array(refs.iter().cloned().map(Value::String).collect()).to_string();
+        // Refused while rendering (the first load can come from `render`):
+        // the next change publishes it.
+        if channels::publish(panes::KEPT_CHANNEL, panes::KEPT_KEY, &json).is_ok() {
+            self.sent_kept = Some(refs);
         }
     }
 
@@ -1240,6 +1263,7 @@ impl Persist for Workspaces {
             menu: None,
             mover: None,
             sent_offscreen: None,
+            sent_kept: None,
             sent_context: None,
         })
     }

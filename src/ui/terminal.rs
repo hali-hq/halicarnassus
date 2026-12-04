@@ -10,9 +10,12 @@
 //!
 //! Keys: a keystroke interceptor (which runs before key bindings) sends
 //! terminal keys (enter, escape, arrows, ctrl-…, option-as-meta) to the
-//! focused terminal so app bindings like Esc don't steal them, while ⌘
-//! shortcuts (⌘K and friends) and unbound combinations pass through to the
-//! app. Plain typing arrives through the input handler, so IME works.
+//! focused terminal so app bindings like Esc don't steal them. Of the ⌘
+//! keys it takes the macOS line-editing ones (⌘← ⌘→ ⌘⌫, and ⌘↑ ⌘↓ to
+//! scroll) plus ⌘C and ⌘V; other ⌘ shortcuts (⌘K and friends) and unbound
+//! combinations pass through to the app. Keys the app's own interceptor
+//! took first (`plugins::key_taken`) are left alone. Plain typing arrives
+//! through the input handler, so IME works.
 //!
 //! What `hal` input types, pastes, clicks or scrolls into a terminal never
 //! reaches its process: `processes::write_native` refuses it, so `hal keys`
@@ -109,6 +112,11 @@ fn init(cx: &mut App) {
     cx.intercept_keystrokes(|event, window, cx| {
         let Some(view) = focused(window, cx) else { return };
         let keystroke = event.keystroke.clone();
+        // The app took it (⌘⌫ answering an approval card, Esc closing a
+        // popup): it isn't the terminal's too.
+        if crate::plugins::key_taken(cx) {
+            return;
+        }
         if view.update(cx, |view, cx| view.keystroke(&keystroke, cx)) {
             cx.stop_propagation();
         }
@@ -353,7 +361,21 @@ impl TerminalView {
                     }
                     None => false,
                 },
-                _ => false,
+                // The top and bottom of the scrollback.
+                "up" | "down" => {
+                    let to = if keystroke.key == "up" { Scroll::Top } else { Scroll::Bottom };
+                    self.state.term.scroll_display(to);
+                    cx.notify();
+                    true
+                }
+                // Line editing as in a macOS text field (⌘←, ⌘→, ⌘⌫).
+                _ => match keys::to_esc(keystroke, *self.state.term.mode(), true) {
+                    Some(bytes) => {
+                        self.write(bytes.as_bytes(), cx);
+                        true
+                    }
+                    None => false,
+                },
             };
         }
         if self.marked.is_some() {

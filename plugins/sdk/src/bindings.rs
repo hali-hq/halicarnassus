@@ -28206,8 +28206,8 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// Ask for something to stop being shown: the layout closes the panes
-            /// that show it (`ui-event::close-requested`). What they showed keeps
-            /// running (a thread, a terminal…).
+            /// that show it (`ui-event::close-requested`). A thread keeps running;
+            /// a terminal no pane shows any more (nor keeps for Back) ends.
             #[allow(async_fn_in_trait)]
             pub fn close(reference: &str) -> () {
                 unsafe {
