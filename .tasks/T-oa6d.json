@@ -1,0 +1,30 @@
+{
+  "blocked-by": [
+    "T-f6zw"
+  ],
+  "comments": [
+    {
+      "at": 1796337294,
+      "by": "Paulius Imbrasas",
+      "text": "Related: T-5hw4 (a remote workspace hides its own computer's marks and marks local panes as \"this Mac\" instead).",
+      "thread": "Pairing Macs for session sharing"
+    },
+    {
+      "at": 1796337907,
+      "by": "Paulius Imbrasas",
+      "text": "User (2026-12-03): a remote tab should show the mark on the tab itself, not only in the pane title. Today a pane whose tabs are all on one computer hides per-tab chips (the pane title carries it), and the user noticed the Files tab had none. With the compact initials mark, show it on every remote tab, all on one computer or not; drop the \"don't repeat per tab\" rule.",
+      "thread": "Pairing Macs for session sharing"
+    }
+  ],
+  "created": 1796337291,
+  "description": "Replace the computer chip (name + connection dot) with a compact mark everywhere a pane, tab or row belongs to another computer: the computer's initials in a small square of its own colour, with the connection dot on its corner, like the sidebar's project squares (\"6P\"). Hovering it shows the full name and status (\"Ada's MacBook Pro · connected\").\n\nDecided with the user (2026-12-03):\n- **Initials everywhere**, pane titles included: tabs, the tab overflow menu (T-f6zw), pane picker rows, pane titles, the sidebar's computer header, previews' captions.\n- Initials come from the computer's display name (rename in Settings → Remote). Two computers can share initials, so each gets its own colour, and the user can set the letters (and maybe the colour) when renaming.\n- Show the mark on every remote tab, even when every tab in a pane is on one computer (user, 2026-12-03; see the comment).\n- Hiding marks when everything is remote is covered by T-5hw4 (a remote workspace marks only what differs from its computer), not a global switch.\n\nWhere it lives: `hal_sdk::remote` (`computer_chip`, `computer_chip_in`, `computer_dot`) and the host's own chip (pane titles, previews); one shared look so plugins get it for free. Visible on every remote surface: needs a visual review and screenshots of each place.",
+  "id": "T-oa6d",
+  "labels": [
+    "remote"
+  ],
+  "priority": 0,
+  "size": "m",
+  "status": "todo",
+  "title": "Remote: a computer's initials as its mark everywhere",
+  "updated": 1796337907
+}

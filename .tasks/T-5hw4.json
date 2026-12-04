@@ -3,7 +3,14 @@
     "T-o5k4",
     "T-8x4m"
   ],
-  "comments": [],
+  "comments": [
+    {
+      "at": 1796337293,
+      "by": "Paulius Imbrasas",
+      "text": "Decided with the user (2026-12-03): a remote workspace hides its own computer's marks. In a workspace tagged with a remote project, that computer's panes, tabs and rows show no computer mark; anything opened locally there shows a small \"this Mac\" mark instead. In a normal workspace remote panes keep their mark. This replaces a global \"hide remote marks\" switch. The mark itself becomes the computer's initials (separate issue).",
+      "thread": "Pairing Macs for session sharing"
+    }
+  ],
   "created": 1796335846,
   "description": "A workspace can be tagged with one of this Mac's projects today. Let it be tagged with a paired computer's project too, so the workspace is about that remote project and what opens in it follows.\n\nDecided with the user (2026-12-03):\n- **Remote projects only.** A workspace is tagged with a remote project, not with a computer on its own.\n- **The existing tag.** The menu that tags a workspace with a project (plugins/layouts, workspaces.rs, `host::projects()` today, local only) also lists paired computers' projects, each with the computer chip. A sidebar shortcut (\"Open in a new workspace\" on a remote project) can come later; not part of this.\n- **The other computer where it can, this Mac otherwise.** In a remote-tagged workspace, new panes, the pane picker and ⌘K open that computer's panels for that project (Files, Changes, Git history, Tasks…, drawn by it as in remote panels stage 1), with the chip. What only exists on this Mac (the browser, Settings, local-only plugins) still opens as usual, as local panes. Today those panels say \"not available here\" (`hal_sdk::remote::NOT_HERE`) in a remote context; they should hand over to the remote panel instead.\n- A new thread in that workspace starts on that computer, in that project.\n\nOpen questions for the design note:\n- What the workspace remembers when the computer is offline, forgotten or renamed (likely: keep the tag, show it unavailable; panes keep their last view, greyed).\n- The workspace's own label/tab shows the computer chip.\n- Terminals: a terminal opened there needs T-w0ki (stage 4); until then it must say it can't run there, not open on this Mac.\n- Whether `host::current_workspace` / `hal_sdk::workspace::Here` need anything new (remote project ids already exist and `Here::remote()` already tells), and the persisted layout format.\n\nChanges what workspaces persist: write a short design note and offer the user a design challenge before building.",
   "id": "T-5hw4",
@@ -14,5 +21,5 @@
   "size": "l",
   "status": "todo",
   "title": "Remote panels: a workspace about a paired computer's project",
-  "updated": 1796335849
+  "updated": 1796337293
 }
