@@ -1,5 +1,7 @@
 //! The ⌘K command palette: every plugin's commands, threads, and layouts in
-//! one fuzzy list, with nested modes for focused searches (like Open file…).
+//! one fuzzy list, with tabs that narrow it to one kind of thing
+//! (`hal_sdk::scopes`; Tab and Shift+Tab). Files are searched in their tab
+//! (Open file… opens it there); All lists only those you were in lately.
 //! Plugins contribute entries just by declaring commands.
 //!
 //! Where you are comes first, then the threads being worked on (running,
@@ -12,6 +14,7 @@ use std::borrow::Cow;
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
+    scopes::{self, Tab},
     workspace, *,
 };
 
@@ -20,53 +23,12 @@ const INPUT: &str = "palette";
 const ROWS: &str = "palette-rows";
 /// Rows shown at most.
 const MAX_ROWS: usize = 60;
-/// Candidates requested from `host::search_files` while searching in file mode.
+/// Candidates requested from `host::search_files` while searching in the
+/// Files tab.
 const FILE_SEARCH_LIMIT: u32 = 120;
 
 const OPEN_COMMAND: &str = "hal.palette/open";
 const OPEN_FILE_COMMAND: &str = "hal.palette/open-file";
-
-/// A nested sub-mode inside the ⌘K palette.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
-    /// Search files in the active project, plus recent and open files.
-    Files,
-}
-
-impl Mode {
-    fn label(self) -> &'static str {
-        match self {
-            Mode::Files => "Open file",
-        }
-    }
-
-    fn icon(self) -> &'static str {
-        match self {
-            Mode::Files => "file",
-        }
-    }
-
-    fn command_id(self) -> &'static str {
-        match self {
-            Mode::Files => OPEN_FILE_COMMAND,
-        }
-    }
-
-    fn placeholder(self, cwd: Option<&str>) -> String {
-        match self {
-            Mode::Files => match cwd.and_then(folder_name) {
-                Some(name) => format!("Search files in {name}…"),
-                None => "Search files…".into(),
-            },
-        }
-    }
-
-    fn rest_section_label(self) -> &'static str {
-        match self {
-            Mode::Files => "Files",
-        }
-    }
-}
 
 /// Why an entry leads the list with nothing typed, in the order listed.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -95,16 +57,17 @@ const NEW_THREAD: &str = "thread:new";
 struct Palette {
     query: String,
     selected: usize,
-    /// Stack of active sub-modes (empty = root palette).
-    modes: Vec<Mode>,
-    /// Opened directly into a sub-mode via its command shortcut, so Esc closes
-    /// the palette rather than stepping back to root.
-    direct: bool,
+    /// The tab shown (`scopes::ALL` and so on).
+    scope: String,
+    /// The tabs drawn last, which Tab and Shift+Tab step through.
+    tabs: Vec<Tab>,
+    /// How this tab was typed to (`f:`), for Backspace to go back.
+    typed: scopes::TypedTab,
     /// Where you were when the palette opened (what had focus, else the
     /// workspace's thread): listed first, with its status.
     current: Option<String>,
-    /// The current workspace's local folder snapshotted in `open_with`, used by
-    /// `Mode::Files` (`Open file…`) so `render` doesn't re-query workspace
+    /// The current workspace's local folder snapshotted in `open_with`, which
+    /// the Files tab searches, so `render` doesn't re-query workspace
     /// context or need `Topic::Views`.
     cwd: Option<String>,
     /// What each row drawn last does, and whether it's in "Recent": keys
@@ -118,8 +81,8 @@ struct Palette {
 #[derive(Clone)]
 enum Target {
     Command(String),
-    /// Enter a nested palette mode in place instead of closing the modal.
-    Mode(Mode),
+    /// Open file…: shows the Files tab instead of closing ⌘K.
+    Files,
     Thread(String),
     /// Something from the catalog: a panel, a terminal, a file…
     Open(String),
@@ -147,7 +110,7 @@ impl Target {
             Target::Command(id) | Target::Launch { command: Some(id), .. } => {
                 format!("command:{id}")
             }
-            Target::Mode(mode) => format!("command:{}", mode.command_id()),
+            Target::Files => format!("command:{OPEN_FILE_COMMAND}"),
             Target::Thread(id) => Ref::thread(id).as_string(),
             Target::Open(reference) | Target::Launch { command: None, reference } => {
                 reference.clone()
@@ -167,7 +130,7 @@ impl Target {
             Target::Launch { reference, .. } => Some(reference.clone()),
             Target::Command(id) if id == NEW_THREAD_COMMAND => Some(NEW_THREAD.to_owned()),
             Target::Command(_)
-            | Target::Mode(_)
+            | Target::Files
             | Target::Layout(_)
             | Target::Settings(_)
             | Target::NewRemoteThread(_) => None,
@@ -179,10 +142,24 @@ impl Target {
         match self {
             Target::Thread(_) | Target::Open(_) | Target::Launch { .. } => true,
             Target::Command(id) => id == NEW_THREAD_COMMAND,
-            Target::Mode(_)
+            Target::Files
             | Target::Layout(_)
             | Target::Settings(_)
             | Target::NewRemoteThread(_) => false,
+        }
+    }
+
+    /// The tab it's in besides All. A catalog entry's goes by the plugin
+    /// that listed it too, which [`Entry::listed_by`] sets.
+    fn scope(&self) -> &str {
+        match self {
+            Target::Command(id) if id == NEW_THREAD_COMMAND => scopes::THREADS,
+            Target::Command(_) | Target::Files | Target::Layout(_) => scopes::COMMANDS,
+            Target::Thread(_) | Target::NewRemoteThread(_) => scopes::THREADS,
+            Target::Open(reference) | Target::Launch { reference, .. } => {
+                scopes::scope_of(reference, "")
+            }
+            Target::Settings(_) => scopes::SETTINGS,
         }
     }
 
@@ -195,7 +172,7 @@ impl Target {
     fn is(&self, key: &str) -> bool {
         match self {
             Target::Command(id) => key.strip_prefix("command:") == Some(id.as_str()),
-            Target::Mode(mode) => key.strip_prefix("command:") == Some(mode.command_id()),
+            Target::Files => key.strip_prefix("command:") == Some(OPEN_FILE_COMMAND),
             Target::Thread(id) => key.strip_prefix("thread:") == Some(id.as_str()),
             Target::Open(reference) | Target::Launch { command: None, reference } => {
                 key == reference
@@ -221,13 +198,15 @@ struct Look {
     status: Option<EntryStatus>,
     /// A command that's on now (`host::set_command_state`): ticked.
     on: bool,
-    /// Enters a nested sub-mode instead of closing ⌘K.
+    /// Shows another tab instead of closing ⌘K.
     submenu: bool,
 }
 
 struct Entry {
     look: Look,
     target: Target,
+    /// The tab it's in besides All (`hal_sdk::scopes`).
+    scope: String,
     recent: bool,
     /// More words it's found by (its `keywords`), not shown.
     keywords: String,
@@ -243,6 +222,7 @@ impl Entry {
         detail: String,
         icon: impl Into<Cow<'static, str>>,
     ) -> Self {
+        let scope = target.scope().to_owned();
         Entry {
             look: Look {
                 title,
@@ -254,18 +234,24 @@ impl Entry {
                 submenu: false,
             },
             target,
+            scope,
             recent: false,
             keywords: String::new(),
             exact_keywords: Vec::new(),
         }
     }
+
+    /// Listed in the catalog by `plugin`: in its tab, unless it's a thread,
+    /// file, terminal or panel ([`scopes::scope_of`]).
+    fn listed_by(mut self, plugin: &str) -> Self {
+        if let Target::Open(reference) | Target::Launch { reference, .. } = &self.target {
+            scopes::scope_of(reference, plugin).clone_into(&mut self.scope);
+        }
+        self
+    }
 }
 
 impl Palette {
-    fn mode(&self) -> Option<Mode> {
-        self.modes.last().copied()
-    }
-
     /// The place behind the focused view: the thread, file or terminal its
     /// pane shows. Parts of a conversation (its composer, header) count as
     /// their thread. Panels don't count: clicking in the sidebar isn't a
@@ -298,45 +284,28 @@ impl Palette {
         None
     }
 
-    fn entries(&self, cwd: Option<&str>) -> Vec<Entry> {
-        match self.mode() {
-            None => self.root_entries(),
-            Some(Mode::Files) => self.file_entries(cwd),
-        }
+    /// What the tab shown lists, best first, and the tabs there are.
+    fn entries(&self, cwd: Option<&str>) -> (Vec<Entry>, Vec<Tab>) {
+        let recent = host::recent();
+        let (all, live) = self.every_entry(&recent);
+        let tabs = scopes::tabs(all.iter().map(|e| e.scope.as_str()));
+        let entries = match self.scope.as_str() {
+            scopes::FILES => self.file_entries(cwd, &recent),
+            scopes::ALL => self.rank(all, &recent, &live),
+            scope => {
+                let all = all.into_iter().filter(|e| e.scope == scope).collect();
+                self.rank(all, &recent, &live)
+            }
+        };
+        (entries, tabs)
     }
 
-    fn root_entries(&self) -> Vec<Entry> {
-        let recent = host::recent();
+    /// Everything ⌘K lists, in no order, and the threads being worked on
+    /// (`util::live_threads`). Of the files, only those you were in lately
+    /// (`recent`, the host's list): the Files tab searches the project's.
+    fn every_entry(&self, recent: &[String]) -> (Vec<Entry>, Vec<String>) {
         let current = self.current.as_deref();
-        let mut all = Vec::new();
-        for command in host::commands() {
-            if command.id == OPEN_COMMAND {
-                continue;
-            }
-            if command.id == OPEN_FILE_COMMAND {
-                let mut entry = Entry::new(
-                    Target::Mode(Mode::Files),
-                    command.title,
-                    "Search project files".into(),
-                    Mode::Files.icon(),
-                );
-                entry.look.keys = command.keys;
-                entry.look.submenu = true;
-                entry.keywords = command.keywords.join(" ");
-                all.push(entry);
-                continue;
-            }
-            let mut entry = Entry::new(
-                Target::Command(command.id),
-                command.title,
-                command.plugin_name,
-                "command",
-            );
-            entry.look.keys = command.keys;
-            entry.look.on = command.on == Some(true);
-            entry.keywords = command.keywords.join(" ");
-            all.push(entry);
-        }
+        let mut all = command_entries();
         let surfaces = host::surfaces();
         let current_layout = host::current_layout();
         for surface in surfaces.iter().filter(|s| s.is_layout) {
@@ -365,7 +334,6 @@ impl Palette {
             .collect();
         let mut threads = host::threads();
         threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-        // Threads being worked on, listed right after where you are.
         let live = util::live_threads(&threads, host::now());
         for thread in threads {
             let project = thread.cwd.rsplit('/').next().unwrap_or_default().to_owned();
@@ -390,64 +358,8 @@ impl Palette {
             all.extend(remote_thread_entries(&servers, &computers, &shares));
             all.extend(remote_project_entries(&servers, &computers, &shares));
         }
-        // Everything else a pane can show. Parts of a conversation pane
-        // aren't worth opening on their own, and files only appear in root ⌘K
-        // when they're recent (project-wide file search lives in Open file…).
-        for item in others {
-            let Some(r) = Ref::parse(&item.entry.reference) else { continue };
-            if r.kind == Ref::PANEL
-                && (r.id.starts_with("hal.conversation/") || r.id == "hal.composer/composer")
-            {
-                continue;
-            }
-            let CatalogEntry { reference, title, icon, detail, status, keywords, .. } = item.entry;
-            if r.kind == Ref::FILE
-                && util::recency_by(current == Some(reference.as_str()), &recent, |k| {
-                    k == reference
-                })
-                .is_none()
-            {
-                continue;
-            }
-            let keywords = keywords.join(" ");
-            let icon: Cow<'static, str> = icon.map_or(Cow::Borrowed("layout"), Cow::Owned);
-            // A launcher (`<kind>:new`, "New web page"): listed as itself, or
-            // as its plugin's command of the same title, which keeps its keys.
-            if r.id == "new" {
-                let prefix = format!("{}/", item.plugin);
-                let command = all.iter_mut().find(|e| {
-                    matches!(&e.target, Target::Command(id) if id.starts_with(&prefix))
-                        && e.look.title == title
-                });
-                match command {
-                    Some(entry) => {
-                        let Target::Command(id) = &entry.target else { continue };
-                        entry.target = Target::Launch { command: Some(id.clone()), reference };
-                        entry.look.icon = icon;
-                        if !keywords.is_empty() {
-                            entry.keywords.push(' ');
-                            entry.keywords.push_str(&keywords);
-                        }
-                    }
-                    None => {
-                        let target = Target::Launch { command: None, reference };
-                        let mut entry = Entry::new(target, title, detail.unwrap_or_default(), icon);
-                        entry.keywords = keywords;
-                        all.push(entry);
-                    }
-                }
-                continue;
-            }
-            let mut entry = Entry::new(
-                Target::Open(reference),
-                format!("Open: {title}"),
-                detail.unwrap_or_default(),
-                icon,
-            );
-            entry.look.status = status;
-            entry.keywords = keywords;
-            all.push(entry);
-        }
+        // Everything else a pane can show.
+        add_catalog_entries(&mut all, others, current, recent);
         // Panels that open as windows. One with a "<Title>…" command
         // already has its row.
         let has_settings = surfaces.iter().any(|s| s.id == SETTINGS);
@@ -480,10 +392,18 @@ impl Palette {
                 .collect();
             all.extend(settings_entries(sections, joined));
         }
+        (all, live)
+    }
+
+    /// `all` in the order listed: with nothing typed, where you are, the
+    /// threads being worked on (`live`) and where you went lately
+    /// (`recent`), then the rest; else the best matches.
+    fn rank(&self, all: Vec<Entry>, recent: &[String], live: &[String]) -> Vec<Entry> {
+        let current = self.current.as_deref();
         // How recently each entry was used: where you are is 0, then the
         // host's list in order (as the tiling layout's pane picker ranks).
         let visited = |e: &Entry| {
-            util::recency_by(current.is_some_and(|c| e.target.is(c)), &recent, |k| e.target.is(k))
+            util::recency_by(current.is_some_and(|c| e.target.is(c)), recent, |k| e.target.is(k))
         };
         let live_at = |e: &Entry| live.iter().position(|k| e.target.is(k));
         let query = self.query.trim();
@@ -536,9 +456,10 @@ impl Palette {
         scored.into_iter().map(|(_, e)| e).collect()
     }
 
-    fn file_entries(&self, cwd: Option<&str>) -> Vec<Entry> {
+    /// The Files tab's list: `scopes::rank_files` over the files of `cwd`
+    /// (the workspace's folder) and the open ones.
+    fn file_entries(&self, cwd: Option<&str>, recent: &[String]) -> Vec<Entry> {
         let query = self.query.trim();
-        let recent = host::recent();
         let open_files: Vec<String> = host::catalog()
             .into_iter()
             .filter_map(|item| {
@@ -552,25 +473,13 @@ impl Palette {
             Some(cwd) => host::search_files(cwd, query, FILE_SEARCH_LIMIT),
             None => Vec::new(),
         };
-        build_file_entries(
-            query,
-            cwd,
-            self.current.as_deref(),
-            &recent,
-            &open_files,
-            &project_files,
-        )
+        let current = self.current.as_deref();
+        let files = scopes::rank_files(query, cwd, current, recent, &open_files, &project_files);
+        files.into_iter().map(|f| file_entry(&f.path, f.recent, cwd)).collect()
     }
 
-    fn open_root(&mut self) {
-        self.open_with(None, false);
-    }
-
-    fn open_in_mode(&mut self, mode: Mode) {
-        self.open_with(Some(mode), true);
-    }
-
-    fn open_with(&mut self, mode: Option<Mode>, direct: bool) {
+    /// Open ⌘K on the tab of `scope`.
+    fn open_on(&mut self, scope: &str) {
         // Where you are: what has focus, or the current workspace's thread when
         // focus is in a panel such as the sidebar (falling back to the active
         // thread only when the layout has no workspaces). Also snapshot the
@@ -579,11 +488,8 @@ impl Palette {
         let here = workspace::here().or_active_thread();
         self.current = resolve_current(Self::focused_place(), &here);
         self.cwd = resolve_active_cwd(&here, workspace::Here::folder);
-        self.modes.clear();
-        if let Some(m) = mode {
-            self.modes.push(m);
-        }
-        self.direct = direct;
+        scope.clone_into(&mut self.scope);
+        self.typed.forget();
         self.query.clear();
         self.selected = 0;
         self.stale = true;
@@ -593,25 +499,14 @@ impl Palette {
         host::set_timer(30, "focus");
     }
 
-    fn enter_mode(&mut self, mode: Mode) {
-        self.modes.push(mode);
-        self.query.clear();
-        self.selected = 0;
-        self.stale = true;
-        host::set_input_text(INPUT, "");
-        host::scroll_to_child(ROWS, 0);
-        host::focus_input(INPUT);
-    }
-
-    fn pop_mode(&mut self) {
-        if self.modes.pop().is_none() {
+    /// Show the tab of `scope`, keeping what's typed.
+    fn show_scope(&mut self, scope: &str) {
+        if self.scope == scope {
             return;
         }
-        self.direct = false;
-        self.query.clear();
+        scope.clone_into(&mut self.scope);
         self.selected = 0;
         self.stale = true;
-        host::set_input_text(INPUT, "");
         host::scroll_to_child(ROWS, 0);
         host::focus_input(INPUT);
     }
@@ -619,7 +514,8 @@ impl Palette {
     /// The rows to show, at most [`MAX_ROWS`], each with whether it's in
     /// "Recent". Remembers what each one does in `shown`.
     fn fill(&mut self, cwd: Option<&str>) -> Vec<(Look, bool)> {
-        let entries = self.entries(cwd);
+        let (entries, tabs) = self.entries(cwd);
+        self.tabs = tabs;
         self.shown.clear();
         self.shown_recent.clear();
         self.stale = false;
@@ -640,7 +536,7 @@ impl Palette {
     /// other commands and layouts run as usual.
     fn run(&mut self, ix: usize, choose: bool) {
         if self.stale {
-            let cwd = self.mode().and_then(|_| self.cwd.clone());
+            let cwd = self.cwd.clone();
             self.fill(cwd.as_deref());
         }
         let Some(target) = self.shown.get(ix).cloned() else { return };
@@ -649,7 +545,13 @@ impl Palette {
             host::visit(&key);
         }
         match target {
-            Target::Mode(mode) => self.enter_mode(mode),
+            // What was typed found Open file…, not a file: start afresh.
+            Target::Files => {
+                self.query.clear();
+                host::set_input_text(INPUT, "");
+                self.typed.forget();
+                self.show_scope(scopes::FILES);
+            }
             target => {
                 host::close_modal();
                 // The same rule as the ⌘↵ hint's.
@@ -678,7 +580,7 @@ impl Palette {
                             host::new_thread(Some(project));
                         }
                     }
-                    Target::Mode(_) => unreachable!(),
+                    Target::Files => unreachable!(),
                 }
             }
         }
@@ -707,7 +609,7 @@ impl Plugin for Palette {
             Interest::all(Topic::Threads),
             Interest::all(Topic::Catalog),
             Interest::all(Topic::Keybindings),
-            // Files matching what's typed in Open file… (`search_files`).
+            // Files matching what's typed in the Files tab (`search_files`).
             Interest::all(Topic::Files),
             Interest::all(Topic::Plugins),
             // Paired computers' lists and states (`remote_computers` reads `Settings`).
@@ -725,11 +627,13 @@ impl Plugin for Palette {
     }
 
     fn render(&mut self, _view: &ViewInfo) -> El {
-        let mode = self.mode();
-        let cwd = mode.and_then(|_| self.cwd.clone());
+        let cwd = self.cwd.clone();
         let looks = self.fill(cwd.as_deref());
         self.selected = self.selected.min(looks.len().saturating_sub(1));
-        let rest_label = mode.map_or("Everything else", Mode::rest_section_label);
+        let files = self.scope == scopes::FILES;
+        let label = (self.tabs.iter().find(|t| t.scope == self.scope))
+            .map_or_else(|| scopes::label(&self.scope), |t| t.label.clone());
+        let rest_label = if self.scope == scopes::ALL { "Everything else" } else { &label };
         // Two section headings at most.
         let mut rows = Vec::with_capacity(looks.len() + 2);
         let mut in_recent = false;
@@ -745,19 +649,34 @@ impl Plugin for Palette {
             rows.push(row(ix, look, ix == self.selected, opens));
         }
         if rows.is_empty() {
-            let empty = match (mode, self.query.trim().is_empty()) {
-                (Some(Mode::Files), true) => "No files in this project",
-                (Some(Mode::Files), false) => "No matching files",
-                (None, _) => "No matching results",
+            let empty = match (files, cwd.is_some(), self.query.trim().is_empty()) {
+                (true, false, _) => "No project here to search",
+                (true, true, true) => "No files in this project",
+                (true, true, false) => "No matching files",
+                (false, ..) => "No matching results",
             };
             rows.push(div().px(12.).py(16.).text_sm().text_color("text-faint").child(empty));
         }
-        let placeholder = match mode {
-            Some(m) => m.placeholder(cwd.as_deref()),
-            None => "Run a command, open a thread, switch layout…".into(),
+        let placeholder = match self.scope.as_str() {
+            scopes::ALL => "Run a command, open a thread, switch layout…".into(),
+            scopes::FILES => match cwd.as_deref().and_then(folder_name) {
+                Some(name) => format!("Search files in {name}…"),
+                None => "Search files…".into(),
+            },
+            scope => scopes::placeholder(scope, &label),
         };
-        let mut intercept = vec!["up", "down", "enter", "cmd-enter", "escape", "ctrl-n", "ctrl-p"];
-        if mode.is_some() && self.query.is_empty() {
+        let mut intercept = vec![
+            "up",
+            "down",
+            "enter",
+            "cmd-enter",
+            "escape",
+            "ctrl-n",
+            "ctrl-p",
+            "tab",
+            "shift-tab",
+        ];
+        if self.typed.can_go_back() && self.query.is_empty() {
             intercept.push("backspace");
         }
         // The host draws the card (a compact window); this caps its height.
@@ -772,45 +691,34 @@ impl Plugin for Palette {
                     .gap(10.)
                     .px(16.)
                     .py(12.)
-                    .border_b(1.)
-                    .border_color("border")
                     .child(icon("search").size(16.).text_color("text-faint"))
-                    .when_some(mode, |d, m| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .flex_row()
-                                .items_center()
-                                .gap(5.)
-                                .px(8.)
-                                .py(3.)
-                                .rounded(6.)
-                                .bg("accent-soft")
-                                .text_xs()
-                                .medium()
-                                .text_color("accent")
-                                .hover(|s| s.bg("surface-hover"))
-                                .on_click("pop-mode")
-                                .child(icon(m.icon()).size(12.).text_color("accent"))
-                                .child(m.label())
-                                .child(icon("x").size(11.).text_color("text-muted")),
-                        )
-                    })
                     .child(
                         div().flex_1().text_base().child(
                             text_input(INPUT, &placeholder).intercept(&intercept).max_lines(1),
                         ),
                     ),
             )
+            .child(div().px(10.).pb(8.).border_b(1.).border_color("border").child(scopes::strip(
+                &self.tabs,
+                &self.scope,
+                |s| format!("scope:{s}"),
+            )))
             .child(div().id(ROWS).flex_1().min_h_0().scroll_y().p(6.).flex_col().children(rows))
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         match event {
-            UiEvent::Command(c) if c == "open" => self.open_root(),
-            UiEvent::Command(c) if c == "open-file" => self.open_in_mode(Mode::Files),
+            UiEvent::Command(c) if c == "open" => self.open_on(scopes::ALL),
+            UiEvent::Command(c) if c == "open-file" => self.open_on(scopes::FILES),
             UiEvent::Timer(t) if t == "focus" => host::focus_input(INPUT),
             UiEvent::InputChanged(state) => {
+                // A tab's word and a colon (`f:`): that tab, the field empty.
+                if let Some(scope) = self.typed.input(&state.text, || &self.tabs) {
+                    self.show_scope(&scope);
+                    self.query.clear();
+                    host::set_input_text(INPUT, "");
+                    return;
+                }
                 if state.text != self.query {
                     self.query = state.text;
                     self.selected = 0;
@@ -826,22 +734,30 @@ impl Plugin for Palette {
                     };
                     host::scroll_to_child(ROWS, row_child(&self.shown_recent, self.selected));
                 }
-                "escape" => {
-                    if !self.direct && !self.modes.is_empty() {
-                        self.pop_mode();
-                    } else {
-                        host::close_modal();
-                    }
+                "tab" | "shift-tab" => {
+                    let scope = scopes::step(&self.tabs, &self.scope, key == "shift-tab");
+                    self.typed.forget();
+                    self.show_scope(&scope);
                 }
-                "backspace" if !self.modes.is_empty() && self.query.is_empty() => {
-                    self.pop_mode();
+                "escape" => host::close_modal(),
+                // Out of a tab typed to: back to All, the word back (no colon).
+                "backspace" if self.query.is_empty() => {
+                    if let Some(word) = self.typed.back() {
+                        self.show_scope(scopes::ALL);
+                        host::set_input_text(INPUT, &word);
+                        self.query = word;
+                    }
                 }
                 "enter" => self.run(self.selected, false),
                 "cmd-enter" => self.run(self.selected, true),
                 _ => {}
             },
             UiEvent::InputSubmit(_) => self.run(self.selected, false),
-            UiEvent::Action(a) if a == "pop-mode" => self.pop_mode(),
+            UiEvent::Action(a) if a.starts_with("scope:") => {
+                let scope = a.strip_prefix("scope:").unwrap_or_default().to_owned();
+                self.typed.forget();
+                self.show_scope(&scope);
+            }
             UiEvent::Action(a) => {
                 let (name, ix) = a.split_once(':').unwrap_or((&a, ""));
                 let Ok(ix) = ix.parse::<usize>() else { return };
@@ -853,6 +769,101 @@ impl Plugin for Palette {
             }
             _ => {}
         }
+    }
+}
+
+/// Every plugin's commands but ⌘K's own; Open file… shows the Files tab.
+fn command_entries() -> Vec<Entry> {
+    let mut all = Vec::new();
+    for command in host::commands() {
+        if command.id == OPEN_COMMAND {
+            continue;
+        }
+        if command.id == OPEN_FILE_COMMAND {
+            let mut entry =
+                Entry::new(Target::Files, command.title, "Search project files".into(), "file");
+            entry.look.keys = command.keys;
+            entry.look.submenu = true;
+            entry.keywords = command.keywords.join(" ");
+            all.push(entry);
+            continue;
+        }
+        let mut entry =
+            Entry::new(Target::Command(command.id), command.title, command.plugin_name, "command");
+        entry.look.keys = command.keys;
+        entry.look.on = command.on == Some(true);
+        entry.keywords = command.keywords.join(" ");
+        all.push(entry);
+    }
+    all
+}
+
+/// Add what the catalog lists (`others`, threads aside) to `all`. Parts of
+/// a conversation pane aren't worth opening on their own, and files only
+/// appear outside their tab when you were in them lately (`current`, where
+/// you are, or `recent`). A launcher takes the row of its plugin's command
+/// of the same title, if there's one.
+fn add_catalog_entries(
+    all: &mut Vec<Entry>,
+    others: Vec<CatalogItem>,
+    current: Option<&str>,
+    recent: &[String],
+) {
+    for item in others {
+        let Some(r) = Ref::parse(&item.entry.reference) else { continue };
+        if r.kind == Ref::PANEL
+            && (r.id.starts_with("hal.conversation/") || r.id == "hal.composer/composer")
+        {
+            continue;
+        }
+        let CatalogEntry { reference, title, icon, detail, status, keywords, .. } = item.entry;
+        if r.kind == Ref::FILE
+            && util::recency_by(current == Some(reference.as_str()), recent, |k| k == reference)
+                .is_none()
+        {
+            continue;
+        }
+        let keywords = keywords.join(" ");
+        let icon: Cow<'static, str> = icon.map_or(Cow::Borrowed("layout"), Cow::Owned);
+        // A launcher (`<kind>:new`, "New web page"): listed as itself, or
+        // as its plugin's command of the same title, which keeps its keys.
+        if r.id == "new" {
+            let prefix = format!("{}/", item.plugin);
+            let command = all.iter_mut().find(|e| {
+                matches!(&e.target, Target::Command(id) if id.starts_with(&prefix))
+                    && e.look.title == title
+            });
+            match command {
+                Some(entry) => {
+                    let Target::Command(id) = &entry.target else { continue };
+                    scopes::scope_of(&reference, &item.plugin).clone_into(&mut entry.scope);
+                    entry.target = Target::Launch { command: Some(id.clone()), reference };
+                    entry.look.icon = icon;
+                    if !keywords.is_empty() {
+                        entry.keywords.push(' ');
+                        entry.keywords.push_str(&keywords);
+                    }
+                }
+                None => {
+                    let target = Target::Launch { command: None, reference };
+                    let mut entry = Entry::new(target, title, detail.unwrap_or_default(), icon)
+                        .listed_by(&item.plugin);
+                    entry.keywords = keywords;
+                    all.push(entry);
+                }
+            }
+            continue;
+        }
+        let mut entry = Entry::new(
+            Target::Open(reference),
+            format!("Open: {title}"),
+            detail.unwrap_or_default(),
+            icon,
+        )
+        .listed_by(&item.plugin);
+        entry.look.status = status;
+        entry.keywords = keywords;
+        all.push(entry);
     }
 }
 
@@ -960,127 +971,15 @@ fn folder_name(path: &str) -> Option<&str> {
     path.trim_end_matches('/').rsplit('/').next().filter(|s| !s.is_empty())
 }
 
-fn strip_cwd<'a>(path: &'a str, cwd: &str) -> Option<&'a str> {
-    let base = cwd.trim_end_matches('/');
-    let rest = path.strip_prefix(base)?;
-    rest.strip_prefix('/').filter(|s| !s.is_empty())
-}
-
-fn file_entry(path: &str, cwd: Option<&str>) -> Entry {
+/// A row for the file at `path`: its name, and its folder (inside `cwd`
+/// when it's there).
+fn file_entry(path: &str, recent: bool, cwd: Option<&str>) -> Entry {
     let reference = Ref::file(path).as_string();
-    let display = cwd.and_then(|c| strip_cwd(path, c)).unwrap_or(path);
+    let display = cwd.and_then(|c| scopes::strip_cwd(path, c)).unwrap_or(path);
     let (dir, name) = display.rsplit_once('/').unwrap_or(("", display));
-    Entry::new(Target::Open(reference), name.to_owned(), dir.to_owned(), "file")
-}
-
-/// Rank a file candidate in Open file… mode: filename matches get a clean edge
-/// over directory-only matches, shorter paths break ties, and recently visited
-/// files float above otherwise equal matches (e.g. many `lib.rs` files).
-fn file_search_score(
-    query: &str,
-    display_path: &str,
-    name: &str,
-    recency: Option<usize>,
-) -> Option<i32> {
-    let name_score = util::fuzzy_score(query, name);
-    let path_score = util::fuzzy_score(query, display_path);
-    let path_len = i32::try_from(display_path.len()).unwrap_or(i32::MAX);
-    let base = match (name_score, path_score) {
-        (Some(ns), Some(ps)) => ns.saturating_add(400).max(ps).saturating_sub(path_len),
-        (Some(ns), None) => ns.saturating_add(400).saturating_sub(path_len),
-        (None, Some(ps)) => ps,
-        (None, None) => return None,
-    };
-    Some(base.saturating_add(util::recency_bonus(recency)))
-}
-
-/// Build the Open file… list from recent/open files and `project_files`
-/// (relative paths from `host::search_files`).
-fn build_file_entries(
-    query: &str,
-    cwd: Option<&str>,
-    current: Option<&str>,
-    recent: &[String],
-    open_files: &[String],
-    project_files: &[String],
-) -> Vec<Entry> {
-    // Recent files in this project plus any currently open files, most recent first.
-    let mut recent_paths: Vec<String> = Vec::new();
-    let push_unique = |list: &mut Vec<String>, path: &str| {
-        if !path.is_empty() && !list.iter().any(|p| p == path) {
-            list.push(path.to_owned());
-        }
-    };
-    let relevant = |path: &str| {
-        open_files.iter().any(|p| p == path) || cwd.is_some_and(|c| strip_cwd(path, c).is_some())
-    };
-    if let Some(path) = current.and_then(|c| c.strip_prefix("file:"))
-        && relevant(path)
-    {
-        push_unique(&mut recent_paths, path);
-    }
-    for key in recent.iter().take(util::RECENT_DEPTH) {
-        if let Some(path) = key.strip_prefix("file:")
-            && relevant(path)
-        {
-            push_unique(&mut recent_paths, path);
-        }
-    }
-    for path in open_files {
-        push_unique(&mut recent_paths, path);
-    }
-
-    let project_abs = |rel: &str| -> Option<String> {
-        let base = cwd?.trim_end_matches('/');
-        Some(format!("{base}/{rel}"))
-    };
-
-    if query.is_empty() {
-        // Every recent path, then the project files it doesn't already list.
-        let most = recent_paths.len() + project_files.len();
-        let mut out = Vec::with_capacity(most);
-        let mut seen: Vec<String> = Vec::with_capacity(most);
-        for (ix, path) in recent_paths.into_iter().enumerate() {
-            let mut entry = file_entry(&path, cwd);
-            entry.recent = ix < util::SHOWN_RECENT;
-            seen.push(path);
-            out.push(entry);
-        }
-        for rel in project_files {
-            let Some(abs) = project_abs(rel) else { continue };
-            if seen.iter().any(|p| p == &abs) {
-                continue;
-            }
-            seen.push(abs.clone());
-            out.push(file_entry(&abs, cwd));
-        }
-        return out;
-    }
-
-    let mut candidates: Vec<String> = Vec::new();
-    for rel in project_files {
-        if let Some(abs) = project_abs(rel) {
-            push_unique(&mut candidates, &abs);
-        }
-    }
-    for path in recent_paths {
-        push_unique(&mut candidates, &path);
-    }
-
-    let mut scored: Vec<(i32, Entry)> = candidates
-        .into_iter()
-        .filter_map(|path| {
-            let entry = file_entry(&path, cwd);
-            let display = cwd.and_then(|c| strip_cwd(&path, c)).unwrap_or(&path);
-            let rank = util::recency_by(current.is_some_and(|c| entry.target.is(c)), recent, |k| {
-                entry.target.is(k)
-            });
-            let score = file_search_score(query, display, &entry.look.title, rank)?;
-            Some((score, entry))
-        })
-        .collect();
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    scored.into_iter().map(|(_, e)| e).collect()
+    let mut entry = Entry::new(Target::Open(reference), name.to_owned(), dir.to_owned(), "file");
+    entry.recent = recent;
+    entry
 }
 
 /// Settings sections as ⌘K entries: `Settings › <section>` for each top-level
@@ -1441,80 +1340,43 @@ mod tests {
     }
 
     #[test]
-    fn open_file_mode_target_behaves_as_submenu() {
-        let target = Target::Mode(Mode::Files);
+    fn open_file_shows_the_files_tab() {
+        let target = Target::Files;
         assert_eq!(target.key(), "command:hal.palette/open-file");
         assert!(target.is("command:hal.palette/open-file"));
         assert!(!target.opens_in_pane());
         assert!(target.pane_reference().is_none());
         assert!(!target.is_file());
-        assert_eq!(Mode::Files.placeholder(Some("/Users/pi/git/hal")), "Search files in hal…");
-        assert_eq!(Mode::Files.placeholder(None), "Search files…");
+        // It lists itself under Commands, beside the rest.
+        assert_eq!(target.scope(), scopes::COMMANDS);
     }
 
     #[test]
-    fn file_mode_empty_query_lists_recent_and_open_before_project_files() {
-        let cwd = "/repo";
-        let recent = vec![
-            "file:/repo/src/main.rs".into(),
-            "thread:t1".into(),
-            "file:/other/ignored.rs".into(),
-            "file:/other/open.rs".into(),
-        ];
-        let open = vec!["/other/open.rs".into()];
-        let project = vec!["README.md".into(), "src/main.rs".into(), "src/lib.rs".into()];
-
-        let entries = build_file_entries(
-            "",
-            Some(cwd),
-            Some("file:/repo/src/lib.rs"),
-            &recent,
-            &open,
-            &project,
-        );
-
-        let rows: Vec<(&str, &str, bool)> = entries
-            .iter()
-            .map(|e| (e.look.title.as_str(), e.look.detail.as_str(), e.recent))
-            .collect();
-        assert_eq!(
-            rows,
-            vec![
-                ("lib.rs", "src", true),
-                ("main.rs", "src", true),
-                ("open.rs", "/other", true),
-                ("README.md", "", false),
-            ]
-        );
-        // Unrelated closed files from other projects stay out.
-        assert!(!entries.iter().any(|e| e.look.title == "ignored.rs"));
+    fn entries_go_in_their_tabs() {
+        let entry = |target| Entry::new(target, String::new(), String::new(), "x");
+        assert_eq!(entry(Target::Thread("t1".into())).scope, scopes::THREADS);
+        assert_eq!(entry(Target::Command(NEW_THREAD_COMMAND.into())).scope, scopes::THREADS);
+        assert_eq!(entry(Target::Command("hal.git/pull".into())).scope, scopes::COMMANDS);
+        assert_eq!(entry(Target::Layout("hal.layouts/tiling".into())).scope, scopes::COMMANDS);
+        assert_eq!(entry(Target::Settings("hal.themes/themes".into())).scope, scopes::SETTINGS);
+        assert_eq!(entry(Target::NewRemoteThread("remote:a:/p".into())).scope, scopes::THREADS);
+        // Catalog entries by kind, else by the plugin that listed them.
+        let open = |r: &str| entry(Target::Open(r.into()));
+        assert_eq!(open("terminal:t1").listed_by("hal.terminal").scope, scopes::TERMINALS);
+        assert_eq!(open("file:/a.rs").listed_by("hal.viewer").scope, scopes::FILES);
+        assert_eq!(open("hal.browser:1").listed_by("hal.browser").scope, "hal.browser");
+        let launch = entry(Target::Launch { command: None, reference: "hal.browser:new".into() });
+        assert_eq!(launch.listed_by("hal.browser").scope, "hal.browser");
     }
 
     #[test]
-    fn file_mode_search_ranks_recent_and_path_queries() {
-        let cwd = "/repo";
-        let recent = vec!["file:/repo/plugins/palette/src/lib.rs".into()];
-        let project = vec![
-            "plugins/about/src/lib.rs".into(),
-            "plugins/palette/src/lib.rs".into(),
-            "lib_helpers/foo.rs".into(),
-        ];
-
-        // Among identical filenames, the recently visited file wins.
-        let lib_results = build_file_entries("lib.rs", Some(cwd), None, &recent, &[], &project);
-        assert_eq!(lib_results[0].target.key(), "file:/repo/plugins/palette/src/lib.rs");
-        assert_eq!(lib_results[0].look.title, "lib.rs");
-        assert_eq!(lib_results[0].look.detail, "plugins/palette/src");
-
-        // Path-segment queries like "palette/lib" match against the relative path.
-        let path_results =
-            build_file_entries("palette/lib", Some(cwd), None, &recent, &[], &project);
-        assert_eq!(path_results.len(), 1);
-        assert_eq!(path_results[0].target.key(), "file:/repo/plugins/palette/src/lib.rs");
-
-        // Filename matches beat directory-only matches.
-        let name_results = build_file_entries("lib", Some(cwd), None, &[], &[], &project);
-        assert_eq!(name_results.last().unwrap().target.key(), "file:/repo/lib_helpers/foo.rs");
+    fn file_rows_show_name_and_folder_in_the_project() {
+        let inside = file_entry("/repo/src/lib.rs", true, Some("/repo"));
+        assert_eq!((inside.look.title.as_str(), inside.look.detail.as_str()), ("lib.rs", "src"));
+        assert!(inside.recent);
+        assert_eq!(inside.target.key(), "file:/repo/src/lib.rs");
+        let outside = file_entry("/other/open.rs", false, Some("/repo"));
+        assert_eq!(outside.look.detail, "/other");
     }
 
     #[test]

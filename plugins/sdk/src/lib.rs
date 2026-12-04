@@ -118,6 +118,7 @@ pub mod bindings;
 pub mod remote;
 #[doc(hidden)]
 pub mod rt;
+pub mod scopes;
 
 pub mod agent;
 pub mod allowance;

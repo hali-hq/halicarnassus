@@ -536,6 +536,11 @@ pub struct Tiling {
     confirm_close: Option<u32>,
     /// The pane whose picker is being typed in, and what's typed there.
     query: Option<(u32, String)>,
+    /// The tab that pane's picker shows (`hal_sdk::scopes`), while its
+    /// picker is open (`query` names it too); All otherwise.
+    pick_scope: Option<(u32, String)>,
+    /// How that tab was typed to (`f:`), for Backspace to go back.
+    pick_typed: scopes::TypedTab,
     /// The highlighted entry in that picker.
     picked: usize,
     /// A pane ⌘⇧N made, waiting for its new thread: the next thread to
@@ -636,6 +641,8 @@ impl Tiling {
             tab_list: None,
             confirm_close: None,
             query: None,
+            pick_scope: None,
+            pick_typed: scopes::TypedTab::default(),
             picked: 0,
             awaiting_thread: None,
             ghost: None,

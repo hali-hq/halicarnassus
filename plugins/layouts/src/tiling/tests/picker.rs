@@ -37,7 +37,7 @@ fn picker_lists_new_then_recent_then_panels_open_and_conversations() {
     let recent: Vec<String> = ["panel:hal.files/files", "thread:t5", "terminal:term-2", "gone:x"]
         .map(String::from)
         .into();
-    let rows = picker_items(&catalog, "", &visited(&recent, Some("thread:t3")));
+    let rows = picker_items(&catalog, "", &visited(&recent, Some("thread:t3")), scopes::ALL);
     let all = refs(&rows);
     assert_eq!(
         &all[..5],
@@ -51,15 +51,18 @@ fn picker_lists_new_then_recent_then_panels_open_and_conversations() {
     assert!(!all[6..].contains(&"thread:t3") && !all[6..].contains(&"thread:t5"));
     // Searching looks through everything; recent wins a close call.
     assert_eq!(
-        refs(&picker_items(&catalog, "thread 39", &visited(&recent, None)))[0],
+        refs(&picker_items(&catalog, "thread 39", &visited(&recent, None), scopes::ALL))[0],
         "thread:t39"
     );
     assert_eq!(
-        refs(&picker_items(&catalog, "zsh", &visited(&recent, None)))[..2],
+        refs(&picker_items(&catalog, "zsh", &visited(&recent, None), scopes::ALL))[..2],
         ["terminal:term-2", "terminal:term-1"]
     );
-    assert_eq!(refs(&picker_items(&catalog, "new thr", &visited(&recent, None)))[0], "new");
-    assert!(picker_items(&catalog, "composer", &visited(&recent, None)).is_empty());
+    assert_eq!(
+        refs(&picker_items(&catalog, "new thr", &visited(&recent, None), scopes::ALL))[0],
+        "new"
+    );
+    assert!(picker_items(&catalog, "composer", &visited(&recent, None), scopes::ALL).is_empty());
 }
 
 #[test]
@@ -76,7 +79,7 @@ fn picker_leaves_out_what_is_open_and_lists_live_threads_first() {
     let live: Vec<String> = ["thread:e", "thread:d"].map(String::from).into();
     let open: Vec<String> = ["thread:a", "thread:e"].map(String::from).into();
     let ranking = Ranking { recent: &recent, active: Some("thread:a"), live: &live, open: &open };
-    let rows = picker_items(&catalog, "", &ranking);
+    let rows = picker_items(&catalog, "", &ranking, scopes::ALL);
     // What's open is still listed with its kind, to go to.
     assert_eq!(
         refs(&rows),
@@ -98,7 +101,7 @@ fn picker_leaves_out_what_is_open_and_lists_live_threads_first() {
     // A live thread you were in lately is listed once, as live.
     let live: Vec<String> = vec!["thread:b".into()];
     let ranking = Ranking { recent: &recent, active: None, live: &live, open: &[] };
-    let rows = picker_items(&catalog, "", &ranking);
+    let rows = picker_items(&catalog, "", &ranking, scopes::ALL);
     assert_eq!(
         refs(&rows)[..5],
         ["new", "thread:b", "panel:hal.files/files", "thread:a", "thread:c"]
@@ -107,7 +110,7 @@ fn picker_leaves_out_what_is_open_and_lists_live_threads_first() {
     // Searching ranks a live thread like a recent one, open or not.
     let live: Vec<String> = vec!["thread:e".into()];
     let ranking = Ranking { recent: &[], active: None, live: &live, open: &open };
-    assert_eq!(refs(&picker_items(&catalog, "thread", &ranking))[0], "thread:e");
+    assert_eq!(refs(&picker_items(&catalog, "thread", &ranking, scopes::ALL))[0], "thread:e");
 }
 
 #[test]
@@ -139,10 +142,13 @@ fn launchers_follow_new_thread_and_are_never_places() {
     ];
     // Even if one was visited, it's listed as a launcher, not as recent.
     let recent: Vec<String> = ["about:new", "terminal:term-1"].map(String::from).into();
-    let rows = picker_items(&catalog, "", &visited(&recent, None));
+    let rows = picker_items(&catalog, "", &visited(&recent, None), scopes::ALL);
     assert_eq!(refs(&rows)[..4], ["new", "terminal:new", "about:new", "terminal:term-1"]);
     assert!(rows[..3].iter().all(|r| r.section == Section::Actions));
-    assert_eq!(refs(&picker_items(&catalog, "web page", &visited(&recent, None)))[0], "about:new");
+    assert_eq!(
+        refs(&picker_items(&catalog, "web page", &visited(&recent, None), scopes::ALL))[0],
+        "about:new"
+    );
     // A pane that showed one has no history of it.
     let mut pane = Pane::new(1, "about:new");
     pane.navigate("about:blank#1");
@@ -159,7 +165,7 @@ fn picker_rows_count_the_section_headings() {
         item("terminal:t1", "zsh"),
     ];
     let recent = vec!["thread:b".to_owned()];
-    let rows = picker_items(&catalog, "", &visited(&recent, None));
+    let rows = picker_items(&catalog, "", &visited(&recent, None), scopes::ALL);
     assert_eq!(
         refs(&rows),
         ["new", "thread:b", "panel:hal.files/files", "terminal:t1", "thread:a"]
@@ -264,68 +270,145 @@ fn picker_resolves_workspace_folder_from_thread_checkout_then_project_never_remo
 fn file_search_cache_invalidates_on_files_changed() {
     clear_file_search();
     let mut calls = 0;
+    let mut search = |found: Vec<String>| {
+        file_items_using(&[], "main", Some("/repo-cache-test"), &[], |_, _, _| {
+            calls += 1;
+            found
+        })
+        .0
+    };
     // Cold index initially returns empty and is cached.
-    let first = with_files_using(Vec::new(), "main", Some("/repo-cache-test"), |_, _, _| {
-        calls += 1;
-        Vec::new()
-    });
-    assert!(first.is_empty());
-    assert_eq!(calls, 1);
-
+    assert!(search(Vec::new()).is_empty());
     // Same query hits the cache before FilesChanged.
-    let cached = with_files_using(Vec::new(), "main", Some("/repo-cache-test"), |_, _, _| {
-        calls += 1;
-        vec!["src/main.rs".into()]
-    });
-    assert!(cached.is_empty());
-    assert_eq!(calls, 1);
-
+    assert!(search(vec!["src/main.rs".into()]).is_empty());
     // HostEvent::FilesChanged clears FILE_SEARCH so the next search sees indexed files.
     clear_file_search();
-    let fresh = with_files_using(Vec::new(), "main", Some("/repo-cache-test"), |_, _, _| {
-        calls += 1;
-        vec!["src/main.rs".into()]
-    });
-    assert_eq!(calls, 2);
+    let fresh = search(vec!["src/main.rs".into()]);
     assert_eq!(fresh.len(), 1);
     assert_eq!(fresh[0].entry.reference, "file:/repo-cache-test/src/main.rs");
-
-    // Clearing the query (e.g. closing/reopening picker while unsubscribed from Topic::Files)
-    // also invalidates FILE_SEARCH so reopening fetches fresh results.
-    let empty = with_files_using(Vec::new(), "   ", Some("/repo-cache-test"), |_, _, _| {
-        calls += 1;
-        Vec::new()
-    });
-    assert!(empty.is_empty());
+    assert_eq!(
+        (fresh[0].entry.title.as_str(), fresh[0].entry.detail.as_deref()),
+        ("main.rs", Some("src"))
+    );
     assert_eq!(calls, 2);
-    let reopened = with_files_using(Vec::new(), "main", Some("/repo-cache-test"), |_, _, _| {
-        calls += 1;
-        vec!["src/lib.rs".into()]
-    });
-    assert_eq!(calls, 3);
-    assert_eq!(reopened[0].entry.reference, "file:/repo-cache-test/src/lib.rs");
     clear_file_search();
 }
 
 #[test]
-fn has_picker_query_tracks_active_picker_search() {
+fn files_tab_lists_open_and_recent_files_first() {
+    clear_file_search();
+    let mut viewer = item("file:/elsewhere/notes.md", "notes.md (open)");
+    viewer.plugin = "hal.viewer".into();
+    let recent = vec!["file:/repo/src/lib.rs".to_owned()];
+    let (items, leading) =
+        file_items_using(&[viewer], "", Some("/repo"), &recent, |cwd, query, _| {
+            assert_eq!((cwd, query), ("/repo", ""));
+            vec!["README.md".into(), "src/lib.rs".into()]
+        });
+    let refs: Vec<&str> = items.iter().map(|i| i.entry.reference.as_str()).collect();
+    assert_eq!(refs, ["file:/repo/src/lib.rs", "file:/elsewhere/notes.md", "file:/repo/README.md"]);
+    assert_eq!(leading, 2);
+    // Each shows its name and its folder in the project, if it's there.
+    assert_eq!(
+        (items[0].entry.title.as_str(), items[0].entry.detail.as_deref()),
+        ("lib.rs", Some("src"))
+    );
+    assert_eq!(
+        (items[1].entry.title.as_str(), items[1].entry.detail.as_deref()),
+        ("notes.md", Some("/elsewhere"))
+    );
+    // A remote folder isn't searched here.
+    clear_file_search();
+    let (none, _) = file_items_using(&[], "x", Some("remote:a:/srv"), &[], |_, _, _| {
+        unreachable!("a remote folder isn't searched")
+    });
+    assert!(none.is_empty());
+    clear_file_search();
+}
+
+#[test]
+fn all_hides_files_you_were_not_in_and_tabs_narrow_the_list() {
+    let mut catalog = vec![
+        item("thread:t1", "Fix the build"),
+        item("terminal:term-1", "zsh build"),
+        item("file:/repo/build.rs", "build.rs"),
+        item("file:/repo/old.rs", "old build.rs"),
+    ];
+    catalog[2].plugin = "hal.viewer".into();
+    catalog[3].plugin = "hal.viewer".into();
+    let recent = vec!["file:/repo/build.rs".to_owned()];
+    let ranking = visited(&recent, None);
+    // All: the file you were in, not the other.
+    let all = refs(&picker_items(&catalog, "build", &ranking, scopes::ALL));
+    assert!(all.contains(&"file:/repo/build.rs"));
+    assert!(!all.contains(&"file:/repo/old.rs"));
+    assert!(
+        !refs(&picker_items(&catalog, "", &ranking, scopes::ALL)).contains(&"file:/repo/old.rs")
+    );
+    // A tab lists only its kind; New thread only in All and Threads.
+    assert_eq!(refs(&picker_items(&catalog, "", &ranking, scopes::TERMINALS)), ["terminal:term-1"]);
+    let threads = refs(&picker_items(&catalog, "", &ranking, scopes::THREADS));
+    assert_eq!(threads, ["new", "thread:t1"]);
+    assert!(
+        !refs(&picker_items(&catalog, "new thr", &ranking, scopes::TERMINALS)).contains(&"new")
+    );
+}
+
+#[test]
+fn a_pickers_tab_lasts_while_it_is_open() {
     let mut t = Tiling::default();
-    assert!(!t.has_picker_query());
+    t.root.pane_mut(3).unwrap().show = String::new();
+    assert_eq!(t.scope_for(3), scopes::ALL);
+    t.set_scope(3, scopes::FILES);
+    assert_eq!(t.scope_for(3), scopes::FILES);
+    assert!(t.searches_files());
+    // Only the picker being used has a tab.
+    assert_eq!(t.scope_for(4), scopes::ALL);
+    // Closing it (Escape, picking something) goes back to All.
+    t.query = None;
+    assert_eq!(t.scope_for(3), scopes::ALL);
+    assert!(!t.searches_files());
+    // Another pane's picker starts on All.
+    t.set_scope(3, scopes::THREADS);
+    t.query = Some((4, String::new()));
+    assert_eq!(t.scope_for(4), scopes::ALL);
+    assert_eq!(t.scope_for(3), scopes::ALL);
+}
+
+#[test]
+fn a_typed_tab_goes_back_only_in_its_open_picker() {
+    let tabs = scopes::tabs([scopes::FILES]);
+    let mut t = Tiling::default();
+    t.root.pane_mut(3).unwrap().show = String::new();
+    let scope = t.pick_typed.input("f:", || &tabs).unwrap();
+    t.set_scope(3, &scope);
+    assert!(t.can_go_back(3));
+    assert!(!t.can_go_back(4));
+    // Closing the picker (Escape, picking something) ends it.
+    t.query = None;
+    assert!(!t.can_go_back(3));
+}
+
+#[test]
+fn searches_files_tracks_the_open_pickers_files_tab() {
+    let mut t = Tiling::default();
+    assert!(!t.searches_files());
 
     t.root.pane_mut(3).unwrap().show = String::new();
-    t.query = Some((3, "   ".into()));
-    assert!(!t.has_picker_query());
-
     t.query = Some((3, "lib.rs".into()));
-    assert!(t.has_picker_query());
+    // Typing in All doesn't search the project's files.
+    assert!(!t.searches_files());
 
-    // Navigating away from the empty pane drops the active picker query.
+    t.set_scope(3, scopes::FILES);
+    assert!(t.searches_files());
+
+    // Navigating away from the empty pane closes its picker.
     t.root.pane_mut(3).unwrap().show = "file:/a/lib.rs".into();
-    assert!(!t.has_picker_query());
+    assert!(!t.searches_files());
 
-    // Opening the pane title menu with a query counts too.
+    // Opening the pane title menu counts too.
     t.menu = Some(3);
-    assert!(t.has_picker_query());
+    assert!(t.searches_files());
 }
 
 /// In a workspace on another computer, what its plugins published for its

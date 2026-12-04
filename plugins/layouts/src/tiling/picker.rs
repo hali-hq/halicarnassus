@@ -1,14 +1,20 @@
 //! A pane's picker: the searchable list of everything it can show, ranked by
-//! what's live and what you went to lately. What you pick shows in that
-//! pane, even if another pane or workspace shows it too.
+//! what's live and what you went to lately, with tabs that narrow it to one
+//! kind of thing (`hal_sdk::scopes`, as ⌘K has; Tab and Shift+Tab). All
+//! lists only the files you were in lately; the Files tab searches the
+//! project's. What you pick shows in that pane, even if another pane or
+//! workspace shows it too.
+
+use hal_sdk::scopes::{self, Tab};
 
 use super::*;
 
 impl Tiling {
-    /// Open pane `pane`'s picker with an empty query and its field focused
-    /// (once it's drawn).
+    /// Open pane `pane`'s picker on All with an empty query and its field
+    /// focused (once it's drawn).
     pub(super) fn start_picking(&mut self, pane: u32) {
         self.query = Some((pane, String::new()));
+        self.pick_scope = None;
         self.picked = 0;
         host::set_input_text(&filter_id(pane), "");
         focus_soon(pane);
@@ -51,14 +57,91 @@ impl Tiling {
                 .any(|id| self.root.pane(id).is_some_and(|p| p.show.is_empty()))
     }
 
-    /// Whether an open picker currently has a non-empty search query (the only
-    /// time `search_files` runs and `Topic::Files` updates matter).
-    pub fn has_picker_query(&self) -> bool {
-        self.query.as_ref().is_some_and(|(id, q)| {
-            !q.trim().is_empty()
+    /// Whether an open picker shows its Files tab (the only time
+    /// `search_files` runs and `Topic::Files` updates matter).
+    pub fn searches_files(&self) -> bool {
+        self.query.as_ref().is_some_and(|(id, _)| {
+            self.scope_for(*id) == scopes::FILES
                 && (self.menu == Some(*id)
                     || self.root.pane(*id).is_some_and(|p| p.show.is_empty()))
         })
+    }
+
+    /// The tab pane `pane`'s picker shows: All unless it's the picker open.
+    pub(super) fn scope_for(&self, pane: u32) -> &str {
+        match (&self.query, &self.pick_scope) {
+            (Some((q, _)), Some((p, scope))) if *q == pane && *p == pane => scope,
+            _ => scopes::ALL,
+        }
+    }
+
+    /// Pane `pane`'s picker shows the tab of `scope`, keeping what's typed,
+    /// its list scrolled to the top and its field focused.
+    pub(super) fn show_scope(&mut self, pane: u32, scope: &str) {
+        self.set_scope(pane, scope);
+        host::scroll_to_child(&picker_list_id(pane), 0);
+        focus_soon(pane);
+    }
+
+    /// [`Tiling::show_scope`]'s change to the state.
+    pub(super) fn set_scope(&mut self, pane: u32, scope: &str) {
+        let query = self.query_for(pane).to_owned();
+        self.query = Some((pane, query));
+        self.pick_scope = Some((pane, scope.to_owned()));
+        self.picked = 0;
+    }
+
+    /// Whether Backspace in pane `pane`'s empty picker field goes back to
+    /// All: it's the picker open, on a tab typed to.
+    pub(super) fn can_go_back(&self, pane: u32) -> bool {
+        let shows = self.pick_scope.as_ref().is_some_and(|(p, _)| *p == pane);
+        shows && self.scope_for(pane) != scopes::ALL && self.pick_typed.can_go_back()
+    }
+
+    /// Pane `pane`'s picker goes to the tab of `scope` by Tab or a click.
+    pub(super) fn pick_scope(&mut self, pane: u32, scope: &str) {
+        self.pick_typed.forget();
+        self.show_scope(pane, scope);
+    }
+
+    /// What's typed in pane `pane`'s picker field changed to `text`: a tab's
+    /// word and a colon (`f:`) goes to that tab, the field emptied.
+    pub(super) fn picker_typed(&mut self, pane: u32, text: &str) {
+        // Typing in a picker that wasn't open (Escape closed it, or it's
+        // another pane's) starts it on All.
+        if self.query.as_ref().is_none_or(|(p, _)| *p != pane) {
+            self.pick_scope = None;
+            self.pick_typed.forget();
+        }
+        let mut typed = std::mem::take(&mut self.pick_typed);
+        let scope = typed.input(text, || self.offer(pane, host::catalog(), &host::recent()).tabs);
+        self.pick_typed = typed;
+        if let Some(scope) = scope {
+            self.query = Some((pane, String::new()));
+            self.show_scope(pane, &scope);
+            host::set_input_text(&filter_id(pane), "");
+            return;
+        }
+        self.query = Some((pane, text.to_owned()));
+        self.picked = 0;
+        host::scroll_to_child(&picker_list_id(pane), 0);
+    }
+
+    /// What pane `pane`'s picker offers from `catalog` (everything a pane can
+    /// show) in the tab it shows: in the Files tab, the files.
+    pub(super) fn offer(&self, pane: u32, catalog: Vec<CatalogItem>, recent: &[String]) -> Offer {
+        let catalog = self.pickable(catalog);
+        let tabs = scopes::tabs(
+            (catalog.iter())
+                .filter(|i| usable(i))
+                .map(|i| scopes::scope_of(&i.entry.reference, &i.plugin)),
+        );
+        if self.scope_for(pane) != scopes::FILES {
+            return Offer { items: catalog, recent_files: None, tabs, folder: None };
+        }
+        let folder = self.workspace_folder();
+        let (items, recent) = file_items(&catalog, self.query_for(pane), folder.as_deref(), recent);
+        Offer { items, recent_files: Some(recent), tabs, folder }
     }
 
     /// Local folder for this workspace's picker file search: its eligible
@@ -222,17 +305,30 @@ impl Tiling {
         false
     }
 
-    /// ↑/↓ move the highlight, Enter shows it, Escape gives up.
+    /// ↑/↓ move the highlight, Enter shows it, Escape gives up, Tab and
+    /// Shift+Tab go to the next and previous tab.
     pub(super) fn picker_key(&mut self, pane: u32, key: &str) -> bool {
         let query = self.query_for(pane).to_owned();
-        let folder = (!query.trim().is_empty()).then(|| self.workspace_folder()).flatten();
-        let catalog = self.pickable(with_files(host::catalog(), &query, folder.as_deref()));
         let (recent, active, live, open) =
             (host::recent(), active_ref(), live_now(), self.open_references());
+        let offer = self.offer(pane, host::catalog(), &recent);
         let ranking =
             Ranking { recent: &recent, active: active.as_deref(), live: &live, open: &open };
-        let rows = picker_items(&catalog, &query, &ranking);
+        let rows = offer.rows(&query, &ranking, self.scope_for(pane));
         match key {
+            // Out of a tab typed to: back to All, the word back (no colon).
+            "backspace" if query.is_empty() => {
+                if let Some(word) = self.can_go_back(pane).then(|| self.pick_typed.back()).flatten()
+                {
+                    self.show_scope(pane, scopes::ALL);
+                    self.query = Some((pane, word.clone()));
+                    host::set_input_text(&filter_id(pane), &word);
+                }
+            }
+            "tab" | "shift-tab" => {
+                let scope = scopes::step(&offer.tabs, self.scope_for(pane), key == "shift-tab");
+                self.pick_scope(pane, &scope);
+            }
             "up" | "down" => {
                 self.picked = match key {
                     "up" => self.picked.saturating_sub(1),
@@ -278,9 +374,9 @@ impl Tiling {
     pub(super) fn picker(&self, pane: &Pane, cx: &Ctx, fill: bool) -> El {
         let id = pane.id;
         let query = self.query_for(id);
-        let folder = (!query.trim().is_empty()).then(|| self.workspace_folder()).flatten();
-        let catalog = self.pickable(with_files(cx.catalog.clone(), query, folder.as_deref()));
-        let rows = picker_items(&catalog, query, &cx.ranking());
+        let scope = self.scope_for(id);
+        let offer = self.offer(id, cx.catalog.clone(), cx.recent());
+        let rows = offer.rows(query, &cx.ranking(), scope);
         let searching = !query.trim().is_empty();
         let now = cx.now();
         let mut list = div()
@@ -288,7 +384,9 @@ impl Tiling {
             .flex_col()
             .scroll_y()
             .when(fill, |d| d.flex_1().min_h_0())
-            .when(!fill, |d| d.max_h(360.));
+            // In a pane's title menu, under the tabs and above its own
+            // items: short enough that the menu fits the window.
+            .when(!fill, |d| d.max_h(240.));
         // Why a workspace on another computer lists this Mac's panels.
         if let Some(note) = self.computer_panels_note() {
             list = list.child(note_banner(note));
@@ -396,10 +494,29 @@ impl Tiling {
             );
         }
         if rows.is_empty() {
-            list = list.child(
-                div().px(10.).py(6.).text_sm().text_color("text-faint").child("Nothing matches"),
-            );
+            let empty = match (scope, &offer.folder) {
+                (scopes::FILES, None) => "No project here to search",
+                (scopes::FILES, Some(_)) if !searching => "No files in this project",
+                (scopes::FILES, Some(_)) => "No matching files",
+                _ => "No matching results",
+            };
+            list =
+                list.child(div().px(10.).py(12.).text_sm().text_color("text-faint").child(empty));
         }
+        let mut keys = vec!["up", "down", "enter", "escape", "tab", "shift-tab"];
+        if query.is_empty() && self.can_go_back(id) {
+            keys.push("backspace");
+        }
+        let label = (offer.tabs.iter().find(|t| t.scope == scope))
+            .map_or_else(|| scopes::label(scope), |t| t.label.clone());
+        let placeholder = match scope {
+            scopes::ALL => "Search conversations, panels, terminals…".to_owned(),
+            scopes::FILES => match offer.folder.as_deref().and_then(|f| f.rsplit('/').next()) {
+                Some(name) if !name.is_empty() => format!("Search files in {name}…"),
+                _ => "Search files…".to_owned(),
+            },
+            scope => scopes::placeholder(scope, &label),
+        };
         div()
             .flex_col()
             .gap(4.)
@@ -413,15 +530,13 @@ impl Tiling {
                     .border_1()
                     .border_color("border")
                     .text_sm()
-                    .child(
-                        text_input(
-                            filter_id(id),
-                            "Search conversations, panels, terminals, files…",
-                        )
-                        .max_lines(1)
-                        .intercept(&["up", "down", "enter", "escape"]),
-                    ),
+                    .child(text_input(filter_id(id), &placeholder).max_lines(1).intercept(&keys)),
             )
+            .child(div().pt(2.).pb(6.).border_b(1.).border_color("border").child(scopes::strip(
+                &offer.tabs,
+                scope,
+                |s| format!("tile-scope:{id}:{s}"),
+            )))
             .child(list)
     }
 }
@@ -500,6 +615,38 @@ pub(super) enum Pick<'a> {
     Item(&'a CatalogItem),
 }
 
+/// What a picker offers in the tab it shows ([`Tiling::offer`]).
+pub(super) struct Offer {
+    /// What it lists from: in the Files tab, the files in order.
+    pub(super) items: Vec<CatalogItem>,
+    /// In the Files tab, how many of `items` lead as recent.
+    pub(super) recent_files: Option<usize>,
+    /// The tabs there are.
+    pub(super) tabs: Vec<Tab>,
+    /// In the Files tab, the folder searched, if there's one.
+    pub(super) folder: Option<String>,
+}
+
+impl Offer {
+    /// The rows for `query` in the tab of `scope`.
+    pub(super) fn rows<'a>(
+        &'a self,
+        query: &str,
+        ranking: &Ranking,
+        scope: &str,
+    ) -> Vec<PickRow<'a>> {
+        match self.recent_files {
+            Some(recent) => (self.items.iter().enumerate())
+                .map(|(ix, i)| PickRow {
+                    pick: Pick::Item(i),
+                    section: if ix < recent { Section::Recent } else { Section::Files },
+                })
+                .collect(),
+            None => picker_items(&self.items, query, ranking, scope),
+        }
+    }
+}
+
 /// Where a row is listed when nothing's typed, in this order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Section {
@@ -514,6 +661,8 @@ pub(super) enum Section {
     /// What plugins list: terminals, open files…
     Open,
     Conversations,
+    /// The project's files, in the Files tab.
+    Files,
 }
 
 impl Section {
@@ -525,6 +674,7 @@ impl Section {
             Section::Panels => Some("Panels"),
             Section::Open => Some("Open"),
             Section::Conversations => Some("Conversations"),
+            Section::Files => Some("Files"),
         }
     }
 }
@@ -554,8 +704,8 @@ pub(super) fn is_place(reference: &str) -> bool {
     !reference.is_empty() && reference != "thread:" && !is_launcher(reference)
 }
 
-/// How many of the project's files a search lists.
-pub(super) const SHOWN_FILES: u32 = 12;
+/// How many of the project's files the Files tab lists.
+pub(super) const SHOWN_FILES: u32 = 60;
 
 /// A file search: (folder, query) and what it found.
 type FileSearch = ((String, String), Vec<String>);
@@ -573,60 +723,63 @@ pub fn clear_file_search() {
     FILE_SEARCH.with_borrow_mut(|last| *last = None);
 }
 
-/// `catalog`, and while something is typed, the files of the workspace's
-/// local folder `cwd` that match it (not already in the catalog), so a pane
-/// can open any file, not just the open ones.
-pub(super) fn with_files(
-    catalog: Vec<CatalogItem>,
+/// The Files tab's list: the files of the workspace's local folder `cwd`
+/// matching `query` (all of them with nothing typed), and the open ones in
+/// `catalog`, the ones you were in lately (`recent`) first. Also how many
+/// lead as recent.
+pub(super) fn file_items(
+    catalog: &[CatalogItem],
     query: &str,
     cwd: Option<&str>,
-) -> Vec<CatalogItem> {
-    with_files_using(catalog, query, cwd, host::search_files)
+    recent: &[String],
+) -> (Vec<CatalogItem>, usize) {
+    file_items_using(catalog, query, cwd, recent, host::search_files)
 }
 
-/// Pure/testable core of [`with_files`], parameterized on `search_files`.
-pub(super) fn with_files_using(
-    mut catalog: Vec<CatalogItem>,
+/// Pure/testable core of [`file_items`], parameterized on `search_files`.
+pub(super) fn file_items_using(
+    catalog: &[CatalogItem],
     query: &str,
     cwd: Option<&str>,
+    recent: &[String],
     search: impl FnOnce(&str, &str, u32) -> Vec<String>,
-) -> Vec<CatalogItem> {
+) -> (Vec<CatalogItem>, usize) {
     let query = query.trim();
-    if query.is_empty() {
-        clear_file_search();
-        return catalog;
-    }
-    let Some(cwd) = cwd.filter(|cwd| !cwd.is_empty() && !hal_sdk::is_remote(cwd)) else {
-        return catalog;
-    };
-    let key = (cwd.to_owned(), query.to_owned());
-    let found = FILE_SEARCH.with_borrow_mut(|last| match last {
-        Some((k, found)) if *k == key => found.clone(),
-        _ => {
-            let found = search(cwd, query, SHOWN_FILES);
-            *last = Some((key, found.clone()));
-            found
-        }
+    let cwd = cwd.filter(|cwd| !cwd.is_empty() && !hal_sdk::is_remote(cwd));
+    let found = cwd.map_or_else(Vec::new, |cwd| {
+        let key = (cwd.to_owned(), query.to_owned());
+        FILE_SEARCH.with_borrow_mut(|last| match last {
+            Some((k, found)) if *k == key => found.clone(),
+            _ => {
+                let found = search(cwd, query, SHOWN_FILES);
+                *last = Some((key, found.clone()));
+                found
+            }
+        })
     });
-    for path in found {
-        let abs = format!("{}/{path}", cwd.trim_end_matches('/'));
-        let reference = Ref::file(abs).as_string();
-        if catalog.iter().any(|i| i.entry.reference == reference) {
-            continue;
-        }
-        let (dir, name) = path.rsplit_once('/').unwrap_or(("", &path));
-        catalog.push(CatalogItem {
-            plugin: "hal".into(),
-            entry: CatalogEntry {
-                reference,
-                title: name.to_owned(),
-                icon: Some("file".into()),
-                detail: Some(dir.to_owned()),
-                ..Default::default()
-            },
-        });
-    }
-    catalog
+    let open: Vec<String> = (catalog.iter())
+        .filter_map(|i| Some(Ref::parse(&i.entry.reference)?.id_of(Ref::FILE)?.to_owned()))
+        .collect();
+    let files = scopes::rank_files(query, cwd, None, recent, &open, &found);
+    let leading = files.iter().take_while(|f| f.recent).count();
+    let items = files
+        .into_iter()
+        .map(|f| {
+            let shown = cwd.and_then(|c| scopes::strip_cwd(&f.path, c)).unwrap_or(&f.path);
+            let (dir, name) = shown.rsplit_once('/').unwrap_or(("", shown));
+            CatalogItem {
+                plugin: "hal".into(),
+                entry: CatalogEntry {
+                    reference: Ref::file(f.path.as_str()).as_string(),
+                    title: name.to_owned(),
+                    icon: Some("file".into()),
+                    detail: Some(dir.to_owned()),
+                    ..Default::default()
+                },
+            }
+        })
+        .collect();
+    (items, leading)
 }
 
 /// Make the thread `reference` names the active one, if it names one and it
@@ -686,23 +839,39 @@ impl Ranking<'_> {
     }
 }
 
-/// What a picker lists, the way ⌘K does. With nothing typed: "New thread",
-/// then the threads being worked on (Active) and the places you were in
-/// lately (Recent, the active thread first), neither of them already open
-/// in a pane, then panels, what plugins list and the other conversations
-/// (most recently updated first). Else the best matches, recently used ones
-/// ahead of close calls. Parts of a conversation pane aren't listed.
+/// Whether a picker lists `item`: parts of a conversation pane aren't.
+fn usable(item: &CatalogItem) -> bool {
+    !CONVERSATION_PARTS.iter().any(|p| item.entry.reference.strip_prefix("panel:") == Some(*p))
+}
+
+/// What a picker lists in the tab of `scope` (not Files), the way ⌘K does.
+/// With nothing typed: "New thread", then the threads being worked on
+/// (Active) and the places you were in lately (Recent, the active thread
+/// first), neither of them already open in a pane, then panels, what
+/// plugins list and the other conversations (most recently updated first).
+/// Else the best matches, recently used ones ahead of close calls. Files
+/// are only listed when you were in them lately: the Files tab searches
+/// them.
 pub(super) fn picker_items<'a>(
     catalog: &'a [CatalogItem],
     query: &str,
     ranking: &Ranking,
+    scope: &str,
 ) -> Vec<PickRow<'a>> {
     let usable = catalog.iter().filter(|i| {
-        !CONVERSATION_PARTS.iter().any(|p| i.entry.reference.strip_prefix("panel:") == Some(*p))
+        let reference = &i.entry.reference;
+        let kind = scopes::scope_of(reference, &i.plugin);
+        usable(i)
+            && (scope == scopes::ALL || kind == scope)
+            && (kind != scopes::FILES || ranking.rank(reference).is_some())
     });
+    let new_thread = scope == scopes::ALL || scope == scopes::THREADS;
     let query = query.trim();
     if query.is_empty() {
-        let mut out = vec![PickRow { pick: Pick::NewThread, section: Section::Actions }];
+        let mut out = Vec::new();
+        if new_thread {
+            out.push(PickRow { pick: Pick::NewThread, section: Section::Actions });
+        }
         out.extend(
             usable
                 .clone()
@@ -766,7 +935,7 @@ pub(super) fn picker_items<'a>(
             Some((score + bonus, PickRow { pick: Pick::Item(i), section: section_of(i) }))
         })
         .collect();
-    if let Some(score) = util::fuzzy_score(query, "New thread") {
+    if let Some(score) = util::fuzzy_score(query, "New thread").filter(|_| new_thread) {
         scored.push((score, PickRow { pick: Pick::NewThread, section: Section::Actions }));
     }
     // Stable: equal scores keep the catalog's order.

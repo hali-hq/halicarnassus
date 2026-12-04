@@ -146,9 +146,7 @@ impl Tiling {
                         host::set_input_text(&state.id, "");
                     }
                 } else if let Some(id) = picker_input(&state.id) {
-                    self.query = Some((id, state.text.clone()));
-                    self.picked = 0;
-                    host::scroll_to_child(&picker_list_id(id), 0);
+                    self.picker_typed(id, &state.text);
                 }
                 false
             }
@@ -323,6 +321,10 @@ impl Tiling {
                 false
             }
             ("tile-show", Some(id)) if !rest.is_empty() => self.show_in(id, rest),
+            ("tile-scope", Some(id)) => {
+                self.pick_scope(id, rest);
+                false
+            }
             ("tile-new-thread", Some(id)) => self.new_thread_in(id),
             ("tab-go", Some(id)) => rest.parse().is_ok_and(|ix| self.show_tab(id, ix)),
             ("tab-close", Some(id)) => rest.parse().is_ok_and(|ix| self.close_tab(id, ix)),

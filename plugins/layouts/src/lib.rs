@@ -211,8 +211,8 @@ impl Layouts {
     }
 
     /// Subscribe to the topics this layout reads. `Topic::Files` is only
-    /// included while a picker has an active search query so file-system
-    /// activity never wakes `Layouts` when no picker is searching.
+    /// included while a picker shows its Files tab, so file-system activity
+    /// never wakes `Layouts` when no picker is searching files.
     fn sync_interests(&self) {
         let mut wanted = vec![
             // Every thread: pane titles and status marks (the catalog's
@@ -232,8 +232,8 @@ impl Layouts {
             // Remote server state and names (remote pane/tab titles and repair).
             Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
         ];
-        if self.ws.tiling().has_picker_query() {
-            // The picker's files matching what's typed (`search_files`).
+        if self.ws.tiling().searches_files() {
+            // The picker's Files tab (`search_files`).
             wanted.push(Interest::all(Topic::Files));
         } else {
             // Unsubscribing from `Topic::Files` means we won't hear `FilesChanged`

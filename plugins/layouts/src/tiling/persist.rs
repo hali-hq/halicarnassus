@@ -204,6 +204,8 @@ impl Persist for Tiling {
             tab_list: None,
             confirm_close: None,
             query: None,
+            pick_scope: None,
+            pick_typed: scopes::TypedTab::default(),
             picked: 0,
             awaiting_thread: None,
             ghost: None,
