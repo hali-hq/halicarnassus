@@ -1,7 +1,7 @@
 {
   "comments": [],
   "created": 1796421635,
-  "description": "Subthreads started with `hal thread new --mode plan` can't run commands, so they can't build, test or even `hal thread send` their report back. Agents kept choosing it for read-only reviewers and challengers. The user wants it gone from `hal thread new`.\n\n- `src/plugins/cli_thread.rs` (the `--mode` parser, ~line 414, and the usage text at line 41): refuse `plan` with a message saying to use `auto` and put \"read-only\" in the brief.\n- `src/plugins/skill.rs:301` and `src/dev.rs:3` list the modes too; update them.\n- Plan mode itself stays for people using the composer; this is only about starting threads from `hal`.\n- Open question for the user: `ask` has a similar problem (a background thread stalls on a prompt for every shell read). Drop it from `hal thread new` too?",
+  "description": "Threads started with `hal thread new --mode plan` can't run commands, so they can't build, test or even `hal thread send` their report back; `ask` stalls a background thread on a prompt for every shell read. Agents kept picking the wrong one. The user decided (2026-12-04): remove the `--mode` option and start every `hal thread new` thread in `auto`.\n\n- `src/plugins/cli_thread.rs`: drop `--mode` from `Options::parse` (~line 408) and the usage text (line 41). Passing it gets a clear error saying threads always start in auto, so old briefs fail loudly rather than silently. Set `NewThread.mode` to `Some(PermissionMode::Auto)` instead of `None`, which today falls back to the app's default mode setting (`src/app_state.rs:1092`). Update the parse tests (~1410, 1423).\n- `src/plugins/skill.rs:301` lists the modes in the skill text; update it.\n- Unchanged: the composer's mode picker, `HAL_MODE` in `src/dev.rs` (a test hook), deny/ask rules still inherited from the caller and parent (so a caller's explicit limits still apply), and Antigravity's own internal `agy --mode plan` call.\n- Docs: AGENTS.md and the orchestration guidance don't pass `--mode`; check the skills and CONTRIBUTOR.md anyway.\n- Open question for the user: `hal call schedules` has its own `--mode auto|edits|full|plan|ask` for scheduled runs (`plugins/schedules/src/cli.rs:57`), with a guard against runs looser than the scheduling thread. Same treatment there, or keep it?",
   "id": "T-h7ys",
   "labels": [
     "threads"
@@ -9,6 +9,6 @@
   "priority": 3,
   "size": "xs",
   "status": "todo",
-  "title": "hal thread new: drop --mode plan",
-  "updated": 1796421635
+  "title": "hal thread new: remove --mode, always start in auto",
+  "updated": 1796421756
 }
