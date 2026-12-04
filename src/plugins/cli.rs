@@ -256,6 +256,9 @@ hal: drive the running Halicarnassus app.
   hal update install-mode <automatic|ask>  install a newer release by itself (restarting in
                                     place when the app is idle), or offer it first
   hal thread …                      start threads, message them, read them (`hal thread`)
+  hal models                        the models `hal thread new --model` takes, by provider
+                                    (`<provider>:<model>`), with each one's effort levels and the
+                                    default marked; providers that are off or logged out say so
   hal remote                        remote access: on or off, how clients reach it (Tailscale,
                                     local network), paired devices and any pairing under way
   hal remote on|off                 let paired phones (and computers) connect, or stop
@@ -431,6 +434,11 @@ async fn run(
         (Some("remote"), _) => super::cli_server::remote(&args[1..], thread.as_deref(), cx).await,
         (Some("computers"), _) => super::cli_server::computers(&args[1..], cx).await,
         (Some("project"), _) => super::cli_server::project(&args[1..], cwd, cx).await,
+        (Some("models"), None) => super::cli_thread::models(cwd, thread.as_deref(), cx).await,
+        (Some("models"), Some(_)) => fail(format!(
+            "`hal models` takes no arguments.\n\n{}",
+            usage(HELP, "hal models").unwrap_or_default()
+        )),
         (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), progress, cx).await,
         (Some("call"), None | Some("-h" | "--help")) => {
             ok(usage(HELP, "hal call").unwrap_or_else(|| HELP.to_owned()))

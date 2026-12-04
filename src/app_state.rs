@@ -912,26 +912,18 @@ impl AppState {
     /// (its threads keep the worktree as their cwd), which is added if it
     /// isn't known yet.
     fn ensure_project(&mut self, path: PathBuf) -> usize {
-        let candidates = worktree_project_candidates(&path);
-        let known = self
-            .projects
-            .iter()
-            .position(|p| p.path == path)
-            .or_else(|| self.projects.iter().position(|p| same_path(&p.path, &path)))
-            .or_else(|| {
-                candidates.iter().find_map(|candidate| {
-                    self.projects.iter().position(|p| same_path(&p.path, candidate))
-                })
-            });
-        // A worktree of a repository not open yet: its main checkout.
-        let path = candidates.last().cloned().unwrap_or(path);
-        match known {
-            Some(ix) => ix,
-            None => {
+        match find_project(path, self.projects.iter().map(|p| p.path.as_path())) {
+            Ok(ix) => ix,
+            Err(path) => {
                 self.projects.insert(0, Project::new(path, Vec::new(), Vec::new()));
                 0
             }
         }
+    }
+
+    /// Every project's folder, in sidebar order (for [`project_folder_for`]).
+    pub fn project_paths(&self) -> Vec<PathBuf> {
+        self.projects.iter().map(|p| p.path.clone()).collect()
     }
 
     /// A new thread in a project, in `cwd` (the project's folder unless
@@ -1029,6 +1021,13 @@ impl AppState {
             || crate::agent::plugins::first_model_on(cx),
             |model| crate::thread::effort_levels(Some(model)),
         )
+    }
+
+    /// The model a new parentless thread in the project at `project` (as
+    /// [`project_folder_for`] finds it) would get with no model given
+    /// (`hal models` marks it). Adds no project.
+    pub fn new_thread_model(&self, project: &Path, cx: &App) -> Option<String> {
+        self.resolve_parentless(project, None, None, None, cx).model
     }
 
     /// A new thread in `cwd`'s project (added if needed), created in the
@@ -2419,6 +2418,38 @@ fn gone_worktree_main(path: &Path) -> Option<PathBuf> {
         .parent()?
         .parent()?;
     git::checkout(main).filter(|c| c.root == main && !c.is_linked()).map(|_| main.to_path_buf())
+}
+
+/// Which of `projects` a new thread in `path` belongs to, as
+/// [`AppState::ensure_project`] decides: `Ok` with its index, or `Err` with
+/// the folder of the project to add (a linked worktree's main checkout, else
+/// `path`). Reads the disk (git, `canonicalize`).
+fn find_project<'a>(
+    path: PathBuf,
+    projects: impl Iterator<Item = &'a Path> + Clone,
+) -> Result<usize, PathBuf> {
+    let candidates = worktree_project_candidates(&path);
+    projects
+        .clone()
+        .position(|p| p == path)
+        .or_else(|| projects.clone().position(|p| same_path(p, &path)))
+        .or_else(|| {
+            candidates
+                .iter()
+                .find_map(|candidate| projects.clone().position(|p| same_path(p, candidate)))
+        })
+        // A worktree of a repository not open yet: its main checkout.
+        .ok_or_else(|| candidates.last().cloned().unwrap_or(path))
+}
+
+/// The folder of the project a new thread in `path` goes to, among
+/// `projects` ([`AppState::project_paths`]), known or about to be added.
+/// Reads the disk: not on the main thread.
+pub fn project_folder_for(path: PathBuf, projects: &[PathBuf]) -> PathBuf {
+    match find_project(path, projects.iter().map(PathBuf::as_path)) {
+        Ok(ix) => projects[ix].clone(),
+        Err(path) => path,
+    }
 }
 
 /// Where the project for `path` would be if `path` is in a linked git

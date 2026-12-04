@@ -50,6 +50,7 @@ pub const TOOL: &str = "mcp__hal__hal";
 pub const PREAPPROVED: &[&str] = &[
     "whoami",
     "query",
+    "models",
     "status",
     "panels",
     "commands",

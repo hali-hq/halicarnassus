@@ -36,7 +36,8 @@ pub const HELP: &str = "\
                                     <main checkout>/.hal/worktrees/<name>, on branch <name>;
                                     the thread stays in the main checkout's project),
                                     --model <m> (`<provider>:<model>`, or a model only one
-                                    provider offers; checked before the thread starts),
+                                    provider offers; checked before the thread starts;
+                                    `hal models` lists them),
                                     --effort <e>, --mode auto|ask|edits|plan|full,
                                     --title <t>, --instructions <text> or --instructions-file
                                     <path> (added to its system prompt), --allow/--deny/--ask
@@ -61,8 +62,8 @@ pub const HELP: &str = "\
                                     `stop`); `send` then starts a new one
   hal thread fork <id> [--focus]    a new thread from its conversation so far (it must be idle)
   hal thread rename <id> <title…>   give it a new title
-  hal thread effort <id> <level>    change its effort to one its model takes (low, medium,
-                                    high, xhigh or max), as the composer's picker does: from
+  hal thread effort <id> <level>    change its effort to one its model takes (`hal models`
+                                    lists each model's levels), as the composer's picker does: from
                                     its next request, without restarting it or stopping a turn
   hal thread move <id> <folder>     have it work in another folder from now on, which puts it
                                     in that folder's project (a worktree's is its repository's).
@@ -596,6 +597,47 @@ fn status(thread: &Thread) -> &'static str {
     } else {
         "idle"
     }
+}
+
+/// `hal models`: every provider's models as `hal thread new --model` takes
+/// them, with their effort levels, the default for a new thread in `cwd`
+/// marked. Run by a thread, it also names the model its subthreads inherit.
+pub async fn models(cwd: &Path, caller: Option<&str>, cx: &mut AsyncApp) -> Reply {
+    // Which project a new thread here goes to, found as `new` finds it (it
+    // reads the disk: not on the main thread).
+    let projects = cx.update(|cx| app_state::get(cx).read(cx).project_paths());
+    let dir = cwd.to_path_buf();
+    let project = cx
+        .background_executor()
+        .spawn(async move {
+            let dir = dir.canonicalize().unwrap_or(dir);
+            let project = app_state::project_folder_for(dir, &projects);
+            // Fills the settings' path cache, so reading them again on the
+            // main thread stays in memory.
+            let _ = crate::settings::project_settings(&project);
+            project
+        })
+        .await;
+    cx.update(|cx| {
+        let default = app_state::get(cx).read(cx).new_thread_model(&project, cx);
+        let providers = crate::agent::plugins::model_providers(cx);
+        let mut out = crate::agent::model_check::list(&providers, default.as_deref());
+        let inherited = caller.and_then(|id| find(id, cx).ok()).map(|t| {
+            let t = t.read(cx);
+            (t.effective_model(cx).map(crate::agent::plugins::qualify_model), t.provider.clone())
+        });
+        match inherited {
+            Some((Some(model), _)) => out.push_str(&format!(
+                "\n`hal thread new` from this thread without --model takes its model: `{model}`."
+            )),
+            Some((None, Some(provider))) => out.push_str(&format!(
+                "\n`hal thread new` from this thread without --model takes its provider, \
+                 `{provider}` (that provider's default model)."
+            )),
+            _ => {}
+        }
+        ok(out)
+    })
 }
 
 /// Who a message `hal` sends is from: the thread whose Claude ran it (its

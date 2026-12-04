@@ -226,6 +226,10 @@ thread:
 | Visual reviewer | `hal.antigravity:gemini-4-neon`, `high` | Runs the change and judges how it looks; signs off on screens |
 | Design challenger | `hal.codex:gpt-6.2-astra`, `high` | Attacks an architectural design before it's built; only when the user agrees |
 
+These ids go stale as providers ship new models. `hal models` lists the ids and effort levels
+`--model` takes right now: run it before starting a thread rather than guessing, and pick the
+current model of the same family if one here is gone.
+
 - **Architectural decisions get a challenge offer.** Before building a new subsystem, a change
   to a contract (the WIT, the remote protocol, persisted formats) or anything else that's
   costly to undo, write the design down and offer the user an adversarial review of it by the
@@ -386,8 +390,10 @@ So waste turns into lag, not just into heat.
 
 ## Repo facts
 
-- Check `hal help` or `hal <cmd> --help` before a subcommand or flag you haven't used. Built-in
-  plugin ids are `hal.<name>`. Project plugins take their project's prefix (the Tasks plugin
+- Check `hal help` or `hal <cmd> --help` before a subcommand or flag you haven't used.
+  `hal models` lists the model ids (`<provider>:<model>`) and effort levels `hal thread new`
+  takes; don't guess them or dig them out with `hal query`. Built-in plugin ids are
+  `hal.<name>`. Project plugins take their project's prefix (the Tasks plugin
   is `halicarnassus.tasks`), and `hal status` lists them all. `help` is a Tasks method, not
   one every plugin has.
 - Plugin crates are named after their folder (`-p conversation`). The host has no lib target:

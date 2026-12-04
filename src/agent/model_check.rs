@@ -199,6 +199,113 @@ fn close_matches(wanted: &str, providers: &[Provider]) -> Vec<String> {
     close.into_iter().take(5).map(|(_, m)| m).collect()
 }
 
+/// `hal models`: every provider and the models `hal thread new --model`
+/// takes from it (qualified, as [`check`] reads them) with their effort
+/// levels; providers that are off or unavailable say why instead. `default`
+/// is the model a new thread without a parent gets: its row is marked, or,
+/// when no row is it, it gets a line of its own.
+pub fn list(providers: &[Provider], default: Option<&str>) -> String {
+    let mut out = String::new();
+    let mut marked = false;
+    for provider in providers {
+        // The stand-in for plugins that haven't loaded yet.
+        if provider.id.is_empty() {
+            out.push_str("Still loading the app's plugins: more providers may follow.\n\n");
+            continue;
+        }
+        let head = format!("{} ({})", provider.name, provider.id);
+        match &provider.state {
+            State::Ready | State::Stale => {}
+            State::Unknown => {
+                out.push_str(&format!(
+                    "{head}: still finding out what it offers. `{}:<model>` is taken unchecked.\n\n",
+                    provider.id
+                ));
+                continue;
+            }
+            State::Off => {
+                out.push_str(&format!("{head}: off (turn it on in Settings › Providers).\n\n"));
+                continue;
+            }
+            State::Unavailable(why) if why.is_empty() => {
+                out.push_str(&format!("{head}: not available.\n\n"));
+                continue;
+            }
+            State::Unavailable(why) => {
+                out.push_str(&format!("{head}: not available: {}\n\n", why.trim()));
+                continue;
+            }
+        }
+        out.push_str(&head);
+        if provider.state == State::Stale {
+            out.push_str(", refreshing (its last list)");
+        }
+        out.push('\n');
+        let rows: Vec<[String; 3]> = provider
+            .models
+            .iter()
+            .map(|m| {
+                let id = format!("{}:{}", provider.id, m.value);
+                let name = if m.display_name.is_empty() || m.display_name == m.value {
+                    String::new()
+                } else {
+                    m.display_name.clone()
+                };
+                let mut efforts = if m.effort_levels.is_empty() {
+                    "effort: not listed".to_owned()
+                } else {
+                    format!("effort: {}", m.effort_levels.join(", "))
+                };
+                if default == Some(id.as_str()) {
+                    efforts.push_str("  [default]");
+                    marked = true;
+                }
+                [id, name, efforts]
+            })
+            .collect();
+        let width = |col: usize| rows.iter().map(|r| r[col].chars().count()).max().unwrap_or(0);
+        let (id_width, name_width) = (width(0), width(1));
+        for [id, name, efforts] in &rows {
+            // No column for display names when none differs from its id.
+            let line = if name_width == 0 {
+                format!("  {id:id_width$}  {efforts}")
+            } else {
+                format!("  {id:id_width$}  {name:name_width$}  {efforts}")
+            };
+            out.push_str(line.trim_end());
+            out.push('\n');
+        }
+        if rows.is_empty() {
+            out.push_str("  (it lists no models)\n");
+        }
+        if !provider.prefixes.is_empty() {
+            out.push_str(&format!(
+                "  Also takes `{}:<id>` for unlisted ids starting with {}.\n",
+                provider.id,
+                provider.prefixes.join(", ")
+            ));
+        }
+        out.push('\n');
+    }
+    if out.is_empty() {
+        out.push_str("No providers.\n\n");
+    }
+    match default {
+        _ if marked => out.push_str(
+            "[default]: the model a new thread here gets when none is given and it has no \
+             parent (`--parent none`, or started outside a thread).",
+        ),
+        Some(model) => out.push_str(&format!(
+            "A new thread here with no model given and no parent (`--parent none`, or started \
+             outside a thread) gets `{model}`, which isn't in its provider's list above."
+        )),
+        None => out.push_str(
+            "No provider is ready, so a new thread here with no model given has none yet.",
+        ),
+    }
+    out.trim_end().to_owned()
+}
+
 /// Levenshtein distance, by characters.
 fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
@@ -369,6 +476,53 @@ mod tests {
         );
         // What another provider offers is still known.
         assert_eq!(check("opus", None, &p).as_deref(), Ok("hal.claude:opus"));
+    }
+
+    #[test]
+    fn the_list_names_qualified_ids_efforts_and_the_default() {
+        let out = list(&providers(), Some("hal.claude:sonnet"));
+        assert!(out.contains("hal.claude (hal.claude)\n"), "{out}");
+        assert!(out.contains("  hal.claude:opus    effort: low, high\n"), "{out}");
+        assert!(out.contains("  hal.claude:sonnet  effort: low, high  [default]\n"), "{out}");
+        assert!(out.contains(
+            "Also takes `hal.claude:<id>` for unlisted ids starting with claude-, arn:."
+        ));
+        assert!(out.contains("  hal.antigravity:gemini-4-neon    effort: not listed\n"), "{out}");
+        assert!(out.contains("  hal.local:qwen3:8b  effort: not listed"), "{out}");
+        assert_eq!(out.matches("  [default]").count(), 1, "{out}");
+        // Every id it lists is one the check takes.
+        for line in out.lines().filter(|l| l.starts_with("  hal.")) {
+            let id = line.split_whitespace().next().unwrap_or_default();
+            assert_eq!(check(id, None, &providers()), Ok(id.to_owned()), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_list_says_why_a_provider_offers_nothing() {
+        let mut all = providers();
+        all[1].state = State::Off;
+        all[2].state = State::Unavailable("Run `agy login` first.".into());
+        all[3].state = State::Unknown;
+        all.push(provider("", State::Unknown, Vec::new()));
+        let out = list(&all, None);
+        assert!(out.contains("hal.codex (hal.codex): off (turn it on in Settings › Providers)."));
+        assert!(out.contains("hal.antigravity (hal.antigravity): not available: Run `agy login`"));
+        assert!(out.contains("hal.local (hal.local): still finding out what it offers."), "{out}");
+        assert!(out.contains("Still loading the app's plugins"));
+        assert!(!out.contains("gpt-6.2-astra") && !out.contains("[default]"), "{out}");
+        assert!(out.ends_with("a new thread here with no model given has none yet."), "{out}");
+        assert!(list(&[], None).starts_with("No providers.\n\nNo provider is ready"));
+    }
+
+    #[test]
+    fn a_default_no_row_shows_gets_its_own_line() {
+        let out = list(&providers(), Some("hal.claude:claude-old-1"));
+        assert!(!out.contains("[default]"), "{out}");
+        assert!(out.ends_with(
+            "gets `hal.claude:claude-old-1`, which isn't in its provider's list above."
+        ));
+        let marked = list(&providers(), Some("hal.codex:gpt-6.2-astra"));
+        assert!(marked.ends_with("(`--parent none`, or started outside a thread)."), "{marked}");
     }
 
     #[test]
