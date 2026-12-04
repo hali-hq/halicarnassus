@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796422155,
+  "description": "Stage 1 of `docs/design/tasks-to-github-issues.md`: flat `issue-*` call methods with confirmed results, the fail-closed private-terms check, per-thread local claims, the ready rule, and Issues views on desktop and phone. Mini-agent and Local provider permission lists updated. The Tasks plugin stays untouched in this stage.",
+  "id": "T-e3b3",
+  "labels": [
+    "plugins"
+  ],
+  "priority": 2,
+  "size": "l",
+  "status": "todo",
+  "title": "Issues stage 1: checked GitHub issue service in the GitHub PR plugin",
+  "updated": 1796422155
+}

@@ -1,0 +1,11 @@
+{
+  "comments": [],
+  "created": 1796226103,
+  "description": "Original request (2 December):\n\n> Show provider errors as errors and alert on mobile When an agent turn fails, show an error status instead of “finished” and surface the corresponding alert on mobile too. Cover provider errors such as quota exhaustion, with particular attention to Claude Code. Ensure the thread’s final state and mobile notification/alert behavior stay consistent across providers.",
+  "id": "T-mdkz",
+  "labels": [],
+  "priority": 0,
+  "status": "todo",
+  "title": "Show provider errors as errors and alert on mobile",
+  "updated": 1796422117
+}

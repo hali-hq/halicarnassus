@@ -1,7 +1,7 @@
 {
   "comments": [],
   "created": 1796421635,
-  "description": "Threads started with `hal thread new --mode plan` can't run commands, so they can't build, test or even `hal thread send` their report back; `ask` stalls a background thread on a prompt for every shell read. Agents kept picking the wrong one. The user decided (2026-12-04): remove the `--mode` option and start every `hal thread new` thread in `auto`.\n\n- `src/plugins/cli_thread.rs`: drop `--mode` from `Options::parse` (~line 408) and the usage text (line 41). Passing it gets a clear error saying threads always start in auto, so old briefs fail loudly rather than silently. Set `NewThread.mode` to `Some(PermissionMode::Auto)` instead of `None`, which today falls back to the app's default mode setting (`src/app_state.rs:1092`). Update the parse tests (~1410, 1423).\n- `src/plugins/skill.rs:301` lists the modes in the skill text; update it.\n- Unchanged: the composer's mode picker, `HAL_MODE` in `src/dev.rs` (a test hook), deny/ask rules still inherited from the caller and parent (so a caller's explicit limits still apply), and Antigravity's own internal `agy --mode plan` call.\n- Docs: AGENTS.md and the orchestration guidance don't pass `--mode`; check the skills and CONTRIBUTOR.md anyway.\n- Open question for the user: `hal call schedules` has its own `--mode auto|edits|full|plan|ask` for scheduled runs (`plugins/schedules/src/cli.rs:57`), with a guard against runs looser than the scheduling thread. Same treatment there, or keep it?",
+  "description": "Threads started with `hal thread new --mode plan` can't run commands, so they can't build, test or even `hal thread send` their report back; `ask` stalls a background thread on a prompt for every shell read. Agents kept picking the wrong one. The user decided (2026-12-04): remove `--mode` from `hal thread new` and from `hal call schedules`, and start every such thread or scheduled run in `auto`.\n\n- `src/plugins/cli_thread.rs`: drop `--mode` from `Options::parse` (~line 408) and the usage text (line 41). Passing it gets a clear error saying threads always start in auto, so old briefs fail loudly rather than silently. Set `NewThread.mode` to `Some(PermissionMode::Auto)` instead of `None`, which today falls back to the app's default mode setting (`src/app_state.rs:1092`). Update the parse tests (~1410, 1423).\n- `plugins/schedules/src/cli.rs`: drop `--mode` (help at line 57, parser ~308) and the looser-than-this-thread check (~370); runs always use auto. Existing saved schedules with another mode: migrate them to auto on load. Check the Schedules pane for a mode control and remove it too, so the pane and the CLI agree.\n- `src/plugins/skill.rs:301` lists the modes in the skill text; update it, and the schedules skill text.\n- Unchanged: the composer's mode picker, `HAL_MODE` in `src/dev.rs` (a test hook), deny/ask rules still inherited from the caller and parent (so a caller's explicit limits still apply), and Antigravity's own internal `agy --mode plan` call.\n- Docs: check AGENTS.md, CONTRIBUTOR.md and the skills for `--mode`.",
   "id": "T-h7ys",
   "labels": [
     "threads"
@@ -9,6 +9,6 @@
   "priority": 3,
   "size": "xs",
   "status": "todo",
-  "title": "hal thread new: remove --mode, always start in auto",
-  "updated": 1796421756
+  "title": "Remove --mode from hal thread new and hal call schedules; always auto",
+  "updated": 1796422123
 }

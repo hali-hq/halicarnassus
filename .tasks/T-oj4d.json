@@ -1,0 +1,17 @@
+{
+  "blocked-by": [
+    "T-6m4d"
+  ],
+  "comments": [],
+  "created": 1796422160,
+  "description": "Stage 3 of `docs/design/tasks-to-github-issues.md`: one commit that removes `.halicarnassus/plugins/tasks/` and `.tasks/`, adds the T-id to issue map, moves composer mentions, the phone view, mini-agent and Local provider task commands to the issue methods, and rewrites AGENTS.md's tracker section and the skills.",
+  "id": "T-oj4d",
+  "labels": [
+    "plugins"
+  ],
+  "priority": 2,
+  "size": "m",
+  "status": "todo",
+  "title": "Issues stage 3: cut over and remove the Tasks plugin",
+  "updated": 1796422160
+}
