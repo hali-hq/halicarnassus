@@ -562,17 +562,18 @@ impl Codex {
         if let Some(model) = config.model.as_ref().filter(|m| m.as_str() != "default") {
             params.insert("model".into(), string(model));
         }
+        // Sent on resume and fork too: what the host appends can change
+        // between sessions (a thread moved out of the background loses its
+        // worker note), and a fork is a thread of its own.
+        if let Some(prompt) = &config.append_system_prompt {
+            params.insert("developerInstructions".into(), string(prompt));
+        }
         let method = match &config.resume {
             Some(thread) => {
                 params.insert("threadId".into(), string(thread));
                 if config.fork_session { "thread/fork" } else { "thread/resume" }
             }
-            None => {
-                if let Some(prompt) = &config.append_system_prompt {
-                    params.insert("developerInstructions".into(), string(prompt));
-                }
-                "thread/start"
-            }
+            None => "thread/start",
         };
         self.request(id, "thread", method, Value::Object(params))?;
         if let Some(pid) = host::process_pid(id).and_then(|p| i32::try_from(p).ok()) {

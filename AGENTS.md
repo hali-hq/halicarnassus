@@ -354,8 +354,9 @@ So waste turns into lag, not just into heat.
   and a `--caption` before each picture saying what changed and what to look at
   (`hal call preview show --title "Tab bar fix" --caption "6 tabs, dark: check the overflow
   fade" a.png --caption "Empty pane, light" b.png`). Reading the PNG yourself shows it to you, not
-  the user. A worker's screenshots count only once the user has seen them: a coordinator
-  shows them (or asks the worker to) before merging. If `preview show` says the user isn't
+  the user. A worker's screenshots count only once the user has seen them: the worker sends
+  the paths to its coordinator, which shows them before merging (a background worker is told
+  this by the app). If `preview show` says the user isn't
   looking at the thread, they haven't seen it: wait for their reply before merging. Fix
   rounds after the user tried it count as visible changes too. Before telling the user how to try something,
   run that exact path yourself. A new pane or command needs search keywords, so ⌘K finds it.

@@ -110,6 +110,9 @@ pub struct ThreadSnapshot {
     /// Who started it (`start-thread-with`).
     #[serde(default)]
     pub parent: Option<ThreadParent>,
+    /// The thread it works for (`Thread::reports_to`).
+    #[serde(default)]
+    pub reports_to: Option<String>,
     /// Appended to every session's system prompt.
     #[serde(default)]
     pub instructions: Option<String>,
@@ -207,6 +210,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub plugin_source: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent: Option<&'a ThreadParent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reports_to: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<&'a str>,
     #[serde(skip_serializing_if = "PermissionRules::is_empty")]

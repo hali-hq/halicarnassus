@@ -3010,7 +3010,6 @@ impl PluginView {
                 None => return div().h(px(24.)).into_any_element(),
             },
             None => {
-                let key = key.clone();
                 let info = self.info();
                 let list = list_id.to_owned();
                 let check = interests::render_check(&self.plugin, self.view_id, cx);

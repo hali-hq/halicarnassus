@@ -204,6 +204,8 @@ pub struct NewThread {
     pub instructions: Option<String>,
     pub rules: PermissionRules,
     pub parent: Option<ThreadParent>,
+    /// The thread it works for ([`Thread::reports_to`]).
+    pub reports_to: Option<String>,
     /// Start in background mode (mutes finished/error alerts and unseen badges).
     pub background: bool,
 }
@@ -1115,6 +1117,7 @@ impl AppState {
         new.instructions = setup.instructions.filter(|i| !i.trim().is_empty());
         new.rules = rules;
         new.parent = setup.parent;
+        new.reports_to = setup.reports_to;
         new.init_background(setup.background || inherited_background);
         // Written out even while it's untouched: a thread a plugin or another
         // thread set up is kept when empty (see `collect_save`), and an
@@ -2500,6 +2503,8 @@ fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
     snapshot.imported = None;
     snapshot.finished_unseen = false;
     snapshot.background = false;
+    // A fork is the user's own, not delegated work.
+    snapshot.reports_to = None;
     // Shown under the thread it came from.
     snapshot.parent = Some(ThreadParent::Thread(std::mem::take(&mut snapshot.id)));
     snapshot.id = uuid::Uuid::new_v4().to_string();
@@ -3317,12 +3322,25 @@ mod tests {
                     None,
                     NewThread {
                         parent: Some(ThreadParent::Thread(parent_id.clone())),
+                        reports_to: Some(parent_id.clone()),
                         ..Default::default()
                     },
                     cx,
                 )
             });
             assert!(child.read(cx).background());
+            // A background worker is told who it works for; a parentless
+            // background thread (a script's) and a foreground one aren't.
+            let note = child.read(cx).worker_prompt().unwrap();
+            assert!(note.contains(&format!("hal thread send {parent_id}")), "{note}");
+            assert_eq!(parent.read(cx).worker_prompt(), None);
+            // Saved and loaded, it still works for its parent.
+            let bytes = store::encode_thread(&child.read(cx).snapshot().unwrap()).unwrap();
+            let mut child_fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(child_fork.reports_to.as_deref(), Some(parent_id.as_str()));
+            // Its fork is the user's own thread.
+            as_fork(&mut child_fork, "Child", 123);
+            assert_eq!(child_fork.reports_to, None);
 
             // `mark_unseen` skips background threads and marks foreground ones.
             let child_id = child.read(cx).id.clone();
@@ -3332,6 +3350,8 @@ mod tests {
             child.update(cx, |t, cx| t.set_background(false, cx));
             state.update(cx, |s, cx| s.mark_unseen(&child_id, cx));
             assert!(child.read(cx).finished_unseen());
+            // In the foreground its next session talks to the user again.
+            assert_eq!(child.read(cx).worker_prompt(), None);
 
             // Forking a background thread produces a foreground fork.
             let bytes = store::encode_thread(&parent.read(cx).snapshot().unwrap()).unwrap();

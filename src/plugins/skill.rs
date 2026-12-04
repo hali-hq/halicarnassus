@@ -304,7 +304,11 @@ sending, through the tool and the CLI alike; `hal(call tasks done)` covers one p
   (unless `--workspace`/`--pane` is given), mutes finished/error notifications and unseen badges
   (needs-input prompts still alert), and passes background mode to subthreads it starts.
   Toggle it later with `hal thread background <id> [on|off]`; messaging it directly moves it to
-  the foreground. It nests under your thread
+  the foreground. A background thread you start works for your thread: it's told to send its
+  questions and results to you (`hal thread send`) instead of asking the user, so questions only
+  the user can answer, and showing them its screenshots (`hal call preview show`), are yours to
+  do. Likewise, if you're a background thread working for another, that thread stands in for
+  the user. It nests under your thread
   (`--parent none` doesn't) and always keeps your thread's deny and ask rules. Set it up with `--title`,
   `--instructions TEXT` or `--instructions-file PATH` (added to its system prompt), and
   `--deny`/`--allow`/`--ask RULE` (repeatable, e.g. `--deny 'Bash(git push:*)'`, `--deny 'hal(thread send)'`).

@@ -2461,6 +2461,9 @@ impl Host for HostState {
                 instructions: options.instructions,
                 rules: from_wit_rules(options.rules),
                 parent: Some(parent),
+                // A plugin's thread works for no thread (a scheduled run has
+                // its own instructions for being unattended).
+                reports_to: None,
                 background: options.background,
             }),
         });

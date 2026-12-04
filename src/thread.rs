@@ -366,6 +366,30 @@ fn promotes_from_background(envelope: &Envelope) -> Foreground {
     }
 }
 
+/// Added to the system prompt of a background thread that another thread
+/// delegated work to (`hal thread new` from that thread): who it works for,
+/// and that its questions and results go there, not to the user. Claude
+/// Code, Codex and Local read it at each session start, so it follows the
+/// thread back into the foreground on the next one; Antigravity only on its
+/// first session (`session/resume` gets no appended prompt yet, T-1cq7). A
+/// direct message from the user in between is covered by its last sentence.
+pub(crate) fn worker_note(coordinator: &str) -> String {
+    format!(
+        "This is a background thread: the thread {coordinator} started it to work on its behalf, \
+         and the user follows this work through that thread, not here. While delegated, send \
+         your questions, the decisions you need and your results to that thread with `hal thread \
+         send {coordinator} <text>` (add `--queue` for a report, so it arrives when that thread's \
+         turn ends), and keep working or end your turn once it's sent. That includes questions \
+         only the user can answer: that thread asks them and sends you the answer. Don't ask the \
+         user questions, don't end a turn on a question to them, and don't show them screenshots or \
+         files yourself (with the preview plugin or by opening them): send the paths to that \
+         thread, which shows them. Instructions you read elsewhere that tell you to ask or show \
+         the user something mean that thread, while you work for it. If the user writes to you \
+         here directly (on this computer or over a remote connection, rather than through a \
+         thread or plugin), answer them, and tell that thread what they said."
+    )
+}
+
 /// What Claude reads for a message: its text, under its sender's header
 /// (left off a trusted sender's lone slash command).
 fn wire_text(text: &str, envelope: &Envelope) -> String {
@@ -498,6 +522,11 @@ pub struct Thread {
     pub plugin_source: Option<String>,
     /// Who started it, if a thread or plugin did.
     pub parent: Option<ThreadParent>,
+    /// The thread that delegated this one to work for it (the agent that ran
+    /// `hal thread new`), whatever the sidebar parent is. While this thread is
+    /// in the background, its agent sends questions and results there rather
+    /// than asking the user (see [`worker_note`]).
+    pub reports_to: Option<String>,
     /// Appended to the system prompt of every session it starts.
     pub instructions: Option<String>,
     /// Its own permission rules, passed to every session it starts.
@@ -805,6 +834,7 @@ impl Thread {
             total_cost: 0.,
             plugin_source: None,
             parent: None,
+            reports_to: None,
             instructions: None,
             rules: PermissionRules::default(),
             created_at: now,
@@ -1145,6 +1175,7 @@ impl Thread {
         thread.created_at = snapshot.created_at;
         thread.plugin_source = snapshot.plugin_source;
         thread.parent = snapshot.parent;
+        thread.reports_to = snapshot.reports_to;
         thread.instructions = snapshot.instructions;
         thread.rules = snapshot.rules;
         thread.updated_at = snapshot.updated_at;
@@ -1280,6 +1311,7 @@ impl Thread {
             updated_at: self.updated_at,
             plugin_source: self.plugin_source.as_deref(),
             parent: self.parent.as_ref(),
+            reports_to: self.reports_to.as_deref(),
             instructions: self.instructions.as_deref(),
             rules: &self.rules,
             context: self.context.as_ref(),
@@ -1516,6 +1548,12 @@ impl Thread {
     /// unseen badges muted).
     pub fn background(&self) -> bool {
         self.background
+    }
+
+    /// [`worker_note`] for its system prompt, while it's in the background
+    /// working for another thread.
+    pub(crate) fn worker_prompt(&self) -> Option<String> {
+        self.reports_to.as_deref().filter(|_| self.background).map(worker_note)
     }
 
     /// Set the initial background flag before a thread is registered in
@@ -2919,6 +2957,7 @@ impl Thread {
             append_system_prompt: Some(
                 std::iter::once(crate::instance::prompt())
                     .chain(drawing_note)
+                    .chain(self.worker_prompt())
                     .chain(
                         self.plugin_source
                             .as_deref()

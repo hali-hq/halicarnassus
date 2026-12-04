@@ -31,6 +31,8 @@ pub const HELP: &str = "\
                                     mutes finished/error alerts and unseen badges (needs-input
                                     prompts still alert), and passes background mode to subthreads
                                     it starts. Messaging it directly moves it to the foreground.
+                                    Started from a thread, it works for that thread: it sends
+                                    its questions and results there instead of asking the user.
                                     Options: --cwd <dir> (default: here),
                                     --worktree <name> (in a new git worktree of that repository,
                                     <main checkout>/.hal/worktrees/<name>, on branch <name>;
@@ -825,6 +827,8 @@ async fn new(
         instructions,
         rules,
         parent: parent.map(ThreadParent::Thread),
+        // The thread running `hal` delegated it, whatever its sidebar parent.
+        reports_to: caller_id.clone(),
         background,
     };
     let prompt = opts.text();
@@ -900,6 +904,11 @@ async fn new(
     if let Some((root, branch)) = worktree {
         let branch = branch.map(|b| format!(" on branch {b}")).unwrap_or_default();
         header = format!("{header} It works in the new worktree {}{branch}.", root.display());
+    }
+    if background && caller_id.is_some() {
+        header = format!(
+            "{header}\nIt runs in the background and works for this thread: it sends its questions and results here rather than asking the user. Questions only the user can answer, and showing them its screenshots, are this thread's to do."
+        );
     }
     if targeted || near.is_some() {
         show.reference = format!("thread:{id}");
@@ -1098,6 +1107,9 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
     }
     if t.background() {
         out.push_str("\nbackground thread (finished alerts muted)");
+        if let Some(id) = &t.reports_to {
+            out.push_str(&format!(", works for thread {id}"));
+        }
     }
     for (kind, rules) in [("allow", &t.rules.allow), ("deny", &t.rules.deny), ("ask", &t.rules.ask)]
     {
