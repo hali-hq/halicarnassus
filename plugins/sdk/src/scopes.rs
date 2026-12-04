@@ -12,7 +12,7 @@
 
 use std::cell::RefCell;
 
-use crate::{El, Ref, Styled, div, host, remote, util};
+use crate::{El, ManifestBuilder, Ref, Styled, div, host, remote, util};
 
 /// Everything.
 pub const ALL: &str = "";
@@ -186,6 +186,72 @@ impl TypedTab {
     pub fn forget(&mut self) {
         *self = Self::default();
     }
+}
+
+/// The key that goes to the next tab (Tab, until rebound in Settings).
+pub const NEXT_TAB_KEY: &str = "search-next-tab";
+/// The key that goes to the previous tab (Shift+Tab).
+pub const PREVIOUS_TAB_KEY: &str = "search-previous-tab";
+
+/// Declare the keys that step through the tabs, so they can be rebound.
+pub fn declare_tab_keys(builder: ManifestBuilder) -> ManifestBuilder {
+    builder.key(NEXT_TAB_KEY, "Search: Next tab", &["tab"]).key(
+        PREVIOUS_TAB_KEY,
+        "Search: Previous tab",
+        &["shift-tab"],
+    )
+}
+
+thread_local! {
+    /// What the tab keys are bound to (next, previous), read once and again
+    /// after [`forget_tab_keys`].
+    static TAB_KEYS: RefCell<Option<(Vec<String>, Vec<String>)>> = const { RefCell::new(None) };
+}
+
+fn with_tab_keys<R>(f: impl FnOnce(&(Vec<String>, Vec<String>)) -> R) -> R {
+    TAB_KEYS.with_borrow_mut(|keys| f(keys.get_or_insert_with(bound_tab_keys)))
+}
+
+/// What the host has the tab keys bound to.
+#[cfg(target_arch = "wasm32")]
+fn bound_tab_keys() -> (Vec<String>, Vec<String>) {
+    (host::keys_for(NEXT_TAB_KEY), host::keys_for(PREVIOUS_TAB_KEY))
+}
+
+/// Natively (plugins' unit tests) there's no host: the defaults.
+#[cfg(not(target_arch = "wasm32"))]
+fn bound_tab_keys() -> (Vec<String>, Vec<String>) {
+    (vec!["tab".into()], vec!["shift-tab".into()])
+}
+
+/// The keystrokes a search field intercepts to step through the tabs.
+///
+/// A plugin using these needs [`declare_tab_keys`] in its manifest, the
+/// `Topic::Keybindings` interest, and [`forget_tab_keys`] on
+/// `HostEvent::KeybindingsChanged`; without them nothing is bound and the
+/// tab keys silently stop stepping.
+pub fn tab_keys() -> Vec<String> {
+    with_tab_keys(|(next, previous)| next.iter().chain(previous).cloned().collect())
+}
+
+/// Whether `key` steps through the tabs: `Some(true)` back, `Some(false)`
+/// forward.
+pub fn tab_step(key: &str) -> Option<bool> {
+    with_tab_keys(|(next, previous)| {
+        if next.iter().any(|k| k == key) {
+            Some(false)
+        } else if previous.iter().any(|k| k == key) {
+            Some(true)
+        } else {
+            None
+        }
+    })
+}
+
+/// The tab keys were rebound (`HostEvent::KeybindingsChanged`): read them
+/// again when next asked.
+pub fn forget_tab_keys() {
+    TAB_KEYS.with_borrow_mut(|keys| *keys = None);
 }
 
 /// What the tab of `scope` is called: a plugin's, its name, from
@@ -462,6 +528,15 @@ mod tests {
         assert_eq!(scope("f"), None);
         assert_eq!(scope(":"), None);
         assert_eq!(scope("f::"), None);
+    }
+
+    #[test]
+    fn rebound_tab_keys_step_and_are_intercepted() {
+        TAB_KEYS.with_borrow_mut(|k| *k = Some((vec!["ctrl-]".into()], vec!["ctrl-[".into()])));
+        assert_eq!(tab_keys(), ["ctrl-]", "ctrl-["]);
+        assert_eq!(tab_step("ctrl-]"), Some(false));
+        assert_eq!(tab_step("ctrl-["), Some(true));
+        assert_eq!(tab_step("tab"), None);
     }
 
     #[test]

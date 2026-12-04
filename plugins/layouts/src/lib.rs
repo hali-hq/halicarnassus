@@ -625,12 +625,11 @@ impl Plugin for Layouts {
                 Some(&format!("ctrl-{key}")),
             )
         });
-        tiling::Preset::ALL
-            .iter()
-            .fold(manifest, |m, (_, name, title)| {
-                m.command(name, &format!("Layout: {title}"), None)
-            })
-            .build()
+        let manifest = tiling::Preset::ALL.iter().fold(manifest, |m, (_, name, title)| {
+            m.command(name, &format!("Layout: {title}"), None)
+        });
+        // Tab and Shift+Tab in a pane's picker, rebindable.
+        hal_sdk::scopes::declare_tab_keys(manifest).build()
     }
 
     fn init(&mut self, previous: Option<String>) {
@@ -853,6 +852,10 @@ impl Plugin for Layouts {
             // picker search results so the next render fetches fresh matches.
             HostEvent::FilesChanged(_) => {
                 tiling::clear_file_search();
+                false
+            }
+            HostEvent::KeybindingsChanged => {
+                hal_sdk::scopes::forget_tab_keys();
                 false
             }
             _ => false,

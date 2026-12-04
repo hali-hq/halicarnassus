@@ -589,15 +589,21 @@ impl Palette {
 
 impl Plugin for Palette {
     fn manifest(&self) -> Manifest {
-        manifest("hal.palette", "Command palette")
+        let manifest = manifest("hal.palette", "Command palette")
             .description(
                 "⌘K: run any plugin's commands, jump to threads, open files, switch layouts",
             )
             .window("palette", "Command palette", WindowSize::Compact)
             .command("open", "Command palette", Some("cmd-k"))
             .command("open-file", "Open file…", None)
-            .command_keywords("open-file", &["file", "files", "find", "search", "quick open"])
-            .build()
+            .command_keywords("open-file", &["file", "files", "find", "search", "quick open"]);
+        scopes::declare_tab_keys(manifest).build()
+    }
+
+    fn on_host_event(&mut self, event: HostEvent) {
+        if let HostEvent::KeybindingsChanged = event {
+            scopes::forget_tab_keys();
+        }
     }
 
     fn init(&mut self, _previous: Option<String>) {
@@ -665,17 +671,9 @@ impl Plugin for Palette {
             },
             scope => scopes::placeholder(scope, &label),
         };
-        let mut intercept = vec![
-            "up",
-            "down",
-            "enter",
-            "cmd-enter",
-            "escape",
-            "ctrl-n",
-            "ctrl-p",
-            "tab",
-            "shift-tab",
-        ];
+        let mut intercept = vec!["up", "down", "enter", "cmd-enter", "escape", "ctrl-n", "ctrl-p"];
+        let tab_keys = scopes::tab_keys();
+        intercept.extend(tab_keys.iter().map(String::as_str));
         if self.typed.can_go_back() && self.query.is_empty() {
             intercept.push("backspace");
         }
@@ -726,6 +724,12 @@ impl Plugin for Palette {
                     host::scroll_to_child(ROWS, 0);
                 }
             }
+            UiEvent::InputKey((_, key)) if scopes::tab_step(&key).is_some() => {
+                let back = scopes::tab_step(&key).unwrap_or_default();
+                let scope = scopes::step(&self.tabs, &self.scope, back);
+                self.typed.forget();
+                self.show_scope(&scope);
+            }
             UiEvent::InputKey((_, key)) => match key.as_str() {
                 "up" | "ctrl-p" | "down" | "ctrl-n" => {
                     self.selected = match key.as_str() {
@@ -733,11 +737,6 @@ impl Plugin for Palette {
                         _ => (self.selected + 1).min(self.shown.len().saturating_sub(1)),
                     };
                     host::scroll_to_child(ROWS, row_child(&self.shown_recent, self.selected));
-                }
-                "tab" | "shift-tab" => {
-                    let scope = scopes::step(&self.tabs, &self.scope, key == "shift-tab");
-                    self.typed.forget();
-                    self.show_scope(&scope);
                 }
                 "escape" => host::close_modal(),
                 // Out of a tab typed to: back to All, the word back (no colon).

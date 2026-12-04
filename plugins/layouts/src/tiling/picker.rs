@@ -325,8 +325,9 @@ impl Tiling {
                     host::set_input_text(&filter_id(pane), &word);
                 }
             }
-            "tab" | "shift-tab" => {
-                let scope = scopes::step(&offer.tabs, self.scope_for(pane), key == "shift-tab");
+            _ if scopes::tab_step(key).is_some() => {
+                let back = scopes::tab_step(key).unwrap_or_default();
+                let scope = scopes::step(&offer.tabs, self.scope_for(pane), back);
                 self.pick_scope(pane, &scope);
             }
             "up" | "down" => {
@@ -503,7 +504,9 @@ impl Tiling {
             list =
                 list.child(div().px(10.).py(12.).text_sm().text_color("text-faint").child(empty));
         }
-        let mut keys = vec!["up", "down", "enter", "escape", "tab", "shift-tab"];
+        let tab_keys = scopes::tab_keys();
+        let mut keys = vec!["up", "down", "enter", "escape"];
+        keys.extend(tab_keys.iter().map(String::as_str));
         if query.is_empty() && self.can_go_back(id) {
             keys.push("backspace");
         }
