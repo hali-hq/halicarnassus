@@ -159,6 +159,10 @@ pub struct Source {
     /// What can refill its windows early. `None`: nothing (or nothing this
     /// reader could decode).
     pub resets: Option<Resets>,
+    /// Requests can't use this account right now (a proxy's cooldown, a
+    /// sign-in that expired), whatever its windows say. `None`: nothing is
+    /// known to stop it.
+    pub unavailable: Option<Unavailable>,
 }
 
 impl Default for Source {
@@ -179,6 +183,7 @@ impl Default for Source {
             groups: Vec::new(),
             balances: Vec::new(),
             resets: None,
+            unavailable: None,
         }
     }
 }
@@ -313,6 +318,21 @@ pub struct Badge {
     pub detail: Option<String>,
 }
 persist!(Badge { label, detail });
+
+/// Why an account can't take requests now, and until when.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Unavailable {
+    /// What stops it, one line each ("At its subscription limit", "Needs
+    /// signing in again: the refresh token expired").
+    pub reasons: Vec<String>,
+    /// When it's expected back, in Unix seconds. `None`: not known, or it
+    /// won't come back by itself ([`Unavailable::needs_user`]).
+    pub until: Option<u64>,
+    /// Someone has to act before it's usable again (sign it in, turn it on);
+    /// waiting won't do it.
+    pub needs_user: bool,
+}
+persist!(Unavailable { reasons, until, needs_user });
 
 /// Windows that are counted together (one provider's limit, or a group of
 /// models that share theirs).
@@ -775,6 +795,7 @@ impl Persist for Source {
         put("groups", self.groups.to_json());
         put("balances", self.balances.to_json());
         put("resets", self.resets.to_json());
+        put("unavailable", self.unavailable.to_json());
         Value::Object(map)
     }
 
@@ -798,6 +819,7 @@ impl Persist for Source {
             groups: list(value, "groups"),
             balances: list(value, "balances"),
             resets: value.get("resets").and_then(Resets::from_json),
+            unavailable: value.get("unavailable").and_then(Unavailable::from_json),
         })
     }
 }
@@ -1039,6 +1061,11 @@ mod tests {
                 }),
                 ..Resets::default()
             }),
+            unavailable: Some(Unavailable {
+                reasons: vec!["Cooling down".into()],
+                until: Some(4_000),
+                needs_user: false,
+            }),
             ..Source::new("codex:me", "codex", "direct")
         }
     }
@@ -1058,6 +1085,17 @@ mod tests {
             let source = Source { state, ..Source::new("s", "claude", "direct") };
             assert_eq!(Source::decode(&source.encode()), Some(source));
         }
+    }
+
+    #[test]
+    fn readings_without_unavailable_still_decode() {
+        let mut old = codex();
+        old.unavailable = None;
+        let mut json = Value::parse(&old.encode()).unwrap();
+        if let Value::Object(map) = &mut json {
+            map.remove("unavailable");
+        }
+        assert_eq!(Source::decode(&json.to_string()), Some(old));
     }
 
     #[test]

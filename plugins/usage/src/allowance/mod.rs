@@ -15,6 +15,7 @@
 
 mod model;
 pub(crate) mod phone;
+mod quota;
 mod resets;
 mod view;
 
@@ -190,6 +191,25 @@ impl UsagePlugin {
         let norm = provider.map(normalize_provider);
         let scope = norm.as_deref().map_or(Scope::All, Scope::Provider);
         self.refresh_allowance_scope(scope);
+    }
+
+    /// `quota [--json] [--refresh]`: every account's allowance, for `hal
+    /// quota`. Reads the channel afresh rather than the cache, which only
+    /// views keep current. With `--refresh` the answer is from before the
+    /// reads it starts: ask again (as `hal quota` does) for their results.
+    pub(crate) fn quota(args: &[String]) -> Result<String, String> {
+        let options = quota::Options::parse(args)?;
+        let emitted = read_published();
+        let now = host::now();
+        if options.refresh {
+            dispatch_refresh_calls(stale_refresh_calls(&emitted, Scope::All, now));
+        }
+        let names = crate::overview::provider_name_map();
+        Ok(if options.json {
+            quota::report(&emitted, &names, now).to_string()
+        } else {
+            quota::text(&emitted, &names, now)
+        })
     }
 
     fn refresh_allowance_scope(&mut self, scope: Scope<'_>) {

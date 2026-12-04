@@ -51,6 +51,9 @@ pub const PREAPPROVED: &[&str] = &[
     "whoami",
     "query",
     "models",
+    // Reading how much of each provider's allowance is left. It reads stale
+    // sources again, as opening the Usage pane does.
+    "quota",
     "status",
     "panels",
     "commands",

@@ -281,6 +281,8 @@ impl Plugin for UsagePlugin {
                 Ok(format!("Fixture {}.", if on { "on" } else { "off" }))
             }
             ("fixture", _) => Err("Usage: fixture on|off".into()),
+            // `hal quota`: every account's allowance, as text or JSON.
+            ("quota", args) => Self::quota(args),
             ("turns", [thread]) => Ok(self.turns_report(thread)),
             ("turns", _) => Err("Usage: turns <thread>".into()),
             // How often renders, model builds and chart builds ran so far.

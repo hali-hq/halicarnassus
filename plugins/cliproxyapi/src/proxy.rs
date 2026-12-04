@@ -10,7 +10,7 @@
 //! proxy's own panel (`claudeResetGrants.ts`, in `src/services/api` of the
 //! `cliproxyapi-panel` repository).
 
-use hal_sdk::allowance::{AttemptState, Balance, Bucket};
+use hal_sdk::allowance::{AttemptState, Balance, Bucket, Unavailable};
 use hal_sdk::json::Value;
 
 /// Anthropic's API, which the proxy calls as the account.
@@ -48,6 +48,10 @@ pub struct Signal {
 }
 
 /// One account in the proxy (`/credentials`'s `files[]`).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags the proxy reports side by side, not one state"
+)]
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cred {
     pub auth_index: String,
@@ -66,6 +70,14 @@ pub struct Cred {
     pub quota_blocked: bool,
     /// When the proxy will try it again.
     pub retry_at: Option<u64>,
+    /// The proxy says it can't route to it now (`unavailable`).
+    pub unavailable: bool,
+    /// It needs signing in again on the proxy (`requires_sign_in`).
+    pub sign_in: bool,
+    /// The code of the proxy's last token refresh error (`refresh_token_expired`).
+    pub refresh_error: Option<String>,
+    /// Why it's cooling down: each cooldown's `reason`, once.
+    pub cooldown_reasons: Vec<String>,
     /// The 5-hour and 7-day windows from its last response's headers.
     pub five_hour: Option<Signal>,
     pub seven_day: Option<Signal>,
@@ -126,6 +138,10 @@ fn cred(v: &Value) -> Cred {
         cooldowns: v.get("cooldowns").and_then(Value::as_array).map_or(0, Vec::len),
         quota_blocked: v.get("quota_blocked").and_then(Value::as_bool).unwrap_or(false),
         retry_at: retry_at(v),
+        unavailable: v.get("unavailable").and_then(Value::as_bool).unwrap_or(false),
+        sign_in: v.get("requires_sign_in").and_then(Value::as_bool).unwrap_or(false),
+        refresh_error: v.get("refresh_error").map(|e| text_of(e, "code")).filter(|c| !c.is_empty()),
+        cooldown_reasons: cooldown_reasons(v),
         five_hour: signals.and_then(|s| signal(s, "5h")),
         seven_day: signals.and_then(|s| signal(s, "7d")),
         ok: whole(v.get("success")).unwrap_or(0),
@@ -169,6 +185,59 @@ fn readable_message(msg: &str) -> String {
             e.get("message").and_then(Value::as_str).or_else(|| e.as_str()).map(str::to_owned)
         })
         .unwrap_or_else(|| msg.to_owned())
+}
+
+/// Each cooldown's `reason`, once, in the order the proxy lists them.
+fn cooldown_reasons(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for reason in v
+        .get("cooldowns")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|c| text_of(c, "reason"))
+        .filter(|r| !r.is_empty())
+    {
+        if !out.contains(&reason) {
+            out.push(reason);
+        }
+    }
+    out
+}
+
+impl Cred {
+    /// Why the proxy can't send requests with it now, and until when.
+    /// `None` when nothing stops it, or it's turned off (which readers see as
+    /// not applicable).
+    pub fn unavailability(&self, now: u64) -> Option<Unavailable> {
+        if self.disabled {
+            return None;
+        }
+        let mut reasons = Vec::new();
+        let blocked = self.cooling(now) || self.unavailable;
+        if blocked && !self.status_message.is_empty() {
+            reasons.push(self.status_message.clone());
+        }
+        if self.sign_in {
+            reasons.push(match &self.refresh_error {
+                Some(code) => format!("Needs signing in again on the proxy ({code})"),
+                None => "Needs signing in again on the proxy".to_owned(),
+            });
+        }
+        if blocked && reasons.is_empty() {
+            reasons.push(match self.cooldown_reasons.as_slice() {
+                [] if self.unavailable => "The proxy marks it unavailable".to_owned(),
+                [] => "Cooling down".to_owned(),
+                why => format!("Cooling down ({})", why.join(", ")),
+            });
+        }
+        if reasons.is_empty() {
+            return None;
+        }
+        // Signing in needs the user: no time it comes back by itself.
+        let until = self.retry_at.filter(|t| *t > now && !self.sign_in);
+        Some(Unavailable { reasons, until, needs_user: self.sign_in })
+    }
 }
 
 /// When the proxy uses a cooling-down account again: `next_retry_after`,
@@ -833,6 +902,65 @@ mod tests {
         assert_eq!((b.ok, b.failed, b.recent.len()), (120, 3, 1));
         assert!(b.cooling(0));
         assert_eq!(credentials(&json("[]")), None);
+    }
+
+    /// An account at its limit whose sign-in also expired, as the proxy
+    /// (8.1.4) lists it, trimmed; and one that's fine.
+    const SIGNED_OUT: &str = r#"{"files": [
+        {"auth_index": "c0ffee0000000001", "provider": "claude", "email": "work@example.com",
+         "priority": 10, "status": "error", "unavailable": true, "requires_sign_in": true,
+         "quota_blocked": false,
+         "status_message": "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Subscription usage for this account is at its limit until 2026-12-04T13:10:00-06:00; extra usage is disabled by subscription_only.\"}}",
+         "next_retry_after": "2026-12-04T13:10:00.002837-06:00",
+         "recovery_stage": "sign_in_required",
+         "refresh_error": {"code": "refresh_token_expired", "http_status": 400,
+                           "message": "token refresh failed"},
+         "cooldowns": [
+            {"reason": "credential_quota", "remaining_seconds": 7403,
+             "retry_at": "2026-12-04T19:10:00.002837Z", "scope": "credential"},
+            {"reason": "quota", "http_status": 429, "remaining_seconds": 7403,
+             "retry_at": "2026-12-04T19:10:00.002837Z", "scope": "model"},
+            {"reason": "credential_quota", "remaining_seconds": 7403,
+             "retry_at": "2026-12-04T19:10:00.002837Z", "scope": "model"}]},
+        {"auth_index": "c0ffee0000000002", "provider": "claude", "email": "home@example.com",
+         "priority": 0, "status": "active", "unavailable": false, "requires_sign_in": false,
+         "cooldowns": [], "refresh_error": null}
+    ]}"#;
+
+    #[test]
+    fn reads_why_an_account_is_unavailable() {
+        let creds = credentials(&json(SIGNED_OUT)).unwrap();
+        let (home, work) = (&creds[0], &creds[1]);
+        assert_eq!(home.label, "home@example.com");
+        assert_eq!(home.unavailability(0), None);
+        assert!(work.unavailable);
+        assert!(work.sign_in);
+        assert_eq!(work.refresh_error.as_deref(), Some("refresh_token_expired"));
+        assert_eq!(work.cooldown_reasons, ["credential_quota", "quota"]);
+        let now = parse_iso("2026-12-04T17:00:00Z").unwrap();
+        let why = work.unavailability(now).unwrap();
+        assert_eq!(why.reasons.len(), 2, "{why:?}");
+        assert!(why.reasons[0].starts_with("Subscription usage for this account is at its limit"));
+        assert_eq!(why.reasons[1], "Needs signing in again on the proxy (refresh_token_expired)");
+        assert_eq!((why.until, why.needs_user), (None, true), "signing in needs the user");
+
+        // Signed in again but still cooling: back at the retry time.
+        let mut cooling = work.clone();
+        cooling.sign_in = false;
+        cooling.status_message.clear();
+        let why = cooling.unavailability(now).unwrap();
+        assert_eq!(why.reasons, ["Cooling down (credential_quota, quota)"]);
+        assert_eq!(why.until, parse_iso("2026-12-04T19:10:00Z"));
+        assert!(!why.needs_user);
+        // Past the retry time with nothing else: available.
+        cooling.unavailable = false;
+        cooling.cooldowns = 0;
+        cooling.status.clear();
+        assert_eq!(cooling.unavailability(parse_iso("2026-12-05T00:00:00Z").unwrap()), None);
+        // Turned off: not applicable, not unavailable.
+        let mut off = work.clone();
+        off.disabled = true;
+        assert_eq!(off.unavailability(now), None);
     }
 
     #[test]

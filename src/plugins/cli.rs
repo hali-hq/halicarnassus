@@ -259,6 +259,11 @@ hal: drive the running Halicarnassus app.
   hal models                        the models `hal thread new --model` takes, by provider
                                     (`<provider>:<model>`), with each one's effort levels and the
                                     default marked; providers that are off or logged out say so
+  hal quota [--json] [--cached]     how much of each provider's allowance is left, per account:
+                                    each window's share used and left and when it resets, and
+                                    whether the account can take requests now (cooling down,
+                                    signed out) and why. Reads stale sources again first (up to
+                                    10 s) unless --cached; --json for agents choosing a provider
   hal remote                        remote access: on or off, how clients reach it (Tailscale,
                                     local network), paired devices and any pairing under way
   hal remote on|off                 let paired phones (and computers) connect, or stop
@@ -375,6 +380,7 @@ fn known_options(command: &str) -> &'static [&'static str] {
         "ui" => &["--text"],
         "mouse" => &["--fast", "--cmd", "--right", "--middle", "--pressed"],
         "browser" => &["--page"],
+        "quota" => &["--json", "--cached"],
         "notify" => &["--body", "--level", "--open", "--key", "--kind", "--sticky"],
         // `--after` and `--cursor`: how `hal log --follow` asks for what's new.
         "log" => &["--follow", "--lines", "--disk", "--after", "--cursor"],
@@ -439,6 +445,7 @@ async fn run(
             "`hal models` takes no arguments.\n\n{}",
             usage(HELP, "hal models").unwrap_or_default()
         )),
+        (Some("quota"), _) => super::cli_quota::run(&args[1..], cx).await,
         (Some("thread"), _) => super::cli_thread::run(&args[1..], cwd, thread.as_deref(), progress, cx).await,
         (Some("call"), None | Some("-h" | "--help")) => {
             ok(usage(HELP, "hal call").unwrap_or_else(|| HELP.to_owned()))

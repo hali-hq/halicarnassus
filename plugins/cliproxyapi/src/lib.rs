@@ -932,6 +932,13 @@ impl Cpa {
         if cred.cooling(now) {
             source.badges.push(Badge { label: "Cooling down".into(), detail: None });
         }
+        if cred.sign_in && !cred.disabled {
+            source.badges.push(Badge {
+                label: "Sign-in needed".into(),
+                detail: Some("Sign this account in again on the proxy".into()),
+            });
+        }
+        source.unavailable = cred.unavailability(now);
         match record.map(|r| (r.follow_up, r.follow_up_message.clone())) {
             Some((FollowUp::Pending, _)) => {
                 source.notes.push("The reset went through; clearing the proxy's cooldown…".into());
@@ -1928,6 +1935,11 @@ mod tests {
         assert_eq!((offers.len(), offers[0].kind), (1, OfferKind::Free));
         assert!(offers[0].detail.as_deref().unwrap().contains("subscription_only"));
         assert_eq!(b.badges[0].label, "Cooling down");
+        // Readers learn it can't take requests, why, and until when.
+        assert_eq!(a.unavailable, None);
+        let why = b.unavailable.as_ref().unwrap();
+        assert!(why.reasons[0].starts_with("Subscription usage is at its limit"), "{why:?}");
+        assert_eq!(why.until, proxy::parse_iso("2026-12-02T14:00:00Z"));
     }
 
     #[test]
