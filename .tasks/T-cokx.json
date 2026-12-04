@@ -1,0 +1,14 @@
+{
+  "comments": [],
+  "created": 1796424452,
+  "description": "Found in the T-c2ti review. While `hal call` waits on a `hal-pending/1 <method> <op>` answer, `hal restart` ends the request with \"The app is shutting down.\" The pending line, the op id and the check-later command are lost. Callers with caller-known op ids (GitHub issue writes) can recover; a generic plugin's caller can't.\n\nIdea: when the wait starts, send a `Progress` line carrying the pending command (as `thread wait` does for resumes), so the client can print it, or poll again, after the app comes back.",
+  "id": "T-cokx",
+  "labels": [
+    "host"
+  ],
+  "priority": 4,
+  "size": "s",
+  "status": "backlog",
+  "title": "hal call: keep the check-later command across hal restart during a pending wait",
+  "updated": 1796424452
+}
