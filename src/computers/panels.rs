@@ -1117,6 +1117,7 @@ pub fn computer_entries(place: &str, cx: &App) -> Result<Vec<t::CatalogItem>, St
                 busy: false,
                 status: None,
                 keywords: e.keywords.clone(),
+                resolves_in_place: false,
             },
         })
         .collect())

@@ -799,6 +799,7 @@ pub(super) fn with_computer_panels(catalog: &mut Vec<CatalogItem>, panels: Vec<E
             busy: false,
             status: None,
             keywords: vec![p.plugin],
+            resolves_in_place: false,
         },
     }));
 }

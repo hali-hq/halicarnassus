@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "T-68vw moved Token usage onto the app-panel path (`PanelScope::App` in `computer_catalog.panels`) and removed `hal.usage` from `LAUNCHERS_IN_PLACE`, leaving only `hal.changes` and `hal.git-history` in that host constant.",
       "thread": "A computer's app panels in its sidebar section (T-68vw)"
+    },
+    {
+      "at": 1796342652,
+      "by": "Paulius Imbrasas",
+      "text": "A plugin marks its own <kind>:new launcher as resolving in place with an optional `resolves-in-place` field on the WIT catalog-entry; B's computer catalog offers only flagged launchers (terminal:new still refused) and the host's LAUNCHERS_IN_PLACE list is gone. Changes and Git history set it. Compiled third-party plugins importing publish-catalog, catalog or computer-entries must be rebuilt. Mounts gets a private mount_with shared by mount/mount_as/remount_as (crates/remote-client). Follow-up T-32ei: make B's mount gate agree with the offer. Branch launchers-in-place, reviewed by Opus.",
+      "thread": "Pairing Macs for session sharing"
     }
   ],
   "created": 1796260489,
@@ -15,7 +21,7 @@
   ],
   "priority": 4,
   "size": "s",
-  "status": "todo",
+  "status": "done",
   "title": "Remote panels: let plugins say a launcher resolves in place, instead of a host list",
-  "updated": 1796267026
+  "updated": 1796342652
 }

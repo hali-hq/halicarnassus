@@ -845,6 +845,7 @@ impl Changes {
         if self.published.as_ref() == Some(&shown) {
             return;
         }
+        let launcher = Source::Launcher.reference();
         let entries: Vec<CatalogEntry> = shown
             .iter()
             .map(|(reference, title, detail)| CatalogEntry {
@@ -854,6 +855,7 @@ impl Changes {
                     if reference.starts_with(PANE_KIND) { "git-branch" } else { "pencil" }.into(),
                 ),
                 detail: detail.clone(),
+                resolves_in_place: *reference == launcher,
                 ..Default::default()
             })
             .collect();

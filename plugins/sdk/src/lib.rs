@@ -734,7 +734,7 @@ impl Default for CommandRef {
 }
 
 /// `CatalogEntry { reference: …, title: …, ..Default::default() }`: no icon,
-/// detail, status or keywords, not busy.
+/// detail, status or keywords, not busy, not resolving in place.
 impl Default for CatalogEntry {
     fn default() -> Self {
         CatalogEntry {
@@ -745,6 +745,7 @@ impl Default for CatalogEntry {
             busy: false,
             status: None,
             keywords: Vec::new(),
+            resolves_in_place: false,
         }
     }
 }

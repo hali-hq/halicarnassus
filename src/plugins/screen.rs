@@ -871,6 +871,7 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
                 busy: thread.is_running(),
                 status: thread_status(thread),
                 keywords: Vec::new(),
+                resolves_in_place: false,
             })
         })
         .collect();
@@ -899,6 +900,7 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
                 busy: false,
                 status: None,
                 keywords: Vec::new(),
+                resolves_in_place: false,
             }));
         }
     }

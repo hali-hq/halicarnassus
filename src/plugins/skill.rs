@@ -914,7 +914,9 @@ Rules:
   `host::publish_catalog` lists things a pane can show (one entry per open item). An entry
   `<kind>:new` ("New terminal") is a launcher: a new pane's picker and ⌘K both list it. Your
   viewer, asked to show it, starts the new thing and calls `hal.layouts`' `show-instead
-  [launcher, new ref]` (`hal.terminal`, `hal.browser` and `hal.git-history` do this). A pane
+  [launcher, new ref]` (`hal.terminal`, `hal.browser` and `hal.git-history` do this). If your
+  viewer instead resolves the launcher in place from the view's workspace context, set
+  `resolves_in_place: true` on that entry so paired computers offer it too. A pane
   you offer should have one, so it's in both lists. A command of yours with the same title
   shares its row in ⌘K: Enter runs the command (its keys show), ⌘Enter places the launcher.
   `host::views()`/`focused_view()` say what's on screen and where focus is (with

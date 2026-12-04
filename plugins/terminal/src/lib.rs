@@ -659,6 +659,7 @@ impl Terminal {
                 busy: exited.is_none(),
                 status: exited.map(exit_status),
                 keywords: Vec::new(),
+                resolves_in_place: false,
             }))
             .collect();
         host::publish_catalog(&entries);

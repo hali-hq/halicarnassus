@@ -258,6 +258,32 @@ impl Mounts {
     pub fn mount(&mut self, spec: MountSpec) -> (u64, Request) {
         self.next += 1;
         let view = self.next;
+        (view, self.mount_with(view, spec))
+    }
+
+    /// Mount a view under the caller's own handle `view` (one it never used
+    /// with this store); returns the request to send. `None` if it's in use.
+    pub fn mount_as(&mut self, view: u64, spec: MountSpec) -> Option<Request> {
+        if view == 0 || self.views.contains_key(&view) || view <= self.next {
+            return None;
+        }
+        self.next = view;
+        Some(self.mount_with(view, spec))
+    }
+
+    /// Mount again, under its own handle, a view the host ended
+    /// ([`Self::view_gone`], refused): the caller asks once more, as it
+    /// is. `None` if `view` is mounted now, or was never one of the
+    /// caller's handles.
+    pub fn remount_as(&mut self, view: u64, spec: MountSpec) -> Option<Request> {
+        if view == 0 || self.views.contains_key(&view) || view > self.next {
+            return None;
+        }
+        Some(self.mount_with(view, spec))
+    }
+
+    /// Mount `spec` under handle `view`; callers own the numbering.
+    fn mount_with(&mut self, view: u64, spec: MountSpec) -> Request {
         let spec = MountSpec { width: finite(spec.width), height: finite(spec.height), ..spec };
         let v = View {
             spec,
@@ -273,32 +299,7 @@ impl Mounts {
         };
         let request = mount_request(view, &v, self.policy.form_factor);
         self.views.insert(view, v);
-        (view, request)
-    }
-
-    /// Mount a view under the caller's own handle `view` (one it never used
-    /// with this store); returns the request to send. `None` if it's in use.
-    pub fn mount_as(&mut self, view: u64, spec: MountSpec) -> Option<Request> {
-        if view == 0 || self.views.contains_key(&view) || view <= self.next {
-            return None;
-        }
-        self.next = view - 1;
-        Some(self.mount(spec).1)
-    }
-
-    /// Mount again, under its own handle, a view the host ended
-    /// ([`Self::view_gone`], refused): the caller asks once more, as it
-    /// is. `None` if `view` is mounted now, or was never one of the
-    /// caller's handles.
-    pub fn remount_as(&mut self, view: u64, spec: MountSpec) -> Option<Request> {
-        if view == 0 || self.views.contains_key(&view) || view > self.next {
-            return None;
-        }
-        let next = self.next;
-        self.next = view - 1;
-        let (_, request) = self.mount(spec);
-        self.next = next;
-        Some(request)
+        request
     }
 
     /// What `view` was mounted with.

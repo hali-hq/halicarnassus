@@ -1249,6 +1249,7 @@ impl History {
             title: TITLE.into(),
             icon: Some("git-branch".into()),
             detail: Some("The repository of the workspace you're in".into()),
+            resolves_in_place: true,
             ..Default::default()
         };
         let entries: Vec<CatalogEntry> = std::iter::once(launcher)

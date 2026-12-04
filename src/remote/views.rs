@@ -2070,19 +2070,16 @@ pub(super) fn computer_catalog(cx: &App) -> proto::Catalog {
 /// The terminal plugin's launcher (`terminal:new`).
 const NEW_TERMINAL: &str = "terminal:new";
 
-/// Plugins whose launcher (`<kind>:new`) a computer's view resolves in place
-/// (it shows what the view's context is about), rather than by asking this
-/// Mac's layout to swap it, which a remote view may not.
-const LAUNCHERS_IN_PLACE: [&str; 2] = ["hal.changes", "hal.git-history"];
-
-/// Whether `plugin`'s published `reference` is offered to a paired
-/// computer: anything but a launcher, unless its plugin resolves one in
-/// place. A launcher that does something when drawn would do it here for
-/// a view nobody here sees: a new terminal would be a shell the computer can
-/// only watch until its terminals take input (T-w0ki).
-fn offered_entry(plugin: &str, reference: &str) -> bool {
-    let launcher = reference.split_once(':').is_some_and(|(_, id)| id == "new");
-    !launcher || (LAUNCHERS_IN_PLACE.contains(&plugin) && reference != NEW_TERMINAL)
+/// Whether a plugin's published catalog `entry` is offered to a paired
+/// computer: anything but a launcher, unless the plugin declared that it
+/// resolves the launcher in place (`catalog-entry.resolves-in-place`). A
+/// launcher that does something when drawn would do it here for a view
+/// nobody here sees: a new terminal would be a shell the computer can only
+/// watch until its terminals take input (T-w0ki), so `terminal:new` stays
+/// refused even if a plugin flags it.
+fn offered_entry(entry: &t::CatalogEntry) -> bool {
+    let launcher = entry.reference.split_once(':').is_some_and(|(_, id)| id == "new");
+    !launcher || (entry.resolves_in_place && entry.reference != NEW_TERMINAL)
 }
 
 /// What running plugins published for this Mac's pane picker, as a paired
@@ -2094,7 +2091,7 @@ fn computer_entries(cx: &App) -> Vec<proto::EntryOffer> {
     let config = cx.global::<crate::plugins::config::UiConfig>();
     crate::plugins::screen::published(cx)
         .into_iter()
-        .filter(|(plugin, entry)| offered_entry(plugin, &entry.reference))
+        .filter(|(_, entry)| offered_entry(entry))
         .filter_map(|(plugin, entry)| {
             let project = (registry.active(&plugin, config))
                 .filter(|e| e.scoped())
