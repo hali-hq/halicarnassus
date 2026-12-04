@@ -185,6 +185,11 @@ impl Plugin for Conversation {
             .not_on_computers("header")
             .not_on_computers("transcript")
             .not_on_computers("thread")
+            // Parts of the conversation pane and its drawer, not panes.
+            .embedded("header")
+            .embedded("transcript")
+            .embedded(drawer::SESSION)
+            .embedded(subthreads::SECTION)
             .viewer(Ref::THREAD, "thread")
             .command("interrupt", "Interrupt the agent", Some("escape"))
             .command("fork", "Fork thread", None)

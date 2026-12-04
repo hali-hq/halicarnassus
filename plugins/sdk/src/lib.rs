@@ -355,6 +355,7 @@ impl ManifestBuilder {
             icon: None,
             desktop: true,
             computers: true,
+            listed: true,
         });
         self
     }
@@ -431,6 +432,20 @@ impl ManifestBuilder {
         }
         self
     }
+    /// Your panel `panel` (declared with [`Self::panel`] before this) is
+    /// only drawn where another panel mounts it (a card in Settings, a cost
+    /// line in a drawer), so ⌘K and the pane pickers don't offer it as a
+    /// pane of its own. It still mounts in a slot and opens by reference.
+    /// An extension's summary needs no call: it's never offered as a pane.
+    /// The phone's panel list doesn't read it: [`Self::on_phone_in`]'s scope
+    /// decides there.
+    /// Ignored for panels not declared yet.
+    pub fn embedded(mut self, panel: &str) -> Self {
+        if let Some(p) = self.0.panels.iter_mut().find(|p| p.name == panel) {
+            p.listed = false;
+        }
+        self
+    }
     /// The built-in icon (a name as [`NodeKind::Icon`] takes) to list your
     /// panel `panel` with, declared before this: the phone's drawer and a
     /// paired computer's sidebar show it beside the title. Without it, the
@@ -469,6 +484,7 @@ impl ManifestBuilder {
             icon: None,
             desktop: true,
             computers: true,
+            listed: true,
         });
         self
     }
@@ -522,6 +538,7 @@ impl ManifestBuilder {
             icon: None,
             desktop: true,
             computers: true,
+            listed: true,
         });
         self
     }

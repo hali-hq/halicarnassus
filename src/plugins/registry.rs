@@ -391,6 +391,7 @@ fn computer_panels_of<'a>(entries: impl Iterator<Item = &'a PluginEntry>) -> Vec
             |name: &str| entry.extensions.iter().any(|x| x.panel == name || x.summary == name);
         let pane = |p: &&t::SurfaceInfo| {
             !placed(&p.name)
+                && p.listed
                 && (!hidden(&p.name)
                     // An app-wide panel that is also a viewer (Token usage,
                     // which opens on its overview with no reference) is
@@ -458,8 +459,8 @@ fn settings_or_fence(m: &t::Manifest, name: &str) -> bool {
 
 /// Whether `m`'s panel `name` is something other than a pane, wherever it's
 /// mounted: a viewer (it needs a reference), a Settings section or a code
-/// block's panel. `screen::catalog` leaves the first two out of the Mac's
-/// pickers too.
+/// block's panel. `screen::catalog` leaves these out of the Mac's pickers
+/// too.
 fn pane_hidden(m: &t::Manifest, name: &str) -> bool {
     m.viewers.iter().any(|v| v.panel == name) || settings_or_fence(m, name)
 }
@@ -519,6 +520,23 @@ fn keystroke_of(
         return strokes.into_iter().find(|s| view_keys.contains(s));
     }
     view_keys.iter().find(|k| *k == name).cloned()
+}
+
+/// [`PluginRegistry::embedded_panels`] of these plugins.
+fn embedded_panels_of<'a>(entries: impl Iterator<Item = &'a PluginEntry>) -> Vec<String> {
+    entries
+        .filter_map(|e| Some((e, e.manifest.as_ref()?)))
+        .flat_map(|(e, m)| {
+            let unlisted = m.panels.iter().filter(|p| !p.listed).map(|p| p.name.as_str());
+            let fences = m.fences.iter().map(|f| f.panel.as_str());
+            let summaries = e.extensions.iter().map(|x| x.summary.as_str());
+            unlisted
+                .chain(fences)
+                .chain(summaries)
+                .filter(|name| !name.is_empty())
+                .map(move |name| format!("{}/{name}", m.id))
+        })
+        .collect()
 }
 
 /// [`PluginRegistry::phone_panels`] of these plugins.
@@ -1076,6 +1094,15 @@ impl PluginRegistry {
             .filter_map(|e| e.manifest.as_ref())
             .flat_map(|m| m.viewers.iter().map(move |v| format!("{}/{}", m.id, v.panel)))
             .collect()
+    }
+
+    /// Panels ("<plugin-id>/<panel>") only drawn where another panel mounts
+    /// them, so not offered to panes: those declared `.embedded`
+    /// (`surface-info.listed` false), code blocks' panels (they draw the
+    /// block they're given) and extensions' summaries, which are only drawn
+    /// beside their extension.
+    pub fn embedded_panels(&self, config: &UiConfig) -> Vec<String> {
+        embedded_panels_of(self.active_entries(config))
     }
 
     /// Panels that are Settings sections ("<plugin-id>/<panel>"): shown
@@ -3889,6 +3916,7 @@ pub(crate) mod tests {
             icon: None,
             desktop: true,
             computers: true,
+            listed: true,
         };
         let with = |mut e: PluginEntry, panels| {
             e.manifest.as_mut().expect("a manifest").panels = panels;
@@ -3939,6 +3967,7 @@ pub(crate) mod tests {
             icon: icon.map(Into::into),
             desktop: true,
             computers: true,
+            listed: true,
         };
         let with = |mut e: PluginEntry, panels| {
             e.manifest.as_mut().expect("a manifest").panels = panels;
@@ -3985,6 +4014,7 @@ pub(crate) mod tests {
             icon: None,
             desktop: true,
             computers: true,
+            listed: true,
         };
         let mut m = project_entry(false).manifest.expect("a manifest");
         m.id = "hal.a".into();
@@ -4011,6 +4041,7 @@ pub(crate) mod tests {
             icon: None,
             desktop: true,
             computers: true,
+            listed: true,
         };
         let mut bg = entry("background", Origin::Builtin, "hal.background");
         let m = bg.manifest.as_mut().expect("a manifest");
@@ -4028,6 +4059,8 @@ pub(crate) mod tests {
             },
             panel("viewer"),
             panel("prefs"),
+            // Drawn only where another panel mounts it.
+            t::SurfaceInfo { listed: false, ..panel("card") },
         ];
         m.layouts = vec![panel("tiles")];
         m.viewers = vec![t::ViewerInfo { kind: "task".into(), panel: "viewer".into() }];
@@ -4082,8 +4115,8 @@ pub(crate) mod tests {
         assert_eq!(
             picker,
             Vec::<&str>::new(),
-            "no window, phone-only, opted-out, viewer or Settings panel, no layout, and an \
-             extension's panel and summary only as that extension"
+            "no window, phone-only, opted-out, viewer, Settings or embedded panel, no layout, \
+             and an extension's panel and summary only as that extension"
         );
         let placed: Vec<_> = offered
             .iter()
@@ -4101,6 +4134,47 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn embedded_panels_are_unlisted_ones_fences_and_extension_summaries() {
+        let panel = |name: &str, listed: bool| t::SurfaceInfo {
+            name: name.into(),
+            title: name.into(),
+            description: String::new(),
+            window: None,
+            form_factors: Vec::new(),
+            phone_scope: t::PanelScope::Project,
+            icon: None,
+            desktop: true,
+            computers: true,
+            listed,
+        };
+        let mut a = entry("a", Origin::Builtin, "hal.a");
+        let m = a.manifest.as_mut().expect("a manifest");
+        m.panels = vec![
+            panel("pane", true),
+            panel("card", false),
+            panel("section", true),
+            panel("summary", true),
+            panel("fence", true),
+        ];
+        m.fences = vec![t::FenceInfo { language: "mermaid".into(), panel: "fence".into() }];
+        let extension = |panel: &str, summary: &str| t::Extension {
+            point: "hal.b/drawer".into(),
+            panel: panel.into(),
+            title: String::new(),
+            icon: String::new(),
+            summary: summary.into(),
+            order: 0,
+        };
+        // An extension's own panel stays listed unless it says otherwise; a
+        // summary-less one adds nothing.
+        a.extensions = vec![extension("section", "summary"), extension("pane", "")];
+        assert_eq!(
+            embedded_panels_of([&a].into_iter()),
+            ["hal.a/card", "hal.a/fence", "hal.a/summary"]
+        );
+    }
+
+    #[test]
     fn computer_panels_carry_app_scope_including_app_viewers_and_coerce_project_plugins() {
         let panel = |name: &str, scope: t::PanelScope| t::SurfaceInfo {
             name: name.into(),
@@ -4112,6 +4186,7 @@ pub(crate) mod tests {
             icon: None,
             desktop: true,
             computers: true,
+            listed: true,
         };
         let mut usage = entry("usage", Origin::Builtin, "hal.usage");
         let um = usage.manifest.as_mut().expect("a manifest");
@@ -4194,6 +4269,7 @@ pub(crate) mod tests {
             icon: None,
             desktop,
             computers: true,
+            listed: true,
         };
         let mut usage = entry("usage", Origin::Builtin, "hal.usage");
         let m = usage.manifest.as_mut().expect("a manifest");
@@ -4612,6 +4688,7 @@ pub(crate) mod tests {
             icon: None,
             desktop: true,
             computers: true,
+            listed: true,
         };
         let mut builtin = entry("github-pr", Origin::Builtin, "hal.github-pr");
         builtin.manifest.as_mut().unwrap().panels = vec![panel("pr", "PR")];

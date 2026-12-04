@@ -453,6 +453,8 @@ impl Plugin for Prs {
             .not_on_computers(PANE)
             .not_on_computers(drawer::SECTION)
             .not_on_computers(drawer::SUMMARY)
+            // Drawn in the conversation's drawer, for its thread.
+            .embedded(drawer::SECTION)
             .settings(SETTINGS, "Pull requests", "git-branch")
             .setting(
                 "review-notifications",

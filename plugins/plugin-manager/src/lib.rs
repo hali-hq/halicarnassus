@@ -579,11 +579,6 @@ impl Manager {
         let panels = host::catalog()
             .into_iter()
             .filter(|i| i.entry.reference.starts_with("panel:"))
-            // Parts of a conversation pane, not worth a pane of their own.
-            .filter(|i| {
-                !i.entry.reference.starts_with("panel:hal.conversation/")
-                    && i.entry.reference != "panel:hal.composer/composer"
-            })
             .map(|item| {
                 let id = item.entry.reference.trim_start_matches("panel:").to_owned();
                 let on = shown(&item.entry.reference);

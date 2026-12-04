@@ -126,7 +126,9 @@ impl Plugin for Agents {
             .panel(SECTION, "Agents")
             .on_phone_in(SECTION, PanelScope::Thread)
             .panel_icon(SECTION, "bot")
-            .panel(SUMMARY, "Subagents: summary");
+            .panel(SUMMARY, "Subagents: summary")
+            // Drawn in the conversation's drawer, for its thread.
+            .embedded(SECTION);
         for (name, title, defaults) in KEYS {
             m = m.key(name, title, defaults);
         }

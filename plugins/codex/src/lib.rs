@@ -1735,6 +1735,7 @@ impl Plugin for Codex {
             .panel("thread-cost", "Codex thread cost")
             // Embedded in the conversation's drawer and Usage, not a pane.
             .not_on_computers("thread-cost")
+            .embedded("thread-cost")
             .settings(SETTINGS, "Codex", models::provider_icon(ID))
             .setting(
                 "enabled",

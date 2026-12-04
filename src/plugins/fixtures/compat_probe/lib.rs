@@ -2,7 +2,8 @@
 //! compiled: the host must still load it and call it. Rebuilt 2026-12-02
 //! against the WIT with `surface-info.computers` (T-tekg): changing that
 //! record was decided, and plugins built before it need rebuilding. Rebuilt
-//! again that day when `style` gained `line-clamp` (T-xob0), likewise.
+//! again that day when `style` gained `line-clamp` (T-xob0), likewise, and
+//! on 2026-12-04 when `surface-info` gained `listed` (`.embedded` panels).
 use hal_sdk::*;
 
 #[derive(Default)]

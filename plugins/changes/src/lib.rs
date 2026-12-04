@@ -205,6 +205,9 @@ impl Plugin for Changes {
             )
             .panel(SECTION, "Changed files")
             .panel(SUMMARY, "Changed files: summary")
+            // Drawn in the conversation's drawer, for its thread; the pane
+            // is `PANE`.
+            .embedded(SECTION)
             .panel(DIFF, "Diff")
             .viewer(ID, DIFF)
             .panel(PANE, PANE_TITLE)

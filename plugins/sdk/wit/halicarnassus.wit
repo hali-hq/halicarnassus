@@ -1079,6 +1079,15 @@ interface types {
         /// SDK's `.not_on_computers(panel)` sets it false, for a panel that
         /// can't work that way. Read only for panels the Mac's window offers.
         computers: bool,
+        /// Whether ⌘K and the pane pickers (this Mac's and a paired
+        /// computer's) offer the panel as a pane of its own. True unless
+        /// the SDK's `.embedded(panel)` sets it false, for a panel that's
+        /// only drawn where another panel mounts it (a card in Settings, a
+        /// cost line in a drawer). It still mounts in a slot, opens with
+        /// `open(panel:…)` and is listed by `surfaces()` and `hal panels`.
+        /// The phone's panel list doesn't read it: `phone-scope` decides
+        /// there.
+        listed: bool,
     }
 
     /// Where the mobile app shows a panel (`surface-info.phone-scope`), and

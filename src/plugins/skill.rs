@@ -545,6 +545,11 @@ Read these before writing code:
   land on that computer; modals, window moves and screenshots are dropped, and capability
   prompts are declined. `.not_on_computers("<panel>")` keeps a panel that can't work that way
   off them (`surface-info.computers` false): a part of this Mac's window, say.
+- Panels only drawn inside others: `.embedded("<panel>")` (`surface-info.listed` false) keeps
+  a panel that needs its host's props (a card in Settings, a section of the thread drawer) out
+  of ⌘K and the pane pickers, here and on a paired computer, where it would be empty. It still
+  mounts in a slot and opens by reference. Extensions' summaries and code blocks' panels are
+  left out without it.
 - Terminals: with `"process"` in the manifest's `capabilities`, spawn a process with
   `host::process_spawn(id, &SpawnOptions {{ pty: Some((24, 80)), .. }})` (an empty `command` is
   the user's login shell) and show it with `terminal(id)`. The host does the emulation, keys,

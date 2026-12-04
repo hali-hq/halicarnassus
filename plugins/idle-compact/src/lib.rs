@@ -367,6 +367,7 @@ impl Plugin for IdleCompact {
             .panel(SETTINGS, "Compact when idle")
             // A part of Settings, not a pane.
             .not_on_computers(SETTINGS)
+            .embedded(SETTINGS)
             .build()
     }
 

@@ -208,6 +208,7 @@ impl Plugin for Sidebar {
             // Parts of this Mac's window: another computer has its own.
             .not_on_computers("threads")
             .not_on_computers("header")
+            .embedded("header")
             .command(scope::FOLLOW, "Sidebar: Follow workspace project", None)
             .command("new-thread", "New thread", None)
             .command("open-folder", "Open folder…", Some("cmd-o"))

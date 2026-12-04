@@ -228,9 +228,12 @@ impl Plugin for UsagePlugin {
             .panel_icon(ALLOWANCE_PANEL, "sliders")
             .viewer(KIND, PANE)
             .panel(SUMMARY, "Token usage: summary")
+            // A line in the conversation's Session section, for its thread.
+            .embedded(SUMMARY)
             .panel(CARD, "Token usage: allowance card")
-            // Embedded in other panels, not a pane.
+            // Embedded in Settings › Providers, not a pane.
             .not_on_computers(CARD)
+            .embedded(CARD)
             .command("open-pane", PANE_TITLE, Some("alt-cmd-u"))
             .command_keywords(
                 "open-pane",

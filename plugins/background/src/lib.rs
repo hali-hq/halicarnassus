@@ -71,7 +71,9 @@ impl Plugin for Background {
             .panel(SECTION, "Background")
             .on_phone_in(SECTION, PanelScope::Thread)
             .panel_icon(SECTION, "terminal")
-            .panel(SUMMARY, "Background tasks: summary");
+            .panel(SUMMARY, "Background tasks: summary")
+            // Drawn in the conversation's drawer, for its thread.
+            .embedded(SECTION);
         keys::declare(&KEYS, m).build()
     }
 

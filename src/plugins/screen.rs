@@ -878,9 +878,12 @@ pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
         .collect();
     let registry = cx.global::<PluginRegistry>();
     let config = cx.global::<super::config::UiConfig>();
-    // Viewers need a reference, and Settings sections live in Settings.
+    // Viewers need a reference, Settings sections live in Settings, and
+    // embedded panels (a Settings card, a Session summary) are drawn only
+    // where another panel mounts them.
     let mut hidden = registry.viewer_panels(config);
     hidden.extend(registry.settings_panels(config));
+    hidden.extend(registry.embedded_panels(config));
     // A modifier hint shows itself, while modifiers are held; the toasts
     // show themselves in the corner.
     let hint = cx.try_global::<super::hint::ModifierHint>();
