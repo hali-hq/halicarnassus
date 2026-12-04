@@ -104,3 +104,20 @@ One commit on `main`:
 
 Test a resumed old conversation, switching projects on the phone, and each provider's way of
 reaching issues.
+
+## Revision: operation ids and waiting (2026-12-04)
+
+A second design challenge, on letting `hal call` wait, changed stage 1's write contract:
+
+- **Every issue write takes a caller-known operation id** (`--op <id>`), bound to the pinned
+  repository, the calling thread and the exact request. The same id with the same input
+  returns the existing operation and never writes again; with different input it fails.
+- **Operation state is saved** in the plugin's store, so it survives hot-swaps and restarts.
+- **An uncertain write is "outcome unknown"** and is never retried automatically. Creates carry
+  a hidden `<!-- hal-op: <id> -->` marker in the body, so `issue-result <id>` can settle one by
+  searching GitHub; other writes reconcile by reading the issue's state.
+- **A started write answers `hal-pending/1 issue-result <op-id>`** on its first line, and so
+  does `issue-result` while the operation runs. `hal call` waits on that line by polling the
+  result method for up to about 45 s (T-c2ti; no WIT change), so agents usually get the
+  confirmed result in one call. On the deadline it says how to check later.
+- The import no longer waits for T-c2ti: the script reads results itself.

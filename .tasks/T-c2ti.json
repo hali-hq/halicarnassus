@@ -8,7 +8,7 @@
     }
   ],
   "created": 1795311062,
-  "description": "`call` must answer within the 1.5 s budget. Let a plugin answer later (`call-reply(token, result)`, with `hal` waiting), so a worker can ask the orchestrator \"what's next?\" and block. Optional: report-and-stop works without it.",
+  "description": "Decided 2026-12-04 after a design challenge: no WIT change. A WIT-level deferred reply (`defer-reply`/`reply-call` tokens) was rejected: a token gives the caller nothing to look up if the connection drops after a remote write commits (e.g. across `hal restart`), reply authority would need binding to the serving instance and request, and a single terminal result across defer/return/reply/trap is hard to guarantee.\n\nInstead, an opt-in, versioned convention in the `hal call` CLI handler (`src/plugins/cli.rs` ~453):\n\n- A plugin whose method has started work answers with a first line exactly `hal-pending/1 <result-method> <op-id>` (anything else stays literal output, as today).\n- The handler then calls `<plugin> <result-method> <op-id>` with the same caller (thread, cwd) and no new policy check (the original command was already approved), with backoff (250 ms doubling to 2 s), until the reply's first line is no longer `hal-pending/1 …`, and prints that reply.\n- Absolute deadline about 45 s, below Codex's 60 s tool timeout. On deadline it prints that the operation is still running and the exact command to check it (`hal call <plugin> <result-method> <op-id>`). Each poll is its own short `cx.update`; never hold the main thread while waiting.\n- Bounded: cap concurrent waiters (globally and per plugin); a waiter whose client went away just runs out its deadline.\n- No `--timeout` flag (it would confuse argv-based permission rules); the deadline is fixed.\n- `just_held` (window-opening notice) stays checked right after the first, synchronous call only.\n- Document the convention in the `halicarnassus:ui-plugins` skill and the SDK docs (a helper that formats the line).\n\nFirst user: the GitHub PR plugin's issue methods (T-e3b3), which also take caller-known op ids so an interrupted write is recoverable. Tests: a pending reply resolved after N polls, the deadline message, literal output untouched, a plugin reloaded mid-wait, and the poll never running inside the original call's update.",
   "id": "T-c2ti",
   "labels": [
     "host",
@@ -17,6 +17,6 @@
   "priority": 4,
   "size": "m",
   "status": "todo",
-  "title": "Deferred replies to hal call",
-  "updated": 1796422906
+  "title": "hal call waits for pending operations (no WIT change)",
+  "updated": 1796423194
 }
