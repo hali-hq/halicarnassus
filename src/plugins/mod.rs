@@ -29,6 +29,7 @@ mod by_node;
 pub mod channels;
 pub mod cli;
 mod cli_log;
+mod cli_pending;
 mod cli_quota;
 mod cli_server;
 mod cli_thread;

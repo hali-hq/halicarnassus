@@ -5,6 +5,12 @@
       "by": "Paulius Imbrasas",
       "text": "Moved to backlog: nothing needs it yet. Its only use was the orchestrator plugin (T-kh0q, not started), whose design is report-and-stop (workers `hal call orch report`, the orchestrator messages them back), and orchestration today runs through `hal thread new` and messages, not plugin calls. Revisit once the orchestrator exists if workers should block for their next task instead of stopping.",
       "thread": "Is Task T-c2ti Still Relevant"
+    },
+    {
+      "at": 1796424629,
+      "by": "Paulius Imbrasas",
+      "text": "hal call now waits on answers whose first line is exactly `hal-pending/1 <result-method> <op-id>`: polls `<plugin> <result-method> <op-id>` as the same caller (250 ms doubling to 2 s, each poll its own update) for up to 45 s from the first call, then exits non-zero with `Still running after 45 s.` and `Check it with: hal call <plugin-id> <result-method> <op-id>`. Capped at 32 waiters in all, 8 per plugin; a plugin removed or turned off ends the wait, one reloading is asked again. CLI, hal MCP tool and Local provider all wait. Code: src/plugins/cli_pending.rs, src/plugins/cli.rs; SDK helper hal_sdk::pending (plugins/sdk/src/pending.rs); ui-plugins skill docs. Branch hal-call-pending.",
+      "thread": "T-c2ti: hal call waits for pending operations"
     }
   ],
   "created": 1795311062,
@@ -16,7 +22,7 @@
   ],
   "priority": 4,
   "size": "m",
-  "status": "todo",
+  "status": "done",
   "title": "hal call waits for pending operations (no WIT change)",
-  "updated": 1796423194
+  "updated": 1796424629
 }

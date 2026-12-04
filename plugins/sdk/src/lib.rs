@@ -135,6 +135,7 @@ pub mod keys;
 pub mod mention;
 pub mod models;
 pub mod panes;
+pub mod pending;
 pub mod process;
 mod reference;
 mod sender;
@@ -199,7 +200,8 @@ pub trait Plugin: Default + 'static {
 
     /// `hal call <your-id> <method> [args…]`, usually run by Claude after
     /// reading your [`ManifestBuilder::skill`]. Return the text to print:
-    /// `Ok` for success, `Err` and `hal` exits non-zero.
+    /// `Ok` for success, `Err` and `hal` exits non-zero. Work that outlives
+    /// the call can answer [`pending::line`], and `hal call` waits for it.
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
         let _ = (args, caller);
         Err(format!("This plugin has no method \"{method}\"."))

@@ -458,6 +458,7 @@ async fn run(
                 thread,
                 cwd: cwd.display().to_string(),
             };
+            let started = cx.background_executor().now();
             let reply = cx.update(|cx| {
                 let id = super::registry::resolve_id(plugin, cx).unwrap_or_default();
                 let reply = match super::registry::call_method(plugin, method, &args[3..], &caller, cx) {
@@ -468,8 +469,21 @@ async fn run(
             });
             // Its effects ran once that update ended: a window it opened for
             // a thread the user isn't looking at waits on a notification.
-            let (id, mut reply) = reply;
-            if cx.update(|cx| super::held::just_held(&id, cx)) {
+            // Only the first call's: polls below are asked for by `hal`.
+            let (id, reply) = reply;
+            let held = cx.update(|cx| super::held::just_held(&id, cx));
+            // A pending operation (`hal-pending/1 …`): asked about again,
+            // each time in an update of its own, until it's done.
+            let waited = if reply.ok {
+                super::cli_pending::wait(&id, &reply.output, started, cx, |pending, cx| {
+                    super::cli_pending::poll(&id, pending, &caller, cx)
+                })
+                .await
+            } else {
+                None
+            };
+            let mut reply = waited.unwrap_or(reply);
+            if held {
                 reply.output.push_str(
                     "\n(It opens a window, but the user isn't looking at this thread: a \
                      notification offers it instead, and it opens when they click it.)",

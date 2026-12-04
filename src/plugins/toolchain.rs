@@ -58,7 +58,8 @@ impl Toolchain {
     }
 }
 
-fn shell_quote(s: &str) -> String {
+/// `s` as one shell word: as it is when that's safe, else single-quoted.
+pub(super) fn shell_quote(s: &str) -> String {
     if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=:".contains(c)) {
         s.to_owned()
     } else {

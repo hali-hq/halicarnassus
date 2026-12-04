@@ -780,6 +780,14 @@ or `Err` text is returned to the agent. Declare a skill in the manifest with
 `.skill(name, description, body)` to teach the methods: Claude Code loads it as `halicarnassus:<name>`, and only the description sits in context until it's used.
 Keep the description to when it applies.
 
+A method whose work outlives the call (a network write, say) can start it and answer `Ok` with a
+first line of exactly `hal-pending/1 <result-method> <op-id>` (`hal_sdk::pending::line`). `hal
+call` then calls `<plugin-id> <result-method> <op-id>` for the same caller, backing off from
+250 ms to 2 s, until its first line is anything else, and prints that answer. After 45 s from
+the first call it exits non-zero with the last pending answer and the command to check later,
+so keep the operation's state where the result method finds it (across a reload too). Any other
+answer is printed as it is; `call_plugin` callers and remote machines get the line unchanged.
+
 Plugins reach each other the same way: `host::call_plugin(plugin, method, args)` runs another
 plugin's `call` once yours returns (no `thread` in `caller`; `cwd` is the active thread's
 folder), and its answer isn't returned. The composer takes `insert <text>` and
