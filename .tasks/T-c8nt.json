@@ -1,0 +1,15 @@
+{
+  "comments": [],
+  "created": 1796423279,
+  "description": "The remote channel (crates/remote-proto/src/secure.rs) is `Noise_NNpsk0_25519_ChaChaPoly_SHA256`. X25519 isn't post-quantum, but every connection mixes in a 128+ bit pre-shared secret (the pairing code while pairing, the device token after), so recorded traffic stays confidential against a future quantum attacker as long as that secret stays secret. What's missing is post-quantum forward secrecy: if a device token leaks later (a stolen phone) and X25519 is broken, that device's recorded past sessions could be decrypted; a captured pairing code (QR/link) exposes the session it paired. Tailscale/WireGuard underneath is classical too.\n\nAdd a hybrid key exchange: X25519 plus ML-KEM-768 (as TLS's X25519MLKEM768 and OpenSSH's mlkem768x25519 do), both mixed into the keys, so it holds if either holds.\n\n- Negotiated: a new handshake version in the opening frame; older peers (phones, older desktops and servers) keep today's handshake; no downgrade by a man in the middle (bind the choice into the prologue/transcript).\n- `snow` doesn't do hybrid KEMs out of the box: options are a PQNoise-style pattern, mixing an ML-KEM shared secret into the handshake hash/PSK after an extra round, or another library. Design note first (and offer the user a design challenge: it changes the wire protocol and security).\n- Keep the commit-then-reveal six-digit comparison and the pre-shared secret.\n- Frame size limits: ML-KEM-768 public key 1184 B, ciphertext 1088 B; check the opening-frame cap (secure.rs OPENING max) and the phone apps (mobile/core, Android, iOS).\n- Then the README can say post-quantum; until then it mustn't.",
+  "id": "T-c8nt",
+  "labels": [
+    "remote",
+    "security"
+  ],
+  "priority": 0,
+  "size": "l",
+  "status": "todo",
+  "title": "Remote: hybrid post-quantum handshake (X25519 + ML-KEM-768)",
+  "updated": 1796423282
+}
