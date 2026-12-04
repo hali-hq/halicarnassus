@@ -22,6 +22,8 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .arg("-C")
         .arg(dir)
         .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+        // No background maintenance: it would come and go in `.git/objects` mid-test.
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -96,17 +98,20 @@ fn status_with(
     job.run().status
 }
 
-/// Loose objects in the repository.
+/// Loose objects only (`objects/xx/<rest of the hash>`), so lock and temporary files git
+/// leaves there for a moment don't count.
 fn loose_objects(main: &Path) -> usize {
-    walk(&main.join(".git/objects"))
-}
-
-fn walk(dir: &Path) -> usize {
-    std::fs::read_dir(dir)
-        .map(|entries| {
-            entries.flatten().map(|e| if e.path().is_dir() { walk(&e.path()) } else { 1 }).sum()
+    let fanout = |name: &str| name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit());
+    let Ok(entries) = std::fs::read_dir(main.join(".git/objects")) else { return 0 };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(fanout))
+        .filter_map(|e| std::fs::read_dir(e.path()).ok())
+        .flat_map(|files| files.flatten())
+        .filter(|f| {
+            f.file_name().to_str().is_some_and(|n| n.bytes().all(|b| b.is_ascii_hexdigit()))
         })
-        .unwrap_or(0)
+        .count()
 }
 
 #[test]
