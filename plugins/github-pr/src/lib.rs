@@ -43,6 +43,7 @@ use hal_sdk::{
 
 mod drawer;
 mod gh;
+mod issues;
 mod list;
 mod phone;
 mod threads;
@@ -58,6 +59,8 @@ const PANE: &str = "pr";
 /// list it; a pane asked to show it shows the workspace's branch's pull
 /// request, or asks which to show.
 const LAUNCHER: &str = "new";
+/// The command that opens the Issues pane.
+const ISSUES_COMMAND: &str = "issues";
 /// The list of pull requests (`hal.github-pr:list`), with a pane title of
 /// its own. `/` in a pull request shows it; Esc there goes back.
 const LIST: &str = "list";
@@ -422,6 +425,8 @@ struct Prs {
     /// The pending timer that reconciles what's shown after a thread
     /// panel's pull request changed while it drew.
     phone_syncing: Option<String>,
+    /// GitHub issues: the `issue-*` methods and the Issues views ([`issues`]).
+    issues: issues::Issues,
 }
 
 /// The pull requests `references` show (by name or by link).
@@ -447,12 +452,18 @@ impl Plugin for Prs {
             .phone_only(phone::PROJECT_PANEL)
             .panel_icon(phone::THREAD_PANEL, "git-branch")
             .panel_icon(phone::PROJECT_PANEL, "git-branch")
+            .panel(issues::PANEL, "GitHub issues")
+            .panel_icon(issues::PANEL, "circle-dashed")
+            .panel(issues::PHONE_PANEL, "Issues")
+            .phone_only(issues::PHONE_PANEL)
+            .panel_icon(issues::PHONE_PANEL, "circle-dashed")
             // Not in a paired computer's views yet: they reach this plugin
             // as phone views (`phone_views`), so it would draw its phone
             // layout there. A computer shows its own pull requests panels.
             .not_on_computers(PANE)
             .not_on_computers(drawer::SECTION)
             .not_on_computers(drawer::SUMMARY)
+            .not_on_computers(issues::PANEL)
             // Drawn in the conversation's drawer, for its thread.
             .embedded(drawer::SECTION)
             .settings(SETTINGS, "Pull requests", "git-branch")
@@ -466,8 +477,13 @@ impl Plugin for Prs {
             .link_on_phone(LINKS, phone::PROJECT_PANEL)
             .command("open", TITLE, Some("alt-cmd-p"))
             .command_keywords("open", &KEYWORDS)
+            .command(ISSUES_COMMAND, "GitHub issues", None)
+            .command_keywords(ISSUES_COMMAND, &["github", "issues", "issue", "tracker", "tasks", "bugs", "ready"])
             .capability("process")
             .capability("threads")
+            // Issue writes read the caller's git config and private-terms list.
+            .capability("read-files")
+            .skill(issues::SKILL_NAME, issues::SKILL_DESCRIPTION, issues::SKILL)
             .skill(
                 "github-pr",
                 "Use to show the user a GitHub pull request (its summary, timeline, checks and changed files) in the app.",
@@ -483,6 +499,7 @@ impl Plugin for Prs {
         self.load_scope();
         self.load_dismissed_links();
         self.load_notify_settings();
+        self.issues.init();
         if let Some(raw) = previous.as_deref() {
             self.restore_panes_json(raw);
         }
@@ -515,6 +532,9 @@ impl Plugin for Prs {
         }
         if view.surface == drawer::SECTION || view.surface == drawer::SUMMARY {
             return self.render_drawer_view(view);
+        }
+        if issues::pane::is_issues(view) {
+            return self.render_issues(view);
         }
         if phone::is_phone(view) {
             return self.render_phone(view);
@@ -632,6 +652,9 @@ impl Plugin for Prs {
     }
 
     fn render_item(&mut self, view: &ViewInfo, list: &str, key: &str) -> El {
+        if let Some(row) = self.render_issue_row(list, key) {
+            return row;
+        }
         if let Some(rest) = list.strip_prefix(phone::DIFF_LIST) {
             // `<look>:<pane key>:<rev>`; rows are `<rev>#<ix>`.
             let look = phone::DiffLook::parse(rest.split(':').next().unwrap_or_default());
@@ -717,6 +740,7 @@ impl Plugin for Prs {
             }
         }
         match event {
+            UiEvent::Timer(token) if self.issues.timer(&token) => {}
             UiEvent::Timer(token) => {
                 if self.ticking.as_ref().is_some_and(|(t, _)| *t == token) {
                     self.ticking = None;
@@ -750,6 +774,9 @@ impl Plugin for Prs {
                 } else if let Some(rest) = token.strip_prefix(list::SEARCH_TIMER) {
                     self.search_settled(rest);
                 }
+            }
+            UiEvent::Command(command) if command == ISSUES_COMMAND => {
+                host::open(&issues::pane::reference(), Placement::Auto);
             }
             UiEvent::Command(command) if command == "open" => {
                 // A launcher already on screen looks again.
@@ -792,7 +819,10 @@ impl Plugin for Prs {
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
-            HostEvent::ProcessOutput((id, _)) => self.heard(&id),
+            HostEvent::ProcessOutput((id, _)) if !issues::Issues::owns(&id) => self.heard(&id),
+            HostEvent::ProcessExited((id, code)) if issues::Issues::owns(&id) => {
+                self.issues.exited(&id, code);
+            }
             HostEvent::ProcessExited((id, code)) if id.starts_with(LISTEN_PREFIX) => {
                 self.stopped_listening(&id, code);
             }
@@ -828,7 +858,13 @@ impl Plugin for Prs {
                 self.keys = None;
                 host::request_render();
             }
-            HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => self.forget_closed(),
+            HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => {
+                self.forget_closed();
+                let (views, phone) = (host::views(), host::phone_views());
+                self.issues.views.retain(|id, _| {
+                    views.iter().any(|v| v.id == *id) || phone.iter().any(|v| v.id == *id)
+                });
+            }
             HostEvent::ThreadItemsChanged((thread, _)) | HostEvent::TurnFinished(thread) => {
                 self.mark_thread_dirty(&thread);
             }
@@ -887,7 +923,12 @@ impl Plugin for Prs {
                     ),
                 })
             }
-            _ => Err(format!("Pull requests have no method \"{method}\"; there's open [which].")),
+            "help" => Ok(format!("{SKILL}\n\n{}", issues::SKILL)),
+            m if m.starts_with("issue-") => self.issues.call(m, args, caller),
+            _ => Err(format!(
+                "Pull requests have no method \"{method}\": there's open [which], help, and the \
+                 issue-* methods (`hal call github-pr help`)."
+            )),
         }
     }
 }
@@ -2192,8 +2233,12 @@ impl Prs {
     fn sync_list_keys(&mut self) {
         let Some(keys) = &self.keys else { return };
         let focused_view = host::focused_view();
-        let focused_list = focused_view.filter(|v| self.list_views.contains(v));
+        let focused_list = focused_view
+            .filter(|v| self.list_views.contains(v) || self.issues.views.contains_key(v));
         let back = focused_list.is_some_and(|v| {
+            if self.issues.views.contains_key(&v) {
+                return self.issues_back(v);
+            }
             let list = Ref::parse(&reference_of(v)).is_some_and(|r| r.id_of(ID) == Some(LIST));
             self.ask(v).is_some_and(|a| a.review_target.is_some() || (list && a.back.is_some()))
         }) || focused_view.is_some_and(|v| {
@@ -2224,6 +2269,13 @@ impl Prs {
             return;
         };
         if let Some((view, _)) = self.view
+            && self.issues.views.contains_key(&view)
+        {
+            let name = *name;
+            self.issues_key(view, name);
+            return;
+        }
+        if let Some((view, _)) = self.view
             && self.list_views.contains(&view)
         {
             self.list_key(view, name);
@@ -2247,6 +2299,11 @@ impl Prs {
 
     fn action(&mut self, action: &str) {
         let (verb, arg) = action.split_once(':').unwrap_or((action, ""));
+        if let Some((view, _)) = self.view
+            && self.issues_action(view, verb, arg)
+        {
+            return;
+        }
         if verb == "open-url" {
             host::open_url(arg);
             return;

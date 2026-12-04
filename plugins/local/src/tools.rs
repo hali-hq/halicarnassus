@@ -169,14 +169,32 @@ pub enum Job {
     },
 }
 
+/// Plugin methods (`hal call <plugin> <method>`) that only read, by plugin
+/// (its short and full id): the GitHub PR plugin's issue reads. Its issue
+/// writes, and `open` (a pane), ask.
+const READ_METHODS: &[(&[&str], &[&str])] = &[(
+    &["github-pr", "hal.github-pr"],
+    &["help", "issue-list", "issue-ready", "issue-show", "issue-result"],
+)];
+
+/// Whether `hal <args…>` only reads.
+fn hal_reads(args: &[String]) -> bool {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["help" | "status" | "whoami" | "panels" | "commands" | "views" | "processes", ..] => true,
+        ["call", _plugin] | ["call", _plugin, "help", ..] => true,
+        ["call", plugin, method, ..] => READ_METHODS
+            .iter()
+            .any(|(ids, methods)| ids.contains(plugin) && methods.contains(method)),
+        _ => false,
+    }
+}
+
 impl Job {
     /// Changes something: the user allows it first.
     pub fn acts(&self) -> bool {
         match self {
-            Job::Hal { args } => !matches!(
-                args.first().map(String::as_str),
-                Some("help" | "status" | "whoami" | "panels" | "commands" | "views" | "processes")
-            ),
+            Job::Hal { args } => !hal_reads(args),
             Job::CreateTask { .. } | Job::Send { .. } => true,
             _ => false,
         }
@@ -328,6 +346,32 @@ pub fn definitions() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_reads_run_at_once_and_writes_ask() {
+        let hal = |words: &str| Job::Hal { args: words.split(' ').map(str::to_owned).collect() };
+        for read in [
+            "call github-pr issue-list --ready",
+            "call hal.github-pr issue-ready",
+            "call github-pr issue-show 12",
+            "call github-pr issue-result fix-k3f9",
+            "call github-pr help",
+            "call github-pr",
+            "whoami",
+        ] {
+            assert!(!hal(read).acts(), "{read}");
+        }
+        for act in [
+            "call github-pr issue-create Thing --op a-1",
+            "call github-pr issue-claim 3 --op a-2",
+            "call github-pr issue-close 3 done --op a-3",
+            "call github-pr open 12",
+            "call someone issue-list",
+            "thread send x hi",
+        ] {
+            assert!(hal(act).acts(), "{act}");
+        }
+    }
 
     #[test]
     fn calls_read_their_arguments() {

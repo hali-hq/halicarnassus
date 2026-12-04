@@ -133,7 +133,7 @@ pub(crate) fn input_kind(pane_key: &str, id: &str) -> Option<bool> {
 
 // ---- Shared pieces ------------------------------------------------------------------
 
-fn message(title: &str, detail: Option<&str>) -> El {
+pub(crate) fn message(title: &str, detail: Option<&str>) -> El {
     div()
         .p(20.)
         .flex_col()
@@ -149,7 +149,7 @@ fn message(title: &str, detail: Option<&str>) -> El {
         })
 }
 
-fn loading(what: &str) -> El {
+pub(crate) fn loading(what: &str) -> El {
     div()
         .p(20.)
         .flex_row()
@@ -159,7 +159,7 @@ fn loading(what: &str) -> El {
         .child(text(what.to_owned()).text_size(15.).text_color("text-muted"))
 }
 
-fn banner(glyph: &str, color: &str, bg: &str, msg: String, dismiss: Option<&str>) -> El {
+pub(crate) fn banner(glyph: &str, color: &str, bg: &str, msg: String, dismiss: Option<&str>) -> El {
     div()
         .flex_row()
         .items_start()
@@ -178,7 +178,7 @@ fn banner(glyph: &str, color: &str, bg: &str, msg: String, dismiss: Option<&str>
 }
 
 /// A 44 px square with an icon.
-fn icon_tap(glyph: &str, color: &str, action: &str) -> El {
+pub(crate) fn icon_tap(glyph: &str, color: &str, action: &str) -> El {
     div()
         .flex_none()
         .flex_row()
@@ -208,7 +208,7 @@ fn glyph_tap(glyph: &str, on: bool, action: &str) -> El {
 }
 
 /// The row at the top that goes back.
-fn back_row(label: &str, action: &str, right: Option<El>) -> El {
+pub(crate) fn back_row(label: &str, action: &str, right: Option<El>) -> El {
     div()
         .flex_none()
         .flex_row()
@@ -235,7 +235,7 @@ fn back_row(label: &str, action: &str, right: Option<El>) -> El {
 }
 
 /// Segmented control: (label, action, selected).
-fn segments(items: &[(String, String, bool)]) -> El {
+pub(crate) fn segments(items: &[(String, String, bool)]) -> El {
     // An 8 px track with 2 px padding holds 6 px segments.
     div().flex_none().flex_row().gap(2.).p(2.).rounded(RADIUS).bg("surface").children(
         items.iter().map(|(label, action, on)| {
@@ -321,7 +321,7 @@ fn plural(n: usize, what: &str) -> String {
     if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") }
 }
 
-fn chip(label: String) -> El {
+pub(crate) fn chip(label: String) -> El {
     text(label)
         .text_size(13.)
         .text_color("text-muted")

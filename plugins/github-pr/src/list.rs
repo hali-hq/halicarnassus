@@ -1052,7 +1052,7 @@ fn draw_header(
         .items_center()
         .gap(8.)
         .when_some(back, El::child)
-        .child(text("Pull requests").text_base().semibold().flex_none())
+        .child(crate::issues::view::switch(false))
         .child(div().flex_1().min_w(0.))
         .child(scope_button)
         .child(if refreshing {

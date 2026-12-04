@@ -24,9 +24,16 @@ const READ_COMMANDS: &[&str] = &["whoami", "status", "panels", "commands", "proc
 /// Plugin methods (`hal call <plugin> <method>`) known to only read, by
 /// plugin (its short and full id). Any plugin's `help` reads too; other
 /// methods ask, whatever their names say (`preview show` opens a window).
-/// Not the tasks plugin's `status`: it sets an issue's.
-const READ_METHODS: &[(&[&str], &[&str])] =
-    &[(&["tasks", "halicarnassus.tasks"], &["help", "list", "ls", "show"])];
+/// Not the tasks plugin's `status`: it sets an issue's. The GitHub PR
+/// plugin's issue reads (`issue-result` only reads an operation, or GitHub
+/// to settle one), not its writes or `open` (which opens a pane).
+const READ_METHODS: &[(&[&str], &[&str])] = &[
+    (&["tasks", "halicarnassus.tasks"], &["help", "list", "ls", "show"]),
+    (
+        &["github-pr", "hal.github-pr"],
+        &["help", "issue-list", "issue-ready", "issue-show", "issue-result"],
+    ),
+];
 
 /// Whether tool `name` with `input` (its JSON) only reads. `cli` is the
 /// `hal` CLI's full path: in the shell, only it (or a bare `hal`) counts.
@@ -182,6 +189,11 @@ mod tests {
             "call tasks",
             "call halicarnassus.tasks ls",
             "call preview help",
+            "call github-pr issue-list --ready",
+            "call github-pr issue-ready",
+            "call hal.github-pr issue-show 12",
+            "call github-pr issue-result fix-k3f9",
+            "call github-pr help",
         ] {
             assert!(reads(HAL_TOOL, &hal(read), CLI), "{read}");
         }
@@ -190,6 +202,14 @@ mod tests {
             "thread new do it",
             "call tasks create Thing",
             "call tasks status T-1 done",
+            "call github-pr issue-create Thing --op a-1",
+            "call github-pr issue-edit 3 --title X --op a-2",
+            "call github-pr issue-comment 3 hi --op a-3",
+            "call github-pr issue-claim 3 --op a-4",
+            "call github-pr issue-unclaim 3 --op a-5",
+            "call github-pr issue-close 3 done --op a-6",
+            "call hal.github-pr issue-reopen 3 --op a-7",
+            "call github-pr open 12",
             "notifications dismiss 3",
             "log --disk 10",
             "click new-thread",
