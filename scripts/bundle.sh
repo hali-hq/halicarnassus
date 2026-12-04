@@ -7,8 +7,26 @@
 #   version, which updates itself from GitHub releases (build.rs,
 #   src/updater.rs, .github/workflows/release.yml).
 # Prints the bundle's path last.
+#
+# Usage: scripts/bundle.sh [--build-only | --sign-only]
+#   (none)        build, bundle and sign, as before.
+#   --build-only  build and bundle, but don't sign (and don't look at the
+#                 keychain): CI compiles with no signing key present.
+#   --sign-only   sign the bundle a --build-only run left, building nothing.
+#                 Run it with the same HAL_RELEASE_VERSION.
 set -eu
 cd "$(dirname "$0")/.."
+mode=all
+if [ $# -gt 1 ]; then
+  echo "usage: $0 [--build-only | --sign-only]" >&2
+  exit 2
+fi
+case "${1:-}" in
+  "") ;;
+  --build-only) mode=build ;;
+  --sign-only) mode=sign ;;
+  *) echo "usage: $0 [--build-only | --sign-only]" >&2; exit 2 ;;
+esac
 if [ -n "${HAL_RELEASE_VERSION:-}" ]; then
   name=Halicarnassus id=dev.halicarnassus.app icon=AppIcon png=icon.png
   version=$HAL_RELEASE_VERSION
@@ -16,10 +34,12 @@ else
   name=Halicarnassium id=dev.halicarnassus.source icon=AppIcon-pale-blue png=icon-pale-blue.png
   version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 fi
+app=target/release/$name.app
+# Build and bundle (everything up to the Info.plist below), unless --sign-only.
+if [ "$mode" != sign ]; then
 cargo build --release
 # The UI: every built-in plugin as a WebAssembly component.
 cargo build --release --target wasm32-wasip2 --manifest-path plugins/Cargo.toml
-app=target/release/$name.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/halicarnassus "$app/Contents/MacOS/halicarnassus"
@@ -70,6 +90,15 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+if [ "$mode" = build ]; then
+  echo "not signed (--build-only)"
+  echo "built $app"
+  exit 0
+fi
+elif [ ! -d "$app" ]; then
+  echo "bundle: no $app to sign; run with --build-only first" >&2
+  exit 1
+fi
 # Sign the whole bundle inside-out (no `--deep`), so Info.plist is bound to it
 # and macOS can tell one build from the next. With a stable certificate
 # ("Halicarnassus Dev", see CONTRIBUTOR.md) it keeps the Local Network, Camera

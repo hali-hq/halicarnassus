@@ -1,0 +1,15 @@
+# Update PRs for the GitHub Actions the workflows pin by commit SHA (the tag
+# is in the comment after each pin). Only actions: Rust dependencies move
+# with Cargo.lock by hand.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      # Pinned to the head of its `1.100` branch (no tag), whose action.yml
+      # hardcodes that toolchain. Bumped by hand with Cargo.toml's
+      # rust-version; Dependabot would move it to v1, which needs a
+      # `toolchain` input.
+      - dependency-name: dtolnay/rust-toolchain

@@ -29,8 +29,10 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+# Read-only for the build jobs, which run every dependency's build scripts;
+# only Publish can write.
 permissions:
-  contents: write
+  contents: read
 
 env:
   ZIP: Halicarnassus-macos-arm64.zip # the name src/updater.rs looks for
@@ -42,9 +44,10 @@ jobs:
     runs-on: macos-15 # Apple Silicon
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # the notes need the previous tag
+          fetch-depth: 0 # the Version step checks the tags
+          persist-credentials: false
 
       - name: Version
         if: env.VERSION != ''
@@ -53,7 +56,7 @@ jobs:
             echo "::error::Releases are made from main, not $GITHUB_REF."
             exit 1
           fi
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          if ! [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Version $VERSION isn't X.Y.Z."
             exit 1
           fi
@@ -65,52 +68,152 @@ jobs:
 
       # Pinned: the cache is keyed by rustc's version, so following stable
       # would throw it away with every Rust release. Bump with Cargo.toml's
-      # rust-version.
-      - uses: dtolnay/rust-toolchain@1.100
+      # rust-version (to the head of rust-toolchain's branch of that name).
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100
         with:
           targets: wasm32-wasip2
 
       # Only what's not ours (the registry, git checkouts, dependencies' build
       # output); a newer lockfile still restores the nearest older cache.
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
             plugins -> plugins/target
 
-      - name: Import signing certificate
+      # Compiles everything: dependencies' build scripts and proc macros run
+      # here, in a job with no secrets and a read-only token. The signing key
+      # only ever reaches the separate "macOS signing" job, on a fresh runner
+      # that runs none of this job's code.
+      - name: Build the app
+        run: scripts/bundle.sh --build-only
+
+      # `ditto` keeps executable bits (upload-artifact doesn't) and
+      # modification times: the prebuilt plugins must stay newer than their
+      # sources, or the app takes them for out of date.
+      - name: Archive the unsigned app
+        run: |
+          app=$([ -n "${HAL_RELEASE_VERSION:-}" ] && echo Halicarnassus.app || echo Halicarnassium.app)
+          mkdir -p build
+          ditto -c -k --keepParent "target/release/$app" build/unsigned.zip
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-unsigned
+          path: build/unsigned.zip
+          retention-days: 1
+
+  sign:
+    name: macOS signing
+    needs: build
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      # Only for scripts/bundle.sh, scripts/notarize.sh and
+      # assets/entitlements.plist: nothing here is built or run from the build
+      # job but the bundle itself, which only codesign, notarytool, stapler
+      # and spctl read.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: macos-unsigned
+          path: ${{ runner.temp }}/unsigned
+
+      # Validated by the build job's Version step.
+      - name: Unpack the unsigned app
+        run: |
+          if [ -n "$VERSION" ]; then
+            echo "HAL_RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+            app=Halicarnassus.app
+          else
+            app=Halicarnassium.app
+          fi
+          dir="$RUNNER_TEMP/unpacked"
+          mkdir "$dir"
+          ditto -x -k "$RUNNER_TEMP/unsigned/unsigned.zip" "$dir"
+          if [ "$(ls -A "$dir")" != "$app" ] || [ -L "$dir/$app" ] || [ ! -d "$dir/$app" ]; then
+            echo "::error::The build artifact isn't just $app."
+            ls -la "$dir"
+            exit 1
+          fi
+          mkdir -p target/release
+          mv "$dir/$app" "target/release/$app"
+
+      # The Developer ID key is on this runner only during this step: imported
+      # into a throwaway keychain that only codesign may use and from which it
+      # can't be exported, used by `bundle.sh --sign-only` (which runs nothing
+      # but `security find-identity` and `codesign`), then deleted on the way
+      # out. "Remove the signing keychain" below is the backstop if the step is
+      # killed first.
+      - name: Sign the app
         env:
           APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
           APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
         run: |
           if [ -z "$APPLE_CERT_P12_BASE64" ]; then
             echo "No APPLE_CERT_P12_BASE64 secret; using ad-hoc signing."
+            scripts/bundle.sh --sign-only
             exit 0
           fi
           keychain="$RUNNER_TEMP/hal-signing.keychain-db"
-          keychain_pw=$(openssl rand -hex 24)
+          searchlist="$RUNNER_TEMP/hal-keychain-search-list"
           p12="$RUNNER_TEMP/cert.p12"
-          printf '%s' "$APPLE_CERT_P12_BASE64" | base64 --decode > "$p12"
-          chmod 600 "$p12"
+          cleanup() {
+            rm -f "$p12"
+            security delete-keychain "$keychain" 2>/dev/null || true
+            if [ -f "$searchlist" ]; then
+              # shellcheck disable=SC2046 # one keychain path per word
+              security list-keychains -d user -s $(cat "$searchlist") || true
+              rm -f "$searchlist"
+            fi
+          }
+          trap cleanup EXIT
+          security list-keychains -d user | tr -d '"' > "$searchlist"
+          keychain_pw=$(openssl rand -hex 24)
+          ( umask 077; printf '%s' "$APPLE_CERT_P12_BASE64" | base64 --decode > "$p12" )
           security create-keychain -p "$keychain_pw" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
+          security set-keychain-settings -lut 900 "$keychain"
           security unlock-keychain -p "$keychain_pw" "$keychain"
-          security import "$p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          # -T: only codesign may use the key (not -A, any application);
+          # -x: the private key can't be exported again.
+          security import "$p12" -P "$APPLE_CERT_PASSWORD" -x -T /usr/bin/codesign -t cert -f pkcs12 -k "$keychain"
           rm -f "$p12"
-          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pw" "$keychain"
+          # shellcheck disable=SC2046 # one keychain path per word
+          security list-keychains -d user -s "$keychain" $(cat "$searchlist")
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_pw" "$keychain" >/dev/null
           identity=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/^ *[0-9]*) \([0-9A-F]\{40\}\) "Developer ID Application: .*"$/\1/p' | head -1)
           if [ -z "$identity" ]; then
             echo "::error::No valid Developer ID Application identity found in imported certificate."
             security find-identity -v -p codesigning "$keychain" || true
             exit 1
           fi
-          echo "HAL_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
-          echo "HAL_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          HAL_KEYCHAIN="$keychain" HAL_SIGN_IDENTITY="$identity" scripts/bundle.sh --sign-only
+          echo "HAL_DEVELOPER_ID_SIGNED=1" >> "$GITHUB_ENV"
 
-      - name: Build and sign the app
-        run: scripts/bundle.sh
+      # Belt and braces: "Sign the app" deletes its keychain itself, but not if
+      # it's cancelled or killed.
+      - name: Remove the signing keychain
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security delete-keychain "$RUNNER_TEMP/hal-signing.keychain-db" 2>/dev/null || true
+          searchlist="$RUNNER_TEMP/hal-keychain-search-list"
+          if [ -f "$searchlist" ]; then
+            # shellcheck disable=SC2046 # one keychain path per word
+            security list-keychains -d user -s $(cat "$searchlist")
+            rm -f "$searchlist"
+          fi
+          case "$(security list-keychains -d user)" in
+            *hal-signing*)
+              echo "::error::The signing keychain is still in the search list."
+              exit 1 ;;
+          esac
 
+      # Notarization needs no keychain: notarytool authenticates with the App
+      # Store Connect API key, and stapling and spctl only read the bundle.
       - name: Notarize and zip
         env:
           APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
@@ -119,14 +222,14 @@ jobs:
         run: |
           app=$([ -n "${HAL_RELEASE_VERSION:-}" ] && echo target/release/Halicarnassus.app || echo target/release/Halicarnassium.app)
           mkdir -p build
-          if [ -n "${HAL_SIGN_IDENTITY:-}" ]; then
+          if [ -n "${HAL_DEVELOPER_ID_SIGNED:-}" ]; then
             if [ -z "$APPLE_NOTARY_KEY_BASE64" ] || [ -z "$APPLE_NOTARY_KEY_ID" ] || [ -z "$APPLE_NOTARY_ISSUER_ID" ]; then
               echo "::error::Developer ID signing is enabled, but APPLE_NOTARY_KEY_BASE64, APPLE_NOTARY_KEY_ID, or APPLE_NOTARY_ISSUER_ID is missing."
               exit 1
             fi
             key_path="$RUNNER_TEMP/notary.p8"
-            printf '%s' "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$key_path"
-            chmod 600 "$key_path"
+            trap 'rm -f "$key_path"' EXIT
+            ( umask 077; printf '%s' "$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$key_path" )
             APPLE_NOTARY_KEY_PATH="$key_path" scripts/notarize.sh "$app" "build/$ZIP"
           else
             # `ditto` keeps modification times: the prebuilt plugins must stay
@@ -134,16 +237,11 @@ jobs:
             ditto -c -k --keepParent "$app" "build/$ZIP"
           fi
 
-      - name: Clean up signing material
+      - name: Remove the notary key
         if: always()
-        run: |
-          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary.p8"
-          keychain="${HAL_KEYCHAIN:-$RUNNER_TEMP/hal-signing.keychain-db}"
-          if [ -f "$keychain" ]; then
-            security delete-keychain "$keychain" || true
-          fi
+        run: rm -f "$RUNNER_TEMP/notary.p8"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Halicarnassus-macos-${{ env.HAL_RELEASE_VERSION || github.sha }}
           path: build/${{ env.ZIP }}
@@ -160,7 +258,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Version
         if: env.VERSION != ''
@@ -175,11 +275,11 @@ jobs:
             libglib2.0-dev libssl-dev libwayland-dev libx11-xcb-dev libxkbcommon-x11-dev \
             libzstd-dev pkg-config
 
-      - uses: dtolnay/rust-toolchain@1.100
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100
         with:
           targets: wasm32-wasip2
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.arch }}
           workspaces: |
@@ -189,7 +289,7 @@ jobs:
       - name: Build the tarball
         run: scripts/package-linux.sh
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Halicarnassus-linux-${{ matrix.arch }}-${{ env.HAL_RELEASE_VERSION || github.sha }}
           path: build/Halicarnassus-linux-${{ matrix.arch }}.tar.gz
@@ -197,15 +297,17 @@ jobs:
   publish:
     name: Publish
     if: inputs.version != ''
-    needs: [build, linux]
+    needs: [sign, linux]
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # the notes need the previous tag
 
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           path: build
           merge-multiple: true
