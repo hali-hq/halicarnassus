@@ -52,8 +52,8 @@ pub struct Ui {
     draft: Option<Draft>,
     /// Asked to delete this schedule: the next delete confirms.
     confirm_delete: Option<String>,
-    /// What [`KEYS`] are bound to (read on first render).
-    pub keys: Option<Vec<(&'static str, Vec<String>)>>,
+    /// View keys (`KEYS`) for the pane.
+    pub keys: keys::ViewKeys,
     /// The pane's view, to focus it.
     view: Option<u64>,
     /// The pending clock tick's token.
@@ -264,26 +264,18 @@ pub fn handle(p: &mut Schedules, view: Option<&ViewInfo>, event: UiEvent) {
                 draft.set(&state.id, state.text);
             }
         }
-        UiEvent::InputKey((input, key)) => key_pressed(p, &input.id, &key),
+        UiEvent::InputKey((input, key)) => key_pressed(p, &input, &key),
         _ => {}
     }
 }
 
-fn keys_of<'a>(p: &'a Schedules, name: &str) -> &'a [String] {
-    p.ui.keys
-        .as_ref()
-        .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
-        .map_or(&[], |(_, k)| k.as_slice())
-}
-
 /// A key the pane took (input empty) or an input intercepted.
-fn key_pressed(p: &mut Schedules, input: &str, key: &str) {
-    let Some((name, ..)) = KEYS.iter().find(|(name, ..)| keys_of(p, name).iter().any(|k| k == key))
-    else {
+fn key_pressed(p: &mut Schedules, input: &InputState, key: &str) {
+    let Some(name) = p.ui.keys.resolve(&KEYS, input, key) else {
         return;
     };
     if p.ui.draft.is_some() {
-        match *name {
+        match name {
             "save" => act(p, "save"),
             "cancel" => close_draft(p),
             _ => {}
@@ -291,10 +283,10 @@ fn key_pressed(p: &mut Schedules, input: &str, key: &str) {
         return;
     }
     // Not typing into the form: list keys only.
-    if !input.is_empty() {
+    if !input.id.is_empty() {
         return;
     }
-    match *name {
+    match name {
         "next" => step(p, 1),
         "prev" => step(p, -1),
         "new" => start_new(p),
@@ -449,11 +441,7 @@ fn save(p: &mut Schedules) {
 
 pub fn render(p: &mut Schedules, view: &ViewInfo) -> El {
     p.ui.view = Some(view.id);
-    if p.ui.keys.is_none() {
-        let keys: Vec<_> = KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-        host::set_view_keys(&keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>());
-        p.ui.keys = Some(keys);
-    }
+    p.ui.keys.sync(&KEYS);
     // "Next run in…" and run ages move with the clock.
     if p.ui.clock.is_none() && !p.list.is_empty() {
         let token = timer_token("clock");
@@ -462,13 +450,13 @@ pub fn render(p: &mut Schedules, view: &ViewInfo) -> El {
     }
     let body = match &p.ui.draft {
         Some(draft) => form(p, draft),
-        None => list(p),
+        None => list(p, view.id),
     };
     div().size_full().flex_col().on_click("focus").child(body)
 }
 
-fn key_hint(p: &Schedules, name: &str) -> String {
-    keys_of(p, name).first().map(|k| key_label(k)).unwrap_or_default()
+fn key_hint(_p: &Schedules, name: &str) -> String {
+    keys::first(name).as_deref().map(key_label).unwrap_or_default()
 }
 
 fn key_label(key: &str) -> String {
@@ -508,7 +496,7 @@ fn header(p: &Schedules) -> El {
         )
 }
 
-fn list(p: &Schedules) -> El {
+fn list(p: &Schedules, view_id: u64) -> El {
     let selected = selected_id(p);
     let (now, offset) = (host::now(), host::utc_offset());
     let rows =
@@ -546,29 +534,21 @@ fn list(p: &Schedules) -> El {
                 .children(rows)
                 .when_some(empty, |d, e| d.child(e)),
         )
-        .when(!p.list.is_empty(), |d| d.child(hints(p)))
+        .when(!p.list.is_empty(), |d| d.child(hints(p, host::focused_view() == Some(view_id))))
 }
 
-fn hints(p: &Schedules) -> El {
-    let k = |name: &str| key_hint(p, name);
-    let parts = [
-        format!("{}{} select", k("prev"), k("next")),
-        format!("{} latest run", k("open")),
-        format!("{} run now", k("run")),
-        format!("{} pause", k("toggle")),
-        format!("{} edit", k("edit")),
-        format!("{} delete", k("delete")),
-    ];
-    div()
-        .flex_none()
-        .px(12.)
-        .py(6.)
-        .border_t(1.)
-        .border_color("border")
-        .text_xs()
-        .text_color("text-faint")
-        .truncate()
-        .child(parts.join("  ·  "))
+fn hints(p: &Schedules, focused: bool) -> El {
+    keys::hint_bar(focused, || {
+        let k = |name: &str| key_hint(p, name);
+        [
+            (format!("{}{}", k("prev"), k("next")), "select"),
+            (k("open"), "latest run"),
+            (k("run"), "run now"),
+            (k("toggle"), "pause"),
+            (k("edit"), "edit"),
+            (k("delete"), "delete"),
+        ]
+    })
 }
 
 fn row(p: &Schedules, s: &Schedule, selected: bool, now: u64, offset: i32) -> El {
@@ -793,8 +773,7 @@ fn toggle(title: &str, on: bool, act: &str) -> El {
 }
 
 fn form(p: &Schedules, d: &Draft) -> El {
-    let keys: Vec<String> =
-        ["save", "cancel"].iter().flat_map(|n| keys_of(p, n).iter().cloned()).collect();
+    let keys: Vec<String> = ["save", "cancel"].iter().flat_map(|n| host::keys_for(n)).collect();
     let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
     let (now, offset) = (host::now(), host::utc_offset());
     let timing = match cron::parse_when(&d.when, now, offset) {

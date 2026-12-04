@@ -554,7 +554,7 @@ impl Plugin for Conversation {
             UiEvent::InputKey((input, key)) if input.id.is_empty() => {
                 if let Some(v) = view
                     && let Some(thread) = view_thread(v)
-                    && self.subthreads.handle_key(v, &thread, &key)
+                    && self.subthreads.handle_key(v, &thread, &input, &key)
                 {
                     return;
                 }

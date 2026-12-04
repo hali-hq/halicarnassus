@@ -181,7 +181,7 @@ struct UsagePlugin {
     panes: Panes<PaneView>,
     /// Default units for new panes: bars in tokens rather than dollars.
     tokens: bool,
-    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    keys: keys::ViewKeys,
     /// The pane that last handled an event.
     view: Option<u64>,
     /// Give the next pane drawn the keyboard (just opened, or switched).
@@ -344,7 +344,7 @@ impl Plugin for UsagePlugin {
         }
         match event {
             UiEvent::Action(action) => self.action(view, &action),
-            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&input, &key),
             _ => {}
         }
     }
@@ -393,7 +393,8 @@ impl Plugin for UsagePlugin {
                 self.threads.remove(&thread);
             }
             HostEvent::KeybindingsChanged => {
-                self.keys = None;
+                self.keys.invalidate();
+                self.claimed_keys = None;
                 self.open_key = None;
                 host::request_render();
             }
@@ -875,13 +876,6 @@ impl UsagePlugin {
         self.published = Some(shown);
     }
 
-    fn keys_of(&self, name: &str) -> &[String] {
-        self.keys
-            .as_ref()
-            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
-            .map_or(&[], |(_, k)| k.as_slice())
-    }
-
     /// Read our keys and claim them (the menu's arrows only while a menu or
     /// Allowance is open; `escape` also while an overview filter or reset
     /// confirm is active; Allowance keys only while an Allowance tab is active).
@@ -895,39 +889,31 @@ impl UsagePlugin {
         );
         let allowance_confirm = self.allowance.confirm.is_some();
         let state = (menu, filter, allowance_tab, allowance_confirm);
-        if self.keys.is_none() || self.claimed_keys != Some(state) {
+        if self.claimed_keys != Some(state) {
             self.claimed_keys = Some(state);
-            let keys: Vec<_> =
-                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(
-                &keys
-                    .iter()
-                    .filter(|(name, _)| {
-                        if *name == "close-menu" {
-                            menu || filter || allowance_confirm
-                        } else if MENU_ONLY.contains(name) {
-                            menu || allowance_tab
-                        } else if ALLOWANCE_ONLY.contains(name) {
-                            allowance_tab
-                        } else {
-                            true
-                        }
-                    })
-                    .flat_map(|(_, k)| k.iter().cloned())
-                    .collect::<Vec<_>>(),
-            );
-            self.keys = Some(keys);
+            self.keys.sync_filtered(&KEYS, |name| {
+                if name == "close-menu" {
+                    menu || filter || allowance_confirm
+                } else if MENU_ONLY.contains(&name) {
+                    menu || allowance_tab
+                } else if ALLOWANCE_ONLY.contains(&name) {
+                    allowance_tab
+                } else {
+                    true
+                }
+            });
         }
     }
 
-    fn key(&mut self, key: &str) {
-        let Some((name, ..)) =
-            KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
-        else {
+    fn key(&mut self, input: &InputState, key: &str) {
+        let Some(name) = self.keys.resolve(&KEYS, input, key) else {
             return;
         };
+        // Only pass a raw stroke for local key presses; remote presses arrive
+        // already resolved by declared name.
+        let local_key = if input.text.is_empty() { key } else { "" };
         if let Some(view) = self.view {
-            self.pane_key(view, name, key);
+            self.pane_key(view, name, local_key);
         }
     }
 
@@ -1182,19 +1168,6 @@ fn command_key(name: &str) -> String {
         .and_then(|k| k.keys.into_iter().next())
         .map(|k| util::pretty_keys(&k))
         .unwrap_or_default()
-}
-
-/// A key as the hints show it.
-fn key_label(keys: &[String]) -> String {
-    match keys.first().map(String::as_str) {
-        Some("left") => "←".into(),
-        Some("right") => "→".into(),
-        Some("enter") => "↩".into(),
-        // Plain keys as they are ("g", "-"); chords as macOS shows them.
-        Some(other) if other.len() == 1 => other.to_owned(),
-        Some(other) => util::pretty_keys(other),
-        None => String::new(),
-    }
 }
 
 export_plugin!(UsagePlugin);

@@ -2815,6 +2815,16 @@ async fn answer(
             views::view_key(conn, view, &key, cx)?;
             Ok(Response::Done)
         }),
+        Request::FocusView { view } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            views::focus_view(conn, view, cx)?;
+            Ok(Response::Done)
+        }),
+        Request::ViewKeybindings { view, keys } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            views::view_keybindings(conn, view, keys, cx)?;
+            Ok(Response::Done)
+        }),
         Request::TerminalScreen { view, process } => {
             // It replays the process's output through an emulator: off the
             // main thread, one at a time per terminal. Claimed first, so a

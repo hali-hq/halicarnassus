@@ -155,7 +155,7 @@ impl Plugin for Manager {
             }
             // A key a Log pane asked for, while it has the keyboard.
             UiEvent::InputKey((input, key)) if input.id.is_empty() => {
-                self.logs.key(view, &key);
+                self.logs.key(view, &input, &key);
                 return;
             }
             UiEvent::Command(c) => match c.as_str() {

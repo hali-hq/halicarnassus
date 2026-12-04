@@ -873,18 +873,27 @@ impl State {
     }
 
     /// Handle keyboard navigation when the Subthreads drawer section has focus.
-    pub fn handle_key(&mut self, view: &ViewInfo, thread: &str, key: &str) -> bool {
+    pub fn handle_key(
+        &mut self,
+        view: &ViewInfo,
+        thread: &str,
+        input: &InputState,
+        key: &str,
+    ) -> bool {
         if view.surface != SECTION {
             return false;
         }
-        self.load_keys();
-        let command = self
-            .keys
-            .as_deref()
-            .into_iter()
-            .flatten()
-            .find(|(_, keys)| keys.iter().any(|k| k == key))
-            .map(|(name, _)| *name);
+        let command = if !input.text.is_empty() {
+            KEYS.iter().map(|(n, ..)| *n).find(|n| *n == input.text)
+        } else {
+            self.load_keys();
+            self.keys
+                .as_deref()
+                .into_iter()
+                .flatten()
+                .find(|(_, keys)| keys.iter().any(|k| k == key))
+                .map(|(name, _)| *name)
+        };
         let Some(command) = command else {
             return false;
         };

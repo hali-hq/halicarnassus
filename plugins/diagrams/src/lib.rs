@@ -143,8 +143,8 @@ struct Diagrams {
     index: usize,
     /// The thread last expanded from, read item by item.
     scan: gallery::ThreadScan,
-    /// The keys bound to `KEYS` now, once asked.
-    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    /// The keys bound to `KEYS`.
+    keys: keys::ViewKeys,
     /// The window view last given the keyboard: once per opening.
     focused: Option<u64>,
     /// Last copy confirmation, cleared when its timer fires.
@@ -205,11 +205,7 @@ impl Plugin for Diagrams {
                 }
             }
             UiEvent::InputKey((input, key)) if input.id.is_empty() => {
-                let name = KEYS
-                    .iter()
-                    .map(|(name, ..)| *name)
-                    .find(|name| self.keys_of(name).contains(&key));
-                if let Some(name) = name {
+                if let Some(name) = self.keys.resolve(&KEYS, &input, &key) {
                     self.run(name);
                 }
             }
@@ -222,7 +218,7 @@ impl Plugin for Diagrams {
 
     fn on_host_event(&mut self, event: HostEvent) {
         if let HostEvent::KeybindingsChanged = event {
-            self.keys = None;
+            self.keys.invalidate();
             host::request_render();
         }
     }
@@ -348,9 +344,7 @@ impl Diagrams {
 
     /// The window's footer: what the keys do.
     fn hints(&self, entry: &Entry) -> El {
-        let key = |name: &str| {
-            self.keys_of(name).first().map(|k| util::pretty_keys(k)).unwrap_or_default()
-        };
+        let key = keys::pretty;
         let hint = |keys: String, what: &str| {
             div()
                 .flex_row()
@@ -607,24 +601,7 @@ impl Diagrams {
 
     /// Read the keys once, and claim them while the window has the keyboard.
     fn sync_keys(&mut self) {
-        if self.keys.is_some() {
-            return;
-        }
-        let keys: Vec<_> = KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-        // Before the first render `keys-for` has nothing: try again then.
-        if keys.iter().all(|(_, k)| k.is_empty()) {
-            return;
-        }
-        host::set_view_keys(&keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>());
-        self.keys = Some(keys);
-    }
-
-    fn keys_of(&self, name: &str) -> Vec<String> {
-        self.keys
-            .as_ref()
-            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
-            .map(|(_, k)| k.clone())
-            .unwrap_or_default()
+        self.keys.sync(&KEYS);
     }
 }
 

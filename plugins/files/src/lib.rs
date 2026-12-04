@@ -88,10 +88,9 @@ const BY_USER_MS: u64 = 1_000;
 const SHOW_IGNORED_KEY: &str = "show-ignored";
 const ROW_H: f32 = 24.;
 
-/// Keys the tree takes while it has the keyboard itself (a click in it, or
-/// Esc in an empty filter): (name, title, defaults). Rebindable in
-/// Settings › Keybindings; `mention` is declared on its own.
-const TREE_KEYS: [(&str, &str, &[&str]); 7] = [
+/// All view keys claimed while the tree has focus (including `mention`).
+/// Rebindable in Settings › Keybindings.
+pub(crate) const VIEW_KEYS: [keys::KeyDef; 8] = [
     ("next", "Files: Select the next row", &["down", "j"]),
     ("prev", "Files: Select the previous row", &["up", "k"]),
     ("open", "Files: Open the file, or fold the folder", &["enter", "o"]),
@@ -99,6 +98,7 @@ const TREE_KEYS: [(&str, &str, &[&str]); 7] = [
     ("fold", "Files: Fold the folder (from inside it: go to it)", &["left", "h"]),
     ("filter", "Files: Filter the files", &["/"]),
     ("diff", "Files: Show the changed file's diff", &["d"]),
+    ("mention", "Mention the selected file in the composer", &["alt-enter"]),
 ];
 /// The plugin with the diff view (`show-diff <thread> <file>`).
 const CHANGES: &str = "hal.changes";
@@ -189,17 +189,11 @@ impl Plugin for Files {
             .command("toggle", "Toggle files", Some("cmd-shift-e"))
             .command("collapse-all", "Files: Collapse all folders", None)
             .command("mention", "Files: Mention the selected file in the composer", None)
-            .key("mention", "Mention the selected file in the composer", &["alt-enter"])
             .command("next-worktree", "Files: Show the next worktree", None)
             .command("previous-worktree", "Files: Show the previous worktree", None)
             .command("this-thread", "Files: Show the thread you're in", None)
             .command("follow", "Files: Follow the thread you're in", None);
-        TREE_KEYS
-            .iter()
-            .fold(built, |m, (name, title, defaults)| m.key(name, title, defaults))
-            .capability("read-files")
-            .capability("process")
-            .build()
+        keys::declare(&VIEW_KEYS, built).capability("read-files").capability("process").build()
     }
 
     fn init(&mut self, previous: Option<String>) {
@@ -341,7 +335,7 @@ impl Plugin for Files {
             }
             HostEvent::KeybindingsChanged => {
                 self.sh.mention_keys = None;
-                self.sh.tree_keys = None;
+                self.sh.tree_keys.invalidate();
             }
             HostEvent::WorkerMessage((name, message)) if name == listing::WORKER => {
                 if let Some(answer) = listing::Answer::parse(&message)
@@ -499,7 +493,7 @@ impl Files {
             // The tree's own keys (it has the keyboard, not the filter).
             UiEvent::InputKey((state, key)) if state.id.is_empty() => {
                 if let Some(from) = from {
-                    self.with_pane(&from, |pane, sh| pane.tree_key(sh, &key));
+                    self.with_pane(&from, |pane, sh| pane.tree_key(sh, &state, &key));
                 }
             }
             UiEvent::Action(a) | UiEvent::Command(a) => self.act(from, &a),
@@ -575,18 +569,11 @@ impl Files {
         }
     }
 
-    /// Read the keys (on the first render, and after they were rebound) and
-    /// claim them, and the mention keys, for the tree.
+    /// Claim the tree's keys (and populate `mention_keys` for the filter box's
+    /// intercept list) once, and again after keybindings change.
     fn sync_keys(&mut self) {
-        if self.sh.tree_keys.is_some() && self.sh.mention_keys.is_some() {
-            return;
-        }
-        let tree: Vec<_> =
-            TREE_KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-        let mut claimed: Vec<String> = tree.iter().flat_map(|(_, k)| k.iter().cloned()).collect();
-        claimed.extend(self.sh.mention_keys().iter().cloned());
-        host::set_view_keys(&claimed);
-        self.sh.tree_keys = Some(tree);
+        self.sh.tree_keys.sync(&VIEW_KEYS);
+        let _ = self.sh.mention_keys();
     }
 
     /// Render again soon: a pane is waiting for the host to index its folder.

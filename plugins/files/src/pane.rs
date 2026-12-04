@@ -21,9 +21,9 @@ use hal_sdk::{
 use crate::git::{self, Mark, Worktree};
 use crate::listing::{self, Listed};
 use crate::{
-    CHANGES, Dir, Job, LAYOUTS, MAX_FILES, MAX_MATCHES, PANEL, ROW_H, Row, TREE_KEYS, empty_state,
-    file_url, fingerprint, flatten, folder_gone, gone_state, list_dir, menu_box, menu_heading,
-    menu_item, menu_separator,
+    CHANGES, Dir, Job, LAYOUTS, MAX_FILES, MAX_MATCHES, PANEL, ROW_H, Row, empty_state, file_url,
+    fingerprint, flatten, folder_gone, gone_state, list_dir, menu_box, menu_heading, menu_item,
+    menu_separator,
 };
 
 /// Prefixes of a pane's filter field and list ids: the host keys inputs and
@@ -93,9 +93,8 @@ pub struct Shared {
     pub job_seq: u64,
     /// The keys bound to `mention` (read on first render: not in `init`).
     pub mention_keys: Option<Vec<String>>,
-    /// What `TREE_KEYS` are bound to (read on first render, again once
-    /// rebound).
-    pub tree_keys: Option<Vec<(&'static str, Vec<String>)>>,
+    /// Declared view keys (`VIEW_KEYS`) for the tree.
+    pub tree_keys: keys::ViewKeys,
     /// The thread you were last in: one you went to or picked yourself, not
     /// one an agent opened (see `by_user`). What [`Shared::here`] goes by
     /// when the layout doesn't say what the workspace is about.
@@ -177,14 +176,6 @@ impl Shared {
     /// The keys bound to `mention`, which the filter hands over.
     pub fn mention_keys(&mut self) -> &[String] {
         self.mention_keys.get_or_insert_with(|| host::keys_for("mention"))
-    }
-
-    /// What one of `TREE_KEYS` is bound to now.
-    fn tree_keys_of(&self, name: &str) -> &[String] {
-        self.tree_keys
-            .as_ref()
-            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
-            .map_or(&[], |(_, k)| k.as_slice())
     }
 }
 
@@ -986,18 +977,14 @@ impl Pane {
     }
 
     /// A key the tree took (`set_view_keys`).
-    pub fn tree_key(&mut self, sh: &mut Shared, key: &str) {
-        if sh.mention_keys().iter().any(|k| k == key) {
+    pub fn tree_key(&mut self, sh: &mut Shared, input: &InputState, key: &str) {
+        let Some(name) = sh.tree_keys.resolve(&crate::VIEW_KEYS, input, key) else {
+            return;
+        };
+        if name == "mention" {
             self.mention_selected();
             return;
         }
-        let Some(name) = TREE_KEYS
-            .iter()
-            .map(|(name, ..)| *name)
-            .find(|name| sh.tree_keys_of(name).iter().any(|k| k == key))
-        else {
-            return;
-        };
         if self.rows_dirty {
             self.rebuild_rows();
         }
@@ -1207,8 +1194,7 @@ impl Pane {
     /// The filter box, the tree (or filter matches) and the selection footer;
     /// a line of the tree's keys while it has the keyboard (`focused`).
     pub fn tree_column(&self, sh: &Shared, focused: bool) -> El {
-        let mut filter_keys = vec!["escape", "up", "down", "enter"];
-        filter_keys.extend(sh.mention_keys.iter().flatten().map(String::as_str));
+        let filter_keys = filter_intercept_keys(sh);
         let body = match &self.root {
             None if self.shows_remote(sh) => empty_state(hal_sdk::remote::NOT_HERE, true),
             None => empty_state("Open a thread to see its project's files.", true),
@@ -1265,7 +1251,7 @@ impl Pane {
                 )
             })
             .when_some(self.saved.selected.clone(), |d, sel| d.child(footer(&sel, self.remote())))
-            .when(focused, |d| d.child(key_hints(sh, self.remote())))
+            .child(key_hints(focused, self.remote()))
     }
 
     /// What the header says it shows besides the folder: "pinned",
@@ -1536,30 +1522,30 @@ fn marks_plan<'a>(root: &str, worktrees_fresh: bool, worktrees: &'a [Worktree]) 
     }
 }
 
-/// The tree's keys, as bound now, in a faint line.
-fn key_hints(sh: &Shared, remote: bool) -> El {
-    let key = |name: &str| {
-        sh.tree_keys_of(name).first().map(|k| util::pretty_keys(k)).unwrap_or_default()
-    };
-    let mention =
-        sh.mention_keys.iter().flatten().next().map(|k| util::pretty_keys(k)).unwrap_or_default();
-    let hints = [
-        Some(format!("{}{} move", key("prev"), key("next"))),
-        Some(format!("{} open", key("open"))),
-        Some(format!("{}{} fold", key("fold"), key("unfold"))),
-        (!remote).then(|| format!("{mention} mention")),
-        Some(format!("{} diff", key("diff"))),
-        Some(format!("{} filter", key("filter"))),
-    ];
-    let hints: Vec<String> = hints.into_iter().flatten().collect();
-    div()
-        .flex_none()
-        .px(10.)
-        .pb(4.)
-        .text_xs()
-        .text_color("text-faint")
-        .truncate()
-        .child(hints.join(" · "))
+/// Keys the filter input intercepts so navigation and mention work while filtering.
+fn filter_intercept_keys(sh: &Shared) -> Vec<&str> {
+    let mut keys = vec!["escape", "up", "down", "enter"];
+    keys.extend(sh.mention_keys.iter().flatten().map(String::as_str));
+    keys
+}
+
+/// The tree's keys, as bound now, in a faint line (keeps its height when unfocused).
+fn key_hints(focused: bool, remote: bool) -> El {
+    div().flex_none().px(10.).pb(4.).text_xs().text_color("text-faint").truncate().child(
+        keys::hint_text(focused, " · ", || {
+            let key = keys::pretty;
+            let mention = keys::pretty("mention");
+            let hints = [
+                Some((format!("{}{}", key("prev"), key("next")), "move")),
+                Some((key("open"), "open")),
+                Some((format!("{}{}", key("fold"), key("unfold")), "fold")),
+                (!remote).then_some((mention, "mention")),
+                Some((key("diff"), "diff")),
+                Some((key("filter"), "filter")),
+            ];
+            hints.into_iter().flatten()
+        }),
+    )
 }
 
 fn footer(selected: &str, remote: bool) -> El {
@@ -1700,6 +1686,14 @@ mod tests {
             (lasting.thread, lasting.pinned, lasting.expanded),
             (saved.thread, saved.pinned, saved.expanded)
         );
+    }
+
+    #[test]
+    fn filter_intercept_includes_populated_mention_keys() {
+        let mut sh = Shared::default();
+        assert_eq!(filter_intercept_keys(&sh), ["escape", "up", "down", "enter"]);
+        sh.mention_keys = Some(vec!["alt-enter".into()]);
+        assert_eq!(filter_intercept_keys(&sh), ["escape", "up", "down", "enter", "alt-enter"]);
     }
 
     #[test]

@@ -339,6 +339,7 @@ fn held(server: &str) -> Held {
         rows: HashMap::new(),
         commands: Vec::new(),
         keys: Vec::new(),
+        sent_keybindings: BTreeMap::new(),
         gone: None,
         terminals: HashMap::new(),
         files: HashMap::new(),
@@ -556,4 +557,39 @@ fn bare_computer_place_lists_only_app_panels_and_keeps_last_list_offline(
         // Local place: still an error.
         assert!(computer_panels("/Users/me/app", "", cx).is_err());
     });
+}
+
+#[test]
+fn welcome_resends_focus_for_a_focused_mounted_view() {
+    let mut desktop = Desktop::default();
+    desktop.mounts.mount_as(1, MountSpec { show: "panel:p/a".into(), ..MountSpec::default() });
+    desktop.focused = Some(1);
+    let mut out = ExtOut::default();
+    desktop.computer_catalog(Some(proto::Catalog {
+        panels: vec![offer("p", "a")],
+        ..proto::Catalog::default()
+    }));
+    desktop.welcome("1", None, &mut out);
+    let sent = out.requests();
+    assert!(
+        sent.iter().any(|(req, _)| *req == Request::FocusView { view: Some(1) }),
+        "reconnect restores focus on the mounted view: {sent:?}"
+    );
+}
+
+#[test]
+fn welcome_sends_focus_none_when_no_remote_view_is_focused() {
+    let mut desktop = Desktop::default();
+    desktop.mounts.mount_as(1, MountSpec { show: "panel:p/a".into(), ..MountSpec::default() });
+    let mut out = ExtOut::default();
+    desktop.computer_catalog(Some(proto::Catalog {
+        panels: vec![offer("p", "a")],
+        ..proto::Catalog::default()
+    }));
+    desktop.welcome("1", None, &mut out);
+    let sent = out.requests();
+    assert!(
+        sent.iter().any(|(req, _)| *req == Request::FocusView { view: None }),
+        "connect with local focus tells the host no remote view is focused: {sent:?}"
+    );
 }

@@ -73,7 +73,7 @@ pub struct Logs {
     /// What's in the catalog now (references).
     published: Option<Vec<String>>,
     /// Its keys, as bound now (`None`: ask again).
-    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    keys: keys::ViewKeys,
 }
 
 struct Shown {
@@ -366,18 +366,16 @@ impl Logs {
     }
 
     /// A key a log pane took (see [`KEYS`]).
-    pub fn key(&mut self, view: Option<&ViewInfo>, key: &str) {
+    pub fn key(&mut self, view: Option<&ViewInfo>, input: &InputState, key: &str) {
         // The keys are the plugin's, so Settings › Plugins gets them too: only
         // a Log pane acts on them.
         if view.and_then(log_of).is_none() {
             return;
         }
-        let Some((name, ..)) =
-            KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
-        else {
+        let Some(name) = self.keys.resolve(&KEYS, input, key) else {
             return;
         };
-        match *name {
+        match name {
             "log-disk" => {
                 let minutes = if host::log_to_disk().is_some() { 0 } else { DISK_MINUTES[0].0 };
                 self.action(view, &format!("log-disk:{minutes}"));
@@ -389,7 +387,7 @@ impl Logs {
     }
 
     pub fn keybindings_changed(&mut self) {
-        self.keys = None;
+        self.keys.invalidate();
     }
 
     pub fn views_changed(&mut self) {
@@ -401,26 +399,12 @@ impl Logs {
         self.shown.get(&reference(plugin.as_deref()))
     }
 
-    fn keys_of(&self, name: &str) -> &[String] {
-        self.keys
-            .as_ref()
-            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
-            .map_or(&[], |(_, k)| k.as_slice())
-    }
-
     fn keys_hint(&self, name: &str) -> String {
-        self.keys_of(name).first().map_or_else(String::new, |k| util::pretty_keys(k))
+        keys::pretty(name)
     }
 
     fn sync_keys(&mut self) {
-        if self.keys.is_none() {
-            let keys: Vec<_> =
-                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(
-                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
-            );
-            self.keys = Some(keys);
-        }
+        self.keys.sync(&KEYS);
     }
 
     /// The app log, always; and each plugin log that's open, so its pane

@@ -155,18 +155,18 @@ impl UsagePlugin {
     /// Build dynamic keybinding labels for the Allowance tab from user bindings.
     fn allowance_keys(&self, labels: &Labels) -> AllowanceKeys {
         AllowanceKeys {
-            nav_down: crate::key_label(self.keys_of("list-down")),
-            nav_up: crate::key_label(self.keys_of("list-up")),
-            arrow_down: crate::key_label(self.keys_of("menu-down")),
-            arrow_up: crate::key_label(self.keys_of("menu-up")),
-            refresh: crate::key_label(self.keys_of("allowance-refresh")),
-            refresh_all: crate::key_label(self.keys_of("allowance-refresh-all")),
-            reset: crate::key_label(self.keys_of("allowance-reset")),
-            cooldown: crate::key_label(self.keys_of("allowance-clear-cooldown")),
-            check_again: crate::key_label(self.keys_of("allowance-check-again")),
-            toggle: crate::key_label(self.keys_of("allowance-toggle")),
-            confirm: crate::key_label(self.keys_of("expand")),
-            cancel: crate::key_label(self.keys_of("close-menu")),
+            nav_down: keys::label("list-down"),
+            nav_up: keys::label("list-up"),
+            arrow_down: keys::label("menu-down"),
+            arrow_up: keys::label("menu-up"),
+            refresh: keys::label("allowance-refresh"),
+            refresh_all: keys::label("allowance-refresh-all"),
+            reset: keys::label("allowance-reset"),
+            cooldown: keys::label("allowance-clear-cooldown"),
+            check_again: keys::label("allowance-check-again"),
+            toggle: keys::label("allowance-toggle"),
+            confirm: keys::label("expand"),
+            cancel: keys::label("close-menu"),
             overview: labels.overview.clone(),
         }
     }
@@ -179,7 +179,7 @@ impl UsagePlugin {
             let emitted = self.allowance.emitted();
             prune_confirm(&mut self.allowance.confirm, &emitted, None);
             if self.allowance.confirm.is_none() {
-                self.keys = None;
+                self.claimed_keys = None;
             }
         }
     }
@@ -253,7 +253,7 @@ impl UsagePlugin {
             && !active.contains(&c.view_id)
         {
             self.allowance.confirm = None;
-            self.keys = None;
+            self.claimed_keys = None;
         }
         if let Some(n) = &self.allowance.notice
             && !active.contains(&n.view_id)
@@ -375,11 +375,8 @@ impl UsagePlugin {
             div().w_full().flex_col().items_center().p(16.).child(inner)
         };
 
-        let hints = allowance_hints(
-            &keys,
-            self.allowance.confirm.as_ref().is_some_and(|c| c.view_id == view.id),
-            has_unknown_focused,
-        );
+        let confirming = self.allowance.confirm.as_ref().is_some_and(|c| c.view_id == view.id);
+        let focused = host::focused_view() == Some(view.id);
 
         div()
             .size_full()
@@ -394,18 +391,9 @@ impl UsagePlugin {
                     .scroll_y()
                     .child(body),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .px(12.)
-                    .py(4.)
-                    .border_t(1.)
-                    .border_color("border")
-                    .text_xs()
-                    .text_color("text-faint")
-                    .truncate()
-                    .child(hints),
-            )
+            .child(keys::hint_bar(focused, || {
+                [(allowance_hints(&keys, confirming, has_unknown_focused), "")]
+            }))
     }
 
     /// Render the Settings › Providers allowance card (`hal.usage/card`,
@@ -583,7 +571,7 @@ impl UsagePlugin {
                 && (c.plugin.as_str(), c.source_id.as_str()) != (key.0.as_str(), key.1.as_str())
         }) {
             self.allowance.confirm = None;
-            self.keys = None;
+            self.claimed_keys = None;
         }
         self.allowance.focused.insert(view_id, key);
         host::focus_view_itself(view_id);
@@ -599,7 +587,7 @@ impl UsagePlugin {
             }
             "allow-cancel-reset" => {
                 self.allowance.confirm = None;
-                self.keys = None;
+                self.claimed_keys = None;
                 host::request_render();
             }
             "allow-confirm-reset" if !phone => self.confirm_reset(view_id),
@@ -626,13 +614,21 @@ impl UsagePlugin {
             match name {
                 "close-menu" => {
                     self.allowance.confirm = None;
-                    self.keys = None;
+                    self.claimed_keys = None;
                     host::request_render();
                 }
                 "expand" => {
                     // Never allow a key bound to reset/clear-cooldown to confirm.
-                    let is_opener = self.keys_of("allowance-reset").iter().any(|k| k == raw_key)
-                        || self.keys_of("allowance-clear-cooldown").iter().any(|k| k == raw_key);
+                    // The caller passes `raw_key` empty on remote presses (where
+                    // the event was dispatched by declared key name, and `raw_key`
+                    // on the wire would carry this host's stroke rather than the
+                    // viewer's), so this check runs on local presses only against
+                    // this host's `host::keys_for`.
+                    let is_opener = !raw_key.is_empty()
+                        && (host::keys_for("allowance-reset").iter().any(|k| k == raw_key)
+                            || host::keys_for("allowance-clear-cooldown")
+                                .iter()
+                                .any(|k| k == raw_key));
                     if !is_opener {
                         self.confirm_reset(view);
                     }
@@ -801,7 +797,7 @@ impl UsagePlugin {
         self.allowance.focused.insert(view_id, (plugin.to_owned(), source_id.to_owned()));
         let pane_key = self.panes.key(view_id);
         host::scroll_to_node(&confirm_node_id(&pane_key, plugin, source_id));
-        self.keys = None;
+        self.claimed_keys = None;
         host::request_render();
     }
 
@@ -818,7 +814,7 @@ impl UsagePlugin {
                 now,
             );
             self.allowance.confirm = None;
-            self.keys = None;
+            self.claimed_keys = None;
             host::request_render();
             return;
         }
@@ -838,7 +834,7 @@ impl UsagePlugin {
                 })
         });
         self.allowance.confirm = None;
-        self.keys = None;
+        self.claimed_keys = None;
         if valid.is_none() {
             self.allowance.set_notice(
                 view_id,

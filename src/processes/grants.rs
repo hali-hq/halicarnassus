@@ -929,8 +929,10 @@ mod tests {
             let refused = refused.unwrap_err();
             assert!(refused.contains("declined") && refused.contains("phone"), "{refused}");
             // A computer's view is told about this computer, not "the Mac".
-            let mount =
-                crate::plugins::registry::MountContext { view_id: 1, project: None, thread: None };
+            let mount = crate::plugins::registry::MountContext {
+                view_id: 1,
+                ..crate::plugins::registry::MountContext::default()
+            };
             let desktop =
                 Some(RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 4 }, mount: Some(mount) });
             let refused = as_remote(desktop, || gate(&mut host, THREADS, "start threads", false));

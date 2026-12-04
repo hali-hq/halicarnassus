@@ -429,6 +429,7 @@ pub fn focus(id: Option<u64>, cx: &mut App) {
     if let Some(place) = place {
         super::recent::visit(&place, cx);
     }
+    crate::computers::panels::focus_changed(id, cx);
     registry::broadcast(t::HostEvent::FocusChanged(id), cx);
 }
 

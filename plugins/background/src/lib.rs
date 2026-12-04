@@ -51,9 +51,8 @@ struct Background {
     pending_settles: HashMap<String, (String, usize)>,
     /// Paths currently covered by an in-flight settle timer.
     settle_paths: HashSet<String>,
-    /// What `KEYS` are bound to now (read on first render: `keys_for` is
-    /// empty during `init`).
-    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    /// View keys (`KEYS`) claimed for the section.
+    keys: keys::ViewKeys,
     /// The section view that last handled an event, and its thread.
     view: Option<(u64, String)>,
     /// The pending tick's token. Timers outlive a reload: one an earlier
@@ -64,7 +63,7 @@ struct Background {
 
 impl Plugin for Background {
     fn manifest(&self) -> Manifest {
-        let mut m = manifest(ID, "Background")
+        let m = manifest(ID, "Background")
             .description(
                 "A thread's background commands and monitors, in the conversation's drawer",
             )
@@ -73,10 +72,7 @@ impl Plugin for Background {
             .on_phone_in(SECTION, PanelScope::Thread)
             .panel_icon(SECTION, "terminal")
             .panel(SUMMARY, "Background tasks: summary");
-        for (name, title, defaults) in KEYS {
-            m = m.key(name, title, defaults);
-        }
-        m.build()
+        keys::declare(&KEYS, m).build()
     }
 
     fn init(&mut self, _previous: Option<String>) {
@@ -196,7 +192,7 @@ impl Plugin for Background {
                 }
             }
             UiEvent::Action(action) => self.action(&action),
-            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&input.text, &key),
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&input, &key),
             _ => {}
         }
     }
@@ -204,7 +200,7 @@ impl Plugin for Background {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::KeybindingsChanged => {
-                self.keys = None;
+                self.keys.invalidate();
                 host::request_render();
             }
             HostEvent::FileChanged(handle) => {
@@ -415,27 +411,8 @@ impl Background {
         self.ticking = Some((token, ms));
     }
 
-    fn keys_of(&self, name: &str) -> &[String] {
-        self.keys
-            .as_ref()
-            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
-            .map_or(&[], |(_, k)| k.as_slice())
-    }
-
-    /// Read the keys once, and take them while the section has the keyboard.
-    fn sync_keys(&mut self) {
-        if self.keys.is_none() {
-            let keys: Vec<_> =
-                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(
-                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
-            );
-            self.keys = Some(keys);
-        }
-    }
-
     fn section(&mut self, view: &ViewInfo, thread: &str, tasks: &[BackgroundTask]) -> El {
-        self.sync_keys();
+        self.keys.sync(&KEYS);
         let selected = self.selected_index(thread, tasks);
         let now = host::now();
         let rows =
@@ -455,6 +432,7 @@ impl Background {
                     .text_color("text-faint"),
                 )
         });
+        let focused = host::focused_view() == Some(view.id);
         div()
             .size_full()
             .flex_col()
@@ -472,40 +450,24 @@ impl Background {
                     .when_some(empty, |d, e| d.child(e)),
             )
             .when(!tasks.is_empty(), |d| {
-                d.child(self.hints(on_computer(view), selected.and_then(|i| tasks.get(i))))
+                d.child(Self::hints(focused, selected.and_then(|i| tasks.get(i))))
             })
     }
 
-    /// A faint line of the keys. In a paired computer's view, the keys it
-    /// binds by default (its own keymap picks them; this Mac's bindings
-    /// mean nothing there).
-    fn hints(&self, on_computer: bool, selected: Option<&BackgroundTask>) -> El {
-        let key = |name: &str| {
-            let first = if on_computer {
-                KEYS.iter().find(|(n, ..)| *n == name).and_then(|(.., d)| d.first().copied())
-            } else {
-                self.keys_of(name).first().map(String::as_str)
-            };
-            first.map(key_label).unwrap_or_default()
-        };
-        let mut parts = vec![
-            format!("{}{} select", key("prev"), key("next")),
-            format!("{} go to call", key("reveal")),
-            format!("{} output", key("output")),
-        ];
-        if selected.is_some_and(can_stop) {
-            parts.push(format!("{} stop", key("stop")));
-        }
-        div()
-            .flex_none()
-            .px(12.)
-            .py(6.)
-            .border_t(1.)
-            .border_color("border")
-            .text_xs()
-            .text_color("text-faint")
-            .truncate()
-            .child(parts.join("  ·  "))
+    /// A faint line of the keys (keeps its height when unfocused).
+    fn hints(focused: bool, selected: Option<&BackgroundTask>) -> El {
+        keys::hint_bar(focused, || {
+            let key = keys::label;
+            let mut parts = vec![
+                (format!("{}{}", key("prev"), key("next")), "select"),
+                (key("reveal"), "go to call"),
+                (key("output"), "output"),
+            ];
+            if selected.is_some_and(can_stop) {
+                parts.push((key("stop"), "stop"));
+            }
+            parts
+        })
     }
 
     /// The selected row: the one picked, else the first.
@@ -562,16 +524,14 @@ impl Background {
     /// A key the section took while it had the keyboard: by its `name`
     /// when a paired computer pressed it (its keymap picked it), else by
     /// the keystroke this Mac binds.
-    fn key(&mut self, name: &str, key: &str) {
-        let Some((name, ..)) = KEYS.iter().find(|(n, ..)| {
-            if name.is_empty() { self.keys_of(n).iter().any(|k| k == key) } else { *n == name }
-        }) else {
+    fn key(&mut self, input: &InputState, key: &str) {
+        let Some(name) = self.keys.resolve(&KEYS, input, key) else {
             return;
         };
         let Some((_, thread)) = self.view.clone() else { return };
         let tasks = background_tasks(&thread);
         let Some(here) = self.selected_index(&thread, &tasks) else { return };
-        let step = match *name {
+        let step = match name {
             "next" => 1,
             "prev" => -1,
             other => {
@@ -595,16 +555,14 @@ fn thread_of(view: &ViewInfo) -> Option<String> {
         .or_else(|| prop(view, "thread").filter(|t| !t.is_empty()))
 }
 
-/// Whether `view` is a paired computer's view of a section here: only those
-/// come with the thread they're shown for (`view.thread`).
-fn on_computer(view: &ViewInfo) -> bool {
-    view.form_factor == FormFactor::Desktop && view.thread.as_deref().is_some_and(|t| !t.is_empty())
-}
-
 fn declare_desktop_view(view: u64) {
     interests::subscribe_view(
         view,
-        &[Interest::all(Topic::Threads), Interest::all(Topic::Keybindings)],
+        &[
+            Interest::all(Topic::Threads),
+            Interest::all(Topic::Views),
+            Interest::all(Topic::Keybindings),
+        ],
     );
 }
 
@@ -776,16 +734,6 @@ pub(crate) fn duration(secs: u64) -> String {
         0..60 => format!("{secs}s"),
         60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
         _ => format!("{}h {:02}m", secs / 3600, secs % 3600 / 60),
-    }
-}
-
-/// How a key looks in the hint line: "↓", "↩", "x".
-fn key_label(key: &str) -> String {
-    match key {
-        "down" => "↓".into(),
-        "up" => "↑".into(),
-        "enter" => "↩".into(),
-        other => other.to_owned(),
     }
 }
 

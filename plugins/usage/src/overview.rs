@@ -227,16 +227,6 @@ impl UsagePlugin {
             }
         };
 
-        let hints = [
-            "1–4 range",
-            "j/k threads",
-            "↩ timeline",
-            "g conversation",
-            &format!("{} $/tokens", labels.units),
-            &format!("{} threads", labels.menu),
-        ]
-        .join("  ·  ");
-
         div()
             .size_full()
             .flex_col()
@@ -250,18 +240,16 @@ impl UsagePlugin {
                     .scroll_y()
                     .child(body),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .px(12.)
-                    .py(4.)
-                    .border_t(1.)
-                    .border_color("border")
-                    .text_xs()
-                    .text_color("text-faint")
-                    .truncate()
-                    .child(hints),
-            )
+            .child(keys::hint_bar(host::focused_view() == Some(view.id), || {
+                [
+                    ("1–4", "range"),
+                    ("j/k", "threads"),
+                    ("↩", "timeline"),
+                    ("g", "conversation"),
+                    (labels.units.as_str(), "$/tokens"),
+                    (labels.menu.as_str(), "threads"),
+                ]
+            }))
     }
 
     fn sync_overview_scenes(
@@ -344,7 +332,7 @@ impl UsagePlugin {
                     };
                     pane.overview.project_filter = next;
                     pane.overview.selected_thread = None;
-                    self.keys = None;
+                    self.claimed_keys = None;
                 }
                 host::focus_view_itself(view);
                 true
@@ -358,7 +346,7 @@ impl UsagePlugin {
                     };
                     pane.overview.provider_filter = next;
                     pane.overview.selected_thread = None;
-                    self.keys = None;
+                    self.claimed_keys = None;
                 }
                 host::focus_view_itself(view);
                 true
@@ -368,7 +356,7 @@ impl UsagePlugin {
                     pane.overview.project_filter = None;
                     pane.overview.provider_filter = None;
                     pane.overview.selected_thread = None;
-                    self.keys = None;
+                    self.claimed_keys = None;
                 }
                 host::focus_view_itself(view);
                 true
@@ -406,7 +394,7 @@ impl UsagePlugin {
                     pane.overview.project_filter = None;
                     pane.overview.provider_filter = None;
                     pane.overview.selected_thread = None;
-                    self.keys = None;
+                    self.claimed_keys = None;
                     host::request_render();
                 }
             }

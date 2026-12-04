@@ -2939,6 +2939,11 @@ interface host {
     phone-views: func() -> list<view-entry>;
     /// The view the user last clicked in or typed into (the innermost one).
     /// Changes arrive as `host-event::focus-changed`.
+    ///
+    /// While serving a paired computer's desktop mount, returns `some(view.id)`
+    /// when that mount has keyboard focus on the paired computer (or when an
+    /// older peer never reports focus), and `none` while another view has focus
+    /// there.
     focused-view: func() -> option<u64>;
     /// Layouts: what you show in places that aren't on screen now, such as
     /// the panes of a workspace in another tab. Each call replaces the
@@ -3128,10 +3133,20 @@ interface host {
     /// (empty: nothing); none puts its defaults back. Saved, and applied at
     /// once. Fails on keys the host can't read. Built-in plugins only.
     set-keybinding: func(id: string, keys: option<list<string>>) -> result<_, string>;
-    /// What one of your declared keys (`manifest.keys`) is bound to now.
-    /// Read it again on `host-event::keybindings-changed`. Not in `init`:
-    /// the host learns your manifest when `init` returns, so it's empty then.
+    /// What one of your declared keys (`manifest.keys`) is bound to on this
+    /// host now, for claiming with `set-view-keys` and matching local key
+    /// presses. Read it again on `host-event::keybindings-changed`. Not in
+    /// `init`: the host learns your manifest when `init` returns, so it's
+    /// empty then. Always returns this host's bindings, even while rendering
+    /// a paired computer's remote view; use `hint-keys-for` (or
+    /// `hal_sdk::keys`) for key hints.
     keys-for: func(name: string) -> list<string>;
+    /// What one of your declared keys (`manifest.keys`) is bound to on the
+    /// computer viewing this panel, for drawing key hints. Inside a paired
+    /// computer's desktop mount, returns that computer's overridden chords (or
+    /// the key's manifest defaults), ignoring this host's own rebindings.
+    /// Elsewhere, returns the same chords as `keys-for`.
+    hint-keys-for: func(name: string) -> list<string>;
     /// While on, every keystroke comes to you as `ui-event::key-captured`
     /// and does nothing else, so you can record a shortcut that's already
     /// bound. Turn it off when done; it's off after your plugin reloads.

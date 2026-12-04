@@ -514,7 +514,7 @@ impl Plugin for Notifications {
                 }
             }
             UiEvent::InputKey((input, key)) if input.id.is_empty() => {
-                self.history.key(view, &key);
+                self.history.key(view, &input, &key);
             }
             UiEvent::Command(name) => {
                 let toasts = self.toasts(&host::notifications());

@@ -1707,6 +1707,31 @@ fn desktop_view_events_round_trip() {
     let Event::Toast { level, .. } = toast else { panic!() };
     assert_eq!(level, ToastLevel::Unknown);
     round_trip(&ClientMessage { id: 9, request: Request::ViewKey { view: 1, key: "e".into() } });
+    assert_eq!(
+        round_trip(&ClientMessage { id: 10, request: Request::FocusView { view: Some(2) } }),
+        json!({"id": 10, "request": "focus_view", "view": 2})
+    );
+    assert_eq!(
+        round_trip(&ClientMessage { id: 11, request: Request::FocusView { view: None } }),
+        json!({"id": 11, "request": "focus_view"})
+    );
+    let mut bindings = std::collections::BTreeMap::new();
+    bindings.insert("mention".into(), vec!["g".into()]);
+    bindings.insert("copy".into(), vec![]);
+    assert_eq!(
+        round_trip(&ClientMessage {
+            id: 12,
+            request: Request::ViewKeybindings { view: 2, keys: bindings },
+        }),
+        json!({"id": 12, "request": "view_keybindings", "view": 2, "keys": {"copy": [], "mention": ["g"]}})
+    );
+    assert_eq!(
+        round_trip(&ClientMessage {
+            id: 13,
+            request: Request::ViewKeybindings { view: 2, keys: std::collections::BTreeMap::new() },
+        }),
+        json!({"id": 13, "request": "view_keybindings", "view": 2})
+    );
 }
 
 #[test]

@@ -146,8 +146,8 @@ struct Preview {
     /// then does its going away close the page: the views-changed of the
     /// frame before it opened can arrive after it opened the page.
     seen_open: bool,
-    /// The keys bound to `KEYS` now, once asked.
-    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    /// View keys (`KEYS`).
+    keys: keys::ViewKeys,
     /// What the last button or key did ("Path copied"), shown beside the
     /// buttons for a moment, and its number: the timer that hides it hides
     /// only that one. (The app's toasts are hidden while a window is open.)
@@ -321,11 +321,7 @@ impl Plugin for Preview {
                 }
             }
             UiEvent::InputKey((input, key)) if input.id.is_empty() => {
-                let name = KEYS
-                    .iter()
-                    .map(|(name, ..)| *name)
-                    .find(|name| self.keys_of(name).contains(&key));
-                if let Some(name) = name {
+                if let Some(name) = self.keys.resolve(&KEYS, &input, &key) {
                     self.run(name.trim_start_matches("preview-"));
                 }
             }
@@ -347,7 +343,7 @@ impl Plugin for Preview {
                 }
             }
             HostEvent::KeybindingsChanged => {
-                self.keys = None;
+                self.keys.invalidate();
                 host::request_render();
             }
             _ => {}
@@ -698,9 +694,7 @@ impl Preview {
 
     /// The keys, faint, along the bottom.
     fn hints(&self) -> El {
-        let key = |name: &str| {
-            self.keys_of(name).first().map(|k| util::pretty_keys(k)).unwrap_or_default()
-        };
+        let key = keys::pretty;
         let remote = self.items.get(self.index).is_some_and(|p| hal_sdk::is_remote(p));
         let mut parts = Vec::new();
         if self.items.len() > 1 {
@@ -721,28 +715,14 @@ impl Preview {
     }
 
     fn tip(&self, title: &str, key: &str) -> String {
-        match self.keys_of(key).first() {
-            Some(k) => format!("{title} ({})", util::pretty_keys(k)),
+        match keys::first(key) {
+            Some(k) => format!("{title} ({})", util::pretty_keys(&k)),
             None => title.to_owned(),
         }
     }
 
-    fn keys_of(&self, name: &str) -> &[String] {
-        self.keys
-            .as_ref()
-            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
-            .map_or(&[], |(_, k)| k.as_slice())
-    }
-
     fn sync_keys(&mut self) {
-        if self.keys.is_none() {
-            let keys: Vec<_> =
-                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(
-                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
-            );
-            self.keys = Some(keys);
-        }
+        self.keys.sync(&KEYS);
     }
 }
 

@@ -56,6 +56,10 @@ pub struct RemoteViews {
     /// they hear `phone-views-changed`, so a code block's view mounting as
     /// the phone scrolls wakes nobody else. A cell: host calls read the app.
     listening: std::cell::RefCell<BTreeSet<String>>,
+    /// Connections that have sent `Request::FocusView` at least once. Until a
+    /// connection does, its desktop views report as focused so older clients
+    /// that never send focus messages keep showing key hints.
+    seen_focus: HashSet<u64>,
     _epoch: Option<Subscription>,
 }
 
@@ -129,6 +133,11 @@ struct RemoteView {
     /// The keys a desktop view was sent (`Event::ViewKeys`): what
     /// `Request::ViewKey` may name.
     keys: Option<Vec<wire::KeyOffer>>,
+    /// Whether this desktop view currently has keyboard focus on the client.
+    focused: bool,
+    /// The client's overridden keybindings for this view's declared keys
+    /// (`Request::ViewKeybindings`), empty when it uses defaults.
+    client_keys: std::sync::Arc<BTreeMap<String, Vec<String>>>,
     /// Terminals the phone was told have new output and hasn't asked
     /// about since (`Event::TerminalOutput`, once until it does).
     told: HashSet<String>,
@@ -205,12 +214,16 @@ impl RemoteView {
     }
 
     /// Its origin, as connection `conn`'s view `handle`: a desktop view's
-    /// with its mount ([`MountContext`]).
-    fn origin(&self, conn: u64, handle: u64) -> RemoteOrigin {
+    /// with its mount ([`MountContext`]). `seen_focus`: whether `conn` has
+    /// sent `Request::FocusView` at least once (older clients that never send
+    /// it treat every desktop view as focused).
+    fn origin(&self, conn: u64, handle: u64, seen_focus: bool) -> RemoteOrigin {
         let mount = (self.form_factor == t::FormFactor::Desktop).then(|| MountContext {
             view_id: self.view_id,
             project: self.project.clone(),
             thread: self.thread.clone(),
+            focused: !seen_focus || self.focused,
+            keybindings: self.client_keys.clone(),
         });
         RemoteOrigin { origin: PhoneOrigin { conn, view: handle }, mount }
     }
@@ -247,6 +260,7 @@ pub(super) fn init(cx: &mut App) {
         listed: BTreeMap::new(),
         unheard: BTreeSet::new(),
         listening: std::cell::RefCell::default(),
+        seen_focus: HashSet::new(),
         _epoch: Some(epoch),
     });
     crate::processes::on_output(cx, |plugin, process, _end, cx| {
@@ -743,6 +757,8 @@ fn insert(
         rows_asked: 0,
         commands: None,
         keys: None,
+        focused: false,
+        client_keys: std::sync::Arc::default(),
         told: HashSet::new(),
         scenes: Vec::new(),
         scene_versions: HashMap::new(),
@@ -831,6 +847,7 @@ pub(super) fn closed(conn: u64, cx: &mut App) {
     let Some(views) = cx.try_global::<RemoteViews>() else { return };
     let gone: Vec<((u64, u64), u64)> =
         views.views.range((conn, 0)..=(conn, u64::MAX)).map(|(k, v)| (*k, v.view_id)).collect();
+    cx.global_mut::<RemoteViews>().seen_focus.remove(&conn);
     if gone.is_empty() {
         return;
     }
@@ -852,7 +869,9 @@ pub(super) fn action(conn: u64, handle: u64, action: String, cx: &mut App) -> Re
     if !view.allows(&action) {
         return Err("That action isn't in the view.".into());
     }
-    let (plugin, info, origin) = (view.plugin.clone(), view.info(), view.origin(conn, handle));
+    let seen_focus = cx.global::<RemoteViews>().seen_focus.contains(&conn);
+    let (plugin, info, origin) =
+        (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
     registry::dispatch_remote(origin, &plugin, &info, t::UiEvent::Action(action), cx);
     Ok(())
 }
@@ -879,6 +898,7 @@ pub(super) fn input(conn: u64, handle: u64, input: Input, cx: &mut App) -> Resul
     }
     let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
     check_grant(conn, view, cx)?;
+    let seen_focus = cx.global::<RemoteViews>().seen_focus.contains(&conn);
     let view =
         cx.global_mut::<RemoteViews>().views.get_mut(&(conn, handle)).ok_or("No such view.")?;
     if !view.named.inputs.contains(&id) && !view.named_before.inputs.contains(&id) {
@@ -911,7 +931,8 @@ pub(super) fn input(conn: u64, handle: u64, input: Input, cx: &mut App) -> Resul
         wire::InputEvent::Blur | wire::InputEvent::Unknown => t::UiEvent::InputFocus((id, false)),
     };
     let changed = view.inputs_changed;
-    let (plugin, info, origin) = (view.plugin.clone(), view.info(), view.origin(conn, handle));
+    let (plugin, info, origin) =
+        (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
     registry::dispatch_remote(origin, &plugin, &info, event, cx);
     // The edit's acknowledgement (`edit`) goes with the next tree, even if
     // the plugin draws nothing new for it.
@@ -965,7 +986,9 @@ pub(super) fn run_command(
     if !view.commands.iter().flatten().any(|c| c.name == command) {
         return Err("The view doesn't offer that command.".into());
     }
-    let (plugin, info, origin) = (view.plugin.clone(), view.info(), view.origin(conn, handle));
+    let seen_focus = cx.global::<RemoteViews>().seen_focus.contains(&conn);
+    let (plugin, info, origin) =
+        (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
     registry::dispatch_remote(origin, &plugin, &info, t::UiEvent::Command(command), cx);
     Ok(())
 }
@@ -1217,7 +1240,8 @@ fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<St
     let mut last = view.rendered.take();
     // As the view's: what it asks for while rendering goes to that client
     // (or nowhere), and a desktop view's "where am I" is its mount.
-    let origin = view.origin(key.0, handle);
+    let seen_focus = cx.global::<RemoteViews>().seen_focus.contains(&key.0);
+    let origin = view.origin(key.0, handle, seen_focus);
     let rendered = registry::rendering_for_phone(|| {
         registry::as_remote(Some(origin), || {
             render_view(&view.plugin, view.view_id, size, || view.info(), &mut last, cx)
@@ -1294,10 +1318,114 @@ pub(super) fn view_key(conn: u64, handle: u64, key: &str, cx: &mut App) -> Resul
     let stroke = (cx.global::<registry::PluginRegistry>())
         .view_keystroke(&view.plugin, key, config)
         .unwrap_or_default();
-    let (plugin, info, origin) = (view.plugin.clone(), view.info(), view.origin(conn, handle));
+    let seen_focus = cx.global::<RemoteViews>().seen_focus.contains(&conn);
+    let (plugin, info, origin) =
+        (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
     let state = t::InputState { id: String::new(), text: key.to_owned(), cursor: 0 };
     let event = t::UiEvent::InputKey((state, stroke));
     registry::dispatch_remote(origin, &plugin, &info, event, cx);
+    Ok(())
+}
+
+/// `Request::FocusView`: which mounted desktop view of `conn` has the
+/// keyboard on the client (`None`: none of them). Re-renders only the views
+/// whose focus state actually changed.
+pub(super) fn focus_view(conn: u64, handle: Option<u64>, cx: &mut App) -> Result<(), String> {
+    if !desktop_allowed(conn, cx) {
+        return Err(NOT_A_COMPUTER.into());
+    }
+    if let Some(h) = handle
+        && let Some(view) = cx.global::<RemoteViews>().views.get(&(conn, h))
+        && view.form_factor != t::FormFactor::Desktop
+    {
+        return Err("Only a desktop view takes focus.".into());
+    }
+    let first = cx.global_mut::<RemoteViews>().seen_focus.insert(conn);
+    let current: Option<u64> = cx
+        .global::<RemoteViews>()
+        .views
+        .range((conn, 0)..=(conn, u64::MAX))
+        .find(|(_, v)| v.focused)
+        .map(|((_, h), _)| *h);
+    if !first && current == handle {
+        return Ok(());
+    }
+    let mut changed = Vec::new();
+    let views = &mut cx.global_mut::<RemoteViews>().views;
+    if first {
+        // Before the first FocusView, every desktop view on `conn` reported as
+        // focused: re-render every other one now that it's unfocused.
+        for ((_, h), view) in views.range_mut((conn, 0)..=(conn, u64::MAX)) {
+            if view.form_factor != t::FormFactor::Desktop {
+                continue;
+            }
+            if Some(*h) == handle {
+                view.focused = true;
+            } else {
+                view.focused = false;
+                view.rendered = None;
+                changed.push(*h);
+            }
+        }
+    } else {
+        if let Some(old) = current
+            && let Some(view) = views.get_mut(&(conn, old))
+        {
+            view.focused = false;
+            view.rendered = None;
+            changed.push(old);
+        }
+        if let Some(new) = handle
+            && let Some(view) = views.get_mut(&(conn, new))
+        {
+            view.focused = true;
+            view.rendered = None;
+            changed.push(new);
+        }
+    }
+    for h in changed {
+        refresh_view((conn, h), cx);
+    }
+    Ok(())
+}
+
+/// `Request::ViewKeybindings`: the client's overridden keybindings for a
+/// mounted desktop view's offered keys (`name -> chords`), so its key hints
+/// show what the client binds. Keeps only names in the view's `Event::ViewKeys`
+/// offers and re-renders only on change.
+pub(super) fn view_keybindings(
+    conn: u64,
+    handle: u64,
+    keys: BTreeMap<String, Vec<String>>,
+    cx: &mut App,
+) -> Result<(), String> {
+    let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    if view.form_factor != t::FormFactor::Desktop {
+        return Err("Only a desktop view takes keybindings.".into());
+    }
+    check_grant(conn, view, cx)?;
+    // Keep only key names this view actually offered (`Event::ViewKeys`).
+    let offered: HashSet<&str> = view.keys.iter().flatten().map(|k| k.name.as_str()).collect();
+    let bounded: BTreeMap<String, Vec<String>> = keys
+        .into_iter()
+        .filter(|(k, _)| offered.contains(k.as_str()))
+        .map(|(k, v)| (k, v.into_iter().filter(|s| s.len() <= 80).take(8).collect()))
+        .collect();
+    let changed = {
+        let Some(view) = cx.global_mut::<RemoteViews>().views.get_mut(&(conn, handle)) else {
+            return Ok(());
+        };
+        if *view.client_keys == bounded {
+            false
+        } else {
+            view.client_keys = std::sync::Arc::new(bounded);
+            view.rendered = None;
+            true
+        }
+    };
+    if changed {
+        refresh_view((conn, handle), cx);
+    }
     Ok(())
 }
 
@@ -1435,7 +1563,8 @@ fn send_rows(
     cx: &mut App,
 ) -> Result<Vec<String>, String> {
     let info = view.info();
-    let origin = view.origin(conn, handle);
+    let seen_focus = cx.global::<RemoteViews>().seen_focus.contains(&conn);
+    let origin = view.origin(conn, handle, seen_focus);
     let mut rows = Vec::with_capacity(keys.len());
     for key in keys {
         let rendered = registry::rendering_for_phone(|| {
@@ -2257,6 +2386,8 @@ pub fn test_mount(conn: u64, handle: u64, desktop: bool, cx: &mut App) {
         rows_asked: 0,
         commands: None,
         keys: None,
+        focused: false,
+        client_keys: std::sync::Arc::default(),
         told: HashSet::new(),
         scenes: Vec::new(),
         scene_versions: HashMap::new(),

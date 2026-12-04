@@ -207,6 +207,7 @@ pub fn set(id: &str, keys: Option<Vec<String>>, cx: &mut App) -> Result<(), Stri
     });
     super::registry::rebind_keys(cx);
     super::registry::broadcast(t::HostEvent::KeybindingsChanged, cx);
+    crate::computers::panels::keybindings_changed(cx);
     cx.refresh_windows();
     Ok(())
 }
@@ -214,18 +215,29 @@ pub fn set(id: &str, keys: Option<Vec<String>>, cx: &mut App) -> Result<(), Stri
 /// What a plugin's declared key or command `name` is bound to now.
 pub fn keys_for(plugin: &str, name: &str, cx: &App) -> Vec<String> {
     let config = cx.global::<UiConfig>();
+    let Some(defaults) = declared_defaults(plugin, name, config, cx) else {
+        return Vec::new();
+    };
+    effective(&format!("{plugin}/{name}"), &defaults, config)
+}
+
+/// What a plugin's declared key or command `name` defaults to (normalized),
+/// ignoring this Mac's `ui.json` rebindings. Used for a paired computer's
+/// remote view when that computer hasn't overridden the key.
+pub fn defaults_for(plugin: &str, name: &str, cx: &App) -> Vec<String> {
+    let config = cx.global::<UiConfig>();
+    let Some(defaults) = declared_defaults(plugin, name, config, cx) else {
+        return Vec::new();
+    };
+    defaults.iter().filter_map(|k| normalize(k)).collect()
+}
+
+fn declared_defaults(plugin: &str, name: &str, config: &UiConfig, cx: &App) -> Option<Vec<String>> {
     let registry = cx.global::<PluginRegistry>();
-    let Some(manifest) = registry.manifests(config).into_iter().find(|m| m.id == plugin) else {
-        return Vec::new();
-    };
-    let defaults: &[String] = if let Some(key) = manifest.keys.iter().find(|k| k.name == name) {
-        key.defaults.as_slice()
-    } else if let Some(cmd) = manifest.commands.iter().find(|c| c.name == name) {
-        cmd.keys.as_slice()
-    } else {
-        return Vec::new();
-    };
-    effective(&format!("{plugin}/{name}"), defaults, config)
+    let manifest = registry.manifests(config).into_iter().find(|m| m.id == plugin)?;
+    manifest.keys.iter().find(|k| k.name == name).map(|k| k.defaults.clone()).or_else(|| {
+        manifest.commands.iter().find(|c| c.name == name).map(|c| c.keys.as_slice().to_vec())
+    })
 }
 
 // ---- Capturing --------------------------------------------------------------------

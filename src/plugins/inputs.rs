@@ -398,17 +398,31 @@ fn deliver_attachments(
 }
 
 /// Route an intercepted keystroke to the focused plugin input, if it wants it.
+/// For a remote panel's input (whose `intercept` keys don't cross the wire),
+/// `escape` hands the keyboard back to the remote view itself so view keys
+/// work after leaving the input.
 pub fn intercept(key: &str, window: &mut gpui::Window, cx: &mut App) -> bool {
     let focused = cx.try_global::<Inputs>().and_then(|inputs| {
         inputs
             .map
             .iter()
-            .map(|(_, _, e)| e)
-            .find(|e| e.entity.focus_handle(cx).is_focused(window))
-            .map(|e| e.entity.clone())
+            .find(|(_, _, e)| e.entity.focus_handle(cx).is_focused(window))
+            .map(|(plugin, _, e)| (plugin.to_owned(), e.entity.clone()))
     });
     match focused {
-        Some(input) => input.update(cx, |input, cx| input.intercept_key(key, cx)),
+        Some((plugin, input)) => {
+            if input.update(cx, |input, cx| input.intercept_key(key, cx)) {
+                return true;
+            }
+            if key == "escape"
+                && crate::computers::ids::is_remote(&plugin)
+                && let Some(view) = cx.try_global::<super::screen::Screen>().and_then(|s| s.focused)
+            {
+                super::screen::focus_view_itself(view, window, cx);
+                return true;
+            }
+            false
+        }
         None => false,
     }
 }

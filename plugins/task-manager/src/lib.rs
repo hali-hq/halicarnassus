@@ -104,7 +104,7 @@ struct TaskManager {
     now: Option<UsageSample>,
     before: Option<UsageSample>,
     /// What `KEYS` are bound to now (read on first render).
-    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    keys: keys::ViewKeys,
     /// The pending tick's token. Timers outlive a reload: one an earlier
     /// instance armed has another token and is dropped, so the chains
     /// don't double up.
@@ -283,7 +283,7 @@ impl Plugin for TaskManager {
             UiEvent::Action(action) => self.action(view.map(|v| v.id).or(self.view), &action),
             UiEvent::InputKey((input, key)) if input.id.is_empty() => {
                 if let Some(id) = view.map(|v| v.id).or(self.view) {
-                    self.key(id, &key);
+                    self.key(id, &input, &key);
                 }
             }
             _ => {}
@@ -293,7 +293,7 @@ impl Plugin for TaskManager {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::KeybindingsChanged => {
-                self.keys = None;
+                self.keys.invalidate();
                 host::request_render();
             }
             HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => {
@@ -350,22 +350,8 @@ impl TaskManager {
         session::save("panes", &saved);
     }
 
-    fn keys_of(&self, name: &str) -> &[String] {
-        self.keys
-            .as_ref()
-            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
-            .map_or(&[], |(_, k)| k.as_slice())
-    }
-
     fn sync_keys(&mut self) {
-        if self.keys.is_none() {
-            let keys: Vec<_> =
-                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(
-                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
-            );
-            self.keys = Some(keys);
-        }
+        self.keys.sync(&KEYS);
     }
 
     // ---- The model ---------------------------------------------------------------
@@ -460,13 +446,11 @@ impl TaskManager {
     }
 
     /// A key the panel took while it had the keyboard.
-    fn key(&mut self, view: u64, key: &str) {
-        let Some((name, ..)) =
-            KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
-        else {
+    fn key(&mut self, view: u64, input: &InputState, key: &str) {
+        let Some(name) = self.keys.resolve(&KEYS, input, key) else {
             return;
         };
-        match *name {
+        match name {
             "next" => self.step(view, 1),
             "prev" => self.step(view, -1),
             "sort" => {
@@ -557,16 +541,11 @@ impl TaskManager {
             .get(view)
             .is_some_and(|p| p.confirm_end.as_deref() == Some(row.node.key.as_str()));
         if thread && !confirmed {
-            let key = self
-                .keys_of(if force { "force" } else { "end" })
-                .first()
-                .cloned()
-                .unwrap_or_default();
+            let key = keys::pretty(if force { "force" } else { "end" });
             let pane = self.panes.get_or_default(view);
             pane.status = Some(format!(
                 "Ending “{}” stops its agent session and any turn in progress. Press {} again to end it.",
-                row.node.label,
-                util::pretty_keys(&key)
+                row.node.label, key
             ));
             pane.confirm_end = Some(row.node.key);
             return;
@@ -660,18 +639,19 @@ impl TaskManager {
     }
 
     fn footer(&self, view: u64) -> El {
-        let key = |name: &str| {
-            self.keys_of(name).first().map(|k| util::pretty_keys(k)).unwrap_or_default()
-        };
-        let hints = [
-            format!("{}{} select", key("prev"), key("next")),
-            format!("{}{} open/close", key("collapse"), key("expand")),
-            format!("{} open thread", key("open")),
-            format!("{} end", key("end")),
-            format!("{} reload plugin", key("reload")),
-            format!("{} sort", key("sort")),
-        ];
+        let focused = host::focused_view() == Some(view);
         let status = self.panes.get(view).and_then(|p| p.status.clone());
+        let hints = keys::hint_text(focused, "  ·  ", || {
+            let key = keys::pretty;
+            [
+                (format!("{}{}", key("prev"), key("next")), "select"),
+                (format!("{}{}", key("collapse"), key("expand")), "open/close"),
+                (key("open"), "open thread"),
+                (key("end"), "end"),
+                (key("reload"), "reload plugin"),
+                (key("sort"), "sort"),
+            ]
+        });
         div()
             .flex_none()
             .flex_col()
@@ -680,15 +660,7 @@ impl TaskManager {
             .when_some(status, |d, status| {
                 d.child(div().px(12.).pt(6.).text_xs().text_color("text-muted").child(status))
             })
-            .child(
-                div()
-                    .px(12.)
-                    .py(6.)
-                    .text_xs()
-                    .text_color("text-faint")
-                    .truncate()
-                    .child(hints.join("  ·  ")),
-            )
+            .child(div().px(12.).py(6.).text_xs().text_color("text-faint").truncate().child(hints))
     }
 
     // ---- For `hal call task-manager usage` -------------------------------------------

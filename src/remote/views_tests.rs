@@ -74,6 +74,8 @@ fn view(plugin: &str) -> RemoteView {
         rows_asked: 0,
         commands: None,
         keys: None,
+        focused: false,
+        client_keys: std::sync::Arc::default(),
         told: HashSet::new(),
         scenes: Vec::new(),
         scene_versions: HashMap::new(),
@@ -1475,7 +1477,11 @@ fn a_desktop_views_effects_land_on_its_computer_by_the_dispositions() {
         );
         let origin = RemoteOrigin {
             origin: PhoneOrigin { conn: 2, view: 1 },
-            mount: Some(MountContext { view_id: 77, project: Some("/site".into()), thread: None }),
+            mount: Some(MountContext {
+                view_id: 77,
+                project: Some("/site".into()),
+                ..MountContext::default()
+            }),
         };
         let spec = t::NotificationSpec {
             key: "k".into(),
@@ -1564,7 +1570,7 @@ fn an_effect_for_a_view_thats_gone_lands_nowhere() {
         let (rx, device) = computer(2, true, cx);
         let origin = |view| RemoteOrigin {
             origin: PhoneOrigin { conn: 2, view },
-            mount: Some(MountContext { view_id: 1, project: None, thread: None }),
+            mount: Some(MountContext { view_id: 1, ..MountContext::default() }),
         };
         // A delayed `open` (a timer's, a worker reply's) after its view was
         // unmounted: nothing reaches the computer, the data still applies.
@@ -1655,4 +1661,77 @@ fn a_computer_is_offered_no_launcher_that_acts_when_drawn() {
     assert!(!super::offered_entry(&entry("about:new", false)));
     assert!(!super::offered_entry(&entry("hal.github-pr:new", false)));
     assert!(!super::offered_entry(&entry("me.thing:new", false)), "unflagged launcher stays out");
+}
+
+#[test]
+fn focus_view_and_keybindings_are_desktop_only_and_track_state() {
+    let (app, _phone_rx) = app();
+    app.update(|cx| {
+        let (_rx, _device) = computer(2, true, cx);
+        cx.global_mut::<registry::PluginRegistry>().ready = false;
+        test_mount(2, 10, true, cx);
+        test_mount(2, 11, true, cx);
+        for handle in [10, 11] {
+            cx.global_mut::<RemoteViews>().views.get_mut(&(2, handle)).unwrap().pending = true;
+        }
+        // Phone connection (conn 1) is refused.
+        assert!(super::focus_view(1, Some(10), cx).is_err());
+
+        // Before the first FocusView on a connection (older client compatibility),
+        // views report focused = true so hints keep showing.
+        {
+            let rv = cx.global::<RemoteViews>();
+            assert!(!rv.seen_focus.contains(&2));
+            assert!(rv.views[&(2, 10)].origin(2, 10, false).mount.unwrap().focused);
+            assert!(rv.views[&(2, 11)].origin(2, 11, false).mount.unwrap().focused);
+        }
+
+        // Focus view 10, then move to 11, then clear.
+        super::focus_view(2, Some(10), cx).unwrap();
+        assert!(cx.global::<RemoteViews>().seen_focus.contains(&2));
+        assert!(cx.global::<RemoteViews>().views[&(2, 10)].focused);
+        assert!(!cx.global::<RemoteViews>().views[&(2, 11)].focused);
+        assert!(
+            cx.global::<RemoteViews>().views[&(2, 10)].origin(2, 10, true).mount.unwrap().focused
+        );
+        assert!(
+            !cx.global::<RemoteViews>().views[&(2, 11)].origin(2, 11, true).mount.unwrap().focused
+        );
+
+        // Repeating the same focus is a no-op.
+        super::focus_view(2, Some(10), cx).unwrap();
+        assert!(cx.global::<RemoteViews>().views[&(2, 10)].focused);
+
+        super::focus_view(2, Some(11), cx).unwrap();
+        assert!(!cx.global::<RemoteViews>().views[&(2, 10)].focused);
+        assert!(cx.global::<RemoteViews>().views[&(2, 11)].focused);
+
+        super::focus_view(2, None, cx).unwrap();
+        assert!(!cx.global::<RemoteViews>().views[&(2, 10)].focused);
+        assert!(!cx.global::<RemoteViews>().views[&(2, 11)].focused);
+
+        // Keybinding overrides are filtered to keys offered on the view and rejected on phones.
+        cx.global_mut::<RemoteViews>().views.get_mut(&(2, 10)).unwrap().keys =
+            Some(vec![proto::KeyOffer { name: "mention".into(), defaults: vec!["m".into()] }]);
+        let mut keys = BTreeMap::new();
+        keys.insert("mention".into(), vec!["g".into()]);
+        keys.insert("unoffered".into(), vec!["z".into()]);
+        super::view_keybindings(2, 10, keys.clone(), cx).unwrap();
+        let stored = &*cx.global::<RemoteViews>().views[&(2, 10)].client_keys;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored.get("mention"), Some(&vec!["g".into()]));
+        assert!(!stored.contains_key("unoffered"));
+        test_mount(1, 20, false, cx);
+        assert!(super::view_keybindings(1, 20, keys, cx).is_err());
+
+        // A desktop remote render's SetViewKeys passes through as a normal host effect
+        // (B's local bindings come from host::keys_for, never A's overrides).
+        let origin = cx.global::<RemoteViews>().views[&(2, 10)].origin(2, 10, true);
+        let kept = phone_effects("p", &origin, vec![Effect::SetViewKeys(vec!["m".into()])], cx);
+        assert!(matches!(kept.as_slice(), [Effect::SetViewKeys(ks)] if ks == &["m"]));
+
+        // Closing the connection forgets its focus-tracking bit.
+        super::closed(2, cx);
+        assert!(!cx.global::<RemoteViews>().seen_focus.contains(&2));
+    });
 }

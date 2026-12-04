@@ -341,7 +341,7 @@ struct History {
     waiting: bool,
     /// Default "all branches" setting for new panes (persisted in `kv`).
     all: bool,
-    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    keys: keys::ViewKeys,
     /// The view that last handled an event: (view id, repository).
     view: Option<(u64, String)>,
     /// Give the next history view drawn the keyboard (just opened).
@@ -596,7 +596,7 @@ impl Plugin for History {
                 ),
             },
             UiEvent::Action(action) => self.action(&action),
-            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&key),
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&input, &key),
             // In the search box: ↩ searches and hands the keyboard back,
             // Esc hands it back (and clears an empty search), ↑↓ pick commits.
             UiEvent::InputKey((input, key)) if input.id.starts_with(SEARCH_PREFIX) => {
@@ -619,6 +619,14 @@ impl Plugin for History {
                     "up" => self.step(&pane_key, -1),
                     _ => {}
                 }
+            }
+            UiEvent::InputSubmit(input) if input.id.starts_with(SEARCH_PREFIX) => {
+                let Some(raw_key) = input.id.strip_prefix(SEARCH_PREFIX) else {
+                    return;
+                };
+                let pane_key = self.panes.resolve_key(raw_key);
+                self.search(&pane_key, input.text.trim());
+                self.focus_pane(&pane_key);
             }
             UiEvent::SplitResized((id, sizes)) => {
                 if let Some(pane_key) = id.strip_prefix("split:") {
@@ -663,7 +671,7 @@ impl Plugin for History {
                 self.kick(0);
             }
             HostEvent::KeybindingsChanged => {
-                self.keys = None;
+                self.keys.invalidate();
                 host::request_render();
             }
             HostEvent::ViewsChanged | HostEvent::PhoneViewsChanged => self.forget_closed(),
@@ -1412,6 +1420,7 @@ impl History {
             "select" => {
                 if let Ok(ix) = arg.parse() {
                     self.select(&pane_key, ix);
+                    self.focus_pane(&pane_key);
                 }
             }
             "go" => self.go_to(&pane_key, arg),
@@ -1451,33 +1460,17 @@ impl History {
         }
     }
 
-    fn keys_of(&self, name: &str) -> &[String] {
-        self.keys
-            .as_ref()
-            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
-            .map_or(&[], |(_, k)| k.as_slice())
-    }
-
     fn sync_keys(&mut self) {
-        if self.keys.is_none() {
-            let keys: Vec<_> =
-                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(
-                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
-            );
-            self.keys = Some(keys);
-        }
+        self.keys.sync(&KEYS);
     }
 
-    fn key(&mut self, key: &str) {
-        let Some((name, ..)) =
-            KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
-        else {
+    fn key(&mut self, input: &InputState, key: &str) {
+        let Some(name) = self.keys.resolve(&KEYS, input, key) else {
             return;
         };
         let Some(pane_key) = self.current_pane_key() else { return };
         let page = PAGE_ROWS as isize;
-        match *name {
+        match name {
             "next" => self.step(&pane_key, 1),
             "prev" => self.step(&pane_key, -1),
             "page-down" => self.step(&pane_key, page),
@@ -1574,40 +1567,24 @@ impl History {
         } else {
             split(split_id(pane_key), Axis::Vertical, pane.split.clone()).child(log).child(detail)
         };
-        let hints = [
-            format!(
-                "{}{} commits",
-                key_label(self.keys_of("prev")),
-                key_label(self.keys_of("next"))
-            ),
-            format!(
-                "{}{} files",
-                key_label(self.keys_of("prev-file")),
-                key_label(self.keys_of("next-file"))
-            ),
-            format!("{} parent", key_label(self.keys_of("parent"))),
-            format!("{} search", key_label(self.keys_of("search"))),
-            format!("{} copy hash", key_label(self.keys_of("copy"))),
-            format!("{} mention", key_label(self.keys_of("mention"))),
-        ];
+        let focused = host::focused_view() == Some(view.id);
+        let hint_bar = keys::hint_bar(focused, || {
+            [
+                (format!("{}{}", keys::label("prev"), keys::label("next")), "commits"),
+                (format!("{}{}", keys::label("prev-file"), keys::label("next-file")), "files"),
+                (keys::label("parent"), "parent"),
+                (keys::label("search"), "search"),
+                (keys::label("copy"), "copy hash"),
+                (keys::label("mention"), "mention"),
+            ]
+        });
         div()
             .size_full()
             .flex_col()
             .on_click(action("focus", view.id))
             .child(toolbar)
             .child(div().flex_1().min_h_0().child(body))
-            .child(
-                div()
-                    .flex_none()
-                    .px(12.)
-                    .py(4.)
-                    .border_t(1.)
-                    .border_color("border")
-                    .text_xs()
-                    .text_color("text-faint")
-                    .truncate()
-                    .child(hints.join("  ·  ")),
-            )
+            .child(hint_bar)
     }
 
     fn toolbar(&self, pane_key: &str, dir: &str, pane: &PaneState) -> El {
@@ -1619,10 +1596,8 @@ impl History {
         } else {
             None
         };
-        let all_tip = format!(
-            "Every branch and tag, not just HEAD's history ({})",
-            key_label(self.keys_of("all"))
-        );
+        let all_tip =
+            format!("Every branch and tag, not just HEAD's history ({})", keys::label("all"));
         div()
             .flex_none()
             .flex_row()
@@ -1658,7 +1633,7 @@ impl History {
                         div().flex_1().min_w_0().text_sm().child(
                             text_input(
                                 search_input(pane_key),
-                                format!("Search messages ({})", key_label(self.keys_of("search"))),
+                                format!("Search messages ({})", keys::label("search")),
                             )
                             .max_lines(1)
                             .intercept(&["escape", "enter", "up", "down"]),
@@ -2290,19 +2265,6 @@ fn split_path(path: &str) -> (&str, &str) {
 
 fn file_name(path: &str) -> &str {
     split_path(path.trim_end_matches('/')).1
-}
-
-/// How keys look in the hint line: "↑↓", "↩".
-fn key_label(keys: &[String]) -> String {
-    match keys.first().map(String::as_str) {
-        Some("down") => "↓".into(),
-        Some("up") => "↑".into(),
-        Some("enter") => "↩".into(),
-        Some("pagedown") => "⇟".into(),
-        Some("pageup") => "⇞".into(),
-        Some(other) => other.to_owned(),
-        None => String::new(),
-    }
 }
 
 export_plugin!(History);

@@ -490,6 +490,19 @@ fn key_offers_of(
             out.push(offer);
         }
     }
+    // Declared keys unbound on this host (or all declared keys when no local
+    // view has registered strokes here yet, e.g. a headless host) are still
+    // offered so the paired computer's own keymap can bind them.
+    for k in declared {
+        let unbound =
+            super::keys::effective(&format!("{plugin}/{}", k.name), &k.defaults, config).is_empty();
+        if (view_keys.is_empty() || unbound) && !out.iter().any(|o| o.name == k.name) {
+            out.push(hal_remote_proto::KeyOffer {
+                name: k.name.clone(),
+                defaults: k.defaults.clone(),
+            });
+        }
+    }
     out
 }
 
@@ -1704,16 +1717,19 @@ thread_local! {
 }
 
 /// Where a paired computer's desktop view is shown: the plugin's view id
-/// for it, and the project and thread on this Mac it's shown for. While
-/// the host renders it, handles one of its events, or a timer or worker
-/// reply it led to, `active-thread`, `current-workspace` and
-/// `focused-view` answer from this, not from this Mac's window (which may
-/// show something else, or not exist on a headless Mac).
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// for it, the project and thread on this Mac it's shown for, whether it has
+/// keyboard focus on that computer, and any keybindings that computer
+/// overrides. While the host renders it, handles one of its events, or a
+/// timer or worker reply it led to, `active-thread`, `current-workspace`,
+/// `focused-view` and `keys-for` answer from this, not from this Mac's window
+/// (which may show something else, or not exist on a headless Mac).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MountContext {
     pub view_id: u64,
     pub project: Option<String>,
     pub thread: Option<String>,
+    pub focused: bool,
+    pub keybindings: std::sync::Arc<std::collections::BTreeMap<String, Vec<String>>>,
 }
 
 /// The desktop view being served now, if any (see [`MountContext`]).
@@ -3689,6 +3705,7 @@ pub(crate) mod tests {
                 view_id: 99,
                 project: Some("/p".into()),
                 thread: Some("t-1".into()),
+                ..MountContext::default()
             }),
         };
         app.update(|cx| {
@@ -3716,7 +3733,11 @@ pub(crate) mod tests {
         let app = bare_app();
         let origin = RemoteOrigin {
             origin: PhoneOrigin { conn: 3, view: 6 },
-            mount: Some(MountContext { view_id: 9, project: None, thread: Some("t".into()) }),
+            mount: Some(MountContext {
+                view_id: 9,
+                thread: Some("t".into()),
+                ..MountContext::default()
+            }),
         };
         app.update(|cx| {
             rendering_for_phone(|| {
@@ -3742,7 +3763,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_mount_answers_where_am_i_only_while_its_view_is_served() {
-        let mount = MountContext { view_id: 5, project: Some("/p".into()), thread: None };
+        let mount =
+            MountContext { view_id: 5, project: Some("/p".into()), ..MountContext::default() };
         let origin =
             RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: Some(mount.clone()) };
         assert_eq!(mount_context(), None);
@@ -3761,7 +3783,8 @@ pub(crate) mod tests {
     #[test]
     fn a_desktop_view_isnt_a_phones_for_channels() {
         let phone = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: None };
-        let mount = MountContext { view_id: 5, project: Some("/p".into()), thread: None };
+        let mount =
+            MountContext { view_id: 5, project: Some("/p".into()), ..MountContext::default() };
         let desktop = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 3 }, mount: Some(mount) };
         assert!(!for_phone());
         assert!(as_remote(Some(phone.clone()), for_phone));
@@ -4119,6 +4142,17 @@ pub(crate) mod tests {
         assert_eq!(stroke("q"), None);
         // Not taken by the views now: nothing to hand it.
         assert_eq!(keystroke_of("hal.background", &declared, &[], "stop", &config), None);
+
+        // Unbound on this host: still offered so a paired computer's bindings apply.
+        let mut unbound = UiConfig::default();
+        unbound.keybindings.insert("hal.background/stop".into(), Vec::new());
+        let offers = key_offers_of("hal.background", &declared, &["escape".to_owned()], &unbound);
+        assert!(offers.iter().any(|o| o.name == "stop" && o.defaults == ["shift-s"]));
+
+        // Headless host (no local view has called set_view_keys yet): declared keys are offered.
+        let offers = key_offers_of("hal.background", &declared, &[], &config);
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].name, "stop");
     }
 
     #[test]

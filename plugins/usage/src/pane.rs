@@ -23,7 +23,7 @@ use hal_sdk::{
 };
 
 use crate::{
-    KIND, LAYOUTS, PANE_TITLE, UsagePlugin, display_cost, display_signed_cost, key_label,
+    KIND, LAYOUTS, PANE_TITLE, UsagePlugin, display_cost, display_signed_cost,
     model::{self, Axis, Bar, BarId, MarkerKind, Scale, Tokens, Usage},
     overview::OverviewState,
     sub_tokens,
@@ -323,7 +323,7 @@ pub(crate) struct Labels {
     pub(crate) this_thread: String,
     pub(crate) overview: String,
     pub(crate) menu: String,
-    pub(crate) hints: String,
+    pub(crate) hints: Vec<(String, &'static str)>,
 }
 
 impl UsagePlugin {
@@ -412,22 +412,11 @@ impl UsagePlugin {
             .on_click(action("focus", view.id))
             .child(header)
             .child(div().flex_1().min_h_0().scroll_y().child(body))
-            .child(
-                div()
-                    .flex_none()
-                    .px(12.)
-                    .py(4.)
-                    .border_t(1.)
-                    .border_color("border")
-                    .text_xs()
-                    .text_color("text-faint")
-                    .truncate()
-                    .child(labels.hints),
-            )
+            .child(keys::hint_bar(host::focused_view() == Some(view.id), || labels.hints))
     }
 
     fn labels(&self) -> Labels {
-        let key = |name: &str| key_label(self.keys_of(name));
+        let key = keys::label;
         Labels {
             expand: key("expand"),
             goto: key("goto"),
@@ -437,18 +426,17 @@ impl UsagePlugin {
             this_thread: key("this-thread"),
             overview: key("overview"),
             menu: key("menu"),
-            hints: [
-                format!("{} overview", key("overview")),
-                format!("{}{} bars", key("prev"), key("next")),
-                format!("{}{} markers", key("prev-marker"), key("next-marker")),
-                format!("{} expand", key("expand")),
-                format!("{} go to message", key("goto")),
-                format!("{}{} zoom", key("zoom-in"), key("zoom-out")),
-                format!("{} fit", key("fit")),
-                format!("{} $/tokens", key("units")),
-                format!("{} threads", key("menu")),
-            ]
-            .join("  ·  "),
+            hints: vec![
+                (key("overview"), "overview"),
+                (format!("{}{}", key("prev"), key("next")), "bars"),
+                (format!("{}{}", key("prev-marker"), key("next-marker")), "markers"),
+                (key("expand"), "expand"),
+                (key("goto"), "go to message"),
+                (format!("{}{}", key("zoom-in"), key("zoom-out")), "zoom"),
+                (key("fit"), "fit"),
+                (key("units"), "$/tokens"),
+                (key("menu"), "threads"),
+            ],
         }
     }
 
@@ -643,13 +631,13 @@ impl UsagePlugin {
                     pane.menu = !pane.menu;
                     pane.menu_at = 0;
                 }
-                self.keys = None;
+                self.claimed_keys = None;
             }
             "close-menu" => {
                 if let Some(pane) = self.panes.get_mut(view) {
                     pane.menu = false;
                 }
-                self.keys = None;
+                self.claimed_keys = None;
             }
             "source" => self.switch(view, &Source::parse(arg)),
             // "bar:<turn>|<request or ->": select it; again, expand or collapse it.
@@ -794,7 +782,7 @@ impl UsagePlugin {
         if name == "menu" {
             pane.menu = !pane.menu;
             pane.menu_at = 0;
-            self.keys = None;
+            self.claimed_keys = None;
             host::request_render();
             return true;
         }
@@ -820,7 +808,7 @@ impl UsagePlugin {
             // The chart's keys would act on it behind the menu.
             _ => return true,
         }
-        self.keys = None;
+        self.claimed_keys = None;
         host::request_render();
         true
     }
@@ -829,7 +817,7 @@ impl UsagePlugin {
     pub(crate) fn switch(&mut self, view: u64, to: &Source) {
         let Some(pane) = self.panes.get_mut(view) else { return };
         pane.menu = false;
-        self.keys = None;
+        self.claimed_keys = None;
         let to = to.reference();
         if pane.reference != to {
             host::call_plugin(LAYOUTS, "show-instead", &[pane.reference.clone(), to]);

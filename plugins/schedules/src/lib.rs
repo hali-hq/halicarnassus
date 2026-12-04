@@ -188,7 +188,7 @@ impl Plugin for Schedules {
             HostEvent::TurnFinished(thread) => self.turn_finished(&thread),
             HostEvent::ThreadInput(input) => self.thread_input(&input.thread, input.pending),
             HostEvent::ThreadDeleted(thread) => self.thread_gone(&thread),
-            HostEvent::KeybindingsChanged => self.ui.keys = None,
+            HostEvent::KeybindingsChanged => self.ui.keys.invalidate(),
             _ => {}
         }
     }

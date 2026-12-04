@@ -1150,9 +1150,9 @@ impl Host for HostState {
     }
 
     fn focused_view(&mut self) -> Option<u64> {
-        // A paired computer's desktop view is where its user is.
+        // A paired computer's desktop view reports whether it has focus there.
         if let Some(mount) = super::registry::mount_context() {
-            return Some(mount.view_id);
+            return mount.focused.then_some(mount.view_id);
         }
         self.reads("focused-view", &[Topic::Views], Read::List);
         self.app().try_global::<super::screen::Screen>().and_then(|s| s.focused)
@@ -1359,6 +1359,18 @@ impl Host for HostState {
     }
     fn keys_for(&mut self, name: String) -> Vec<String> {
         self.reads("keys-for", &[Topic::Keybindings], Read::List);
+        let plugin = self.plugin_id.clone();
+        super::keys::keys_for(&plugin, &name, self.app())
+    }
+    fn hint_keys_for(&mut self, name: String) -> Vec<String> {
+        if let Some(mount) = super::registry::mount_context() {
+            if let Some(keys) = mount.keybindings.get(&name) {
+                return keys.clone();
+            }
+            let plugin = self.plugin_id.clone();
+            return super::keys::defaults_for(&plugin, &name, self.app());
+        }
+        self.reads("hint-keys-for", &[Topic::Keybindings], Read::List);
         let plugin = self.plugin_id.clone();
         super::keys::keys_for(&plugin, &name, self.app())
     }
@@ -3040,7 +3052,7 @@ mod tests {
             host.plugin_id = "hal.remote".into();
             host.source = Some((Origin::Builtin, "remote".into()));
             assert!(host.builtin_only("pair phones").is_ok(), "here, it may");
-            let mount = MountContext { view_id: 1, project: None, thread: None };
+            let mount = MountContext { view_id: 1, ..MountContext::default() };
             let desktop =
                 RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: Some(mount) };
             let err = as_remote(Some(desktop), || host.builtin_only("pair phones")).unwrap_err();
@@ -3068,6 +3080,8 @@ mod tests {
                 view_id: 42,
                 project: Some("/srv/x".into()),
                 thread: Some("t-9".into()),
+                focused: true,
+                ..MountContext::default()
             };
             let origin =
                 RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 3 }, mount: Some(mount) };
@@ -3080,18 +3094,63 @@ mod tests {
                 );
                 assert_eq!(Host::focused_view(&mut host), Some(42));
             });
-            // A project's view: the project, no thread.
-            let mount = MountContext { view_id: 43, project: Some("/srv/x".into()), thread: None };
+            // An unfocused project view: the project, no thread, not focused.
+            let mount = MountContext {
+                view_id: 43,
+                project: Some("/srv/x".into()),
+                ..MountContext::default()
+            };
             let origin =
                 RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 4 }, mount: Some(mount) };
             as_remote(Some(origin), || {
                 assert_eq!(Host::active_thread(&mut host), None);
                 let here = Host::current_workspace(&mut host).expect("its mount");
                 assert_eq!((here.project.as_deref(), here.thread), (Some("/srv/x"), None));
+                assert_eq!(Host::focused_view(&mut host), None);
             });
             // Not serving one: the window's answer (none here, no window).
             assert_eq!(Host::focused_view(&mut host), None);
             assert!(Host::current_workspace(&mut host).is_none());
+        });
+    }
+
+    #[test]
+    fn remote_desktop_hint_keys_for_uses_client_overrides_while_keys_for_stays_local() {
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        use super::super::config::UiConfig;
+        use super::super::registry::{MountContext, Origin, PhoneOrigin, RemoteOrigin, as_remote};
+
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let mut config = UiConfig::default();
+            config.keybindings.insert("hal.git-history/mention".into(), vec!["x".into()]);
+            cx.set_global(config);
+            let entry = registry::tests::entry("git-history", Origin::Builtin, "hal.git-history");
+            cx.set_global(registry::tests::registry(vec![entry]));
+
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "hal.git-history".into();
+            let local_mention = Host::keys_for(&mut host, "mention".into());
+
+            let mut client = BTreeMap::new();
+            client.insert("mention".into(), vec!["g".into()]);
+            client.insert("copy".into(), Vec::new());
+            let mount = MountContext {
+                view_id: 7,
+                keybindings: Arc::new(client),
+                ..MountContext::default()
+            };
+            let origin =
+                RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: Some(mount) };
+            as_remote(Some(origin), || {
+                // Hints reflect the viewing computer's overrides (and unbinding).
+                assert_eq!(Host::hint_keys_for(&mut host, "mention".into()), vec!["g"]);
+                assert!(Host::hint_keys_for(&mut host, "copy".into()).is_empty());
+                // `keys_for` always reflects this host's own bindings, never A's.
+                assert_eq!(Host::keys_for(&mut host, "mention".into()), local_mention);
+            });
         });
     }
 

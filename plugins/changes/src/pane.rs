@@ -24,8 +24,8 @@ use hal_sdk::{
 };
 
 use crate::{
-    Changes, LAYOUTS, PANE_KIND, PANE_TITLE, Scanned, file_name, key_label, message,
-    no_changes_hint, tick, what_it_is,
+    Changes, LAYOUTS, PANE_KIND, PANE_TITLE, Scanned, file_name, message, no_changes_hint, tick,
+    what_it_is,
 };
 
 /// The launcher's id: a new pane's picker and ⌘K list it.
@@ -244,7 +244,7 @@ impl Changes {
             .on_click(action("focus", view.id))
             .child(header)
             .child(div().flex_1().min_h_0().child(body))
-            .child(self.pane_hints(view.id))
+            .child(self.pane_hints(view.id, host::focused_view() == Some(view.id)))
     }
 
     /// Have the host index `folder`, once, so it says `files-changed` when
@@ -367,8 +367,8 @@ impl Changes {
             title = title.child(self.source_menu(source, scan));
         }
         let running = state.is_some_and(|s| s.running);
-        let group_tip = format!("Group by folder ({})", key_label(self.keys_of("group")));
-        let tree_tip = format!("Show folders as a tree ({})", key_label(self.keys_of("tree")));
+        let group_tip = format!("Group by folder ({})", keys::label("group"));
+        let tree_tip = format!("Show folders as a tree ({})", keys::label("tree"));
         div()
             .flex_none()
             .flex_row()
@@ -415,7 +415,7 @@ impl Changes {
             .when_some(folder, |d, folder| {
                 d.child(
                     icon_button("refresh")
-                        .tooltip(format!("Ask git again ({})", key_label(self.keys_of("refresh"))))
+                        .tooltip(format!("Ask git again ({})", keys::label("refresh")))
                         .on_click(action("refresh", folder)),
                 )
             })
@@ -430,7 +430,7 @@ impl Changes {
             .scroll_y()
             .child(
                 ui::menu_item("Follow the workspace you're in")
-                    .hint(key_label(self.keys_of("follow")))
+                    .hint(keys::label("follow"))
                     .selected(*source == Source::Follow)
                     .on_click(action("source", FOLLOW)),
             );
@@ -439,7 +439,7 @@ impl Changes {
             let tip = host::thread(thread).and_then(|t| t.title).unwrap_or_default();
             menu = menu.child(
                 ui::menu_item("The thread you're in")
-                    .hint(key_label(self.keys_of("this-thread")))
+                    .hint(keys::label("this-thread"))
                     .selected(*source == to)
                     .tooltip(tip)
                     .on_click(action("source", to.id())),
@@ -447,11 +447,7 @@ impl Changes {
         }
         let worktrees = scan.map_or(&[][..], |s| &s.worktrees[..]);
         if !worktrees.is_empty() {
-            let keys = format!(
-                "{} {}",
-                key_label(self.keys_of("prev-worktree")),
-                key_label(self.keys_of("next-worktree"))
-            );
+            let keys = format!("{} {}", keys::label("prev-worktree"), keys::label("next-worktree"));
             menu = menu.child(ui::menu_heading_with_hint("Worktrees", keys));
         }
         for worktree in worktrees {
@@ -468,26 +464,19 @@ impl Changes {
         menu
     }
 
-    fn pane_hints(&self, view: u64) -> El {
-        let key = |name: &str| key_label(self.keys_of(name));
-        let mut hints = vec![format!("{}{} files", key("prev"), key("next"))];
-        hints.extend(self.fold_hint(Some(view)));
-        hints.extend([
-            format!("{} open", key("open-file")),
-            format!("{} worktree", key("next-worktree")),
-            format!("{} follow", key("follow")),
-            format!("{} refresh", key("refresh")),
-        ]);
-        div()
-            .flex_none()
-            .px(12.)
-            .py(4.)
-            .border_t(1.)
-            .border_color("border")
-            .text_xs()
-            .text_color("text-faint")
-            .truncate()
-            .child(hints.join("  ·  "))
+    fn pane_hints(&self, view: u64, focused: bool) -> El {
+        keys::hint_bar(focused, || {
+            let key = keys::label;
+            let mut hints = vec![(format!("{}{}", key("prev"), key("next")), "files")];
+            hints.extend(self.fold_hint(Some(view)));
+            hints.extend([
+                (key("open-file"), "open"),
+                (key("next-worktree"), "worktree"),
+                (key("follow"), "follow"),
+                (key("refresh"), "refresh"),
+            ]);
+            hints
+        })
     }
 
     /// The pane's own clicks; `false` for ones it shares with the other views.

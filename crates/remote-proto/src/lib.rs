@@ -492,6 +492,23 @@ pub enum Request {
     /// [`Feature::DesktopViews`]. Answered with [`Response::Done`], or an
     /// error for a key the view doesn't take.
     ViewKey { view: u64, key: String },
+    /// Which mounted desktop view has the keyboard on the client (`None`:
+    /// none of this computer's views). Only with [`Feature::DesktopViews`].
+    /// Answered with [`Response::Done`].
+    FocusView {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<u64>,
+    },
+    /// The client's effective keybindings for a mounted desktop view's
+    /// declared keys (`name -> chords`, empty if unbound on the client), so
+    /// the host's key hints show what the client actually binds. Keys left
+    /// out use the plugin's defaults. Only with [`Feature::DesktopViews`].
+    /// Answered with [`Response::Done`].
+    ViewKeybindings {
+        view: u64,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        keys: std::collections::BTreeMap<String, Vec<String>>,
+    },
     /// The screen of a terminal in the view's tree
     /// ([`view::NodeKind::TerminalText`]), as text. Answered with
     /// [`Response::TerminalScreen`].

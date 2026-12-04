@@ -20,7 +20,7 @@
 //! drawn from a tree of an older connection are refused; offline, nothing
 //! goes at all.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{App, ClipboardItem, Entity, SharedString, WeakEntity};
@@ -195,6 +195,9 @@ pub struct Desktop {
     effects: Vec<Effect>,
     /// Views whose keys changed, with all of them now.
     keys: HashMap<u64, Vec<proto::KeyOffer>>,
+    /// The mounted view on this server that currently has keyboard focus on
+    /// this Mac, if any.
+    focused: Option<u64>,
     /// `ListRows` asked and not answered, by their tags (from [`ROWS_TAG`]
     /// up): the view, list and keys, asked for again after an error.
     rows_asked: HashMap<u64, (u64, String, Vec<String>)>,
@@ -217,6 +220,7 @@ impl Default for Desktop {
             welcome_catalog: None,
             effects: Vec::new(),
             keys: HashMap::new(),
+            focused: None,
             rows_asked: HashMap::new(),
             next_rows_tag: ROWS_TAG,
         }
@@ -277,6 +281,7 @@ impl Extension for Desktop {
 
     fn welcome(&mut self, _host_version: &str, _catalog: Option<proto::Catalog>, out: &mut ExtOut) {
         // A desktop mounts from the computer catalog, never the phone's.
+        let desktop_views = self.welcome_catalog.is_some();
         let (mounts, _) = self.mounts.welcome(self.welcome_catalog.take());
         self.keys.clear();
         self.rows_asked.clear();
@@ -284,6 +289,10 @@ impl Extension for Desktop {
             let Request::MountView { view, .. } = &request else { continue };
             let view = *view;
             out.send(request, Some(view));
+        }
+        if desktop_views {
+            let view = self.focused.filter(|v| self.mounts.spec(*v).is_some());
+            out.send(Request::FocusView { view }, None);
         }
         out.changed();
     }
@@ -384,6 +393,7 @@ impl Extension for Desktop {
     fn clear(&mut self) {
         self.mounts.forget(FORGOTTEN);
         self.keys.clear();
+        self.focused = None;
         self.effects.clear();
         self.rows_asked.clear();
     }
@@ -453,6 +463,9 @@ impl Desktop {
     pub fn mount(s: &mut Session, view: u64, spec: MountSpec) {
         if let Some(request) = s.ext_mut().mounts.mount_as(view, spec) {
             s.send_tagged(request, Some(view));
+            if s.ext().focused == Some(view) && s.granted(proto::Feature::DesktopViews) {
+                s.send_tagged(Request::FocusView { view: Some(view) }, None);
+            }
         }
     }
 
@@ -465,6 +478,9 @@ impl Desktop {
 
     pub fn unmount(s: &mut Session, view: u64) {
         s.ext_mut().keys.remove(&view);
+        if s.ext().focused == Some(view) {
+            s.ext_mut().focused = None;
+        }
         if let Some(request) = s.ext_mut().mounts.unmount(view) {
             s.send_tagged(request, None);
         }
@@ -539,6 +555,32 @@ impl Desktop {
     pub fn key(s: &mut Session, view: u64, generation: u64, key: String) {
         if Self::current(s, view, generation) && s.granted(proto::Feature::DesktopViews) {
             s.send_tagged(Request::ViewKey { view, key }, None);
+        }
+    }
+
+    /// Tell the paired computer which of its mounted views has keyboard focus
+    /// here (`None`: none of them). Sends only when the focused view changes.
+    pub fn focus(s: &mut Session, view: Option<u64>) {
+        if s.ext().focused == view {
+            return;
+        }
+        s.ext_mut().focused = view;
+        if s.ready() && s.granted(proto::Feature::DesktopViews) {
+            let wire = view.filter(|v| s.ext().mounts.spec(*v).is_some());
+            s.send_tagged(Request::FocusView { view: wire }, None);
+        }
+    }
+
+    /// Tell the paired computer this Mac's overridden keybindings for `view`'s
+    /// declared keys, so its key hints show what this Mac binds.
+    pub fn keybindings(
+        s: &mut Session,
+        view: u64,
+        generation: u64,
+        keys: BTreeMap<String, Vec<String>>,
+    ) {
+        if Self::current(s, view, generation) && s.granted(proto::Feature::DesktopViews) {
+            s.send_tagged(Request::ViewKeybindings { view, keys }, None);
         }
     }
 }
@@ -639,6 +681,9 @@ struct Held {
     rows: HashMap<String, HashMap<String, Arc<[t::Node]>>>,
     commands: Vec<proto::ViewCommand>,
     keys: Vec<proto::KeyOffer>,
+    /// Keybinding overrides last sent to the server for this view's current
+    /// connection generation (empty when matching defaults).
+    sent_keybindings: BTreeMap<String, Vec<String>>,
     /// It went, and why; `waiting`: until the computer offers it again.
     gone: Option<(String, bool)>,
     terminals: HashMap<String, Text>,
@@ -672,6 +717,8 @@ pub struct Panels {
     /// Each computer's catalog, and whether it shares its panels.
     catalogs: HashMap<String, Arc<proto::Catalog>>,
     access: HashMap<String, Access>,
+    /// The remote `(server, mount)` that currently has keyboard focus here.
+    focused: Option<(String, u64)>,
 }
 
 impl gpui::Global for Panels {}
@@ -728,6 +775,7 @@ pub fn mount(
             rows: HashMap::new(),
             commands: Vec::new(),
             keys: Vec::new(),
+            sent_keybindings: BTreeMap::new(),
             gone: None,
             terminals: HashMap::new(),
             files: HashMap::new(),
@@ -791,6 +839,11 @@ pub fn relinked(server: &str, cx: &mut App) {
         .map(|(id, h)| (*id, h.spec.clone()))
         .collect();
     views.sort_by_key(|(id, _)| *id);
+    let focused = cx
+        .try_global::<Panels>()
+        .and_then(|p| p.focused.as_ref())
+        .filter(|(s, _)| s == server)
+        .map(|(_, view)| *view);
     on_session(
         server,
         move |s| {
@@ -801,6 +854,9 @@ pub fn relinked(server: &str, cx: &mut App) {
             for (view, spec) in views {
                 Desktop::mount(s, view, spec);
             }
+            if let Some(view) = focused {
+                Desktop::focus(s, Some(view));
+            }
         },
         cx,
     );
@@ -809,8 +865,96 @@ pub fn relinked(server: &str, cx: &mut App) {
 pub fn unmount(view: u64, cx: &mut App) {
     let Some(held) = cx.try_global::<Panels>().and_then(|p| p.held.get(&view)) else { return };
     let server = held.server.clone();
-    panels(cx).held.remove(&view);
+    let p = panels(cx);
+    p.held.remove(&view);
+    if p.focused.as_ref().is_some_and(|(_, m)| *m == view) {
+        p.focused = None;
+    }
     on_session(&server, move |s| Desktop::unmount(s, view), cx);
+}
+
+/// Keyboard focus in this window moved to `view_id` (`screen::focus`): tell
+/// any affected paired computer which of its mounted views is focused now
+/// (one message per focus change; nothing when focus moves between local
+/// views or stays on the same remote view).
+pub fn focus_changed(view_id: Option<u64>, cx: &mut App) {
+    if !cx.has_global::<Panels>() {
+        return;
+    }
+    let target = view_id.and_then(|id| {
+        cx.try_global::<crate::plugins::screen::Screen>()
+            .and_then(|s| s.views.iter().find(|v| v.id == id))
+            .and_then(|v| parse_scope(&v.plugin))
+            .map(|(s, m)| (s.to_owned(), m))
+            .or_else(|| {
+                cx.global::<Panels>()
+                    .held
+                    .iter()
+                    .find(|(_, h)| h.owner.upgrade().is_some_and(|o| o.read(cx).id() == id))
+                    .map(|(m, h)| (h.server.clone(), *m))
+            })
+    });
+    let prev = cx.global::<Panels>().focused.clone();
+    if prev == target {
+        return;
+    }
+    cx.global_mut::<Panels>().focused.clone_from(&target);
+    if let Some((old_server, _)) = prev
+        && target.as_ref().map(|(s, _)| s.as_str()) != Some(old_server.as_str())
+    {
+        on_session(&old_server, |s| Desktop::focus(s, None), cx);
+    }
+    if let Some((new_server, new_mount)) = target {
+        on_session(&new_server, move |s| Desktop::focus(s, Some(new_mount)), cx);
+    }
+}
+
+/// This Mac's keybindings changed (`keys::set`): push any changed overrides
+/// to mounted remote views so their key hints stay in sync.
+pub fn keybindings_changed(cx: &mut App) {
+    let Some(views): Option<Vec<u64>> =
+        cx.try_global::<Panels>().map(|p| p.held.keys().copied().collect())
+    else {
+        return;
+    };
+    for view in views {
+        sync_keybindings(view, cx);
+    }
+}
+
+/// Send this Mac's overridden bindings for `view`'s offered keys if they
+/// differ from what was last sent for its current connection generation.
+fn sync_keybindings(view: u64, cx: &mut App) {
+    let Some(config) = cx.try_global::<crate::plugins::config::UiConfig>() else {
+        return;
+    };
+    let Some(held) = cx.try_global::<Panels>().and_then(|p| p.held.get(&view)) else {
+        return;
+    };
+    if held.keys.is_empty() || held.plugin.is_empty() || !usable(&held.server, cx) {
+        return;
+    }
+    let mut overrides = BTreeMap::new();
+    for offer in &held.keys {
+        let norm_defaults: Vec<String> =
+            offer.defaults.iter().filter_map(|k| crate::plugins::keys::normalize(k)).collect();
+        let effective = crate::plugins::keys::effective(
+            &format!("{}/{}", held.plugin, offer.name),
+            &offer.defaults,
+            config,
+        );
+        if effective != norm_defaults {
+            overrides.insert(offer.name.clone(), effective);
+        }
+    }
+    if overrides == held.sent_keybindings {
+        return;
+    }
+    let (server, generation) = (held.server.clone(), held.generation);
+    if let Some(held) = cx.global_mut::<Panels>().held.get_mut(&view) {
+        held.sent_keybindings.clone_from(&overrides);
+    }
+    on_session(&server, move |s| Desktop::keybindings(s, view, generation, overrides), cx);
 }
 
 fn server_of(view: u64, cx: &App) -> Option<String> {
@@ -1372,11 +1516,15 @@ pub fn forget(server: &str, cx: &mut App) {
     panels.scenes.retain(|(s, _, _), _| s != server);
     panels.catalogs.remove(server);
     panels.access.remove(server);
+    if panels.focused.as_ref().is_some_and(|(s, _)| s == server) {
+        panels.focused = None;
+    }
     for held in panels.held.values_mut().filter(|h| h.server == server) {
         held.nodes = None;
         held.rows.clear();
         held.commands.clear();
         held.keys.clear();
+        held.sent_keybindings.clear();
         held.terminals.clear();
         held.files.clear();
         held.gone = Some((FORGOTTEN.to_owned(), false));
@@ -1412,10 +1560,14 @@ pub fn apply(server: &str, drained: Drained, cx: &mut App) {
     }
     let inputs =
         panels.keep_rows(server, drained.released, drained.trees, drained.rows, &mut touched);
+    let key_views: Vec<u64> = drained.keys.iter().map(|(v, _)| *v).collect();
     panels.keep_offers(server, drained.commands, drained.keys);
     panels.keep_gone(server, drained.gone, &mut touched);
     if access_changed {
         touched.extend(panels.held.iter().filter(|(_, h)| mine(h)).map(|(id, _)| *id));
+    }
+    for view in key_views {
+        sync_keybindings(view, cx);
     }
     for (view, texts) in inputs {
         let key = scope_key(server, view);
@@ -1470,6 +1622,7 @@ impl Panels {
                 held.rows.clear();
                 held.terminals.clear();
                 held.files.clear();
+                held.sent_keybindings.clear();
             }
             held.generation = tree.generation;
             held.plugin = tree.plugin;
@@ -1526,6 +1679,7 @@ impl Panels {
             held.rows.clear();
             held.commands.clear();
             held.keys.clear();
+            held.sent_keybindings.clear();
             held.gone = Some((gone.reason, gone.waiting));
             held.version += 1;
             touched.insert(gone.view);
@@ -1595,7 +1749,9 @@ fn carry_out(server: &str, effect: Effect, touched: &mut HashSet<u64>, cx: &mut 
                         .and_then(|h| h.owner.upgrade())
                     {
                         let id = owner.read(cx).id();
-                        crate::plugins::screen::focus(Some(id), cx);
+                        crate::plugins::inputs::with_window(cx, |window, cx| {
+                            crate::plugins::screen::focus_view_itself(id, window, cx);
+                        });
                     }
                 }
             }

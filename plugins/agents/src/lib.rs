@@ -80,7 +80,7 @@ struct Agents {
     remote: HashMap<u64, phone::RemotePane>,
     /// Monotonic counter for remote LRU eviction.
     remote_tick: u64,
-    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    keys: keys::ViewKeys,
     /// The section view that last handled an event, and its thread.
     view: Option<(u64, String)>,
     /// The pending tick's token. Timers outlive a reload: one an earlier
@@ -246,7 +246,7 @@ impl Plugin for Agents {
                 }
             }
             UiEvent::Action(action) => self.action(&action),
-            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&input.text, &key),
+            UiEvent::InputKey((input, key)) if input.id.is_empty() => self.key(&input, &key),
             _ => {}
         }
     }
@@ -254,7 +254,7 @@ impl Plugin for Agents {
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
             HostEvent::KeybindingsChanged => {
-                self.keys = None;
+                self.keys.invalidate();
                 host::request_render();
             }
             HostEvent::ThreadDeleted(thread) => {
@@ -323,24 +323,6 @@ impl Agents {
             .collect()
     }
 
-    fn keys_of(&self, name: &str) -> &[String] {
-        self.keys
-            .as_ref()
-            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
-            .map_or(&[], |(_, k)| k.as_slice())
-    }
-
-    fn sync_keys(&mut self) {
-        if self.keys.is_none() {
-            let keys: Vec<_> =
-                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(
-                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
-            );
-            self.keys = Some(keys);
-        }
-    }
-
     /// The open agent, if one was picked and is still there.
     fn open_index(&self, thread: &str, agents: &[Agent]) -> Option<usize> {
         let picked = self.open.get(thread)?;
@@ -348,7 +330,7 @@ impl Agents {
     }
 
     fn section(&mut self, view: &ViewInfo, thread: &str, agents: &[Agent]) -> El {
-        self.sync_keys();
+        self.keys.sync(&KEYS);
         if agents.is_empty() {
             return div().p(16.).flex_col().gap(6.)
                 .child(text("No subagents yet").text_sm().text_color("text-muted"))
@@ -375,32 +357,25 @@ impl Agents {
             let row = row(thread, agent, open, now, saved);
             if open { div().flex_col().child(row).child(detail(thread, agent, saved)) } else { row }
         });
-        // In a paired computer's view, the keys it binds by default (its own
-        // keymap picks them; this Mac's bindings mean nothing there).
-        let on_computer = view.form_factor == FormFactor::Desktop
-            && view.thread.as_deref().is_some_and(|t| !t.is_empty());
-        let key = |name: &str| {
-            let first = if on_computer {
-                KEYS.iter().find(|(n, ..)| *n == name).and_then(|(.., d)| d.first().copied())
-            } else {
-                self.keys_of(name).first().map(String::as_str)
-            };
-            first.map(key_label).unwrap_or_default()
-        };
-        let mut hints = vec![
-            format!("{}{} open", key("prev"), key("next")),
-            format!("{} close", key("toggle")),
-            format!("{} go to call", key("reveal")),
-        ];
-        if let Some(agent) = open_ix.map(|ix| &agents[ix]) {
-            let details = self.saved.get(thread).map(|(_, d)| d);
-            if transcript_path(agent.task.as_ref(), details).is_some() {
-                hints.push(format!("{} transcript", key("output")));
+        let focused = host::focused_view() == Some(view.id);
+        let hint_bar = keys::hint_bar(focused, || {
+            let key = keys::label;
+            let mut hints = vec![
+                (format!("{}{}", key("prev"), key("next")), "open"),
+                (key("toggle"), "close"),
+                (key("reveal"), "go to call"),
+            ];
+            if let Some(agent) = open_ix.map(|ix| &agents[ix]) {
+                let details = self.saved.get(thread).map(|(_, d)| d);
+                if transcript_path(agent.task.as_ref(), details).is_some() {
+                    hints.push((key("output"), "transcript"));
+                }
+                if can_stop(agent.task.as_ref(), details) {
+                    hints.push((key("stop"), "stop"));
+                }
             }
-            if can_stop(agent.task.as_ref(), details) {
-                hints.push(format!("{} stop", key("stop")));
-            }
-        }
+            hints
+        });
         div()
             .size_full()
             .flex_col()
@@ -416,18 +391,7 @@ impl Agents {
                     .gap(2.)
                     .children(rows),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .px(12.)
-                    .py(6.)
-                    .border_t(1.)
-                    .border_color("border")
-                    .text_xs()
-                    .text_color("text-faint")
-                    .truncate()
-                    .child(hints.join("  ·  ")),
-            )
+            .child(hint_bar)
     }
 
     fn close_details(&mut self, thread: &str) {
@@ -511,16 +475,14 @@ impl Agents {
     /// A key the section took while it had the keyboard: by its `name`
     /// when a paired computer pressed it (its keymap picked it), else by
     /// the keystroke this Mac binds.
-    fn key(&mut self, name: &str, key: &str) {
-        let Some((name, ..)) = KEYS.iter().find(|(n, ..)| {
-            if name.is_empty() { self.keys_of(n).iter().any(|k| k == key) } else { *n == name }
-        }) else {
+    fn key(&mut self, input: &InputState, key: &str) {
+        let Some(name) = self.keys.resolve(&KEYS, input, key) else {
             return;
         };
         let Some((_, thread)) = self.view.clone() else { return };
         let agents = self.agents(&thread);
         let here = self.open_index(&thread, &agents);
-        let next = match (*name, here) {
+        let next = match (name, here) {
             ("toggle", Some(_)) => {
                 self.open.remove(&thread);
                 return;
@@ -975,15 +937,6 @@ pub(crate) fn duration(secs: u64) -> String {
         0..60 => format!("{secs}s"),
         60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
         _ => format!("{}h {:02}m", secs / 3600, secs % 3600 / 60),
-    }
-}
-
-fn key_label(key: &str) -> String {
-    match key {
-        "down" => "↓".into(),
-        "up" => "↑".into(),
-        "enter" => "↩".into(),
-        other => other.to_owned(),
     }
 }
 

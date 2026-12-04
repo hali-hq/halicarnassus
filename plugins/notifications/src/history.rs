@@ -82,7 +82,7 @@ pub struct History {
     /// Per-pane selection, keyed by layout slot.
     panes: Panes<PaneUi>,
     /// The keys bound to [`KEYS`] now, once asked.
-    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    keys: keys::ViewKeys,
     /// The timer set to draw the ages ("4m") again, by token.
     ages_timer: Option<String>,
 }
@@ -153,7 +153,7 @@ impl History {
     }
 
     pub fn keybindings_changed(&mut self) {
-        self.keys = None;
+        self.keys.invalidate();
     }
 
     pub fn views_changed(&mut self) {
@@ -265,14 +265,10 @@ impl History {
     }
 
     /// A key pressed while the panel has the keyboard.
-    pub fn key(&mut self, view: Option<&ViewInfo>, key: &str) {
+    pub fn key(&mut self, view: Option<&ViewInfo>, input: &InputState, key: &str) {
         let Some(view) = view else { return };
         self.panes.learn(view.id);
-        let Some(name) = KEYS
-            .iter()
-            .map(|(name, ..)| *name)
-            .find(|name| self.keys_of(name).iter().any(|k| k == key))
-        else {
+        let Some(name) = self.keys.resolve(&KEYS, input, key) else {
             return;
         };
         match name {
@@ -294,22 +290,8 @@ impl History {
         }
     }
 
-    fn keys_of(&self, name: &str) -> &[String] {
-        self.keys
-            .as_ref()
-            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
-            .map_or(&[], |(_, k)| k.as_slice())
-    }
-
     fn sync_keys(&mut self) {
-        if self.keys.is_none() {
-            let keys: Vec<_> =
-                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(
-                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
-            );
-            self.keys = Some(keys);
-        }
+        self.keys.sync(&KEYS);
     }
 
     /// The panel. `toasts`: the notifications whose toasts are up now.
@@ -325,8 +307,9 @@ impl History {
             self.ages_timer = Some(token);
         }
         let now_ms = host::now().saturating_mul(1000);
+        let focused = host::focused_view() == Some(view.id);
         // The selection shows only while the panel has the keyboard.
-        let selected = self.current(view.id).filter(|_| host::focused_view() == Some(view.id));
+        let selected = self.current(view.id).filter(|_| focused);
         let unread = self.unread();
         let rows: Vec<El> = self
             .newest_first()
@@ -373,34 +356,23 @@ impl History {
         } else {
             div().flex_col().gap(8.).p(10.).children(rows)
         };
-        let label = |name: &str| {
-            self.keys_of(name).first().map_or_else(String::new, |k| util::pretty_keys(k))
-        };
-        let hints = [
-            format!("{}{} select", label("history-prev"), label("history-next")),
-            format!("{} open", label("history-open")),
-            format!("{} remove", label("history-remove")),
-            format!("{} mark read", label("history-read")),
-            format!("{} clear", label("history-clear")),
-        ];
+        let hint_bar = keys::hint_bar(focused, || {
+            let label = keys::pretty;
+            [
+                (format!("{}{}", label("history-prev"), label("history-next")), "select"),
+                (label("history-open"), "open"),
+                (label("history-remove"), "remove"),
+                (label("history-read"), "mark read"),
+                (label("history-clear"), "clear"),
+            ]
+        });
         div()
             .size_full()
             .flex_col()
             .on_click(action("history-focus", view.id))
             .child(header)
             .child(div().id(rows_id(&key)).flex_1().min_h(0.).scroll_y().flex_col().child(body))
-            .child(
-                div()
-                    .flex_none()
-                    .px(12.)
-                    .py(4.)
-                    .border_t(1.)
-                    .border_color("border")
-                    .text_xs()
-                    .text_color("text-faint")
-                    .truncate()
-                    .child(hints.join("  ·  ")),
-            )
+            .child(hint_bar)
     }
 }
 

@@ -178,7 +178,7 @@ struct Changes {
     indexed: HashSet<String>,
     /// Spawning waits for the user to allow running programs.
     waiting: bool,
-    keys: Option<Vec<(&'static str, Vec<String>)>>,
+    keys: keys::ViewKeys,
     /// The view that last handled an event: (view id, surface, subject).
     view: Option<(u64, String, String)>,
     /// What the catalog lists now, (reference, title, detail) each; `None`
@@ -402,7 +402,7 @@ impl Plugin for Changes {
             UiEvent::Command(command) if command == "open-pane" => self.open_pane(),
             UiEvent::Action(action) => self.action(view.map(|v| v.id), &action),
             UiEvent::InputKey((input, key)) if input.id.is_empty() => {
-                self.key(view.map(|v| v.id), &key);
+                self.key(view.map(|v| v.id), &input, &key);
             }
             UiEvent::SplitResized((id, sizes)) => {
                 self.split.clone_from(&sizes);
@@ -486,7 +486,7 @@ impl Plugin for Changes {
                 self.settle();
             }
             HostEvent::KeybindingsChanged => {
-                self.keys = None;
+                self.keys.invalidate();
                 host::request_render();
             }
             _ => {}
@@ -1325,35 +1325,18 @@ impl Changes {
     }
 
     /// "←→ fold", for the hint lines while the list is a tree.
-    fn fold_hint(&self, pane: Option<u64>) -> Option<String> {
-        (self.layout(pane) == Layout::Tree).then(|| {
-            format!("{}{} fold", key_label(self.keys_of("fold")), key_label(self.keys_of("unfold")))
-        })
-    }
-
-    fn keys_of(&self, name: &str) -> &[String] {
-        self.keys
-            .as_ref()
-            .and_then(|keys| keys.iter().find(|(n, _)| *n == name))
-            .map_or(&[], |(_, k)| k.as_slice())
+    fn fold_hint(&self, pane: Option<u64>) -> Option<(String, &'static str)> {
+        (self.layout(pane) == Layout::Tree)
+            .then(|| (format!("{}{}", keys::label("fold"), keys::label("unfold")), "fold"))
     }
 
     fn sync_keys(&mut self) {
-        if self.keys.is_none() {
-            let keys: Vec<_> =
-                KEYS.iter().map(|(name, ..)| (*name, host::keys_for(name))).collect();
-            host::set_view_keys(
-                &keys.iter().flat_map(|(_, k)| k.iter().cloned()).collect::<Vec<_>>(),
-            );
-            self.keys = Some(keys);
-        }
+        self.keys.sync(&KEYS);
     }
 
     /// A key pressed in view `view` while it had the keyboard itself.
-    fn key(&mut self, view: Option<u64>, key: &str) {
-        let Some((name, ..)) =
-            KEYS.iter().find(|(name, ..)| self.keys_of(name).iter().any(|k| k == key))
-        else {
+    fn key(&mut self, view: Option<u64>, input: &InputState, key: &str) {
+        let Some(name) = self.keys.resolve(&KEYS, input, key) else {
             return;
         };
         let Some((_, surface, subject)) = self.view.clone() else { return };
@@ -1363,7 +1346,7 @@ impl Changes {
             }
             return;
         }
-        match (*name, surface.as_str()) {
+        match (name, surface.as_str()) {
             ("refresh", _) => self.action(None, &format!("refresh:{subject}")),
             ("next-file", _) | ("next", DIFF) => self.step(&subject, None, 1),
             ("prev-file", _) | ("prev", DIFF) => self.step(&subject, None, -1),
@@ -1536,23 +1519,23 @@ impl Changes {
             .flex_col()
             .on_click(action("focus", view.id))
             .child(div().id(ROWS).flex_1().min_h_0().scroll_y().flex_col().pb(6.).children(rows))
-            .child(self.section_footer(thread, running))
+            .child(self.section_footer(view.id, thread, running))
     }
 
     /// The section's keys, a spinner while git runs, and its ticks and buttons.
-    fn section_footer(&self, thread: &str, running: bool) -> El {
-        let mut hints: Vec<String> = self.fold_hint(None).into_iter().collect();
-        hints.extend([
-            format!(
-                "{}{} select",
-                key_label(self.keys_of("prev")),
-                key_label(self.keys_of("next"))
-            ),
-            format!("{} diff", key_label(self.keys_of("open"))),
-            format!("{} refresh", key_label(self.keys_of("refresh"))),
-        ]);
-        let group_tip = format!("Group by folder ({})", key_label(self.keys_of("group")));
-        let tree_tip = format!("Show folders as a tree ({})", key_label(self.keys_of("tree")));
+    fn section_footer(&self, view: u64, thread: &str, running: bool) -> El {
+        let focused = host::focused_view() == Some(view);
+        let hints = keys::hint_text(focused, "  ·  ", || {
+            let mut hints: Vec<(String, &'static str)> = self.fold_hint(None).into_iter().collect();
+            hints.extend([
+                (format!("{}{}", keys::label("prev"), keys::label("next")), "select"),
+                (keys::label("open"), "diff"),
+                (keys::label("refresh"), "refresh"),
+            ]);
+            hints
+        });
+        let group_tip = format!("Group by folder ({})", keys::label("group"));
+        let tree_tip = format!("Show folders as a tree ({})", keys::label("tree"));
         div()
             .flex_none()
             .flex_row()
@@ -1564,7 +1547,7 @@ impl Changes {
             .border_color("border")
             .text_xs()
             .text_color("text-faint")
-            .child(div().flex_1().min_w_0().truncate().child(hints.join("  ·  ")))
+            .child(div().flex_1().min_w_0().truncate().child(hints))
             .when(running, |d| d.child(spinner()))
             .child(tick("Folders", self.grouped).tooltip(group_tip).on_click(action("group", "")))
             .when(self.grouped, |d| {
@@ -1925,19 +1908,6 @@ fn split_path(path: &str) -> (&str, &str) {
 
 fn file_name(path: &str) -> &str {
     split_path(path).1
-}
-
-/// How keys look in the hint line: "↑↓", "↩".
-fn key_label(keys: &[String]) -> String {
-    match keys.first().map(String::as_str) {
-        Some("down") => "↓".into(),
-        Some("up") => "↑".into(),
-        Some("enter") => "↩".into(),
-        Some("left") => "←".into(),
-        Some("right") => "→".into(),
-        Some(other) => other.to_owned(),
-        None => String::new(),
-    }
 }
 
 export_plugin!(Changes);
