@@ -1,6 +1,7 @@
 {
   "blocked-by": [
-    "T-e3b3"
+    "T-e3b3",
+    "T-c2ti"
   ],
   "comments": [],
   "created": 1796422157,
@@ -13,5 +14,5 @@
   "size": "m",
   "status": "todo",
   "title": "Issues stage 2: import every task into GitHub Issues",
-  "updated": 1796422157
+  "updated": 1796422939
 }
