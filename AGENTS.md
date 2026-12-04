@@ -42,7 +42,8 @@ piece of guidance they all read. Claude's skills and memory don't reach the othe
   (`git worktree add`, `git merge-tree` included), cargo, gradle, `rg`, adb, `hal` on a test
   instance's socket and launching the app usually need that, so ask for it on the first call
   rather than retrying. A test that fails only inside the sandbox isn't
-  a flake: rerun it outside before calling it one.
+  a flake: rerun it outside before calling it one. Antigravity threads get their repository's
+  git directories added to agy's sandbox, so git works there; `gh` still doesn't.
 
 ## The repo is public: nothing private goes in
 

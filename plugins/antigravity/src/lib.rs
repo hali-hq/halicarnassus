@@ -646,11 +646,37 @@ fn emit(session: &str, events: &[Event]) {
     }
 }
 
-/// `agy acp`, with the thread's environment and Halicarnassus's skills dir.
+/// Starts `agy acp` (`$0`, with `$@` its flags) in the thread's folder, adding
+/// the git directories outside that folder to the workspace with `--add-dir`.
+/// agy's terminal sandbox (auto mode) only lets commands reach the workspace,
+/// and git needs both: from a linked worktree, `.git` points into the main
+/// checkout's (`fatal: not a git repository: (null)` without it), and from a
+/// subfolder, git walks up to the repository's top, so the whole repository
+/// opens, on purpose. Except when that top is the home folder or above it (a
+/// dotfiles repository): that would open all of home, so git stays broken
+/// there. Run by the child, so the lookup costs the plugin nothing; outside a
+/// repository, or with git older than 2.31 (no `--path-format`, so the paths
+/// aren't absolute), it adds nothing. Paths are physical, as git and the
+/// sandbox see them (`/private/tmp`).
+const ACP_IN_REPO: &str = r#"
+dirs=$(git rev-parse --path-format=absolute --show-toplevel --git-common-dir 2>/dev/null) || dirs=
+top=${dirs%%
+*}
+common=${dirs#*
+}
+case $top in /*)
+  case "$HOME/" in "${top%/}"/*) ;; *) [ "$top" = "$(pwd -P)" ] || set -- "$@" --add-dir "$top" ;; esac
+  case "$common/" in "$top"/*) ;; *) set -- "$@" --add-dir "$common" ;; esac
+esac
+exec "$0" acp "$@"
+"#;
+
+/// `agy acp`, with the thread's environment, Halicarnassus's skills dir and
+/// the repository's git directories ([`ACP_IN_REPO`]).
 fn command(config: &StartRequest) -> Vec<String> {
     let mut cmd = vec!["/usr/bin/env".to_owned()];
     cmd.extend(config.env.iter().map(|(k, v)| format!("{k}={v}")));
-    cmd.extend(["agy".to_owned(), "acp".to_owned()]);
+    cmd.extend(["/bin/sh", "-c", ACP_IN_REPO, "agy"].map(str::to_owned));
     if let Some(dir) = config.hal.skills_dir.as_deref().filter(|d| !d.is_empty()) {
         cmd.extend(["--add-dir".to_owned(), dir.to_owned()]);
     }
@@ -3002,12 +3028,100 @@ mod tests {
     #[test]
     fn command_passes_skills_dir_as_add_dir() {
         let mut config = StartRequest::default();
-        assert_eq!(command(&config), ["/usr/bin/env", "agy", "acp"]);
+        config.env.insert("TERM".into(), "dumb".into());
+        let start = ["/usr/bin/env", "TERM=dumb", "/bin/sh", "-c", ACP_IN_REPO, "agy"];
+        assert_eq!(command(&config), start);
         config.hal.skills_dir = Some("/data/agent-skills".into());
+        let mut with_skills = start.to_vec();
+        with_skills.extend(["--add-dir", "/data/agent-skills"]);
+        assert_eq!(command(&config), with_skills);
+    }
+
+    fn git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// The flags [`ACP_IN_REPO`] would start `agy acp` with in `dir`, given
+    /// `--add-dir /skills`: `$0` is `echo` here, so it prints them. Git looks
+    /// no higher than `root`; `home` is `$HOME`.
+    fn acp_flags(root: &std::path::Path, home: &std::path::Path, dir: &std::path::Path) -> String {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", ACP_IN_REPO, "echo", "--add-dir", "/skills"])
+            .current_dir(dir)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env("GIT_CEILING_DIRECTORIES", root)
+            .env("HOME", home)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    }
+
+    #[test]
+    fn acp_adds_the_git_dirs_outside_the_thread_folder() {
+        let root = std::env::temp_dir().join(format!("hal-agy-acp-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        // Physical, as git prints it (`/var` is `/private/var` on macOS).
+        let root = root.canonicalize().unwrap();
+        let main = root.join("main");
+        std::fs::create_dir_all(main.join("sub")).unwrap();
+        git(&main, &["init", "-q"]);
+        std::fs::write(main.join("sub/a.txt"), "a\n").unwrap();
+        git(&main, &["add", "."]);
+        git(&main, &["commit", "-qm", "init"]);
+        // Linked worktrees inside the main checkout, as the app makes them.
+        let wt = main.join(".hal/worktrees/topic");
+        git(&main, &["worktree", "add", "-q", "-b", "topic", wt.to_str().unwrap()]);
+        let plain = root.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let (main_s, wt_s) = (main.display(), wt.display());
+        let acp_flags_home =
+            |home: &std::path::Path, dir: &std::path::Path| acp_flags(&root, home, dir);
+        let acp_flags = |dir: &std::path::Path| acp_flags_home(&root.join("home"), dir);
+
+        // Main checkout's top: everything git needs is inside it already.
+        assert_eq!(acp_flags(&main), "acp --add-dir /skills");
+        // A subfolder: git walks up to the top.
         assert_eq!(
-            command(&config),
-            ["/usr/bin/env", "agy", "acp", "--add-dir", "/data/agent-skills"]
+            acp_flags(&main.join("sub")),
+            format!("acp --add-dir /skills --add-dir {main_s}")
         );
+        // A linked worktree: its `.git` points into the main checkout's.
+        assert_eq!(acp_flags(&wt), format!("acp --add-dir /skills --add-dir {main_s}/.git"));
+        assert_eq!(
+            acp_flags(&wt.join("sub")),
+            format!("acp --add-dir /skills --add-dir {wt_s} --add-dir {main_s}/.git")
+        );
+        // A dotfiles repository at home (or above it): its top would open all
+        // of home, so only the git dir is added.
+        assert_eq!(acp_flags_home(&main, &main.join("sub")), "acp --add-dir /skills");
+        assert_eq!(
+            acp_flags_home(&wt, &wt.join("sub")),
+            format!("acp --add-dir /skills --add-dir {main_s}/.git")
+        );
+        assert_eq!(acp_flags_home(&main.join("sub"), &main.join("sub")), "acp --add-dir /skills");
+        // Not a repository: nothing added.
+        assert_eq!(acp_flags(&plain), "acp --add-dir /skills");
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
