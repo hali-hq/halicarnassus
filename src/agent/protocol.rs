@@ -185,7 +185,8 @@ pub enum AgentEvent {
         /// The skills the user can run as `/name`.
         skills: Vec<String>,
     },
-    /// The skills' names, when asked for again.
+    /// The skills the user can run as `/name`, all of them, replacing what
+    /// the session reported before (an empty list means none).
     Skills {
         names: Vec<String>,
     },
@@ -481,6 +482,9 @@ pub struct ProviderInfo {
     /// Whether its CLI (or server) is there, when it knows, even while it's
     /// off: onboarding offers to turn on the ones that are. `None`: not known.
     pub installed: Option<bool>,
+    /// It passes skills from other CLIs' folders on to its agent: it gets
+    /// [`HalTools::imported_skills`] and the probe's skills. Others get none.
+    pub imports_skills: bool,
     /// Why its sessions can't resume in another folder, if they can't: a
     /// started thread on it can't move (see `Thread::can_move_to`).
     pub cant_move: Option<String>,
@@ -536,6 +540,63 @@ pub struct HalTools {
     /// commands that are safe to run unasked, and hooks for the `hal` tool.
     #[serde(default)]
     pub claude_settings: Option<String>,
+    /// Skills installed in the thread's repository and home folders, for the
+    /// provider to pass on those its agent doesn't already have
+    /// (`crate::skills`). `None` from an app that didn't resolve them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_skills: Option<ImportedSkills>,
+}
+
+/// The format of [`ImportedSkills`] this app writes. A reader that knows an
+/// older one only reads the fields it knows.
+pub const IMPORTED_SKILLS_VERSION: u32 = 1;
+
+/// Skill packages found for a thread's folder (`crate::skills`): the
+/// repository's (the folder's own, then each one above it up to the root),
+/// then the home folder's, each kept apart, so a name can come once in each.
+/// A provider keeps its agent's own skills and names, leaves out what it
+/// may not take (untrusted repository ones, manual-only ones it can't keep
+/// so), and of the rest takes those whose names are free, first one first.
+/// Sent at `agent.start` and as the second argument of
+/// `provider.probe-project` (JSON).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedSkills {
+    /// [`IMPORTED_SKILLS_VERSION`] when written.
+    pub version: u32,
+    /// Which resolution this is, for one folder: a larger number is newer,
+    /// and the same number means the same list.
+    pub generation: u64,
+    #[serde(default)]
+    pub skills: Vec<ImportedSkill>,
+    /// The folders the checkout may be known by (the folder, its
+    /// repository's root, a linked worktree's main checkout): a provider
+    /// passes on `repo` skills only if its CLI already trusts one of them,
+    /// as it would its own repository skills. `home` skills always go.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust_paths: Vec<String>,
+}
+
+/// One skill package: `<root>/<folder>/SKILL.md`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedSkill {
+    /// Its frontmatter `name` (else the folder's name): letters, digits,
+    /// `-`, `_` and `.`, safe as a file name.
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// The package's folder, symlinks resolved: inside the repository for
+    /// `repo` skills, inside the home skills folder for `home` ones.
+    pub path: String,
+    /// Which CLI's skills folder it was found in: `claude`, `agents` or
+    /// `codex`.
+    pub kind: String,
+    /// `repo` (the thread's folder or one above it) or `home`.
+    pub scope: String,
+    /// Only the user may invoke it (Claude's `disable-model-invocation`,
+    /// Codex's `allow_implicit_invocation: false`): a provider that can't
+    /// say so to its agent leaves it out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_only: bool,
 }
 
 /// An MCP server run over stdio.
@@ -762,6 +823,7 @@ mod tests {
                     rules: crate::thread::PermissionRules::default(),
                     skills_dir: None,
                     claude_settings: None,
+                    imported_skills: None,
                 },
             },
             json!({"cwd": "/p", "model": "gpt-5.5", "effort": null, "permission_mode": "Ask", "resume": null,
@@ -986,6 +1048,29 @@ mod tests {
                 },
                 skills_dir: Some("/skills".into()),
                 claude_settings: Some("{}".into()),
+                imported_skills: Some(ImportedSkills {
+                    version: IMPORTED_SKILLS_VERSION,
+                    generation: 3,
+                    skills: vec![
+                        ImportedSkill {
+                            name: "release-notes".into(),
+                            description: "Write release notes".into(),
+                            path: "/tmp/example-app/.claude/skills/release-notes".into(),
+                            kind: "claude".into(),
+                            scope: "repo".into(),
+                            manual_only: false,
+                        },
+                        ImportedSkill {
+                            name: "deploy".into(),
+                            description: "Deploy by hand".into(),
+                            path: "/tmp/home/.claude/skills/deploy".into(),
+                            kind: "claude".into(),
+                            scope: "home".into(),
+                            manual_only: true,
+                        },
+                    ],
+                    trust_paths: vec!["/tmp/example-app".into()],
+                }),
             },
         }
     }
@@ -1035,5 +1120,22 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(event, AgentEvent::PermissionRequest(r) if r.suggestions.is_empty()));
+    }
+
+    /// A start request from an app without imported skills still reads, and
+    /// one with a newer list version keeps the fields this app knows.
+    #[test]
+    fn imported_skills_are_optional_and_versioned() {
+        let mut old = serde_json::to_value(start_request()).unwrap();
+        old["hal"].as_object_mut().unwrap().remove("imported_skills");
+        let read: StartRequest = serde_json::from_value(old).unwrap();
+        assert_eq!(read.hal.imported_skills, None);
+        let newer: ImportedSkills = serde_json::from_value(json!({"version": 9, "generation": 1,
+            "skills": [{"name": "a", "path": "/tmp/a", "kind": "agents",
+                "scope": "home", "extra": true}], "more": 1}))
+        .unwrap();
+        assert_eq!(newer.skills[0].name, "a");
+        assert_eq!(newer.skills[0].description, "");
+        assert!(!newer.skills[0].manual_only && newer.trust_paths.is_empty());
     }
 }

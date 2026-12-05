@@ -150,6 +150,7 @@ impl Claude {
             fast_model,
             models,
             note: self.discovery.version.clone().unwrap_or_default(),
+            imports_skills: false,
         };
         if let Err(err) = agent::provide(&info) {
             host::log(&format!("[claude] {err}"));

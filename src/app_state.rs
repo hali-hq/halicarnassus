@@ -2542,6 +2542,7 @@ fn cut_at(snapshot: &mut store::ThreadSnapshot, item: u64) -> Result<(), String>
     snapshot.finished_unseen = false;
     snapshot.background = false;
     snapshot.resume_pending = None;
+    snapshot.skills_pending = None;
     Ok(())
 }
 

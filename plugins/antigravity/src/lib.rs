@@ -1456,6 +1456,7 @@ impl Antigravity {
             echoes: true,
             off: !self.enabled,
             installed: self.installed,
+            imports_skills: false,
             // `session/resume` takes a `cwd`, but agy keeps the session's
             // workspace: the new folder only joins it, and commands still run
             // in the old one.

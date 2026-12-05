@@ -38,7 +38,7 @@
 //!
 //! [`session`]: crate::session
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     PermissionMode, host,
@@ -100,6 +100,10 @@ pub struct ProviderInfo {
     /// you're off: onboarding offers to turn on the ones that are. Answer
     /// `provider.detect` by finding out and saying so again.
     pub installed: Option<bool>,
+    /// You pass skills from other CLIs' folders on to your agent
+    /// ([`ImportedSkills`]): only then does the app send them, at start and
+    /// in `provider.probe-project`.
+    pub imports_skills: bool,
     /// Why your sessions can't resume in another folder, if they can't, in
     /// a sentence for the user. `None`: a thread on you can move (`hal
     /// thread move`); its next session starts with the new folder as its
@@ -119,6 +123,7 @@ persist!(ProviderInfo {
     echoes,
     off,
     installed,
+    imports_skills,
     cant_move
 });
 
@@ -284,8 +289,116 @@ pub struct HalTools {
     /// Claude Code `--settings` for the thread: the rules, the `hal` commands
     /// that are safe to run unasked, and hooks for the `hal` tool.
     pub claude_settings: Option<String>,
+    /// Skills installed in the thread's repository and home folders, for you
+    /// to pass on those your agent doesn't find itself
+    /// ([`ImportedSkills::select`]). `None` from an app that doesn't send
+    /// them.
+    pub imported_skills: Option<ImportedSkills>,
 }
-persist!(HalTools { thread, mcp, rules, skills_dir, claude_settings });
+persist!(HalTools { thread, mcp, rules, skills_dir, claude_settings, imported_skills });
+
+/// The [`ImportedSkills`] format this SDK knows.
+pub const IMPORTED_SKILLS_VERSION: u32 = 1;
+
+/// Skill packages (`<root>/<folder>/SKILL.md`) the app found for a folder
+/// in any CLI's skills folder (`.claude/skills`, `.agents/skills`,
+/// `.codex/skills`): the repository's (the folder's own, then each one
+/// above it up to the root), then the home folder's. The two are kept
+/// apart, so a name can come once in each: pick after leaving out what may
+/// not pass ([`Self::passable`], then [`Self::select`]).
+///
+/// The app sends it only to a provider that says it takes it
+/// ([`ProviderInfo::imports_skills`]), with [`Request::Start`]
+/// (`config.hal.imported_skills`) and as the second argument of
+/// `provider.probe-project` ([`Self::from_probe`]). Every provider prepares
+/// the same way, before the session starts or the probe lists anything:
+///
+/// 1. Find out whether your CLI already trusts the checkout (one of
+///    [`Self::trust_paths`]), the way it decides for its own repository
+///    skills, and keep only what it may have ([`Self::passable`]): never
+///    widen what it would load from a repository.
+/// 2. Find what the agent has already, for this folder: its own skills
+///    (including the ones it found in these same folders), disabled ones,
+///    the app's (`skills_dir`) and plugins'. If you can't tell completely,
+///    pass none.
+/// 3. [`Self::select`] the rest: those names are reserved, and the first
+///    skill with a free name wins.
+/// 4. Make them visible to the agent, the way it takes skills (Codex: each
+///    winner's `path` as an extra skill root), then start the session (or
+///    list the probe's skills), and check the agent lists each under the
+///    name chosen. Keep what you made for as long as a process uses it,
+///    across reloads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImportedSkills {
+    /// The format it was written in ([`IMPORTED_SKILLS_VERSION`]).
+    pub version: u32,
+    /// Which list this is, for its folder: larger is newer, and the same
+    /// number means the same list.
+    pub generation: u64,
+    /// The packages, first one first.
+    pub skills: Vec<ImportedSkill>,
+    /// The folders the checkout may be known by (the folder, its
+    /// repository's root, a linked worktree's main checkout): pass `repo`
+    /// skills on only if your CLI already trusts one of them.
+    pub trust_paths: Vec<String>,
+}
+persist!(ImportedSkills { version, generation, skills, trust_paths });
+
+/// One skill package the app found.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImportedSkill {
+    /// Its frontmatter name (else its folder's): letters, digits, `-`, `_`
+    /// and `.`, safe as a file name.
+    pub name: String,
+    /// Its frontmatter `description` (empty if none).
+    pub description: String,
+    /// The package's folder (holding `SKILL.md`), symlinks resolved: inside
+    /// the repository for `repo` skills, the home skills folder for `home`.
+    pub path: String,
+    /// Which CLI's skills folder it was found in: `claude`, `agents` or
+    /// `codex`.
+    pub kind: String,
+    /// `repo` (the folder or one above it) or `home`.
+    pub scope: String,
+    /// Only the user may invoke it (Claude's `disable-model-invocation`,
+    /// Codex's `allow_implicit_invocation: false`). Leave it out unless you
+    /// can tell your agent so.
+    pub manual_only: bool,
+}
+persist!(ImportedSkill { name, description, path, kind, scope, manual_only });
+
+impl ImportedSkills {
+    /// From `provider.probe-project`'s arguments (`[cwd, json]`). `None`
+    /// from an app that sends no skills, or a list that won't read.
+    pub fn from_probe(args: &[String]) -> Option<Self> {
+        Self::from_json(&Value::parse(args.get(1)?)?)
+    }
+
+    /// The skills a provider may pass on: `home` ones, `repo` ones only if
+    /// `trusted` (its CLI trusts the checkout), and manual-only ones only if
+    /// it can keep them so (`manual_only_ok`).
+    #[must_use]
+    pub fn passable(&self, trusted: bool, manual_only_ok: bool) -> Self {
+        Self {
+            skills: self
+                .skills
+                .iter()
+                .filter(|s| (s.scope == "home" || trusted) && (manual_only_ok || !s.manual_only))
+                .cloned()
+                .collect(),
+            ..self.clone()
+        }
+    }
+
+    /// The skills to pass on, in order: each whose name, letter case aside,
+    /// isn't in `taken` (what the agent has already) or taken by an earlier
+    /// one.
+    pub fn select<S: AsRef<str>>(&self, taken: impl IntoIterator<Item = S>) -> Vec<&ImportedSkill> {
+        let mut taken: BTreeSet<String> =
+            taken.into_iter().map(|n| n.as_ref().to_lowercase()).collect();
+        self.skills.iter().filter(|s| taken.insert(s.name.to_lowercase())).collect()
+    }
+}
 
 /// An MCP server run over stdio.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -461,7 +574,9 @@ pub enum Event {
         /// The skills the user can run as `/name`.
         skills: Vec<String>,
     },
-    /// The skills' names, when asked for again.
+    /// The skills the user can run as `/name`, all of them, replacing what
+    /// you reported before (an empty list means none, where an empty
+    /// [`Event::SessionInfo`] `skills` means no change).
     Skills {
         /// The names, without the `/`.
         names: Vec<String>,
@@ -1299,6 +1414,44 @@ mod tests {
                 Command::Deny { request },
             ]
         );
+    }
+
+    #[test]
+    fn imported_skills_read_from_start_and_probe_and_select_free_names() {
+        let args = vec!["s1".to_owned(), include_str!("../tests/agent-start.json").to_owned()];
+        let Some(Ok(Request::Start { config, .. })) = Request::parse("agent.start", &args) else {
+            panic!("not a start request");
+        };
+        let imported = config.hal.imported_skills.expect("sent");
+        assert_eq!((imported.version, imported.generation), (IMPORTED_SKILLS_VERSION, 3));
+        assert_eq!(imported.skills[0].name, "release-notes");
+        assert_eq!(imported.skills[0].scope, "repo");
+        assert!(imported.skills[1].manual_only);
+        assert_eq!(imported.trust_paths, ["/tmp/example-app"]);
+        // An older app's start request has none.
+        let old = r#"{"cwd":"/p","permission_mode":"Ask","hal":{"thread":"t","mcp":{"name":"hal","command":"hal"}}}"#;
+        let Some(Ok(Request::Start { config, .. })) =
+            Request::parse("agent.start", &["s".to_owned(), old.to_owned()])
+        else {
+            panic!("not a start request");
+        };
+        assert_eq!(config.hal.imported_skills, None);
+
+        let probe = vec![
+            "/tmp/example-app".to_owned(),
+            r#"{"version":1,"generation":2,"trust_paths":["/tmp/example-app"],"skills":[{"name":"Deploy","scope":"repo"},{"name":"notes","scope":"home"},{"name":"NOTES","scope":"home"},{"name":"lint","scope":"repo"},{"name":"manual","scope":"home","manual_only":true}]}"#.to_owned(),
+        ];
+        let imported = ImportedSkills::from_probe(&probe).expect("sent");
+        let names: Vec<_> =
+            imported.select(["deploy", "other"]).into_iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["notes", "lint", "manual"]);
+        assert_eq!(imported.trust_paths, ["/tmp/example-app"]);
+        // An untrusted checkout: home skills only; and no manual-only ones
+        // for an agent that can't keep them so.
+        let passable = imported.passable(false, false);
+        let names: Vec<_> = passable.select(["x"]).into_iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["notes"]);
+        assert_eq!(ImportedSkills::from_probe(&probe[..1]), None);
     }
 
     #[test]

@@ -170,6 +170,11 @@ pub struct ThreadSnapshot {
     /// `Thread::prepare_resume`).
     #[serde(default)]
     pub resume_pending: Option<u64>,
+    /// The outbox id of the message that was waiting for the folder's
+    /// skills to be looked for when this was saved (see
+    /// `Thread::prepare_skills`).
+    #[serde(default)]
+    pub skills_pending: Option<u64>,
     /// A pending Claude-managed worktree from an earlier version.
     #[serde(default)]
     pub worktree: Option<String>,
@@ -243,6 +248,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub worktree_pending: Option<&'a Path>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_pending: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills_pending: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<&'a str>,
     #[serde(skip_serializing_if = "Tasks::is_empty")]

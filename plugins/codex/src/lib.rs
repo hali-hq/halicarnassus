@@ -37,11 +37,11 @@ mod skills;
 mod terminals;
 use queries::{Queries, Query};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hal_sdk::{
     PermissionMode,
-    agent::{self, Command, Event, ProviderInfo, Request, StartRequest},
+    agent::{self, Command, Event, ImportedSkills, ProviderInfo, Request, StartRequest},
     allowance::{
         self, AttemptState, Source,
         emit::{self as allowance_emit, Begun, Emitter, Record},
@@ -104,6 +104,10 @@ enum Status {
 
 /// One agent: the `codex app-server` process whose id is the session id.
 #[derive(Clone, Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "persisted session state: independent flags, read back by older and newer builds"
+)]
 struct Sess {
     /// Where the next unread line of its output starts.
     offset: u64,
@@ -147,6 +151,17 @@ struct Sess {
     terminal_list_unavailable: bool,
     /// The last context-window report.
     usage: Option<agent::ContextUsage>,
+    /// Its skills' setup: the app's root and the imported skills it took,
+    /// kept for as long as the process runs, reloads included.
+    setup: skills::Setup,
+    /// The app sent it imported skills (or none): its skill list is its
+    /// own, reported to its thread, not as the folder's (which the app's
+    /// probes, given the newest skills, report).
+    own_catalog: bool,
+    /// `thread/start`, `resume` or `fork` (method, params), waiting for the
+    /// skills to be set up.
+    deferred_thread: Option<String>,
+    deferred_params: Option<Value>,
 }
 persist!(Sess {
     offset,
@@ -175,7 +190,11 @@ persist!(Sess {
     children,
     terminals,
     terminal_list_unavailable,
-    usage
+    usage,
+    setup,
+    own_catalog,
+    deferred_thread,
+    deferred_params
 });
 
 /// What Stop does, given where the session's turn is.
@@ -255,6 +274,63 @@ impl Sess {
         })
     }
 
+    /// Adopted after a reload with its thread running: its setup is
+    /// settled, even as saved by a build that didn't keep that.
+    fn adopted(&mut self) {
+        if self.thread.is_some() {
+            self.setup.settled = true;
+        }
+    }
+
+    /// The answer `message` to its setup's request for `purpose`: the next
+    /// step, and what to tell. Whatever the step, its routes (`skill_paths`)
+    /// lose what's no longer verified at once, before anything is sent or
+    /// flushed, even when the next request can't be written.
+    fn setup_answer(&mut self, purpose: &str, message: &Value) -> (skills::Next, Vec<Event>) {
+        let next = self.setup.answer(purpose, message);
+        let before = self.skill_paths.len();
+        let setup = &self.setup;
+        self.skill_paths.retain(|name, path| setup.verified(name, path));
+        let changed = self.skill_paths.len() != before;
+        let events = match (&next, message.get("result")) {
+            (skills::Next::Done, Some(result)) => self.listed(result),
+            // Kept, but on a list that can be read: offer what it verifies
+            // (a skill of Codex's own just added among them).
+            (skills::Next::Kept, Some(result))
+                if purpose == skills::LIST && self.setup.readable(result) =>
+            {
+                self.listed(result)
+            }
+            // Something failed once settled, or a route went: tell what's
+            // still offered.
+            _ if matches!(next, skills::Next::Kept) || changed => self.told(),
+            _ => Vec::new(),
+        };
+        (next, events)
+    }
+
+    /// Its routes, as its thread hears of them (a session with its own
+    /// catalog).
+    fn told(&self) -> Vec<Event> {
+        if self.own_catalog {
+            return vec![Event::Skills { names: self.skill_paths.keys().cloned().collect() }];
+        }
+        Vec::new()
+    }
+
+    /// Its final skill list (`skills/list`'s `result`): the skills a turn
+    /// can mention. A session with its own catalog tells its thread, as the
+    /// whole list even when empty (`Event::Skills`); an older app's goes to
+    /// the folder's.
+    fn listed(&mut self, result: &Value) -> Vec<Event> {
+        if !self.own_catalog {
+            self.skill_paths = skills::publish(&self.cwd, result, &self.setup);
+            return Vec::new();
+        }
+        self.skill_paths = skills::catalog(&self.cwd, result, &self.setup).1;
+        vec![Event::Skills { names: self.skill_paths.keys().cloned().collect() }]
+    }
+
     fn report_settings(&mut self, method: &str, params: &Value) -> Option<Event> {
         let session_id = self.thread.clone()?;
         let model = if method == "model/rerouted" {
@@ -296,7 +372,7 @@ impl Sess {
 
     /// A `thread/start`, `resume` or `fork` is waiting for its answer.
     fn starting_thread(&self) -> bool {
-        self.pending.values().any(|p| p == "thread")
+        self.deferred_thread.is_some() || self.pending.values().any(|p| p == "thread")
     }
 
     fn stop_plan(&self) -> StopPlan {
@@ -389,6 +465,10 @@ impl Default for AutoCompact {
 #[derive(Default)]
 struct Codex {
     queries: Queries,
+    /// Folders where imported skills couldn't be taken off again
+    /// ([`skills::Next::Failed`]): their processes start without imports
+    /// until the plugin reloads.
+    no_imports: BTreeSet<String>,
     drawer: drawer::DrawerReads,
     sessions: BTreeMap<String, Sess>,
     lines: BTreeMap<String, Lines>,
@@ -469,6 +549,7 @@ fn provide(
         echoes: false,
         off,
         installed,
+        imports_skills: true,
         cant_move: None,
     };
     if let Err(err) = agent::provide(&info) {
@@ -555,6 +636,16 @@ impl Codex {
                 mode: Some(config.permission_mode),
                 model: config.model.clone(),
                 effort: config.effort.clone(),
+                setup: skills::Setup::new(
+                    &config.cwd,
+                    config.hal.skills_dir.clone(),
+                    config
+                        .hal
+                        .imported_skills
+                        .clone()
+                        .filter(|_| !self.no_imports.contains(&config.cwd)),
+                ),
+                own_catalog: config.hal.imported_skills.is_some(),
                 ..Sess::default()
             },
         );
@@ -573,10 +664,11 @@ impl Codex {
             ]),
         )?;
         Self::write(id, &rpc::notification("initialized"))?;
-        if let Some(dir) = config.hal.skills_dir.as_deref() {
-            self.request(id, "skill-roots", "skills/extraRoots/set", skills::roots(dir))?;
-        } else {
-            self.request(id, "skills", "skills/list", skills::list(&config.cwd))?;
+        // With skills to import, the thread waits for them to be set up
+        // (`skills::Setup`).
+        let importing = self.sessions.get(id).is_some_and(|s| s.setup.imports.is_some());
+        if let Some(first) = self.sessions.get(id).map(|s| s.setup.start()) {
+            self.setup_step(id, first)?;
         }
         let (approval, sandbox) = rpc::policy(config.permission_mode);
         let mut params = BTreeMap::from([
@@ -607,7 +699,12 @@ impl Codex {
             }
             None => "thread/start",
         };
-        self.request(id, "thread", method, Value::Object(params))?;
+        if importing && let Some(sess) = self.sessions.get_mut(id) {
+            sess.deferred_thread = Some(method.to_owned());
+            sess.deferred_params = Some(Value::Object(params));
+        } else {
+            self.request(id, "thread", method, Value::Object(params))?;
+        }
         if let Some(pid) = host::process_pid(id).and_then(|p| i32::try_from(p).ok()) {
             emit(id, &[Event::ProcessStarted { pid }]);
         }
@@ -630,9 +727,7 @@ impl Codex {
             sess.queued.push(input);
             return Ok(());
         };
-        if sess.pending.values().any(|purpose| matches!(purpose.as_str(), "skills" | "skill-roots"))
-            && sess.turn.is_none()
-        {
+        if sess.pending.values().any(|purpose| skills::is_setup(purpose)) && sess.turn.is_none() {
             sess.queued.push(input);
             return Ok(());
         }
@@ -676,6 +771,67 @@ impl Codex {
                 sess.turn = Some(String::new());
                 self.request(id, "turn", "turn/start", Value::Object(params))?;
                 Ok(())
+            }
+        }
+    }
+
+    /// Send the next request of the session's skill setup, or finish it.
+    fn setup_step(&mut self, id: &str, next: skills::Next) -> Result<(), String> {
+        match next {
+            skills::Next::Request(purpose, method, params) => {
+                self.request(id, purpose, method, params).map(|_| ())
+            }
+            skills::Next::Done | skills::Next::Kept => {
+                self.skills_ready(id);
+                Ok(())
+            }
+            skills::Next::Failed => {
+                self.skills_failed(id);
+                Ok(())
+            }
+        }
+    }
+
+    /// Imported skills may still be set on this app-server and can't be
+    /// taken off: stop it rather than run a turn there, and start the
+    /// folder's next one without imports (it's resumed on the next send).
+    fn skills_failed(&mut self, id: &str) {
+        let Some(sess) = self.sessions.get_mut(id) else { return };
+        self.no_imports.insert(sess.cwd.clone());
+        sess.deferred_thread = None;
+        sess.deferred_params = None;
+        let waiting = std::mem::take(&mut sess.queued);
+        let error = "Codex couldn't take imported skills off again, so its process was stopped. \
+                     Send again to start it with its own skills only."
+            .to_owned();
+        host::log(&format!("[codex] {id}: {error}"));
+        if waiting.is_empty() {
+            emit(id, &[Event::CommandFailed { command: "start".into(), error }]);
+        } else {
+            emit(id, &failed_turn("send", error));
+        }
+        process::kill(id);
+        self.save();
+    }
+
+    /// The session's skills are set up: start the thread that waited for
+    /// them, else send what waited.
+    fn skills_ready(&mut self, id: &str) {
+        let Some(sess) = self.sessions.get_mut(id) else { return };
+        let (Some(method), params) = (sess.deferred_thread.take(), sess.deferred_params.take())
+        else {
+            return self.flush(id);
+        };
+        self.save();
+        let params = params.unwrap_or_else(|| object([]));
+        if let Err(err) = self.request(id, "thread", &method, params) {
+            let error = format!("Codex couldn't start its thread: {err}");
+            // Nothing would run what waits: end it as a failed send would.
+            let waiting = self.sessions.get_mut(id).map(|s| std::mem::take(&mut s.queued));
+            if waiting.is_some_and(|q| !q.is_empty()) {
+                emit(id, &failed_turn("send", error));
+            } else {
+                emit(id, &[Event::CommandFailed { command: "start".into(), error }]);
             }
         }
     }
@@ -953,20 +1109,19 @@ impl Codex {
                 .and_then(|t| str_field(t, "model"));
             return Vec::new();
         }
-        if purpose == "skill-roots" {
-            let cwd = sess.cwd.clone();
-            if let Err(err) = self.request(id, "skills", "skills/list", skills::list(&cwd)) {
+        if skills::is_setup(&purpose) {
+            let (next, events) = sess.setup_answer(&purpose, message);
+            let imported = !(sess.setup.chosen.is_empty() && sess.setup.removed.is_empty());
+            let settled = sess.setup.settled;
+            self.save();
+            if let Err(err) = self.setup_step(id, next) {
                 host::log(&err);
-                self.flush(id);
+                // Roots it couldn't put right may still be set: while
+                // starting, stop it; once its thread runs, keep it (only
+                // what's verified is offered, `Sess::listed`).
+                if imported && !settled { self.skills_failed(id) } else { self.skills_ready(id) }
             }
-            return Vec::new();
-        }
-        if purpose == "skills" {
-            if let Some(result) = message.get("result") {
-                sess.skill_paths = skills::publish(&sess.cwd, result);
-            }
-            self.flush(id);
-            return Vec::new();
+            return events;
         }
         let steered = sess.steering.remove(&key);
         if let Some(error) = message.get("error") {
@@ -1190,9 +1345,10 @@ impl Codex {
             return sess.report_settings(method, params).into_iter().collect();
         }
         if method == "skills/changed" {
-            if !sess.pending.values().any(|p| matches!(p.as_str(), "skills" | "skill-roots")) {
+            if !sess.pending.values().any(|p| skills::is_setup(p)) {
                 let cwd = sess.cwd.clone();
-                if let Err(err) = self.request(id, "skills", "skills/list", skills::list(&cwd)) {
+                if let Err(err) = self.request(id, skills::LIST, "skills/list", skills::list(&cwd))
+                {
                     host::log(&err);
                 }
             }
@@ -1843,14 +1999,27 @@ impl Plugin for Codex {
                 continue;
             }
             if info.running
+                && let Some(sess) = self.sessions.get_mut(&info.id)
+            {
+                sess.adopted();
+            }
+            if info.running
                 && self.sessions.get(&info.id).is_some_and(|s| {
                     s.thread.is_some()
                         && s.resolved_model.is_none()
                         && !s.pending.values().any(|p| p == "recover-model")
                 })
             {
-                let thread = self.sessions[&info.id].thread.clone().unwrap_or_default();
-                let dir = format!("{}/agent-skills", host::app_info().data_dir);
+                let Some(sess) = self.sessions.get_mut(&info.id) else { continue };
+                let thread = sess.thread.clone().unwrap_or_default();
+                // The roots it had: the app's and the imported skills it
+                // took (an older build's session: the app's, kept as its
+                // setup so the answers to come are read for its folder).
+                if sess.setup.cwd.is_empty() {
+                    let dir = format!("{}/agent-skills", host::app_info().data_dir);
+                    sess.setup = skills::Setup::new(&sess.cwd, Some(dir), None);
+                }
+                let restore = sess.setup.restore();
                 if let Err(err) = self
                     .request(
                         &info.id,
@@ -1858,14 +2027,7 @@ impl Plugin for Codex {
                         "thread/read",
                         object([("threadId", string(&thread))]),
                     )
-                    .and_then(|_| {
-                        self.request(
-                            &info.id,
-                            "skill-roots",
-                            "skills/extraRoots/set",
-                            skills::roots(&dir),
-                        )
-                    })
+                    .and_then(|_| self.setup_step(&info.id, restore))
                 {
                     host::log(&err);
                 }
@@ -2023,7 +2185,8 @@ impl Plugin for Codex {
             if self.enabled
                 && let Some(cwd) = args.first()
             {
-                self.queries.start(Query::Skills(cwd.clone()))?;
+                let imports = ImportedSkills::from_probe(&args).filter(|i| !i.skills.is_empty());
+                self.queries.start(Query::Skills(cwd.clone(), imports))?;
             }
             return Ok(String::new());
         }
@@ -2409,6 +2572,198 @@ mod tests {
         assert!(!s.starting_thread());
         s.pending.insert("2".into(), "thread".into());
         assert!(s.starting_thread());
+    }
+
+    #[test]
+    fn a_thread_waiting_for_its_skills_counts_as_starting_and_its_roots_survive_reload() {
+        use hal_sdk::json::Persist;
+        let mut s = sess(None, None, 0);
+        s.deferred_thread = Some("thread/start".into());
+        s.deferred_params = Some(object([("cwd", string("/tmp/example-app"))]));
+        s.setup =
+            skills::Setup::new("/tmp/example-app", Some("/tmp/data/agent-skills".into()), None);
+        s.setup.chosen = vec![agent::ImportedSkill {
+            name: "release".into(),
+            path: "/tmp/example-app/.claude/skills/release".into(),
+            ..Default::default()
+        }];
+        assert!(s.starting_thread());
+        assert!(skills::is_setup(skills::LIST_BASE) && skills::is_setup(skills::TRUST));
+        let back = Sess::from_json(&s.to_json()).unwrap();
+        assert_eq!(back.setup, s.setup);
+        assert_eq!(back.deferred_thread.as_deref(), Some("thread/start"));
+        // Restoring after a reload sets the same roots again.
+        assert!(matches!(back.setup.restore(), skills::Next::Request(skills::ROOTS, _, _)));
+        // Saved by an older build: nothing imported, nothing waiting.
+        let old = Sess::from_json(&Value::parse(r#"{"thread":"t"}"#).unwrap()).unwrap();
+        assert!(old.setup.chosen.is_empty() && old.setup.cwd.is_empty() && !old.own_catalog);
+        assert!(!old.starting_thread());
+    }
+
+    #[test]
+    fn a_failed_correction_after_settling_keeps_the_session_and_offers_only_verified_skills() {
+        let mut s = settled_with(&["release", "notes"]);
+        let mentions = |s: &Sess, text: &str| {
+            let input =
+                Value::Array(vec![object([("type", string("text")), ("text", string(text))])]);
+            skills::with_mentions(input, &s.skill_paths).as_array().unwrap().len() - 1
+        };
+        assert_eq!(mentions(&s, "/release /notes"), 2);
+        // `release` is listed renamed: its route goes at once, before the
+        // corrective set is even sent (so a write failure leaves none).
+        let (next, events) =
+            s.setup_answer(skills::LIST, &listed(&[("shipit", "release"), ("notes", "notes")]));
+        assert!(matches!(next, skills::Next::Request(skills::ROOTS, ..)));
+        assert!(matches!(&events[..], [Event::Skills { names }] if names == &["notes"]));
+        assert_eq!(mentions(&s, "/release $release /shipit"), 0);
+        // Then `notes` is listed renamed to `deploy` (a disabled name of
+        // Codex's own): already corrected once, so kept, and its route goes
+        // too, though the session goes on.
+        let ok = object([("result", object([]))]);
+        assert!(matches!(s.setup_answer(skills::ROOTS, &ok).0, skills::Next::Request(..)));
+        let (next, _) = s.setup_answer(skills::LIST, &listed(&[("deploy", "notes")]));
+        assert_eq!(next, skills::Next::Kept);
+        assert_eq!(mentions(&s, "/notes $notes /deploy"), 0);
+        // A refused set later: still running, nothing offered comes back.
+        let refused = Value::parse(r#"{"error":{"message":"no"}}"#).unwrap();
+        assert_eq!(s.setup_answer(skills::ROOTS, &refused).0, skills::Next::Kept);
+        assert!(s.skill_paths.is_empty());
+    }
+
+    #[test]
+    fn a_rename_next_to_an_error_drops_its_route_and_the_others_wait_for_a_readable_list() {
+        let mut s = settled_with(&["notes", "plan"]);
+        let mentions = |s: &Sess, text: &str| {
+            let input =
+                Value::Array(vec![object([("type", string("text")), ("text", string(text))])]);
+            skills::with_mentions(input, &s.skill_paths).as_array().unwrap().len() - 1
+        };
+        assert_eq!(mentions(&s, "/notes /plan"), 2);
+        // One list: `notes` shown as `deploy`, and an error on `plan`.
+        let list = Value::parse(
+            r#"{"result":{"data":[{"cwd":"/tmp/example-app",
+            "errors":[{"path":"/tmp/home/.claude/skills/plan/SKILL.md","message":"bad"}],
+            "skills":[{"name":"deploy","path":"/tmp/home/.claude/skills/notes/SKILL.md","enabled":true}]}]}}"#,
+        )
+        .unwrap();
+        let (next, events) = s.setup_answer(skills::LIST, &list);
+        assert_eq!(next, skills::Next::Kept);
+        assert!(matches!(&events[..], [Event::Skills { names }] if names.is_empty()));
+        // No route to either; the process keeps running.
+        assert_eq!(mentions(&s, "/notes $notes /deploy /plan"), 0);
+        assert!(s.setup.removed.contains(&"/tmp/home/.claude/skills/notes".to_owned()));
+        // A readable list confirms `plan` again: its route is back, `notes`
+        // stays off.
+        let (_, events) = s.setup_answer(skills::LIST, &listed(&[("plan", "plan")]));
+        assert!(matches!(&events[..], [Event::Skills { names }] if names == &["plan"]));
+        assert_eq!(mentions(&s, "/plan /notes"), 1);
+    }
+
+    #[test]
+    fn kept_on_a_readable_list_offers_a_skill_codex_just_added() {
+        let mut s = settled_with(&["release"]);
+        // Renamed, and corrected once already: kept; the same list brings
+        // a new skill of Codex's own, offered at once.
+        s.setup.corrected = true;
+        let list = Value::parse(
+            r#"{"result":{"data":[{"cwd":"/tmp/example-app","skills":[
+            {"name":"shipit","path":"/tmp/home/.claude/skills/release/SKILL.md","enabled":true},
+            {"name":"fresh","path":"/tmp/example-app/.agents/skills/fresh/SKILL.md","enabled":true}]}]}}"#,
+        )
+        .unwrap();
+        let (next, events) = s.setup_answer(skills::LIST, &list);
+        assert_eq!(next, skills::Next::Kept);
+        assert!(matches!(&events[..], [Event::Skills { names }] if names == &["fresh"]));
+    }
+
+    /// A settled session with imports `names` (each at
+    /// `/tmp/home/.claude/skills/<name>`), verified and offered.
+    fn settled_with(names: &[&str]) -> Sess {
+        let mut s = sess(Some("t"), Some("turn-1"), 0);
+        s.cwd = "/tmp/example-app".into();
+        s.own_catalog = true;
+        s.setup = skills::Setup::new("/tmp/example-app", Some("/tmp/d".into()), None);
+        s.setup.chosen = names
+            .iter()
+            .map(|n| agent::ImportedSkill {
+                name: (*n).into(),
+                path: format!("/tmp/home/.claude/skills/{n}"),
+                ..Default::default()
+            })
+            .collect();
+        let all: Vec<(&str, &str)> = names.iter().map(|n| (*n, *n)).collect();
+        let (next, _) = s.setup_answer(skills::LIST, &listed(&all));
+        assert_eq!(next, skills::Next::Done);
+        assert!(s.setup.settled);
+        s
+    }
+
+    /// A `skills/list` answer for `/tmp/example-app` with (name, folder
+    /// under `/tmp/home/.claude/skills`) pairs, enabled.
+    fn listed(skills: &[(&str, &str)]) -> Value {
+        let skills = skills
+            .iter()
+            .map(|(name, folder)| {
+                object([
+                    ("name", string(name)),
+                    ("path", string(&format!("/tmp/home/.claude/skills/{folder}/SKILL.md"))),
+                    ("enabled", Value::Bool(true)),
+                ])
+            })
+            .collect();
+        object([(
+            "result",
+            object([(
+                "data",
+                Value::Array(vec![object([
+                    ("cwd", string("/tmp/example-app")),
+                    ("skills", Value::Array(skills)),
+                ])]),
+            )]),
+        )])
+    }
+
+    #[test]
+    fn a_live_session_from_an_older_build_counts_as_settled_when_adopted() {
+        use hal_sdk::json::Persist;
+        // Saved before `settled` was kept: an import, a running thread whose
+        // model is known (no model to recover).
+        let saved = Value::parse(
+            r#"{"thread":"t","resolved_model":"m","setup":{"cwd":"/tmp/example-app","builtin":"/tmp/d",
+            "chosen":[{"name":"notes","path":"/tmp/home/.claude/skills/notes"}]}}"#,
+        )
+        .unwrap();
+        let mut s = Sess::from_json(&saved).unwrap();
+        assert!(!s.setup.settled && !s.setup.chosen.is_empty());
+        s.adopted();
+        assert!(s.setup.settled);
+        // So a failed correction leaves it running.
+        let failed = Value::parse(r#"{"error":{"message":"no"}}"#).unwrap();
+        assert_eq!(s.setup.answer(skills::ROOTS, &failed), skills::Next::Kept);
+        // One still starting stays strict.
+        let mut starting =
+            Sess::from_json(&Value::parse(r#"{"setup":{"cwd":"/tmp/example-app"}}"#).unwrap())
+                .unwrap();
+        starting.adopted();
+        assert!(!starting.setup.settled);
+    }
+
+    #[test]
+    fn a_session_with_its_own_catalog_tells_its_thread_not_the_folder() {
+        let mut s = sess(Some("t"), None, 0);
+        s.cwd = "/tmp/example-app".into();
+        s.own_catalog = true;
+        let listed = Value::parse(
+            r#"{"data":[{"cwd":"/tmp/example-app","skills":[
+            {"name":"notes","path":"/tmp/home/.claude/skills/notes/SKILL.md","enabled":true}]}]}"#,
+        )
+        .unwrap();
+        let events = s.listed(&listed);
+        assert!(matches!(&events[..], [Event::Skills { names }] if names == &["notes"]));
+        assert!(s.skill_paths.contains_key("notes"));
+        // Every skill gone: the thread hears the empty list.
+        let empty = Value::parse(r#"{"data":[{"cwd":"/tmp/example-app","skills":[]}]}"#).unwrap();
+        assert!(matches!(&s.listed(&empty)[..], [Event::Skills { names }] if names.is_empty()));
     }
 
     #[test]

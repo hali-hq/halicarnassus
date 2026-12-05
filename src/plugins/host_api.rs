@@ -563,7 +563,25 @@ impl Host for HostState {
         let cx = self.app();
         let Some(t) = app_state::get(cx).read(cx).thread(&thread, cx) else { return vec![] };
         let t = t.read(cx);
-        self.project_commands(t.cwd.clone(), t.effective_provider(cx), skills)
+        let own = t.session_skills().map(<[String]>::to_vec);
+        let (cwd, provider) = (t.cwd.clone(), t.effective_provider(cx));
+        match own {
+            // The thread's own process's skills, not whatever another one in
+            // the same folder last reported: as its skills, and in place of
+            // the folder's among its commands.
+            Some(names) => {
+                // Still counts as a read, and asks for a probe when one is due.
+                self.project_commands(cwd.clone(), provider.clone(), false);
+                let Some(id) = provider else { return vec![] };
+                let commands = if skills {
+                    project::skill_commands(&cwd, &id, &names, self.app())
+                } else {
+                    project::own_commands(&cwd, &id, &names, self.app())
+                };
+                commands.iter().map(slash_command).collect()
+            }
+            None => self.project_commands(cwd, provider, skills),
+        }
     }
 
     fn agent_project_commands(

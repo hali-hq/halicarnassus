@@ -411,6 +411,10 @@ pub fn ready(plugin: &str, cx: &App) -> bool {
 }
 
 fn loaded(plugin: &str, cx: &App) -> bool {
+    #[cfg(test)]
+    if LOADED_FOR_TEST.with(|ids| ids.borrow().contains(plugin)) {
+        return true;
+    }
     registry::instance(plugin, cx)
         .is_some_and(|i| i.try_borrow().map_or(true, |i| i.poisoned().is_none()))
 }
@@ -512,6 +516,12 @@ pub fn first_model_for(id: &str, cx: &App) -> Option<String> {
         let model = info.models.first().map_or("default", |m| m.value.as_str());
         format!("{id}:{model}")
     })
+}
+
+/// Whether provider `id` takes skills from other CLIs' folders
+/// ([`ProviderInfo::imports_skills`](super::protocol::ProviderInfo)).
+pub fn imports_skills(id: &str) -> bool {
+    lock(&PROVIDERS).get(id).is_some_and(|p| p.imports_skills)
 }
 
 pub fn available(id: &str, cx: &App) -> bool {
@@ -776,6 +786,20 @@ impl Drop for PluginSession {
             log!("[agent] couldn't stop session {}: {err:#}", self.id);
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Provider ids tests count as loaded, without a plugin instance.
+    static LOADED_FOR_TEST: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::default();
+}
+
+/// Have provider `plugin` count as loaded in this test thread (with
+/// [`provide`] for what it offers).
+#[cfg(test)]
+pub fn load_for_test(plugin: &str) {
+    LOADED_FOR_TEST.with(|ids| ids.borrow_mut().insert(plugin.to_owned()));
 }
 
 #[cfg(test)]

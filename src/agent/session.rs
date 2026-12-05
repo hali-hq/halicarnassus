@@ -12,7 +12,10 @@ use futures::channel::mpsc::UnboundedReceiver;
 
 use super::{
     plugins::{PluginHandoff, PluginSession},
-    protocol::{AgentCommand, AgentEvent, HalTools, PermissionMode, StartRequest},
+    protocol::{
+        AgentCommand, AgentEvent, HalTools, IMPORTED_SKILLS_VERSION, ImportedSkills,
+        PermissionMode, StartRequest,
+    },
 };
 use crate::claude::{ClaudeSession, SessionHandoff};
 
@@ -53,6 +56,10 @@ pub struct StartConfig {
     pub env: Vec<(String, String)>,
     /// What the agent gets of the app itself.
     pub hal: HalIntegration,
+    /// The skills found for `cwd` (`crate::skills`), looked for just before
+    /// this start. `None`: that failed, so the agent gets the app's skills
+    /// and its own only.
+    pub skills: Option<Arc<crate::skills::Snapshot>>,
 }
 
 /// The app's own tools for a thread's agent: the `hal` MCP server, the
@@ -68,7 +75,24 @@ pub struct HalIntegration {
 impl StartConfig {
     /// As a provider plugin is asked for it (`agent.start`).
     fn request(&self, provider: &str) -> StartRequest {
-        let skills = crate::plugins::skill::plugin_dir();
+        let builtin = match &self.skills {
+            Some(snapshot) => snapshot.builtin.clone(),
+            None => Some(crate::plugins::skill::plugin_dir()).filter(|dir| dir.exists()),
+        };
+        // A new worktree the agent makes itself: its skills aren't known yet,
+        // so only the home folder's (`Snapshot::home_only`) until it's resumed
+        // there.
+        let makes_worktree = self.worktree.is_some() && self.resume.is_none();
+        // A provider that takes them always gets a list, empty when looking
+        // took too long, so it can tell "none" from an older app.
+        let imported_skills = match &self.skills {
+            Some(snapshot) if makes_worktree => Some(snapshot.home_only()),
+            Some(snapshot) => Some(snapshot.imported()),
+            None => crate::agent::plugins::imports_skills(provider).then(|| ImportedSkills {
+                version: IMPORTED_SKILLS_VERSION,
+                ..ImportedSkills::default()
+            }),
+        };
         StartRequest {
             cwd: self.cwd.display().to_string(),
             model: self
@@ -89,9 +113,10 @@ impl StartConfig {
                 thread: self.hal.thread.clone(),
                 mcp: crate::plugins::skill::hal_mcp_server(&self.hal.thread),
                 rules: self.hal.rules.clone(),
-                skills_dir: skills.exists().then(|| skills.display().to_string()),
+                skills_dir: builtin.map(|dir| dir.display().to_string()),
                 claude_settings: (provider == CLAUDE)
                     .then(|| crate::claude::integration::session_settings(&self.hal.rules)),
+                imported_skills,
             },
         }
     }
@@ -232,5 +257,34 @@ mod tests {
         // A Bedrock model id isn't a provider's.
         let bedrock = "us.anthropic.claude-sonnet-4-v1:0";
         assert_eq!(bare_model(CLAUDE, bedrock), bedrock);
+    }
+
+    #[test]
+    fn a_provider_that_imports_skills_always_gets_a_list() {
+        let importing = "test.session-importing";
+        crate::agent::plugins::provide(importing, r#"{"name": "T", "imports_skills": true}"#)
+            .unwrap();
+        let config = StartConfig {
+            provider: importing.into(),
+            cwd: "/tmp/example-app".into(),
+            model: None,
+            effort: None,
+            permission_mode: PermissionMode::Auto,
+            resume: None,
+            fork_session: false,
+            resume_at: None,
+            worktree: None,
+            append_system_prompt: None,
+            env: Vec::new(),
+            hal: HalIntegration { thread: "t".into(), rules: Default::default() },
+            skills: None,
+        };
+        // Looking for them took too long: an empty list, not none, so it
+        // doesn't take the app for an older one.
+        let sent = config.request(importing).hal.imported_skills.unwrap();
+        assert!(sent.skills.is_empty());
+        assert_eq!(sent.version, IMPORTED_SKILLS_VERSION);
+        // Others get none.
+        assert!(config.request(CLAUDE).hal.imported_skills.is_none());
     }
 }

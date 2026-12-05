@@ -7,6 +7,7 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -500,6 +501,25 @@ pub enum ThreadEvent {
     ModeChosen(PermissionMode),
 }
 
+/// The skills looked for for a thread's next process (`crate::skills`), and
+/// what for: they're used only by a process started soon after, by that
+/// provider, in that folder.
+struct PreparedSkills {
+    /// The folder looked in and the provider it was for.
+    key: SkillsKey,
+    /// `None`: looking failed or took too long; it starts with the app's
+    /// skills and its own only.
+    snapshot: Option<Arc<crate::skills::Snapshot>>,
+    at: Instant,
+}
+
+/// What a process's skills depend on: the folder it works in and its
+/// provider.
+type SkillsKey = (PathBuf, String);
+
+/// How long looked-for skills stay good for the start they were for.
+const SKILLS_FRESH: Duration = Duration::from_secs(60);
+
 impl EventEmitter<ThreadEvent> for Thread {}
 
 pub struct Thread {
@@ -540,6 +560,16 @@ pub struct Thread {
     /// The Claude config folder the session's transcript was last brought
     /// into, for the process [`Thread::start_session`] starts next.
     resume_prepared: Option<PathBuf>,
+    /// The skills for the next process are being looked for
+    /// ([`Thread::prepare_skills`]): the outbox id of the message that will
+    /// start it. Others wait behind it.
+    skills_pending: Option<u64>,
+    /// The skills looked for since the last process started, for the next
+    /// one.
+    skills_prepared: Option<PreparedSkills>,
+    /// The skills the running process reported, for its `/` completion
+    /// (`None`: none reported yet).
+    session_skills: Option<Vec<String>>,
     /// A saved request from older versions for Claude to create a worktree
     /// at session startup. New worktrees are created by the host.
     worktree: Option<String>,
@@ -884,6 +914,9 @@ impl Thread {
             worktree_naming: None,
             resume_pending: None,
             resume_prepared: None,
+            skills_pending: None,
+            skills_prepared: None,
+            session_skills: None,
             worktree: None,
             provider,
             model,
@@ -1068,7 +1101,8 @@ impl Thread {
         let deferred = count != 0
             && !handed_over
             && snapshot.worktree_pending.is_none()
-            && snapshot.resume_pending.is_none();
+            && snapshot.resume_pending.is_none()
+            && snapshot.skills_pending.is_none();
         if !deferred && count != 0 {
             snapshot.items = reader.items()?;
             anyhow::ensure!(
@@ -1297,7 +1331,7 @@ impl Thread {
         }
         // Saved while a message waited for the session to be brought over:
         // it's still in the outbox, queued, for the user to send again.
-        if let Some(id) = snapshot.resume_pending
+        if let Some(id) = snapshot.resume_pending.or(snapshot.skills_pending)
             && thread.outbox.iter().any(|o| o.id == id)
         {
             thread.notice(
@@ -1398,6 +1432,7 @@ impl Thread {
             imported: self.imported.as_ref(),
             worktree_pending: self.worktree_pending.as_deref(),
             resume_pending: self.resume_pending,
+            skills_pending: self.skills_pending,
             worktree: self.worktree.as_deref(),
             tasks: &self.tasks,
             finished_unseen: self.finished_unseen,
@@ -1407,6 +1442,13 @@ impl Thread {
             forked_from_item: self.forked_from_item,
             items,
         }
+    }
+
+    /// The skills its running process reported (`None`: none reported, or
+    /// no process; an empty list is a real answer): `/` completion uses
+    /// these over the folder's.
+    pub fn session_skills(&self) -> Option<&[String]> {
+        self.session_skills.as_deref()
     }
 
     /// Where the session is working now: `cwd` unless Claude moved.
@@ -1508,6 +1550,7 @@ impl Thread {
             self.persist_dirty = true;
         }
         self.session = None;
+        self.session_skills = None;
         self._events = None;
         self.scheduled = Scheduled::default();
         self.restart_after_turn = false;
@@ -1564,7 +1607,9 @@ impl Thread {
             Some(Busy::Turn)
         } else if let n @ 1.. = self.tasks.running_in_background() {
             Some(Busy::Tasks(n))
-        } else if !self.outbox.is_empty() {
+        } else if !self.outbox.is_empty() || self.skills_pending.is_some() {
+            // Looking for the folder's skills counts as the message waiting
+            // for them.
             Some(Busy::Outbox)
         } else if self.worktree_pending.is_some() || self.worktree_naming.is_some() {
             Some(Busy::Worktree)
@@ -2069,7 +2114,8 @@ impl Thread {
     /// Send messages as one: a single message to the agent, holding each
     /// one's blocks in turn (each with its own sender's header), and an item
     /// apiece in the transcript. Mid-turn they steer, one by one; waiting
-    /// for a worktree or a session's transcript, they're held, at `place`
+    /// for a worktree, a session's transcript or the folder's skills
+    /// ([`Thread::skills_needed`]), they're held, at `place`
     /// in the queue (see [`Thread::not_yet`]).
     fn dispatch_all(
         &mut self,
@@ -2173,9 +2219,10 @@ impl Thread {
     }
 
     /// [`Thread::dispatch_all`]'s messages, unless they can't start a turn
-    /// now: mid-turn they steer, one by one; waiting for a worktree or a
-    /// session's transcript, they're held at `place` (the first to go once
-    /// it's there).
+    /// now: mid-turn they steer, one by one; waiting for a worktree, a
+    /// session's transcript or the folder's skills
+    /// ([`Thread::skills_needed`]), they're held at `place` (the first to go
+    /// once it's there).
     fn not_yet(
         &mut self,
         messages: Vec<Message>,
@@ -2183,7 +2230,10 @@ impl Thread {
         foreground: Foreground,
         cx: &mut Context<Self>,
     ) -> Option<Vec<Message>> {
-        let resume = if self.worktree_pending.is_some() || self.resume_pending.is_some() {
+        let resume = if self.worktree_pending.is_some()
+            || self.resume_pending.is_some()
+            || self.skills_pending.is_some()
+        {
             None
         } else if self.is_running() {
             for m in messages {
@@ -2194,6 +2244,19 @@ impl Thread {
             && let Some(session_id) = self.resume_to_prepare()
         {
             Some(session_id)
+        } else if let Some(key) = self.skills_needed(cx) {
+            // The process this starts waits for the folder's skills.
+            let ids: Vec<u64> = messages
+                .into_iter()
+                .map(|m| {
+                    self.hold(m.text, m.attachments, m.envelope, m.submitted_at_ms, foreground, cx)
+                })
+                .collect();
+            self.held_first(&ids, place);
+            if let Some(&first) = ids.first() {
+                self.prepare_skills(first, key, cx);
+            }
+            return None;
         } else {
             return Some(messages);
         };
@@ -2203,15 +2266,21 @@ impl Thread {
                 self.hold(m.text, m.attachments, m.envelope, m.submitted_at_ms, foreground, cx)
             })
             .collect();
+        self.held_first(&ids, place);
+        if let (Some(session_id), Some(&first)) = (resume, ids.first()) {
+            self.prepare_resume(session_id, first, cx);
+        }
+        None
+    }
+
+    /// Messages `ids` just held go at the front of the queue when `place`
+    /// says so.
+    fn held_first(&mut self, ids: &[u64], place: Place) {
         if place == Place::First {
             let (held, rest): (Vec<_>, Vec<_>) =
                 std::mem::take(&mut self.outbox).into_iter().partition(|o| ids.contains(&o.id));
             self.outbox = held.into_iter().chain(rest).collect();
         }
-        if let (Some(session_id), Some(&first)) = (resume, ids.first()) {
-            self.prepare_resume(session_id, first, cx);
-        }
-        None
     }
 
     /// Take the next messages to go from the queue: the oldest, and while
@@ -2428,18 +2497,105 @@ impl Thread {
             ),
         }
         self.resume_prepared = Some(target);
-        // Taken back or sent again meanwhile (which queued it anew): the
-        // next one waiting goes instead.
+        self.send_held(id, cx);
+    }
+
+    /// What the next process's skills would be looked for for, if it starts
+    /// now and needs them looked for first: there's no process, its
+    /// provider passes other CLIs' skills on and can start, and none were
+    /// looked for for this folder and provider just now.
+    fn skills_needed(&self, cx: &App) -> Option<SkillsKey> {
+        if self.session.is_some() {
+            return None;
+        }
+        let provider = self
+            .effective_provider(cx)
+            .filter(|p| agent::plugins::imports_skills(p) && agent::plugins::available(p, cx))?;
+        let key = (self.work_dir().to_path_buf(), provider);
+        let fresh = self
+            .skills_prepared
+            .as_ref()
+            .is_some_and(|p| p.key == key && p.at.elapsed() < SKILLS_FRESH);
+        (!fresh).then_some(key)
+    }
+
+    /// The skills looked for for a process starting now with `provider`,
+    /// if they're for it (see [`Thread::skills_needed`]). Used once.
+    fn take_prepared_skills(&mut self, provider: &str) -> Option<Arc<crate::skills::Snapshot>> {
+        let prepared = self.skills_prepared.take()?;
+        let fresh = prepared.at.elapsed() < SKILLS_FRESH;
+        (fresh && prepared.key.0 == self.work_dir() && prepared.key.1 == provider)
+            .then_some(prepared.snapshot)
+            .flatten()
+    }
+
+    /// Look for the skills installed for the thread's folder (off the main
+    /// thread, see `crate::skills`, waiting [`crate::skills::START_DEADLINE`]
+    /// at most), then send message `id`, which waits in the outbox
+    /// meanwhile, as do messages sent after it. The process it starts gets
+    /// them.
+    fn prepare_skills(&mut self, id: u64, key: SkillsKey, cx: &mut Context<Self>) {
+        self.skills_pending = Some(id);
+        self.persist_dirty = true;
+        let found = crate::skills::resolve(&key.0, cx);
+        cx.spawn(async move |this, cx| {
+            let snapshot = crate::skills::within(found, crate::skills::START_DEADLINE, cx).await;
+            // The thread may be gone.
+            let _ = this.update(cx, |thread, cx| thread.skills_ready(key, snapshot, cx));
+        })
+        .detach();
+    }
+
+    /// [`Thread::prepare_skills`] is done: send the message that waited, if
+    /// the skills are still for where and how it would start.
+    fn skills_ready(
+        &mut self,
+        key: SkillsKey,
+        snapshot: Option<Arc<crate::skills::Snapshot>>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.skills_pending.take() else { return };
+        self.persist_dirty = true;
+        if snapshot.is_none() {
+            log!("[thread {}] no skills found in time: starting with the app's own", self.id);
+        }
+        self.skills_prepared = Some(PreparedSkills { key, snapshot, at: Instant::now() });
+        if !self.send_held(id, cx) {
+            // Nothing waits for them any more: the next start looks again.
+            self.skills_prepared = None;
+        }
+    }
+
+    /// Send held message `id` now that what it waited for is done, unless
+    /// the skills must be looked for first (it stays where it is then).
+    /// Whether a message went out.
+    fn send_held(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
         // It goes first, with those that may go along (see
-        // `take_queued_batch`).
+        // `take_queued_batch`); taken back or sent again meanwhile (which
+        // queued it anew), the next one waiting goes instead.
         if let Some(ix) = self.outbox.iter().position(|o| o.id == id) {
             let next = self.outbox.remove(ix);
             self.outbox.insert(0, next);
+        }
+        let Some(first) = self.outbox.iter().find(|o| o.state == OutgoingState::Queued) else {
+            cx.emit(ThreadEvent::MetadataChanged);
+            cx.notify();
+            return false;
+        };
+        // The process it would start waits for the skills: it stays where
+        // it is, with its id, until they're found.
+        if let Some(key) = self.skills_needed(cx) {
+            let id = first.id;
+            self.prepare_skills(id, key, cx);
+            cx.emit(ThreadEvent::MetadataChanged);
+            cx.notify();
+            return false;
         }
         let batch = self.take_queued_batch();
         self.dispatch_all(batch, Place::First, Foreground::Keep, cx);
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
+        true
     }
 
     /// Whether the thread can move to the folder `to` now (see
@@ -2480,6 +2636,9 @@ impl Thread {
             self.end_process();
         }
         let from = std::mem::replace(&mut self.cwd, to);
+        // The old folder's skills: the next session looks for the new one's.
+        self.skills_prepared = None;
+        self.session_skills = None;
         if self.session_id.is_some() {
             // Where its transcript ends, from an earlier move if the session
             // hasn't run since.
@@ -3137,6 +3296,7 @@ impl Thread {
         let claude_dir = (provider == agent::CLAUDE).then(config_dir::current);
         let drawing_note = crate::instance::drawing_note(&provider, cx);
         self.resume_prepared = None;
+        let skills = self.take_prepared_skills(&provider);
         let config = StartConfig {
             provider,
             cwd: self.cwd.clone(),
@@ -3171,6 +3331,7 @@ impl Thread {
                 env
             },
             hal: HalIntegration { thread: self.id.clone(), rules: self.rules.clone() },
+            skills,
         };
         let (session, events) = AgentSession::start(&config)?;
         self.process_cost = 0.;
@@ -3457,7 +3618,17 @@ impl Thread {
                 cx.notify();
             }
             AgentEvent::SessionInfo { session_id, cwd, model, permission_mode, skills } => {
-                if let Some(id) = &self.provider {
+                // An empty list here means "no change"; `Skills` gives the
+                // whole list, even an empty one.
+                if !skills.is_empty() {
+                    self.session_skills = Some(skills.clone());
+                }
+                // A provider that imports skills reports its sessions' to
+                // them only: the folder's catalog is its probes', given the
+                // newest skills.
+                if let Some(id) = &self.provider
+                    && !agent::plugins::imports_skills(id)
+                {
                     project::set_skills(&self.cwd, id, skills, cx);
                 }
                 if self.session_id.as_deref() != Some(&session_id) {
@@ -3753,9 +3924,11 @@ impl Thread {
             }
             // Only the probe asks for these (`project::ensure`).
             // The session keeps it (see `AgentSession::pid`).
-            AgentEvent::ProcessStarted { .. } | AgentEvent::Skills { .. } => {}
+            AgentEvent::Skills { names } => self.session_skills = Some(names),
+            AgentEvent::ProcessStarted { .. } => {}
             AgentEvent::Exited { code } => {
                 self.session = None;
+                self.session_skills = None;
                 self.turn_took_input = false;
                 self.turn_usage = None;
                 self._events = None;
@@ -5192,6 +5365,242 @@ mod tests {
         assert!(!json.contains("resume_pending"));
     }
 
+    fn queued(id: u64, text: &str) -> Outgoing {
+        Outgoing {
+            id,
+            text: text.into(),
+            attachments: Vec::new(),
+            state: OutgoingState::Queued,
+            submitted_at_ms: None,
+            envelope: Envelope::default(),
+        }
+    }
+
+    #[test]
+    fn a_message_saved_waiting_for_skills_stays_queued() {
+        let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        thread.skills_pending = Some(0);
+        thread.outbox.push(queued(0, "Start"));
+        assert!(!thread.is_idle(store::now_unix()), "waiting for skills isn't idle");
+        let bytes = store::encode_thread(&thread.snapshot().unwrap()).unwrap();
+        let back = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
+        assert_eq!(back.skills_pending, None);
+        assert_eq!(back.outbox.len(), 1);
+        assert!(matches!(
+            &back.items[..],
+            [Item { kind: ItemKind::Notice { error: true, .. }, .. }]
+        ));
+        let idle = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        let json =
+            String::from_utf8(store::encode_thread(&idle.snapshot().unwrap()).unwrap()).unwrap();
+        assert!(!json.contains("skills_pending"));
+    }
+
+    #[test]
+    fn a_moved_thread_looks_for_its_new_folders_skills() {
+        let provider = "test.importing-move";
+        agent::plugins::provide(
+            provider,
+            r#"{"name": "T", "available": true, "imports_skills": true}"#,
+        )
+        .unwrap();
+        agent::plugins::load_for_test(provider);
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/tmp/example-app".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                // A started thread with the old folder's skills, found and
+                // offered.
+                t.session_id = Some("s1".into());
+                let old: SkillsKey = ("/tmp/example-app".into(), provider.into());
+                t.skills_prepared =
+                    Some(PreparedSkills { key: old.clone(), snapshot: None, at: Instant::now() });
+                t.session_skills = Some(vec!["release".into()]);
+                assert!(t.skills_needed(cx).is_none());
+                t.move_to_folder("/tmp/example-other".into(), cx);
+                assert!(t.skills_prepared.is_none() && t.session_skills.is_none());
+                let new: SkillsKey = ("/tmp/example-other".into(), provider.into());
+                assert_eq!(t.skills_needed(cx), Some(new.clone()));
+                // Its next message waits for the new folder's, and an answer
+                // for the old one doesn't release it.
+                t.send("Go on".into(), Vec::new(), cx);
+                let held = t.outbox[0].id;
+                assert_eq!(t.skills_pending, Some(held));
+                t.skills_ready(old, Some(Arc::default()), cx);
+                assert_eq!(t.skills_pending, Some(held));
+                assert!(users(t).is_empty());
+                t.skills_ready(new, Some(Arc::default()), cx);
+                assert_eq!(t.skills_pending, None);
+                assert_eq!(users(t), ["Go on"]);
+            });
+        });
+    }
+
+    #[test]
+    fn reports_held_for_skills_go_out_together() {
+        let provider = "test.importing-batch";
+        agent::plugins::provide(
+            provider,
+            r#"{"name": "T", "available": true, "imports_skills": true}"#,
+        )
+        .unwrap();
+        agent::plugins::load_for_test(provider);
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/tmp/example-app".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                let worker = |id: &str| Some(Sender::Thread { id: id.into(), title: None });
+                t.send_from("Report A".into(), Vec::new(), worker("w1"), cx);
+                let first = t.outbox[0].id;
+                assert_eq!(t.skills_pending, Some(first));
+                t.send_from("Report B".into(), Vec::new(), worker("w2"), cx);
+                t.send("then do this".into(), Vec::new(), cx);
+                assert!(users(t).is_empty());
+                // Found: both reports go as one message, the user's waits
+                // for its own turn.
+                let here: SkillsKey = ("/tmp/example-app".into(), provider.into());
+                t.skills_ready(here, Some(Arc::default()), cx);
+                assert_eq!(users(t), ["Report A", "Report B"]);
+                assert_eq!(
+                    t.outbox.iter().map(|o| o.text.as_str()).collect::<Vec<_>>(),
+                    ["then do this"]
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn a_first_message_waits_for_skills_in_its_place() {
+        let provider = "test.importing";
+        agent::plugins::provide(
+            provider,
+            r#"{"name": "T", "available": true, "imports_skills": true}"#,
+        )
+        .unwrap();
+        agent::plugins::load_for_test(provider);
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/tmp/example-app".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                // The first message is held while the skills are looked for.
+                t.send("First".into(), Vec::new(), cx);
+                assert_eq!(t.outbox.len(), 1);
+                let first = t.outbox[0].id;
+                assert_eq!(t.skills_pending, Some(first));
+                assert!(users(t).is_empty());
+                // Another waits behind it.
+                t.send("Second".into(), Vec::new(), cx);
+                assert_eq!(
+                    t.outbox.iter().map(|o| o.text.as_str()).collect::<Vec<_>>(),
+                    ["First", "Second"]
+                );
+                // Moved meanwhile: the answer is for elsewhere, so it looks
+                // again, the message staying where it is with its id.
+                let elsewhere: SkillsKey = ("/tmp/elsewhere".into(), provider.into());
+                t.skills_ready(elsewhere, Some(Arc::default()), cx);
+                assert!(t.skills_prepared.is_none() || t.skills_needed(cx).is_some());
+                assert_eq!(t.skills_pending, Some(first));
+                assert_eq!(t.outbox[0].id, first);
+                assert_eq!(t.outbox.len(), 2);
+                // The answer for here: the first goes out (its start fails
+                // without a plugin), using the skills once.
+                let here: SkillsKey = ("/tmp/example-app".into(), provider.into());
+                t.skills_ready(here, Some(Arc::default()), cx);
+                assert_eq!(t.skills_pending, None);
+                assert_eq!(users(t), ["First"]);
+                assert!(t.skills_prepared.is_none());
+                assert_eq!(
+                    t.outbox.iter().map(|o| o.text.as_str()).collect::<Vec<_>>(),
+                    ["Second"]
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn skills_go_to_the_message_that_waited_and_only_where_they_were_looked_for() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                // No registry has this provider: the message is dispatched,
+                // but no process starts.
+                Thread::with_provider(
+                    "/tmp/example-app".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some("org.test".into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                let key: SkillsKey = ("/tmp/example-app".into(), "org.test".into());
+                let snapshot = Arc::new(crate::skills::Snapshot::default());
+                // The held message goes first, though another queued before it.
+                t.outbox.push(queued(1, "Later"));
+                t.outbox.push(queued(0, "First"));
+                t.skills_pending = Some(0);
+                t.skills_ready(key.clone(), Some(snapshot.clone()), cx);
+                assert_eq!(t.skills_pending, None);
+                assert_eq!(users(t), ["First"]);
+                assert_eq!(t.outbox.iter().map(|o| o.id).collect::<Vec<_>>(), [1]);
+
+                // Taken back while looking: nothing keeps the skills.
+                t.outbox.clear();
+                t.skills_pending = Some(5);
+                t.skills_ready(key.clone(), Some(snapshot.clone()), cx);
+                assert!(t.skills_prepared.is_none());
+
+                // Looked for here, for this provider: used once.
+                let prepared = |key: &SkillsKey, at| PreparedSkills {
+                    key: key.clone(),
+                    snapshot: Some(snapshot.clone()),
+                    at,
+                };
+                t.skills_prepared = Some(prepared(&key, Instant::now()));
+                assert!(t.take_prepared_skills("org.other").is_none());
+                t.skills_prepared = Some(prepared(&key, Instant::now()));
+                assert!(t.take_prepared_skills("org.test").is_some());
+                assert!(t.take_prepared_skills("org.test").is_none());
+                // Too old.
+                let old = Instant::now().checked_sub(SKILLS_FRESH + Duration::from_secs(1));
+                if let Some(old) = old {
+                    t.skills_prepared = Some(prepared(&key, old));
+                    assert!(t.take_prepared_skills("org.test").is_none());
+                }
+                // Moved elsewhere: another folder's skills don't go along.
+                t.skills_prepared = Some(prepared(&key, Instant::now()));
+                t.move_to_folder("/tmp/other-app".into(), cx);
+                assert!(t.skills_prepared.is_none());
+                t.skills_prepared = Some(prepared(&key, Instant::now()));
+                assert!(t.take_prepared_skills("org.test").is_none());
+            });
+        });
+    }
+
     #[test]
     fn restored_provider_identity_survives_loading_before_plugins() {
         let thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
@@ -5994,8 +6403,11 @@ mod tests {
             thread.update(cx, |t, cx| {
                 t.handle_event(0, AgentEvent::TurnUsage { models: vec![] }, cx);
                 assert!(t.turn_usage.is_some());
+                t.session_skills = Some(vec!["deploy".into()]);
                 t.handle_event(0, AgentEvent::Exited { code: Some(0) }, cx);
                 assert!(t.turn_usage.is_none());
+                // The folder's skills again, not the gone process's.
+                assert!(t.session_skills.is_none());
             });
         });
     }

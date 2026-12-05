@@ -28,6 +28,30 @@
       ]
     },
     "skills_dir": "/skills",
-    "claude_settings": "{}"
+    "claude_settings": "{}",
+    "imported_skills": {
+      "version": 1,
+      "generation": 3,
+      "skills": [
+        {
+          "name": "release-notes",
+          "description": "Write release notes",
+          "path": "/tmp/example-app/.claude/skills/release-notes",
+          "kind": "claude",
+          "scope": "repo"
+        },
+        {
+          "name": "deploy",
+          "description": "Deploy by hand",
+          "path": "/tmp/home/.claude/skills/deploy",
+          "kind": "claude",
+          "scope": "home",
+          "manual_only": true
+        }
+      ],
+      "trust_paths": [
+        "/tmp/example-app"
+      ]
+    }
   }
 }

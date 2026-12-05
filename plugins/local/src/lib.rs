@@ -567,6 +567,7 @@ impl Local {
             echoes: true,
             off,
             installed,
+            imports_skills: false,
             cant_move: None,
         };
         if let Err(err) = agent::provide(&info) {

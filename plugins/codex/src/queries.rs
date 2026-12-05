@@ -1,5 +1,6 @@
 //! Short-lived, read-only app-server connections for discovery outside a thread.
 use hal_sdk::{
+    agent::ImportedSkills,
     host, import as importer,
     json::Value,
     process::{self, Lines, Spawn},
@@ -14,7 +15,9 @@ use crate::{
 };
 
 pub(super) enum Query {
-    Skills(String),
+    /// A folder's skills, with the skills to import there (if any): set up
+    /// as a thread's would be (`Codex::start`), then listed.
+    Skills(String, Option<ImportedSkills>),
     List(Vec<importer::Offer>),
     Load(String, importer::Conversation),
     Account,
@@ -25,6 +28,8 @@ struct Job {
     lines: Lines,
     next: u64,
     cursors: BTreeSet<String>,
+    /// A `Skills` query's setup, and the step whose answer comes next.
+    setup: Option<(skills::Setup, &'static str)>,
 }
 
 #[derive(Default)]
@@ -75,8 +80,24 @@ impl Queries {
         id.starts_with("catalog:")
     }
     pub fn start(&mut self, query: Query) -> Result<(), String> {
+        // A folder's probe with other skills replaces the one running: only
+        // the newest reports (the app drops reports given older skills).
+        if let Query::Skills(cwd, imports) = &query {
+            let older: Vec<String> = self
+                .jobs
+                .iter()
+                .filter(|(_, job)| {
+                    matches!(&job.query, Query::Skills(c, i) if c == cwd && i != imports)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in older {
+                self.finish(&id, Err("replaced by a probe with newer skills".into()));
+            }
+        }
         if self.jobs.values().any(|job| match (&job.query, &query) {
-            (Query::Skills(a), Query::Skills(b)) | (Query::Load(a, _), Query::Load(b, _)) => a == b,
+            (Query::Skills(a, x), Query::Skills(b, y)) => a == b && x == y,
+            (Query::Load(a, _), Query::Load(b, _)) => a == b,
             (Query::List(_), Query::List(_)) | (Query::Account, Query::Account) => true,
             _ => false,
         }) {
@@ -84,7 +105,7 @@ impl Queries {
         }
         let id = timer_token("catalog");
         let mut proc = Spawn::new(["/usr/bin/env", "codex", "app-server"]);
-        if let Query::Skills(cwd) = &query {
+        if let Query::Skills(cwd, _) = &query {
             proc = proc.cwd(cwd);
         }
         proc.start(&id)?;
@@ -105,7 +126,13 @@ impl Queries {
         let importing = matches!(query, Query::Load(..) | Query::List(_));
         self.jobs.insert(
             id.clone(),
-            Job { query, lines: Lines::from_offset(&id, 0), next: 1, cursors: BTreeSet::new() },
+            Job {
+                query,
+                lines: Lines::from_offset(&id, 0),
+                next: 1,
+                cursors: BTreeSet::new(),
+                setup: None,
+            },
         );
         if importing {
             self.save_imports();
@@ -143,7 +170,9 @@ impl Queries {
                 continue;
             }
             let result = msg.get("result");
-            if result.is_none() && !(job.next == 2 && matches!(job.query, Query::Skills(_))) {
+            // A skill setup's step handles its own failures.
+            let setup_answer = job.next > 1 && matches!(job.query, Query::Skills(..));
+            if result.is_none() && !setup_answer {
                 let err = msg
                     .get("error")
                     .and_then(|e| str_field(e, "message"))
@@ -160,14 +189,39 @@ impl Queries {
             }
             let mut cursor = None;
             let next = match &mut job.query {
-                Query::Skills(_) if job.next == 1 => Some((
-                    "skills/extraRoots/set",
-                    skills::roots(&format!("{}/agent-skills", host::app_info().data_dir)),
-                )),
-                Query::Skills(cwd) if job.next == 2 => Some(("skills/list", skills::list(cwd))),
-                Query::Skills(cwd) => {
-                    skills::publish(cwd, result);
-                    None
+                // Set up as a thread's would be (`skills::Setup`), then list.
+                Query::Skills(cwd, imports) => {
+                    let next = match &mut job.setup {
+                        None => {
+                            let setup =
+                                skills::Setup::new(cwd, Some(builtin_skills()), imports.clone());
+                            let next = setup.start();
+                            job.setup = Some((setup, ""));
+                            next
+                        }
+                        Some((setup, step)) => setup.answer(step, &msg),
+                    };
+                    match next {
+                        skills::Next::Request(purpose, method, params) => {
+                            if let Some((_, step)) = &mut job.setup {
+                                *step = purpose;
+                            }
+                            Some((method, params))
+                        }
+                        skills::Next::Done => {
+                            if msg.get("result").is_some()
+                                && let Some((setup, _)) = &job.setup
+                            {
+                                skills::publish(cwd, result, setup);
+                            }
+                            None
+                        }
+                        // Its list can't be trusted: tell nothing.
+                        skills::Next::Failed | skills::Next::Kept => {
+                            self.finish(id, Err("Codex couldn't set its skills up".into()));
+                            return;
+                        }
+                    }
                 }
                 Query::Account if job.next == 1 => {
                     Some(("account/read", object([("refreshToken", Value::Bool(false))])))
@@ -234,6 +288,11 @@ impl Queries {
             }
         }
     }
+}
+
+/// The app's skills folder (as `skills_dir` names it at thread start).
+fn builtin_skills() -> String {
+    format!("{}/agent-skills", host::app_info().data_dir)
 }
 
 fn history_page(

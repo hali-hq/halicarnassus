@@ -129,23 +129,44 @@ struct Completions {
 }
 
 /// One on-demand retry covers a project probe that failed, timed out, or
-/// never reported. No timer wakes the host. A fresh provider starts over.
+/// never reported. No timer wakes the host. A fresh provider starts over, and
+/// so does a newer list of the folder's skills (`crate::skills`).
 #[derive(Clone, Copy)]
 struct ProbeAttempt {
     generation: u64,
     retry_after: Option<Instant>,
+    /// The skills generation the probe was given (`None`: not yet known).
+    snapshot: Option<u64>,
 }
 
 impl ProbeAttempt {
-    fn next(previous: Option<Self>, generation: u64, now: Instant) -> Option<Self> {
-        match previous.filter(|previous| previous.generation == generation) {
-            None => Some(Self { generation, retry_after: Some(now + Duration::from_secs(30)) }),
+    /// `snapshot`: the newest skills generation known for the folder.
+    fn next(previous: Option<Self>, generation: u64, snapshot: u64, now: Instant) -> Option<Self> {
+        let fresh = |retry_after| Self { generation, retry_after, snapshot: None };
+        match previous.filter(|previous| {
+            previous.generation == generation && !previous.is_older_than(snapshot)
+        }) {
+            None => Some(fresh(Some(now + Duration::from_secs(30)))),
             Some(previous) if previous.retry_after.is_some_and(|after| now >= after) => {
-                Some(Self { generation, retry_after: None })
+                Some(fresh(None))
             }
             _ => None,
         }
     }
+
+    /// Probed with skills older than `snapshot`.
+    fn is_older_than(&self, snapshot: u64) -> bool {
+        self.snapshot.is_some_and(|probed| probed < snapshot)
+    }
+}
+
+/// The newest skills generation known for `cwd`, for `provider` (0: none
+/// yet, or a provider that doesn't take them).
+fn snapshot_generation(cwd: &Path, provider: &str, cx: &App) -> u64 {
+    if !crate::agent::plugins::imports_skills(provider) {
+        return 0;
+    }
+    crate::skills::latest(cwd, cx).map_or(0, |s| s.generation)
 }
 
 fn completions_mut<'a>(cwd: &Path, provider: &str, cx: &'a mut App) -> &'a mut Completions {
@@ -160,24 +181,65 @@ fn completions_mut<'a>(cwd: &Path, provider: &str, cx: &'a mut App) -> &'a mut C
 
 fn next_attempt(cwd: &Path, provider: &str, cx: &App) -> Option<ProbeAttempt> {
     let previous = info(cwd, cx).and_then(|p| p.providers.get(provider)).and_then(|c| c.probe);
-    ProbeAttempt::next(previous, registry::generation(provider, cx), Instant::now())
+    let generation = registry::generation(provider, cx);
+    ProbeAttempt::next(previous, generation, snapshot_generation(cwd, provider, cx), Instant::now())
 }
 
 pub fn needs_probe(cwd: &Path, provider: &str, cx: &App) -> bool {
     next_attempt(cwd, provider, cx).is_some()
 }
 
-/// Request a provider's project-local completions on demand.
+/// Request a provider's project-local completions on demand. The folder's
+/// skills are looked for first (off the main thread), and go with it as the
+/// probe's second argument (JSON `ImportedSkills`).
 pub fn probe_commands(cwd: PathBuf, provider: String, cx: &mut App) {
     if !crate::agent::plugins::available(&provider, cx) {
         return;
     }
     let Some(attempt) = next_attempt(&cwd, &provider, cx) else { return };
     completions_mut(&cwd, &provider, cx).probe = Some(attempt);
-    let caller = t::Caller { plugin: None, thread: None, cwd: cwd.display().to_string() };
-    let _ = registry::call(&provider, cx, |p, s| {
-        p.call_call(s, "provider.probe-project", std::slice::from_ref(&caller.cwd), &caller)
-    });
+    // Only a provider that passes other CLIs' skills on gets them.
+    if !crate::agent::plugins::imports_skills(&provider) {
+        return probe_with(&cwd, &provider, attempt, None, cx);
+    }
+    let found = crate::skills::resolve(&cwd, cx);
+    cx.spawn(async move |cx| {
+        let snapshot = crate::skills::within(found, crate::skills::START_DEADLINE, cx).await;
+        cx.update(|cx| probe_with(&cwd, &provider, attempt, snapshot.as_deref(), cx));
+    })
+    .detach();
+}
+
+fn probe_with(
+    cwd: &Path,
+    provider: &str,
+    attempt: ProbeAttempt,
+    snapshot: Option<&crate::skills::Snapshot>,
+    cx: &mut App,
+) {
+    // Still the attempt this was for (not reloaded, reported or retried).
+    let current = info(cwd, cx).and_then(|p| p.providers.get(provider)).and_then(|c| c.probe);
+    if !current.is_some_and(|c| c.generation == attempt.generation && c.snapshot.is_none())
+        || !crate::agent::plugins::available(provider, cx)
+    {
+        return;
+    }
+    let mut args = vec![cwd.display().to_string()];
+    if let Some(snapshot) = snapshot.filter(|s| !s.json.is_empty()) {
+        if let Some(probe) = completions_mut(cwd, provider, cx).probe.as_mut() {
+            probe.snapshot = Some(snapshot.generation);
+        }
+        // Written off the main thread, with the walk.
+        args.push(snapshot.json.clone());
+    }
+    let caller = t::Caller { plugin: None, thread: None, cwd: args[0].clone() };
+    // The attempt stays, so a failed probe is retried once (`ProbeAttempt`).
+    match registry::call(provider, cx, |p, s| {
+        p.call_call(s, "provider.probe-project", &args, &caller)
+    }) {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) | Err(err) => log!("[project] {provider} couldn't probe {}: {err}", args[0]),
+    }
 }
 
 pub fn forget_probes(provider: &str, cx: &mut App) {
@@ -221,6 +283,14 @@ pub fn reported_commands(
 ) -> bool {
     let generation = registry::generation(provider, cx);
     let previous = info(path, cx).and_then(|p| p.providers.get(provider));
+    // From a probe given older skills than the folder has now: a new probe
+    // replaces it.
+    let probe = previous.and_then(|c| c.probe);
+    if probe.is_some_and(|p| {
+        p.retry_after.is_some() && p.is_older_than(snapshot_generation(path, provider, cx))
+    }) {
+        return false;
+    }
     let changed = previous.map_or(!commands.is_empty() || !skills.is_empty(), |c| {
         c.commands != commands || c.skills != skills
     });
@@ -232,7 +302,11 @@ pub fn reported_commands(
         *completions_mut(path, provider, cx) = Completions {
             commands,
             skills,
-            probe: Some(ProbeAttempt { generation, retry_after: None }),
+            probe: Some(ProbeAttempt {
+                generation,
+                retry_after: None,
+                snapshot: probe.filter(|p| p.generation == generation).and_then(|p| p.snapshot),
+            }),
         };
     }
     changed
@@ -243,10 +317,43 @@ pub fn commands(path: &Path, provider: &str, skills: bool, cx: &App) -> Vec<Comm
     if !skills {
         return c.commands.clone();
     }
-    c.skills
+    named(&c.commands, &c.skills)
+}
+
+/// The skills `names` (a thread's own process's), described as the folder's
+/// commands describe them.
+pub fn skill_commands(path: &Path, provider: &str, names: &[String], cx: &App) -> Vec<CommandInfo> {
+    let commands = info(path, cx).and_then(|p| p.providers.get(provider)).map(|c| &c.commands[..]);
+    named(commands.unwrap_or_default(), names)
+}
+
+/// The folder's commands for a thread whose process has skills `names`:
+/// its other commands, and of skills only those, so the `/` menu offers
+/// what that process can run, not what another one in the folder has.
+pub fn own_commands(path: &Path, provider: &str, names: &[String], cx: &App) -> Vec<CommandInfo> {
+    let Some(c) = info(path, cx).and_then(|p| p.providers.get(provider)) else {
+        return named(&[], names);
+    };
+    own(&c.commands, &c.skills, names)
+}
+
+fn own(commands: &[CommandInfo], skills: &[String], names: &[String]) -> Vec<CommandInfo> {
+    let mut out: Vec<CommandInfo> = commands
+        .iter()
+        .filter(|c| !skills.contains(&c.name) || names.contains(&c.name))
+        .cloned()
+        .collect();
+    let missing: Vec<String> =
+        names.iter().filter(|n| !out.iter().any(|c| &c.name == *n)).cloned().collect();
+    out.extend(named(commands, &missing));
+    out
+}
+
+fn named(commands: &[CommandInfo], names: &[String]) -> Vec<CommandInfo> {
+    names
         .iter()
         .map(|name| {
-            c.commands.iter().find(|i| &i.name == name).cloned().unwrap_or_else(|| CommandInfo {
+            commands.iter().find(|i| &i.name == name).cloned().unwrap_or_else(|| CommandInfo {
                 name: name.clone(),
                 description: String::new(),
                 argument_hint: String::new(),
@@ -531,14 +638,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_threads_commands_have_only_its_own_skills() {
+        let info = |name: &str, description: &str| CommandInfo {
+            name: name.into(),
+            description: description.into(),
+            argument_hint: String::new(),
+        };
+        let folder = [info("review", "Built in"), info("deploy", "Repo"), info("notes", "Home")];
+        let skills = ["deploy".to_owned(), "notes".to_owned()];
+        // `deploy` isn't the thread's; `late` is, and the folder hasn't
+        // heard of it yet.
+        let names = ["notes".to_owned(), "late".to_owned()];
+        let got: Vec<_> =
+            own(&folder, &skills, &names).into_iter().map(|c| (c.name, c.description)).collect();
+        assert_eq!(
+            got,
+            [
+                ("review".into(), "Built in".into()),
+                ("notes".into(), "Home".into()),
+                ("late".into(), String::new())
+            ]
+        );
+    }
+
+    #[test]
     fn completion_probes_retry_once_on_demand_and_reset_on_reload() {
         let now = Instant::now();
-        let first = ProbeAttempt::next(None, 1, now).unwrap();
-        assert!(ProbeAttempt::next(Some(first), 1, now).is_none());
+        let first = ProbeAttempt::next(None, 1, 0, now).unwrap();
+        assert!(ProbeAttempt::next(Some(first), 1, 0, now).is_none());
         let later = now + Duration::from_secs(30);
-        let last = ProbeAttempt::next(Some(first), 1, later).unwrap();
-        assert!(ProbeAttempt::next(Some(last), 1, later + Duration::from_secs(60)).is_none());
-        assert!(ProbeAttempt::next(Some(last), 2, now).is_some());
+        let last = ProbeAttempt::next(Some(first), 1, 0, later).unwrap();
+        assert!(ProbeAttempt::next(Some(last), 1, 0, later + Duration::from_secs(60)).is_none());
+        assert!(ProbeAttempt::next(Some(last), 2, 0, now).is_some());
+    }
+
+    #[test]
+    fn newer_skills_mean_a_new_probe() {
+        let now = Instant::now();
+        let mut probe = ProbeAttempt::next(None, 1, 3, now).unwrap();
+        // Not yet given skills: it's the probe for whatever is newest.
+        assert!(ProbeAttempt::next(Some(probe), 1, 3, now).is_none());
+        probe.snapshot = Some(3);
+        assert!(ProbeAttempt::next(Some(probe), 1, 3, now).is_none());
+        let again = ProbeAttempt::next(Some(probe), 1, 4, now).unwrap();
+        assert_eq!((again.snapshot, again.retry_after.is_some()), (None, true));
+    }
+
+    #[test]
+    fn reports_from_a_probe_with_older_skills_are_dropped() {
+        gpui::TestAppContext::single().update(|cx| {
+            let root = Path::new("/tmp/example-app");
+            let provider = "test.skills";
+            crate::agent::plugins::provide(provider, r#"{"name": "T", "imports_skills": true}"#)
+                .unwrap();
+            let generation = registry::generation(provider, cx);
+            completions_mut(root, provider, cx).probe = Some(ProbeAttempt {
+                generation,
+                retry_after: Some(Instant::now() + Duration::from_secs(30)),
+                snapshot: Some(2),
+            });
+            crate::skills::set_latest_for_test(root, 5, cx);
+            assert!(!reported_commands(root, provider, vec![], vec!["old".into()], cx));
+            assert!(commands(root, provider, true, cx).is_empty());
+            assert!(needs_probe(root, provider, cx));
+            // The probe for the newest skills reports.
+            completions_mut(root, provider, cx).probe.as_mut().unwrap().snapshot = Some(5);
+            assert!(reported_commands(root, provider, vec![], vec!["new".into()], cx));
+            assert_eq!(commands(root, provider, true, cx)[0].name, "new");
+            assert!(!needs_probe(root, provider, cx));
+            let own = skill_commands(root, provider, &["mine".into()], cx);
+            assert_eq!(own[0].name, "mine");
+            // A provider that doesn't take other CLIs' skills isn't probed
+            // again for them.
+            let other = "test.no-skills";
+            completions_mut(root, other, cx).probe = Some(ProbeAttempt {
+                generation: registry::generation(other, cx),
+                retry_after: None,
+                snapshot: None,
+            });
+            crate::skills::set_latest_for_test(root, 9, cx);
+            assert!(!needs_probe(root, other, cx));
+        });
     }
 
     #[test]
