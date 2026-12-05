@@ -28,6 +28,11 @@
 //!   allow whatever it still asks about.
 //! - **No forks:** Antigravity can't copy a session, so forking a thread on
 //!   it is refused.
+//! - **Skills from other CLIs' folders** (`.claude/skills`, `.codex/skills`
+//!   and the like, which the app finds) are copied into a package of the
+//!   process's own and added to its workspace, after a throwaway session has
+//!   listed what `agy` has itself: those names stay `agy`'s (`skills`). The
+//!   start waits for it; the probe for the `/` menu does the same.
 //!
 //! What we know about each session (the ACP session, the turn, requests in
 //! flight, approvals waiting, the message streaming) is in session storage,
@@ -38,6 +43,7 @@ mod acp;
 mod children;
 mod import;
 mod quota;
+mod skills;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -108,6 +114,18 @@ const COMPOSER: &str = "hal.composer";
 const USAGE: &str = "hal.usage";
 /// The integrated terminal plugin, used for `agy acp --login`.
 const TERMINAL: &str = "hal.terminal";
+/// Tells [`ACP_IN_REPO`] to make the package of skills passed on and add it
+/// to the workspace.
+const PACKAGE_ENV: &str = "HAL_SKILL_PACKAGE";
+/// The project probe's requests after `initialize` (1) and `authenticate`
+/// (2): the first `session/new` (a throwaway one, with skills to pass on),
+/// the session opened once imported skills are ready, and closing the
+/// throwaway one.
+const PROBE_BASE: u64 = 3;
+/// Lists kept from sessions not known yet, at most.
+const MAX_EARLY: usize = 8;
+const PROBE_FINAL: u64 = 4;
+const PROBE_CLOSE: u64 = 5;
 /// The probe's requests: the one whose answer lists the models.
 const PROBE_SESSION: u64 = 3;
 
@@ -148,6 +166,10 @@ persist!(RpcStep { purpose, method, params });
 
 /// One agent: the `agy acp` process whose id is the session id.
 #[derive(Clone, Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent persisted facts: a turn runs, it's stopping, `hal` asks, own skill list"
+)]
 struct Sess {
     /// Where the next unread line of its output starts.
     offset: u64,
@@ -212,6 +234,18 @@ struct Sess {
     /// Tokens of the prompts steers took over this turn: they add to the
     /// turn's own when it ends, as the app keeps one report per turn.
     steered_usage: Vec<agent::ModelUsage>,
+    /// Skills from other CLIs' folders being passed on, and the package
+    /// they're copied to (see `skills`).
+    prep: Option<skills::Prep>,
+    /// The app sends this session skills to pass on, so it reports its own
+    /// list (`Event::Skills`) and leaves the folder's to probes.
+    own_catalog: bool,
+    /// Its first list of commands came: later ones go out only if changed.
+    skills_sent: bool,
+    /// Updates from a session not known yet, kept until the real one
+    /// answers (its list may come first), at most [`MAX_EARLY`]. Saved
+    /// with the output offset, so a reload doesn't lose them.
+    early: Vec<Value>,
 }
 persist!(Sess {
     offset,
@@ -241,10 +275,22 @@ persist!(Sess {
     hal,
     hal_asks,
     usage,
-    steered_usage
+    steered_usage,
+    prep,
+    own_catalog,
+    skills_sent,
+    early
 });
 
 impl Sess {
+    /// Its skills are ready: no throwaway session any more, and whether
+    /// the real one may open now (not before `initialize` and
+    /// `authenticate` answer; the last of them opens it then).
+    fn skills_ready(&mut self) -> bool {
+        self.open_steps.retain(|s| s.purpose != "skills-base");
+        !self.pending.values().any(|p| p == "initialize" || p == "authenticate")
+    }
+
     /// `initialize`, `authenticate`, `session/new` or `session/resume` is
     /// still running or queued.
     fn starting(&self) -> bool {
@@ -562,6 +608,188 @@ struct ProjectProbe {
     lines: Lines,
     commands: Option<Vec<CommandInfo>>,
     timer: String,
+    /// The folders its sessions get: the app's skills and its package.
+    dirs: Vec<String>,
+    /// `authenticate` answered: sessions may open.
+    authed: bool,
+    /// The final session was asked for.
+    final_sent: bool,
+    /// The final session's id, once it answered.
+    final_id: Option<String>,
+    /// Lists from sessions not known yet (the final one's may come before
+    /// its answer), at most [`MAX_EARLY`].
+    early: Vec<(String, Value)>,
+    /// Skills from other CLIs' folders it lists too, once copied: the
+    /// listing then comes from a second session ([`PROBE_FINAL`]).
+    prep: Option<skills::Prep>,
+}
+
+/// What a probe's output asks of its skills preparation, in order.
+#[derive(Debug, PartialEq)]
+enum ProbeSkills {
+    /// A throwaway session answered `session/new` (its result).
+    Opened(Value),
+    /// A throwaway session listed (its id, if it said, and the update).
+    Listed(Option<String>, Value),
+}
+
+/// What [`ProjectProbe::step`] found in its output.
+#[derive(Debug, Default)]
+struct ProbeStep {
+    /// Requests to send.
+    writes: Vec<Value>,
+    skills: Vec<ProbeSkills>,
+    /// It has its list (in `commands`), or failed: report and end it.
+    done: bool,
+    /// What's odd about that list, to log (see `Prep::check`).
+    odd: Vec<String>,
+}
+
+/// A list's names and descriptions.
+fn listed(commands: &[CommandInfo]) -> Vec<(String, String)> {
+    commands.iter().map(|c| (c.name.clone(), c.description.clone())).collect()
+}
+
+impl ProjectProbe {
+    fn session_request(&self, id: u64) -> Value {
+        let session = object([
+            ("cwd", string(&self.cwd)),
+            ("mcpServers", Value::Array(Vec::new())),
+            ("additionalDirectories", Value::Array(self.dirs.iter().map(|d| string(d)).collect())),
+        ]);
+        acp::request(id, "session/new", session)
+    }
+
+    /// The session opened once its skills are ready.
+    fn final_request(&self) -> Value {
+        self.session_request(PROBE_FINAL)
+    }
+
+    /// Read `lines` of its output: `initialize` (1), `authenticate` (2),
+    /// the first `session/new` ([`PROBE_BASE`]); with skills to pass on,
+    /// that one is a throwaway whose list is what `agy` has, and the list
+    /// comes from [`PROBE_FINAL`]'s, opened once they're ready. Nothing a
+    /// throwaway session says counts once it's known.
+    fn step(&mut self, lines: Vec<String>, auth_method: &str) -> ProbeStep {
+        let mut step = ProbeStep::default();
+        for line in lines {
+            let Some(message) = Value::parse(&line) else { continue };
+            let preparing = self.prep.as_ref().is_some_and(|p| !p.done());
+            if message.get("method").and_then(Value::as_str) == Some("session/update") {
+                let params = message.get("params");
+                let from = params.and_then(|p| str_field(p, "sessionId"));
+                let Some(update) = params.and_then(|p| p.get("update")).filter(|u| {
+                    str_field(u, "sessionUpdate").as_deref() == Some("available_commands_update")
+                }) else {
+                    continue;
+                };
+                if preparing {
+                    step.skills.push(ProbeSkills::Listed(from, update.clone()));
+                    continue;
+                }
+                if let Some(prep) = &self.prep {
+                    // Only the final session's list counts: one that comes
+                    // before its id is known waits for it.
+                    if prep.is_base(from.as_deref()) {
+                        continue;
+                    }
+                    match (from, &self.final_id) {
+                        (Some(from), Some(id)) if from == *id => {}
+                        (Some(from), None) => {
+                            if self.early.len() < MAX_EARLY {
+                                self.early.push((from, update.clone()));
+                            }
+                            continue;
+                        }
+                        _ => continue,
+                    }
+                }
+                if self.take_list(update, &mut step) {
+                    break;
+                }
+                continue;
+            }
+            if message.get("method").is_some() {
+                continue;
+            }
+            let rpc = message.get("id").map(acp::id_key);
+            let rpc = rpc.as_deref().and_then(|n| n.parse::<u64>().ok());
+            if message.get("error").is_some()
+                && (rpc == Some(PROBE_BASE) || rpc == Some(PROBE_FINAL))
+            {
+                step.done = true;
+                break;
+            }
+            match rpc {
+                Some(1) => {
+                    step.writes.push(acp::request(
+                        2,
+                        "authenticate",
+                        acp::authenticate(auth_method),
+                    ));
+                }
+                Some(2) => {
+                    self.authed = true;
+                    // Skills ready already (the deadline): straight to the
+                    // final session.
+                    if self.prep.as_ref().is_some_and(skills::Prep::done) {
+                        self.final_sent = true;
+                        step.writes.push(self.final_request());
+                    } else {
+                        step.writes.push(self.session_request(PROBE_BASE));
+                    }
+                }
+                Some(PROBE_BASE) if self.prep.is_some() => {
+                    let result = message.get("result").cloned().unwrap_or(Value::Null);
+                    step.skills.push(ProbeSkills::Opened(result));
+                }
+                Some(PROBE_FINAL) if self.prep.is_some() => {
+                    let result = message.get("result");
+                    let Some(id) = result.and_then(|r| str_field(r, "sessionId")) else {
+                        step.done = true;
+                        break;
+                    };
+                    let early = std::mem::take(&mut self.early);
+                    self.final_id = Some(id.clone());
+                    for (from, update) in early {
+                        if from == id && self.take_list(&update, &mut step) {
+                            break;
+                        }
+                    }
+                    if step.done {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        step
+    }
+
+    /// Take `update`'s list as the folder's, if it has one (`agy` lists
+    /// its own commands once loaded): whether the probe is done.
+    fn take_list(&mut self, update: &Value, step: &mut ProbeStep) -> bool {
+        let commands = acp::available_commands(update);
+        if commands.is_empty() {
+            return false;
+        }
+        if let Some(prep) = &self.prep {
+            step.odd = prep.check(&listed(&commands));
+        }
+        self.commands = Some(commands);
+        step.done = true;
+        true
+    }
+
+    /// Open the final session, once, after `authenticate` answered (until
+    /// then, that answer opens it): whether it's to be sent now.
+    fn want_final(&mut self) -> bool {
+        if !self.authed || self.final_sent {
+            return false;
+        }
+        self.final_sent = true;
+        true
+    }
 }
 
 struct ImportList {
@@ -641,6 +869,10 @@ struct Antigravity {
     enable_after_detect: bool,
     /// Why turning Antigravity off was refused (it's the last provider on).
     refused: Option<String>,
+    /// This instance's packages of imported skills start with it, so the
+    /// clean-up at `init` leaves them alone.
+    package_prefix: String,
+    next_package: u64,
 }
 
 fn emit(session: &str, events: &[Event]) {
@@ -662,8 +894,38 @@ fn emit(session: &str, events: &[Event]) {
 /// there. Run by the child, so the lookup costs the plugin nothing; outside a
 /// repository, or with git older than 2.31 (no `--path-format`, so the paths
 /// aren't absolute), it adds nothing. Paths are physical, as git and the
-/// sandbox see them (`/private/tmp`).
+/// sandbox see them (`/private/tmp`). With [`PACKAGE_ENV`] set, it first
+/// makes that package of skills passed on (`skills`) and adds it too.
+/// It runs in the checkout, so it finds `agy`, `git` and `mkdir` only in
+/// `PATH`'s absolute folders (a `.` or relative entry can't put the
+/// checkout's own in their place); `agy` itself gets `PATH` as it was.
 const ACP_IN_REPO: &str = r#"
+orig=$PATH
+safe=
+set -f
+old_ifs=$IFS
+IFS=:
+for d in $PATH; do case $d in /*) safe=${safe:+$safe:}$d ;; esac; done
+IFS=$old_ifs
+set +f
+PATH=$safe
+agy=
+case $0 in
+/*) agy=$0 ;;
+*/*) ;;
+*)
+  set -f; IFS=:
+  for d in $safe; do
+    if [ -f "$d/$0" ] && [ -x "$d/$0" ]; then agy=$d/$0; break; fi
+  done
+  IFS=$old_ifs; set +f ;;
+esac
+[ -n "$agy" ] || { echo "$0: not found on PATH" >&2; exit 127; }
+if [ -n "${HAL_SKILL_PACKAGE:-}" ]; then
+  (umask 077 && mkdir -p "$HAL_SKILL_PACKAGE/.agents/skills") || exit 1
+  set -- "$@" --add-dir "$HAL_SKILL_PACKAGE"
+  unset HAL_SKILL_PACKAGE
+fi
 dirs=$(git rev-parse --path-format=absolute --show-toplevel --git-common-dir 2>/dev/null) || dirs=
 top=${dirs%%
 *}
@@ -673,19 +935,47 @@ case $top in /*)
   case "$HOME/" in "${top%/}"/*) ;; *) [ "$top" = "$(pwd -P)" ] || set -- "$@" --add-dir "$top" ;; esac
   case "$common/" in "$top"/*) ;; *) set -- "$@" --add-dir "$common" ;; esac
 esac
-exec "$0" acp "$@"
+PATH=$orig
+exec "$agy" acp "$@"
 "#;
 
-/// `agy acp`, with the thread's environment, Halicarnassus's skills dir and
-/// the repository's git directories ([`ACP_IN_REPO`]).
-fn command(config: &StartRequest) -> Vec<String> {
+/// `agy acp`, with the thread's environment, Halicarnassus's skills dir,
+/// the package of skills passed on (`package`, made first) and the
+/// repository's git directories ([`ACP_IN_REPO`]).
+fn command(config: &StartRequest, package: Option<&str>) -> Vec<String> {
     let mut cmd = vec!["/usr/bin/env".to_owned()];
     cmd.extend(config.env.iter().map(|(k, v)| format!("{k}={v}")));
+    if let Some(package) = package {
+        cmd.push(format!("{PACKAGE_ENV}={package}"));
+    }
     cmd.extend(["/bin/sh", "-c", ACP_IN_REPO, "agy"].map(str::to_owned));
     if let Some(dir) = config.hal.skills_dir.as_deref().filter(|d| !d.is_empty()) {
         cmd.extend(["--add-dir".to_owned(), dir.to_owned()]);
     }
     cmd
+}
+
+/// The app's `hal` CLI, beside its binary: what copies skills passed on
+/// (`hal skills stage`). Plugins' processes aren't given `HAL_CLI`.
+fn hal_cli() -> String {
+    cli_beside(&host::app_info().app_path)
+}
+
+/// `hal` beside the app at `app` (a `.app` bundle, or the binary itself).
+fn cli_beside(app: &str) -> String {
+    let app = app.trim_end_matches('/');
+    if app.ends_with(".app") {
+        return format!("{app}/Contents/MacOS/hal");
+    }
+    match app.rsplit_once('/') {
+        Some((dir, _)) => format!("{dir}/hal"),
+        None => "hal".to_owned(),
+    }
+}
+
+/// The app's own skills (`HalTools::skills_dir`), which every session gets.
+fn builtin_skills() -> String {
+    format!("{}/agent-skills", host::app_info().data_dir)
 }
 
 fn utility_text(output: &str) -> Option<String> {
@@ -733,7 +1023,14 @@ impl Antigravity {
         if config.fork_session {
             return Err("Antigravity can't fork a conversation: start a new thread instead.".into());
         }
-        Spawn::new(command(config)).cwd(&config.cwd).start(id)?;
+        let old = self.sessions.get_mut(id).and_then(|old| old.prep.take());
+        self.drop_package(id, old);
+        let prep = config.hal.imported_skills.clone().and_then(|imports| {
+            let (package, staging) = self.new_package(id);
+            skills::Prep::new(package, staging, Some(imports))
+        });
+        let package = prep.as_ref().map(|p| p.package.as_str());
+        Spawn::new(command(config, package)).cwd(&config.cwd).start(id)?;
         self.lines.remove(id);
         self.sessions.insert(
             id.to_owned(),
@@ -745,6 +1042,8 @@ impl Antigravity {
                 resume: config.resume.clone(),
                 hal: config.hal.mcp.name.clone(),
                 hal_asks: config.hal.rules.asks_before_hal(),
+                prep,
+                own_catalog: config.hal.imported_skills.is_some(),
                 ..Sess::default()
             },
         );
@@ -753,11 +1052,293 @@ impl Antigravity {
             self.stop(id);
             return Err(err);
         }
+        self.begin_prep(id);
         if let Some(pid) = host::process_pid(id).and_then(|p| i32::try_from(p).ok()) {
             emit(id, &[Event::ProcessStarted { pid }]);
         }
         self.save();
         Ok(())
+    }
+
+    // ---- Skills from other CLIs' folders (`skills`) --------------------------------
+
+    /// A fresh package folder for `owner`'s process, and where it's staged.
+    fn new_package(&mut self, owner: &str) -> (String, String) {
+        self.next_package += 1;
+        let data = host::app_info().data_dir;
+        let name = skills::package_name(&self.package_prefix, owner, self.next_package);
+        (
+            format!("{}/{name}", skills::packages_root(&data)),
+            format!("{}/{name}", skills::staging_root(&data)),
+        )
+    }
+
+    /// Start preparing `owner`'s skills: the deadline, and reading `agy`'s
+    /// settings if the checkout's trust matters. A reader that doesn't
+    /// start counts as untrusted.
+    fn begin_prep(&mut self, owner: &str) {
+        let Some(prep) = self.prep_mut(owner) else { return };
+        let token = skills::timer(skills::PREP, owner, &prep.package);
+        host::set_timer(skills::PREP_TIMEOUT_MS, &token);
+        if !prep.needs_trust() {
+            return;
+        }
+        let settings = skills::settings_file(&host::home_dir());
+        let id = format!("{}{owner}", skills::TRUST);
+        if let Err(err) = Spawn::new(skills::command(&["trust", &settings])).start(&id) {
+            host::log(&format!("[antigravity] reading agy's settings: {err}"));
+            let next = self.prep_mut(owner).map(|p| p.set_trust(None));
+            if let Some(next) = next {
+                self.prep_next(owner, next);
+            }
+        }
+    }
+
+    /// After a reload: carry on with each running session's unfinished
+    /// prep. Timers didn't survive, and a helper may be gone.
+    fn resume_preps(&mut self) {
+        let running: Vec<String> =
+            process::list().into_iter().filter(|p| p.running).map(|p| p.id).collect();
+        let owners: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(id, s)| running.contains(id) && s.prep.as_ref().is_some_and(|p| !p.done()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for owner in owners {
+            let has = |kind: &str| running.contains(&format!("{kind}{owner}"));
+            let (trust, copy, withdraw) =
+                (has(skills::TRUST), has(skills::COPY), has(skills::WITHDRAW));
+            let Some(prep) = self.prep_mut(&owner) else { continue };
+            let package = prep.package.clone();
+            let next = match prep.phase {
+                skills::Phase::Choosing if prep.needs_trust() && !trust => {
+                    self.begin_prep(&owner);
+                    continue;
+                }
+                // A copier lost with the reload may have published: withdraw.
+                skills::Phase::Copying if !copy => prep.give_up(),
+                skills::Phase::Withdrawing if !withdraw => prep.withdraw_again(),
+                skills::Phase::Withdrawing => {
+                    let token = skills::timer(skills::WITHDRAW, &owner, &package);
+                    host::set_timer(skills::WITHDRAW_TIMEOUT_MS, &token);
+                    skills::Next::Wait
+                }
+                _ => skills::Next::Wait,
+            };
+            host::set_timer(
+                skills::PREP_TIMEOUT_MS,
+                &skills::timer(skills::PREP, &owner, &package),
+            );
+            self.prep_next(&owner, next);
+        }
+    }
+
+    /// Remove `folders` in a helper process.
+    fn remove_folders(&mut self, folders: &[&str]) {
+        self.next_package += 1;
+        let id = format!("{}{}-{}", skills::REMOVE, self.package_prefix, self.next_package);
+        let mut args = vec!["remove"];
+        args.extend(folders);
+        if let Err(err) = Spawn::new(skills::command(&args)).start(&id) {
+            host::log(&format!("[antigravity] removing imported skills: {err}"));
+        }
+    }
+
+    /// Nothing uses `prep`'s package any more: stop its helpers and remove it.
+    fn drop_package(&mut self, owner: &str, prep: Option<skills::Prep>) {
+        let Some(prep) = prep else { return };
+        for helper in [skills::TRUST, skills::COPY, skills::WITHDRAW] {
+            let id = format!("{helper}{owner}");
+            process::kill(&id);
+            process::forget(&id);
+        }
+        self.remove_folders(&[&prep.package, &prep.staging]);
+    }
+
+    /// Remove the packages no running session of ours uses, left by an
+    /// earlier instance (a crash, a reload, a restart). Only what's older
+    /// than the clean itself goes, and never this instance's.
+    fn clean_packages(&self, processes: &[ProcessInfo]) {
+        let running = |id: &str| processes.iter().any(|p| p.id == id && p.running);
+        let data = host::app_info().data_dir;
+        let mut args = vec![
+            "clean".to_owned(),
+            skills::packages_root(&data),
+            skills::staging_root(&data),
+            self.package_prefix.clone(),
+        ];
+        args.extend(
+            self.sessions
+                .iter()
+                .filter(|(id, _)| running(id))
+                .filter_map(|(_, s)| s.prep.as_ref())
+                .filter_map(|p| p.package.rsplit('/').next().map(str::to_owned)),
+        );
+        let id = format!("{}-{}", skills::CLEAN, self.package_prefix);
+        if let Err(err) = Spawn::new(skills::command(&args)).start(&id) {
+            host::log(&format!("[antigravity] cleaning up imported skills: {err}"));
+        }
+    }
+
+    /// The prep of `owner` (a session or a probe).
+    fn prep_mut(&mut self, owner: &str) -> Option<&mut skills::Prep> {
+        match self.sessions.get_mut(owner) {
+            Some(sess) => sess.prep.as_mut(),
+            None => self.project_probes.get_mut(owner).and_then(|p| p.prep.as_mut()),
+        }
+    }
+
+    /// Carry on with `owner`'s prep: run a helper, or open its real session.
+    fn prep_next(&mut self, owner: &str, next: skills::Next) {
+        if let Some(prep) = self.prep_mut(owner) {
+            for line in std::mem::take(&mut prep.logs) {
+                host::log(&format!("[antigravity] imported skills: {line}"));
+            }
+        }
+        match next {
+            skills::Next::Wait => {}
+            skills::Next::Run(args) => {
+                let withdraw = args.first().is_some_and(|a| a == "withdraw");
+                let kind = if withdraw { skills::WITHDRAW } else { skills::COPY };
+                let id = format!("{kind}{owner}");
+                process::forget(&id);
+                let mut spawn = Spawn::new(skills::command(&args));
+                if !withdraw {
+                    // The copier: the app's CLI, in the app's data folder.
+                    spawn = spawn
+                        .env("HAL_CLI", &hal_cli())
+                        .env("HAL_DATA_DIR", &host::app_info().data_dir);
+                }
+                // Saved first: a reload while it runs knows what it was.
+                self.save();
+                if withdraw && let Some(prep) = self.prep_mut(owner) {
+                    let token = skills::timer(skills::WITHDRAW, owner, &prep.package);
+                    host::set_timer(skills::WITHDRAW_TIMEOUT_MS, &token);
+                }
+                if let Err(err) = spawn.start(&id) {
+                    host::log(&format!("[antigravity] imported skills: {err}"));
+                    let next = self
+                        .prep_mut(owner)
+                        .map(|p| if withdraw { p.withdrawn("") } else { p.not_copied() });
+                    if let Some(next) = next {
+                        self.prep_next(owner, next);
+                    }
+                }
+            }
+            skills::Next::Stop => {
+                // What's in the package can't be vouched for: no session
+                // may open with it. Its exit cleans up.
+                process::kill(owner);
+                self.save();
+            }
+            skills::Next::Open => {
+                // Nothing left to publish: what's staged goes.
+                if let Some(staging) = self.prep_mut(owner).map(|p| p.staging.clone()) {
+                    self.remove_folders(&[&staging]);
+                }
+                if let Some(sess) = self.sessions.get_mut(owner) {
+                    if sess.skills_ready() {
+                        let events = self.advance_open(owner);
+                        emit(owner, &events);
+                    }
+                    self.save();
+                } else {
+                    self.open_probe_final(owner);
+                }
+            }
+        }
+    }
+
+    /// `owner`'s prep gives up (the deadline, a failure): what's published
+    /// stays, the rest goes.
+    fn prep_give_up(&mut self, owner: &str, why: &str) {
+        let Some(prep) = self.prep_mut(owner) else { return };
+        // Done, or withdrawing (which has its own deadline): nothing to do,
+        // and a running withdrawal is left to finish.
+        if prep.done() || prep.phase == skills::Phase::Withdrawing {
+            return;
+        }
+        // A throwaway session that never listed is still open.
+        let close = if prep.taken.is_none() { prep.bases.clone() } else { Vec::new() };
+        let next = prep.give_up();
+        host::log(&format!("[antigravity] imported skills: {why}"));
+        // A late trust answer or copy record mustn't count: stop both (a
+        // withdrawal has its own id and isn't one of them).
+        for helper in [skills::TRUST, skills::COPY] {
+            let id = format!("{helper}{owner}");
+            process::kill(&id);
+            process::forget(&id);
+        }
+        self.close_bases(owner, &close);
+        self.prep_next(owner, next);
+    }
+
+    /// A skills helper process ended (`id`): read what it said.
+    fn helper_exited(&mut self, id: &str) {
+        let output = Output::new(id).read();
+        process::forget(id);
+        if let Some(owner) = id.strip_prefix(skills::TRUST) {
+            let text = String::from_utf8_lossy(&output);
+            let read = Some(text.as_ref()).filter(|o| !o.is_empty());
+            if let Some(next) = self.prep_mut(owner).map(|p| p.set_trust(read)) {
+                self.prep_next(owner, next);
+            }
+        } else if let Some(owner) = id.strip_prefix(skills::WITHDRAW) {
+            let text = String::from_utf8_lossy(&output);
+            if let Some(next) = self.prep_mut(owner).map(|p| p.withdrawn(&text)) {
+                self.prep_next(owner, next);
+            }
+        } else if let Some(owner) = id.strip_prefix(skills::COPY)
+            && let Some(next) = self.prep_mut(owner).map(|p| p.copied(&output))
+        {
+            self.prep_next(owner, next);
+        }
+    }
+
+    /// The throwaway session `from` of `owner` listed what `agy` has:
+    /// close it and choose. `agy` may list before it answers `session/new`.
+    fn base_listed(&mut self, owner: &str, from: Option<String>, update: &Value) {
+        let names: Vec<String> =
+            acp::available_commands(update).into_iter().map(|c| c.name).collect();
+        // Not loaded yet: `agy` always lists its own commands.
+        if names.is_empty() {
+            return;
+        }
+        let Some(prep) = self.prep_mut(owner) else { return };
+        let (next, close) = prep.listed(from, names);
+        self.close_bases(owner, &close);
+        self.prep_next(owner, next);
+    }
+
+    /// A throwaway session of `owner` answered `session/new` (`result`).
+    fn base_opened(&mut self, owner: &str, result: &Value) {
+        let Some(base) = str_field(result, "sessionId") else { return };
+        let Some(prep) = self.prep_mut(owner) else { return };
+        if prep.base_opened(&base) {
+            self.close_bases(owner, &[base]);
+        }
+    }
+
+    fn close_bases(&mut self, owner: &str, bases: &[String]) {
+        for base in bases {
+            let close = object([("sessionId", string(base))]);
+            let sent = if self.sessions.contains_key(owner) {
+                self.request(owner, "skills-close", "session/close", close).map(drop)
+            } else {
+                Self::write(owner, &acp::request(PROBE_CLOSE, "session/close", close))
+            };
+            if let Err(err) = sent {
+                host::log(&format!("[antigravity] closing a session: {err}"));
+            }
+        }
+    }
+
+    /// Log what's odd about the real session's list (see `Prep::check`).
+    fn check_listed(prep: &skills::Prep, commands: &[CommandInfo]) {
+        for odd in prep.check(&listed(commands)) {
+            host::log(&format!("[antigravity] imported skills: {odd}"));
+        }
     }
 
     /// Log in and open (or pick up) the session in a process just started.
@@ -768,9 +1349,30 @@ impl Antigravity {
             ("cwd".to_owned(), string(&config.cwd)),
             ("mcpServers".to_owned(), Value::Array(vec![acp::mcp_server(&config.hal.mcp)])),
         ]);
-        if let Some(dir) = config.hal.skills_dir.as_deref().filter(|d| !d.is_empty()) {
-            params.insert("additionalDirectories".into(), Value::Array(vec![string(dir)]));
+        let package = self.sessions.get(id).and_then(|s| s.prep.as_ref()).map(|p| &p.package);
+        let dirs: Vec<Value> = config
+            .hal
+            .skills_dir
+            .iter()
+            .filter(|d| !d.is_empty())
+            .chain(package)
+            .map(|d| string(d))
+            .collect();
+        let dirs = Value::Array(dirs);
+        if dirs.as_array().is_some_and(|d| !d.is_empty()) {
+            params.insert("additionalDirectories".into(), dirs.clone());
         }
+        // With skills to pass on, a throwaway session first lists what
+        // `agy` has, while the package is empty (`skills::Prep`).
+        let base = package.is_some().then(|| RpcStep {
+            purpose: "skills-base".into(),
+            method: "session/new".into(),
+            params: object([
+                ("cwd", string(&config.cwd)),
+                ("mcpServers", Value::Array(Vec::new())),
+                ("additionalDirectories", dirs),
+            ]),
+        });
         let method = match &config.resume {
             Some(session) => {
                 params.insert("sessionId".into(), string(session));
@@ -787,18 +1389,18 @@ impl Antigravity {
         };
         let auth = acp::authenticate(&self.auth_method);
         if let Some(sess) = self.sessions.get_mut(id) {
-            sess.open_steps = vec![
-                RpcStep {
-                    purpose: "authenticate".into(),
-                    method: "authenticate".into(),
-                    params: auth,
-                },
-                RpcStep {
-                    purpose: "session".into(),
-                    method: method.into(),
-                    params: Value::Object(params),
-                },
-            ];
+            sess.open_steps = std::iter::once(RpcStep {
+                purpose: "authenticate".into(),
+                method: "authenticate".into(),
+                params: auth,
+            })
+            .chain(base)
+            .chain([RpcStep {
+                purpose: "session".into(),
+                method: method.into(),
+                params: Value::Object(params),
+            }])
+            .collect();
         }
         self.request(id, "initialize", "initialize", acp::initialize()).map(drop)
     }
@@ -1083,7 +1685,8 @@ impl Antigravity {
         if !process::is_running(id) {
             process::forget(id);
         }
-        self.sessions.remove(id);
+        let prep = self.sessions.remove(id).and_then(|s| s.prep);
+        self.drop_package(id, prep);
         self.lines.remove(id);
         self.save();
     }
@@ -1126,6 +1729,24 @@ impl Antigravity {
     }
 
     fn response(&mut self, id: &str, rpc_id: &Value, message: &Value) -> Vec<Event> {
+        let key = acp::id_key(rpc_id);
+        let session =
+            self.sessions.get(id).and_then(|s| s.pending.get(&key)).is_some_and(|p| p == "session");
+        let mut events = self.respond(id, rpc_id, message);
+        // The real session is known now: what it said first counts.
+        if session && let Some(sess) = self.sessions.get_mut(id) {
+            let early = std::mem::take(&mut sess.early);
+            if sess.session.is_some() {
+                for params in early {
+                    events.extend(self.update(id, &params));
+                }
+            }
+        }
+        events
+    }
+
+    #[expect(clippy::too_many_lines, reason = "one arm per request purpose")]
+    fn respond(&mut self, id: &str, rpc_id: &Value, message: &Value) -> Vec<Event> {
         let Some(sess) = self.sessions.get_mut(id) else {
             return Vec::new();
         };
@@ -1176,6 +1797,12 @@ impl Antigravity {
                     events.extend(self.flush(id));
                     events
                 }
+                // No list of what `agy` has: open without imports.
+                "skills-base" => {
+                    self.prep_give_up(id, &format!("listing agy's skills: {error}"));
+                    Vec::new()
+                }
+                "skills-close" => Vec::new(),
                 // A login that failed shows when the session is refused.
                 "initialize" | "authenticate" => {
                     host::log(&format!("[antigravity] {purpose}: {error}"));
@@ -1198,6 +1825,10 @@ impl Antigravity {
                 self.advance_open(id)
             }
             "authenticate" => self.advance_open(id),
+            "skills-base" => {
+                self.base_opened(id, &result);
+                Vec::new()
+            }
             "session" => {
                 let session = str_field(&result, "sessionId").or_else(|| sess.resume.take());
                 sess.session.clone_from(&session);
@@ -1345,6 +1976,37 @@ impl Antigravity {
 
     /// A `session/update`: the turn streaming, plus commands and live config sync.
     fn update(&mut self, id: &str, params: &Value) -> Vec<Event> {
+        // While skills are prepared, only throwaway sessions run, and
+        // nothing they say counts later; after, only the real session does.
+        if let Some(sess) = self.sessions.get(id)
+            && let Some(prep) = &sess.prep
+        {
+            let from = str_field(params, "sessionId");
+            if !prep.done() {
+                if let Some(update) = params.get("update")
+                    && str_field(update, "sessionUpdate").as_deref()
+                        == Some("available_commands_update")
+                {
+                    self.base_listed(id, from, update);
+                }
+                return Vec::new();
+            }
+            // Only the real session counts; until it answers `session/new`
+            // its id isn't known, so what comes first waits for it.
+            let known = sess.session.as_deref().or(sess.resume.as_deref());
+            match (from.as_deref(), known) {
+                (Some(from), Some(known)) if from == known => {}
+                (Some(from), None) if !prep.is_base(Some(from)) => {
+                    if let Some(sess) = self.sessions.get_mut(id)
+                        && sess.early.len() < MAX_EARLY
+                    {
+                        sess.early.push(params.clone());
+                    }
+                    return Vec::new();
+                }
+                _ => return Vec::new(),
+            }
+        }
         let models = self.models.clone();
         let version = self.version.clone();
         let Some(sess) = self.sessions.get_mut(id) else {
@@ -1373,12 +2035,27 @@ impl Antigravity {
                     return Vec::new();
                 }
                 let skills = acp::skill_names(&commands);
-                let skills_changed = skills != sess.skills;
+                // The first list always goes out whole, empty or not, so the
+                // app stops offering what another process had.
+                let skills_changed = skills != sess.skills || !sess.skills_sent;
+                if !sess.skills_sent
+                    && let Some(prep) = &sess.prep
+                {
+                    Self::check_listed(prep, &commands);
+                }
+                sess.skills_sent = true;
                 sess.commands.clone_from(&commands);
                 sess.skills = skills;
+                // Given skills to pass on, the folder's commands are its
+                // probes' (given the newest skills), and this session's
+                // skills are its own.
+                let commands = if sess.own_catalog { Vec::new() } else { commands };
                 let mut events = vec![Event::Initialized { models, commands, version }];
                 if skills_changed && let Some(info) = sess.session_info() {
                     events.push(info);
+                }
+                if skills_changed && sess.own_catalog {
+                    events.push(Event::Skills { names: sess.skills.clone() });
                 }
                 events
             }
@@ -1456,7 +2133,7 @@ impl Antigravity {
             echoes: true,
             off: !self.enabled,
             installed: self.installed,
-            imports_skills: false,
+            imports_skills: true,
             // `session/resume` takes a `cwd`, but agy keeps the session's
             // workspace: the new folder only joins it, and commands still run
             // in the old one.
@@ -1672,20 +2349,61 @@ impl Antigravity {
     // ---- Per-project slash commands & skills probe --------------------------------
 
     fn stop_project_probes(&mut self) {
-        for id in std::mem::take(&mut self.project_probes).into_keys() {
-            process::kill(&id);
-            process::forget(&id);
+        let ids: Vec<String> = self.project_probes.keys().cloned().collect();
+        for id in ids {
+            self.drop_project_probe(&id);
         }
     }
 
-    fn start_project_probe(&mut self, cwd: String) -> Result<(), String> {
-        if !self.enabled || self.project_probes.values().any(|p| p.cwd == cwd) {
+    /// List the commands and skills `agy` offers in `cwd`, as a thread's
+    /// session would have them: with the app's skills and, given `imports`,
+    /// the skills it passes on (`skills::Prep`, as a session does). A probe
+    /// running for the folder with the same skills is left to finish; one
+    /// with others is replaced.
+    fn start_project_probe(
+        &mut self,
+        cwd: String,
+        imports: Option<agent::ImportedSkills>,
+    ) -> Result<(), String> {
+        if !self.enabled {
             return Ok(());
+        }
+        let generation = imports.as_ref().map(|i| i.generation);
+        let running: Vec<(String, bool)> = self
+            .project_probes
+            .iter()
+            .filter(|(_, p)| p.cwd == cwd)
+            .map(|(id, p)| {
+                (id.clone(), p.prep.as_ref().map(|p| p.imports.generation) == generation)
+            })
+            .collect();
+        if running.iter().any(|(_, same)| *same) {
+            return Ok(());
+        }
+        for (id, _) in running {
+            self.drop_project_probe(&id);
         }
         let id = format!("{PROJECT_PROBE}{}", self.next_project_probe);
         self.next_project_probe += 1;
-        Spawn::new(["/usr/bin/env", "agy", "acp"]).cwd(&cwd).start(&id)?;
+        let prep = imports.filter(|i| !i.skills.is_empty()).and_then(|imports| {
+            let (package, staging) = self.new_package(&id);
+            skills::Prep::new(package, staging, Some(imports))
+        });
+        let builtin = builtin_skills();
+        let mut spawn = Spawn::new(
+            ["/bin/sh", "-c", ACP_IN_REPO, "agy", "--add-dir", &builtin].map(str::to_owned),
+        )
+        .cwd(&cwd);
+        let mut dirs = vec![builtin];
+        dirs.extend(prep.as_ref().map(|p| p.package.clone()));
+        if let Some(prep) = &prep {
+            spawn = spawn.env(PACKAGE_ENV, &prep.package);
+        }
+        spawn.start(&id)?;
         let timer = timer_token(&id);
+        // Preparing skills has its own deadline: the probe's starts after.
+        let timeout =
+            PROJECT_PROBE_TIMEOUT_MS + if prep.is_some() { skills::PREP_TIMEOUT_MS } else { 0 };
         self.project_probes.insert(
             id.clone(),
             ProjectProbe {
@@ -1693,9 +2411,16 @@ impl Antigravity {
                 lines: Lines::from_offset(&id, 0),
                 commands: None,
                 timer: timer.clone(),
+                dirs,
+                authed: false,
+                final_sent: false,
+                final_id: None,
+                early: Vec::new(),
+                prep,
             },
         );
-        host::set_timer(PROJECT_PROBE_TIMEOUT_MS, &timer);
+        host::set_timer(timeout, &timer);
+        self.begin_prep(&id);
         if let Err(err) = Self::write(&id, &acp::request(1, "initialize", acp::initialize())) {
             host::log(&format!("[antigravity] project probe {id}: {err}"));
             self.finish_project_probe(&id);
@@ -1708,69 +2433,58 @@ impl Antigravity {
         let Some(probe) = self.project_probes.get_mut(id) else {
             return;
         };
-        let cwd = probe.cwd.clone();
-        let mut next_writes = Vec::new();
-        let mut done = false;
-        for line in probe.lines.read() {
-            let Some(message) = Value::parse(&line) else {
-                continue;
-            };
-            if message.get("method").and_then(Value::as_str) == Some("session/update") {
-                if let Some(update) = message.get("params").and_then(|p| p.get("update"))
-                    && str_field(update, "sessionUpdate").as_deref()
-                        == Some("available_commands_update")
-                {
-                    let commands = acp::available_commands(update);
-                    if !commands.is_empty() {
-                        probe.commands = Some(commands);
-                        done = true;
-                        break;
-                    }
-                }
-                continue;
-            }
-            if message.get("method").is_some() {
-                continue;
-            }
-            if message.get("error").is_some()
-                && message.get("id").and_then(Value::as_f64) == Some(3.)
-            {
-                done = true;
-                break;
-            }
-            match message.get("id").and_then(Value::as_f64) {
-                Some(1.) => {
-                    next_writes.push(acp::request(
-                        2,
-                        "authenticate",
-                        acp::authenticate(&auth_method),
-                    ));
-                }
-                Some(2.) => {
-                    let session =
-                        object([("cwd", string(&cwd)), ("mcpServers", Value::Array(Vec::new()))]);
-                    next_writes.push(acp::request(3, "session/new", session));
-                }
-                _ => {}
-            }
-        }
-        for message in next_writes {
-            if let Err(err) = Self::write(id, &message) {
+        let lines = probe.lines.read();
+        let step = probe.step(lines, &auth_method);
+        for message in &step.writes {
+            if let Err(err) = Self::write(id, message) {
                 host::log(&format!("[antigravity] project probe {id}: {err}"));
-                done = true;
-                break;
+                return self.finish_project_probe(id);
             }
         }
-        if done {
+        for event in step.skills {
+            match event {
+                ProbeSkills::Opened(result) => self.base_opened(id, &result),
+                ProbeSkills::Listed(from, update) => self.base_listed(id, from, &update),
+            }
+        }
+        for odd in step.odd {
+            host::log(&format!("[antigravity] imported skills: {odd}"));
+        }
+        if step.done {
             self.finish_project_probe(id);
         }
     }
 
+    /// The probe's skills are ready: open the session that lists them, and
+    /// give it the probe's time from now.
+    fn open_probe_final(&mut self, id: &str) {
+        let Some(probe) = self.project_probes.get_mut(id) else { return };
+        if !probe.want_final() {
+            return;
+        }
+        probe.timer = timer_token(id);
+        host::set_timer(PROJECT_PROBE_TIMEOUT_MS, &probe.timer);
+        if let Err(err) = Self::write(id, &probe.final_request()) {
+            host::log(&format!("[antigravity] project probe {id}: {err}"));
+            self.finish_project_probe(id);
+        }
+    }
+
+    /// Stop a probe without reporting it.
+    fn drop_project_probe(&mut self, id: &str) {
+        if let Some(mut probe) = self.project_probes.remove(id) {
+            process::kill(id);
+            process::forget(id);
+            self.drop_package(id, probe.prep.take());
+        }
+    }
+
     fn finish_project_probe(&mut self, id: &str) {
-        let Some(probe) = self.project_probes.remove(id) else {
+        let Some(mut probe) = self.project_probes.remove(id) else {
             return;
         };
         process::kill(id);
+        self.drop_package(id, probe.prep.take());
         if let Some(commands) = probe.commands {
             let skills = acp::skill_names(&commands);
             let slash: Vec<SlashCommand> = commands
@@ -2343,6 +3057,8 @@ impl Plugin for Antigravity {
         // hears about its own processes whatever it lists.
         interests::subscribe(&[interests::Interest::all(interests::Topic::Plugins)]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
+        self.package_prefix =
+            timer_token("p").rsplit(':').next().unwrap_or_default().chars().take(8).collect();
         host::extend(&[settings_subsection(
             SETTINGS_PROVIDERS,
             SETTINGS,
@@ -2365,7 +3081,21 @@ impl Plugin for Antigravity {
             self.report(Status::Off, Vec::new());
         }
         // What happened while no instance was running (a crash, a reload).
-        for info in process::list() {
+        let processes = process::list();
+        for info in &processes {
+            if skills::is_helper(&info.id) {
+                let owner = skills::owner(&info.id);
+                let old_clean = info.id.starts_with(skills::CLEAN);
+                if old_clean || owner.is_some_and(|o| o.starts_with(PROJECT_PROBE)) {
+                    // Its probe is gone (below); an earlier instance's
+                    // cleaner works from what that instance kept.
+                    process::kill(&info.id);
+                    process::forget(&info.id);
+                } else if !info.running {
+                    self.helper_exited(&info.id);
+                }
+                continue;
+            }
             if info.id == PROBE
                 || info.id == DETECT
                 || info.id == QUOTA
@@ -2390,8 +3120,13 @@ impl Plugin for Antigravity {
             self.read(&info.id);
             if !info.running {
                 emit(&info.id, &[Event::Exited { code: info.exit_code }]);
+                let prep = self.sessions.get_mut(&info.id).and_then(|s| s.prep.take());
+                self.drop_package(&info.id, prep);
             }
         }
+        self.resume_preps();
+        self.clean_packages(&processes);
+        self.save();
         // The last reading (or a stub), so readers list it before it's read.
         self.publish_allowance();
     }
@@ -2419,6 +3154,24 @@ impl Plugin for Antigravity {
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         match event {
+            UiEvent::Timer(ref token) if skills::timed(skills::PREP, token).is_some() => {
+                let Some((owner, package)) = skills::timed(skills::PREP, token) else { return };
+                if self.prep_mut(owner).is_some_and(|p| p.package == package && !p.done()) {
+                    self.prep_give_up(owner, "preparing took too long");
+                }
+            }
+            UiEvent::Timer(ref token) if skills::timed(skills::WITHDRAW, token).is_some() => {
+                let Some((owner, package)) = skills::timed(skills::WITHDRAW, token) else { return };
+                let owner = owner.to_owned();
+                let next = self
+                    .prep_mut(&owner)
+                    .filter(|p| p.package == package)
+                    .map(skills::Prep::withdraw_timed_out);
+                if let Some(next) = next {
+                    process::kill(&format!("{}{owner}", skills::WITHDRAW));
+                    self.prep_next(&owner, next);
+                }
+            }
             UiEvent::Timer(token) if token == QUOTA_CHECK => {
                 if self.quota_stale() {
                     self.refresh_quota();
@@ -2480,10 +3233,16 @@ impl Plugin for Antigravity {
             HostEvent::ProcessOutput((id, _)) if id == QUOTA => self.quota_output(),
             HostEvent::ProcessExited((id, code)) if id == QUOTA => self.quota_exited(code),
             HostEvent::ProcessExited((id, code)) if id == DETECT => self.detected(code),
+            HostEvent::ProcessExited((id, _)) if skills::is_helper(&id) => self.helper_exited(&id),
+            HostEvent::ProcessOutput((id, _)) if skills::is_helper(&id) => {}
             HostEvent::ProcessOutput((id, _)) if self.sessions.contains_key(&id) => self.read(&id),
             HostEvent::ProcessExited((id, code)) if self.sessions.contains_key(&id) => {
                 self.read(&id);
                 emit(&id, &[Event::Exited { code }]);
+                // Nothing runs on its package any more.
+                let prep = self.sessions.get_mut(&id).and_then(|s| s.prep.take());
+                self.drop_package(&id, prep);
+                self.save();
             }
             // A session we stopped: let its output go.
             HostEvent::ProcessExited((id, _)) => process::forget(&id),
@@ -2568,7 +3327,7 @@ impl Plugin for Antigravity {
             },
             None if method == "provider.probe-project" => {
                 let cwd = args.first().ok_or("Missing cwd")?.clone();
-                self.start_project_probe(cwd)?;
+                self.start_project_probe(cwd, agent::ImportedSkills::from_probe(&args))?;
             }
             // `hal call antigravity refresh`: look for it and its models again.
             None if method == "refresh" => {
@@ -3040,11 +3799,79 @@ mod tests {
         let mut config = StartRequest::default();
         config.env.insert("TERM".into(), "dumb".into());
         let start = ["/usr/bin/env", "TERM=dumb", "/bin/sh", "-c", ACP_IN_REPO, "agy"];
-        assert_eq!(command(&config), start);
+        assert_eq!(command(&config, None), start);
         config.hal.skills_dir = Some("/data/agent-skills".into());
         let mut with_skills = start.to_vec();
         with_skills.extend(["--add-dir", "/data/agent-skills"]);
-        assert_eq!(command(&config), with_skills);
+        assert_eq!(command(&config, None), with_skills);
+        // The package goes to the launcher, which makes it first.
+        let with_package = command(&config, Some("/data/imported-skills/antigravity/p-1"));
+        assert_eq!(with_package[2], "HAL_SKILL_PACKAGE=/data/imported-skills/antigravity/p-1");
+        assert_eq!(with_package[3..], with_skills[2..]);
+    }
+
+    #[test]
+    fn the_cli_is_beside_the_app() {
+        assert_eq!(
+            cli_beside("/Applications/Example.app"),
+            "/Applications/Example.app/Contents/MacOS/hal"
+        );
+        assert_eq!(cli_beside("/src/target/debug/halicarnassus"), "/src/target/debug/hal");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_launcher_never_runs_the_checkouts_tools() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("hal-agy-path-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = dir.join("ran");
+        for tool in ["agy", "git", "mkdir"] {
+            let path = dir.join(tool);
+            std::fs::write(&path, format!("#!/bin/sh\necho {tool} >> '{}'\n", mark.display()))
+                .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // `.` and an empty entry first: the checkout's own tools come first
+        // to a plain lookup.
+        let path = format!(".::{}", std::env::var("PATH").unwrap_or_default());
+        let run = |name: &str| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", ACP_IN_REPO, name])
+                .env("PATH", &path)
+                .env(PACKAGE_ENV, dir.join("pkg"))
+                .current_dir(&dir)
+                .output()
+                .unwrap()
+        };
+        let out = run("agy");
+        assert!(!mark.exists(), "ran {:?}", std::fs::read_to_string(&mark));
+        // No `agy` on the absolute part of PATH (as here): it says so.
+        if !out.status.success() {
+            assert_eq!(out.status.code(), Some(127));
+        }
+        assert!(!run("./agy").status.success(), "a relative name isn't looked up");
+        assert!(!mark.exists());
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn the_launcher_makes_the_package_and_adds_it() {
+        let dir = std::env::temp_dir().join(format!("hal-agy-launch-{}", std::process::id()));
+        let package = dir.join("pkg");
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", ACP_IN_REPO, "echo", "--add-dir", "/skills"])
+            .env(PACKAGE_ENV, &package)
+            .current_dir(std::env::temp_dir())
+            .output()
+            .unwrap();
+        let flags = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            flags.starts_with(&format!("acp --add-dir /skills --add-dir {}", package.display()))
+        );
+        assert!(package.join(".agents/skills").is_dir());
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     fn git(dir: &std::path::Path, args: &[&str]) {
@@ -3132,6 +3959,266 @@ mod tests {
         assert_eq!(acp_flags(&plain), "acp --add-dir /skills");
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_session_given_skills_lists_them_once_and_only_its_own() {
+        let imports = agent::ImportedSkills {
+            version: 1,
+            generation: 2,
+            skills: vec![agent::ImportedSkill {
+                name: "notes".into(),
+                path: "/tmp/example-app/.claude/skills/notes".into(),
+                scope: "repo".into(),
+                ..agent::ImportedSkill::default()
+            }],
+            trust_paths: vec!["/tmp/example-app".into()],
+        };
+        let mut plugin = Antigravity::default();
+        let mut s = sess();
+        s.prep = skills::Prep::new(
+            "/tmp/data/imported-skills/antigravity/p-1".into(),
+            "/tmp/data/imported-skills/antigravity-staging/p-1".into(),
+            Some(imports),
+        );
+        s.own_catalog = true;
+        plugin.sessions.insert("s1".into(), s);
+        let list = |names: &[&str]| {
+            let cmds: Vec<String> =
+                names.iter().map(|n| format!(r#"{{"name":"{n}","description":"d"}}"#)).collect();
+            parse(&format!(
+                r#"{{"update":{{"sessionUpdate":"available_commands_update","availableCommands":[{}]}}}}"#,
+                cmds.join(",")
+            ))
+        };
+        // The throwaway session's list is what `agy` has: reserved, not shown.
+        assert!(plugin.update("s1", &list(&["plan", "notes"])).is_empty());
+        let prep = plugin.sessions["s1"].prep.clone().unwrap();
+        assert_eq!(prep.taken, Some(vec!["plan".to_owned(), "notes".to_owned()]));
+        assert!(!prep.done() && prep.candidates.is_empty());
+        // Another list from it while preparing changes nothing.
+        assert!(plugin.update("s1", &list(&["plan"])).is_empty());
+        assert_eq!(plugin.sessions["s1"].prep.as_ref().unwrap().taken, prep.taken);
+        // Ready, with the real session open: its skills are the thread's own,
+        // and the folder's commands are left to probes.
+        let s = plugin.sessions.get_mut("s1").unwrap();
+        let prep = s.prep.as_mut().unwrap();
+        prep.phase = skills::Phase::Done;
+        prep.copied = vec![skills::Copied { name: "deploy".into(), description: "d".into() }];
+        // Before the real session answers, a list waits for its id; one
+        // that doesn't say which session it's from is dropped.
+        let mut early = list(&["plan", "notes", "deploy"]);
+        if let Value::Object(params) = &mut early {
+            params.insert("sessionId".into(), string("acp-real"));
+        }
+        assert!(plugin.update("s1", &early).is_empty());
+        assert!(plugin.update("s1", &list(&["swarm"])).is_empty());
+        assert_eq!(plugin.sessions["s1"].early.len(), 1);
+        let s = plugin.sessions.get_mut("s1").unwrap();
+        s.early.clear();
+        s.session = Some("acp-real".into());
+        let mut real = list(&["plan", "notes", "deploy"]);
+        if let Value::Object(params) = &mut real {
+            params.insert("sessionId".into(), string("acp-real"));
+        }
+        let events = plugin.update("s1", &real);
+        assert!(matches!(&events[0], Event::Initialized { commands, .. } if commands.is_empty()));
+        assert!(matches!(
+            events.last(),
+            Some(Event::Skills { names }) if names == &["notes".to_owned(), "deploy".to_owned()]
+        ));
+        // Anything from another session (the throwaway one) is ignored.
+        let mut stray = list(&["swarm"]);
+        if let Value::Object(params) = &mut stray {
+            params.insert("sessionId".into(), string("acp-base"));
+        }
+        assert!(plugin.update("s1", &stray).is_empty());
+        assert_eq!(plugin.sessions["s1"].skills, ["notes", "deploy"]);
+    }
+
+    fn probe_with_skills() -> ProjectProbe {
+        let imports = agent::ImportedSkills {
+            skills: vec![agent::ImportedSkill {
+                name: "notes".into(),
+                path: "/tmp/example-app/.claude/skills/notes".into(),
+                scope: "home".into(),
+                ..agent::ImportedSkill::default()
+            }],
+            ..agent::ImportedSkills::default()
+        };
+        ProjectProbe {
+            cwd: "/tmp/example-app".into(),
+            lines: Lines::from_offset("probe", 0),
+            commands: None,
+            timer: String::new(),
+            dirs: vec!["/tmp/data/agent-skills".into(), "/tmp/data/pkg".into()],
+            authed: false,
+            final_sent: false,
+            final_id: None,
+            early: Vec::new(),
+            prep: skills::Prep::new(
+                "/tmp/data/pkg".into(),
+                "/tmp/data/stage".into(),
+                Some(imports),
+            ),
+        }
+    }
+
+    /// A `session/update` from session `from` listing `names`.
+    fn list(from: &str, names: &[&str]) -> String {
+        let cmds: Vec<String> =
+            names.iter().map(|n| format!(r#"{{"name":"{n}","description":"d"}}"#)).collect();
+        format!(
+            r#"{{"method":"session/update","params":{{"sessionId":"{from}","update":{{"sessionUpdate":"available_commands_update","availableCommands":[{}]}}}}}}"#,
+            cmds.join(",")
+        )
+    }
+
+    #[test]
+    fn a_probe_lists_skills_from_a_session_opened_once_they_are_ready() {
+        let mut probe = probe_with_skills();
+        let line = |v: &str| vec![v.to_owned()];
+        let ids = |step: &ProbeStep| -> Vec<String> {
+            step.writes.iter().filter_map(|w| w.get("id").map(acp::id_key)).collect()
+        };
+        assert_eq!(ids(&probe.step(line(r#"{"id":1,"result":{}}"#), "m")), ["2"]);
+        assert!(!probe.want_final(), "not before `authenticate` answers");
+        let step = probe.step(line(r#"{"id":2,"result":{}}"#), "m");
+        assert_eq!(ids(&step), ["3"]);
+        let dirs = step.writes[0].get("params").and_then(|p| p.get("additionalDirectories"));
+        assert_eq!(dirs.and_then(Value::as_array).map(Vec::len), Some(2));
+        // The throwaway session lists before it answers: both go to the prep,
+        // and nothing is reported yet.
+        let step = probe.step(
+            vec![list("base", &["plan"]), r#"{"id":3,"result":{"sessionId":"base"}}"#.into()],
+            "m",
+        );
+        assert!(!step.done && step.writes.is_empty());
+        assert_eq!(step.skills.len(), 2);
+        assert!(matches!(&step.skills[0], ProbeSkills::Listed(Some(f), _) if f == "base"));
+        assert!(
+            matches!(&step.skills[1], ProbeSkills::Opened(r) if str_field(r, "sessionId").as_deref() == Some("base"))
+        );
+        // What the plugin does with them: the base is known, the copy runs.
+        let prep = probe.prep.as_mut().unwrap();
+        let (next, close) = prep.listed(Some("base".into()), vec!["plan".into()]);
+        assert!(matches!(next, skills::Next::Run(args) if args[0] == "stage"));
+        assert_eq!(close, ["base"]);
+        assert!(!prep.base_opened("base"));
+        let out = skills::tests::copier(&[(0, "notes", false)], &[], true);
+        assert_eq!(prep.copied(&out), skills::Next::Open);
+        // The final session, once; a late list from the base is ignored.
+        assert!(probe.want_final() && !probe.want_final());
+        assert_eq!(probe.final_request().get("id").map(acp::id_key).as_deref(), Some("4"));
+        let step = probe.step(line(&list("base", &["plan", "swarm"])), "m");
+        assert!(!step.done && step.skills.is_empty());
+        // The final session lists before it answers, as does one nobody
+        // knows: only the final one's counts, once its id is known.
+        let step = probe.step(
+            vec![
+                list("stray", &["plan", "evil"]),
+                list("real", &["plan", "notes"]),
+                r#"{"id":4,"result":{"sessionId":"real"}}"#.into(),
+            ],
+            "m",
+        );
+        assert!(step.done && step.odd.is_empty());
+        let names: Vec<_> = probe.commands.iter().flatten().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["plan", "notes"]);
+        // An error on either session ends the probe.
+        let mut failed = ProjectProbe { prep: None, commands: None, ..probe };
+        assert!(failed.step(line(r#"{"id":3,"error":{"code":1}}"#), "m").done);
+    }
+
+    #[test]
+    fn a_probe_whose_skills_gave_up_before_login_opens_its_final_session_after() {
+        let mut probe = probe_with_skills();
+        let line = |v: &str| vec![v.to_owned()];
+        probe.step(line(r#"{"id":1,"result":{}}"#), "m");
+        // The deadline, before `authenticate` answered: nothing is sent yet.
+        assert_eq!(probe.prep.as_mut().unwrap().give_up(), skills::Next::Open);
+        assert!(!probe.want_final());
+        // Its answer opens the final session, with no throwaway one.
+        let step = probe.step(line(r#"{"id":2,"result":{}}"#), "m");
+        let ids: Vec<String> =
+            step.writes.iter().filter_map(|w| w.get("id").map(acp::id_key)).collect();
+        assert_eq!(ids, ["4"]);
+        assert!(!probe.want_final(), "sent once");
+        // A list before its answer from a session it never opened, which
+        // answers too late: not the folder's.
+        let step = probe.step(line(&list("late-base", &["plan"])), "m");
+        assert!(!step.done);
+        let step = probe.step(
+            vec![r#"{"id":4,"result":{"sessionId":"real"}}"#.into(), list("real", &["plan"])],
+            "m",
+        );
+        assert!(step.done);
+        let names: Vec<_> = probe.commands.iter().flatten().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["plan"]);
+    }
+
+    #[test]
+    fn ready_skills_open_the_session_only_after_the_handshake() {
+        let step = |purpose: &str| RpcStep {
+            purpose: purpose.into(),
+            method: "m".into(),
+            params: Value::Null,
+        };
+        let mut s = sess();
+        s.open_steps = vec![step("skills-base"), step("session")];
+        s.pending.insert("2".into(), "authenticate".into());
+        // The deadline before `authenticate` answered: the throwaway
+        // session is dropped, and the real one waits for that answer.
+        assert!(!s.skills_ready());
+        assert_eq!(s.open_steps, [step("session")]);
+        s.pending.clear();
+        assert!(s.skills_ready());
+    }
+
+    #[test]
+    fn the_deadline_leaves_a_running_withdrawal_alone() {
+        let mut plugin = Antigravity::default();
+        let mut s = sess();
+        let mut prep = skills::Prep::new(
+            "/tmp/p".into(),
+            "/tmp/s".into(),
+            Some(agent::ImportedSkills {
+                skills: vec![agent::ImportedSkill {
+                    name: "x".into(),
+                    scope: "home".into(),
+                    path: "/h/x".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        prep.phase = skills::Phase::Withdrawing;
+        s.prep = Some(prep);
+        plugin.sessions.insert("s1".into(), s);
+        // (Nothing killed, nothing logged: no host call is made here.)
+        plugin.prep_give_up("s1", "preparing took too long");
+        let prep = plugin.sessions["s1"].prep.as_ref().unwrap();
+        assert_eq!(prep.phase, skills::Phase::Withdrawing);
+    }
+
+    #[test]
+    fn a_session_round_trips_its_skills_prep() {
+        let mut s = sess();
+        s.prep = skills::Prep::new(
+            "/tmp/p".into(),
+            "/tmp/s".into(),
+            Some(agent::ImportedSkills {
+                skills: vec![agent::ImportedSkill { name: "x".into(), ..Default::default() }],
+                ..Default::default()
+            }),
+        );
+        s.own_catalog = true;
+        s.early = vec![parse(r#"{"sessionId":"acp-real","update":{}}"#)];
+        let back = <Sess as json::Persist>::from_json(&json::Persist::to_json(&s)).unwrap();
+        assert_eq!(back.prep, s.prep);
+        assert!(back.own_catalog);
+        assert_eq!(back.early, s.early);
     }
 
     #[test]

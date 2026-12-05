@@ -16,6 +16,10 @@ mod locations;
 mod mcp;
 mod remote_pair;
 mod send_message_hook;
+#[path = "../../skill_front.rs"]
+mod skill_front;
+#[path = "../../skill_stage.rs"]
+mod skill_stage;
 
 use std::{
     io::{BufRead as _, BufReader, Write as _},
@@ -47,6 +51,8 @@ fn main() -> ExitCode {
             mcp::run();
             return ExitCode::SUCCESS;
         }
+        // Run by providers' plugins, in this process: no app involved.
+        ["skills", "stage", ..] => return skill_stage::run(&args[2..]),
         _ => {}
     }
     if is_follow_log(&args) {

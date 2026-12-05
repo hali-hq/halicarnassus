@@ -53,7 +53,10 @@ use std::{
 use futures::{FutureExt as _, channel::oneshot};
 use gpui::{App, AppContext as _, AsyncApp, Global};
 
-use crate::agent::protocol::{IMPORTED_SKILLS_VERSION, ImportedSkill, ImportedSkills};
+use crate::{
+    agent::protocol::{IMPORTED_SKILLS_VERSION, ImportedSkill, ImportedSkills},
+    skill_front::{MAX_POLICY, frontmatter, policy_manual_only, valid_name},
+};
 
 /// The skills folders looked in, in precedence order at one level, with the
 /// CLI each belongs to.
@@ -69,10 +72,6 @@ const MAX_SKILLS: usize = 256;
 const MAX_BYTES: usize = 256 * 1024;
 /// How much of a SKILL.md (or `agents/openai.yaml`) is read.
 const MAX_HEADER: u64 = 16 * 1024;
-/// Longest description kept.
-const MAX_DESCRIPTION: usize = 1024;
-/// Longest skill name taken.
-const MAX_NAME: usize = 64;
 /// Files and folders looked at in one package for links leading out of it.
 const MAX_PACKAGE_ENTRIES: usize = 256;
 /// How deep a package is looked through for links.
@@ -634,8 +633,8 @@ fn contained(dir: &Path, effort: &mut usize) -> Result<(), String> {
 
 /// Codex's own switch for a skill only the user may invoke:
 /// `agents/openai.yaml` with `allow_implicit_invocation: false`.
-/// Anything but `true` there, or a file that can't be read, counts as
-/// manual-only.
+/// Anything but `true` there, a layout `policy_manual_only` doesn't read,
+/// or a file that can't be read whole, counts as manual-only.
 fn codex_manual_only(dir: &Path) -> bool {
     let file = dir.join("agents/openai.yaml");
     if std::fs::symlink_metadata(&file).is_err() {
@@ -645,179 +644,16 @@ fn codex_manual_only(dir: &Path) -> bool {
     if !canonical.starts_with(dir) {
         return true;
     }
-    let Ok(text) = read_head(&canonical) else { return true };
-    text.lines().any(|line| {
-        let line = line.split(" #").next().unwrap_or(line);
-        line.split_once(':').is_some_and(|(k, v)| {
-            k.trim().trim_matches(['"', '\'']) == "allow_implicit_invocation" && v.trim() != "true"
-        })
-    })
-}
-
-/// Letters, digits, `-`, `_` and `.`, starting with a letter or digit: safe
-/// as a file name, a command-line argument and in every CLI's skill syntax.
-pub fn valid_name(name: &str) -> bool {
-    name.len() <= MAX_NAME
-        && name.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-/// What SKILL.md's frontmatter says.
-#[derive(Debug, Default, PartialEq)]
-struct Front {
-    name: Option<String>,
-    description: String,
-    /// `disable-model-invocation: true`: only the user invokes it.
-    manual_only: bool,
-}
-
-/// The keys read from the frontmatter.
-const KEYS: [&str; 3] = ["name", "description", "disable-model-invocation"];
-
-/// Read SKILL.md's YAML frontmatter, if it has any. Only a subset is
-/// understood: plain and quoted scalars, and `>`/`|` blocks. Anything that
-/// another YAML reader could read differently for the keys used here (a
-/// quoted or complex key, a key given twice, an anchor, tag, alias or flow
-/// value) makes the package unusable rather than guessed at, so the name
-/// here is the one a CLI sees. An unclosed frontmatter is an error.
-fn frontmatter(text: &str) -> Result<Front, String> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let mut lines = text.lines();
-    if lines.next().map(str::trim_end) != Some("---") {
-        return Ok(Front::default());
-    }
-    let mut fields: HashMap<&str, String> = HashMap::new();
-    let mut block: Option<(&str, Vec<&str>)> = None;
-    let mut seen = HashSet::new();
-    let mut closed = false;
-    // What an indented line can be: nested under the last key (it had no
-    // value: `nested`), or the rest of its plain value (`plain`).
-    let mut nested: Option<&str> = None;
-    let mut plain: Option<&str> = None;
-    for line in lines {
-        if matches!(line.trim_end(), "---" | "...") {
-            closed = true;
-            break;
-        }
-        if let Some((_, parts)) = &mut block {
-            if line.starts_with([' ', '\t']) || line.trim().is_empty() {
-                parts.push(line.trim());
-                continue;
-            }
-            if let Some((key, parts)) = block.take() {
-                fields.insert(key, parts.join(" ").trim().to_owned());
-            }
-        }
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        if line.starts_with('\t') {
-            return Err("its frontmatter is indented with tabs".into());
-        }
-        if line.starts_with(' ') {
-            if let Some(key) = nested {
-                // `name:` with its value on the next line is YAML too, but
-                // not what this reads: refused rather than misread.
-                if KEYS.contains(&key) {
-                    return Err(format!("its frontmatter's `{key}` goes on over lines"));
-                }
-                continue;
-            }
-            // A plain value going on over lines; anything else indented
-            // (a whole indented mapping) isn't read here.
-            let Some(key) = plain.filter(|_| !line.contains(": ")) else {
-                return Err("its frontmatter's layout isn't one this app reads".into());
-            };
-            if let Some(value) = fields.get_mut(key) {
-                value.push(' ');
-                value.push_str(line.split(" #").next().unwrap_or(line).trim());
-            }
-            continue;
-        }
-        if line.starts_with(['"', '\'', '?', '{', '[', '&', '*', '!', '-', '<', '%', '|', '>']) {
-            return Err("its frontmatter has keys this app doesn't read the same way".into());
-        }
-        nested = None;
-        plain = None;
-        let Some((key, value)) =
-            line.split_once(": ").or_else(|| line.strip_suffix(':').map(|k| (k, "")))
-        else {
-            if KEYS.iter().any(|k| line.starts_with(k)) {
-                return Err("its frontmatter has a key without `: `".into());
-            }
-            continue;
-        };
-        let (key, value) = (key.trim_end(), value.trim());
-        if key == "<<" {
-            return Err("its frontmatter merges in keys from elsewhere".into());
-        }
-        if value.is_empty() || value.starts_with('#') {
-            nested = Some(key);
-        } else if !value.starts_with(['>', '|', '"', '\'']) {
-            plain = Some(key);
-        }
-        if !KEYS.contains(&key) {
-            continue;
-        }
-        if !seen.insert(key) {
-            return Err(format!("its frontmatter gives `{key}` twice"));
-        }
-        if value.starts_with(['&', '*', '!', '{', '[', '@', '`']) {
-            return Err(format!("its frontmatter's `{key}` isn't a plain value"));
-        }
-        if value.starts_with(['>', '|']) {
-            block = Some((key, Vec::new()));
-        } else {
-            fields.insert(key, scalar(value)?);
-        }
-    }
-    if !closed {
-        return Err("its frontmatter never ends".into());
-    }
-    if let Some((key, parts)) = block {
-        fields.insert(key, parts.join(" ").trim().to_owned());
-    }
-    // `true`, or anything unclear: treat it as only the user's to invoke.
-    let manual_only =
-        !matches!(fields.get("disable-model-invocation").map(String::as_str), None | Some("false"));
-    let description = fields.remove("description").unwrap_or_default();
-    Ok(Front {
-        name: fields.remove("name").filter(|v| !v.is_empty()),
-        description: shorten(&description, MAX_DESCRIPTION),
-        manual_only,
-    })
-}
-
-/// A one-line scalar: quoted (its quotes off), or plain (a ` #` comment off).
-fn scalar(value: &str) -> Result<String, String> {
-    for q in ['"', '\''] {
-        if let Some(rest) = value.strip_prefix(q) {
-            let Some((inner, after)) = rest.split_once(q) else {
-                return Err("its frontmatter has an unclosed quote".into());
-            };
-            let after = after.trim();
-            if !(after.is_empty() || after.starts_with('#')) || inner.contains('\\') {
-                return Err("its frontmatter has a quoted value this app doesn't read".into());
-            }
-            return Ok(inner.to_owned());
-        }
-    }
-    let plain = value.split(" #").next().unwrap_or(value).trim_end();
-    Ok(plain.to_owned())
-}
-
-/// `text` cut to at most `max` bytes, at a character boundary.
-fn shorten(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_owned();
-    }
-    let end = (0..=max).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
-    text.get(..end).unwrap_or_default().to_owned()
+    // All of it, or it counts as manual-only (the rest could restrict it).
+    let max = u64::try_from(MAX_POLICY).unwrap_or(u64::MAX).saturating_add(1);
+    let Ok(text) = read_regular(&canonical, max) else { return true };
+    policy_manual_only(&text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::skill_front::{MAX_DESCRIPTION, shorten};
 
     struct Dir(PathBuf);
 
@@ -1098,10 +934,18 @@ mod tests {
             "policy:\n  allow_implicit_invocation: false\n",
         )
         .unwrap();
+        // A layout the reader doesn't read: manual-only, for Codex too.
+        let flow = t.skill("p/.agents/skills/flow", &md("flow"));
+        std::fs::create_dir_all(flow.join("agents")).unwrap();
+        std::fs::write(
+            flow.join("agents/openai.yaml"),
+            "policy: {allow_implicit_invocation: false}\n",
+        )
+        .unwrap();
         t.skill("p/.agents/skills/free", &md("free"));
         let skills = found(&t.0.join("p"), None);
         let got: Vec<_> = skills.iter().map(|s| (s.name.as_str(), s.manual_only)).collect();
-        assert_eq!(got, [("by-hand", true), ("codex-hand", true), ("free", false)]);
+        assert_eq!(got, [("by-hand", true), ("codex-hand", true), ("flow", true), ("free", false)]);
     }
 
     #[test]

@@ -33,6 +33,7 @@ mod project;
 mod project_icon;
 mod remote;
 mod settings;
+mod skill_front;
 mod skills;
 mod stall;
 mod store;
