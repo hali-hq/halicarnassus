@@ -177,9 +177,13 @@ The user usually has several threads working on this repo at once.
   - `git worktree list`
   - `git -C <worktree> status`
   - the app's thread list and thread show commands for live status and recent items. For SQL,
-    use `hal query` (its `--help` lists the tables and columns; `thread_stats` has title, cwd
-    and archived, `threads` has no `title`), or a consistent offline copy of `conversations.sqlite` including any
-    outstanding WAL. `items` holds transcript entries ordered by position.
+    use `hal query`, or a consistent offline copy of `conversations.sqlite` including any
+    outstanding WAL. Read `hal query --help` before your first query: it lists the tables and
+    columns, and guessed columns are the commonest `hal` error. `thread_stats` has title, cwd
+    and archived (`threads` has no `title`), and they join on `thread_stats.id = threads.id =
+    items.thread_id` (there is no `thread_stats.thread_id`). `items` holds transcript entries
+    ordered by position; their text is in the `payload` JSON, under `kind.User`,
+    `kind.Assistant` or `kind.Tool`.
 - **The main checkout is shared.** Other threads' uncommitted edits sit in the same files.
   Stage only your own changes (explicit paths or `git add -p`, never `git add -A`) and read
   `git diff --cached` before committing. Before squash-merging, check `git status` on `main` is
