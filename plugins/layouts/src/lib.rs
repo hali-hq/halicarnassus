@@ -597,7 +597,12 @@ impl Plugin for Layouts {
             .command("close-workspace", "Workspace: Close", Some("cmd-shift-w"))
             .command("next-workspace", "Workspace: Next", Some("cmd-shift-]"))
             .command("previous-workspace", "Workspace: Previous", Some("cmd-shift-["))
-            .command("workspace-menu", "Workspace: Rename or set project…", None);
+            .command("workspace-menu", "Workspace: Rename or set project…", None)
+            // Tagging it with a project, here or on a paired computer.
+            .command_keywords(
+                "workspace-menu",
+                &["tag", "project", "computer", "remote", "paired", "rename"],
+            );
         // ⌘1…⌘9, then ⌘0 for the tenth: tabs of the focused pane.
         let manifest = (1..=tiling::TAB_NUMBERS).fold(manifest, |m, n| {
             let key = n % tiling::TAB_NUMBERS;
@@ -755,14 +760,14 @@ impl Plugin for Layouts {
             ("open-at", [reference, options @ ..]) if Self::showing() => {
                 self.load();
                 let target = OpenAt::parse(options)?;
-                let projects = host::projects();
+                let places = workspaces::Places::read();
                 if target.check {
-                    self.ws.locate(target.workspace, target.pane, &projects)?;
+                    self.ws.locate(target.workspace, target.pane, &places)?;
                     return Ok(String::new());
                 }
                 let landed = match target.near {
-                    Some(near) => self.ws.open_near(reference, target.how, near, target.focus, &projects)?,
-                    None => self.ws.open_at(reference, target.how, target.workspace, target.pane, target.focus, &projects)?,
+                    Some(near) => self.ws.open_near(reference, target.how, near, target.focus, &places)?,
+                    None => self.ws.open_at(reference, target.how, target.workspace, target.pane, target.focus, &places)?,
                 };
                 self.save();
                 if target.focus {

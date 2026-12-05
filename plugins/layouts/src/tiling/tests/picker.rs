@@ -196,6 +196,7 @@ fn titles_never_show_bare_ids() {
         now: OnceCell::new(),
         computers: OnceCell::new(),
         computer_titles: OnceCell::new(),
+        own: None,
         incoming_reference: None,
         open: Vec::new(),
         panes: 1,
@@ -412,10 +413,11 @@ fn searches_files_tracks_the_open_pickers_files_tab() {
 }
 
 /// In a workspace on another computer, what its plugins published for its
-/// picker replaces this Mac's entries of the same kinds; this Mac's other
-/// entries and the host's own items stay. A launcher there is an action.
+/// picker replaces this device's launchers of the same kinds; what's open
+/// here (a local repository's history), this device's other entries and the
+/// host's own items stay. A launcher there is an action.
 #[test]
-fn a_computers_published_entries_replace_this_macs_of_their_kinds() {
+fn a_computers_published_entries_replace_this_devices_launchers_of_their_kinds() {
     let mine = |plugin: &str, reference: &str| CatalogItem {
         plugin: plugin.into(),
         ..item(reference, "x")
@@ -436,11 +438,37 @@ fn a_computers_published_entries_replace_this_macs_of_their_kinds() {
         shown,
         [
             "thread:t1",
+            "hal.git-history:/here/repo",
             "browser:new",
             "remote:b1:hal.changes.pane:new#ctx={\"project\":\"/p\"}",
             "remote:b1:hal.git-history:/there/repo#ctx={\"project\":\"/p\"}",
         ]
     );
-    assert!(is_launcher(shown[2]) && !is_place(shown[2]));
-    assert!(!is_launcher(shown[3]));
+    assert!(is_launcher(shown[3]) && !is_place(shown[3]));
+    assert!(!is_launcher(shown[4]));
+}
+
+/// Marks come from the workspace's explicit tag: its own computer's
+/// references go unmarked, this device's get its mark (but the sidebar and
+/// an empty pane), a third computer's keep theirs. Untagged (an untagged
+/// workspace focused on a thread on B, or no layout snapshot), nothing local
+/// is marked and B keeps its mark.
+#[test]
+fn marks_follow_the_workspaces_tagged_computer() {
+    use super::render::{Mark, mark_of};
+    const B: &str = "0123456789abcdef";
+    const C: &str = "fedcba9876543210";
+    let on_b = format!("thread:remote:{B}:2b1c");
+    let b_panel = format!("remote:{B}:panel:hal.files/pane");
+    let on_c = format!("remote:{C}:panel:hal.changes/pane");
+    assert_eq!(mark_of(&on_b, Some(B)), Mark::None);
+    assert_eq!(mark_of(&b_panel, Some(B)), Mark::None);
+    assert_eq!(mark_of(&on_c, Some(B)), Mark::Computer(C));
+    assert_eq!(mark_of("thread:l1", Some(B)), Mark::ThisDevice);
+    assert_eq!(mark_of("browser:new", Some(B)), Mark::ThisDevice);
+    assert_eq!(mark_of(SIDEBAR, Some(B)), Mark::None);
+    assert_eq!(mark_of("", Some(B)), Mark::None);
+    // No own computer (untagged, forgotten, or before the layout said).
+    assert_eq!(mark_of(&on_b, None), Mark::Computer(B));
+    assert_eq!(mark_of("thread:l1", None), Mark::None);
 }

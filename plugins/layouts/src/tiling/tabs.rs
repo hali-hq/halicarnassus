@@ -525,10 +525,9 @@ impl Tiling {
             |show| super::render::title_of_with_panel(&catalog, show, |r| titles.get(r)),
             |show| {
                 hal_sdk::remote::pane_server(show).and_then(|_| {
-                    computers
-                        .get_or_init(hal_sdk::remote::Computers::read)
-                        .of(show)
-                        .map(|(s, _)| s.name.clone())
+                    let computers = computers.get_or_init(hal_sdk::remote::Computers::read);
+                    let (s, _) = computers.of(show)?;
+                    Some(computers.name(&s.id).unwrap_or(&s.name).to_owned())
                 })
             },
         )

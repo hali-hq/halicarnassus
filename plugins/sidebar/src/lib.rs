@@ -506,7 +506,9 @@ impl Plugin for Sidebar {
             if !servers.is_empty() {
                 let computers = host::remote_computers();
                 let mut has_above = group_ix > 0;
-                for server in &servers {
+                // Look-alikes told apart by the end of their ids.
+                let names = hal_sdk::remote::display_names(&servers);
+                for (server, name) in servers.iter().zip(&names) {
                     let computer = computers.iter().find(|c| !c.pairing && c.id == server.id);
                     let status = remote::server_status(server, computer);
                     let share = host::remote_threads(&server.id);
@@ -520,8 +522,7 @@ impl Plugin for Sidebar {
                             s.projects
                                 .iter()
                                 .filter_map(|p| {
-                                    let rows =
-                                        remote::project_threads(&server.name, p, &by_id, &words);
+                                    let rows = remote::project_threads(name, p, &by_id, &words);
                                     if searching && rows.is_empty() {
                                         None
                                     } else {
@@ -542,8 +543,7 @@ impl Plugin for Sidebar {
                     } else {
                         Vec::new()
                     };
-                    let matched_panels =
-                        remote::filter_app_panels(&server.name, &app_panels, &words);
+                    let matched_panels = remote::filter_app_panels(name, &app_panels, &words);
                     if searching && matched_projects.is_empty() && matched_panels.is_empty() {
                         continue;
                     }
@@ -557,6 +557,7 @@ impl Plugin for Sidebar {
                     let mut section = div().flex_col().gap(6.).child(remote::server_header(
                         server_node_id,
                         server,
+                        name,
                         &status,
                         srv_collapsed,
                         server_on,
@@ -620,7 +621,7 @@ impl Plugin for Sidebar {
                                                     .size(18.)
                                                     .tooltip(format!(
                                                         "New thread in {} on {}",
-                                                        project.name, server.name
+                                                        project.name, name
                                                     ))
                                                     .on_click(action("new-in", &project.id)),
                                             )
@@ -674,7 +675,7 @@ impl Plugin for Sidebar {
                                             row_id,
                                             rt,
                                             place,
-                                            &server.name,
+                                            name,
                                             is_active,
                                             shown,
                                             on(&entry),
@@ -710,7 +711,7 @@ impl Plugin for Sidebar {
                                     panels_group = panels_group.child(remote::panel_row(
                                         row_id,
                                         panel,
-                                        &server.name,
+                                        name,
                                         is_active,
                                         shown,
                                         on(&entry),

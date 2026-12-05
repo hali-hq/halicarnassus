@@ -95,6 +95,10 @@ pub enum Error {
     /// again: it may or may not have happened.
     #[error("Couldn't confirm it was sent: check the thread before sending it again")]
     Unconfirmed,
+    /// A new thread's project isn't in the host's project list on this
+    /// connection: nothing went out ([`Session::offers_project`]).
+    #[error("That project isn't on that computer any more: nothing was sent")]
+    ProjectGone,
 }
 
 #[cfg(test)]

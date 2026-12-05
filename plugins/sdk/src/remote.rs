@@ -97,11 +97,36 @@ pub fn computer_mark(server: &RemoteServer, unknown: bool) -> crate::El {
     computer_mark_on(server, unknown, "surface")
 }
 
+/// [`computer_mark`] whose tooltip names it `name`: its name with the end of
+/// its id when another paired computer looks like it ([`display_names`]).
+pub fn computer_mark_named(server: &RemoteServer, unknown: bool, name: &str) -> crate::El {
+    computer_mark_with(server, unknown, "surface", name)
+}
+
 /// A computer mark whose status dot is edged with the surrounding surface color.
 pub fn computer_mark_on(
     server: &RemoteServer,
     unknown: bool,
     cutout: impl Into<crate::Color>,
+) -> crate::El {
+    computer_mark_with(server, unknown, cutout, &server.name)
+}
+
+/// [`computer_mark_on`] whose tooltip names it `name` ([`display_names`]).
+pub fn computer_mark_on_named(
+    server: &RemoteServer,
+    unknown: bool,
+    cutout: impl Into<crate::Color>,
+    name: &str,
+) -> crate::El {
+    computer_mark_with(server, unknown, cutout, name)
+}
+
+fn computer_mark_with(
+    server: &RemoteServer,
+    unknown: bool,
+    cutout: impl Into<crate::Color>,
+    name: &str,
 ) -> crate::El {
     use crate::{Styled as _, div, faded, project_color};
     let color = project_color(&server.id);
@@ -124,7 +149,7 @@ pub fn computer_mark_on(
         .bold()
         .line_height(1.)
         .nowrap()
-        .tooltip(format!("{} · {}", server.name, state_label(server, unknown)))
+        .tooltip(format!("{name} · {}", state_label(server, unknown)))
         .child(server.initials.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("?"))
         .child(
             div()
@@ -137,6 +162,113 @@ pub fn computer_mark_on(
                 .border_1()
                 .border_color(cutout),
         )
+}
+
+/// What [`this_device_mark`] is called.
+pub const THIS_DEVICE: &str = "This device";
+/// [`this_device_mark`]'s tooltip, and what rows of this device's say.
+pub const ON_THIS_DEVICE: &str = "On this device";
+
+/// The mark of what's on this device, in a workspace about another
+/// computer's project: a screen in a computer mark's shape and size
+/// ([`COMPUTER_MARK_SIZE`]), with no connection dot. It never names the kind
+/// of computer this is.
+pub fn this_device_mark() -> crate::El {
+    use crate::{Styled as _, div, faded, icon};
+    let size = COMPUTER_MARK_SIZE;
+    // The box a computer mark's two initials make, so the two grow alike
+    // with the text size: the same padding round the same text, unseen,
+    // with the screen drawn over it.
+    div()
+        .relative()
+        .flex_none()
+        .min_h(size)
+        .min_w(size)
+        .aspect_ratio(1.)
+        .px(2.)
+        .py(4.)
+        .rounded((size * 0.25).round())
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .bg(faded("text-muted", 0.15))
+        .text_color("text-muted")
+        .text_size((size * 0.46).round())
+        .bold()
+        .line_height(1.)
+        .nowrap()
+        .tooltip(ON_THIS_DEVICE)
+        .child(div().opacity(0.).child("MM"))
+        .child(
+            div()
+                .absolute()
+                .inset(0.)
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .child(icon("monitor").size((size * 0.67).round())),
+        )
+}
+
+/// The paired computer a workspace tagged with `project` is about (its
+/// server's id), if `paired` says it still is: that workspace's own
+/// computer, whose panes and rows go unmarked. None for no tag, a local one,
+/// or a forgotten computer's (whose marks come back everywhere).
+pub fn tagged_server(project: Option<&str>, paired: impl Fn(&str) -> bool) -> Option<&str> {
+    project.filter(|p| is_remote(p)).and_then(server_id).filter(|id| paired(id))
+}
+
+/// How many hex digits of its id a look-alike computer's name ends with at
+/// first ([`display_names`]).
+const SUFFIX_DIGITS: usize = 4;
+
+/// Names for paired computers (`(id, name)`, in order) that tell look-alikes
+/// apart: computers that share a name (ignoring case and spaces at the ends)
+/// get the end of their id, as in "Ada's MacBook Pro (…3f9a)". It starts at
+/// four hex digits and grows a digit at a time until every name is unique,
+/// which it is by the whole id. Others keep their name.
+pub fn disambiguated<'a>(servers: impl IntoIterator<Item = (&'a str, &'a str)>) -> Vec<String> {
+    let servers: Vec<(&str, &str)> = servers.into_iter().collect();
+    let key = |name: &str| name.trim().to_lowercase();
+    let shared: Vec<bool> = (servers.iter())
+        .map(|(_, name)| servers.iter().filter(|(_, n)| key(n) == key(name)).count() > 1)
+        .collect();
+    let longest = servers.iter().map(|(id, _)| id.chars().count()).max().unwrap_or(0);
+    let label = |digits: usize| -> Vec<String> {
+        (servers.iter().zip(&shared))
+            .map(|((id, name), shared)| {
+                if !shared {
+                    return (*name).to_owned();
+                }
+                let chars: Vec<char> = id.chars().collect();
+                let tail: String = chars[chars.len().saturating_sub(digits)..].iter().collect();
+                format!("{} (…{tail})", name.trim())
+            })
+            .collect()
+    };
+    let mut digits = SUFFIX_DIGITS;
+    loop {
+        let names = label(digits);
+        let mut keys: Vec<String> = names.iter().map(|n| key(n)).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() == names.len() || digits >= longest {
+            return names;
+        }
+        digits += 1;
+    }
+}
+
+/// [`disambiguated`] names of `servers`, in their order.
+pub fn display_names(servers: &[RemoteServer]) -> Vec<String> {
+    disambiguated(servers.iter().map(|s| (s.id.as_str(), s.name.as_str())))
+}
+
+/// The paired computer `server_id`'s [`display_names`] name, if it's paired.
+pub fn display_name(server_id: &str) -> Option<String> {
+    let servers = host::remote_servers();
+    let ix = servers.iter().position(|s| s.id == server_id)?;
+    display_names(&servers).into_iter().nth(ix)
 }
 
 /// The computer's mark, which always leaves room for its initials.
@@ -168,6 +300,8 @@ pub fn pane_chip(reference: &str, shrinkable: bool) -> Option<crate::El> {
 #[derive(Clone, Debug, Default)]
 pub struct Computers {
     servers: Vec<RemoteServer>,
+    /// Their [`display_names`], in the same order.
+    names: Vec<String>,
     unknown: Vec<String>,
 }
 
@@ -176,19 +310,59 @@ impl Computers {
     pub fn read() -> Self {
         let unknown =
             (host::remote_computers().into_iter()).filter(|c| c.unknown).map(|c| c.id).collect();
-        Computers { servers: host::remote_servers(), unknown }
+        Computers::from_parts(host::remote_servers(), unknown)
+    }
+
+    /// From what was read already: the paired `servers`, and the ids of
+    /// those that no longer recognise this one.
+    pub fn from_parts(servers: Vec<RemoteServer>, unknown: Vec<String>) -> Self {
+        Computers { names: display_names(&servers), servers, unknown }
+    }
+
+    /// The paired computers, in Settings' order.
+    pub fn servers(&self) -> &[RemoteServer] {
+        &self.servers
+    }
+
+    /// Whether `server_id` is paired (not forgotten).
+    pub fn is_paired(&self, server_id: &str) -> bool {
+        self.servers.iter().any(|s| s.id == server_id)
+    }
+
+    /// Paired computer `server_id`, and whether it no longer recognises this one.
+    pub fn server(&self, server_id: &str) -> Option<(&RemoteServer, bool)> {
+        let server = self.servers.iter().find(|s| s.id == server_id)?;
+        Some((server, self.unknown.contains(&server.id)))
+    }
+
+    /// Paired computer `server_id`'s name, told apart from look-alikes
+    /// ([`display_names`]).
+    pub fn name(&self, server_id: &str) -> Option<&str> {
+        let ix = self.servers.iter().position(|s| s.id == server_id)?;
+        self.names.get(ix).map(String::as_str)
+    }
+
+    /// Paired computer `server_id`'s mark, its tooltip naming it as
+    /// [`Computers::name`] does.
+    pub fn mark(&self, server_id: &str) -> Option<crate::El> {
+        self.mark_on(server_id, "surface")
+    }
+
+    /// [`Computers::mark`] on a `cutout` background (its status dot's edge).
+    pub fn mark_on(&self, server_id: &str, cutout: impl Into<crate::Color>) -> Option<crate::El> {
+        let (server, unknown) = self.server(server_id)?;
+        let name = self.name(server_id).unwrap_or(&server.name);
+        Some(computer_mark_on_named(server, unknown, cutout, name))
     }
 
     /// [`pane_chip`], from what was read.
-    pub fn chip(&self, reference: &str, shrinkable: bool) -> Option<crate::El> {
-        let (server, unknown) = self.of(reference)?;
-        Some(computer_chip(server, unknown, shrinkable))
+    pub fn chip(&self, reference: &str, _shrinkable: bool) -> Option<crate::El> {
+        self.mark(pane_server(reference)?)
     }
 
     /// [`computer_chip_in`] `room` px for `reference`, from what was read.
-    pub fn chip_in(&self, reference: &str, room: f32) -> Option<crate::El> {
-        let (server, unknown) = self.of(reference)?;
-        Some(computer_chip_in(server, unknown, room))
+    pub fn chip_in(&self, reference: &str, _room: f32) -> Option<crate::El> {
+        self.mark(pane_server(reference)?)
     }
 
     /// The title of a paired computer's declared panel.
@@ -200,16 +374,13 @@ impl Computers {
 
     /// [`computer_dot`] for `reference`, from what was read.
     pub fn dot(&self, reference: &str) -> Option<crate::El> {
-        let (server, unknown) = self.of(reference)?;
-        Some(computer_dot(server, unknown))
+        self.mark(pane_server(reference)?)
     }
 
     /// The computer a pane's `reference` is on, if it's paired, and whether
     /// it no longer recognises this one.
     pub fn of(&self, reference: &str) -> Option<(&RemoteServer, bool)> {
-        let id = pane_server(reference)?;
-        let server = self.servers.iter().find(|s| s.id == id)?;
-        Some((server, self.unknown.contains(&server.id)))
+        self.server(pane_server(reference)?)
     }
 }
 
@@ -299,6 +470,56 @@ pub fn project_name(path: &str) -> &str {
     path.trim_end_matches('/').rsplit('/').find(|s| !s.is_empty()).unwrap_or(path)
 }
 
+/// How project `path` on a paired computer reads among `projects`, that
+/// computer's list: its name there (else its folder's), with its path when
+/// another reads the same, so two can't pass for one ([`project_labels`]).
+/// One not listed reads as its folder, told apart from the listed ones.
+pub fn project_label(projects: &[crate::host::RemoteProject], path: &str) -> String {
+    let mut places: Vec<(String, &str)> =
+        projects.iter().map(|p| (p.name.clone(), p.path.as_str())).collect();
+    let at = match places.iter().position(|(_, p)| *p == path) {
+        Some(at) => at,
+        None => {
+            places.push((String::new(), path));
+            places.len() - 1
+        }
+    };
+    project_labels(&places).swap_remove(at)
+}
+
+/// The labels of projects `places` (name, path) on one computer, every one
+/// different from the others (ignoring case) unless two share a path.
+/// Each reads as its name (its folder's if it has none); one whose label
+/// another's equals adds its path, "app (/w/app)"; one that still collides
+/// (another's name may be any text) reads as its path alone.
+pub fn project_labels(places: &[(String, &str)]) -> Vec<String> {
+    let label = |(name, path): &(String, &str), stage: u8| {
+        let name = if name.trim().is_empty() { project_name(path) } else { name.trim() };
+        match stage {
+            0 => name.to_owned(),
+            1 => format!("{name} ({path})"),
+            _ => (*path).to_owned(),
+        }
+    };
+    let mut stages = vec![0_u8; places.len()];
+    loop {
+        let labels: Vec<String> =
+            places.iter().zip(&stages).map(|(place, stage)| label(place, *stage)).collect();
+        let keys: Vec<String> = labels.iter().map(|l| l.to_lowercase()).collect();
+        let mut changed = false;
+        for (i, stage) in stages.iter_mut().enumerate() {
+            let twin = keys.iter().enumerate().any(|(j, key)| j != i && *key == keys[i]);
+            if twin && *stage < 2 {
+                *stage += 1;
+                changed = true;
+            }
+        }
+        if !changed {
+            return labels;
+        }
+    }
+}
+
 /// Resolved model selection for a remote thread or draft.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelChoice {
@@ -380,6 +601,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn colliding_project_labels_show_their_paths() {
+        let project = |path: &str, name: &str| crate::host::RemoteProject {
+            id: format!("remote:b:{path}"),
+            path: path.into(),
+            name: name.into(),
+            threads: Vec::new(),
+            git: None,
+        };
+        let projects =
+            [project("/w/app", "app"), project("/old/app", "App"), project("/w/site", "Site")];
+        assert_eq!(project_label(&projects, "/w/app"), "app (/w/app)");
+        assert_eq!(project_label(&projects, "/old/app"), "App (/old/app)");
+        assert_eq!(project_label(&projects, "/w/site"), "Site");
+        // Not listed: its folder's name, unless a listed one reads the same.
+        assert_eq!(project_label(&projects, "/x/notes"), "notes");
+        assert_eq!(project_label(&projects, "/x/site"), "site (/x/site)");
+        // Another's name may be any text, even a label with a path: the
+        // labels as shown still differ.
+        let projects =
+            [project("/w/app", "app"), project("/z/b", "app"), project("/y", "app (/w/app)")];
+        let labels: Vec<String> =
+            projects.iter().map(|p| project_label(&projects, &p.path)).collect();
+        assert_eq!(labels, ["/w/app", "app (/z/b)", "app (/w/app) (/y)"]);
+        let mut keys: Vec<String> = labels.iter().map(|l| l.to_lowercase()).collect();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(keys.len(), 3);
+    }
+
+    #[test]
     fn remote_ids_and_folders_are_told_apart() {
         assert!(is_remote("remote:0123456789abcdef:t1"));
         assert!(is_remote("remote:0123456789abcdef:/srv/p"));
@@ -427,5 +678,55 @@ mod tests {
         assert_eq!(project_name("/srv/work/api"), "api");
         assert_eq!(project_name("/srv/work/api/"), "api");
         assert_eq!(project_name("/"), "/");
+    }
+
+    #[test]
+    fn look_alike_computers_get_the_end_of_their_ids_growing_until_unique() {
+        // Distinct names stay as they are.
+        assert_eq!(
+            disambiguated([("0123456789abcdef", "Build box"), ("fedcba9876543210", "Laptop")]),
+            ["Build box", "Laptop"]
+        );
+        // Same name (ignoring case): four hex digits.
+        assert_eq!(
+            disambiguated([
+                ("0123456789ab3f9a", "Ada's MacBook Pro"),
+                ("fedcba98765411c2", "ada's macbook pro "),
+                ("aaaaaaaaaaaaaaaa", "Build box"),
+            ]),
+            ["Ada's MacBook Pro (…3f9a)", "ada's macbook pro (…11c2)", "Build box"]
+        );
+        // Same name and the same last four digits: it grows until they differ.
+        assert_eq!(
+            disambiguated([("0123456789a13f9a", "Box"), ("fedcba9876523f9a", "Box")]),
+            ["Box (…13f9a)", "Box (…23f9a)"]
+        );
+        assert_eq!(
+            disambiguated([("0000000000013f9a", "Box"), ("0000000000023f9a", "Box")]),
+            ["Box (…13f9a)", "Box (…23f9a)"]
+        );
+        // A name that reads like another's label grows it too. (The host's
+        // copy, `mirror::display_name`, asserts this same table.)
+        assert_eq!(
+            disambiguated([
+                ("0123456789ab3f9a", "Box"),
+                ("fedcba9876543f9b", "Box"),
+                ("1111111111111111", "Box (…3f9a)"),
+            ]),
+            ["Box (…b3f9a)", "Box (…43f9b)", "Box (…3f9a)"]
+        );
+    }
+
+    #[test]
+    fn a_workspaces_own_computer_is_its_paired_remote_tag() {
+        let paired = |id: &str| id == "0123456789abcdef";
+        assert_eq!(
+            tagged_server(Some("remote:0123456789abcdef:/Users/me/app"), paired),
+            Some("0123456789abcdef")
+        );
+        // Forgotten: its marks come back.
+        assert_eq!(tagged_server(Some("remote:fedcba9876543210:/Users/me/app"), paired), None);
+        assert_eq!(tagged_server(Some("/Users/me/app"), paired), None);
+        assert_eq!(tagged_server(None, paired), None);
     }
 }

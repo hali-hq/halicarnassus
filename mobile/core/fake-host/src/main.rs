@@ -2,7 +2,7 @@
 //! without a real host: made-up projects and threads, replies that stream in
 //! word by word, permission prompts and questions to answer, images both ways.
 //!
-//! `cargo run -p fake-host -- [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60] [--hold-thread <id>] [--late-catalog <secs>] [--extra-projects <n>]`
+//! `cargo run -p fake-host -- [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60] [--hold-thread <id>] [--late-catalog <secs>] [--extra-projects <n>] [--project <path>[=<name>]]`
 //! prints the pairing text to paste into the app (and an `adb shell input text`
 //! command that types it), and pairs without asking ("Allow" after 2 s).
 //! State lives in memory (`--devices <file>` keeps paired devices): restart
@@ -24,6 +24,8 @@
 //! connection's Welcome has an empty catalog and mounts are refused as not
 //! offered (`ViewGone` with `not_offered`), until the full catalog follows
 //! that many seconds later and the app mounts its views again.
+//! `--project <path>[=<name>]` (repeatable) adds an empty project there,
+//! named after its folder unless named.
 //! `--extra-projects <n>` adds that many empty projects after the seeded
 //! ones, for a project list long enough to scroll.
 //! `--hold-thread <id>` holds streamed replies on that thread before their
@@ -100,6 +102,7 @@ fn main() {
     let mut host_name = None;
     let mut seed_outbox = false;
     let mut extra_projects = 0usize;
+    let mut named_projects: Vec<(String, String)> = Vec::new();
     let mut hold_threads = HashSet::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -112,6 +115,19 @@ fn main() {
             "--devices" => devices = args.next(),
             "--name" => host_name = Some(args.next().expect("--name <host name>")),
             "--outbox" => seed_outbox = true,
+            // `--project <path>[=<name>]`: one more project, named after
+            // its folder unless named.
+            "--project" => {
+                let spec = args.next().expect("--project <path>[=<name>]");
+                let (path, name) = match spec.split_once('=') {
+                    Some((path, name)) => (path.to_owned(), name.to_owned()),
+                    None => {
+                        let name = spec.rsplit('/').next().unwrap_or(&spec).to_owned();
+                        (spec, name)
+                    }
+                };
+                named_projects.push((path, name));
+            }
             "--extra-projects" => {
                 extra_projects =
                     args.next().and_then(|n| n.parse().ok()).expect("--extra-projects <n>");
@@ -162,6 +178,9 @@ fn main() {
     };
     let mut world = World::new(code);
     // Empty projects after the seeded ones, for a list that has to scroll.
+    for (path, name) in named_projects {
+        world.projects.push(Project { path, name, icon: None, threads: vec![], git: Some(false) });
+    }
     for n in 1..=extra_projects {
         world.projects.push(Project {
             path: format!("/Users/demo/extra-{n:02}"),

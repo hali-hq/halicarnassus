@@ -997,8 +997,7 @@ impl Conversation {
             let server = hal_sdk::remote::server_of(thread);
             let unknown = server.as_ref().is_some_and(|s| hal_sdk::remote::is_unknown(&s.id));
             let ts = host::remote_transcript(thread);
-            let server_name =
-                server.as_ref().map_or_else(|| "another computer".to_owned(), |s| s.name.clone());
+            let server_name = remote::server_name(thread);
             if items.is_empty() {
                 return remote::empty_state(
                     &server_name,
@@ -3175,13 +3174,33 @@ impl Conversation {
             thread.filter(|t| hal_sdk::is_remote(t)).and_then(hal_sdk::remote::server_of);
         let remote_unknown =
             remote_server.as_ref().is_some_and(|s| hal_sdk::remote::is_unknown(&s.id));
+        // In this window, the workspace's own computer goes unmarked and
+        // this device's threads get its mark. A view another device mounted
+        // (a phone's, a paired computer's, which come with a project or
+        // thread) keeps the computer's.
+        let here = view.form_factor == hal_sdk::FormFactor::Desktop
+            && view.project.is_none()
+            && view.thread.is_none();
+        let own = (here && thread.is_some_and(|t| !t.is_empty()))
+            .then(hal_sdk::workspace::tagged_computer)
+            .flatten();
+        let mark = || match (&remote_server, &own) {
+            (Some(srv), Some(own)) if srv.id == *own => None,
+            (Some(srv), _) => Some(hal_sdk::remote::computer_mark_named(
+                srv,
+                remote_unknown,
+                &hal_sdk::remote::display_name(&srv.id).unwrap_or_else(|| srv.name.clone()),
+            )),
+            (None, Some(_)) if !thread.is_some_and(hal_sdk::is_remote) => {
+                Some(hal_sdk::remote::this_device_mark())
+            }
+            (None, _) => None,
+        };
         let Some(info) = thread.and_then(host::thread) else {
             let empty = BTreeSet::new();
             subscribe_header_view(view, thread, &empty);
             self.subthreads.record_view_threads(view.id, empty);
-            return row.when_some(remote_server.as_ref(), |d, srv| {
-                d.child(hal_sdk::remote::computer_mark(srv, remote_unknown))
-            });
+            return row.when_some(mark(), El::child);
         };
         let mut header_threads = BTreeSet::new();
         header_threads.insert(info.id.clone());
@@ -3199,7 +3218,8 @@ impl Conversation {
         // layout shows it, and keeps room for the button), there's always
         // room for the drawer's button.
         let tiny = titled && width > 0. && width < TINY_HEADER_BELOW;
-        let summaries_min = if remote_server.is_some() {
+        let mark = mark();
+        let summaries_min = if mark.is_some() {
             SUMMARIES_BELOW + hal_sdk::remote::COMPUTER_MARK_SIZE + 8.
         } else {
             SUMMARIES_BELOW
@@ -3240,9 +3260,7 @@ impl Conversation {
                         .child(title),
                 )
             })
-            .when_some(remote_server.as_ref().filter(|_| !tiny), |d, srv| {
-                d.child(hal_sdk::remote::computer_mark(srv, remote_unknown))
-            })
+            .when_some(mark.filter(|_| !tiny), El::child)
             .when(info.needs_input, |d| d.child(thread_input_mark(info.pending_question)))
             .when(running && !info.needs_input, |d| d.child(thread_working_mark()))
             .when(info.background, |d| {

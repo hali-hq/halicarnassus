@@ -2688,7 +2688,8 @@ fn readonly_message(is_remote: bool, server_name: Option<&str>) -> String {
 /// isn't `Supported`. No text input, no send button, no fake dropdowns.
 fn readonly_composer(thread: &str, info: Option<&ThreadInfo>, width: f32) -> El {
     let is_remote = hal_sdk::is_remote(thread);
-    let server = is_remote.then(|| hal_sdk::remote::server_of(thread)).flatten().map(|s| s.name);
+    let server = (is_remote && hal_sdk::remote::server_of(thread).is_some())
+        .then(|| remote::server_name(thread));
     let message = readonly_message(is_remote, server.as_deref());
     let running = info.is_some_and(|i| i.status == ThreadStatus::Running);
     let needs_input = info.is_some_and(|i| i.needs_input);

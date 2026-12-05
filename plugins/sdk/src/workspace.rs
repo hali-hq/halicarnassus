@@ -62,6 +62,27 @@ pub fn here() -> Here {
     resolve_context(context.project, context.thread, thread_alive, project_of_thread)
 }
 
+/// The paired computer the workspace on screen is tagged with (its server's
+/// id): its own computer, whose panes and rows go unmarked while what's on
+/// this device gets [`crate::remote::this_device_mark`]. Only the explicit
+/// tag counts, never the thread it shows ([`Here::project`] would): an
+/// untagged workspace focused on another computer's thread keeps every
+/// mark. None too before the layout has said what's on screen, and for a
+/// forgotten computer's tag.
+pub fn tagged_computer() -> Option<String> {
+    tagged_computer_with(host::current_workspace(), |id| {
+        host::remote_servers().iter().any(|s| s.id == id)
+    })
+}
+
+fn tagged_computer_with(
+    context: Option<host::WorkspaceContext>,
+    paired: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let project = context?.project?;
+    crate::remote::tagged_server(Some(&project), paired).map(str::to_owned)
+}
+
 /// Filter `thread` by `is_alive`, then resolve `(project, thread)` via [`resolve`].
 fn resolve_context(
     project: Option<String>,
@@ -221,6 +242,30 @@ pub fn open_in_thread_tab(view: Option<u64>, thread: &str, reference: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_own_computer_comes_from_the_explicit_tag_only() {
+        const B: &str = "0123456789abcdef";
+        let paired = |id: &str| id == B;
+        let ctx = |project: Option<&str>, thread: Option<&str>| {
+            Some(host::WorkspaceContext {
+                project: project.map(str::to_owned),
+                thread: thread.map(str::to_owned),
+            })
+        };
+        let on_b = format!("remote:{B}:/Users/me/app");
+        // Tagged with B's project.
+        assert_eq!(tagged_computer_with(ctx(Some(&on_b), None), paired).as_deref(), Some(B));
+        // Untagged, focused on a thread on B: no own computer, every mark stays.
+        let thread = format!("remote:{B}:2b1c");
+        assert_eq!(tagged_computer_with(ctx(None, Some(&thread)), paired), None);
+        // No layout snapshot yet: none, never "local".
+        assert_eq!(tagged_computer_with(None, paired), None);
+        // A local tag, and a forgotten computer's tag.
+        assert_eq!(tagged_computer_with(ctx(Some("/Users/me/app"), None), paired), None);
+        let forgotten = "remote:fedcba9876543210:/Users/me/app";
+        assert_eq!(tagged_computer_with(ctx(Some(forgotten), None), paired), None);
+    }
 
     #[test]
     fn canonical_pane_slot_handles_docked_and_floating_header_slots() {

@@ -222,6 +222,18 @@ impl Tiling {
                 self.root.pane(*id).and_then(|p| p.show.strip_prefix("thread:")).is_some_and(gone)
             })
             .collect();
+        // A workspace about a paired computer's project never falls back to
+        // a local thread: its pane shows the picker, which lists that
+        // computer's threads.
+        if self.project.as_deref().is_some_and(hal_sdk::is_remote) {
+            for id in broken {
+                if let Some(pane) = self.root.pane_mut(id) {
+                    pane.show.clear();
+                    changed = true;
+                }
+            }
+            return changed;
+        }
         // Replacements are local threads: remote ones come and go with their
         // computers.
         if broken.is_empty() || threads.is_empty() {

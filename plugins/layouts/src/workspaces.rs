@@ -20,7 +20,11 @@
 //! with `host::set_offscreen`, so the host keeps it alive (empty threads over
 //! a restart, the views of their panes) and the sidebar can mark it.
 
+mod remote;
 mod thread_open;
+
+pub use remote::Places;
+use remote::{RemoteRow, TagState};
 
 use hal_sdk::{
     json::{Persist, Value},
@@ -72,7 +76,7 @@ pub struct Workspaces {
     recent: Vec<u32>,
     /// The workspace whose tab menu is open, and the highlighted row in it
     /// (none: the name field).
-    menu: Option<(u32, Option<usize>)>,
+    menu: Option<(u32, Option<MenuChoice>)>,
     /// Pane: Move to another workspace…'s list, open under the active tab:
     /// the pane it moves and the highlighted row.
     mover: Option<(u32, usize)>,
@@ -104,7 +108,96 @@ enum MenuRow {
     /// A project to tag it with (none: "No project"): its folder, name,
     /// effective icon image, and optional custom initials.
     Project(Option<String>, String, Option<String>, Option<String>),
+    /// A paired computer's heading, or one of its projects.
+    Remote(RemoteRow),
     Close,
+}
+
+impl MenuRow {
+    /// What picking it does (none: a computer's heading, which the arrow
+    /// keys skip and a click doesn't pick).
+    fn choice(&self) -> Option<MenuChoice> {
+        match self {
+            MenuRow::Project(path, ..) => Some(MenuChoice::Project(path.clone())),
+            MenuRow::Remote(RemoteRow::Project { id, .. }) => {
+                Some(MenuChoice::Project(Some(id.clone())))
+            }
+            MenuRow::Remote(RemoteRow::Computer { .. }) => None,
+            MenuRow::Close => Some(MenuChoice::Close),
+        }
+    }
+}
+
+/// A choice in the tab menu, by what it is rather than where its row sat:
+/// the list can change between drawing it and the click or Enter, and a
+/// row number would then pick its replacement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuChoice {
+    /// Tag with this project (none: "No project"): a local folder, or a
+    /// paired computer's full qualified id.
+    Project(Option<String>),
+    Close,
+}
+
+impl MenuChoice {
+    /// Its click action for workspace `ws`.
+    fn action(&self, ws: u32) -> String {
+        match self {
+            MenuChoice::Project(None) => format!("ws-pick:{ws}:none"),
+            MenuChoice::Project(Some(project)) => format!("ws-pick:{ws}:project:{project}"),
+            MenuChoice::Close => format!("ws-pick:{ws}:close"),
+        }
+    }
+
+    /// Back from what follows the workspace in its action.
+    fn parse(arg: &str) -> Option<Self> {
+        match arg {
+            "none" => Some(MenuChoice::Project(None)),
+            "close" => Some(MenuChoice::Close),
+            _ => arg
+                .strip_prefix("project:")
+                .filter(|p| !p.is_empty())
+                .map(|p| MenuChoice::Project(Some(p.to_owned()))),
+        }
+    }
+
+    /// Whether `rows` still offer it: a choice whose row is gone picks
+    /// nothing rather than whatever took its place.
+    fn offered(&self, rows: &[MenuRow]) -> bool {
+        rows.iter().any(|r| r.choice().as_ref() == Some(self))
+    }
+}
+
+/// The tab menu's scrolling list of rows.
+const MENU_ROWS: &str = "ws-menu-rows";
+
+/// Which child of the menu's list draws `choice` among `rows`: its row's,
+/// past the separator drawn before Close.
+fn menu_child(rows: &[MenuRow], choice: &MenuChoice) -> Option<usize> {
+    let at = rows.iter().position(|r| r.choice().as_ref() == Some(choice))?;
+    Some(if *choice == MenuChoice::Close { at + 1 } else { at })
+}
+
+/// The choice the arrow keys move to from `from` in `rows` (a stale one
+/// starts again from the name field).
+fn step_choice(rows: &[MenuRow], from: Option<&MenuChoice>, down: bool) -> Option<MenuChoice> {
+    let choices: Vec<Option<MenuChoice>> = rows.iter().map(MenuRow::choice).collect();
+    let pickable: Vec<bool> = choices.iter().map(Option::is_some).collect();
+    let at = from.and_then(|c| choices.iter().position(|x| x.as_ref() == Some(c)));
+    step_menu(&pickable, at, down).and_then(|r| choices[r].clone())
+}
+
+/// The next pickable row after `from` (none: the name field) going down
+/// (or up), staying put at the ends. Up from the first pickable row goes
+/// back to the name field.
+fn step_menu(pickable: &[bool], from: Option<usize>, down: bool) -> Option<usize> {
+    if down {
+        let start = from.map_or(0, |r| r + 1);
+        (start..pickable.len()).find(|r| pickable[*r]).or(from)
+    } else {
+        let from = from?;
+        (0..from).rev().find(|r| pickable[*r])
+    }
 }
 
 impl Workspaces {
@@ -446,7 +539,7 @@ impl Workspaces {
     /// Show `reference` in a workspace (`workspace`: its number from 1, its
     /// name or project, or `new` for a new one after the others) and/or a
     /// pane of one (`pane`), as `how` says. The window stays as it is unless
-    /// `focus`: then it goes there, as if the user had. `projects` name
+    /// `focus`: then it goes there, as if the user had. `places` name
     /// workspaces tagged with one. Returns where it landed, as `hal open`
     /// reports it.
     pub fn open_at(
@@ -456,9 +549,9 @@ impl Workspaces {
         workspace: Option<&str>,
         pane: Option<u32>,
         focus: bool,
-        projects: &[Project],
+        places: &Places,
     ) -> Result<String, String> {
-        let ix = match self.locate(workspace, pane, projects)? {
+        let ix = match self.locate(workspace, pane, places)? {
             Some(ix) => ix,
             None => self.insert_new(),
         };
@@ -467,7 +560,7 @@ impl Workspaces {
             self.go(ix);
             self.tiling_mut().focus_on(landed);
         }
-        let label = self.label(ix, projects).map(|l| format!(" ({l})")).unwrap_or_default();
+        let label = self.label(ix, places).map(|l| format!(" ({l})")).unwrap_or_default();
         Ok(format!("workspace {}{label}, pane-{landed}", ix + 1))
     }
 
@@ -485,7 +578,7 @@ impl Workspaces {
         how: How,
         near: &str,
         focus: bool,
-        projects: &[Project],
+        places: &Places,
     ) -> Result<String, String> {
         let ix = self.workspace_showing(near).unwrap_or(self.active);
         let tiling = &mut self.list[ix].tiling;
@@ -499,7 +592,7 @@ impl Workspaces {
             self.go(ix);
             self.tiling_mut().focus_on(landed);
         }
-        let label = self.label(ix, projects).map(|l| format!(" ({l})")).unwrap_or_default();
+        let label = self.label(ix, places).map(|l| format!(" ({l})")).unwrap_or_default();
         Ok(format!("workspace {}{label}, pane-{landed}", ix + 1))
     }
 
@@ -519,7 +612,7 @@ impl Workspaces {
         &self,
         workspace: Option<&str>,
         pane: Option<u32>,
-        projects: &[Project],
+        places: &Places,
     ) -> Result<Option<usize>, String> {
         let ix = match (workspace, pane) {
             (Some(w), Some(_)) if w.eq_ignore_ascii_case("new") => {
@@ -529,7 +622,7 @@ impl Workspaces {
                 );
             }
             (Some(w), None) if w.eq_ignore_ascii_case("new") => return Ok(None),
-            (Some(w), _) => self.find(w, projects)?,
+            (Some(w), _) => self.find(w, places)?,
             (None, Some(p)) => self
                 .list
                 .iter()
@@ -547,14 +640,14 @@ impl Workspaces {
 
     /// The workspace `which` names: its number from 1, or its name or
     /// project, whatever the case.
-    fn find(&self, which: &str, projects: &[Project]) -> Result<usize, String> {
+    fn find(&self, which: &str, places: &Places) -> Result<usize, String> {
         if let Ok(n) = which.parse::<usize>() {
             return n.checked_sub(1).filter(|ix| *ix < self.list.len()).ok_or_else(|| {
                 format!("There's no workspace {n}: they go from 1 to {}.", self.list.len())
             });
         }
         let named: Vec<usize> = (0..self.list.len())
-            .filter(|ix| self.label(*ix, projects).is_some_and(|l| l.eq_ignore_ascii_case(which)))
+            .filter(|ix| self.label(*ix, places).is_some_and(|l| l.eq_ignore_ascii_case(which)))
             .collect();
         match named.as_slice() {
             [ix] => Ok(*ix),
@@ -573,12 +666,12 @@ impl Workspaces {
     /// what `hal open --workspace/--pane` can aim at.
     pub fn describe(&self) -> String {
         let catalog = host::catalog();
-        let projects = host::projects();
+        let places = Places::read();
         let mut out =
             vec!["Workspaces (* on screen; → the pane `hal open` uses there):".to_owned()];
         for (ix, ws) in self.list.iter().enumerate() {
             let mark = if ix == self.active { '*' } else { ' ' };
-            out.push(format!("{mark} {}  {}", ix + 1, self.title(ix, &catalog, &projects)));
+            out.push(format!("{mark} {}  {}", ix + 1, self.title(ix, &catalog, &places)));
             let target = ws.tiling.open_target();
             for pane in ws.tiling.panes() {
                 let arrow = if target == Some(pane.id) { '→' } else { ' ' };
@@ -718,7 +811,7 @@ impl Workspaces {
 
     /// Open (or close) workspace `id`'s tab menu, with its name field focused.
     fn toggle_menu(&mut self, id: u32) {
-        if self.menu.is_some_and(|(m, _)| m == id) {
+        if self.menu.as_ref().is_some_and(|(m, _)| *m == id) {
             self.menu = None;
             self.tiling_mut().refocus_soon();
             return;
@@ -726,13 +819,15 @@ impl Workspaces {
         self.menu = Some((id, None));
         let name = self.index_of(id).and_then(|ix| self.list[ix].name.clone()).unwrap_or_default();
         host::set_input_text(NAME_INPUT, &name);
+        // Opened at its top, not where the last menu was scrolled to.
+        host::scroll_to_child(MENU_ROWS, 0);
         host::set_timer(30, "ws-focus-name");
     }
 
-    fn menu_rows(&self) -> Vec<MenuRow> {
+    fn menu_rows(&self, places: &Places) -> Vec<MenuRow> {
         let prefs = host::all_project_settings();
         let mut rows = vec![MenuRow::Project(None, "No project".into(), None, None)];
-        rows.extend(host::projects().into_iter().map(|p| {
+        rows.extend(places.projects.iter().cloned().map(|p| {
             let initials = prefs
                 .iter()
                 .find(|(path, _)| path == &p.path)
@@ -740,6 +835,12 @@ impl Workspaces {
             let image = project_icon_image(&p, initials.as_deref()).map(str::to_owned);
             MenuRow::Project(Some(p.path), p.name, image, initials)
         }));
+        // Then each paired computer's projects, under its heading.
+        rows.extend(
+            remote::remote_rows(places.computers(), |server| places.share(server))
+                .into_iter()
+                .map(MenuRow::Remote),
+        );
         if self.has_tabs() {
             rows.push(MenuRow::Close);
         }
@@ -759,18 +860,30 @@ impl Workspaces {
         }
     }
 
-    fn pick(&mut self, id: u32, row: usize) -> bool {
+    /// Pick `choice` in workspace `id`'s menu, if the menu still offers it.
+    fn pick(&mut self, id: u32, choice: MenuChoice) -> bool {
         let Some(ix) = self.index_of(id) else {
             return false;
         };
-        match self.menu_rows().into_iter().nth(row) {
-            Some(MenuRow::Project(project, ..)) => {
+        if !choice.offered(&self.menu_rows(&Places::read())) {
+            // Gone since it was drawn: pick nothing, and drop the stale
+            // highlight so the next Enter can't land on it either.
+            if let Some((menu, picked)) = &mut self.menu
+                && *menu == id
+            {
+                *picked = None;
+            }
+            return false;
+        }
+        match choice {
+            // A local folder, or the full qualified id of a paired
+            // computer's project.
+            MenuChoice::Project(project) => {
                 self.close_menu();
                 self.set_project(ix, project);
                 true
             }
-            Some(MenuRow::Close) => self.close(ix),
-            None => false,
+            MenuChoice::Close => self.close(ix),
         }
     }
 
@@ -811,8 +924,8 @@ impl Workspaces {
                         None => false,
                     },
                     ("ws-pick", Some(id)) => {
-                        let row = arg.split(':').nth(1).and_then(|s| s.parse().ok());
-                        row.is_some_and(|row| self.pick(id, row))
+                        let choice = arg.split_once(':').and_then(|(_, c)| MenuChoice::parse(c));
+                        choice.is_some_and(|choice| self.pick(id, choice))
                     }
                     // The pane menu's Move to another workspace….
                     ("ws-move-pane", Some(pane)) => {
@@ -907,24 +1020,21 @@ impl Workspaces {
                 Some(true)
             }
             UiEvent::InputKey((state, key)) if state.id == NAME_INPUT => {
-                let Some((id, picked)) = self.menu else {
+                let Some((id, picked)) = self.menu.clone() else {
                     return Some(false);
                 };
-                let rows = self.menu_rows().len();
                 Some(match key.as_str() {
-                    "down" => {
-                        self.menu = Some((
-                            id,
-                            Some(picked.map_or(0, |p| (p + 1).min(rows.saturating_sub(1)))),
-                        ));
-                        false
-                    }
-                    "up" => {
-                        self.menu = Some((id, picked.and_then(|p| p.checked_sub(1))));
+                    "down" | "up" => {
+                        let rows = self.menu_rows(&Places::read());
+                        let next = step_choice(&rows, picked.as_ref(), key == "down");
+                        // Keep the highlight in view; back at the name, the top.
+                        let child = next.as_ref().and_then(|c| menu_child(&rows, c)).unwrap_or(0);
+                        host::scroll_to_child(MENU_ROWS, u32::try_from(child).unwrap_or(u32::MAX));
+                        self.menu = Some((id, next));
                         false
                     }
                     "enter" => match picked {
-                        Some(row) => self.pick(id, row),
+                        Some(choice) => self.pick(id, choice),
                         None => {
                             self.close_menu();
                             false
@@ -950,22 +1060,27 @@ impl Workspaces {
 
     /// What workspace `ix`'s tab says: its name, else its project's, else
     /// what its focused pane shows.
-    fn title(&self, ix: usize, catalog: &[CatalogItem], projects: &[Project]) -> String {
-        self.label(ix, projects).unwrap_or_else(|| self.list[ix].tiling.command_title(catalog))
+    fn title(&self, ix: usize, catalog: &[CatalogItem], places: &Places) -> String {
+        self.label(ix, places).unwrap_or_else(|| self.list[ix].tiling.command_title(catalog))
     }
 
     /// Workspace `ix`'s name, else its project's: what `--workspace <name>`
     /// matches.
-    fn label(&self, ix: usize, projects: &[Project]) -> Option<String> {
+    fn label(&self, ix: usize, places: &Places) -> Option<String> {
         let ws = &self.list[ix];
         if let Some(name) = &ws.name {
             return Some(name.clone());
         }
         let path = ws.project.as_ref()?;
+        // A paired computer's project: its name there, else its folder's.
+        if let Some(tag) = places.remote_tag(path) {
+            return Some(tag.name);
+        }
         Some(
-            projects.iter().find(|p| &p.path == path).map(|p| p.name.clone()).unwrap_or_else(
-                || path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path).to_owned(),
-            ),
+            (places.projects.iter().find(|p| &p.path == path).map(|p| p.name.clone()))
+                .unwrap_or_else(|| {
+                    path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path).to_owned()
+                }),
         )
     }
 
@@ -995,11 +1110,11 @@ impl Workspaces {
     /// line under it: the gap above the panes sets them apart.
     pub fn render_bar(&self) -> El {
         let catalog = host::catalog();
-        let projects = host::projects();
+        let places = Places::read();
         let prefs = host::all_project_settings();
         let mut tabs = div().flex_row().items_center().gap(2.).min_w_0().overflow_hidden();
         for ix in 0..self.list.len() {
-            tabs = tabs.child(self.tab(ix, &catalog, &projects, &prefs));
+            tabs = tabs.child(self.tab(ix, &catalog, &places, &prefs));
         }
         div()
             .h(TITLEBAR_H)
@@ -1037,12 +1152,20 @@ impl Workspaces {
         &self,
         ix: usize,
         catalog: &[CatalogItem],
-        projects: &[Project],
+        places: &Places,
         prefs: &[(String, ProjectSettings)],
     ) -> El {
         let ws = &self.list[ix];
         let active = ix == self.active;
-        let title = self.title(ix, catalog, projects);
+        let title = self.title(ix, catalog, places);
+        let remote = ws.project.as_deref().and_then(|tag| places.remote_tag(tag));
+        // What it's about, before its key: a paired computer's project says
+        // where it is.
+        let about = match &remote {
+            Some(tag) if ws.name.is_some() => format!("{title} — {}", tag.tooltip()),
+            Some(tag) => tag.tooltip(),
+            None => title.clone(),
+        };
         // What's going on in it, on the active tab too, so a tab doesn't
         // change width as it's picked.
         let badge = self.badge(ix, catalog);
@@ -1052,7 +1175,9 @@ impl Workspaces {
             .flex_row()
             .items_center()
             .gap(6.)
-            .h(28.)
+            // Grows with the text size, as pane tabs do.
+            .min_h(28.)
+            .py(2.)
             .pl(10.)
             .pr(if self.has_tabs() { 4. } else { 10. })
             .min_w(64.)
@@ -1069,8 +1194,8 @@ impl Workspaces {
                     .hover(|s| s.bg("surface-hover").text_color("text"))
             })
             .tooltip(match &digit {
-                Some(d) => format!("{title}  {d}"),
-                None => title.clone(),
+                Some(d) => format!("{about}  {d}"),
+                None => about,
             })
             .on_click(action("ws-go", ws.id))
             .on_right_click(action("ws-menu", ws.id))
@@ -1080,8 +1205,12 @@ impl Workspaces {
             .when_some(badge, |d, status| {
                 d.child(div().text_color(status_color(status.kind)).child(status_mark(&status)))
             })
-            .when_some(ws.project.as_ref(), |d, path| {
-                let project = projects.iter().find(|p| &p.path == path);
+            .when_some(remote.as_ref(), |d, tag| {
+                // B's project icon file is on B: its initials.
+                d.child(project_icon_with_initials(&tag.name, None, None, 16.))
+            })
+            .when_some(ws.project.as_ref().filter(|_| remote.is_none()), |d, path| {
+                let project = places.projects.iter().find(|p| &p.path == path);
                 let initials =
                     prefs.iter().find(|(p, _)| p == path).and_then(|(_, s)| s.initials.as_deref());
                 // A project no longer listed: its folder's name.
@@ -1093,6 +1222,9 @@ impl Workspaces {
                 d.child(project_icon_with_initials(&name, initials, image, 16.))
             })
             .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+            // Which computer it's on, with its connection dot; or that the
+            // computer was forgotten, or the project isn't there any more.
+            .when_some(remote.as_ref(), |d, tag| d.child(tag_mark(tag, places, active)))
             .when(self.has_tabs(), |d| {
                 d.child(
                     div()
@@ -1109,13 +1241,15 @@ impl Workspaces {
                         .child(icon("x").size(11.)),
                 )
             })
-            .when(self.menu.is_some_and(|(m, _)| m == ws.id), |d| d.child(self.menu(ws, &title)))
-            .when(active && self.mover.is_some(), |d| d.child(self.mover_menu(catalog, projects)))
+            .when(self.menu.as_ref().is_some_and(|(m, _)| *m == ws.id), |d| {
+                d.child(self.menu(ws, &title, places))
+            })
+            .when(active && self.mover.is_some(), |d| d.child(self.mover_menu(catalog, places)))
     }
 
     /// Pane: Move to another workspace…'s list: the other workspaces, then
     /// a new one. ↑ ↓ and Enter, or a click; Escape closes it.
-    fn mover_menu(&self, catalog: &[CatalogItem], projects: &[Project]) -> El {
+    fn mover_menu(&self, catalog: &[CatalogItem], places: &Places) -> El {
         let picked = self.mover.map_or(0, |(_, p)| p);
         let mut menu = ui::menu_frame(OverlayAnchor::BelowLeft, "ws-close-mover")
             .id("ws-mover-menu")
@@ -1130,7 +1264,7 @@ impl Workspaces {
             .child(ui::menu_heading("Move pane to workspace"));
         for (row, to) in self.mover_rows().into_iter().enumerate() {
             let label = match to {
-                Some(ix) => self.title(ix, catalog, projects),
+                Some(ix) => self.title(ix, catalog, places),
                 None => "New workspace".to_owned(),
             };
             if to.is_none() {
@@ -1147,10 +1281,11 @@ impl Workspaces {
         menu
     }
 
-    /// A tab's menu: its name, its project, closing it.
-    fn menu(&self, ws: &Workspace, title: &str) -> El {
-        let picked = self.menu.and_then(|(_, p)| p);
-        let mut menu = ui::menu_frame(OverlayAnchor::BelowLeft, "ws-close-menu")
+    /// A tab's menu: its name, its project (here or on a paired computer),
+    /// closing it.
+    fn menu(&self, ws: &Workspace, title: &str, places: &Places) -> El {
+        let picked = self.menu.as_ref().and_then(|(_, p)| p.as_ref());
+        let menu = ui::menu_frame(OverlayAnchor::BelowLeft, "ws-close-menu")
             .id("ws-menu")
             .w(280.)
             .child(
@@ -1168,8 +1303,30 @@ impl Workspaces {
                     ),
             )
             .child(ui::menu_heading("Project"));
-        for (row, item) in self.menu_rows().into_iter().enumerate() {
+        // Many projects scroll, the name field and heading staying put.
+        let mut rows = div().flex_col().max_h(420.).scroll_y().id(MENU_ROWS);
+        for item in self.menu_rows(places) {
             let (label, selected, badge) = match &item {
+                MenuRow::Remote(RemoteRow::Computer { server, name, connecting }) => {
+                    rows = rows.child(computer_heading(server, name, *connecting, places));
+                    continue;
+                }
+                MenuRow::Remote(RemoteRow::Project { id, name, path, offline }) => {
+                    let mut entry = ui::menu_item(name.clone());
+                    if *offline {
+                        // What it shared last: greyed, still pickable.
+                        entry = entry.color("text-muted");
+                    }
+                    let entry = entry
+                        .leading(project_icon_with_initials(name, None, None, 16.))
+                        .detail(path.clone())
+                        .tooltip(format!("{name} ({path})"))
+                        .selected(ws.project.as_deref() == Some(id.as_str()))
+                        .highlighted(item.choice().as_ref() == picked && picked.is_some())
+                        .on_click(MenuChoice::Project(Some(id.clone())).action(ws.id));
+                    rows = rows.child(entry);
+                    continue;
+                }
                 MenuRow::Project(path, name, image, initials) => (
                     name.clone(),
                     ws.project == *path,
@@ -1178,20 +1335,23 @@ impl Workspaces {
                     }),
                 ),
                 MenuRow::Close => {
-                    menu = menu.child(ui::menu_separator());
+                    rows = rows.child(ui::menu_separator());
                     ("Close workspace".to_owned(), false, None)
                 }
             };
+            let choice = item.choice();
             let mut entry = ui::menu_item(label)
                 .selected(selected)
-                .highlighted(picked == Some(row))
-                .on_click(format!("ws-pick:{}:{row}", ws.id));
+                .highlighted(picked.is_some() && choice.as_ref() == picked);
+            if let Some(choice) = choice {
+                entry = entry.on_click(choice.action(ws.id));
+            }
             if let Some(badge) = badge {
                 entry = entry.leading(badge);
             }
-            menu = menu.child(entry);
+            rows = rows.child(entry);
         }
-        menu
+        menu.child(rows)
     }
 }
 
@@ -1266,6 +1426,58 @@ impl Persist for Workspaces {
             sent_kept: None,
             sent_context: None,
         })
+    }
+}
+
+/// A paired computer's heading in the tab menu: its mark and name, not
+/// pickable; "Connecting…" until it has sent its projects since launch.
+fn computer_heading(server: &str, name: &str, connecting: bool, places: &Places) -> El {
+    // As `ui::menu_heading_with_hint`: the name in medium, the hint plain.
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .px(8.)
+        .pt(8.)
+        .pb(3.)
+        .text_xs()
+        .text_color("text-faint")
+        .children(places.computers().mark_on(server, "surface-raised"))
+        .child(div().flex_1().min_w_0().medium().truncate().tooltip(name).child(name.to_owned()))
+        .when(connecting, |d| d.child(div().flex_none().nowrap().child("Connecting…")))
+}
+
+/// Beside a remote-tagged workspace's title: its computer's mark (with the
+/// connection dot), with a warning colour when the project isn't there any
+/// more; "forgotten" once the computer is.
+fn tag_mark(tag: &remote::RemoteTag, places: &Places, active: bool) -> El {
+    // The dot's edge in the tab's own colour (the active one's is raised).
+    let cutout = if active { "surface-raised" } else { "surface" };
+    let mark = match tag.state {
+        TagState::Forgotten => None,
+        TagState::Here | TagState::Gone => places.computers().mark_on(&tag.server, cutout),
+    };
+    match mark {
+        // Clear of the dot, which stands out past the mark's corner.
+        Some(mark) if tag.state == TagState::Gone => div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .gap(5.)
+            .child(mark)
+            .child(icon("alert").size(11.).text_color("warning")),
+        Some(mark) => mark,
+        None => div()
+            .flex_none()
+            .px(5.)
+            .py(1.)
+            .rounded(4.)
+            .border_1()
+            .border_color("border")
+            .text_xs()
+            .text_color("text-muted")
+            .child("forgotten"),
     }
 }
 
@@ -1371,32 +1583,76 @@ mod tests {
         let pane = 2 * SPAN + 1;
         // By number: its one pane is empty, so it shows it there.
         assert_eq!(
-            w.open_at("thread:a", How::Auto, Some("3"), None, false, &[]),
+            w.open_at("thread:a", How::Auto, Some("3"), None, false, &Places::with(Vec::new())),
             Ok(format!("workspace 3, pane-{pane}"))
         );
         assert_eq!(w.active, 0);
         assert!(w.list[2].tiling.shows("thread:a"));
         // By pane: the workspace is the one that has it.
-        assert!(w.open_at("thread:b", How::Tab, None, Some(pane), false, &[]).is_ok());
+        assert!(
+            w.open_at("thread:b", How::Tab, None, Some(pane), false, &Places::with(Vec::new()))
+                .is_ok()
+        );
         assert_eq!(w.list[2].tiling.panes()[0].tab_shows(), ["thread:a", "thread:b"]);
         // By name, whatever the case.
         w.list[1].name = Some("Workers".into());
-        let landed = w.open_at("thread:c", How::Auto, Some("workers"), None, false, &[]);
+        let landed = w.open_at(
+            "thread:c",
+            How::Auto,
+            Some("workers"),
+            None,
+            false,
+            &Places::with(Vec::new()),
+        );
         assert_eq!(landed, Ok(format!("workspace 2 (Workers), pane-{}", SPAN + 1)));
         // Nothing that isn't there.
-        assert!(w.open_at("thread:d", How::Auto, Some("1"), Some(pane), false, &[]).is_err());
-        assert!(w.open_at("thread:d", How::Auto, None, Some(99), false, &[]).is_err());
-        assert!(w.open_at("thread:d", How::Auto, Some("4"), None, false, &[]).is_err());
-        assert!(w.open_at("thread:d", How::Auto, Some("0"), None, false, &[]).is_err());
-        assert!(w.open_at("thread:d", How::Auto, Some("nope"), None, false, &[]).is_err());
-        assert!(w.open_at("thread:d", How::Auto, Some("new"), Some(pane), false, &[]).is_err());
+        assert!(
+            w.open_at(
+                "thread:d",
+                How::Auto,
+                Some("1"),
+                Some(pane),
+                false,
+                &Places::with(Vec::new())
+            )
+            .is_err()
+        );
+        assert!(
+            w.open_at("thread:d", How::Auto, None, Some(99), false, &Places::with(Vec::new()))
+                .is_err()
+        );
+        assert!(
+            w.open_at("thread:d", How::Auto, Some("4"), None, false, &Places::with(Vec::new()))
+                .is_err()
+        );
+        assert!(
+            w.open_at("thread:d", How::Auto, Some("0"), None, false, &Places::with(Vec::new()))
+                .is_err()
+        );
+        assert!(
+            w.open_at("thread:d", How::Auto, Some("nope"), None, false, &Places::with(Vec::new()))
+                .is_err()
+        );
+        assert!(
+            w.open_at(
+                "thread:d",
+                How::Auto,
+                Some("new"),
+                Some(pane),
+                false,
+                &Places::with(Vec::new())
+            )
+            .is_err()
+        );
         assert_eq!(w.list.len(), 3);
         // Checking first changes nothing.
-        assert_eq!(w.locate(Some("new"), None, &[]), Ok(None));
-        assert_eq!(w.locate(None, Some(pane), &[]), Ok(Some(2)));
+        assert_eq!(w.locate(Some("new"), None, &Places::with(Vec::new())), Ok(None));
+        assert_eq!(w.locate(None, Some(pane), &Places::with(Vec::new())), Ok(Some(2)));
         assert_eq!(w.list.len(), 3);
         // `new`: one more after the others, still not gone to.
-        let landed = w.open_at("thread:e", How::Auto, Some("new"), None, false, &[]).unwrap();
+        let landed = w
+            .open_at("thread:e", How::Auto, Some("new"), None, false, &Places::with(Vec::new()))
+            .unwrap();
         assert!(landed.starts_with("workspace 4,"), "{landed}");
         assert_eq!((w.list.len(), w.active), (4, 0));
         assert!(w.list[3].tiling.shows("thread:e"));
@@ -1434,6 +1690,122 @@ mod tests {
         assert_eq!(back.list[1].name.as_deref(), Some("Docs"));
         assert_eq!(back.list[2].tiling.project.as_deref(), Some("/p"));
         assert_eq!(back.list[2].tiling.base(), 2 * SPAN);
+    }
+
+    /// A paired computer's project is saved as its qualified id in the same
+    /// field, and loads back as it was. A file from before (a local path, no
+    /// `shell`) loads as before; one with a `shell` record (stage 3) keeps
+    /// its tag.
+    #[test]
+    fn a_remote_tag_round_trips_and_old_files_still_load() {
+        const TAG: &str = "remote:0123456789abcdef:/Users/me/app";
+        let mut w = three();
+        w.list[1].project = Some(TAG.into());
+        w.list[2].project = Some("/Users/me/local".into());
+        let saved = w.to_json();
+        let back = Workspaces::from_json(&saved).unwrap();
+        assert_eq!(back.list[1].project.as_deref(), Some(TAG));
+        assert_eq!(back.list[1].tiling.project.as_deref(), Some(TAG));
+        assert_eq!(back.list[2].project.as_deref(), Some("/Users/me/local"));
+        // Nothing of the computer's names is written.
+        assert!(!saved.to_string().contains("MacBook"));
+        let old =
+            Value::parse(r#"{"active":0,"list":[{"id":0,"name":null,"project":"/Users/me/app"}]}"#)
+                .unwrap();
+        let back = Workspaces::from_json(&old).unwrap();
+        assert_eq!(back.list[0].project.as_deref(), Some("/Users/me/app"));
+        let with_shell = Value::parse(&format!(
+            r#"{{"active":0,"list":[{{"id":0,"project":"{TAG}",
+               "shell":{{"project":"{TAG}","reference":"remote:0123456789abcdef:terminal:t1"}}}}]}}"#
+        ))
+        .unwrap();
+        let back = Workspaces::from_json(&with_shell).unwrap();
+        assert_eq!(back.list[0].project.as_deref(), Some(TAG));
+    }
+
+    /// The tab menu's arrow keys skip computer headings; up from the first
+    /// row goes back to the name field, and the ends hold.
+    #[test]
+    fn menu_keys_skip_computer_headings() {
+        // No project, a local project, a heading, its project, a heading
+        // with nothing, Close.
+        let pickable = [true, true, false, true, false, true];
+        assert_eq!(super::step_menu(&pickable, None, true), Some(0));
+        assert_eq!(super::step_menu(&pickable, Some(1), true), Some(3));
+        assert_eq!(super::step_menu(&pickable, Some(3), true), Some(5));
+        assert_eq!(super::step_menu(&pickable, Some(5), true), Some(5));
+        assert_eq!(super::step_menu(&pickable, Some(5), false), Some(3));
+        assert_eq!(super::step_menu(&pickable, Some(3), false), Some(1));
+        assert_eq!(super::step_menu(&pickable, Some(0), false), None);
+        assert_eq!(super::step_menu(&pickable, None, false), None);
+    }
+
+    #[test]
+    fn a_menu_choice_that_changed_under_the_pointer_picks_nothing() {
+        use super::{MenuChoice, MenuRow, RemoteRow};
+        let remote = |id: &str, path: &str| {
+            MenuRow::Remote(RemoteRow::Project {
+                id: id.into(),
+                name: "api".into(),
+                path: path.into(),
+                offline: false,
+            })
+        };
+        let heading = || {
+            MenuRow::Remote(RemoteRow::Computer {
+                server: "b".into(),
+                name: "B".into(),
+                connecting: false,
+            })
+        };
+        // Drawn: No project, a local one, B's api, Close.
+        let drawn = vec![
+            MenuRow::Project(None, "No project".into(), None, None),
+            MenuRow::Project(Some("/w/site".into()), "site".into(), None, None),
+            heading(),
+            remote("remote:b:/srv/api", "/srv/api"),
+            MenuRow::Close,
+        ];
+        // The click carries the qualified id (a path with colons in it
+        // too), not a row number.
+        let api = MenuChoice::Project(Some("remote:b:/srv/api".into()));
+        let action = api.action(7);
+        assert_eq!(action, "ws-pick:7:project:remote:b:/srv/api");
+        let arg = action.strip_prefix("ws-pick:").unwrap();
+        assert_eq!(arg.split_once(':').and_then(|(_, c)| MenuChoice::parse(c)), Some(api.clone()));
+        assert_eq!(MenuChoice::parse("none"), Some(MenuChoice::Project(None)));
+        assert_eq!(MenuChoice::parse("close"), Some(MenuChoice::Close));
+        assert_eq!(MenuChoice::parse("3"), None);
+        assert_eq!(MenuChoice::parse("project:"), None);
+        assert!(api.offered(&drawn));
+        // Before the click lands, the local project goes and B's api moves
+        // to another folder: by row number the click would now be Close
+        // or B's other project. By choice, nothing is picked.
+        let now = vec![
+            MenuRow::Project(None, "No project".into(), None, None),
+            heading(),
+            remote("remote:b:/srv/api2", "/srv/api2"),
+            MenuRow::Close,
+        ];
+        assert!(!api.offered(&now));
+        assert!(!MenuChoice::Project(Some("/w/site".into())).offered(&now));
+        assert!(MenuChoice::Close.offered(&now));
+        // The arrow keys hold a choice too: a stale one starts again from
+        // the top, never resolving to its row's new occupant.
+        assert_eq!(super::step_choice(&now, Some(&api), true), Some(MenuChoice::Project(None)));
+        assert_eq!(
+            super::step_choice(&drawn, Some(&MenuChoice::Project(Some("/w/site".into()))), true),
+            Some(api.clone())
+        );
+        assert_eq!(
+            super::step_choice(&drawn, Some(&api), false),
+            Some(MenuChoice::Project(Some("/w/site".into())))
+        );
+        // The list's children: each row, the heading included, and a
+        // separator before Close.
+        assert_eq!(super::menu_child(&drawn, &api), Some(3));
+        assert_eq!(super::menu_child(&drawn, &MenuChoice::Close), Some(5));
+        assert_eq!(super::menu_child(&now, &api), None);
     }
 
     #[test]
@@ -1527,22 +1899,35 @@ mod tests {
         let before = (focus(&w, 0), focus(&w, 1));
         let here = panes_of(&w, 0);
         // Thread c is in workspace 2: the file goes beside it, not here.
-        let landed = w.open_near("file:/x", How::Auto, "thread:c", false, &[]).unwrap();
+        let landed = w
+            .open_near("file:/x", How::Auto, "thread:c", false, &Places::with(Vec::new()))
+            .unwrap();
         assert!(landed.starts_with("workspace 2,"), "{landed}");
         assert_eq!(w.active, 0);
         assert_eq!(panes_of(&w, 1), ["thread:c", "file:/x"]);
         assert_eq!(panes_of(&w, 0), here);
         // Shown already: no second pane.
-        assert!(w.open_near("file:/x", How::Auto, "thread:c", false, &[]).is_ok());
+        assert!(
+            w.open_near("file:/x", How::Auto, "thread:c", false, &Places::with(Vec::new())).is_ok()
+        );
         assert_eq!(panes_of(&w, 1), ["thread:c", "file:/x"]);
         // A page goes where a page is.
-        assert!(w.open_near("https://a.test/", How::Auto, "thread:c", false, &[]).is_ok());
-        assert!(w.open_near("https://b.test/", How::Auto, "thread:c", false, &[]).is_ok());
+        assert!(
+            w.open_near("https://a.test/", How::Auto, "thread:c", false, &Places::with(Vec::new()))
+                .is_ok()
+        );
+        assert!(
+            w.open_near("https://b.test/", How::Auto, "thread:c", false, &Places::with(Vec::new()))
+                .is_ok()
+        );
         assert_eq!(panes_of(&w, 1), ["thread:c", "https://b.test/", "file:/x"]);
         // Nobody's focus moved.
         assert_eq!((focus(&w, 0), focus(&w, 1)), before);
         // A thread no workspace shows: the one on screen, beside, replacing nothing.
-        assert!(w.open_near("file:/y", How::Auto, "thread:gone", false, &[]).is_ok());
+        assert!(
+            w.open_near("file:/y", How::Auto, "thread:gone", false, &Places::with(Vec::new()))
+                .is_ok()
+        );
         let mut now = panes_of(&w, 0);
         now.retain(|p| p != "file:/y");
         assert_eq!(now, here);
@@ -1555,7 +1940,9 @@ mod tests {
         w.list[0].tiling.put("file:/notes", How::Tab, Some(parent_pane)).unwrap();
         assert_ne!(w.list[0].tiling.open_target(), Some(parent_pane));
         w.go(1);
-        let landed = w.open_near("thread:child", How::Tab, "thread:b", false, &[]).unwrap();
+        let landed = w
+            .open_near("thread:child", How::Tab, "thread:b", false, &Places::with(Vec::new()))
+            .unwrap();
         assert!(landed.ends_with(&format!("pane-{parent_pane}")), "{landed}");
         assert_eq!(w.list[0].tiling.pane_of_tab("thread:b"), Some(parent_pane));
         assert_eq!(w.active, 1);
@@ -1656,7 +2043,7 @@ mod tests {
         }
         let tooltip = |ix: usize| {
             let click = action("ws-go", w.list[ix].id);
-            w.tab(ix, &[], &[], &[])
+            w.tab(ix, &[], &Places::with(Vec::new()), &[])
                 .into_nodes()
                 .into_iter()
                 .find(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == click))
@@ -1673,7 +2060,7 @@ mod tests {
     fn single_workspace_tab_omits_close_button_until_multiple_exist() {
         let has_close = |w: &Workspaces, ix: usize| {
             let close = action("ws-close", w.list[ix].id);
-            w.tab(ix, &[], &[], &[])
+            w.tab(ix, &[], &Places::with(Vec::new()), &[])
                 .into_nodes()
                 .into_iter()
                 .any(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == close))

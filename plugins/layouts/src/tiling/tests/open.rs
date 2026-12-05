@@ -708,3 +708,43 @@ fn remote_panel_titles_ignore_local_entries_even_when_the_remote_catalog_is_miss
     );
     assert_eq!(render::title_of_with_panel(&catalog, show, |_| None), "Remote pane");
 }
+
+/// A workspace about a paired computer's project never falls back to a
+/// local thread: a removed or forgotten thread there leaves the picker, even
+/// when a local thread is the only candidate.
+#[test]
+fn a_remote_tagged_workspace_repairs_to_an_empty_picker() {
+    use host::Existence as E;
+    const R: &str = "remote:0123456789abcdef:";
+    let presence = |id: &str| match id.strip_prefix(R) {
+        Some("removed") => E::Removed,
+        Some("present") => E::Present,
+        _ => E::Forgotten,
+    };
+    let mut t = Tiling { project: Some(format!("{R}/Users/me/app")), ..Tiling::default() };
+    let mut next = t.next_id;
+    t.root.insert(
+        3,
+        Pane::new(10, format!("thread:{R}removed")),
+        Axis::Horizontal,
+        false,
+        &mut next,
+    );
+    t.root.insert(
+        10,
+        Pane::new(11, "thread:remote:fedcba9876543210:gone"),
+        Axis::Horizontal,
+        false,
+        &mut next,
+    );
+    t.root.pane_mut(3).unwrap().show = format!("thread:{R}present");
+    assert!(t.repair_threads(vec![local("l1", 5)], Some("l1".into()), presence));
+    assert_eq!(t.root.pane(10).unwrap().show, "");
+    assert_eq!(t.root.pane(11).unwrap().show, "");
+    assert_eq!(t.root.pane(3).unwrap().show, format!("thread:{R}present"));
+    // A local tag (or none) keeps repairing with a local thread.
+    let mut local_tag = Tiling { project: Some("/Users/me/app".into()), ..Tiling::default() };
+    local_tag.root.pane_mut(3).unwrap().show = format!("thread:{R}removed");
+    assert!(local_tag.repair_threads(vec![local("l1", 5)], None, presence));
+    assert_eq!(local_tag.root.pane(3).unwrap().show, "thread:l1");
+}

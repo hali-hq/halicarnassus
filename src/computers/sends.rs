@@ -133,6 +133,17 @@ pub struct Send {
     /// computer, whatever the link said since (that comes back later, in a
     /// drain). A new op starts again unhanded.
     handed: bool,
+    /// Its op may have reached the computer on an attempt that went out
+    /// (the link said it was sent, or it ended unconfirmed): going again
+    /// with it, refused on the way, it stays unconfirmed rather than
+    /// failed, so a new first message can't start the thread twice. A new
+    /// op starts again unreached.
+    reached: bool,
+    /// When the attempt that first handed its op to a link was made (unix
+    /// ms). A possibly delivered op goes again only within [`HOLD_MS`] of
+    /// it, while the computer still remembers the op: a retry doesn't renew
+    /// that. A new op starts without.
+    first_ms: Option<u64>,
     /// Which pairing of its computer it belongs to ([`Sends::repaired`]).
     pairing: Pairing,
 }
@@ -156,6 +167,15 @@ impl Send {
     /// could run twice: refused.
     fn would_repeat_old_op(&self) -> bool {
         self.pairing != Pairing::Current && self.handed && !self.spent
+    }
+
+    /// Its op may have run, and the computer may have forgotten it by
+    /// `now_ms` ([`HOLD_MS`] from its first send): going again could run
+    /// it twice.
+    fn too_late(&self, now_ms: u64) -> bool {
+        self.reached
+            && !self.spent
+            && now_ms.saturating_sub(self.first_ms.unwrap_or(self.made_ms)) >= HOLD_MS
     }
 }
 
@@ -193,11 +213,35 @@ pub struct Draft {
     made: u64,
 }
 
+/// Whether a new thread's first message may go to its computer now: the
+/// app's side of the gate the link keeps too
+/// ([`hal_remote_client::Session::offers_project`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Offer {
+    /// Connected, and the computer's list on this connection has the
+    /// draft's project, exactly.
+    Listed,
+    /// Offline, or its list hasn't come on this connection yet: it waits.
+    Wait,
+    /// Its list on this connection hasn't the project: where it isn't, to
+    /// show ("app isn't on Ada's MacBook Pro any more").
+    Gone(String),
+}
+
 /// What [`Sends`] asks to be done on a link.
 #[derive(Debug)]
 pub enum Do {
-    /// Upload image `index` of op `op`.
-    Upload { server: String, op: String, attempt: u64, index: usize, image: Image },
+    /// Upload image `index` of op `op`. `project`: for a new thread's first
+    /// message, its draft's project (its path there), which the link checks
+    /// against its project list right before the image goes; never sent.
+    Upload {
+        server: String,
+        op: String,
+        attempt: u64,
+        index: usize,
+        image: Image,
+        project: Option<String>,
+    },
     /// Send the op's request (held by the client while offline).
     Call { server: String, op: String, attempt: u64, request: Request, made_ms: u64 },
     /// Take back an op the client holds, if it hasn't gone out.
@@ -398,6 +442,8 @@ impl Sends {
             parked: false,
             attempt: 0,
             handed: false,
+            reached: false,
+            first_ms: None,
             pairing: Pairing::Current,
         });
         Ok(op)
@@ -426,14 +472,22 @@ impl Sends {
                 send.image_count = u32::try_from(images.len()).unwrap_or(u32::MAX);
                 send.images = images;
             }
-            Err(error) => fail(send, State::Failed, error),
+            Err(error) => stop(send, error),
         }
     }
 
     /// Hand out what can go now: per server in order, stopping at one that
     /// can't go yet (its images being read, or waiting for the connection
-    /// to upload). `connected`: whether a server is connected now.
-    pub fn pump(&mut self, connected: impl Fn(&str) -> bool) -> Vec<Do> {
+    /// to upload). `connected`: whether a server is connected now. `offer`:
+    /// whether a new thread may start in a server's project now: until its
+    /// list on this connection has it, a new thread's first message (and
+    /// its images) waits; if that list hasn't it, it stops, never sent, its
+    /// draft as it was.
+    pub fn pump(
+        &mut self,
+        connected: impl Fn(&str) -> bool,
+        offer: impl Fn(&str, &str) -> Offer,
+    ) -> Vec<Do> {
         let mut out = Vec::new();
         let mut blocked: Vec<String> = Vec::new();
         for i in 0..self.sends.len() {
@@ -441,6 +495,23 @@ impl Sends {
             if blocked.contains(&send.server) {
                 continue;
             }
+            if send.state == State::Waiting
+                && !send.reading
+                && let Some(project) = self.new_thread_project(send)
+            {
+                match offer(&send.server, project) {
+                    Offer::Listed => {}
+                    Offer::Wait => {
+                        blocked.push(send.server.clone());
+                        continue;
+                    }
+                    Offer::Gone(why) => {
+                        stop_gone(&mut self.sends[i], &why);
+                        continue;
+                    }
+                }
+            }
+            let send = &self.sends[i];
             match send.state {
                 State::Uploading => blocked.push(send.server.clone()),
                 State::Waiting if send.reading => blocked.push(send.server.clone()),
@@ -459,6 +530,8 @@ impl Sends {
                     send.state = State::Uploading;
                     send.attempt += 1;
                     send.uploads = vec![None; send.images.len()];
+                    let send = &self.sends[i];
+                    let project = self.new_thread_project(send).map(str::to_owned);
                     for (index, image) in send.images.iter().enumerate() {
                         out.push(Do::Upload {
                             server: send.server.clone(),
@@ -466,6 +539,7 @@ impl Sends {
                             attempt: send.attempt,
                             index,
                             image: image.clone(),
+                            project: project.clone(),
                         });
                     }
                     blocked.push(send.server.clone());
@@ -486,6 +560,15 @@ impl Sends {
             }
         }
         out
+    }
+
+    /// The project (its path there) a new thread's first message starts in,
+    /// if `send` is one and its draft is there.
+    fn new_thread_project(&self, send: &Send) -> Option<&str> {
+        match &send.what {
+            What::NewThread { draft } => self.drafts.get(draft).map(|d| d.project.as_str()),
+            What::Message { .. } => None,
+        }
     }
 
     /// Hand op `i` to its link with `uploads`.
@@ -517,6 +600,7 @@ impl Sends {
         send.state = State::Held;
         send.attempt += 1;
         send.handed = true;
+        send.first_ms.get_or_insert(send.made_ms);
         Some(Do::Call {
             server: send.server.clone(),
             op: send.op.clone(),
@@ -558,11 +642,29 @@ impl Sends {
                 send.attempt += 1;
                 send.uploads.clear();
             }
+            Err(Error::ProjectGone) => stop_gone(send, PROJECT_GONE),
             // The server turned the image down, or answered something else:
-            // nothing was sent.
-            Err(error) => fail(send, State::Failed, error.to_string()),
+            // this message wasn't sent (an earlier one with its op may have
+            // been).
+            Err(error) => stop(send, error.to_string()),
         }
         Vec::new()
+    }
+
+    /// Op `op` (its `attempt`) was refused by its link, unsent, because its
+    /// computer's list on this connection hasn't its project
+    /// ([`Error::ProjectGone`]): `why` says where it isn't. A refusal on
+    /// this side, not the computer's answer, so its op isn't spent; one
+    /// that may have reached the computer before stays unconfirmed.
+    /// Whether it was this attempt's.
+    pub fn gone(&mut self, op: &str, attempt: u64, why: &str) -> bool {
+        let Some(send) = self.sends.iter_mut().find(|s| s.op == op) else { return false };
+        if send.attempt != attempt || !send.state.active() {
+            return false;
+        }
+        stop_gone(send, why);
+        self.trim();
+        true
     }
 
     /// Server `server` is connected (again): uploads that failed with the
@@ -582,6 +684,7 @@ impl Sends {
                 && matches!(send.state, State::Held | State::Sent)
             {
                 let next = if h.sent { State::Sent } else { State::Held };
+                send.reached |= h.sent;
                 if send.state != next {
                     send.state = next;
                     let target = send.target();
@@ -624,6 +727,10 @@ impl Sends {
             Err(error) => error,
         };
         match error {
+            // Taken back before it went; one sent before stays unconfirmed.
+            Error::Cancelled if send.reached => {
+                fail(send, State::Unconfirmed, Error::Unconfirmed.to_string());
+            }
             Error::Cancelled => {
                 self.sends.remove(i);
             }
@@ -637,20 +744,28 @@ impl Sends {
                 // this answer for the op): up again, with a new op.
                 send.op = new_op();
                 send.handed = false;
+                send.reached = false;
+                send.first_ms = None;
                 send.state = State::Waiting;
                 send.rounds += 1;
                 send.attempt += 1;
             }
+            // The computer's own answer to the op: it didn't run, so it's
+            // settled, and going again takes a new op.
             Error::Host { reason } => {
                 send.spent = true;
+                send.reached = false;
                 fail(send, State::Failed, reason);
             }
+            // Refused on this side, not answered: the op isn't spent.
+            Error::ProjectGone => stop_gone(send, PROJECT_GONE),
             // The link gave up on it (the computer refused this device, or
             // was forgotten): if it went out, it may have run.
             Error::Disconnected if send.state == State::Sent => {
                 fail(send, State::Unconfirmed, Error::Unconfirmed.to_string());
             }
-            other => fail(send, State::Failed, other.to_string()),
+            // Only this attempt failed: one sent before may still have run.
+            other => stop(send, other.to_string()),
         }
         self.trim();
         None
@@ -664,7 +779,7 @@ impl Sends {
             if matches!(send.state, State::Waiting | State::Uploading)
                 && now_ms.saturating_sub(send.made_ms) >= HOLD_MS
             {
-                fail(send, State::Failed, Error::Expired.to_string());
+                stop(send, Error::Expired.to_string());
                 changed = true;
             }
         }
@@ -684,7 +799,7 @@ impl Sends {
     /// Whether `action` can be done to op `op` now, as [`Sends::cancel`],
     /// [`Sends::retry`] and [`Sends::dismiss`] would say: for a host call
     /// to answer before it's done.
-    pub fn check(&self, op: &str, action: Action) -> Result<(), String> {
+    pub fn check(&self, op: &str, action: Action, now_ms: u64) -> Result<(), String> {
         let send = self.get(op).ok_or(GONE)?;
         match (action, send.state) {
             (Action::Cancel, State::Sent) => Err(Error::AlreadySent.to_string()),
@@ -692,6 +807,7 @@ impl Sends {
                 Err("It's still on its way.".into())
             }
             (Action::Retry, _) if send.would_repeat_old_op() => Err(REPAIRED_UNCONFIRMED.into()),
+            (Action::Retry, _) if send.too_late(now_ms) => Err(TOO_LATE.into()),
             (Action::Cancel | Action::Retry | Action::Dismiss, _) => Ok(()),
         }
     }
@@ -702,6 +818,14 @@ impl Sends {
         let i = self.sends.iter().position(|s| s.op == op).ok_or(GONE)?;
         let send = &self.sends[i];
         match send.state {
+            // A retry of an op that may have run, not gone again yet: back
+            // to unconfirmed, so its draft can't start a second thread.
+            State::Waiting | State::Uploading if send.reached => {
+                let send = &mut self.sends[i];
+                send.attempt += 1;
+                fail(send, State::Unconfirmed, Error::Unconfirmed.to_string());
+                Ok(None)
+            }
             State::Waiting | State::Uploading | State::Failed | State::Unconfirmed => {
                 self.sends.remove(i);
                 Ok(None)
@@ -724,6 +848,9 @@ impl Sends {
         if send.would_repeat_old_op() {
             return Err(REPAIRED_UNCONFIRMED.into());
         }
+        if send.too_late(now_ms) {
+            return Err(TOO_LATE.into());
+        }
         if send.reading
             || send.images.len() < usize::try_from(send.image_count).unwrap_or(usize::MAX)
         {
@@ -733,10 +860,17 @@ impl Sends {
             send.op = new_op();
             send.spent = false;
             send.handed = false;
+            send.reached = false;
+            send.first_ms = None;
         }
         send.state = State::Waiting;
         send.error = None;
-        send.made_ms = now_ms;
+        // One that may have run keeps its first send's deadline: the
+        // computer forgets the op after that.
+        send.made_ms = match send.first_ms {
+            Some(first) if send.reached => first,
+            _ => now_ms,
+        };
         send.rounds = 0;
         send.parked = false;
         // Going on the pairing there is now, with an op it never had.
@@ -849,13 +983,44 @@ impl Sends {
 }
 
 const GONE: &str = "That send is gone.";
+
+/// Why one that may have run isn't sent again once its computer may have
+/// forgotten it.
+const TOO_LATE: &str = "It may already have run there, and it's too late to send it again \
+                        safely: check that computer's threads, then dismiss it.";
 /// Why a send whose op may have reached its computer under an earlier
 /// pairing isn't sent again ([`Send::would_repeat_old_op`]).
 const REPAIRED_UNCONFIRMED: &str = "It may have reached the computer before it was paired again, \
                                     so it isn't sent again: dismiss it, and send it anew if it \
                                     didn't run.";
 
+/// Where a new thread's project isn't, when its computer's name isn't to
+/// hand ([`Sends::gone`] gets it by name).
+const PROJECT_GONE: &str = "Its project isn't on that computer any more";
+
+/// Stop `send`, a new thread's first message whose project its computer
+/// doesn't list (`why`: where it isn't). Never sent, it fails, its op kept
+/// for a retry once the project is back; one whose op may have reached the
+/// computer before stays unconfirmed, so it isn't taken for unsent.
+fn stop_gone(send: &mut Send, why: &str) {
+    if send.reached {
+        let error = format!("{why}: it may have reached it before, so it isn't sent again.");
+        fail(send, State::Unconfirmed, error);
+    } else {
+        fail(send, State::Failed, format!("{why}: it wasn't sent."));
+    }
+}
+
+/// Stop `send` for a failure on this side, or of this attempt only: one
+/// whose op may have reached the computer before stays unconfirmed (only
+/// an answer to that op settles it), else it fails.
+fn stop(send: &mut Send, error: String) {
+    let state = if send.reached { State::Unconfirmed } else { State::Failed };
+    fail(send, state, error);
+}
+
 fn fail(send: &mut Send, state: State, error: String) {
+    send.reached |= state == State::Unconfirmed;
     send.state = state;
     send.error = Some(error);
     send.uploads.clear();

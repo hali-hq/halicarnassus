@@ -105,14 +105,20 @@ impl SentImageCache {
     }
 }
 
-/// Display name of `thread`'s server, or a neutral fallback.
+/// Display name of `thread`'s server (told apart from a look-alike by the
+/// end of its id), or a neutral fallback.
 pub(crate) fn server_name(thread: &str) -> String {
-    hal_sdk::remote::server_of(thread).map_or_else(|| "another computer".to_owned(), |s| s.name)
+    (hal_sdk::remote::server_id(thread).and_then(hal_sdk::remote::display_name))
+        .unwrap_or_else(|| "another computer".to_owned())
 }
 
-/// Whether `thread`'s server is currently connected.
+/// Whether `thread`'s server is connected; for a new thread's draft, also
+/// synced on this connection, since its first message waits for the
+/// computer's project list.
 pub(crate) fn server_connected(thread: &str) -> bool {
-    hal_sdk::remote::server_of(thread).is_some_and(|s| s.state == RemoteServerState::Connected)
+    hal_sdk::remote::server_of(thread).is_some_and(|s| {
+        s.state == RemoteServerState::Connected && (s.synced || !hal_sdk::remote::is_draft(thread))
+    })
 }
 
 /// Placeholder text for the composer input.
@@ -123,8 +129,18 @@ pub(crate) fn placeholder(thread: &str, supports_files: bool, supports_commands:
     if hal_sdk::remote::is_draft(thread)
         && let Some(draft) = host::remote_draft(thread)
     {
-        let project = hal_sdk::remote::project_name(&draft.path);
-        let server = server_name(thread);
+        // B's name for it, with its path when another of B's reads the same.
+        let projects = (hal_sdk::remote::server_id(thread).and_then(host::remote_threads))
+            .map(|s| s.projects)
+            .unwrap_or_default();
+        let project = hal_sdk::remote::project_label(&projects, &draft.path);
+        let mut server = server_name(thread);
+        // Its first message waits until the computer is back.
+        if hal_sdk::remote::server_of(thread)
+            .is_some_and(|s| s.state != RemoteServerState::Connected)
+        {
+            server.push_str(" (offline)");
+        }
         if !project.is_empty() {
             return format!("Message {project} on {server}…");
         }
@@ -165,7 +181,10 @@ pub(crate) fn send_status_text(
 ) -> (String, Option<String>) {
     match send.state {
         RemoteSendState::Waiting => {
-            let label = if !connected {
+            let label = if !connected && send.new_thread {
+                // Offline, or not synced yet on this connection.
+                format!("Waiting for {server_name}…")
+            } else if !connected {
                 format!("Waiting for {server_name} to reconnect")
             } else if send.new_thread {
                 format!("Waiting to start thread on {server_name}")
@@ -487,6 +506,12 @@ mod tests {
         );
         s.queue = true;
         assert_eq!(send_preview(&s), "Queued · Build it  (+2 images)");
+        s.new_thread = true;
+        assert_eq!(
+            send_status_text(&s, "Linux Build Box", false).0,
+            "Waiting for Linux Build Box…"
+        );
+        s.new_thread = false;
 
         s.state = RemoteSendState::Uploading;
         assert_eq!(send_status_text(&s, "Linux Build Box", true).0, "Uploading 2 images…");

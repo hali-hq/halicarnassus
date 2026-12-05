@@ -179,6 +179,15 @@ directly (`sends.rs:508`). So the gate sits at every place a `NewThread` can rea
   intact. Uploads for existing threads aren't changed. `sends.rs` keeps its own check before it
   queues uploads, so a project that's clearly gone doesn't queue anything.
 
+**Where the guarantee sits: admission to the link, not the wire.** The check runs when each
+request or upload is admitted to the link, that is, when the session hands it to its sealed
+outbox. Frames already admitted, queued behind the write window, aren't recalled if a removal
+is processed after them. They may still go out. The outbox carries no project metadata, and
+that's accepted: the window is a few frames on one connection, and B's own check (#421) is the
+backstop. A held request also never goes after the hold's limit (nine minutes from when it
+was made), whatever the list says, because B forgets ops after ten. While connected and waiting
+for the list, a hold check runs, and admission checks the age again.
+
 What the user sees:
 
 - Until then the send stays held: "Waiting for Ada's MacBook Pro…" while offline or not yet
@@ -592,9 +601,10 @@ Files row, and the two gaps tracked separately.
 
 - **Must, M2, draft uploads on the link thread:** a draft's upload carries its expected project
   into the link closure as local metadata. The session checks it against the current
-  connection's list right before each `Upload` is sent, so a `Projects` update between the app
-  thread's release and the link sends no bytes. Uploads for existing threads aren't changed
-  (section 3, with a test in stage 1).
+  connection's list when each `Upload` is admitted to the link, so a `Projects` update between
+  the app thread's release and the link admits no bytes. Frames already admitted to the sealed
+  outbox, behind the write window, aren't recalled (section 3). Uploads for existing threads
+  aren't changed (section 3, with a test in stage 1).
 - **Should, untagged creates:** `terminal-created` places the terminal under today's slot and
   create-id checks in every workspace. The tag checks apply only to recording the shell, which
   also requires the reply to parse as `terminal:<id>` with a non-empty id other than `new`

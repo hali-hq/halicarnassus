@@ -333,6 +333,11 @@ pub struct Changes {
     pub connection: Option<Connection>,
     /// Every project, when any changed.
     pub projects: Option<Vec<proto::Project>>,
+    /// Whether the project list is this connection's: connected, and it
+    /// came since the Welcome ([`Session::offers_project`]). Always said by
+    /// [`Session::take_changes`], so a drop and a reconnect taken together
+    /// can't pass the last connection's list off as this one's.
+    pub synced: Option<bool>,
     /// Threads added or changed.
     pub threads: Vec<proto::ThreadSummary>,
     /// Threads gone (deleted, archived, or the client unpaired).
@@ -573,6 +578,12 @@ pub struct Session<E = ()> {
     next_id: u64,
     pending: HashMap<u64, Pending>,
     projects: Vec<proto::Project>,
+    /// This connection's project list has come (since its Welcome): until
+    /// it does, a new thread doesn't go ([`Session::offers_project`]).
+    projects_fresh: bool,
+    /// New threads go only into a project this connection's list has,
+    /// exactly ([`Session::exact_new_threads`]).
+    exact_new_threads: bool,
     threads: HashMap<String, proto::ThreadSummary>,
     /// What `threads` holds, by [`limits::summary_bytes`].
     thread_bytes: usize,
@@ -645,6 +656,8 @@ impl<E: Extension> Session<E> {
             next_id: 0,
             pending: HashMap::new(),
             projects: Vec::new(),
+            projects_fresh: false,
+            exact_new_threads: false,
             threads: HashMap::new(),
             thread_bytes: 0,
             open: HashMap::new(),
@@ -892,8 +905,9 @@ impl<E: Extension> Session<E> {
     }
 
     pub fn on_timer(&mut self, timer: u64) {
-        // While anything is held there's no connection, so a reconnect timer
-        // is running (every 30 s at most): it checks the hold's limit too.
+        // Anything held is waiting for a connection (a reconnect timer runs,
+        // every 30 s at most) or, connected, for this connection's project
+        // list (a hold check runs): either checks the hold's limit too.
         self.expire_held();
         if timer != self.timer {
             return;
@@ -905,9 +919,10 @@ impl<E: Extension> Session<E> {
                 self.close_socket();
                 self.attempt_failed("The Mac didn't answer".to_owned(), false);
             }
-            // No reconnect timer runs here: keep checking the hold's limit.
-            Phase::Unreachable(_) => self.arm_hold_check(),
-            Phase::Unpaired | Phase::Paused | Phase::Refused(_) | Phase::Ready { .. } => {}
+            // No reconnect timer runs here: keep checking the hold's limit,
+            // as long as anything is held.
+            Phase::Unreachable(_) | Phase::Ready { .. } => self.arm_hold_check(),
+            Phase::Unpaired | Phase::Paused | Phase::Refused(_) => {}
         }
     }
 
@@ -1064,8 +1079,9 @@ impl<E: Extension> Session<E> {
         self.set_phase(phase);
     }
 
-    /// While unreachable, a timer only to fail held requests past their limit
-    /// (no reconnect timer is running to do it), as long as any are held.
+    /// While unreachable, or connected with new threads waiting for the
+    /// project list, a timer only to fail held requests past their limit (no
+    /// reconnect timer is running to do it), as long as any are held.
     fn arm_hold_check(&mut self) {
         if self.resend.is_empty() {
             self.timer += 1;
@@ -1274,7 +1290,8 @@ impl<E: Extension> Session<E> {
         let since_ms = made_ms.unwrap_or_else(|| self.clock.now());
         let held = Held { op, request, responder, since_ms, sent: false };
         if self.ready() {
-            self.send(held.request.clone(), Pending::Retry(Box::new(held)));
+            self.admit(held);
+            self.arm_hold_check();
         } else {
             self.resend.push(held);
             if matches!(self.phase, Phase::Unreachable(_)) {
@@ -1284,6 +1301,70 @@ impl<E: Extension> Session<E> {
         // Whoever shows held ops hears of this one ([`Changes::held`]).
         self.wake();
         Ok(())
+    }
+
+    /// From now on a new thread (`NewThread`, first sent or sent again) goes
+    /// only once this connection's project list has come and lists its
+    /// `cwd` exactly ([`Session::admit`]): a computer's promise to its user
+    /// that a workspace's thread starts in the project it's about, not in a
+    /// folder the host stopped offering. A phone, which may start one in a
+    /// folder inside a project, doesn't ask for it.
+    pub fn exact_new_threads(&mut self) {
+        self.exact_new_threads = true;
+    }
+
+    /// Whether a new thread may start in project `cwd` (its path on the
+    /// host) now: `Some(true)` once this connection's project list has come
+    /// and lists it exactly, `Some(false)` when it came without it, `None`
+    /// until it comes (not connected, or just welcomed). Only this
+    /// connection's list counts: it starts over with every Welcome.
+    pub fn offers_project(&self, cwd: &str) -> Option<bool> {
+        (self.ready() && self.projects_fresh).then(|| self.projects.iter().any(|p| p.path == cwd))
+    }
+
+    /// Send `held` now, connected, if it may go: a new thread only once this
+    /// connection's project list has its project ([`Session::offers_project`]),
+    /// else it waits in `resend` for the list. If the list hasn't it, it
+    /// stops: one that never went out is refused ([`Error::ProjectGone`]);
+    /// one that went on an earlier connection may have run, so it's
+    /// unconfirmed and keeps its op, never sent again. One past
+    /// [`HOLD_MS`] never goes, whatever the list says: the host's memory of
+    /// its op may be gone by now, so sending it again could run it twice.
+    fn admit(&mut self, held: Held) {
+        if self.clock.now().saturating_sub(held.since_ms) >= HOLD_MS {
+            let error = if held.sent { Error::Unconfirmed } else { Error::Expired };
+            let _ = held.responder.send(Err(error));
+            self.wake();
+            return;
+        }
+        let offered = match &held.request {
+            Request::NewThread(new) if self.exact_new_threads => self.offers_project(&new.cwd),
+            _ => Some(true),
+        };
+        match offered {
+            Some(true) => self.send(held.request.clone(), Pending::Retry(Box::new(held))),
+            None => self.resend.push(held),
+            Some(false) => {
+                let error = if held.sent { Error::Unconfirmed } else { Error::ProjectGone };
+                let _ = held.responder.send(Err(error));
+                self.wake();
+            }
+        }
+    }
+
+    /// [`Session::request`] for an image a new thread's first message takes,
+    /// that thread being in `project` (its path on the host; local metadata
+    /// that never goes on the wire). It's checked against this connection's
+    /// project list right before the `Upload` goes out: without that
+    /// project, nothing is sent ([`Error::ProjectGone`]); before the list
+    /// comes, it isn't either ([`Error::NotConnected`]: it goes again once
+    /// connected). An existing thread's images go by [`Session::request`].
+    pub fn upload_for_new_thread(&mut self, request: Request, responder: Responder, project: &str) {
+        match self.offers_project(project) {
+            Some(true) => self.request(request, responder, None),
+            Some(false) => drop(responder.send(Err(Error::ProjectGone))),
+            None => drop(responder.send(Err(Error::NotConnected))),
+        }
     }
 
     /// A connection is coming that requests may wait for: as a paired
@@ -1731,11 +1812,15 @@ impl<E: Extension> Session<E> {
         // And what the extension sends again (the plugin views it shows).
         self.ext_done(out);
         // Requests the last connection lost, with their ops: the Mac does
-        // each at most once.
+        // each at most once. New threads wait for this connection's project
+        // list ([`Session::admit`]).
         self.expire_held();
+        self.projects_fresh = false;
         for held in std::mem::take(&mut self.resend) {
-            self.send(held.request.clone(), Pending::Retry(Box::new(held)));
+            self.admit(held);
         }
+        // Those waiting for the list still have a limit, list or not.
+        self.arm_hold_check();
     }
 
     /// Keep a thread's summary, within [`limits`]: one past them is dropped
@@ -1764,6 +1849,14 @@ impl<E: Extension> Session<E> {
             Event::Projects { projects } => {
                 self.projects = limits::projects_kept(projects);
                 self.dirty.projects = true;
+                if self.ready() {
+                    // New threads waiting for it go, or stop, now.
+                    self.projects_fresh = true;
+                    for held in std::mem::take(&mut self.resend) {
+                        self.admit(held);
+                    }
+                    self.arm_hold_check();
+                }
             }
             Event::Thread(summary) => self.keep_thread(summary),
             Event::ThreadRemoved { thread } => {
@@ -1873,6 +1966,7 @@ impl<E: Extension> Session<E> {
         Changes {
             connection: dirty.connection.then(|| self.connection()),
             projects: dirty.projects.then(|| self.projects.clone()),
+            synced: Some(self.ready() && self.projects_fresh),
             threads: dirty.threads.iter().filter_map(|id| self.threads.get(id).cloned()).collect(),
             removed_threads: dirty.removed.into_iter().collect(),
             transcripts,

@@ -22,6 +22,10 @@ pub(super) struct Ctx {
     /// (`hal_sdk::remote::Computers`), not once per chip.
     pub(super) computers: OnceCell<hal_sdk::remote::Computers>,
     pub(super) computer_titles: OnceCell<ComputerTitles>,
+    /// The paired computer this workspace is tagged with (its server's id),
+    /// as the tag says: whether it's still paired is checked when a mark is
+    /// drawn ([`Ctx::own_computer`]).
+    pub(super) own: Option<String>,
     /// The reference previewed by a drag, which may not be open yet.
     pub(super) incoming_reference: Option<String>,
     /// What the panes show, in every workspace (see
@@ -107,14 +111,22 @@ impl Ctx {
 }
 
 /// Room (px) to reserve for the mounted conversation header beside the pane's
-/// title. For remote threads this includes the computer badge so the title
-/// truncates instead of pushing the drawer icon off the right edge.
-fn header_controls_min_w(thread: &str, pane_w: Option<f32>, cramped: bool, finished: bool) -> f32 {
-    if !hal_sdk::is_remote(thread) {
-        return CONVERSATION_CONTROLS_MIN_W;
-    }
-    let paired = hal_sdk::remote::server_of(thread).is_some();
-    remote_header_min_w(paired, pane_w, cramped, finished)
+/// title. When the header draws a mark (`mark`: a paired computer's, or this
+/// device's in a workspace about another computer) this includes it, so the
+/// title truncates instead of pushing the drawer icon off the right edge.
+fn header_controls_min_w(
+    mark: Mark<'_>,
+    cx: &Ctx,
+    pane_w: Option<f32>,
+    cramped: bool,
+    finished: bool,
+) -> f32 {
+    let marked = match mark {
+        Mark::None => false,
+        Mark::ThisDevice => true,
+        Mark::Computer(server) => cx.computers().server(server).is_some(),
+    };
+    remote_header_min_w(marked, pane_w, cramped, finished)
 }
 
 fn remote_header_min_w(paired: bool, pane_w: Option<f32>, cramped: bool, finished: bool) -> f32 {
@@ -206,13 +218,60 @@ pub(super) fn title_of_with(
     }
 }
 
+/// Which mark a pane, tab or picker row showing `reference` gets in a
+/// workspace whose own computer is `own` (the paired computer it's tagged
+/// with, if any: [`hal_sdk::remote::tagged_server`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mark<'a> {
+    None,
+    /// On this device, in a workspace about another computer.
+    ThisDevice,
+    /// On paired computer `server` (its id), not the workspace's own.
+    Computer(&'a str),
+}
+
+/// [`Mark`] for `reference`: none on the workspace's own computer; this
+/// device's on what's local there (but the sidebar, which is part of the
+/// window, and an empty pane); any other computer's its own.
+pub(super) fn mark_of<'a>(reference: &'a str, own: Option<&str>) -> Mark<'a> {
+    match hal_sdk::remote::pane_server(reference) {
+        Some(server) if Some(server) == own => Mark::None,
+        Some(server) => Mark::Computer(server),
+        None if own.is_some() && !reference.is_empty() && reference != SIDEBAR => Mark::ThisDevice,
+        None => Mark::None,
+    }
+}
+
 impl Ctx {
-    /// The mark of the computer `reference` belongs to, if it's paired.
+    fn computers(&self) -> &hal_sdk::remote::Computers {
+        self.computers.get_or_init(hal_sdk::remote::Computers::read)
+    }
+
+    /// The workspace's own computer, while it's paired: a forgotten
+    /// computer's tag puts every mark back.
+    pub(super) fn own_computer(&self) -> Option<&str> {
+        let own = self.own.as_deref()?;
+        self.computers().is_paired(own).then_some(own)
+    }
+
+    /// [`mark_of`] `reference` here.
+    pub(super) fn mark<'a>(&self, reference: &'a str) -> Mark<'a> {
+        // Untagged and local: nothing to read.
+        if self.own.is_none() && hal_sdk::remote::pane_server(reference).is_none() {
+            return Mark::None;
+        }
+        mark_of(reference, self.own_computer())
+    }
+
+    /// The mark `reference` gets here ([`mark_of`]): its computer's if it's
+    /// another paired one's, this device's if it's local in a workspace about
+    /// another computer, else none.
     pub(super) fn computer_mark(&self, reference: &str) -> Option<El> {
-        hal_sdk::remote::pane_server(reference)?;
-        let (server, unknown) =
-            self.computers.get_or_init(hal_sdk::remote::Computers::read).of(reference)?;
-        Some(hal_sdk::remote::computer_mark(server, unknown))
+        match self.mark(reference) {
+            Mark::None => None,
+            Mark::ThisDevice => Some(hal_sdk::remote::this_device_mark()),
+            Mark::Computer(server) => self.computers().mark(server),
+        }
     }
 
     /// A reference dragged in from elsewhere is showing where it would go:
@@ -245,6 +304,7 @@ impl Tiling {
             now: OnceCell::new(),
             computers: OnceCell::new(),
             computer_titles: OnceCell::new(),
+            own: self.tagged_server(),
             incoming_reference: self.ref_hover.as_ref().map(|drag| drag.reference.clone()),
             open: self.open_references(),
             panes: self.pane_count(),
@@ -487,10 +547,10 @@ impl Tiling {
         // and the tabs keep their room for their titles.
         let shows = pane.tab_shows();
         let tab_count = shows.len();
-        let one_computer =
-            shows.first().and_then(|s| hal_sdk::remote::pane_server(s)).is_some_and(|first| {
-                shows.iter().all(|s| hal_sdk::remote::pane_server(s) == Some(first))
-            });
+        let one_computer = shows
+            .first()
+            .map(|s| cx.mark(s))
+            .is_some_and(|first| first != Mark::None && shows.iter().all(|s| cx.mark(s) == first));
         // Floor width estimate for overflow detection: errs toward showing the
         // overflow button (status marks reserve +16 px) rather than hiding it
         // when tabs clip.
@@ -684,6 +744,7 @@ impl Tiling {
             now: OnceCell::new(),
             computers: OnceCell::new(),
             computer_titles: OnceCell::new(),
+            own: self.tagged_server(),
             incoming_reference: None,
             open: self.open_references(),
             panes: 0,
@@ -820,7 +881,8 @@ impl Tiling {
                         .min_w(if cx.sliver(id) {
                             0.
                         } else {
-                            header_controls_min_w(thread, cx.width(id), cx.cramped(id), finished)
+                            let mark = cx.mark(&pane.show);
+                            header_controls_min_w(mark, cx, cx.width(id), cx.cramped(id), finished)
                         })
                         .min_h(height)
                         .flex_row()
@@ -1142,13 +1204,10 @@ impl Tiling {
             pane,
             query,
             |show| cx.title(show),
-            |show| {
-                hal_sdk::remote::pane_server(show).and_then(|_| {
-                    cx.computers
-                        .get_or_init(hal_sdk::remote::Computers::read)
-                        .of(show)
-                        .map(|(s, _)| s.name.clone())
-                })
+            |show| match cx.mark(show) {
+                Mark::Computer(server) => cx.computers().name(server).map(str::to_owned),
+                Mark::ThisDevice => Some(hal_sdk::remote::THIS_DEVICE.to_owned()),
+                Mark::None => None,
             },
         )
         .into_iter()

@@ -1693,18 +1693,20 @@ pub fn usable(server: &str, cx: &App) -> bool {
 pub fn unavailable_state(server: &str, cx: &App) -> Option<(String, String)> {
     let state = super::mirror(cx).and_then(|m| m.server(server)).map(|s| s.info.state);
     let name = super::actions::server_name(server, cx);
+    // Starting a sentence: "Another computer isn't paired…".
+    let lead = sentence_start(&name);
     let access = cx.try_global::<Panels>().and_then(|p| p.access.get(server).copied());
     Some(match state {
         None | Some(ServerState::Unpaired) => (
-            format!("{name} isn't paired with this Mac"),
+            format!("{lead} isn't paired with this device"),
             "Pair it again in Settings → Remote to see its panels.".to_owned(),
         ),
         Some(ServerState::Offline) if unrecognised(server, cx) => (
-            format!("{name} doesn't recognise this Mac"),
+            format!("{lead} doesn't recognise this device"),
             "It was unpaired there: pair it again in Settings → Remote.".to_owned(),
         ),
         Some(ServerState::Offline) => {
-            (format!("{name} is offline"), "Its panels show here again once it's back.".to_owned())
+            (format!("{lead} is offline"), "Its panels show here again once it's back.".to_owned())
         }
         Some(ServerState::Connecting) => {
             (format!("Connecting to {name}…"), "Its panels show here once it's connected.".into())
@@ -1712,7 +1714,7 @@ pub fn unavailable_state(server: &str, cx: &App) -> Option<(String, String)> {
         Some(ServerState::Connected) => match access.unwrap_or_default() {
             Access::Granted => return None,
             Access::Older => (
-                format!("{name} can't share its panels"),
+                format!("{lead} can't share its panels"),
                 "It runs an older Halicarnassus: update it to see its panels here.".to_owned(),
             ),
         },
@@ -1727,7 +1729,18 @@ fn unrecognised(server: &str, cx: &App) -> bool {
         .any(|c| c.id == server && matches!(c.state, super::State::Offline { unknown: true, .. }))
 }
 
-/// The name of computer `server`, as this Mac calls it.
+/// Computer `name` ([`server_name`]) at the start of a sentence: the
+/// fallback for one not known, "another computer", capitalised. A computer's
+/// own name stays as its user wrote it.
+fn sentence_start(name: &str) -> String {
+    if name == super::actions::UNKNOWN_COMPUTER {
+        "Another computer".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// The name of computer `server`, as this device calls it.
 pub fn server_name(server: &str, cx: &App) -> String {
     super::actions::server_name(server, cx)
 }
@@ -1737,12 +1750,16 @@ pub fn server_name(server: &str, cx: &App) -> String {
 pub fn unavailable(server: &str, cx: &App) -> Option<String> {
     let state = super::mirror(cx).and_then(|m| m.server(server)).map(|s| s.info.state);
     let name = super::actions::server_name(server, cx);
+    // Starting a sentence: "Another computer isn't paired…".
+    let lead = sentence_start(&name);
     match state {
-        None | Some(ServerState::Unpaired) => Some(format!("{name} isn't paired with this Mac.")),
-        Some(ServerState::Offline) if unrecognised(server, cx) => {
-            Some(format!("{name} doesn't recognise this Mac: pair it again."))
+        None | Some(ServerState::Unpaired) => {
+            Some(format!("{lead} isn't paired with this device."))
         }
-        Some(ServerState::Offline) => Some(format!("{name} is offline.")),
+        Some(ServerState::Offline) if unrecognised(server, cx) => {
+            Some(format!("{lead} doesn't recognise this device: pair it again."))
+        }
+        Some(ServerState::Offline) => Some(format!("{lead} is offline.")),
         Some(ServerState::Connecting) => Some(format!("Connecting to {name}…")),
         Some(ServerState::Connected) => {
             let access = cx.try_global::<Panels>().and_then(|p| p.access.get(server).copied());
@@ -1950,7 +1967,7 @@ fn place_catalog<'a>(place: &'a str, cx: &App) -> Result<Place<'a>, String> {
     let remote = bare.is_none().then(|| ids::remote(place)).flatten();
     let server = bare
         .or_else(|| remote.map(|r| r.server))
-        .ok_or("That's on this Mac: it has no other computer's panels.")?;
+        .ok_or("That's on this device: it has no other computer's panels.")?;
     if let Some(why) = refused(server, cx) {
         return Err(why);
     }

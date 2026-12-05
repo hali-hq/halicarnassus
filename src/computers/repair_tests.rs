@@ -25,6 +25,17 @@ fn app(paired_again: bool) -> (gpui::TestAppContext, String) {
             state: ServerState::Connected,
             device_id: None,
         }]);
+        // Its project list came on this connection: a new thread may go.
+        let project = hal_remote_proto::Project {
+            path: "/p".into(),
+            name: "p".into(),
+            icon: None,
+            threads: Vec::new(),
+            git: None,
+        };
+        let changes =
+            hal_remote_client::Changes { projects: Some(vec![project]), ..Default::default() };
+        mirror.apply(S, changes);
         let mut remotes = Remotes { mirror, ..Remotes::default() };
         let sends = &mut remotes.acting.sends;
         let draft = sends.new_draft(S, "/p");
@@ -76,4 +87,62 @@ fn without_a_new_pairing_it_goes() {
     let (app, op) = app(false);
     app.update(actions::pump);
     assert_eq!(state(&app, &op), State::Uploading);
+}
+
+/// A drop and a reconnect taken in one batch: the mirror's list is the last
+/// connection's, so a new thread's image doesn't go up on it, and the
+/// upload that failed with the drop goes again once this connection's list
+/// comes, with no other reconnect to wake it.
+#[test]
+fn a_reconnect_in_one_batch_waits_for_its_own_list_then_uploads() {
+    let (app, op) = app(false);
+    app.update(actions::pump);
+    assert_eq!(state(&app, &op), State::Uploading);
+    let extra = |connected| actions::Extra {
+        held: None,
+        notifications: Vec::new(),
+        withdrawn: Vec::new(),
+        details: Vec::new(),
+        connected,
+    };
+    app.update(|cx| {
+        // The upload fails with the connection; it parks.
+        let acting = &mut cx.global_mut::<Remotes>().acting;
+        assert!(
+            acting
+                .sends
+                .uploaded(&op, 1, 0, Err(hal_remote_client::Error::Disconnected))
+                .is_empty()
+        );
+        // Dropped and welcomed again before the app took any of it: the
+        // link says its list isn't this connection's yet.
+        let changes = hal_remote_client::Changes {
+            connection: Some(hal_remote_client::Connection::Connected {
+                host_name: "B".into(),
+                host_version: "1".into(),
+            }),
+            synced: Some(false),
+            ..Default::default()
+        };
+        let applied = cx.global_mut::<Remotes>().mirror.apply(S, changes);
+        actions::drained(S, extra(true), &applied, cx);
+    });
+    assert_eq!(state(&app, &op), State::Waiting, "not on the last connection's list");
+    app.update(|cx| {
+        let project = hal_remote_proto::Project {
+            path: "/p".into(),
+            name: "p".into(),
+            icon: None,
+            threads: Vec::new(),
+            git: None,
+        };
+        let changes = hal_remote_client::Changes {
+            projects: Some(vec![project]),
+            synced: Some(true),
+            ..Default::default()
+        };
+        let applied = cx.global_mut::<Remotes>().mirror.apply(S, changes);
+        actions::drained(S, extra(false), &applied, cx);
+    });
+    assert_eq!(state(&app, &op), State::Uploading, "this connection's list wakes it");
 }

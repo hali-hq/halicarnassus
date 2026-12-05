@@ -10,9 +10,11 @@ use hal_sdk::*;
 
 use crate::groups::Row;
 
-/// Display name of `thread`'s server, or a neutral fallback.
+/// Display name of `thread`'s server, told apart from a look-alike
+/// ([`hal_sdk::remote::display_name`]), or a neutral fallback.
 pub fn server_name(thread: &str) -> String {
-    hal_sdk::remote::server_of(thread).map_or_else(|| "another computer".to_owned(), |s| s.name)
+    (hal_sdk::remote::server_id(thread).and_then(hal_sdk::remote::display_name))
+        .unwrap_or_else(|| "another computer".to_owned())
 }
 
 /// Banner to display above a remote transcript when it is offline, not
@@ -286,7 +288,8 @@ pub fn draft_greeting(
     unknown: bool,
     project_name: &str,
 ) -> El {
-    let srv_name = server.map_or_else(|| "another computer".to_owned(), |s| s.name.clone());
+    let srv_name = (server.and_then(|s| hal_sdk::remote::display_name(&s.id)))
+        .unwrap_or_else(|| "another computer".to_owned());
     let dot = server.map_or("text-faint", |s| hal_sdk::remote::state_dot(s, unknown));
     let state_tip = server.map_or("Offline", |s| hal_sdk::remote::state_label(s, unknown));
     let notice = draft_notice(&srv_name, server, unknown);

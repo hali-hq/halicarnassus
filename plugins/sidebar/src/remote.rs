@@ -379,14 +379,15 @@ pub(crate) fn project_menu(project_id: &str) -> El {
 pub(crate) fn server_header(
     node_id: String,
     server: &RemoteServer,
+    name: &str,
     status: &ServerStatus,
     collapsed: bool,
     cursor: bool,
     has_divider: bool,
 ) -> El {
     let tip = match status.settings_note {
-        Some(note) => format!("{} — {note}", server.name),
-        None => format!("{} · {}", server.name, status.label),
+        Some(note) => format!("{name} — {note}"),
+        None => format!("{name} · {}", status.label),
     };
     let label_color = if status.needs_settings { status.dot } else { "text-faint" };
     let click = if status.needs_settings {
@@ -419,7 +420,7 @@ pub(crate) fn server_header(
                         .text_color("text-faint"),
                 )
                 .child(icon("cpu").size(12.).flex_none().text_color("text-faint"))
-                .child(div().flex_1().min_w_0().truncate().child(server.name.clone()))
+                .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
                 .child(
                     div()
                         .flex_none()

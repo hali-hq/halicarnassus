@@ -544,7 +544,13 @@ impl Preview {
         let computer = if remote {
             let computers = hal_sdk::remote::Computers::read();
             computers.of(path).map(|(server, unknown)| {
-                hal_sdk::remote::computer_mark_on(server, unknown, rgba(PREVIEW_BACKDROP))
+                let name = computers.name(&server.id).unwrap_or(&server.name);
+                hal_sdk::remote::computer_mark_on_named(
+                    server,
+                    unknown,
+                    rgba(PREVIEW_BACKDROP),
+                    name,
+                )
             })
         } else {
             None

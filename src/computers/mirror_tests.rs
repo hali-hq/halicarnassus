@@ -376,3 +376,52 @@ fn details_belong_to_the_item_as_it_was_asked_for() {
     };
     assert_eq!(m.detail(A, stray), None);
 }
+
+/// Look-alike computers are named apart, like the plugin SDK's
+/// `remote::disambiguated`: four digits, more when those collide too.
+#[test]
+fn look_alike_computers_get_growing_id_suffixes() {
+    let servers = [
+        ("0123456789ab3f9a", "Ada's MacBook Pro"),
+        ("fedcba98765b3f9a", "ada's macbook pro "),
+        ("1111", "Studio"),
+    ];
+    let name = |id| super::display_name(servers, id);
+    assert_eq!(name("0123456789ab3f9a").as_deref(), Some("Ada's MacBook Pro (…ab3f9a)"));
+    assert_eq!(name("fedcba98765b3f9a").as_deref(), Some("ada's macbook pro (…5b3f9a)"));
+    assert_eq!(name("1111").as_deref(), Some("Studio"));
+    assert_eq!(name("2222"), None);
+}
+
+/// The same table as the plugin SDK's `remote::disambiguated` test: the
+/// host's copy must name computers as plugins do.
+#[test]
+fn display_names_match_the_sdks_table() {
+    // Each row: the paired computers (id, name), then their names.
+    type Row<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
+    let table: [Row<'_>; 3] = [
+        (
+            &[("0123456789a13f9a", "Box"), ("fedcba9876523f9a", "Box")],
+            &["Box (…13f9a)", "Box (…23f9a)"],
+        ),
+        (
+            &[("0000000000013f9a", "Box"), ("0000000000023f9a", "Box")],
+            &["Box (…13f9a)", "Box (…23f9a)"],
+        ),
+        (
+            &[
+                ("0123456789ab3f9a", "Box"),
+                ("fedcba9876543f9b", "Box"),
+                ("1111111111111111", "Box (…3f9a)"),
+            ],
+            &["Box (…b3f9a)", "Box (…43f9b)", "Box (…3f9a)"],
+        ),
+    ];
+    for (servers, names) in table {
+        let got: Vec<String> = servers
+            .iter()
+            .map(|(id, _)| super::display_name(servers.iter().copied(), id).unwrap())
+            .collect();
+        assert_eq!(got, names, "{servers:?}");
+    }
+}

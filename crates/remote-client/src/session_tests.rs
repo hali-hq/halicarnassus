@@ -1635,3 +1635,239 @@ fn a_request_answers_its_failure_through_the_responder() {
     assert_eq!(old.try_recv().unwrap(), Some(Err(Error::Expired)));
     assert_eq!(new.try_recv().unwrap(), None);
 }
+
+// ---- The new-thread gate (`exact_new_threads`) ---------------------------------
+
+fn gated() -> Session {
+    let mut s = session();
+    s.exact_new_threads();
+    s
+}
+
+fn listing(paths: &[&str]) -> Event {
+    Event::Projects {
+        projects: paths
+            .iter()
+            .map(|path| Project {
+                path: (*path).into(),
+                name: "app".into(),
+                icon: None,
+                threads: Vec::new(),
+                git: None,
+            })
+            .collect(),
+    }
+}
+
+fn new_thread(cwd: &str, op: &str) -> Request {
+    Request::NewThread(proto::NewThread {
+        cwd: cwd.into(),
+        prompt: "hi".into(),
+        op: Some(op.into()),
+        ..proto::NewThread::default()
+    })
+}
+
+fn upload() -> Request {
+    Request::Upload {
+        name: "a.png".into(),
+        media_type: "image/png".into(),
+        data_base64: "AA==".into(),
+    }
+}
+
+/// Offline, and through the replay at the next Welcome, a new thread waits
+/// for that connection's project list; it goes once the list has its
+/// project, exactly.
+#[test]
+fn a_new_thread_waits_for_this_connections_project_list() {
+    let mut s = gated();
+    let mac = connected(&mut s);
+    let conn = reconnect(&mut s, mac.conn);
+    let (tx, mut done) = futures_channel::oneshot::channel();
+    s.call(new_thread("/Users/me/app", "op-1"), Some(tx)).unwrap();
+    // Welcomed: the replay holds it until the list comes.
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    assert!(mac.read(&effects).is_empty(), "nothing before the project list");
+    assert_eq!(s.offers_project("/Users/me/app"), None);
+    // A list with only its parent folder isn't enough...
+    mac.event(&mut s, listing(&["/Users/me"]));
+    assert_eq!(done.try_recv().unwrap(), Some(Err(Error::ProjectGone)));
+    // ...and one made now, with the right list, goes at once.
+    mac.event(&mut s, listing(&["/Users/me/app"]));
+    s.take_effects();
+    let (tx, mut done) = futures_channel::oneshot::channel();
+    s.call(new_thread("/Users/me/app", "op-2"), Some(tx)).unwrap();
+    let sent = mac.read(&s.take_effects());
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].1["op"], "op-2");
+    mac.reply(&mut s, sent[0].0, Response::ThreadStarted { thread: "t1".into() });
+    assert!(matches!(done.try_recv().unwrap(), Some(Ok(Response::ThreadStarted { .. }))));
+}
+
+/// Made while connected but before this connection's list came: held, then
+/// sent when the list has it. Other requests aren't held back.
+#[test]
+fn a_new_thread_made_before_the_list_goes_when_it_comes() {
+    let mut s = gated();
+    let mut mac = connected(&mut s);
+    let (tx, mut done) = futures_channel::oneshot::channel();
+    s.call(new_thread("/Users/me/app", "op-1"), Some(tx)).unwrap();
+    let (tx, _m) = futures_channel::oneshot::channel();
+    s.call(op_send("m"), Some(tx)).unwrap();
+    let sent = mac.read(&s.take_effects());
+    assert_eq!(sent.iter().map(|(_, r)| r["op"].clone()).collect::<Vec<_>>(), ["m"]);
+    mac.event(&mut s, listing(&["/Users/me/app"]));
+    let sent = mac.read(&s.take_effects());
+    assert_eq!(sent.iter().map(|(_, r)| r["op"].clone()).collect::<Vec<_>>(), ["op-1"]);
+    assert_eq!(done.try_recv().unwrap(), None);
+}
+
+/// One that went out on an earlier connection, then finds the project gone
+/// from the next one's list, may have run: it stays unconfirmed with its op
+/// and isn't sent again.
+#[test]
+fn a_new_thread_that_went_out_before_becomes_unconfirmed_not_resent() {
+    let mut s = gated();
+    let mut mac = connected(&mut s);
+    mac.event(&mut s, listing(&["/Users/me/app"]));
+    s.take_effects();
+    let (tx, mut done) = futures_channel::oneshot::channel();
+    s.call(new_thread("/Users/me/app", "op-1"), Some(tx)).unwrap();
+    assert_eq!(mac.read(&s.take_effects()).len(), 1);
+    // The connection drops after the hand-off, before an answer.
+    let conn = reconnect(&mut s, mac.conn);
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    assert!(mac.read(&effects).is_empty(), "not replayed before the list");
+    mac.event(&mut s, listing(&["/Users/me/other"]));
+    assert!(mac.read(&s.take_effects()).is_empty());
+    assert_eq!(done.try_recv().unwrap(), Some(Err(Error::Unconfirmed)));
+    // And had the project still been there, it would go again with its op.
+    let mut s = gated();
+    let mut mac = connected(&mut s);
+    mac.event(&mut s, listing(&["/Users/me/app"]));
+    s.take_effects();
+    let (tx, _done) = futures_channel::oneshot::channel();
+    s.call(new_thread("/Users/me/app", "op-1"), Some(tx)).unwrap();
+    s.take_effects();
+    let conn = reconnect(&mut s, mac.conn);
+    let (mut mac, _) = handshake(&mut s, conn, TOKEN, welcome(None));
+    mac.event(&mut s, listing(&["/Users/me/app"]));
+    let again = mac.read(&s.take_effects());
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].1["op"], "op-1");
+}
+
+/// A draft's image is checked against this connection's list right before
+/// its `Upload` goes: a list that dropped the project in between sends no
+/// bytes. An existing thread's uploads aren't checked; a phone's session
+/// (without `exact_new_threads`) sends new threads as before.
+#[test]
+fn a_draft_upload_goes_only_while_the_list_has_its_project() {
+    let mut s = gated();
+    let mut mac = connected(&mut s);
+    // Before the list: not sent, goes again once connected.
+    let (tx, mut early) = futures_channel::oneshot::channel();
+    s.upload_for_new_thread(upload(), tx, "/Users/me/app");
+    assert_eq!(early.try_recv().unwrap(), Some(Err(Error::NotConnected)));
+    mac.event(&mut s, listing(&["/Users/me/app"]));
+    s.take_effects();
+    let (tx, _ok) = futures_channel::oneshot::channel();
+    s.upload_for_new_thread(upload(), tx, "/Users/me/app");
+    assert_eq!(mac.read(&s.take_effects()).len(), 1);
+    // The app thread released the next image; the list changes first.
+    mac.event(&mut s, listing(&["/Users/me/other"]));
+    s.take_effects();
+    let (tx, mut gone) = futures_channel::oneshot::channel();
+    s.upload_for_new_thread(upload(), tx, "/Users/me/app");
+    assert!(frames(&s.take_effects()).is_empty(), "zero Upload frames");
+    assert_eq!(gone.try_recv().unwrap(), Some(Err(Error::ProjectGone)));
+    // An existing thread's upload goes as ever.
+    let (tx, _existing) = futures_channel::oneshot::channel();
+    s.request(upload(), tx, None);
+    assert_eq!(mac.read(&s.take_effects()).len(), 1);
+
+    let mut phone = session();
+    let mut mac = connected(&mut phone);
+    let (tx, _done) = futures_channel::oneshot::channel();
+    phone.call(new_thread("/Users/me/app/sub", "op-p"), Some(tx)).unwrap();
+    assert_eq!(mac.read(&phone.take_effects()).len(), 1, "a phone isn't gated");
+}
+
+/// Connected, a project list that's slow to come doesn't stretch the hold:
+/// a hold check runs while new threads wait for it, and one past
+/// [`HOLD_MS`] never goes, even when the list arrives with its project
+/// (the host may have forgotten its op by then, and would run it again).
+#[test]
+fn a_delayed_project_list_doesnt_outlast_the_hold() {
+    let now = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
+    let mut s = session_at(&now);
+    s.exact_new_threads();
+    let mut mac = connected(&mut s);
+    mac.event(&mut s, listing(&["/Users/me/app"]));
+    s.take_effects();
+    // One goes out, and the connection drops before its answer.
+    let (tx, mut sent) = futures_channel::oneshot::channel();
+    s.call(new_thread("/Users/me/app", "op-sent"), Some(tx)).unwrap();
+    assert_eq!(mac.read(&s.take_effects()).len(), 1);
+    let conn = reconnect(&mut s, mac.conn);
+    // One made offline never went.
+    let (tx, mut unsent) = futures_channel::oneshot::channel();
+    s.call(new_thread("/Users/me/app", "op-unsent"), Some(tx)).unwrap();
+    // Welcomed, but the list is slow: both wait, and a hold check runs.
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    assert!(mac.read(&effects).is_empty());
+    let (t, delay) = timer(&effects);
+    assert!(delay <= 30_000, "checked while connected: {delay} ms");
+    now.fetch_add(HOLD_MS, std::sync::atomic::Ordering::Relaxed);
+    s.on_timer(t);
+    assert_eq!(sent.try_recv().unwrap(), Some(Err(Error::Unconfirmed)));
+    assert_eq!(unsent.try_recv().unwrap(), Some(Err(Error::Expired)));
+    // The list comes at last: nothing is replayed.
+    mac.event(&mut s, listing(&["/Users/me/app"]));
+    assert!(mac.read(&s.take_effects()).is_empty(), "nothing goes past the hold");
+}
+
+/// Expired at admission too: if the hold check hasn't fired yet when the
+/// list comes, the age is checked before anything goes.
+#[test]
+fn a_held_new_thread_past_the_hold_isnt_admitted_when_the_list_comes() {
+    let now = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_000_000));
+    let mut s = session_at(&now);
+    s.exact_new_threads();
+    let mut mac = connected(&mut s);
+    mac.event(&mut s, listing(&["/Users/me/app"]));
+    s.take_effects();
+    let (tx, mut sent) = futures_channel::oneshot::channel();
+    s.call(new_thread("/Users/me/app", "op-sent"), Some(tx)).unwrap();
+    s.take_effects();
+    let conn = reconnect(&mut s, mac.conn);
+    let (tx, mut unsent) = futures_channel::oneshot::channel();
+    s.call(new_thread("/Users/me/app", "op-unsent"), Some(tx)).unwrap();
+    let (mut mac, effects) = handshake(&mut s, conn, TOKEN, welcome(None));
+    assert!(mac.read(&effects).is_empty());
+    // No timer fires; the list comes past the limit.
+    now.fetch_add(HOLD_MS, std::sync::atomic::Ordering::Relaxed);
+    mac.event(&mut s, listing(&["/Users/me/app"]));
+    assert!(mac.read(&s.take_effects()).is_empty());
+    assert_eq!(sent.try_recv().unwrap(), Some(Err(Error::Unconfirmed)));
+    assert_eq!(unsent.try_recv().unwrap(), Some(Err(Error::Expired)));
+}
+
+/// Changes say whether the project list is this connection's, so a drop
+/// and a reconnect taken together don't pass the last one's off as new.
+#[test]
+fn changes_say_whether_the_list_is_this_connections() {
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    mac.event(&mut s, listing(&["/Users/me/app"]));
+    assert_eq!(s.take_changes().synced, Some(true));
+    // Dropped and welcomed again before anyone took the changes.
+    let conn = reconnect(&mut s, mac.conn);
+    let (mut mac, _) = handshake(&mut s, conn, TOKEN, welcome(None));
+    let changes = s.take_changes();
+    assert!(matches!(changes.connection, Some(Connection::Connected { .. })));
+    assert_eq!(changes.synced, Some(false), "the old list isn't this connection's");
+    mac.event(&mut s, listing(&["/Users/me/app"]));
+    assert_eq!(s.take_changes().synced, Some(true));
+}

@@ -10,8 +10,10 @@ fn image(len: usize) -> Image {
     Image { name: "a.png".into(), media_type: "image/png".into(), bytes: vec![7; len].into() }
 }
 
+/// Hand out what can go, every new thread's project listed (the gate has
+/// its own tests).
 fn pump(sends: &mut Sends, connected: bool) -> Vec<Do> {
-    sends.pump(|_| connected)
+    sends.pump(|_| connected, |_, _| Offer::Listed)
 }
 
 /// The op and attempt of the one call in `done`, and its request.
@@ -81,8 +83,10 @@ fn an_expired_one_failed_and_an_unconfirmed_one_may_have_run() {
     sends.answered(&b, attempts[1], Err(Error::Unconfirmed));
     assert_eq!(sends.get(&a).unwrap().state, State::Failed);
     assert_eq!(sends.get(&b).unwrap().state, State::Unconfirmed);
-    // Recovery reuses the op: the server answers a repeat with its first reply.
-    sends.retry(&b, NOW + HOLD_MS).unwrap();
+    // Recovery reuses the op (the server answers a repeat with its first
+    // reply) while the server still remembers it, never after.
+    assert!(sends.retry(&b, NOW + HOLD_MS).is_err());
+    sends.retry(&b, NOW + 60_000).unwrap();
     let (op, _, _) = call(&pump(&mut sends, true));
     assert_eq!(op, b);
     sends.dismiss(&a).unwrap();
@@ -287,12 +291,12 @@ fn what_can_be_done_to_a_send_is_checked_first() {
     let mut sends = Sends::default();
     let op = sends.add(S, "t1", "hi".into(), 0, false, NOW).unwrap();
     call(&pump(&mut sends, false));
-    assert!(sends.check(&op, Action::Cancel).is_ok());
-    assert!(sends.check(&op, Action::Retry).is_err());
-    assert!(sends.check(&op, Action::Dismiss).is_err());
+    assert!(sends.check(&op, Action::Cancel, NOW).is_ok());
+    assert!(sends.check(&op, Action::Retry, NOW).is_err());
+    assert!(sends.check(&op, Action::Dismiss, NOW).is_err());
     sends.held(S, &[HeldOp { op: op.clone(), sent: true }]);
-    assert_eq!(sends.check(&op, Action::Cancel), Err(Error::AlreadySent.to_string()));
-    assert!(sends.check("gone", Action::Cancel).is_err());
+    assert_eq!(sends.check(&op, Action::Cancel, NOW), Err(Error::AlreadySent.to_string()));
+    assert!(sends.check("gone", Action::Cancel, NOW).is_err());
 }
 
 #[test]
@@ -383,7 +387,7 @@ fn in_flight(sends: &mut Sends) -> InFlight {
     // steps, since here the held one's order would keep it waiting.
     let uploading = sends.add(OTHER, "t2", "pic".into(), 1, false, NOW).unwrap();
     sends.read(&uploading, Ok(vec![image(10)]));
-    let up = uploads(&sends.pump(|s| s == OTHER));
+    let up = uploads(&sends.pump(|s| s == OTHER, |_, _| Offer::Listed));
     // A new thread with an image, offline: waits to upload.
     let draft = sends.new_draft(S, "/p");
     let draft_id = draft.strip_prefix(&qualify(S, "")).unwrap().to_owned();
@@ -438,13 +442,13 @@ fn pairing_again_stops_what_was_on_its_way() {
     // What may have reached the old computer is never repeated on the new
     // pairing...
     for op in [&f.held.0, &f.sent.0] {
-        assert!(sends.check(op, Action::Retry).is_err());
+        assert!(sends.check(op, Action::Retry, NOW).is_err());
         assert!(sends.retry(op, NOW).is_err());
     }
     assert!(pump(&mut sends, true).is_empty());
     sends.dismiss(&f.sent.0).unwrap();
     // ...while one that never went is the user's to send again.
-    sends.check(&f.new_thread, Action::Retry).unwrap();
+    sends.check(&f.new_thread, Action::Retry, NOW).unwrap();
     sends.retry(&f.new_thread, NOW).unwrap();
     let up = uploads(&pump(&mut sends, true));
     assert_eq!(up[0].0, f.new_thread);
@@ -468,7 +472,7 @@ fn a_send_handed_to_the_old_link_counts_as_possibly_sent() {
     assert_eq!(sends.answered(&op, attempt, Err(Error::Disconnected)), None);
     sends.connected(S);
     assert!(pump(&mut sends, true).is_empty());
-    assert!(sends.check(&op, Action::Retry).is_err());
+    assert!(sends.check(&op, Action::Retry, NOW).is_err());
     assert!(sends.retry(&op, NOW).is_err());
     assert!(pump(&mut sends, true).is_empty());
 }
@@ -508,7 +512,7 @@ fn sends_stopped_by_pairing_again_are_never_trimmed() {
     // Other finished ones come and trim.
     for i in 0..MAX_FINISHED + 5 {
         let op = sends.add(OTHER, "t2", format!("o{i}"), 0, false, NOW).unwrap();
-        let (_, attempt, _) = call(&sends.pump(|s| s == OTHER));
+        let (_, attempt, _) = call(&sends.pump(|s| s == OTHER, |_, _| Offer::Listed));
         sends.answered(&op, attempt, Err(Error::Host { reason: "no".into() }));
     }
     for op in &ops {
@@ -525,7 +529,7 @@ fn an_unconfirmed_send_from_before_isnt_repeated_after_pairing_again() {
     let (_, attempt, _) = call(&pump(&mut sends, false));
     sends.answered(&op, attempt, Err(Error::Unconfirmed));
     // Before: a retry repeats its op.
-    sends.check(&op, Action::Retry).unwrap();
+    sends.check(&op, Action::Retry, NOW).unwrap();
     assert_eq!(sends.repaired(S, "Build box"), vec![qualify(S, "t1")]);
     let send = sends.get(&op).unwrap();
     assert_eq!(send.state, State::Unconfirmed);
@@ -564,4 +568,268 @@ fn a_reconnect_on_the_same_pairing_still_sends_what_waited() {
     assert!(ops.contains(&f.new_thread.as_str()), "{ops:?}");
     assert_eq!(sends.get(&f.held.0).unwrap().state, State::Held);
     assert_eq!(sends.get(&f.sent.0).unwrap().state, State::Sent);
+}
+
+// ---- The new-thread gate --------------------------------------------------------
+
+const APP: &str = "/Users/me/app";
+
+fn gone(_: &str, _: &str) -> Offer {
+    Offer::Gone("app isn't on Ada's MacBook Pro any more".into())
+}
+
+/// A new thread's first message waits, offline or before its computer's list
+/// came on this connection, without going to the link; it goes once the
+/// list has the draft's project. Messages to existing threads aren't held.
+#[test]
+fn a_new_thread_waits_until_its_project_is_listed() {
+    let mut sends = Sends::default();
+    let draft = sends.new_draft(S, APP);
+    let id = draft.strip_prefix(&format!("remote:{S}:")).unwrap().to_owned();
+    let op = sends.add(S, &id, "start".into(), 0, false, NOW).unwrap();
+    let msg = sends.add(OTHER, "t1", "hi".into(), 0, false, NOW).unwrap();
+    let done = sends.pump(|_| false, |_, _| Offer::Wait);
+    // Only the message to an existing thread went to its link.
+    assert_eq!(call(&done).0, msg);
+    assert_eq!(sends.get(&op).unwrap().state, State::Waiting);
+    assert!(sends.pump(|_| true, |_, _| Offer::Wait).is_empty());
+    let asked = std::cell::RefCell::new(Vec::new());
+    let done = sends.pump(
+        |_| true,
+        |server, project| {
+            asked.borrow_mut().push((server.to_owned(), project.to_owned()));
+            Offer::Listed
+        },
+    );
+    let (called, _, request) = call(&done);
+    assert_eq!(called, op);
+    assert!(matches!(request, Request::NewThread(n) if n.cwd == APP));
+    assert_eq!(asked.into_inner(), [(S.to_owned(), APP.to_owned())]);
+}
+
+/// A list on this connection without the project stops it, never sent, its
+/// draft as it was; what comes after it isn't held back.
+#[test]
+fn a_new_thread_whose_project_is_gone_stops_unsent_with_its_draft() {
+    let mut sends = Sends::default();
+    let draft = sends.new_draft(S, APP);
+    let id = draft.strip_prefix(&format!("remote:{S}:")).unwrap().to_owned();
+    let op = sends.add(S, &id, "start".into(), 0, false, NOW).unwrap();
+    let after = sends.add(S, "t1", "hi".into(), 0, false, NOW).unwrap();
+    let done = sends.pump(|_| true, gone);
+    assert_eq!(call(&done).0, after);
+    let send = sends.get(&op).unwrap();
+    assert_eq!(send.state, State::Failed);
+    assert!(!send.handed);
+    assert!(send.error.as_deref().unwrap().contains("isn't on Ada's MacBook Pro any more"));
+    assert_eq!(sends.draft(&draft).unwrap().project, APP);
+    assert_eq!(sends.draft(&draft).unwrap().thread, None);
+    // Retried once it's back, it goes.
+    sends.retry(&op, NOW).unwrap();
+    assert_eq!(call(&pump(&mut sends, true)).0, op);
+}
+
+/// A new thread's images wait for the gate too, then each upload carries
+/// the draft's project for the link to check right before it goes; an
+/// existing thread's carry none. The link refusing one (the project gone
+/// during the upload) stops it, never sent, and nothing more goes up.
+#[test]
+fn a_new_threads_uploads_carry_its_project_and_stop_if_it_goes() {
+    let mut sends = Sends::default();
+    let draft = sends.new_draft(S, APP);
+    let id = draft.strip_prefix(&format!("remote:{S}:")).unwrap().to_owned();
+    let op = sends.add(S, &id, "look".into(), 2, false, NOW).unwrap();
+    sends.read(&op, Ok(vec![image(3), image(4)]));
+    assert!(sends.pump(|_| true, |_, _| Offer::Wait).is_empty());
+    let done = sends.pump(|_| true, |_, _| Offer::Listed);
+    let projects: Vec<Option<&str>> = done
+        .iter()
+        .map(|d| match d {
+            Do::Upload { project, .. } => project.as_deref(),
+            other => panic!("expected uploads, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(projects, [Some(APP), Some(APP)]);
+    let (_, attempt, _) = uploads(&done)[0].clone();
+    assert!(sends.gone(&op, attempt, "app isn't on Ada's MacBook Pro any more"));
+    let send = sends.get(&op).unwrap();
+    assert_eq!(send.state, State::Failed);
+    assert!(!send.handed);
+    // The other image's answer is stale now: no call goes.
+    let upload = proto::Upload("u2".into());
+    assert!(sends.uploaded(&op, attempt, 1, Ok(upload)).is_empty());
+    assert!(pump(&mut sends, true).is_empty());
+    assert_eq!(sends.draft(&draft).unwrap().thread, None);
+
+    // An existing thread's images carry no project.
+    let msg = sends.add(S, "t1", "hi".into(), 1, false, NOW).unwrap();
+    sends.read(&msg, Ok(vec![image(3)]));
+    let done = pump(&mut sends, true);
+    assert!(matches!(&done[..], [Do::Upload { project: None, .. }]));
+}
+
+/// A new thread whose op may have reached its computer (it went out, then
+/// ended unconfirmed) and is retried while the project is gone stays
+/// unconfirmed with its op: it may yet have run, so a fresh first message
+/// can't start the thread a second time. That holds whether this side's
+/// gate stops it or the link refuses it on its own list (a race), and the
+/// link's refusal never spends the op.
+#[test]
+fn a_possibly_sent_new_thread_stays_unconfirmed_when_its_project_goes() {
+    let mut sends = Sends::default();
+    let draft = sends.new_draft(S, APP);
+    let id = draft.strip_prefix(&format!("remote:{S}:")).unwrap().to_owned();
+    let op = sends.add(S, &id, "start".into(), 0, false, NOW).unwrap();
+    let (_, attempt, _) = call(&pump(&mut sends, true));
+    sends.held(S, &[HeldOp { op: op.clone(), sent: true }]);
+    assert!(sends.answered(&op, attempt, Err(Error::Unconfirmed)).is_none());
+    assert_eq!(sends.get(&op).unwrap().state, State::Unconfirmed);
+
+    // Retried, this side's gate finds the project gone.
+    sends.retry(&op, NOW).unwrap();
+    assert!(sends.pump(|_| true, gone).is_empty());
+    let send = sends.get(&op).unwrap();
+    assert_eq!(send.state, State::Unconfirmed);
+    assert!(send.error.as_deref().unwrap().contains("may have reached it"));
+    assert!(sends.add(S, &id, "again".into(), 0, false, NOW).is_err(), "no second start");
+
+    // Retried, this side lists it but the link's list doesn't: the link's
+    // refusal keeps it unconfirmed, and its op.
+    sends.retry(&op, NOW).unwrap();
+    let (called, attempt, _) = call(&pump(&mut sends, true));
+    assert_eq!(called, op);
+    assert!(sends.answered(&op, attempt, Err(Error::ProjectGone)).is_none());
+    assert_eq!(sends.get(&op).unwrap().state, State::Unconfirmed);
+    sends.retry(&op, NOW).unwrap();
+    let (called, attempt, _) = call(&pump(&mut sends, true));
+    assert_eq!(called, op, "the same op goes once it's back");
+    assert!(sends.gone(&op, attempt, "app isn't on Ada's MacBook Pro any more"));
+    assert_eq!(sends.get(&op).unwrap().state, State::Unconfirmed);
+    assert!(sends.add(S, &id, "again".into(), 0, false, NOW).is_err());
+}
+
+/// One that never went out, refused by the link because its list lacks the
+/// project, failed unsent: its op isn't spent, so a retry keeps it.
+#[test]
+fn a_link_refusal_for_a_gone_project_doesnt_spend_the_op() {
+    let mut sends = Sends::default();
+    let draft = sends.new_draft(S, APP);
+    let id = draft.strip_prefix(&format!("remote:{S}:")).unwrap().to_owned();
+    let op = sends.add(S, &id, "start".into(), 0, false, NOW).unwrap();
+    let (_, attempt, _) = call(&pump(&mut sends, true));
+    assert!(sends.gone(&op, attempt, "app isn't on Ada's MacBook Pro any more"));
+    let send = sends.get(&op).unwrap();
+    assert_eq!(send.state, State::Failed);
+    assert!(send.error.as_deref().unwrap().ends_with("it wasn't sent."));
+    sends.retry(&op, NOW).unwrap();
+    assert_eq!(call(&pump(&mut sends, true)).0, op);
+}
+
+// ---- Retrying one that may have run ---------------------------------------------
+
+/// A new thread that went out, lost its answer and ended unconfirmed.
+fn unconfirmed_new_thread(sends: &mut Sends, images: u32) -> (String, String) {
+    let draft = sends.new_draft(S, APP);
+    let id = draft.strip_prefix(&format!("remote:{S}:")).unwrap().to_owned();
+    let op = sends.add(S, &id, "start".into(), images, false, NOW).unwrap();
+    if images > 0 {
+        sends.read(&op, Ok((0..images).map(|_| image(3)).collect()));
+        let up = uploads(&pump(sends, true));
+        let mut last = Vec::new();
+        for (op, attempt, index) in up {
+            last = sends.uploaded(&op, attempt, index, Ok(proto::Upload(format!("u{index}"))));
+        }
+        assert!(matches!(&last[..], [Do::Call { .. }]));
+    } else {
+        call(&pump(sends, true));
+    }
+    let attempt = sends.get(&op).unwrap().attempt;
+    sends.held(S, &[HeldOp { op: op.clone(), sent: true }]);
+    assert!(sends.answered(&op, attempt, Err(Error::Unconfirmed)).is_none());
+    assert_eq!(sends.get(&op).unwrap().state, State::Unconfirmed);
+    (op, id)
+}
+
+/// Past its first send's deadline, one that may have run is never sent
+/// again, even with its project back: the computer may have forgotten the
+/// op. Before it, a retry keeps that deadline rather than renewing it.
+#[test]
+fn a_possibly_run_op_is_never_retried_after_its_first_deadline() {
+    let mut sends = Sends::default();
+    let (op, id) = unconfirmed_new_thread(&mut sends, 0);
+    // Retried within the window: it keeps its first send's deadline.
+    sends.retry(&op, NOW + 60_000).unwrap();
+    assert_eq!(sends.get(&op).unwrap().made_ms, NOW);
+    let (_, attempt, _) = call(&pump(&mut sends, true));
+    assert!(sends.gone(&op, attempt, "app isn't on Ada's MacBook Pro any more"));
+    assert_eq!(sends.get(&op).unwrap().state, State::Unconfirmed);
+    // The project comes back, much later: refused, and nothing goes.
+    let late = NOW + HOLD_MS;
+    assert!(sends.check(&op, Action::Retry, late).is_err());
+    assert!(sends.retry(&op, late).is_err());
+    assert!(pump(&mut sends, true).is_empty(), "no call reaches the link");
+    assert_eq!(sends.get(&op).unwrap().state, State::Unconfirmed);
+    assert!(sends.add(S, &id, "again".into(), 0, false, late).is_err());
+}
+
+/// A retry of one that may have run, stopped on this side (offline past its
+/// limit, a failed upload, or cancelled before it went), stays unconfirmed:
+/// its draft refuses a second first message.
+#[test]
+fn local_failures_of_a_retry_keep_it_unconfirmed() {
+    // Offline past the limit.
+    let mut sends = Sends::default();
+    let (op, id) = unconfirmed_new_thread(&mut sends, 0);
+    sends.retry(&op, NOW + 1_000).unwrap();
+    assert!(sends.pump(|_| false, |_, _| Offer::Wait).is_empty());
+    assert!(sends.expire(NOW + HOLD_MS));
+    assert_eq!(sends.get(&op).unwrap().state, State::Unconfirmed);
+    assert!(sends.add(S, &id, "again".into(), 0, false, NOW).is_err());
+
+    // Its images going up again fail.
+    let mut sends = Sends::default();
+    let (op, id) = unconfirmed_new_thread(&mut sends, 1);
+    sends.retry(&op, NOW + 1_000).unwrap();
+    let up = uploads(&pump(&mut sends, true));
+    let (_, attempt, _) = up[0];
+    let refused = Error::Host { reason: "too big".into() };
+    assert!(sends.uploaded(&op, attempt, 0, Err(refused)).is_empty());
+    assert_eq!(sends.get(&op).unwrap().state, State::Unconfirmed);
+    assert!(sends.add(S, &id, "again".into(), 0, false, NOW).is_err());
+
+    // Cancelled while waiting, and while held by the link.
+    let mut sends = Sends::default();
+    let (op, id) = unconfirmed_new_thread(&mut sends, 0);
+    sends.retry(&op, NOW + 1_000).unwrap();
+    assert!(matches!(sends.cancel(&op), Ok(None)));
+    assert_eq!(sends.get(&op).unwrap().state, State::Unconfirmed);
+    sends.retry(&op, NOW + 1_000).unwrap();
+    let (_, attempt, _) = call(&pump(&mut sends, true));
+    assert!(matches!(sends.cancel(&op), Ok(Some(Do::Cancel { .. }))));
+    assert!(sends.answered(&op, attempt, Err(Error::Cancelled)).is_none());
+    assert_eq!(sends.get(&op).unwrap().state, State::Unconfirmed);
+    assert!(sends.add(S, &id, "again".into(), 0, false, NOW).is_err());
+}
+
+/// The computer's own rejection settles an op the link said it sent: a
+/// retry, however late, goes with a fresh op. One left unconfirmed still
+/// refuses past its deadline.
+#[test]
+fn a_host_rejection_settles_a_sent_op_for_a_late_retry() {
+    let mut sends = Sends::default();
+    let op = sends.add(S, "t1", "hi".into(), 0, false, NOW).unwrap();
+    let (_, attempt, _) = call(&pump(&mut sends, true));
+    sends.held(S, &[HeldOp { op: op.clone(), sent: true }]);
+    let rejected = Error::Host { reason: "That thread is gone.".into() };
+    assert!(sends.answered(&op, attempt, Err(rejected)).is_none());
+    assert_eq!(sends.get(&op).unwrap().state, State::Failed);
+    let late = NOW + HOLD_MS + 1;
+    sends.check(&op, Action::Retry, late).unwrap();
+    sends.retry(&op, late).unwrap();
+    let (fresh, _, _) = call(&pump(&mut sends, true));
+    assert_ne!(fresh, op, "a fresh op");
+
+    let mut sends = Sends::default();
+    let (op, _) = unconfirmed_new_thread(&mut sends, 0);
+    assert!(sends.retry(&op, late).is_err());
 }

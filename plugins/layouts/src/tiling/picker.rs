@@ -967,9 +967,11 @@ pub(super) fn with_computer_panels(catalog: &mut Vec<CatalogItem>, panels: Vec<E
 }
 
 /// What another computer's plugins published for its pane picker
-/// (`entries`, references on it), in place of what this Mac's plugins
-/// published of the same kinds, which would open this Mac's for a
-/// workspace on that computer (a Changes launcher, a repository's history).
+/// (`entries`, references on it), beside this device's. This device's
+/// launchers of the same kinds go, since they'd open this device's for a
+/// workspace on that computer (a Changes launcher); what's open here (a
+/// local terminal, a local repository's history) stays, with this device's
+/// mark.
 pub(super) fn with_computer_entries(catalog: &mut Vec<CatalogItem>, entries: Vec<CatalogItem>) {
     let kind = |reference: &str| reference.split_once(':').map(|(k, _)| k.to_owned());
     let theirs: Vec<String> = (entries.iter())
@@ -977,7 +979,9 @@ pub(super) fn with_computer_entries(catalog: &mut Vec<CatalogItem>, entries: Vec
         .filter_map(|(_, inner)| kind(inner))
         .collect();
     catalog.retain(|i| {
-        i.plugin == "hal" || kind(&i.entry.reference).is_none_or(|k| !theirs.contains(&k))
+        i.plugin == "hal"
+            || !is_launcher(&i.entry.reference)
+            || kind(&i.entry.reference).is_none_or(|k| !theirs.contains(&k))
     });
     catalog.extend(entries);
 }

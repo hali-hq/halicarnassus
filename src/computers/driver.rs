@@ -144,10 +144,13 @@ impl Socket {
 impl Driver {
     pub fn new(id: LinkId, options: Options, timers: Arc<dyn Timers>, notify: Notify) -> Self {
         let shut = Arc::new(AtomicBool::new(false));
+        let mut session = Session::new(options, Desktop::default());
+        // A new thread starts only in a project the computer lists now.
+        session.exact_new_threads();
         let inner = Arc::new_cyclic(|me| {
             Mutex::new(Inner {
                 id,
-                client: Client::new(Session::new(options, Desktop::default())),
+                client: Client::new(session),
                 sockets: HashMap::new(),
                 timer: None,
                 timers: timers.clone(),

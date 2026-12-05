@@ -69,6 +69,7 @@ fn empty_ctx() -> Ctx {
         now: OnceCell::new(),
         computers: OnceCell::new(),
         computer_titles: OnceCell::new(),
+        own: None,
         incoming_reference: None,
         open: Vec::new(),
         panes: 3,

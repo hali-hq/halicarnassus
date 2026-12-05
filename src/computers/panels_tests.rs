@@ -1061,3 +1061,11 @@ fn an_unknown_computers_terminal_is_still_a_terminal(cx: &mut gpui::TestAppConte
         assert_eq!(computer_title(&format!("remote:{S}:panel:hal.git/history"), cx), None);
     });
 }
+
+/// An unknown computer's name starts a sentence with a capital; a
+/// computer's own name is left as its user wrote it.
+#[test]
+fn an_unknown_computer_starts_a_sentence_capitalised() {
+    assert_eq!(super::sentence_start("another computer"), "Another computer");
+    assert_eq!(super::sentence_start("pi-box"), "pi-box");
+}

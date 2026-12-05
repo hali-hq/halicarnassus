@@ -394,6 +394,13 @@ impl Mirror {
         self.servers.iter().find(|s| s.info.id == id)
     }
 
+    /// Server `id`'s name as the user sees it: with the end of its id when
+    /// another paired computer has the same name ([`display_name`]).
+    pub fn display_name(&self, id: &str) -> Option<String> {
+        self.server(id)?;
+        display_name(self.servers.iter().map(|s| (s.info.id.as_str(), s.info.name.as_str())), id)
+    }
+
     fn server_mut(&mut self, id: &str) -> Option<&mut Server> {
         self.servers.iter_mut().find(|s| s.info.id == id)
     }
@@ -453,6 +460,13 @@ impl Mirror {
         if let Some(projects) = changes.projects {
             server.projects = projects;
             server.synced = true;
+            applied.list = true;
+        }
+        // What the link says wins: its list may be the last connection's.
+        if let Some(synced) = changes.synced
+            && synced != server.synced
+        {
+            server.synced = synced;
             applied.list = true;
         }
         for summary in changes.threads {
@@ -659,6 +673,44 @@ fn sub_key(sub: &Sub) -> (&str, &str, bool) {
     match sub {
         Sub::Open { server, thread } => (server, thread, true),
         Sub::Close { server, thread } => (server, thread, false),
+    }
+}
+
+/// The fewest hex digits of a server id that tell look-alikes apart.
+const SUFFIX_DIGITS: usize = 4;
+
+/// Server `id`'s name among `servers` (id, name): with the end of its id,
+/// "Ada's MacBook Pro (…3f9a)", when another has the same name (ignoring
+/// case and spaces round it), growing a digit at a time until every label
+/// is unique. The host's copy of the plugin SDK's
+/// `remote::disambiguated`, which plugins name computers by: the two must
+/// agree.
+pub fn display_name<'a>(
+    servers: impl IntoIterator<Item = (&'a str, &'a str)>,
+    id: &str,
+) -> Option<String> {
+    let servers: Vec<(&str, &str)> = servers.into_iter().collect();
+    let key = |name: &str| name.trim().to_lowercase();
+    let shared = |name: &str| servers.iter().filter(|(_, n)| key(n) == key(name)).count() > 1;
+    let label = |(sid, name): (&str, &str), digits: usize| {
+        if !shared(name) {
+            return name.to_owned();
+        }
+        let chars: Vec<char> = sid.chars().collect();
+        let tail: String = chars[chars.len().saturating_sub(digits)..].iter().collect();
+        format!("{} (…{tail})", name.trim())
+    };
+    let longest = servers.iter().map(|(sid, _)| sid.chars().count()).max().unwrap_or(0);
+    let at = servers.iter().position(|(sid, _)| *sid == id)?;
+    let mut digits = SUFFIX_DIGITS;
+    loop {
+        let mut keys: Vec<String> = servers.iter().map(|s| key(&label(*s, digits))).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() == servers.len() || digits >= longest {
+            return Some(label(servers[at], digits));
+        }
+        digits += 1;
     }
 }
 

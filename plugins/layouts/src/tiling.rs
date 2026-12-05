@@ -632,6 +632,12 @@ impl Default for Tiling {
 }
 
 impl Tiling {
+    /// The paired computer this workspace's tag names (its server's id), as
+    /// the tag says, paired or not: none for no tag or a local one.
+    pub(crate) fn tagged_server(&self) -> Option<String> {
+        hal_sdk::remote::tagged_server(self.project.as_deref(), |_| true).map(str::to_owned)
+    }
+
     /// Sidebar · conversation, with ids from `base` up.
     pub fn with_base(base: u32) -> Self {
         Tiling {

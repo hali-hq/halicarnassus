@@ -110,6 +110,10 @@ impl From<client::Error> for crate::ClientError {
             client::Error::Expired => E::Expired,
             client::Error::TooManyWaiting => E::TooManyWaiting,
             client::Error::Unconfirmed => E::Unconfirmed,
+            // Only for a desktop's new threads (`exact_new_threads`).
+            client::Error::ProjectGone => {
+                E::Host { reason: client::Error::ProjectGone.to_string() }
+            }
         }
     }
 }

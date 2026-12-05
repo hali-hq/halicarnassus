@@ -97,11 +97,16 @@ fn acting_of(cx: &mut App) -> Option<&mut Acting> {
     Some(&mut cx.global_mut::<Remotes>().acting)
 }
 
+/// Server `server`'s name as the user sees it, told apart from a paired
+/// look-alike ([`super::mirror::display_name`]).
 pub(super) fn server_name(server: &str, cx: &App) -> String {
     super::mirror(cx)
-        .and_then(|m| m.server(server))
-        .map_or_else(|| "another computer".to_owned(), |s| s.info.name.clone())
+        .and_then(|m| m.display_name(server))
+        .unwrap_or_else(|| UNKNOWN_COMPUTER.to_owned())
 }
+
+/// What [`server_name`] calls a computer it doesn't know.
+pub(super) const UNKNOWN_COMPUTER: &str = "another computer";
 
 /// Run `change` on server `server`'s link. Whether it has one (if not, the
 /// change is dropped, and so is any responder it holds: its waiter hears
@@ -320,12 +325,70 @@ pub fn pump(cx: &mut App) {
                 .collect()
         })
         .unwrap_or_default();
+    // What each connected computer listed on this connection, for the
+    // new-thread gate; the names to say a project is gone.
+    let listed: HashMap<String, Vec<String>> = super::mirror(cx)
+        .map(|m| {
+            (m.servers().iter())
+                .filter(|s| s.info.state == ServerState::Connected && s.synced)
+                .map(|s| (s.info.id.clone(), s.projects.iter().map(|p| p.path.clone()).collect()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let names: HashMap<String, String> =
+        listed.keys().map(|server| (server.clone(), server_name(server, cx))).collect();
+    let offer = |server: &str, project: &str| match listed.get(server) {
+        None => sends::Offer::Wait,
+        Some(paths) if paths.iter().any(|p| p == project) => sends::Offer::Listed,
+        // This list hasn't it, so its folder names it.
+        Some(_) => {
+            sends::Offer::Gone(project_gone(project, None, names.get(server).map_or("", |n| n)))
+        }
+    };
     let Some(acting) = acting_of(cx) else { return };
-    let doing = acting.sends.pump(|server| connected.contains(server));
+    let doing = acting.sends.pump(|server| connected.contains(server), offer);
     for d in doing {
         run(d, cx);
     }
     arm(cx);
+}
+
+/// Where a new thread's project isn't ("Shop app isn't on Ada's MacBook
+/// Pro any more"): `name` is the project's name there, as its last list
+/// said (the folder's, if it never did). [`sends::Sends`] says whether it
+/// was sent.
+fn project_gone(project: &str, name: Option<&str>, computer: &str) -> String {
+    let folder =
+        project.trim_end_matches('/').rsplit('/').find(|s| !s.is_empty()).unwrap_or(project);
+    let name = name.filter(|n| !n.trim().is_empty()).unwrap_or(folder);
+    format!("{name} isn't on {computer} any more")
+}
+
+/// What server `server`'s lists last called project `path`, if they did.
+fn listed_name(server: &str, path: &str, cx: &App) -> Option<String> {
+    let server = super::mirror(cx)?.server(server)?;
+    server.projects.iter().find(|p| p.path == path).map(|p| p.name.clone())
+}
+
+/// When the link refused op `op`'s send or image because its computer's
+/// list doesn't have its project ([`Error::ProjectGone`]): where it isn't,
+/// by name, for [`sends::Sends::gone`]. That's this side's refusal, not
+/// the computer's answer, so it never becomes one.
+fn gone_where<T>(result: &Result<T, Error>, op: &str, cx: &App) -> Option<String> {
+    let Err(Error::ProjectGone) = result else { return None };
+    let send = cx.try_global::<Remotes>().map(|r| &r.acting).and_then(|a| {
+        let send = a.sends.get(op)?;
+        let sends::What::NewThread { draft } = &send.what else { return None };
+        Some((send.server.clone(), a.sends.draft(draft)?.project.clone()))
+    });
+    Some(match send {
+        Some((server, project)) => project_gone(
+            &project,
+            listed_name(&server, &project, cx).as_deref(),
+            &server_name(&server, cx),
+        ),
+        None => "Its project isn't on that computer any more".to_owned(),
+    })
 }
 
 fn target_of(op: &str, cx: &mut App) -> Option<String> {
@@ -334,7 +397,7 @@ fn target_of(op: &str, cx: &mut App) -> Option<String> {
 
 fn run(d: Do, cx: &mut App) {
     match d {
-        Do::Upload { server, op, attempt, index, image } => {
+        Do::Upload { server, op, attempt, index, image, project } => {
             if let Some(target) = target_of(&op, cx) {
                 touch(&target, cx);
             }
@@ -351,7 +414,12 @@ fn run(d: Do, cx: &mut App) {
                         media_type: image.media_type,
                         data_base64,
                     };
-                    s.request(request, tx, None);
+                    // A new thread's image goes only while this connection's
+                    // list has its project, checked right before it's sent.
+                    match project {
+                        Some(project) => s.upload_for_new_thread(request, tx, &project),
+                        None => s.request(request, tx, None),
+                    }
                 }),
                 cx,
             );
@@ -362,9 +430,16 @@ fn run(d: Do, cx: &mut App) {
                     Err(error) => Err(error),
                 };
                 cx.update(|cx| {
+                    let gone = gone_where(&result, &op, cx);
                     let target = target_of(&op, cx);
                     let next = acting_of(cx)
-                        .map(|a| a.sends.uploaded(&op, attempt, index, result))
+                        .map(|a| match &gone {
+                            Some(why) => {
+                                a.sends.gone(&op, attempt, why);
+                                Vec::new()
+                            }
+                            None => a.sends.uploaded(&op, attempt, index, result),
+                        })
                         .unwrap_or_default();
                     for d in next {
                         run(d, cx);
@@ -386,8 +461,15 @@ fn run(d: Do, cx: &mut App) {
                 request,
                 Some(made_ms),
                 move |result, cx| {
+                    let gone = gone_where(&result, &op, cx);
                     let target = target_of(&op, cx);
-                    let bound = acting_of(cx).and_then(|a| a.sends.answered(&op, attempt, result));
+                    let bound = acting_of(cx).and_then(|a| match &gone {
+                        Some(why) => {
+                            a.sends.gone(&op, attempt, why);
+                            None
+                        }
+                        None => a.sends.answered(&op, attempt, result),
+                    });
                     if let Some(target) = target {
                         touch(&target, cx);
                     }
@@ -468,7 +550,11 @@ fn arm(cx: &mut App) {
 
 /// Cancel, retry or forget send `op`.
 pub fn act_on_send(op: &str, action: h::RemoteSendAction, cx: &mut App) -> Result<(), String> {
-    acting_of(cx).ok_or("No computers are paired.")?.sends.check(op, send_action(action))?;
+    acting_of(cx).ok_or("No computers are paired.")?.sends.check(
+        op,
+        send_action(action),
+        now_ms(),
+    )?;
     let acting = acting_of(cx).ok_or("No computers are paired.")?;
     let target = acting.sends.get(op).map(sends::Send::target).ok_or("That send is gone.")?;
     match action {
@@ -496,7 +582,7 @@ fn send_action(action: h::RemoteSendAction) -> sends::Action {
 /// Whether `action` can be done to send `op` now (for the host call).
 pub fn check_send(op: &str, action: h::RemoteSendAction, cx: &App) -> Result<(), String> {
     let remotes = cx.try_global::<Remotes>().ok_or("No computers are paired.")?;
-    remotes.acting.sends.check(op, send_action(action))
+    remotes.acting.sends.check(op, send_action(action), now_ms())
 }
 
 /// The sends to qualified thread or draft `thread` not done yet.
@@ -881,9 +967,16 @@ pub fn drained(server: &str, extra: Extra, applied: &Applied, cx: &mut App) {
         // Models, and pictures that failed, are asked again on this connection.
         if let Some(acting) = acting_of(cx) {
             acting.models.retain(|(s, _), m| s != server || matches!(m, Models::Ready(_)));
-            acting.sends.connected(server);
         }
         cx.global_mut::<Remotes>().pictures.reconnected(server);
+    }
+    // Uploads that failed with the last connection go again on this one,
+    // once it's there: connected, or its project list came (a reconnect
+    // taken in one batch says so only with its list).
+    let synced = super::mirror(cx).and_then(|m| m.server(server)).is_some_and(|s| s.synced);
+    let fresh = extra.connected || (applied.list && synced);
+    if fresh && let Some(acting) = acting_of(cx) {
+        acting.sends.connected(server);
     }
     if let Some(held) = extra.held {
         let targets = acting_of(cx).map(|a| a.sends.held(server, &held)).unwrap_or_default();
@@ -933,7 +1026,7 @@ pub fn drained(server: &str, extra: Extra, applied: &Applied, cx: &mut App) {
             mark_seen(&thread, cx);
         }
     }
-    if extra.connected {
+    if fresh {
         pump(cx);
     }
 }

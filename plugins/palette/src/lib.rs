@@ -873,7 +873,8 @@ fn remote_thread_entries(
     shares: &[(String, host::RemoteShare)],
 ) -> Vec<Entry> {
     let mut out = Vec::new();
-    for server in servers {
+    let names = hal_sdk::remote::display_names(servers);
+    for (server, name) in servers.iter().zip(&names) {
         let Some((_, share)) = shares.iter().find(|(id, _)| *id == server.id) else { continue };
         let unknown = computers.iter().any(|c| c.id == server.id && c.unknown);
         let state_suffix = (!(server.state == host::RemoteServerState::Connected && server.synced))
@@ -888,7 +889,7 @@ fn remote_thread_entries(
                 .map(|p| p.name.as_str())
                 .or_else(|| folder_name(&rt.path))
                 .unwrap_or_default();
-            let mut parts: Vec<&str> = vec![server.name.as_str()];
+            let mut parts: Vec<&str> = vec![name.as_str()];
             if !project.is_empty() {
                 parts.push(project);
             }
@@ -912,7 +913,7 @@ fn remote_thread_entries(
             } else {
                 None
             };
-            entry.keywords = format!("{} {} remote", server.name, project);
+            entry.keywords = format!("{name} {project} remote");
             out.push(entry);
         }
     }
@@ -926,7 +927,8 @@ fn remote_project_entries(
     shares: &[(String, host::RemoteShare)],
 ) -> Vec<Entry> {
     let mut out = Vec::new();
-    for server in servers {
+    let names = hal_sdk::remote::display_names(servers);
+    for (server, name) in servers.iter().zip(&names) {
         let unknown = computers.iter().any(|c| c.id == server.id && c.unknown);
         if server.state == host::RemoteServerState::Unpaired || unknown {
             continue;
@@ -935,8 +937,8 @@ fn remote_project_entries(
         let state_suffix = (!(server.state == host::RemoteServerState::Connected && server.synced))
             .then(|| hal_sdk::remote::state_label(server, false));
         let detail = match state_suffix {
-            Some(suffix) => format!("{} · {suffix}", server.name),
-            None => server.name.clone(),
+            Some(suffix) => format!("{name} · {suffix}"),
+            None => name.clone(),
         };
         for project in &share.projects {
             let mut entry = Entry::new(
@@ -945,7 +947,7 @@ fn remote_project_entries(
                 detail.clone(),
                 "plus",
             );
-            entry.keywords = format!("new thread {} {} remote", project.name, server.name);
+            entry.keywords = format!("new thread {} {name} remote", project.name);
             out.push(entry);
         }
     }

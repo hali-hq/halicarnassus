@@ -288,7 +288,9 @@ impl MenuItem {
                     .flex_row()
                     .items_baseline()
                     .gap(6.)
-                    .child(label_el.nowrap().flex_none())
+                    // A long label truncates rather than pushing the
+                    // check off the row; the detail takes what's left.
+                    .child(label_el.nowrap().truncate().min_w_0())
                     .child(
                         text(detail)
                             .text_xs()
@@ -309,7 +311,7 @@ impl MenuItem {
                     .child(text(desc).text_xs().text_color("text-faint")),
             );
         } else if let Some(detail) = self.detail {
-            row = row.child(label_el.nowrap().flex_none()).child(
+            row = row.child(label_el.nowrap().truncate().min_w_0()).child(
                 text(detail).text_xs().text_color("text-faint").truncate().min_w_0().flex_1(),
             );
         } else {
