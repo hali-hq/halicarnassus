@@ -5,7 +5,7 @@
 
 use crate::{
     Schedules, cli, cron,
-    store::{self, Mode, Schedule},
+    store::{self, Schedule},
 };
 use hal_sdk::*;
 
@@ -73,7 +73,6 @@ struct Draft {
     prompt: String,
     model: String,
     effort: String,
-    mode: Mode,
     worktree: bool,
     skip_late: bool,
     enabled: bool,
@@ -98,7 +97,6 @@ impl Draft {
             prompt: s.prompt.clone(),
             model: s.model.clone().unwrap_or_default(),
             effort: s.effort.clone().unwrap_or_default(),
-            mode: s.mode,
             worktree: s.worktree,
             skip_late: s.skip_late,
             enabled: s.enabled,
@@ -204,7 +202,6 @@ impl Draft {
         self.prompt.trim().clone_into(&mut s.prompt);
         s.model = Some(self.model.trim().to_owned()).filter(|m| !m.is_empty());
         s.effort = Some(self.effort.trim().to_owned()).filter(|e| !e.is_empty());
-        s.mode = self.mode;
         s.worktree = self.worktree;
         s.skip_late = self.skip_late;
         s.allow = rules(&self.allow);
@@ -328,12 +325,6 @@ fn act(p: &mut Schedules, action: &str) {
         "pause-all" => return p.toggle_pause_all(),
         "save" => return save(p),
         "cancel" => return close_draft(p),
-        "mode" => {
-            if let Some(d) = &mut p.ui.draft {
-                d.mode = d.mode.next();
-            }
-            return;
-        }
         "skip-late" => {
             if let Some(d) = &mut p.ui.draft {
                 d.skip_late = !d.skip_late;
@@ -417,8 +408,8 @@ fn act(p: &mut Schedules, action: &str) {
 
 fn save(p: &mut Schedules) {
     let Some(draft) = p.ui.draft.clone() else { return };
-    // A thread driving the pane with `hal` mustn't set up runs looser than
-    // itself: from a thread, schedules go through `hal call`, which checks.
+    // A thread driving the pane with `hal` mustn't get round its own rules:
+    // from a thread, schedules go through `hal call`, which checks.
     if host::refuse_hal_input("save a schedule") {
         return;
     }
@@ -633,8 +624,7 @@ fn row(p: &Schedules, s: &Schedule, selected: bool, now: u64, offset: i32) -> El
 
 /// The selected schedule, opened up: how it runs, its actions, its runs.
 fn details(p: &Schedules, s: &Schedule, now: u64, offset: i32) -> El {
-    let mut facts =
-        vec![s.model.clone().unwrap_or_else(|| "Default model".into()), s.mode.title().to_owned()];
+    let mut facts = vec![s.model.clone().unwrap_or_else(|| "Default model".into())];
     if let Some(e) = &s.effort {
         facts.insert(1, format!("{e} effort"));
     }
@@ -873,13 +863,9 @@ fn form(p: &Schedules, d: &Draft) -> El {
                         .flex_col()
                         .gap(6.)
                         .child(
-                            div()
-                                .flex_row()
-                                .items_center()
-                                .gap(8.)
-                                .child(text("Mode").text_sm())
-                                .child(chip(d.mode.title(), "mode".into(), true))
-                                .child(text("click to change").text_xs().text_color("text-faint")),
+                            text("Runs start in auto mode; these rules limit them.")
+                                .text_xs()
+                                .text_color("text-faint"),
                         )
                         .child(text("Deny (one rule per line)").text_xs().text_color("text-faint"))
                         .child(field(DENY, "Bash(git push:*)", 4, &keys))

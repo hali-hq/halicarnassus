@@ -298,8 +298,9 @@ name commands by their first words: `--deny 'hal(thread send)'` keeps a thread f
 sending, through the tool and the CLI alike; `hal(call tasks done)` covers one plugin method.
 
 - `hal thread …` starts and talks to other threads in the app, which the user sees in
-  the sidebar: `hal thread new [--cwd DIR] [--model M] [--mode auto|ask|edits|plan|full]
-  [--wait] <prompt…>` opens a new tab in your thread's pane and prints its id.
+  the sidebar: `hal thread new [--cwd DIR] [--model M] [--wait] <prompt…>`
+  opens a new tab in your thread's pane and prints its id. It always starts in auto mode;
+  limit it with `--deny`/`--ask` rules.
   Use `--background` (alias `--silent`) for a quiet background thread: it skips opening a tab
   (unless `--workspace`/`--pane` is given), mutes finished/error notifications and unseen badges
   (needs-input prompts still alert), and passes background mode to subthreads it starts.

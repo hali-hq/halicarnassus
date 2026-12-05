@@ -3,11 +3,11 @@
 //!
 //! Each schedule has a prompt, a folder, when it runs (a short form such as
 //! "weekdays 9:00" or a cron expression), and how its threads are set up:
-//! model and effort (a `<provider>:<model>` runs on another agent), mode and
-//! permission rules, and optionally a new git worktree per run. Its runs nest
-//! in the sidebar under a thread of its own, titled with its name, which the
-//! plugin starts empty; the newest `keep` runs stay there and older ones are
-//! archived.
+//! model and effort (a `<provider>:<model>` runs on another agent),
+//! permission rules (runs always start in auto mode), and optionally a new
+//! git worktree per run. Its runs nest in the sidebar under a thread of its
+//! own, titled with its name, which the plugin starts empty; the newest
+//! `keep` runs stay there and older ones are archived.
 //!
 //! How it keeps time: it wakes for the next run due, but never waits longer
 //! than [`MAX_WAIT_SECS`], because the host's timers stop while the Mac
@@ -34,7 +34,7 @@ use hal_sdk::{
     interests::{Interest, Topic},
     *,
 };
-use store::{Mode, Run, Schedule, Status};
+use store::{Run, Schedule, Status};
 
 const ID: &str = "hal.schedules";
 const PANE: &str = "pane";
@@ -452,7 +452,7 @@ impl Schedules {
                 let options = ThreadOptions {
                     title: Some(s.name.clone()),
                     instructions: Some(header_instructions(s)),
-                    mode: Some(Mode::Plan.wit()),
+                    mode: Some(PermissionMode::Plan),
                     ..Default::default()
                 };
                 return match host::start_thread_with(&s.cwd, "", &options) {
@@ -475,7 +475,8 @@ impl Schedules {
         let options = ThreadOptions {
             model: s.model.clone(),
             effort: s.effort.clone(),
-            mode: Some(s.mode.wit()),
+            // Always auto: plan runs can't act, and ask ones stall unattended.
+            mode: Some(PermissionMode::Auto),
             title: Some(format!(
                 "{} · {}",
                 s.name,

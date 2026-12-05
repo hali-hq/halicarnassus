@@ -25,7 +25,8 @@ pub struct Schedule {
     /// A model alias or id; `<provider>:<model>` runs on another provider.
     pub model: Option<String>,
     pub effort: Option<String>,
-    pub mode: Mode,
+    // No mode: runs always start in auto. A `mode` saved by older
+    // versions is ignored on load and dropped on the next save.
     /// Each run in a new git worktree of `cwd`'s repository.
     pub worktree: bool,
     pub allow: Vec<String>,
@@ -58,7 +59,6 @@ persist!(Schedule {
     prompt,
     model,
     effort,
-    mode,
     worktree,
     allow,
     deny,
@@ -81,93 +81,6 @@ impl Schedule {
             deny: self.deny.clone(),
             ask: self.ask.clone(),
         }
-    }
-}
-
-/// The permission mode run threads start in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Mode {
-    #[default]
-    Auto,
-    AcceptEdits,
-    FullAccess,
-    Plan,
-    Ask,
-}
-persist_enum!(Mode { Auto, AcceptEdits, FullAccess, Plan, Ask });
-
-impl Mode {
-    pub const ALL: [Mode; 5] =
-        [Mode::Auto, Mode::AcceptEdits, Mode::FullAccess, Mode::Plan, Mode::Ask];
-
-    pub fn wit(self) -> PermissionMode {
-        match self {
-            Mode::Auto => PermissionMode::Auto,
-            Mode::AcceptEdits => PermissionMode::AcceptEdits,
-            Mode::FullAccess => PermissionMode::FullAccess,
-            Mode::Plan => PermissionMode::Plan,
-            Mode::Ask => PermissionMode::Ask,
-        }
-    }
-
-    pub fn of(mode: PermissionMode) -> Mode {
-        match mode {
-            PermissionMode::Auto => Mode::Auto,
-            PermissionMode::AcceptEdits => Mode::AcceptEdits,
-            PermissionMode::FullAccess => Mode::FullAccess,
-            PermissionMode::Plan => Mode::Plan,
-            PermissionMode::Ask => Mode::Ask,
-        }
-    }
-
-    /// How much a run may do without asking, for comparing modes: plan (read
-    /// only) < ask < accept edits < auto < full access.
-    pub fn looseness(self) -> u8 {
-        match self {
-            Mode::Plan => 0,
-            Mode::Ask => 1,
-            Mode::AcceptEdits => 2,
-            Mode::Auto => 3,
-            Mode::FullAccess => 4,
-        }
-    }
-
-    /// As people (and `hal call`) name it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Mode::Auto => "auto",
-            Mode::AcceptEdits => "edits",
-            Mode::FullAccess => "full",
-            Mode::Plan => "plan",
-            Mode::Ask => "ask",
-        }
-    }
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Mode::Auto => "Auto",
-            Mode::AcceptEdits => "Accept edits",
-            Mode::FullAccess => "Full access",
-            Mode::Plan => "Plan",
-            Mode::Ask => "Ask",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Mode> {
-        match text.trim().to_ascii_lowercase().as_str() {
-            "auto" => Some(Mode::Auto),
-            "edits" | "accept-edits" | "acceptedits" => Some(Mode::AcceptEdits),
-            "full" | "full-access" | "bypass" => Some(Mode::FullAccess),
-            "plan" => Some(Mode::Plan),
-            "ask" | "default" => Some(Mode::Ask),
-            _ => None,
-        }
-    }
-
-    /// The next one, for a button that cycles through them.
-    pub fn next(self) -> Mode {
-        let ix = Mode::ALL.iter().position(|m| *m == self).unwrap_or(0);
-        Mode::ALL[(ix + 1) % Mode::ALL.len()]
     }
 }
 
@@ -306,7 +219,6 @@ mod tests {
             name: "CI".into(),
             when: "weekdays 9:00".into(),
             model: Some("haiku".into()),
-            mode: Mode::AcceptEdits,
             deny: vec!["Bash(git push:*)".into()],
             remaining: Some(3),
             enabled: true,
@@ -314,6 +226,15 @@ mod tests {
         };
         let back = Schedule::from_json(&json::Value::parse(&s.to_json().to_string()).unwrap());
         assert_eq!(back, Some(s));
+    }
+
+    #[test]
+    fn a_saved_mode_is_dropped() {
+        // Older versions saved a mode; runs are always auto now.
+        let old = r#"{"id":"s1","name":"CI","mode":"Plan","enabled":true}"#;
+        let s = Schedule::from_json(&json::Value::parse(old).unwrap()).unwrap();
+        assert_eq!((s.id.as_str(), s.enabled), ("s1", true));
+        assert!(s.to_json().as_object().is_some_and(|m| !m.contains_key("mode")));
     }
 
     #[test]
@@ -340,14 +261,5 @@ mod tests {
         assert!(runs.iter().filter(|r| r.schedule == "a").all(|r| r.at >= 50));
         // The old running one stays.
         assert!(runs.iter().any(|r| r.at == 1));
-    }
-
-    #[test]
-    fn modes_parse() {
-        for m in Mode::ALL {
-            assert_eq!(Mode::parse(m.name()), Some(m));
-        }
-        assert_eq!(Mode::parse("Full-Access"), Some(Mode::FullAccess));
-        assert_eq!(Mode::parse("yolo"), None);
     }
 }

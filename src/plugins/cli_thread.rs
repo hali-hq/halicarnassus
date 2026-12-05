@@ -40,7 +40,7 @@ pub const HELP: &str = "\
                                     --model <m> (`<provider>:<model>`, or a model only one
                                     provider offers; checked before the thread starts;
                                     `hal models` lists them),
-                                    --effort <e>, --mode auto|ask|edits|plan|full,
+                                    --effort <e> (it always starts in auto mode),
                                     --title <t>, --instructions <text> or --instructions-file
                                     <path> (added to its system prompt), --allow/--deny/--ask
                                     <rule> (repeatable, Claude Code rule syntax such as
@@ -369,7 +369,6 @@ struct Options {
     worktree: Option<String>,
     model: Option<String>,
     effort: Option<String>,
-    mode: Option<PermissionMode>,
     focus: bool,
     background: bool,
     wait: bool,
@@ -407,20 +406,12 @@ impl Options {
                 "--worktree" => opts.worktree = Some(value("--worktree")?),
                 "--model" => opts.model = Some(value("--model")?),
                 "--effort" => opts.effort = Some(value("--effort")?.trim().to_owned()),
+                // Gone: plan threads couldn't build or report back, and ask
+                // ones stalled on every read. Old briefs fail loudly.
                 "--mode" => {
-                    let mode = value("--mode")?;
-                    opts.mode = Some(match mode.as_str() {
-                        "auto" => PermissionMode::Auto,
-                        "ask" => PermissionMode::Ask,
-                        "edits" => PermissionMode::AcceptEdits,
-                        "plan" => PermissionMode::Plan,
-                        "full" => PermissionMode::FullAccess,
-                        _ => {
-                            return Err(format!(
-                                "Unknown mode `{mode}` (auto, ask, edits, plan, full)."
-                            ));
-                        }
-                    });
+                    return Err("`--mode` is gone: threads always start in auto mode. Limit \
+                                one with --deny or --ask rules instead."
+                        .to_owned());
                 }
                 "--title" => opts.title = Some(value("--title")?),
                 "--instructions" => opts.instructions = Some(value("--instructions")?),
@@ -822,7 +813,9 @@ async fn new(
     let setup = app_state::NewThread {
         model: opts.model.take(),
         effort: opts.effort.take(),
-        mode: opts.mode,
+        // Always auto, not None: None takes the app's new-thread default,
+        // which may be plan or ask, and those threads can't work unattended.
+        mode: Some(PermissionMode::Auto),
         title: opts.title.take(),
         instructions,
         rules,
@@ -1419,9 +1412,8 @@ mod tests {
 
     #[test]
     fn options_split_flags_from_words() {
-        let o = Options::parse(&args("--cwd sub --mode full --wait fix the bug --last 3")).unwrap();
+        let o = Options::parse(&args("--cwd sub --wait fix the bug --last 3")).unwrap();
         assert_eq!(o.cwd.as_deref(), Some("sub"));
-        assert_eq!(o.mode, Some(PermissionMode::FullAccess));
         assert!(o.wait);
         assert_eq!(o.last, Some(3));
         assert_eq!(o.text(), "fix the bug");
@@ -1432,7 +1424,9 @@ mod tests {
         let o = Options::parse(&args("abcd -- --wait is text")).unwrap();
         assert!(!o.wait);
         assert_eq!(o.words, args("abcd --wait is text"));
-        assert!(Options::parse(&args("--mode yolo")).is_err());
+        // `--mode` is gone, and says so rather than becoming part of a prompt.
+        let err = Options::parse(&args("--mode plan go")).err().unwrap();
+        assert!(err.contains("auto"), "{err}");
         // Unknown options aren't text: they'd become a prompt.
         assert!(Options::parse(&args("abcd --bogus")).is_err());
         assert!(Options::parse(&args("abcd -- --bogus")).is_ok());

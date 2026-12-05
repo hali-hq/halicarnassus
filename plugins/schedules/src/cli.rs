@@ -3,7 +3,7 @@
 
 use crate::{
     Schedules, cron,
-    store::{self, Mode, Schedule},
+    store::{self, Schedule},
 };
 use hal_sdk::*;
 
@@ -54,11 +54,10 @@ next open, unless `--skip-late` says to skip it when it's more than a day late.
 - `--cwd <folder>`: where runs start. Defaults to your thread's folder.
 - `--model <model>`, `--effort <level>`: e.g. `haiku` and `low` for a cheap frequent check.
   `<provider>:<model>` runs on another agent provider.
-- `--mode auto|edits|full|plan|ask`: the runs' permission mode (default `auto`, or your own
-  thread's mode if that's stricter). Runs can't be looser than your thread: you can't make,
-  change, run or resume a schedule in a looser mode, and none at all if your rules deny
-  `hal thread new`; the user can, in the pane. Nobody is there to answer prompts, so a run
-  that asks waits (and the user is notified).
+- Runs always start in auto mode (there's no `--mode`). Your own thread's deny and ask rules
+  go with them, and you can't make, change, run or resume a schedule at all if your rules deny
+  or ask for `hal thread new`; the user can, in the pane. Nobody is there to answer prompts,
+  so a run that asks waits (and the user is notified).
 - `--allow <rule>`, `--deny <rule>`, `--ask <rule>`: permission rules in Claude Code's syntax
   (`Bash(git push:*)`), repeatable. `Bash(git push:*)` is denied by default
   (`--no-default-deny` drops it). Your own thread's deny and ask rules are always added.
@@ -223,7 +222,6 @@ fn show(p: &Schedules, ix: usize) -> String {
     if let Some(e) = &s.effort {
         line(&mut out, "effort", e);
     }
-    line(&mut out, "mode", s.mode.name());
     line(&mut out, "worktree", if s.worktree { "yes, a new one per run" } else { "no" });
     if s.skip_late {
         line(&mut out, "missed runs", "skipped when more than a day late");
@@ -276,7 +274,6 @@ struct Opts {
     cwd: Option<String>,
     model: Option<String>,
     effort: Option<String>,
-    mode: Option<Mode>,
     worktree: Option<bool>,
     skip_late: Option<bool>,
     allow: Option<Vec<String>>,
@@ -306,11 +303,9 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--model" => o.model = Some(value()?),
             "--effort" => o.effort = Some(value()?),
             "--mode" => {
-                let v = value()?;
-                o.mode =
-                    Some(Mode::parse(&v).ok_or_else(|| {
-                        format!("No mode “{v}”: auto, edits, full, plan or ask.")
-                    })?);
+                return Err("There's no --mode: runs always start in auto mode. Limit them \
+                            with --deny or --ask rules."
+                    .into());
             }
             "--worktree" => o.worktree = Some(true),
             "--no-worktree" => o.worktree = Some(false),
@@ -337,14 +332,14 @@ fn number(text: &str, flag: &str) -> Result<u32, String> {
 }
 
 /// What a calling thread may hand to unattended runs. A thread mustn't get
-/// round its own limits by scheduling work: the runs start in no looser a
-/// mode than its own, keep its deny and ask rules, and a thread barred from
+/// round its own limits by scheduling work: the runs keep its deny and ask
+/// rules, and a thread barred from
 /// starting threads (`hal(thread new)`) can't start runs either. `hal call`
 /// itself needs no approval, so these are the only checks.
 #[derive(Default)]
 struct Limits {
-    /// None: not called from a thread (a script, the user's terminal).
-    mode: Option<Mode>,
+    /// Both empty when not called from a thread (a script, the user's
+    /// terminal).
     deny: Vec<String>,
     ask: Vec<String>,
 }
@@ -354,35 +349,17 @@ impl Limits {
         let Some(t) = caller.thread.as_deref().and_then(host::thread) else {
             return Limits::default();
         };
-        Limits { mode: Some(Mode::of(t.mode)), deny: t.rules.deny, ask: t.rules.ask }
-    }
-
-    /// The mode runs get when none is asked for.
-    fn default_mode(&self) -> Mode {
-        match self.mode {
-            Some(mode) if mode.looseness() < Mode::Auto.looseness() => mode,
-            _ => Mode::Auto,
-        }
+        Limits { deny: t.rules.deny, ask: t.rules.ask }
     }
 
     /// Whether the calling thread may make, change or start runs of `s`.
     fn allow(&self, s: &Schedule) -> Result<(), String> {
-        let Some(mode) = self.mode else { return Ok(()) };
         // Denied, or only with the user's say: either way, not unattended.
         if self.deny.iter().chain(&self.ask).any(|r| covers_thread_new(r)) {
             return Err("This thread may not start threads unasked (its rules deny or ask for \
                         `hal thread new`), so it can't start scheduled runs either. The user \
                         can, in the Schedules pane."
                 .into());
-        }
-        if s.mode.looseness() > mode.looseness() {
-            return Err(format!(
-                "Runs in {} mode would be looser than this thread's {} mode. Use --mode {} (or \
-                 stricter), or ask the user to set it in the Schedules pane.",
-                s.mode.name(),
-                mode.name(),
-                mode.name()
-            ));
         }
         let missing: Vec<&String> = (self.deny.iter().filter(|r| !s.deny.contains(r)))
             .chain(self.ask.iter().filter(|r| !s.ask.contains(r)))
@@ -469,7 +446,6 @@ fn add(p: &mut Schedules, args: &[String], caller: &Caller) -> Result<String, St
         cwd: o.cwd.unwrap_or_else(|| caller.cwd.clone()),
         model: o.model.filter(|m| !m.is_empty()),
         effort: o.effort.filter(|e| !e.is_empty()),
-        mode: o.mode.unwrap_or_else(|| limits.default_mode()),
         worktree: o.worktree.unwrap_or(false),
         skip_late: o.skip_late.unwrap_or(false),
         allow: o.allow.unwrap_or_default(),
@@ -513,9 +489,6 @@ fn edit(p: &mut Schedules, ix: usize, args: &[String], caller: &Caller) -> Resul
     }
     if let Some(v) = o.effort {
         s.effort = Some(v).filter(|e| !e.is_empty());
-    }
-    if let Some(v) = o.mode {
-        s.mode = v;
     }
     if let Some(v) = o.worktree {
         s.worktree = v;
@@ -575,8 +548,6 @@ mod tests {
             "weekdays 9:00",
             "--prompt",
             "check CI",
-            "--mode",
-            "edits",
             "--deny",
             "Bash(rm:*)",
             "--deny",
@@ -588,12 +559,13 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(o.name.as_deref(), Some("CI"));
-        assert_eq!(o.mode, Some(Mode::AcceptEdits));
         assert_eq!(o.deny, Some(vec!["Bash(rm:*)".to_owned(), "WebFetch".to_owned()]));
         assert_eq!(o.worktree, Some(true));
         assert_eq!(o.keep, Some(3));
         assert_eq!(o.count, Some(None));
-        assert!(parse_opts(&args(&["--mode", "yolo"])).is_err());
+        // `--mode` is gone, and says so.
+        let err = parse_opts(&args(&["--mode", "plan"])).err().unwrap();
+        assert!(err.contains("auto"), "{err}");
         assert!(parse_opts(&args(&["--name"])).is_err());
         assert!(parse_opts(&args(&["--frobnicate"])).is_err());
     }
@@ -632,37 +604,19 @@ mod tests {
             assert!(!covers_thread_new(rule), "{rule}");
         }
         // Ask rules bar it too.
-        let asking = Limits {
-            mode: Some(Mode::FullAccess),
-            ask: vec!["hal(thread new)".into()],
-            ..Default::default()
-        };
+        let asking = Limits { ask: vec!["hal(thread new)".into()], ..Default::default() };
         let s = Schedule { ask: vec!["hal(thread new)".into()], ..Default::default() };
         assert!(asking.allow(&s).is_err());
     }
 
     #[test]
     fn limits_hold_for_threads_only() {
-        let s = Schedule { mode: Mode::FullAccess, ..Default::default() };
+        let s = Schedule::default();
         // Not from a thread: the user's own terminal or a script.
         assert!(Limits::default().allow(&s).is_ok());
-        let auto = Limits { mode: Some(Mode::Auto), ..Default::default() };
-        assert!(auto.allow(&s).is_err());
-        assert!(auto.allow(&Schedule { mode: Mode::AcceptEdits, ..s.clone() }).is_ok());
-        let plan = Limits { mode: Some(Mode::Plan), ..Default::default() };
-        assert_eq!(plan.default_mode(), Mode::Plan);
-        assert_eq!(auto.default_mode(), Mode::Auto);
-        let barred = Limits {
-            mode: Some(Mode::FullAccess),
-            deny: vec!["hal(thread new)".into()],
-            ..Default::default()
-        };
+        let barred = Limits { deny: vec!["hal(thread new)".into()], ..Default::default() };
         assert!(barred.allow(&s).is_err());
-        let strict = Limits {
-            mode: Some(Mode::FullAccess),
-            deny: vec!["Bash(rm:*)".into()],
-            ..Default::default()
-        };
+        let strict = Limits { deny: vec!["Bash(rm:*)".into()], ..Default::default() };
         assert!(strict.allow(&s).is_err());
         let mut kept = s;
         strict.impose(&mut kept);
