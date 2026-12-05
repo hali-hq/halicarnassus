@@ -357,3 +357,211 @@ fn held_only_reports_distinct_targets_whose_state_changed() {
     let after_ack = sends.held(S, &[HeldOp { op: b, sent: true }, HeldOp { op: c, sent: true }]);
     assert!(after_ack.is_empty(), "unchanged surviving sends must not be touched");
 }
+
+/// What was on its way under the old pairing (#420): a held message, a new
+/// thread with an image waiting for the connection, one uploading and one
+/// that went without an answer.
+struct InFlight {
+    draft: String,
+    held: (String, u64),
+    new_thread: String,
+    uploading: (String, u64),
+    sent: (String, u64),
+}
+
+const OTHER: &str = "fedcba9876543210";
+
+fn in_flight(sends: &mut Sends) -> InFlight {
+    // One that went out on the old link, no answer yet.
+    let sent = sends.add(S, "t0", "went".into(), 0, false, NOW).unwrap();
+    let (_, sent_attempt, _) = call(&pump(sends, false));
+    sends.held(S, &[HeldOp { op: sent.clone(), sent: true }]);
+    // One with the link, not gone out.
+    let held = sends.add(S, "t1", "held".into(), 0, false, NOW).unwrap();
+    let (_, held_attempt, _) = call(&pump(sends, false));
+    // Uploading its image: on another server, which goes through the same
+    // steps, since here the held one's order would keep it waiting.
+    let uploading = sends.add(OTHER, "t2", "pic".into(), 1, false, NOW).unwrap();
+    sends.read(&uploading, Ok(vec![image(10)]));
+    let up = uploads(&sends.pump(|s| s == OTHER));
+    // A new thread with an image, offline: waits to upload.
+    let draft = sends.new_draft(S, "/p");
+    let draft_id = draft.strip_prefix(&qualify(S, "")).unwrap().to_owned();
+    let new_thread = sends.add(S, &draft_id, "start".into(), 1, false, NOW).unwrap();
+    sends.read(&new_thread, Ok(vec![image(10)]));
+    assert!(pump(sends, false).is_empty(), "waits for the connection");
+    InFlight {
+        draft,
+        held: (held, held_attempt),
+        new_thread,
+        uploading: (uploading, up[0].1),
+        sent: (sent, sent_attempt),
+    }
+}
+
+#[test]
+fn pairing_again_stops_what_was_on_its_way() {
+    let mut sends = Sends::default();
+    let f = in_flight(&mut sends);
+    sends.repaired(S, "Build box");
+    sends.repaired(OTHER, "Other box");
+    let state = |sends: &Sends, op: &str| sends.get(op).unwrap().state;
+
+    // Never handed to a link: stopped, text and images kept to send again.
+    for op in [&f.new_thread, &f.uploading.0] {
+        let send = sends.get(op).unwrap();
+        assert_eq!(send.state, State::Failed, "{op}");
+        assert!(send.error.as_deref().unwrap().contains("was paired again: not sent"));
+    }
+    assert_eq!(sends.get(&f.new_thread).unwrap().images.len(), 1);
+    assert_eq!(sends.draft(&f.draft).unwrap().project, "/p", "the draft stays");
+    // Handed to the link, held or gone: it may have reached the old
+    // computer. Unconfirmed, with its op and text.
+    for op in [&f.held.0, &f.sent.0] {
+        assert_eq!(state(&sends, op), State::Unconfirmed, "{op}");
+    }
+    assert_eq!(sends.get(&f.held.0).unwrap().text, "held");
+
+    // The new link connects: nothing goes, and the old link's late answers
+    // are stale.
+    sends.connected(S);
+    sends.connected(OTHER);
+    assert!(pump(&mut sends, true).is_empty());
+    let upload = proto::Upload("u1".into());
+    assert!(sends.uploaded(&f.uploading.0, f.uploading.1, 0, Ok(upload)).is_empty());
+    assert_eq!(sends.answered(&f.held.0, f.held.1, Err(Error::Disconnected)), None);
+    assert_eq!(sends.answered(&f.sent.0, f.sent.1, Ok(Response::Done)), None);
+    assert_eq!(state(&sends, &f.held.0), State::Unconfirmed);
+    assert_eq!(state(&sends, &f.sent.0), State::Unconfirmed);
+    assert!(pump(&mut sends, true).is_empty());
+
+    // What may have reached the old computer is never repeated on the new
+    // pairing...
+    for op in [&f.held.0, &f.sent.0] {
+        assert!(sends.check(op, Action::Retry).is_err());
+        assert!(sends.retry(op, NOW).is_err());
+    }
+    assert!(pump(&mut sends, true).is_empty());
+    sends.dismiss(&f.sent.0).unwrap();
+    // ...while one that never went is the user's to send again.
+    sends.check(&f.new_thread, Action::Retry).unwrap();
+    sends.retry(&f.new_thread, NOW).unwrap();
+    let up = uploads(&pump(&mut sends, true));
+    assert_eq!(up[0].0, f.new_thread);
+}
+
+/// The race: the op was handed to the old link, which wrote it, but the
+/// drain saying so hasn't run when the pairing completes (and the old
+/// link's is dropped with it). Still unconfirmed, never sent again.
+#[test]
+fn a_send_handed_to_the_old_link_counts_as_possibly_sent() {
+    let mut sends = Sends::default();
+    let op = sends.add(S, "t1", "hi".into(), 0, false, NOW).unwrap();
+    let (called, attempt, _) = call(&pump(&mut sends, true));
+    assert_eq!(called, op);
+    // No `held` report: as far as this side knows it's still held.
+    assert_eq!(sends.get(&op).unwrap().state, State::Held);
+    sends.repaired(S, "Build box");
+    assert_eq!(sends.get(&op).unwrap().state, State::Unconfirmed);
+    assert_eq!(sends.get(&op).unwrap().op, op, "keeps its op");
+    // The old link's late answer is stale.
+    assert_eq!(sends.answered(&op, attempt, Err(Error::Disconnected)), None);
+    sends.connected(S);
+    assert!(pump(&mut sends, true).is_empty());
+    assert!(sends.check(&op, Action::Retry).is_err());
+    assert!(sends.retry(&op, NOW).is_err());
+    assert!(pump(&mut sends, true).is_empty());
+}
+
+/// An unconfirmed op the user retried on the old pairing, still waiting
+/// for its images to go up when it's paired again, stays uncertain.
+#[test]
+fn a_retried_unconfirmed_send_stays_uncertain_after_pairing_again() {
+    let mut sends = Sends::default();
+    let op = sends.add(S, "t1", "pic".into(), 1, false, NOW).unwrap();
+    sends.read(&op, Ok(vec![image(10)]));
+    let up = uploads(&pump(&mut sends, true));
+    let upload = proto::Upload("u1".into());
+    let (_, attempt, _) = call(&sends.uploaded(&op, up[0].1, 0, Ok(upload)));
+    sends.answered(&op, attempt, Err(Error::Unconfirmed));
+    // Retried offline: waits to upload again, with the same op.
+    sends.retry(&op, NOW).unwrap();
+    assert!(pump(&mut sends, false).is_empty());
+    assert_eq!(sends.get(&op).unwrap().state, State::Waiting);
+    sends.repaired(S, "Build box");
+    assert_eq!(sends.get(&op).unwrap().state, State::Unconfirmed);
+    assert!(sends.retry(&op, NOW).is_err());
+    sends.connected(S);
+    assert!(pump(&mut sends, true).is_empty());
+}
+
+/// However many a new pairing stops, none is trimmed away: the user sees
+/// each one.
+#[test]
+fn sends_stopped_by_pairing_again_are_never_trimmed() {
+    let mut sends = Sends::default();
+    let count = MAX_FINISHED + 10;
+    let ops: Vec<String> =
+        (0..count).map(|i| sends.add(S, "t1", format!("m{i}"), 0, false, NOW).unwrap()).collect();
+    assert_eq!(pump(&mut sends, false).len(), count);
+    sends.repaired(S, "Build box");
+    // Other finished ones come and trim.
+    for i in 0..MAX_FINISHED + 5 {
+        let op = sends.add(OTHER, "t2", format!("o{i}"), 0, false, NOW).unwrap();
+        let (_, attempt, _) = call(&sends.pump(|s| s == OTHER));
+        sends.answered(&op, attempt, Err(Error::Host { reason: "no".into() }));
+    }
+    for op in &ops {
+        assert_eq!(sends.get(op).map(|s| s.state), Some(State::Unconfirmed), "{op}");
+    }
+    let others = sends.sends.iter().filter(|s| s.server == OTHER).count();
+    assert_eq!(others, MAX_FINISHED, "the rest are trimmed as before");
+}
+
+#[test]
+fn an_unconfirmed_send_from_before_isnt_repeated_after_pairing_again() {
+    let mut sends = Sends::default();
+    let op = sends.add(S, "t1", "hi".into(), 0, false, NOW).unwrap();
+    let (_, attempt, _) = call(&pump(&mut sends, false));
+    sends.answered(&op, attempt, Err(Error::Unconfirmed));
+    // Before: a retry repeats its op.
+    sends.check(&op, Action::Retry).unwrap();
+    assert_eq!(sends.repaired(S, "Build box"), vec![qualify(S, "t1")]);
+    let send = sends.get(&op).unwrap();
+    assert_eq!(send.state, State::Unconfirmed);
+    // Why it won't go again shows at once, not only when Retry is refused.
+    let error = send.error.as_deref().unwrap();
+    assert!(error.contains("Build box was paired again: this may already have run"), "{error}");
+    assert!(sends.retry(&op, NOW).is_err());
+    assert!(pump(&mut sends, true).is_empty());
+}
+
+#[test]
+fn forgetting_then_pairing_again_sends_nothing() {
+    let mut sends = Sends::default();
+    let _ = in_flight(&mut sends);
+    sends.forget_server(S);
+    sends.forget_server(OTHER);
+    assert!(sends.repaired(S, "Build box").is_empty());
+    sends.connected(S);
+    assert!(pump(&mut sends, true).is_empty());
+}
+
+#[test]
+fn a_reconnect_on_the_same_pairing_still_sends_what_waited() {
+    let mut sends = Sends::default();
+    let f = in_flight(&mut sends);
+    // The old link drops: the upload waits for the next connection.
+    let gone = sends.uploaded(&f.uploading.0, f.uploading.1, 0, Err(Error::Disconnected));
+    assert!(gone.is_empty());
+    sends.connected(S);
+    sends.connected(OTHER);
+    // No pairing completed: the new thread's and the parked upload go up
+    // again (the held and sent ones are the link's to replay).
+    let up = uploads(&pump(&mut sends, true));
+    let ops: Vec<&str> = up.iter().map(|(op, _, _)| op.as_str()).collect();
+    assert!(ops.contains(&f.uploading.0.as_str()), "{ops:?}");
+    assert!(ops.contains(&f.new_thread.as_str()), "{ops:?}");
+    assert_eq!(sends.get(&f.held.0).unwrap().state, State::Held);
+    assert_eq!(sends.get(&f.sent.0).unwrap().state, State::Sent);
+}

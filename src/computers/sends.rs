@@ -97,6 +97,10 @@ pub enum What {
 }
 
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one send, each changing on its own: not one state"
+)]
 pub struct Send {
     pub op: String,
     pub server: String,
@@ -125,6 +129,34 @@ pub struct Send {
     /// Counts the times it was handed out: an answer to an earlier time is
     /// stale.
     attempt: u64,
+    /// Its op was handed to a link at least once: it may have reached the
+    /// computer, whatever the link said since (that comes back later, in a
+    /// drain). A new op starts again unhanded.
+    handed: bool,
+    /// Which pairing of its computer it belongs to ([`Sends::repaired`]).
+    pairing: Pairing,
+}
+
+/// Which pairing of its computer a send belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pairing {
+    /// The one there is now.
+    Current,
+    /// One since replaced, finished (failed or unconfirmed) when it was.
+    Old,
+    /// One since replaced, and stopped by that ([`Sends::repaired`]): it
+    /// stays for the user to see until they act on it, never trimmed.
+    Stopped,
+}
+
+impl Send {
+    /// Going again would repeat, on another pairing, an op that may have
+    /// reached the computer under an earlier one. That pairing may be
+    /// another device, and the computer remembers ops per device, so it
+    /// could run twice: refused.
+    fn would_repeat_old_op(&self) -> bool {
+        self.pairing != Pairing::Current && self.handed && !self.spent
+    }
 }
 
 impl Send {
@@ -365,6 +397,8 @@ impl Sends {
             rounds: 0,
             parked: false,
             attempt: 0,
+            handed: false,
+            pairing: Pairing::Current,
         });
         Ok(op)
     }
@@ -482,6 +516,7 @@ impl Sends {
         let send = &mut self.sends[i];
         send.state = State::Held;
         send.attempt += 1;
+        send.handed = true;
         Some(Do::Call {
             server: send.server.clone(),
             op: send.op.clone(),
@@ -601,6 +636,7 @@ impl Sends {
                 // The server lost the uploads before it ran it (and keeps
                 // this answer for the op): up again, with a new op.
                 send.op = new_op();
+                send.handed = false;
                 send.state = State::Waiting;
                 send.rounds += 1;
                 send.attempt += 1;
@@ -655,6 +691,7 @@ impl Sends {
             (Action::Retry | Action::Dismiss, state) if state.active() => {
                 Err("It's still on its way.".into())
             }
+            (Action::Retry, _) if send.would_repeat_old_op() => Err(REPAIRED_UNCONFIRMED.into()),
             (Action::Cancel | Action::Retry | Action::Dismiss, _) => Ok(()),
         }
     }
@@ -684,6 +721,9 @@ impl Sends {
         if send.state.active() {
             return Err("It's still on its way.".into());
         }
+        if send.would_repeat_old_op() {
+            return Err(REPAIRED_UNCONFIRMED.into());
+        }
         if send.reading
             || send.images.len() < usize::try_from(send.image_count).unwrap_or(usize::MAX)
         {
@@ -692,12 +732,15 @@ impl Sends {
         if send.spent {
             send.op = new_op();
             send.spent = false;
+            send.handed = false;
         }
         send.state = State::Waiting;
         send.error = None;
         send.made_ms = now_ms;
         send.rounds = 0;
         send.parked = false;
+        // Going on the pairing there is now, with an op it never had.
+        send.pairing = Pairing::Current;
         send.attempt += 1;
         Ok(())
     }
@@ -710,6 +753,69 @@ impl Sends {
         }
         self.sends.remove(i);
         Ok(())
+    }
+
+    /// Server `server` (named `name`) was paired again: what was on its way
+    /// under the old pairing stops rather than going on the new link, which
+    /// may be another device under the same server id.
+    ///
+    /// - One whose op never went to a link (its images being read or
+    ///   uploaded, or waiting for them) fails, with its text and images kept
+    ///   to send again.
+    /// - One whose op did (held, sent, or retried after it may have run)
+    ///   may have reached the old computer, whatever was last heard: the
+    ///   link says so in a drain the old link's end may never deliver. It's
+    ///   unconfirmed and keeps its op.
+    ///
+    /// Neither, nor one that was already failed or unconfirmed with an op
+    /// that went out, is ever sent again with that op ([`Sends::retry`]
+    /// refuses it). Each stopped one's attempt moves on, so what the old
+    /// link still answers is stale, and it's never trimmed. Returns the
+    /// distinct targets whose state changed.
+    pub fn repaired(&mut self, server: &str, name: &str) -> Vec<String> {
+        let mut changed = Vec::new();
+        for send in self.sends.iter_mut().filter(|s| s.server == server) {
+            match send.state {
+                State::Waiting | State::Uploading if !send.handed => {
+                    fail(send, State::Failed, format!("{name} was paired again: not sent."));
+                }
+                State::Waiting | State::Uploading | State::Held | State::Sent => fail(
+                    send,
+                    State::Unconfirmed,
+                    format!(
+                        "{name} was paired again: it may have reached it before, so it isn't \
+                         sent again."
+                    ),
+                ),
+                State::Failed | State::Unconfirmed => {
+                    if send.pairing == Pairing::Current {
+                        send.pairing = Pairing::Old;
+                    }
+                    if !send.would_repeat_old_op() {
+                        continue;
+                    }
+                    // Say why it won't go again now, not only once Retry is
+                    // refused.
+                    send.error = Some(format!(
+                        "{name} was paired again: this may already have run there, so it isn't \
+                         sent again."
+                    ));
+                    let target = send.target();
+                    if !changed.contains(&target) {
+                        changed.push(target);
+                    }
+                    continue;
+                }
+            }
+            send.pairing = Pairing::Stopped;
+            send.parked = false;
+            send.attempt += 1;
+            let target = send.target();
+            if !changed.contains(&target) {
+                changed.push(target);
+            }
+        }
+        changed
     }
 
     /// Server `server` was forgotten: everything for it goes.
@@ -726,12 +832,14 @@ impl Sends {
         servers
     }
 
-    /// Keep at most [`MAX_FINISHED`] failed or unconfirmed, the newest.
+    /// Keep at most [`MAX_FINISHED`] failed or unconfirmed, the newest,
+    /// besides those a new pairing stopped (the user acts on each).
     fn trim(&mut self) {
-        let finished = self.sends.iter().filter(|s| !s.state.active()).count();
+        let trimmable = |s: &Send| !s.state.active() && s.pairing != Pairing::Stopped;
+        let finished = self.sends.iter().filter(|s| trimmable(s)).count();
         let mut extra = finished.saturating_sub(MAX_FINISHED);
         self.sends.retain(|s| {
-            if extra > 0 && !s.state.active() {
+            if extra > 0 && trimmable(s) {
                 extra -= 1;
                 return false;
             }
@@ -741,6 +849,11 @@ impl Sends {
 }
 
 const GONE: &str = "That send is gone.";
+/// Why a send whose op may have reached its computer under an earlier
+/// pairing isn't sent again ([`Send::would_repeat_old_op`]).
+const REPAIRED_UNCONFIRMED: &str = "It may have reached the computer before it was paired again, \
+                                    so it isn't sent again: dismiss it, and send it anew if it \
+                                    didn't run.";
 
 fn fail(send: &mut Send, state: State, error: String) {
     send.state = state;

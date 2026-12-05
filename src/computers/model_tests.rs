@@ -517,3 +517,27 @@ fn the_old_entry_doesnt_save_over_a_pairing_being_kept() {
     assert_eq!(w.model.list()[0].initials.as_deref(), Some("BM"));
     assert_eq!(w.shelf.saved.lock().unwrap()[0].initials.as_deref(), Some("BM"));
 }
+
+/// Only a completed pairing counts as one (#420): a link made from the kept
+/// key, at launch or after a reconnect, is the same pairing.
+#[test]
+fn only_a_completed_pairing_says_it_was_paired_again() {
+    let mut w = World::new(vec![saved(ID)]);
+    w.secrets.keys.lock().unwrap().insert(ID.into(), key("old"));
+    w.settle();
+    assert_eq!(w.model.take_relinked(), vec![ID.to_owned()]);
+    assert!(w.model.take_repaired().is_empty(), "loaded, not paired");
+    // The link drops and comes back: the same pairing.
+    w.say(0, Some(Connection::Unreachable { reason: "gone".into() }), Vec::new());
+    w.say(0, World::connected(), Vec::new());
+    assert!(w.model.take_repaired().is_empty());
+    // Paired again over it.
+    w.pair("new");
+    assert_eq!(w.model.take_repaired(), vec![ID.to_owned()]);
+    // Forgotten, then paired again.
+    w.act(Action::Forget(ID.into())).unwrap();
+    w.settle();
+    w.pair("newer");
+    assert_eq!(w.model.take_repaired(), vec![ID.to_owned()]);
+    assert!(w.model.take_repaired().is_empty(), "said once");
+}

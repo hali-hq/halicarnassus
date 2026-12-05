@@ -286,6 +286,12 @@ pub struct Computers {
     /// Paired computers given a new link since last asked: what was open
     /// on the old one is opened again on it ([`Computers::take_relinked`]).
     relinked: Vec<String>,
+    /// Computers whose pairing completed (again) since last asked: what was
+    /// on its way under an earlier pairing of the same server id mustn't go
+    /// on the new link ([`Computers::take_repaired`]). A link made from a
+    /// kept key (launch, or reading it again) is the same pairing and isn't
+    /// one. In memory only: a pairing completes while the app runs.
+    repaired: Vec<String>,
 }
 
 impl Computers {
@@ -334,6 +340,12 @@ impl Computers {
         std::mem::take(&mut self.relinked)
     }
 
+    /// Computers whose pairing completed since last asked (a first pairing
+    /// or a new one under a server id already known, forgotten or not).
+    pub fn take_repaired(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.repaired)
+    }
+
     /// Change paired computer `server`'s session, if it has a link now.
     /// Whether it had one.
     pub fn run_on(&self, server: &str, change: Change) -> bool {
@@ -368,6 +380,17 @@ impl Computers {
                 problem: e.problem.clone(),
             })
             .collect()
+    }
+
+    /// Paired computer `server`'s name, as listed.
+    pub fn name(&self, server: &str) -> Option<&str> {
+        self.paired(server).map(|i| self.entries[i].saved.name.as_str())
+    }
+
+    /// Tests: as if `server`'s pairing had just completed.
+    #[cfg(test)]
+    pub fn paired_again_for_test(&mut self, server: &str) {
+        self.repaired.push(server.to_owned());
     }
 
     /// This machine's own device id on paired computer `server`, once loaded
@@ -735,6 +758,7 @@ impl Computers {
         let edited =
             before != (entry.saved.renamed, entry.saved.name.clone(), entry.saved.initials.clone());
         self.relinked.push(server.to_owned());
+        self.repaired.push(server.to_owned());
         if let Some(connection) = entry.connection.clone() {
             self.connection(i, connection);
         }

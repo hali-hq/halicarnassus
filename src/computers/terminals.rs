@@ -314,6 +314,31 @@ fn retire(create: &str, cx: &mut App) {
     }
 }
 
+/// Server `server` was paired again: the creates approved under the old
+/// pairing are retired, and a pane still waiting to open one asks the user
+/// to confirm again. Its create id stays: a confirm on the new pairing
+/// approves it afresh.
+pub fn repaired(server: &str, cx: &mut App) {
+    if cx.has_global::<Approvals>() {
+        cx.global_mut::<Approvals>().0.retain(|_, a| a.server != server);
+    }
+    let ops: Vec<gpui::Entity<CreateOp>> = cx
+        .try_global::<Creates>()
+        .map(|c| c.0.values().filter(|op| op.read(cx).server == server).cloned().collect())
+        .unwrap_or_default();
+    for op in ops {
+        op.update(cx, |op, cx| {
+            // What the old pairing still answers is stale.
+            op.ask += 1;
+            if matches!(op.state, CreateState::Waiting | CreateState::Asking) {
+                op.state = CreateState::Confirm;
+                op.retry = None;
+                cx.notify();
+            }
+        });
+    }
+}
+
 fn approve(approval: Approval, cx: &mut App) {
     let approvals = &mut cx.default_global::<Approvals>().0;
     let now = now_ms();
@@ -349,6 +374,9 @@ pub struct CreateOp {
     drawn: std::time::Instant,
     /// Set after an unanswered ask: no new one until it fires.
     retry: Option<gpui::Task<()>>,
+    /// Counts its asks, in memory: a reply to an earlier one (made before
+    /// the computer was paired again, or before a fresh confirm) is stale.
+    ask: u64,
 }
 
 /// One pane showing a [`CreateOp`] ("New terminal on B" while B opens
@@ -489,6 +517,7 @@ pub fn create_pane(
                 state,
                 drawn: std::time::Instant::now(),
                 retry: None,
+                ask: 0,
             });
             // Panes closed while they asked or failed leave theirs behind:
             // past a few, drop those not opening anything and not drawn
@@ -633,20 +662,25 @@ impl CreateOp {
             return;
         }
         self.state = CreateState::Asking;
+        self.ask += 1;
+        let ask = self.ask;
         cx.notify();
         let request = approval.request();
         let (tx, rx) = futures::channel::oneshot::channel();
         panels::on_session(&approval.server, move |s| s.request(request, tx, None), cx);
         cx.spawn(async move |this, cx| {
             let reply = rx.await;
-            this.update(cx, |pane, cx| pane.answered(&create, reply, cx)).ok();
+            this.update(cx, |pane, cx| pane.answered(&create, ask, reply, cx)).ok();
         })
         .detach();
     }
 
+    /// The reply to ask `ask` for `create`. One to an earlier ask is
+    /// dropped: it may come from a pairing since replaced.
     fn answered(
         &mut self,
         create: &str,
+        ask: u64,
         reply: Result<
             Result<hal_remote_proto::Response, hal_remote_client::Error>,
             futures::channel::oneshot::Canceled,
@@ -654,6 +688,9 @@ impl CreateOp {
         cx: &mut gpui::Context<Self>,
     ) {
         use hal_remote_client::Error;
+        if ask != self.ask {
+            return;
+        }
         match reply {
             Ok(Ok(hal_remote_proto::Response::TerminalCreated { reference })) => {
                 // The pane the user confirmed in: the terminal replaces that
@@ -813,6 +850,8 @@ impl CreateOp {
                 return;
             }
             self.grant(boot, props.create, self.reference.clone(), slot, cx);
+            // A fresh confirm: no earlier ask's reply counts.
+            self.ask += 1;
             self.state = CreateState::Waiting;
             cx.notify();
             return;
@@ -1181,6 +1220,7 @@ mod tests {
             state: CreateState::Confirm,
             drawn: std::time::Instant::now(),
             retry: None,
+            ask: 0,
         })
     }
 
@@ -1209,7 +1249,8 @@ mod tests {
         let reference = format!("terminal:{process}");
         op.update(cx, |op, cx| {
             let reply = Ok(Ok(hal_remote_proto::Response::TerminalCreated { reference }));
-            op.answered(create, reply, cx);
+            let ask = op.ask;
+            op.answered(create, ask, reply, cx);
         });
     }
 
@@ -1373,6 +1414,130 @@ mod tests {
         let same = pane_for(Some(props), context, cx);
         same.update(cx, |pane, _| pane.reference.push('x'));
         assert_eq!(state(&same, cx), CreateState::Confirm);
+    }
+
+    /// A create approved under the old pairing isn't asked of the new one
+    /// (#420): pairing the computer again retires its approvals, and a pane
+    /// waiting to open one asks the user again. Another computer's stays.
+    #[gpui::test]
+    fn pairing_again_retires_approved_creates(cx: &mut gpui::TestAppContext) {
+        use super::super::mirror::ServerState;
+        connected("boot-1", cx);
+        let props = CreateProps::fresh(Some("boot-1".into()));
+        let pane = pane_for(Some(props.clone()), panels::RemoteProps::default(), cx);
+        let elsewhere = pane_for(
+            Some(CreateProps::fresh(Some("boot-1".into()))),
+            panels::RemoteProps::default(),
+            cx,
+        );
+        elsewhere.update(cx, |pane, _| pane.server = "fedcba9876543210".into());
+        cx.update(|cx| {
+            for op in [&pane, &elsewhere] {
+                let reference = op.read(cx).reference.clone();
+                cx.default_global::<Creates>().0.insert(reference, op.clone());
+            }
+        });
+        approved(&pane, "boot-1", cx);
+        approved(&elsewhere, "boot-1", cx);
+        // Offline: waiting to ask once the computer is back.
+        assert_eq!(state(&pane, cx), CreateState::Waiting);
+        cx.update(|cx| repaired(SERVER, cx));
+        assert_eq!(pane.read_with(cx, |pane, _| pane.state.clone()), CreateState::Confirm);
+        cx.update(|cx| {
+            assert!(approval(&props.create, cx).is_none(), "retired");
+            assert_eq!(cx.default_global::<Approvals>().0.len(), 1, "another computer's stays");
+        });
+        // The new pairing connects in the same run of B: nothing is asked.
+        cx.update(|cx| online(ServerState::Connected, cx));
+        assert_eq!(state(&pane, cx), CreateState::Confirm);
+    }
+
+    /// A pane asking when the computer is paired again asks the user again,
+    /// and the old ask's reply, a failure or a success, changes nothing:
+    /// no spinner, no retry, no terminal placed.
+    #[gpui::test]
+    fn an_ask_under_way_when_paired_again_asks_again(cx: &mut gpui::TestAppContext) {
+        use super::super::mirror::ServerState;
+        connected("boot-1", cx);
+        cx.update(|cx| {
+            online(ServerState::Connected, cx);
+            no_layout(cx);
+        });
+        let props = CreateProps::fresh(Some("boot-1".into()));
+        let pane = pane_for(Some(props.clone()), panels::RemoteProps::default(), cx);
+        cx.update(|cx| {
+            let reference = pane.read(cx).reference.clone();
+            cx.default_global::<Creates>().0.insert(reference, pane.clone());
+        });
+        pane.update(cx, |pane, cx| {
+            let create = props.create.clone();
+            pane.grant("boot-1".into(), create, pane.reference.clone(), Some("pane-1".into()), cx);
+        });
+        assert_eq!(state(&pane, cx), CreateState::Asking);
+        let old = pane.read_with(cx, |pane, _| pane.ask);
+        cx.update(|cx| repaired(SERVER, cx));
+        let confirm = |cx: &mut gpui::TestAppContext| {
+            assert_eq!(pane.read_with(cx, |pane, _| pane.state.clone()), CreateState::Confirm);
+            pane.read_with(cx, |pane, _| assert!(pane.retry.is_none()));
+        };
+        confirm(cx);
+        let lost = Ok(Err(hal_remote_client::Error::Disconnected));
+        pane.update(cx, |pane, cx| pane.answered(&props.create, old, lost, cx));
+        confirm(cx);
+        let created = Ok(Ok(hal_remote_proto::Response::TerminalCreated {
+            reference: "terminal:old".into(),
+        }));
+        pane.update(cx, |pane, cx| pane.answered(&props.create, old, created, cx));
+        confirm(cx);
+        cx.run_until_parked();
+        cx.update(|cx| assert!(cx.default_global::<Placed>().0.is_empty(), "nothing placed"));
+        confirm(cx);
+    }
+
+    /// An ask made under the old pairing is answered late, after the
+    /// computer was paired again and the user confirmed the same create on
+    /// the new one: the old reply is stale. It neither takes the new
+    /// approval nor says the terminal opened.
+    #[gpui::test]
+    fn a_reply_from_before_pairing_again_changes_nothing(cx: &mut gpui::TestAppContext) {
+        use super::super::mirror::ServerState;
+        connected("boot-1", cx);
+        cx.update(|cx| {
+            online(ServerState::Connected, cx);
+            no_layout(cx);
+        });
+        let props = CreateProps::fresh(Some("boot-1".into()));
+        let pane = pane_for(Some(props.clone()), panels::RemoteProps::default(), cx);
+        cx.update(|cx| {
+            let reference = pane.read(cx).reference.clone();
+            cx.default_global::<Creates>().0.insert(reference, pane.clone());
+        });
+        approved(&pane, "boot-1", cx);
+        assert_eq!(state(&pane, cx), CreateState::Asking);
+        let old = pane.read_with(cx, |pane, _| pane.ask);
+        cx.update(|cx| repaired(SERVER, cx));
+        // Confirmed again on the new pairing, the same id: asked again.
+        approved(&pane, "boot-1", cx);
+        assert_eq!(state(&pane, cx), CreateState::Asking);
+        let created_reply = |process: &str| {
+            Ok(Ok(hal_remote_proto::Response::TerminalCreated {
+                reference: format!("terminal:{process}"),
+            }))
+        };
+        pane.update(cx, |pane, cx| pane.answered(&props.create, old, created_reply("old"), cx));
+        cx.update(|cx| {
+            assert!(approval(&props.create, cx).is_some(), "the new approval stays");
+            assert!(!cx.default_global::<Completed>().0.iter().any(|r| r.contains(&props.create)));
+        });
+        assert_eq!(pane.read_with(cx, |pane, _| pane.state.clone()), CreateState::Asking);
+        // A late failure of the old ask is stale too.
+        let refused = Ok(Err(hal_remote_client::Error::Host { reason: "no".into() }));
+        pane.update(cx, |pane, cx| pane.answered(&props.create, old, refused, cx));
+        assert_eq!(pane.read_with(cx, |pane, _| pane.state.clone()), CreateState::Asking);
+        // The new ask's own reply counts.
+        cx.update(|cx| created(&pane, &props.create, "new", cx));
+        cx.update(|cx| assert!(approval(&props.create, cx).is_none(), "done"));
+        assert!(matches!(pane.read_with(cx, |pane, _| pane.state.clone()), CreateState::Failed(_)));
     }
 
     /// After this app restarts there are no approvals: a waiting pane asks

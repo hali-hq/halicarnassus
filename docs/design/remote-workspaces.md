@@ -286,17 +286,25 @@ thread's project isn't known yet.
 server id that was already paired, or was paired before it was forgotten, A's host stops what
 was on its way under the old pairing instead of sending it on the new link:
 
-- held sends, new threads and messages alike, whether waiting, uploading or held: they stop
-  with "Ada's MacBook Pro was paired again: not sent", and the draft or text stays intact to
-  send again;
-- sends that already went out on the old link without an answer become unconfirmed, and are not
-  repeated;
-- uploads in progress are dropped;
+- sends never handed to the old link (new threads and messages alike, their images being read
+  or uploaded, or waiting for that) stop with "Ada's MacBook Pro was paired again: not sent",
+  and the draft or text stays intact to send again;
+- sends already handed to the old link, held or gone out, become unconfirmed and keep their op,
+  whatever the link last said: it may have written one before this side heard. They can't be
+  retried on the new pairing, which is a new device to B, so their op could run twice. The
+  same goes for a failed or unconfirmed send from the old pairing whose op went out, and it
+  says so at once ("Ada's MacBook Pro was paired again: this may already have run there");
+- uploads in progress are dropped, and what the old link still answers is ignored;
 - terminal create approvals are retired, so a pane still creating asks for the confirm again.
 
-All of these are in memory only, and the host already gets a hook when a server is paired again
-(`take_relinked`, `src/computers/mod.rs:254`). So this needs no pairing generation, no persisted
-field and no WIT field. A pairing can only complete while the app runs, and in-flight actions
+Drafts stay intact when the computer is paired again without Forget. An explicit Forget keeps
+its existing behaviour: it drops that computer's pending sends and drafts, so after Forget and
+a new pairing nothing is left to go out.
+
+All of these are in memory only. A completed pairing queues its server
+(`Computers::take_repaired`, beside the relink hook `take_relinked`), and `stop_repaired`
+(`src/computers/mod.rs`) handles it before anything can pump sends. So this needs no pairing
+generation, no persisted field and no WIT field. A pairing can only complete while the app runs, and in-flight actions
 don't outlive the app, so nothing needs remembering across a restart. Today `panels::relinked`
 reopens the old pairing's mounts on the new link, and that stays: panes carry over by decision.
 #420 covers the in-flight part.
@@ -421,8 +429,9 @@ input`. Screenshots come from those instances.
 0. **Separate issues, for gaps that predate this feature:**
    - **#420, A: a new pairing stops in-flight actions** (section 5). It blocks stage 1. Test:
      hold a message, a new thread with an image and an approved create while B is offline, then
-     pair B again, with and without forgetting first. Nothing goes out on the new link, and each
-     stops with its draft intact.
+     pair B again, with and without forgetting first. Nothing goes out on the new link. Without
+     Forget, what was never handed to the link stops with its draft intact, and what was handed
+     out is unconfirmed and can't be retried there; Forget drops them, as it already did.
    - **#421, B: recheck the target of `TerminalCreate` and `NewThread` right before acting.**
      It blocks stages 1 and 3.
 1. **Tag, label, marks and the draft gate** (`plugins/layouts`, SDK `this_device_mark` and
@@ -511,9 +520,11 @@ These were the note's open questions. The sections above follow them.
    inactive state and no "Use with <computer>" step. The workspace's panes and shell record
    carry over to the new pairing. **The risk is accepted:** a different device paired under the
    same server id inherits the workspace (section 8). What still doesn't cross pairings is what
-   was on its way under the old one: held new-thread sends and messages, uploads and create
-   approvals stop, with the draft intact (section 5, #420). The rejected option was one click per
-   workspace to rebind it after a new pairing, with a pairing generation in the WIT and in
+   was on its way under the old one: new-thread sends and messages, uploads and create
+   approvals stop. Without Forget, the drafts stay intact, and sends already handed to the old
+   link become unconfirmed and aren't retried on the new one; an explicit Forget still drops
+   that computer's pending sends and drafts (section 5, #420). The rejected option was one
+   click per workspace to rebind it after a new pairing, with a pairing generation in the WIT and in
    layouts' saved state.
 
 ## 12. Review changes (Astra, `f38225f9`)
@@ -521,7 +532,9 @@ These were the note's open questions. The sections above follow them.
 - **Must, pairing continuity:** first handled in `f1fa8f7c` with a pairing generation and a
   one-click rebind. The user then chose automatic carry-over (decision 5), so the generation,
   the WIT field, the layouts `pairings` map and the rebind step are gone. Kept: in-flight
-  actions from the old pairing don't go out on the new link, and stop with their drafts intact.
+  actions from the old pairing don't go out on the new link: they stop with their drafts intact
+  when paired again without Forget, and sends handed to the old link stay unconfirmed, never
+  retried on the new one (an explicit Forget still drops them).
   That's done in A's host on its existing relink hook, as #420 (sections 5, 8). The inherited
   workspace is stated as an accepted risk.
 - **Must, terminal context isn't provenance:** ctrl-` reuses only the shell a confirmed create in

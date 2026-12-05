@@ -54,6 +54,9 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(test)]
 pub(crate) use mirror::ServerInfo;
+
+#[cfg(test)]
+mod repair_tests;
 pub use mirror::{Presence, ServerState};
 pub use model::{Action, Listed, State};
 
@@ -246,6 +249,9 @@ fn settle(cx: &mut App) {
             .detach();
         }
     }
+    // Before `sync_servers`, which pumps: nothing on its way under an
+    // earlier pairing goes on the new link.
+    stop_repaired(cx);
     if cx.global_mut::<Global_>().model.take_changed() {
         crate::plugins::settings_changed(cx);
         sync_servers(cx);
@@ -263,6 +269,22 @@ fn settle(cx: &mut App) {
         for thread in live {
             model.run_on(&server, Box::new(move |s| s.open_thread(thread)));
         }
+    }
+}
+
+/// Stop what was on its way under an earlier pairing of each computer whose
+/// pairing completed since last asked (#420). It has to run before anything
+/// pumps sends: `settle` runs it right after a pairing completes, and
+/// [`actions::pump`] first of all, so nothing reaches the new link before.
+pub(super) fn stop_repaired(cx: &mut App) {
+    if !cx.has_global::<Global_>() {
+        return;
+    }
+    for server in cx.global_mut::<Global_>().model.take_repaired() {
+        let model = &cx.global::<Global_>().model;
+        let name = model.name(&server).unwrap_or("The computer").to_owned();
+        actions::repaired(&server, &name, cx);
+        terminals::repaired(&server, cx);
     }
 }
 

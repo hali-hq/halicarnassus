@@ -309,6 +309,8 @@ fn read_images(images: &[ToSend]) -> Result<Vec<Image>, String> {
 
 /// Hand out what can go now, and arm the timer for what waits.
 pub fn pump(cx: &mut App) {
+    // Whatever a pairing completed since stops first: never on the new link.
+    super::stop_repaired(cx);
     let connected: HashSet<String> = super::mirror(cx)
         .map(|m| {
             m.servers()
@@ -960,6 +962,17 @@ fn post(server: &str, alert: Alert, cx: &mut App) {
         }
         Alert::Withdraw { key } => notifications::withdraw(SOURCE, &key, cx),
     }
+}
+
+/// Server `server` (named `name`) was paired again: its sends from the old
+/// pairing stop, their drafts and text kept ([`sends::Sends::repaired`]).
+pub fn repaired(server: &str, name: &str, cx: &mut App) {
+    let Some(acting) = acting_of(cx) else { return };
+    let targets = acting.sends.repaired(server, name);
+    for target in &targets {
+        touch(target, cx);
+    }
+    arm(cx);
 }
 
 /// Server `server` was forgotten: its sends, drafts, alerts, models, pins
