@@ -1828,6 +1828,15 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
         | Request::ViewKey { .. }
         | Request::FocusView { .. }
         | Request::ViewKeybindings { .. }
+        | Request::TerminalCreate { .. }
+        | Request::TerminalAttach { .. }
+        | Request::TerminalDetach { .. }
+        | Request::TerminalAck { .. }
+        | Request::TerminalSize { .. }
+        | Request::TerminalKey { .. }
+        | Request::TerminalText { .. }
+        | Request::TerminalPaste { .. }
+        | Request::TerminalMouse { .. }
         | Request::ViewHover { .. }
         | Request::ViewSlide { .. }
         | Request::ViewSplit { .. }

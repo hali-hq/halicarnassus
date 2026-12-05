@@ -1433,6 +1433,8 @@ fn a_computer_always_gets_desktop_views_and_a_phone_never() {
     let (mac, token) = pair_computer(&mut fixture);
     let welcome = connect(&mut fixture, &mac, &token, Feature::ALL.to_vec());
     assert!(welcome.features.contains(&Feature::DesktopViews));
+    assert!(welcome.features.contains(&Feature::TerminalInput), "terminals with panels");
+    assert!(welcome.features.contains(&Feature::TerminalCreate));
     assert!(welcome.features.contains(&Feature::DesktopEvents));
     assert_eq!(welcome.computer_catalog.map(|c| c.panels.len()), Some(1));
     // The same pairing from an older client that doesn't say it's a
@@ -1449,6 +1451,8 @@ fn a_computer_always_gets_desktop_views_and_a_phone_never() {
     fixture.connected();
     let welcome = connect(&mut fixture, &phone, &token, Feature::ALL.to_vec());
     assert!(!welcome.features.contains(&Feature::DesktopViews));
+    assert!(!welcome.features.contains(&Feature::TerminalInput), "never a phone's");
+    assert!(!welcome.features.contains(&Feature::TerminalCreate));
     assert!(!welcome.features.contains(&Feature::DesktopEvents));
     assert_eq!(welcome.computer_catalog, None);
     // Paired before kinds were kept: a phone's, even saying it's a computer,
@@ -1458,6 +1462,8 @@ fn a_computer_always_gets_desktop_views_and_a_phone_never() {
     let welcome = connect(&mut fixture, &old, &token, Feature::ALL.to_vec());
     assert!(!welcome.features.contains(&Feature::DesktopViews));
     assert!(!welcome.features.contains(&Feature::DesktopEvents));
+    assert!(!welcome.features.contains(&Feature::TerminalInput), "unknown kind: no terminals");
+    assert!(!welcome.features.contains(&Feature::TerminalCreate));
     let welcome = connect(&mut fixture, &old, &token, Feature::ALL.to_vec());
     assert!(!welcome.features.contains(&Feature::DesktopViews), "not learned from a hello");
     fixture.shared.devices.lock().as_mut().unwrap().revoke(&old);

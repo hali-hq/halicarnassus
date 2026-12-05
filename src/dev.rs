@@ -77,6 +77,21 @@
 //! - `HAL_ASSUME_FOCUSED=1`           count the window as focused for the modifier hint
 //!   (`set-modifier-hint`), so a test instance in the background shows it; hold
 //!   modifiers with `hal modifiers cmd-shift`
+//! - `HAL_CLIPBOARD_FILE=/tmp/x/clip` the clipboard of terminals (copy, paste, a program's
+//!   OSC 52 write) and of a paired computer's copy effect is this file, never the
+//!   pasteboard: tests never touch the user's clipboard
+//! - `HAL_TERMINAL_INPUT="3:{\"text\":\"ls\\r\"}"` user input into the focused remote
+//!   terminal (else the newest), through its own entry points: `text`, `key` (+ `mods`),
+//!   `paste`, `mouse` (`row`, `col`, `kind`, `button`), `mark` then `commit` (IME), `focus`
+//!   (a focus change). Steps are separated by newlines (JSON has commas). Launch time only
+//! - `HAL_TERMINAL_DUMP="20:/tmp/x/dump.json"` write every terminal's screen as JSON then:
+//!   on a host, its PTYs' cores; on a computer showing another's, the panes' models
+//!   (text, cursor, modes, palette, history numbers)
+//! - `HAL_TERMINAL_PROBE="500"` measure input latency on the focused remote terminal (whose
+//!   program echoes nothing itself: `stty -echo; cat`): that many uniquely tagged strings,
+//!   each waiting for its echo (2 s at most); p50, p95 and max go to the log
+//! - `HAL_DROP_REPLY="terminal_create:1"` (a host) close the connection instead of sending
+//!   the nth reply to that kind of request: a lost reply, for retries
 //! - `HAL_GRANT_ALL=1`                 allow every capability a plugin asks for ("process", "read-files", "threads"…)
 //! - `HAL_DEV_COMPUTERS=1`            let `hal computers` pair, confirm, rename and forget computers
 //!   (Settings → Remote's actions), so two test instances pair without the UI:
@@ -294,6 +309,7 @@ pub fn install(window: Option<WindowHandle<Root>>, cx: &mut App) {
     if let Some(secs) = env_secs("HAL_FRAMES_TEST_AT") {
         timeline.push((secs, Step::FramesTest));
     }
+    crate::dev_terminals::install(window.map(Into::into), cx);
     if timeline.is_empty() {
         return;
     }

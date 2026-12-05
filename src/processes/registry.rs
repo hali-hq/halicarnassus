@@ -4,7 +4,7 @@
 
 use std::{
     collections::HashMap,
-    io::{Read as _, Write as _},
+    io::Read as _,
     os::{
         fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
         unix::process::CommandExt as _,
@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -22,8 +22,12 @@ use std::{
 use super::{
     Chunk,
     ring::{Ring, TitleScanner},
+    size::{Pref, Side},
+    stdin::{Stdin, USER_LANE},
+    term_core::{Size, TermCore},
+    term_link::{ClipboardWrite, ReaderTerm, Subscription, TermShared, Waker},
 };
-use crate::plugins::runtime::t;
+use crate::{plugins::runtime::t, ui::terminal::colors::Palette};
 
 /// (plugin id, process id).
 pub type Key = (String, String);
@@ -53,6 +57,9 @@ pub struct Registry {
     procs: Mutex<HashMap<Key, Arc<Proc>>>,
     notify: Notifier,
     serial: AtomicU64,
+    /// The theme's terminal colours, which new terminal cores answer
+    /// colour queries with (set from the main thread).
+    palette: Mutex<Option<Palette>>,
 }
 
 struct Proc {
@@ -69,9 +76,21 @@ struct Proc {
     /// writer keeps it until its channel closes. Not a copy: that would keep the child's
     /// stdin open after we close it.
     in_fd: RawFd,
-    /// Feeds the writer thread; `None` once stdin is closed.
-    input: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
     shared: Arc<Shared>,
+}
+
+impl Drop for Proc {
+    /// Forgotten, killed with its plugin or dropped at quit: the writer
+    /// thread waits on stdin's lanes, so close them, or it (with stdin, the
+    /// output ring and the wake pipes it keeps alive) lives on for good.
+    /// What's queued is dropped: nobody wants it written any more.
+    fn drop(&mut self) {
+        let input = self.shared.input.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(input) = input {
+            input.drain_user(Duration::ZERO);
+            input.close();
+        }
+    }
 }
 
 /// What the reader/waiter threads share with the registry.
@@ -95,6 +114,10 @@ struct Shared {
     reader_done: AtomicBool,
     /// A write to stdin failed (the child closed it, or exited): later ones would too.
     stdin_broken: AtomicBool,
+    /// Feeds the writer thread; `None` once stdin is closed.
+    input: Mutex<Option<Arc<Stdin>>>,
+    /// A PTY's terminal core, as the rest of the app sees it.
+    term: Option<Arc<TermShared>>,
     notify: Notifier,
 }
 
@@ -119,7 +142,27 @@ pub struct ProcHandoff {
     pub exit: Option<Option<i32>>,
     /// Reaped already, with this code.
     pub reaped: Option<Option<i32>>,
+    /// A PTY's terminal modes, which its output buffer may no longer show
+    /// (the ring wrapped). Earlier builds wrote none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub term: Option<TermHandoff>,
 }
+
+/// What a PTY's terminal core hands the next build, which rebuilds it from
+/// the output buffer and then applies these.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TermHandoff {
+    /// [`hal_remote_proto::term::mode`] bits: the input modes and whether
+    /// the alternate screen is active.
+    pub modes: u64,
+    /// The core wasn't sure which buffer the program is in (an earlier
+    /// restart lost the switch): nor is the next.
+    #[serde(default)]
+    pub uncertain: bool,
+}
+
+/// How long a restart in place waits for queued user input to be written.
+const INPUT_DRAIN: Duration = Duration::from_millis(300);
 
 impl ProcHandoff {
     /// The descriptors it hands over.
@@ -162,7 +205,31 @@ pub struct Listed {
 
 impl Registry {
     pub fn new(notify: Notifier) -> Self {
-        Registry { procs: Mutex::default(), notify, serial: AtomicU64::new(1) }
+        Registry {
+            procs: Mutex::default(),
+            notify,
+            serial: AtomicU64::new(1),
+            palette: Mutex::new(None),
+        }
+    }
+
+    /// The theme's terminal colours changed: tell every terminal core.
+    pub fn set_palette(&self, palette: &Palette) {
+        let mut current = self.palette.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.as_ref() == Some(palette) {
+            return;
+        }
+        *current = Some(*palette);
+        drop(current);
+        for proc in self.procs.lock().unwrap_or_else(PoisonError::into_inner).values() {
+            if let Some(term) = &proc.shared.term {
+                term.ask(|inbox| inbox.palette = Some(*palette));
+            }
+        }
+    }
+
+    fn palette(&self) -> Palette {
+        self.palette.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or_else(Palette::current)
     }
 
     fn get(&self, plugin: &str, id: &str) -> Option<Arc<Proc>> {
@@ -182,7 +249,7 @@ impl Registry {
             ));
         }
         let serial = self.serial.fetch_add(1, Ordering::Relaxed);
-        let proc = start(key.clone(), serial, opts, self.notify.clone())?;
+        let proc = start(key.clone(), serial, &opts, &self.palette(), self.notify.clone())?;
         procs.insert(key, Arc::new(proc));
         Ok(())
     }
@@ -241,8 +308,10 @@ impl Registry {
         Some(Chunk { data, start, end })
     }
 
-    /// Queue bytes for the process's input. Never blocks: a writer thread
-    /// does the actual writing.
+    /// Queue bytes for the process's input (its user lane). Never blocks:
+    /// a writer thread does the actual writing. Never refused for size:
+    /// only a paired computer's input ([`Self::write_remote`]) is bounded by
+    /// [`USER_LANE`].
     pub fn write(&self, plugin: &str, id: &str, data: &[u8]) -> Result<(), String> {
         let proc = self.get(plugin, id).ok_or_else(|| format!("There's no process “{id}”."))?;
         if proc.shared.out.lock().unwrap().exit.is_some() {
@@ -252,21 +321,166 @@ impl Registry {
         if proc.shared.stdin_broken.load(Ordering::Acquire) {
             return Err(closed());
         }
-        let input = proc.input.lock().unwrap();
-        let sender = input.as_ref().ok_or_else(closed)?;
-        sender.send(data.to_vec()).map_err(|_| closed())
+        let input = proc
+            .shared
+            .input
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(closed)?;
+        input.user(data).map_err(|err| match err {
+            super::stdin::BUSY => err.to_owned(),
+            _ => closed(),
+        })
+    }
+
+    /// Queue remote input (a paired computer's) for the process: refused
+    /// while a restart in place drains its input, otherwise as [`Self::write`].
+    pub fn write_remote(
+        &self,
+        plugin: &str,
+        id: &str,
+        handle: u64,
+        data: &[u8],
+    ) -> Result<(), String> {
+        let proc = self.get(plugin, id).ok_or_else(|| format!("There's no process “{id}”."))?;
+        if proc.shared.out.lock().unwrap_or_else(PoisonError::into_inner).exit.is_some()
+            || proc.shared.stdin_broken.load(Ordering::Acquire)
+        {
+            return Err(format!("The process “{id}” has exited."));
+        }
+        let input = proc.shared.input.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let input = input.ok_or_else(|| format!("The input of “{id}” is closed."))?;
+        if input.frozen() {
+            return Err(super::stdin::BUSY.to_owned());
+        }
+        input.user_from(Some(handle), data).map_err(str::to_owned)
+    }
+
+    /// Take back what paired computer handle `handle` queued for the
+    /// process and the writer hasn't taken yet.
+    pub fn purge_remote(&self, plugin: &str, id: &str, handle: u64) {
+        let Some(proc) = self.get(plugin, id) else { return };
+        let input = proc.shared.input.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let Some(input) = input {
+            input.purge(handle);
+        }
+    }
+
+    /// Queue an answer to the program's query on its reply lane, which the
+    /// writer drains before user input. False: dropped (closed, or full).
+    #[cfg(test)]
+    pub fn reply(&self, plugin: &str, id: &str, data: &[u8]) -> bool {
+        let Some(proc) = self.get(plugin, id) else { return false };
+        reply(&proc.shared, data)
+    }
+
+    /// Follow a PTY's screen: the reader publishes while someone does, and
+    /// calls `waker` (on its thread) after each screen. `None` for a
+    /// process that isn't on a PTY (or isn't there).
+    pub fn subscribe(&self, plugin: &str, id: &str, waker: Waker) -> Option<Subscription> {
+        let proc = self.get(plugin, id)?;
+        Some(Subscription::new(proc.shared.term.clone()?, waker))
+    }
+
+    /// The PTY's input-relevant modes ([`hal_remote_proto::term::mode`]
+    /// bits), as of the last output its core parsed.
+    #[cfg(test)]
+    pub fn modes(&self, plugin: &str, id: &str) -> Option<u64> {
+        Some(self.get(plugin, id)?.shared.term.as_ref()?.modes())
+    }
+
+    /// `side`'s preferred size for a PTY (see [`super::size`]); applied if
+    /// it's the owner's.
+    pub fn size_prefer(&self, plugin: &str, id: &str, side: Side, pref: Pref) {
+        self.arbitrate(plugin, id, |a| a.prefer(side, pref));
+    }
+
+    /// [`Self::size_prefer`], and the size applied after it (rows, cols):
+    /// one lookup, for a window that states its preference every frame.
+    pub fn size_prefer_applied(
+        &self,
+        plugin: &str,
+        id: &str,
+        side: Side,
+        pref: Pref,
+    ) -> Option<(u16, u16)> {
+        self.arbitrate(plugin, id, |a| {
+            a.prefer(side, pref);
+            a.applied().map(|a| (a.size.rows, a.size.cols))
+        })
+        .flatten()
+    }
+
+    /// `side` is active on a PTY: its preference wins from now on. Applied
+    /// (the PTY resized) before this returns, so its input that follows
+    /// is written at its size.
+    pub fn size_claim(&self, plugin: &str, id: &str, side: Side) {
+        self.arbitrate(plugin, id, |a| a.claim(side));
+    }
+
+    /// `side` stopped showing a PTY.
+    pub fn size_release(&self, plugin: &str, id: &str, side: Side) {
+        self.arbitrate(plugin, id, |a| a.release(side));
+    }
+
+    /// The size a PTY's arbiter applied last.
+    pub fn size_applied(&self, plugin: &str, id: &str) -> Option<(u16, u16)> {
+        let size = self.get(plugin, id)?.shared.term.as_ref()?.applied_size()?;
+        Some((size.rows, size.cols))
+    }
+
+    fn arbitrate<R>(
+        &self,
+        plugin: &str,
+        id: &str,
+        f: impl FnOnce(&mut super::size::SizeArbiter) -> R,
+    ) -> Option<R> {
+        let proc = self.get(plugin, id)?;
+        let term = proc.shared.term.as_ref()?;
+        let (result, apply) = term.arbitrate(f);
+        if let (Some(apply), Some(master)) = (apply, &proc.master) {
+            set_winsize(master.as_raw_fd(), apply.size.rows, apply.size.cols);
+        }
+        Some(result)
+    }
+
+    /// A PTY's terminal core, as the rest of the app sees it.
+    pub fn term(&self, plugin: &str, id: &str) -> Option<Arc<TermShared>> {
+        self.get(plugin, id)?.shared.term.clone()
+    }
+
+    /// A clipboard write the PTY's program made, if one is waiting.
+    pub fn take_clipboard(&self, key: &Key) -> Option<ClipboardWrite> {
+        self.procs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)?
+            .shared
+            .term
+            .as_ref()?
+            .take_clipboard()
+    }
+
+    /// The process's serial: a new one under the same id has another.
+    pub fn serial(&self, plugin: &str, id: &str) -> Option<u64> {
+        Some(self.get(plugin, id)?.shared.serial)
     }
 
     /// Piped: close stdin (EOF). PTY: send ^D, the terminal's EOF.
     pub fn close_stdin(&self, plugin: &str, id: &str) {
         let Some(proc) = self.get(plugin, id) else { return };
-        let mut input = proc.input.lock().unwrap();
+        let input = proc.shared.input.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if proc.master.is_some() {
-            if let Some(sender) = input.as_ref() {
-                let _ = sender.send(vec![0x04]);
+            if let Some(lanes) = input {
+                // Busy: the ^D is dropped, as a key would be.
+                lanes.user(&[0x04]).ok();
             }
         } else {
-            input.take();
+            let taken = proc.shared.input.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(input) = taken {
+                input.close();
+            }
         }
     }
 
@@ -280,8 +494,17 @@ impl Registry {
         (rc == 0 && size.ws_row > 0 && size.ws_col > 0).then_some((size.ws_row, size.ws_col))
     }
 
+    /// A plugin's own resize (`process-resize`). A terminal's size is its
+    /// arbiter's: this is this computer's preference, like its window's.
     pub fn resize(&self, plugin: &str, id: &str, rows: u16, cols: u16) {
         let Some(proc) = self.get(plugin, id) else { return };
+        if let Some(term) = &proc.shared.term {
+            let cell_px = term.applied_cell_px().unwrap_or((0, 0));
+            let pref = super::size::Pref { size: Size { rows, cols }, cell_px, seq: 0 };
+            drop(proc);
+            self.size_prefer(plugin, id, Side::Local, pref);
+            return;
+        }
         if let Some(master) = &proc.master {
             set_winsize(master.as_raw_fd(), rows, cols);
         }
@@ -342,6 +565,13 @@ impl Registry {
             if pause && !proc.shared.pause.load(Ordering::Acquire) {
                 proc.shared.parked.store(false, Ordering::Release);
             }
+            // A restart that didn't happen takes input again.
+            if !pause
+                && let Some(input) =
+                    proc.shared.input.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+            {
+                input.thaw();
+            }
             proc.shared.pause.store(pause, Ordering::Release);
         }
     }
@@ -357,6 +587,19 @@ impl Registry {
     /// paused and parked.
     pub fn handoff(&self, dir: &std::path::Path) -> std::io::Result<Vec<ProcHandoff>> {
         let procs = self.procs.lock().unwrap();
+        // No more input is taken; what's queued gets a moment to be
+        // written, then is dropped: never written twice, by both builds.
+        let deadline = Instant::now() + INPUT_DRAIN;
+        for ((plugin, id), proc) in procs.iter() {
+            let input = proc.shared.input.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(input) = input {
+                input.freeze();
+                let dropped = input.drain_user(deadline.saturating_duration_since(Instant::now()));
+                if dropped > 0 {
+                    log!("[processes] {plugin}/{id}: dropped {dropped} bytes of input at restart");
+                }
+            }
+        }
         let mut out = Vec::new();
         for (n, ((plugin, id), proc)) in procs.iter().enumerate() {
             let ring_file = dir.join(format!("process-{n}.bin"));
@@ -365,7 +608,13 @@ impl Registry {
             std::fs::write(&ring_file, &data)?;
             // Stdin goes along only while it's open: once `input` is `None` the writer may
             // have closed it, and its number may be someone else's.
-            let in_fd = proc.input.lock().unwrap().is_some().then_some(proc.in_fd);
+            let in_fd = proc
+                .shared
+                .input
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+                .then_some(proc.in_fd);
             out.push(ProcHandoff {
                 plugin: plugin.clone(),
                 id: id.clone(),
@@ -382,6 +631,10 @@ impl Registry {
                 title: o.title.clone(),
                 exit: o.exit,
                 reaped: *proc.shared.reaped_code.lock().unwrap(),
+                term: proc.shared.term.as_ref().map(|term| {
+                    let modes = term.modes();
+                    TermHandoff { modes, uncertain: term.uncertain() }
+                }),
             });
         }
         // Only once nothing can fail: an error above leaves every descriptor
@@ -401,7 +654,7 @@ impl Registry {
             let data = std::fs::read(&h.ring_file).unwrap_or_default();
             let _ = std::fs::remove_file(&h.ring_file);
             let key: Key = (h.plugin.clone(), h.id.clone());
-            match adopt_one(key.clone(), h, data, self.notify.clone()) {
+            match adopt_one(key.clone(), h, data, &self.palette(), self.notify.clone()) {
                 Ok(proc) => {
                     proc.shared.poke();
                     procs.insert(key, Arc::new(proc));
@@ -494,7 +747,14 @@ impl Proc {
 
 // ---- Starting ------------------------------------------------------------------------
 
-fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Result<Proc, String> {
+#[expect(clippy::too_many_lines, reason = "one spawn, piped or on a PTY, step by step")]
+fn start(
+    key: Key,
+    serial: u64,
+    opts: &t::SpawnOptions,
+    palette: &Palette,
+    notify: Notifier,
+) -> Result<Proc, String> {
     let command = if opts.command.is_empty() {
         let shell = std::env::var("SHELL")
             .ok()
@@ -531,6 +791,13 @@ fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Resu
         cmd.env(k, v);
     }
 
+    let describe = |err: std::io::Error| format!("Couldn't start {}: {err}", command[0]);
+    let term = match opts.pty {
+        Some(_) => Some(Arc::new(TermShared::new().map_err(describe)?)),
+        None => None,
+    };
+    let core =
+        opts.pty.map(|(rows, cols)| NewCore::new(TermCore::new(Size { rows, cols }, palette)));
     let shared = Arc::new(Shared {
         key,
         serial,
@@ -548,10 +815,11 @@ fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Resu
         parked: AtomicBool::new(false),
         reader_done: AtomicBool::new(false),
         stdin_broken: AtomicBool::new(false),
+        input: Mutex::new(None),
+        term,
         notify,
     });
 
-    let describe = |err: std::io::Error| format!("Couldn't start {}: {err}", command[0]);
     let (child, output, input, master): (
         std::process::Child,
         std::fs::File,
@@ -617,18 +885,24 @@ fn start(key: Key, serial: u64, opts: t::SpawnOptions, notify: Notifier) -> Resu
             out_fd: output.try_clone().map_err(describe)?.into(),
             in_fd: input.as_raw_fd(),
             master,
-            input: Mutex::new(None),
             shared,
         },
         output,
         Some(input),
         None,
+        core,
     )
     .map_err(describe)
 }
 
 /// Take over a process an earlier build of the app handed over.
-fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::io::Result<Proc> {
+fn adopt_one(
+    key: Key,
+    h: ProcHandoff,
+    data: Vec<u8>,
+    palette: &Palette,
+    notify: Notifier,
+) -> std::io::Result<Proc> {
     // SAFETY: the handoff passed these descriptors to us, open, and nothing
     // else in this process uses them: the last build kept each one open while
     // it was listed (see `Proc::out_fd`, `Proc::in_fd`), so no two share a number.
@@ -644,6 +918,19 @@ fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::
     }
     let mut ring = Ring::new(BUFFER_BYTES);
     ring.restore(h.ring_start, &data);
+    let (term, core) = match &master {
+        Some(master) => {
+            let (rows, cols) = winsize_of(master.as_raw_fd()).unwrap_or((24, 80));
+            // Rebuilt from what's buffered by its reader, not here: a full
+            // ring takes tens of milliseconds to parse.
+            let core = NewCore {
+                core: TermCore::new(Size { rows, cols }, palette),
+                replay: Some(Replay { data, term: h.term }),
+            };
+            (Some(Arc::new(TermShared::new()?)), Some(core))
+        }
+        None => (None, None),
+    };
     let shared = Arc::new(Shared {
         key,
         serial: h.serial,
@@ -661,6 +948,8 @@ fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::
         parked: AtomicBool::new(false),
         reader_done: AtomicBool::new(false),
         stdin_broken: AtomicBool::new(false),
+        input: Mutex::new(None),
+        term,
         notify,
     });
     run(
@@ -672,48 +961,107 @@ fn adopt_one(key: Key, h: ProcHandoff, data: Vec<u8>, notify: Notifier) -> std::
             out_fd: output.try_clone()?.into(),
             in_fd: h.in_fd.unwrap_or(-1),
             master,
-            input: Mutex::new(None),
             shared,
         },
         output,
         input,
         h.reaped,
+        core,
     )
 }
 
 /// Start the reader, writer and waiter threads for a process. `reaped`: it
 /// was already waited for (by an earlier build), with this code.
-/// `input`: stdin, `None` if it was closed already.
+/// `input`: stdin, `None` if it was closed already. `core`: a PTY's
+/// terminal core, which the reader takes.
+/// A PTY's terminal core for its reader, and what to rebuild it from first.
+struct NewCore {
+    core: TermCore,
+    /// After a restart in place: the output buffer and the modes the last
+    /// build's core had.
+    replay: Option<Replay>,
+}
+
+struct Replay {
+    data: Vec<u8>,
+    term: Option<TermHandoff>,
+}
+
+impl NewCore {
+    fn new(core: TermCore) -> Self {
+        NewCore { core, replay: None }
+    }
+
+    /// Until the reader has rebuilt it: the last build's modes, and unsure
+    /// of the screen (paste and the mouse wait).
+    fn announce(&self, shared: &TermShared) {
+        match &self.replay {
+            Some(replay) => {
+                shared.set_modes(replay.term.map_or(0, |t| t.modes));
+                shared.set_uncertain(true);
+            }
+            None => {
+                shared.set_modes(self.core.modes());
+                shared.set_uncertain(self.core.uncertain());
+            }
+        }
+    }
+
+    /// On the reader's thread: replayed (with no effects: those queries
+    /// were answered, that clipboard written, by the last build), the
+    /// modes restored, and said.
+    fn build(self, shared: &Arc<TermShared>) -> ReaderTerm {
+        let mut core = self.core;
+        if let Some(replay) = self.replay {
+            core.feed(&replay.data, false);
+            if let Some(term) = replay.term {
+                let alt = term.modes & hal_remote_proto::term::mode::ALT_SCREEN != 0;
+                core.restore_modes(term.modes, alt);
+                if term.uncertain {
+                    core.keep_uncertain();
+                }
+            }
+        }
+        shared.set_modes(core.modes());
+        shared.set_uncertain(core.uncertain());
+        ReaderTerm::new(core, shared.clone())
+    }
+}
+
 fn run(
-    mut proc: Proc,
+    proc: Proc,
     output: std::fs::File,
     input: Option<std::fs::File>,
     reaped: Option<Option<i32>>,
+    core: Option<NewCore>,
 ) -> std::io::Result<Proc> {
     let is_pty = proc.master.is_some();
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    let reader_shared = proc.shared.clone();
-    std::thread::Builder::new()
-        .name("process-out".into())
-        .spawn(move || read_output(output, is_pty, &reader_shared, done_tx))?;
-
-    if let Some(mut input) = input {
-        let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
+    // The writer (and its reply lane) first: the core answers queries from
+    // the first output on.
+    if let Some(input) = input {
+        let lanes = Arc::new(Stdin::new(is_pty.then_some(USER_LANE)));
+        let writer = lanes.clone();
         let writer_shared = proc.shared.clone();
         std::thread::Builder::new().name("process-in".into()).spawn(move || {
-            // Keeps `input` open until the channel closes, even after a failed write: a
-            // handoff passes its number on while `Proc::input` is `Some` (see `Proc::in_fd`).
-            for data in input_rx {
-                if writer_shared.stdin_broken.load(Ordering::Acquire) {
-                    continue;
-                }
-                if input.write_all(&data).and_then(|()| input.flush()).is_err() {
-                    writer_shared.stdin_broken.store(true, Ordering::Release);
-                }
-            }
+            // Keeps `input` open until the lanes close, even after a failed write: a
+            // handoff passes its number on while `Shared::input` is `Some` (see `Proc::in_fd`).
+            writer.write_loop(input, &writer_shared.stdin_broken);
         })?;
-        proc.input = Mutex::new(Some(input_tx));
+        *proc.shared.input.lock().unwrap_or_else(PoisonError::into_inner) = Some(lanes);
     }
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let reader_shared = proc.shared.clone();
+    let reader_core = match (core, &proc.shared.term) {
+        (Some(core), Some(shared)) => {
+            core.announce(shared);
+            Some((core, shared.clone()))
+        }
+        _ => None,
+    };
+    std::thread::Builder::new().name("process-out".into()).spawn(move || {
+        let reader_term = reader_core.map(|(core, shared)| core.build(&shared));
+        read_output(output, is_pty, &reader_shared, &done_tx, reader_term);
+    })?;
 
     let waiter_shared = proc.shared.clone();
     let pid = proc.pid;
@@ -900,9 +1248,25 @@ fn group_has_others(_pgid: i32, _member: &mut Option<i32>) -> bool {
     false
 }
 
-fn read_output(mut output: std::fs::File, is_pty: bool, shared: &Shared, done: mpsc::Sender<()>) {
+/// Queue a reply on the process's reply lane.
+fn reply(shared: &Shared, data: &[u8]) -> bool {
+    let input = shared.input.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    input.is_some_and(|input| input.reply(data))
+}
+
+fn read_output(
+    mut output: std::fs::File,
+    is_pty: bool,
+    shared: &Shared,
+    done: &mpsc::Sender<()>,
+    mut term: Option<ReaderTerm>,
+) {
     let fd = output.as_raw_fd();
+    let wake = term.as_ref().map(|t| t.shared.wake_fd());
     let mut buf = vec![0u8; 64 * 1024];
+    let mut publish_in = None;
+    // Answers are being dropped (logged once a run).
+    let mut dropping = false;
     loop {
         // A handoff stops the reader between reads (see `Registry::handoff`).
         if shared.pause.load(Ordering::Acquire) {
@@ -912,34 +1276,82 @@ fn read_output(mut output: std::fs::File, is_pty: bool, shared: &Shared, done: m
             }
             shared.parked.store(false, Ordering::Release);
         }
-        match crate::processes::readable(fd, 50) {
-            Ok(false) => continue,
-            Ok(true) => {}
+        let timeout = term.as_ref().map_or(Duration::from_millis(50), |t| t.timeout(publish_in));
+        let (readable, woken) = match poll_two(fd, wake, timeout) {
+            Ok(ready) => ready,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
+        };
+        if let Some(term) = &mut term
+            && woken
+        {
+            term.apply_inbox();
         }
-        if shared.pause.load(Ordering::Acquire) {
-            continue;
-        }
-        match output.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let data = &buf[..n];
-                let mut out = shared.out.lock().unwrap();
-                out.ring.push(data);
-                if is_pty && let Some(title) = out.titles.feed(data) {
-                    out.title = title;
+        if readable && !shared.pause.load(Ordering::Acquire) {
+            match output.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let data = &buf[..n];
+                    if let Some(term) = &mut term {
+                        let replies = term.feed(data);
+                        if !replies.is_empty() {
+                            let sent = reply(shared, &replies);
+                            // Once per run of dropped answers, not per read.
+                            if !sent && !dropping {
+                                log!(
+                                    "[processes] dropping a terminal's answers: its input is full"
+                                );
+                            }
+                            dropping = !sent;
+                        }
+                    }
+                    let mut out = shared.out.lock().unwrap_or_else(PoisonError::into_inner);
+                    out.ring.push(data);
+                    if is_pty && let Some(title) = out.titles.feed(data) {
+                        out.title = title;
+                    }
+                    drop(out);
+                    shared.poke();
                 }
-                drop(out);
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                // A PTY reports EIO once every slave is closed.
+                Err(_) => break,
+            }
+        }
+        if let Some(term) = &mut term {
+            let now = Instant::now();
+            publish_in = term.maybe_publish(now);
+            if term.flush_clipboard(now) {
                 shared.poke();
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-            // A PTY reports EIO once every slave is closed.
-            Err(_) => break,
+        }
+    }
+    if let Some(term) = &mut term {
+        // The final screen, for whoever follows now or attaches later.
+        term.publish_final();
+        if term.flush_clipboard(Instant::now()) {
+            shared.poke();
         }
     }
     shared.reader_done.store(true, Ordering::Release);
     let _ = done.send(());
+}
+
+/// Waits up to `timeout` for `fd` (output) or `wake` to be readable.
+/// Returns which are (EOF and errors count as readable).
+fn poll_two(fd: RawFd, wake: Option<RawFd>, timeout: Duration) -> std::io::Result<(bool, bool)> {
+    let mut fds = [
+        libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: wake.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+    ];
+    let count: libc::nfds_t = if wake.is_some() { 2 } else { 1 };
+    let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: `count` valid pollfds.
+    match unsafe { libc::poll(fds.as_mut_ptr(), count, ms) } {
+        -1 => Err(std::io::Error::last_os_error()),
+        0 => Ok((false, false)),
+        _ => Ok((fds[0].revents != 0, wake.is_some() && fds[1].revents != 0)),
+    }
 }
 
 /// A new PTY pair at the given size. Both ends are close-on-exec, so only
@@ -969,6 +1381,14 @@ fn open_pty(rows: u16, cols: u16) -> std::io::Result<(OwnedFd, OwnedFd)> {
 
 fn winsize(rows: u16, cols: u16) -> libc::winsize {
     libc::winsize { ws_row: rows.max(1), ws_col: cols.max(1), ws_xpixel: 0, ws_ypixel: 0 }
+}
+
+/// A PTY's size (rows, cols), if it has one.
+fn winsize_of(fd: libc::c_int) -> Option<(u16, u16)> {
+    let mut size = winsize(0, 0);
+    // SAFETY: TIOCGWINSZ writes a winsize into a valid pointer.
+    let rc = unsafe { libc::ioctl(fd, TIOCGWINSZ as _, &mut size) };
+    (rc == 0 && size.ws_row > 0 && size.ws_col > 0).then_some((size.ws_row, size.ws_col))
 }
 
 fn set_winsize(fd: libc::c_int, rows: u16, cols: u16) {
@@ -1038,6 +1458,36 @@ mod tests {
         let status = r.take_status(&("p".into(), "e".into())).unwrap();
         assert_eq!(status.exit, Some(Some(3)));
         assert_eq!(status.end, out.len() as u64);
+    }
+
+    /// A process forgotten (a closed terminal tab) or killed with its
+    /// plugin takes its writer thread, stdin and output with it: open and
+    /// close many, and none is left behind.
+    #[test]
+    fn forgotten_processes_leave_no_writer_behind() {
+        let (r, _) = registry();
+        let mut lanes = Vec::new();
+        // Enough to see each one freed, few enough to stay well under a
+        // process's file limit while other tests run.
+        for n in 0..40 {
+            let id = format!("t{n}");
+            r.spawn("p", &id, opts(&["sleep", "100"], Some((24, 80))))
+                .unwrap_or_else(|e| panic!("terminal {n}: {e}"));
+            let proc = r.get("p", &id).unwrap();
+            let input = proc.shared.input.lock().unwrap().clone().unwrap();
+            lanes.push((Arc::downgrade(&input), Arc::downgrade(&proc.shared)));
+            drop((proc, input));
+            // The last few go with their plugin.
+            if n < 35 {
+                r.forget("p", &id);
+            }
+        }
+        r.kill_plugin("p");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while lanes.iter().any(|(input, shared)| input.strong_count() + shared.strong_count() > 0) {
+            assert!(Instant::now() < deadline, "a process's writer or output outlived it");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// A restart in place: one registry hands a live process to another (in
@@ -1120,6 +1570,59 @@ mod tests {
             "ring_file":"/tmp/r","title":"","exit":null,"reaped":null}"#;
         let h: ProcHandoff = serde_json::from_str(json).unwrap();
         assert_eq!((h.out_fd, h.in_fd), (7, Some(8)));
+        assert_eq!(h.term, None);
+    }
+
+    #[test]
+    fn a_terminals_modes_survive_a_handoff_round_trip() {
+        use hal_remote_proto::term::mode;
+        let (old, _) = registry();
+        // The modes are set, then the ring is filled past them... in spirit:
+        // the next build applies what the core had, not what replay shows.
+        old.spawn(
+            "p",
+            "t",
+            opts(&["sh", "-c", "printf '\\033[?1h\\033[?2004h'; sleep 30"], Some((10, 40))),
+        )
+        .unwrap();
+        eventually("the modes", || {
+            old.modes("p", "t").is_some_and(|m| m & mode::BRACKETED_PASTE != 0)
+        });
+        old.pause_readers(true);
+        eventually("the reader to park", || old.readers_parked());
+        let dir = std::env::temp_dir().join(format!("hal-handoff-modes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut handed = old.handoff(&dir).unwrap();
+        let term = handed[0].term.unwrap();
+        assert!(term.modes & mode::APP_CURSOR != 0);
+        assert_eq!(term.modes & mode::ALT_SCREEN, 0);
+        // Its JSON and back.
+        let json = serde_json::to_string(&handed[0]).unwrap();
+        let back: ProcHandoff = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.term, Some(term));
+        // As if the ring had wrapped past the sequences: the next build
+        // still has them.
+        std::fs::write(&handed[0].ring_file, b"plain output").unwrap();
+        handed[0].ring_start = 1000;
+        // And the program was on the alternate screen, which the rebuilt
+        // core can't know: unsure.
+        handed[0].term.as_mut().unwrap().modes |= mode::ALT_SCREEN;
+        #[expect(clippy::mem_forget, reason = "stands in for `exec`, which runs no destructors")]
+        std::mem::forget(old);
+        let (new, _) = registry();
+        new.adopt(handed);
+        let modes = new.modes("p", "t").unwrap();
+        assert!(modes & mode::APP_CURSOR != 0 && modes & mode::BRACKETED_PASTE != 0);
+        assert!(new.term("p", "t").unwrap().uncertain());
+        // A second restart in place stays unsure: its core says "main",
+        // but that was never known.
+        new.pause_readers(true);
+        eventually("the reader to park", || new.readers_parked());
+        let again = new.handoff(&dir).unwrap();
+        assert!(again[0].term.unwrap().uncertain);
+        new.pause_readers(false);
+        new.kill("p", "t", Some(libc::SIGKILL));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1241,6 +1744,134 @@ mod tests {
         r.write("p", "sh", b"stty size; exit 7\n").unwrap();
         let info = wait_exit(&r, "p", "sh");
         assert_eq!(info.exit_code, Some(7));
+        assert!(all_output(&r, "p", "sh").contains("40 120"));
+    }
+
+    /// Waits until `cond` holds, for up to ten seconds.
+    fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cond() {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_device_attributes_query_gets_exactly_one_answer_from_the_core() {
+        let (r, _) = registry();
+        // Reads the answer raw, then whatever else arrives in a second.
+        let script = "stty raw -echo; printf '\\033[c'; \
+             a=$(dd bs=1 count=5 2>/dev/null | od -An -c | tr -d ' \\n'); \
+             IFS= read -r -t 1 rest; printf 'got:%s rest:[%s]\\n' \"$a\" \"$rest\"";
+        r.spawn("p", "da", opts(&["bash", "-c", script], Some((24, 80)))).unwrap();
+        wait_exit(&r, "p", "da");
+        let out = all_output(&r, "p", "da");
+        assert!(out.contains("got:033[?6c rest:[]"), "{out:?}");
+    }
+
+    #[test]
+    fn the_user_lane_of_a_pty_refuses_past_its_bound_and_releases_once_written() {
+        let (r, _) = registry();
+        // Reads nothing for a while (raw, so the line discipline doesn't
+        // swallow it either), then everything. A paired computer's input is
+        // the bounded one.
+        r.spawn(
+            "p",
+            "slow",
+            opts(
+                &["sh", "-c", "stty raw -echo; echo raw-now; sleep 1; cat > /dev/null"],
+                Some((24, 80)),
+            ),
+        )
+        .unwrap();
+        // Not before `stty` ran: a canonical line discipline drops input past
+        // its line limit instead of blocking.
+        eventually("raw mode", || all_output(&r, "p", "slow").contains("raw-now"));
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut busy = false;
+        for _ in 0..(USER_LANE / chunk.len() + 2) {
+            if let Err(err) = r.write_remote("p", "slow", 1, &chunk) {
+                assert_eq!(err, super::super::stdin::BUSY);
+                busy = true;
+                break;
+            }
+        }
+        assert!(busy, "refused at the bound");
+        assert!(r.reply("p", "slow", b"\x1b[?6c"), "replies still go");
+        // Once the program reads, the count goes down and writes go again.
+        eventually("the lane to drain", || r.write_remote("p", "slow", 1, b"y").is_ok());
+        r.kill("p", "slow", Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn a_pty_publishes_only_while_followed_and_always_the_end_of_a_burst() {
+        let (r, _) = registry();
+        r.spawn("p", "sh", opts(&["sh"], Some((5, 40)))).unwrap();
+        r.write("p", "sh", b"echo one\n").unwrap();
+        let term = r.term("p", "sh").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(term.latest().is_none(), "nothing published without followers");
+        let woken = Arc::new(AtomicU64::new(0));
+        let count = woken.clone();
+        let sub = r
+            .subscribe(
+                "p",
+                "sh",
+                Arc::new(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+            .unwrap();
+        // A first screen comes without new output.
+        eventually("a first screen", || sub.latest().is_some());
+        // A burst: its last line is on the last screen published.
+        r.write("p", "sh", b"for i in $(seq 1 3000); do echo line$i; done; echo done-burst\n")
+            .unwrap();
+        eventually("the burst's end", || {
+            sub.latest().is_some_and(|s| s.lines.iter().any(|l| l.text.starts_with("done-burst")))
+        });
+        assert!(woken.load(Ordering::Relaxed) >= 2);
+        // Paced: far fewer screens than lines.
+        assert!(woken.load(Ordering::Relaxed) < 3000);
+        drop(sub);
+        eventually("the screen dropped", || {
+            term.latest().is_none() || {
+                r.write("p", "sh", b"\n").ok();
+                false
+            }
+        });
+        r.kill("p", "sh", Some(libc::SIGKILL));
+    }
+
+    /// A terminal that ended while nobody followed it still has its last
+    /// screen for whoever attaches later.
+    #[test]
+    fn an_unfollowed_terminal_that_exits_keeps_its_last_screen() {
+        let (r, _) = registry();
+        r.spawn("p", "x", opts(&["sh", "-c", "echo bye-now; exit 3"], Some((5, 40)))).unwrap();
+        let info = wait_exit(&r, "p", "x");
+        assert_eq!(info.exit_code, Some(3));
+        let term = r.term("p", "x").unwrap();
+        eventually("the last screen", || {
+            term.latest().is_some_and(|s| s.lines.iter().any(|l| l.text.starts_with("bye-now")))
+        });
+        let sub = r.subscribe("p", "x", Arc::new(|| {})).unwrap();
+        assert!(sub.latest().is_some());
+    }
+
+    #[test]
+    fn a_claim_resizes_the_pty_before_the_claimers_input() {
+        let (r, _) = registry();
+        r.spawn("p", "sh", opts(&["sh"], Some((24, 80)))).unwrap();
+        let pref = |rows, cols, seq| Pref { size: Size { rows, cols }, cell_px: (8, 16), seq };
+        r.size_prefer("p", "sh", Side::Local, pref(24, 80, 0));
+        r.size_prefer("p", "sh", Side::Handle(1), pref(40, 120, 1));
+        assert_eq!(r.pty_size("p", "sh"), Some((24, 80)), "a preference alone changes nothing");
+        r.size_claim("p", "sh", Side::Handle(1));
+        assert_eq!(r.pty_size("p", "sh"), Some((40, 120)));
+        assert_eq!(r.size_applied("p", "sh"), Some((40, 120)));
+        r.write("p", "sh", b"stty size; exit 3\n").unwrap();
+        wait_exit(&r, "p", "sh");
         assert!(all_output(&r, "p", "sh").contains("40 120"));
     }
 

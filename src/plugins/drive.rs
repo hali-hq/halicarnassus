@@ -189,7 +189,7 @@ pub fn update<R>(cx: &AsyncApp, f: impl FnOnce(&mut App) -> R) -> R {
 }
 
 /// Run `f` with [`synthetic`] set, as it was again afterwards.
-fn as_synthetic<R>(f: impl FnOnce() -> R) -> R {
+pub(crate) fn as_synthetic<R>(f: impl FnOnce() -> R) -> R {
     /// Puts the flag back even if `f` unwinds.
     struct Reset(bool);
     impl Drop for Reset {

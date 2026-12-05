@@ -50,6 +50,14 @@ pub enum Feature {
     /// none of the above, and refuses desktop mounts as it always has; an
     /// older host never grants it.
     DesktopViews,
+    /// Interactive terminals on the host ([`crate::term`]): attaching to a
+    /// terminal a desktop view shows, its live screen as frames, and input.
+    /// **Granted only with [`Feature::DesktopViews`]**, so only to a device
+    /// paired as a computer; never to a phone.
+    TerminalInput,
+    /// Opening a new terminal on the host ([`crate::Request::TerminalCreate`]).
+    /// **Granted only with [`Feature::TerminalInput`].**
+    TerminalCreate,
     /// Desktop views' events that carry a payload: hover callbacks, slider
     /// stops, split sizes, drags and drops, and keys a text input intercepts
     /// ([`crate::Request::ViewHover`], [`crate::Request::ViewSlide`],
@@ -68,22 +76,53 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 7] = [
+    pub const ALL: [Feature; 9] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
         Feature::AllAlerts,
         Feature::Computer,
         Feature::DesktopViews,
+        Feature::TerminalInput,
+        Feature::TerminalCreate,
         Feature::DesktopEvents,
     ];
 
     /// The features of `asked` that `known` has too, once each, in
     /// [`Feature::ALL`]'s order: what a client takes a welcome to have
     /// granted, and what a host grants before its own checks (it drops
-    /// [`Feature::DesktopViews`] unless the device may use panels).
+    /// [`Feature::DesktopViews`] unless the device may use panels, and
+    /// what needs it with it: [`Feature::prune`]).
+    ///
+    /// A feature that needs another ([`Feature::requires`]) is left out
+    /// unless that one is in too.
     pub fn granted(asked: &[Feature], known: &[Feature]) -> Vec<Feature> {
-        Feature::ALL.into_iter().filter(|f| asked.contains(f) && known.contains(f)).collect()
+        let mut features: Vec<Feature> =
+            Feature::ALL.into_iter().filter(|f| asked.contains(f) && known.contains(f)).collect();
+        Feature::prune(&mut features);
+        features
+    }
+
+    /// The feature this one is granted only with.
+    pub fn requires(self) -> Option<Feature> {
+        match self {
+            Feature::TerminalInput | Feature::DesktopEvents => Some(Feature::DesktopViews),
+            Feature::TerminalCreate => Some(Feature::TerminalInput),
+            _ => None,
+        }
+    }
+
+    /// Drops every feature whose [`Feature::requires`] isn't there, so
+    /// taking one away (a host refusing [`Feature::DesktopViews`]) takes
+    /// what depends on it too. Keeps [`Feature::ALL`]'s order.
+    pub fn prune(features: &mut Vec<Feature>) {
+        let mut kept: Vec<Feature> = Vec::with_capacity(features.len());
+        for feature in Feature::ALL {
+            if features.contains(&feature) && feature.requires().is_none_or(|r| kept.contains(&r)) {
+                kept.push(feature);
+            }
+        }
+        *features = kept;
     }
 }
 

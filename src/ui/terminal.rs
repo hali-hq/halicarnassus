@@ -21,10 +21,11 @@
 //! reaches its process: `processes::write_native` refuses it, so `hal keys`
 //! can't run commands a thread's Bash rules don't allow.
 
-mod colors;
+pub(crate) mod colors;
 mod element;
-mod keys;
-mod state;
+pub(crate) mod keys;
+pub(crate) mod remote;
+pub(crate) mod state;
 
 use std::{collections::HashMap, ops::Range};
 
@@ -35,10 +36,10 @@ use alacritty_terminal::{
     term::TermMode,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, CursorStyle, Entity,
-    EntityInputHandler, FocusHandle, Focusable, Global, InteractiveElement, IntoElement, Keystroke,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
-    Render, ScrollEvent, SharedString, Styled, UTF16Selection, Window, div, point,
+    AnyElement, App, AppContext as _, Bounds, Context, CursorStyle, Entity, EntityInputHandler,
+    FocusHandle, Focusable, Global, InteractiveElement, IntoElement, Keystroke, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollEvent, SharedString, Styled, UTF16Selection, Window, div, point,
 };
 
 use self::{
@@ -48,7 +49,7 @@ use self::{
 use crate::{plugins::runtime::t, processes, ui::theme};
 
 /// The app's mono size (code blocks use it too).
-const DEFAULT_FONT_SIZE: f32 = 12.5;
+pub(crate) const DEFAULT_FONT_SIZE: f32 = 12.5;
 /// Output is pulled from the process in chunks of this size.
 const READ_CHUNK: usize = 1 << 20;
 
@@ -60,6 +61,8 @@ pub fn element(
 ) -> AnyElement {
     init(cx);
     sweep(cx);
+    // Cheap when the theme hasn't changed: the cores' palette follows it.
+    processes::sync_palette();
     let key = (plugin.to_owned(), spec.process.clone());
     let view = match cx.global::<Store>().views.get(&key).cloned() {
         Some(view) => view,
@@ -217,6 +220,11 @@ pub struct TerminalView {
     detached: bool,
     /// IME composition in progress.
     pub(crate) marked: Option<String>,
+    /// The preference stated last (size, cell pixels), and the terminal's
+    /// shared state to read the applied size from: while the pane's size
+    /// holds, a frame looks it up there, with no registry lookup.
+    stated: Option<(TermSize, (u16, u16))>,
+    shared: Option<std::sync::Arc<crate::processes::term_link::TermShared>>,
     /// Sub-line scroll distance carried between wheel events.
     scroll_carry: f32,
     selecting: bool,
@@ -273,6 +281,8 @@ impl TerminalView {
             pty,
             detached,
             marked: None,
+            stated: None,
+            shared: None,
             scroll_carry: 0.,
             selecting: false,
             reporting: None,
@@ -280,11 +290,15 @@ impl TerminalView {
     }
 
     /// Feed whatever output arrived since last time. `respond`: send the
-    /// terminal's answers to queries in it back to the process.
+    /// terminal's answers to queries in it back to the process, and apply
+    /// its clipboard writes. Never for a PTY: its terminal core (on the
+    /// reader thread, `processes::term_core`) is the one that answers, and
+    /// routes clipboard writes to whoever is active on it.
     fn pull(&mut self, respond: bool, cx: &mut Context<Self>) {
         if self.detached {
             return;
         }
+        let respond = respond && !self.pty;
         let mut reply = Vec::new();
         let mut restarted = false;
         while let Some(chunk) =
@@ -295,6 +309,10 @@ impl TerminalView {
                 restarted = true;
                 let size = self.state.size;
                 self.state = TermState::new(size);
+                // Its size is the new process's: say it again, and read it
+                // from the new one.
+                self.stated = None;
+                self.shared = None;
                 continue;
             }
             if chunk.data.is_empty() {
@@ -309,7 +327,7 @@ impl TerminalView {
                 processes::answer_native(&self.plugin, &self.id, &reply, cx).ok();
             }
             if let Some(text) = self.state.clipboard.take() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                crate::dev_terminals::write_clipboard(text, cx);
             }
         } else {
             self.state.clipboard = None;
@@ -319,6 +337,7 @@ impl TerminalView {
 
     /// Send input to the process, jumping back to the live screen.
     fn write(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.claim();
         if self.state.term.grid().display_offset() != 0 {
             self.state.term.scroll_display(Scroll::Bottom);
         }
@@ -329,15 +348,36 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// The size the window has room for. A PTY's size is decided by its
+    /// arbiter (`processes::size`): this is only this window's preference,
+    /// and the view draws at the PTY's actual size, clipped or padded while
+    /// a paired computer is the active side.
     pub(crate) fn set_size(&mut self, size: TermSize, cx: &mut Context<Self>) {
-        if self.state.resize(size) && self.pty && !self.detached {
-            processes::resize_native(
-                &self.plugin,
-                &self.id,
-                self.state.size.rows,
-                self.state.size.cols,
-                cx,
-            );
+        if !self.pty || self.detached {
+            self.state.resize(size);
+            return;
+        }
+        let cell_px = self.state.cell_px;
+        let applied = match &self.shared {
+            Some(shared) if self.stated == Some((size, cell_px)) => {
+                shared.applied_size().map(|s| (s.rows, s.cols))
+            }
+            _ => {
+                self.stated = Some((size, cell_px));
+                self.shared = processes::global().term(&self.plugin, &self.id);
+                processes::prefer_local(&self.plugin, &self.id, size.rows, size.cols, cell_px)
+            }
+        };
+        let actual = applied.map_or(size, |(rows, cols)| TermSize { rows, cols });
+        if self.state.resize(actual) {
+            cx.notify();
+        }
+    }
+
+    /// This window is active on the terminal: its size wins.
+    fn claim(&self) {
+        if self.pty && !self.detached {
+            processes::claim_local(&self.plugin, &self.id);
         }
     }
 
@@ -356,7 +396,7 @@ impl TerminalView {
                 }
                 "c" => match self.state.term.selection_to_string().filter(|s| !s.is_empty()) {
                     Some(text) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        crate::dev_terminals::write_clipboard(text, cx);
                         true
                     }
                     None => false,
@@ -392,7 +432,7 @@ impl TerminalView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(text) = crate::dev_terminals::read_clipboard(cx) else {
             return;
         };
         let bytes = paste_bytes(&text, *self.state.term.mode());
@@ -434,6 +474,7 @@ impl TerminalView {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         cx.stop_propagation();
         window.focus(&self.focus, cx);
+        self.claim();
         let Some((point, side, cell)) = self.grid_point(event.position) else { return };
         if self.reports_mouse(event.modifiers.shift) {
             let button = match event.button {
@@ -687,7 +728,7 @@ impl EntityInputHandler for TerminalView {
 /// What pasting `text` sends: bracketed if the program asked for it (with
 /// any escape characters removed so the paste can't end the bracket early),
 /// else with newlines as carriage returns, like typing.
-fn paste_bytes(text: &str, mode: TermMode) -> String {
+pub(crate) fn paste_bytes(text: &str, mode: TermMode) -> String {
     if mode.contains(TermMode::BRACKETED_PASTE) {
         format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
     } else {
@@ -697,7 +738,7 @@ fn paste_bytes(text: &str, mode: TermMode) -> String {
 
 /// An xterm mouse report for `button` (0–2 buttons, +32 motion, 64/65
 /// wheel) at a viewport cell, SGR-encoded if the program enabled it.
-fn mouse_report(
+pub(crate) fn mouse_report(
     button: u8,
     pressed: bool,
     (row, col): (usize, usize),

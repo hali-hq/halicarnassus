@@ -490,6 +490,22 @@ impl Channel {
         self.seal(&json)
     }
 
+    /// [`Channel::open`] for a [`crate::ServerMessage`], read with
+    /// [`crate::read_server_message`]: a terminal frame part too big for one
+    /// is refused before anything in it is decoded. Like
+    /// [`Self::open_json`] otherwise.
+    pub fn open_server_message(
+        &mut self,
+        frame: &[u8],
+    ) -> Result<Option<crate::ServerMessage>, Error> {
+        match self.open(frame)? {
+            Some(message) => crate::read_server_message(&message)
+                .map(Some)
+                .map_err(|_| self.fail(Error::Malformed)),
+            None => Ok(None),
+        }
+    }
+
     /// [`Channel::open`] for JSON. A message that isn't a `T` is
     /// `Err(Malformed)` and ends the channel like any other error. (The
     /// message types have fallbacks for kinds a newer peer adds, so this
@@ -536,6 +552,96 @@ mod tests {
         assert_eq!(host.pairing_code(), None);
         assert_eq!(host.open(&reveal)?, None);
         Ok((app, host))
+    }
+
+    /// A part of [`crate::term::MAX_PART`] that is mostly plain text fits one
+    /// sealed frame. Denser JSON grows when it's wrapped as text (quotes
+    /// escaped) and may take two, which is fine: a message may be several
+    /// frames.
+    #[test]
+    fn the_largest_terminal_part_seals_into_one_frame() {
+        let message = crate::tests::largest_part_message();
+        assert!(message.len() <= CHUNK);
+        let (mut app, mut mac) = pair(Auth::Pair, "c", "c").unwrap();
+        let frames = mac.seal(&message).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].len() <= MAX_FRAME);
+        assert_eq!(app.open(&frames[0]).unwrap(), Some(message));
+    }
+
+    /// At the channel: a message carrying a part past the limit opens as a
+    /// message (one string, no typed vectors) and its part never decodes;
+    /// the largest real part opens and decodes.
+    #[test]
+    fn terminal_parts_are_size_checked_as_they_come_off_the_channel() {
+        use crate::{Event, ServerMessage, term};
+        let (mut app, mut mac) = pair(Auth::Pair, "c", "c").unwrap();
+        let mut open = |message: &[u8]| -> Option<term::TermFrame> {
+            let mut opened = None;
+            for frame in mac.seal(message).unwrap() {
+                opened = app.open_server_message(&frame).unwrap().or(opened);
+            }
+            match opened {
+                Some(ServerMessage::Event(Event::TerminalFrame(part))) => part.decode(),
+                other => panic!("not a part: {other:?}"),
+            }
+        };
+        assert!(open(&crate::tests::largest_part_message()).is_some());
+        let rows = vec![r#"{"line":0,"text":""}"#; 3000].join(",");
+        let part = format!(r#"{{"handle":1,"rev":1,"parts":1,"rows":[{rows}]}}"#);
+        assert!(part.len() > term::MAX_PART + term::PART_SLACK);
+        let message =
+            serde_json::to_vec(&ServerMessage::Event(Event::TerminalFrame(term::TermFramePart {
+                handle: 1,
+                part,
+            })))
+            .unwrap();
+        assert!(open(&message).is_none());
+    }
+
+    /// At the channel, before anything is decoded: a terminal frame's
+    /// message too big to be one is refused, whatever it carries (huge or
+    /// deep nested values beside the part), and a valid near-limit frame
+    /// still reads.
+    #[test]
+    fn oversized_terminal_frame_messages_are_refused_before_decoding() {
+        use crate::{ReadError, read_server_message};
+        let envelope = |junk: &str| {
+            format!(
+                r#"{{"message":"event","event":"terminal_frame","handle":1,"part":"{{}}","junk":{junk}}}"#
+            )
+            .into_bytes()
+        };
+        // A wide array of tiny values, which a tagged enum would buffer
+        // one by one.
+        let wide = envelope(&format!("[{}]", vec!["0"; 4 * crate::MAX_FRAME_MESSAGE].join(",")));
+        assert!(matches!(read_server_message(&wide), Err(ReadError::TooBig)));
+        // Deep nesting: refused by the reader's depth limit, small or not.
+        let deep = envelope(&format!("{}0{}", "[".repeat(5000), "]".repeat(5000)));
+        assert!(read_server_message(&deep).is_err());
+        let deeper =
+            envelope(&format!("{}0{}", "[".repeat(crate::MAX_FRAME_MESSAGE), "]".repeat(10)));
+        assert!(read_server_message(&deeper).is_err(), "refused at the depth limit, unbuilt");
+        // Through a channel: refused, the channel ends.
+        let (mut app, mut mac) = pair(Auth::Pair, "c", "c").unwrap();
+        let mut refused = false;
+        for frame in mac.seal(&wide).unwrap() {
+            if app.open_server_message(&frame).is_err() {
+                refused = true;
+            }
+        }
+        assert!(refused);
+        // The largest real part reads.
+        let (mut app, mut mac) = pair(Auth::Pair, "c", "c").unwrap();
+        let message = crate::tests::largest_part_message();
+        let mut opened = None;
+        for frame in mac.seal(&message).unwrap() {
+            opened = app.open_server_message(&frame).unwrap().or(opened);
+        }
+        assert!(matches!(
+            opened,
+            Some(crate::ServerMessage::Event(crate::Event::TerminalFrame(_)))
+        ));
     }
 
     #[test]

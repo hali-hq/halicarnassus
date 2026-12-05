@@ -175,6 +175,11 @@
 //!   the events for what their effects open on the client. Granted to
 //!   every device paired as a computer; never to a phone. An older host
 //!   never grants it, which is how a client tells one apart.
+//! - [`Feature::TerminalInput`]: interactive terminals ([`term`]): attach
+//!   to a terminal a desktop view shows, follow its screen as frames and
+//!   type into it. Only with [`Feature::DesktopViews`].
+//! - [`Feature::TerminalCreate`]: open a new terminal on the host
+//!   ([`Request::TerminalCreate`]). Only with [`Feature::TerminalInput`].
 //! - [`Feature::DesktopEvents`]: payload events for a desktop view: hover,
 //!   slider stops, split sizes, drops and intercepted text input keys. The
 //!   view's trees and behaviour offers carry what the client needs to send
@@ -191,6 +196,7 @@ use serde::{Deserialize, Serialize};
 
 mod rich;
 pub mod secure;
+pub mod term;
 pub mod view;
 
 pub use rich::{
@@ -269,6 +275,47 @@ pub struct ClientMessage {
     pub id: u64,
     #[serde(flatten)]
     pub request: Request,
+}
+
+/// The most a message carrying a terminal frame part may be: the part's
+/// limit, its JSON escaped as text (each byte at most two), and room for
+/// the envelope.
+pub const MAX_FRAME_MESSAGE: usize = 2 * (term::MAX_PART + term::PART_SLACK) + 1024;
+
+/// Why a message wasn't read ([`read_server_message`]).
+#[derive(Debug)]
+pub enum ReadError {
+    /// A terminal frame part's message past [`MAX_FRAME_MESSAGE`]: refused
+    /// before anything in it was decoded.
+    TooBig,
+    Json(serde_json::Error),
+}
+
+/// A [`ServerMessage`] from its JSON. Its tags are looked at first, with
+/// nothing else in it built (every other value skipped as it's read): a
+/// terminal frame part's message too big to be one is refused then, before
+/// decoding it would buffer its contents (a tagged enum's are, whole).
+pub fn read_server_message(bytes: &[u8]) -> Result<ServerMessage, ReadError> {
+    /// Just the tags; any other field is skipped, allocating nothing.
+    #[derive(Deserialize)]
+    struct Tags<'a> {
+        #[serde(borrow, default)]
+        message: Option<std::borrow::Cow<'a, str>>,
+        #[serde(borrow, default)]
+        event: Option<std::borrow::Cow<'a, str>>,
+    }
+    // Small enough for any message: read once.
+    if bytes.len() <= MAX_FRAME_MESSAGE {
+        return serde_json::from_slice(bytes).map_err(ReadError::Json);
+    }
+    let tags: Tags<'_> = serde_json::from_slice(bytes).map_err(ReadError::Json)?;
+    if tags.message.as_deref() == Some("event")
+        && tags.event.as_deref() == Some("terminal_frame")
+        && bytes.len() > MAX_FRAME_MESSAGE
+    {
+        return Err(ReadError::TooBig);
+    }
+    serde_json::from_slice(bytes).map_err(ReadError::Json)
 }
 
 /// Host → app.
@@ -573,6 +620,83 @@ pub enum Request {
     /// from line `start` (0-based), at most [`MAX_FILE_LINES`]. Answered
     /// with [`Response::FileLines`].
     FileLines { view: u64, file: u32, start: u64, count: u32 },
+    /// Open a new terminal on the host (only with
+    /// [`Feature::TerminalCreate`]), in `project`'s folder (one the host
+    /// sent), the folder of `thread`'s project, or the home folder with
+    /// neither. `create`: a random id the client makes once and sends again
+    /// on every retry, so a lost reply never opens a second terminal.
+    /// Answered with [`Response::TerminalCreated`], or an error of
+    /// [`term::errors`] (`ended`, `mismatch`, `full`, `not allowed`,
+    /// `rate`, `no such project`, `restarted`: `boot` isn't the host's run,
+    /// `busy`: try again shortly).
+    TerminalCreate {
+        create: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<String>,
+        /// The host's run ([`Event::TerminalBoot`]) when the client made
+        /// `create`: a host that has started cold since refuses it
+        /// (`restarted`) and starts nothing, as it can't know whether it
+        /// opened one before. Without it, refused the same way.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        boot: Option<String>,
+    },
+    /// Follow and type into a terminal desktop view `view` shows (only with
+    /// [`Feature::TerminalInput`]): `process` must be a terminal of its main
+    /// tree. Answered with [`Response::TerminalAttached`]; its screen comes
+    /// as [`Event::TerminalFrame`]s, a full one first.
+    TerminalAttach { view: u64, process: String },
+    /// Stop following a terminal. Answered with [`Response::Done`].
+    TerminalDetach { handle: u64 },
+    /// Every frame up to `rev` is applied. Answered with [`Response::Done`].
+    TerminalAck { handle: u64, rev: u64 },
+    /// The size the client would like (`rows` × `cols` cells of `cell_w` ×
+    /// `cell_h` pixels). `seq` goes up with each; an older one is ignored.
+    /// `claim`: the user is at it now (focus), so this size wins. Answered
+    /// with [`Response::Done`].
+    TerminalSize {
+        handle: u64,
+        seq: u64,
+        rows: u16,
+        cols: u16,
+        #[serde(default)]
+        cell_w: f32,
+        #[serde(default)]
+        cell_h: f32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        claim: bool,
+    },
+    /// A key the user pressed, by GPUI's name for it (`enter`, `up`, `a`).
+    /// The host encodes it with the terminal's modes. Answered with
+    /// [`Response::Done`] or an error of [`term::errors`].
+    TerminalKey {
+        handle: u64,
+        key: String,
+        #[serde(default)]
+        modifiers: term::Modifiers,
+    },
+    /// Text the user typed or an input method committed, at most
+    /// [`term::MAX_TEXT`] bytes.
+    TerminalText { handle: u64, text: String },
+    /// Part `part` of paste `paste` (an id of the client's), at most
+    /// [`term::MAX_PASTE_PART`] bytes each and [`term::MAX_PASTE`] in all.
+    /// The host pastes it whole once `last` is in.
+    TerminalPaste { handle: u64, paste: u64, part: u32, last: bool, text: String },
+    /// A mouse event at a screen cell of the frame whose size was
+    /// `size_seq` ([`term::FrameMeta::size_seq`]): refused `stale` if the
+    /// size changed since, or the program stopped asking for the mouse.
+    TerminalMouse {
+        handle: u64,
+        size_seq: u64,
+        kind: term::MouseKind,
+        #[serde(default)]
+        button: term::MouseButton,
+        row: u16,
+        col: u16,
+        #[serde(default)]
+        modifiers: term::Modifiers,
+    },
     /// One this host doesn't know yet (from a newer app): answer it with an
     /// error reply, keeping the connection.
     #[serde(other)]
@@ -728,6 +852,16 @@ pub enum Response {
         /// its colours. Absent from an older host.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         language: Option<String>,
+    },
+    /// [`Request::TerminalCreate`]'s terminal: the reference to show it by
+    /// (`terminal:<id>`).
+    TerminalCreated {
+        reference: String,
+    },
+    /// [`Request::TerminalAttach`]'s handle, which every other terminal
+    /// request and event names. Never reused on a connection.
+    TerminalAttached {
+        handle: u64,
     },
     /// Done, nothing to say.
     Done,
@@ -1007,6 +1141,16 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<String>,
     },
+    /// Only with [`Feature::TerminalInput`]: a part of an attached
+    /// terminal's frame (see [`term`]).
+    TerminalFrame(term::TermFramePart),
+    /// Only with [`Feature::TerminalInput`]: the handle stopped; attach
+    /// again if the terminal is still shown.
+    TerminalGone { handle: u64, reason: term::GoneReason },
+    /// Only with [`Feature::TerminalCreate`], right after the Welcome: the
+    /// host's run, random, the same across its restarts in place and new
+    /// when it starts cold. [`Request::TerminalCreate`] names it.
+    TerminalBoot { boot: String },
     /// One this app doesn't know yet (from a newer host): ignore it.
     #[serde(other)]
     Unknown,

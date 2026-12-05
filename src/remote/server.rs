@@ -750,6 +750,9 @@ pub enum Out {
     Close,
     /// Hang up now.
     HangUp,
+    /// Look at the attached terminals: a screen was published, or an ack
+    /// came ([`super::term_stream::TermSource::poke`]).
+    Wake,
 }
 
 impl Out {
@@ -759,7 +762,11 @@ impl Out {
         match self {
             Out::Message(text, None) | Out::Acked(text, _) | Out::Refusal(text) => text.len(),
             Out::Binary(bytes) | Out::Raw(bytes) => bytes.len(),
-            Out::Message(_, Some(_)) | Out::Authenticated(_) | Out::Close | Out::HangUp => 0,
+            Out::Message(_, Some(_))
+            | Out::Authenticated(_)
+            | Out::Close
+            | Out::HangUp
+            | Out::Wake => 0,
         }
     }
 }
@@ -773,6 +780,9 @@ pub struct Outbox {
     /// The bytes queued and not yet written.
     queued: Arc<AtomicUsize>,
     hang_up: Arc<dyn Fn() + Send + Sync>,
+    /// The connection's attached terminals, whose frames the writer sends
+    /// between its other messages.
+    pub terminals: Arc<super::term_stream::TermSource>,
 }
 
 impl Outbox {
@@ -780,7 +790,8 @@ impl Outbox {
     /// the socket.
     fn new(hang_up: impl Fn() + Send + Sync + 'static) -> (Outbox, mpsc::Receiver<Out>) {
         let (tx, rx) = mpsc::sync_channel(OUTBOX_LEN);
-        (Outbox { tx, queued: Arc::default(), hang_up: Arc::new(hang_up) }, rx)
+        let terminals = super::term_stream::TermSource::new(tx.clone());
+        (Outbox { tx, queued: Arc::default(), hang_up: Arc::new(hang_up), terminals }, rx)
     }
 
     fn push(&self, out: Out) -> bool {
@@ -1127,8 +1138,19 @@ fn serve<S: Socket>(
     let sealer = channel.clone();
     let queued = outbox.queued.clone();
     let done = budget.clone();
+    let terminals = outbox.terminals.clone();
     let writer = move || {
-        write_loop(write_half, out_rx, &sealer, &queued);
+        write_loop(write_half, out_rx, &sealer, &queued, &terminals);
+        // Its queue goes with it: nothing keeps it open.
+        terminals.close();
+        let c = &terminals.counters;
+        let frames = c.frames.load(Ordering::Relaxed);
+        if frames > 0 {
+            let (parts, bytes) = (c.parts.load(Ordering::Relaxed), c.bytes.load(Ordering::Relaxed));
+            log!(
+                "[remote] terminal frames on a closed connection: {frames} frames, {parts} parts, {bytes} bytes"
+            );
+        }
         done.close();
     };
     if spawn("remote-write", writer).is_err() {
@@ -1639,6 +1661,9 @@ fn handshake<S: Socket>(
     if !(computer && paired_computer) {
         features.retain(|f| *f != Feature::DesktopViews);
     }
+    // What needs a feature that went goes with it: a phone never gets
+    // terminals.
+    Feature::prune(&mut features);
     let desktop = features.contains(&Feature::DesktopViews);
     if !desktop {
         features.retain(|f| *f != Feature::DesktopEvents);
@@ -1847,7 +1872,9 @@ fn write_loop<S: Socket>(
     rx: mpsc::Receiver<Out>,
     channel: &OnceLock<Mutex<Channel>>,
     queued: &AtomicUsize,
+    terminals: &super::term_stream::TermSource,
 ) {
+    use super::term_stream::Pull;
     let mut ws = WebSocket::from_raw_socket(stream, Role::Server, None);
     // Pings only once the handshake is done, at `ping_interval(mode)`: the
     // reader drops a connection it hears nothing from (not even a pong) for
@@ -1859,8 +1886,29 @@ fn write_loop<S: Socket>(
     let mut pinged = Instant::now();
     loop {
         let interval = ping_interval(mode);
-        let wait = interval.saturating_sub(pinged.elapsed()).max(Duration::from_millis(1));
-        let next = rx.recv_timeout(wait);
+        let mut wait = interval.saturating_sub(pinged.elapsed()).max(Duration::from_millis(1));
+        // What's queued first; a terminal's part only when nothing is, so a
+        // reply waits behind one part at most.
+        let next = match rx.try_recv() {
+            Ok(out) => Ok(out),
+            Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+            Err(mpsc::TryRecvError::Empty) => {
+                let now = Instant::now();
+                match if open { terminals.next_part(now) } else { Pull::Idle } {
+                    Pull::Part(json, _) => {
+                        if send_sealed(&mut ws, channel, &json).is_err() {
+                            break;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    }
+                    Pull::Until(at) => {
+                        wait = wait.min(at.saturating_duration_since(now));
+                        rx.recv_timeout(wait.max(Duration::from_micros(100)))
+                    }
+                    Pull::Idle => rx.recv_timeout(wait),
+                }
+            }
+        };
         if let Ok(out) = &next {
             queued.fetch_sub(out.bytes(), Ordering::SeqCst);
         }
@@ -1893,6 +1941,10 @@ fn write_loop<S: Socket>(
                 let _ = ws.close(None);
                 let _ = ws.flush();
                 break;
+            }
+            Ok(Out::Wake) => {
+                terminals.woken();
+                Ok(())
             }
             Ok(Out::HangUp) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),

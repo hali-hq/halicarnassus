@@ -47,6 +47,10 @@ const SHELL_INPUT: &str = "shell";
 /// workspace (thread or project on another computer).
 const REMOTE_UNAVAILABLE: &str =
     "This workspace is on another computer: a terminal there isn't available.";
+/// What a remote view's events may not do: start or end processes, or
+/// change what new terminals start.
+const REMOTE_REFUSED: [&str; 8] =
+    ["new-terminal", "toggle", "close-hidden", "new-here", "close", "restart", "retry", "shell"];
 /// Font sizes offered in Settings; the host's default is 12.5.
 const FONT_SIZES: [f32; 6] = [11., 12., 12.5, 13., 14., 16.];
 const DEFAULT_FONT_SIZE: f32 = 12.5;
@@ -61,8 +65,75 @@ struct Term {
     /// Once the process exited: its code (`None` if killed by a signal).
     /// Not persisted; re-read from the host.
     exited: Option<Option<i32>>,
+    /// The paired computer that opened it (`computer-create`), if one did.
+    created_by: Option<Created>,
 }
-persist!(Term { id, title, cwd });
+persist!(Term { id, title, cwd, created_by });
+
+/// Who asked for a terminal from another computer, and for what: the
+/// device (from its authenticated connection, never its say-so), its own
+/// random id for the request (the same on every retry), and the project and
+/// folder it opens in.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct Created {
+    device: String,
+    create: String,
+    project: String,
+    cwd: String,
+}
+persist!(Created { device, create, project, cwd });
+
+/// A computer's create about to spawn `id`, saved first: after a crash or
+/// reload, the process existing says whether the spawn happened.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct PendingCreate {
+    created: Created,
+    id: String,
+}
+persist!(PendingCreate { created, id });
+
+/// A computer-created terminal that ended, so a retry of its create gets
+/// `ended` rather than a second shell.
+#[derive(Default, Clone, Debug, PartialEq, Eq)]
+struct Tombstone {
+    device: String,
+    create: String,
+    /// Unix seconds.
+    ended_at: u64,
+}
+persist!(Tombstone { device, create, ended_at });
+
+/// The most terminals one paired computer may have created and not closed.
+const CREATED_PER_DEVICE: usize = 32;
+/// How many ended creates are remembered, and for how long: a computer
+/// retries for 10 minutes at most, and opens at most 10 a minute.
+const TOMBSTONES: usize = 1024;
+/// And per device, so one device's creates never push another's out within
+/// its retry window (10 a minute for 10 minutes is 100).
+const TOMBSTONES_PER_DEVICE: usize = 128;
+const TOMBSTONE_SECS: u64 = 60 * 60;
+/// How long a computer retries a create: a tombstone younger than this is
+/// never dropped, or a retry could open a second shell.
+const RETRY_SECS: u64 = 10 * 60;
+
+/// `computer-create`'s refusals, as the remote protocol words them.
+const CREATE_ENDED: &str = "ended";
+const CREATE_MISMATCH: &str = "mismatch";
+const CREATE_FULL: &str = "full";
+const CREATE_NOT_ALLOWED: &str = "not allowed";
+/// No room to remember another create's outcome for its retry window.
+const CREATE_BUSY: &str = "busy";
+
+/// What a create does, decided before any spawn.
+#[derive(Debug, PartialEq, Eq)]
+enum CreateStep {
+    /// Answer with this id: it was made already.
+    Have(String),
+    /// Refused with this word.
+    Refuse(&'static str),
+    /// Spawn this id (written ahead in `pending_creates`).
+    Spawn(String),
+}
 
 /// A terminal as the catalog lists it: id, title and exit state.
 type Published = (String, String, Option<Option<i32>>);
@@ -101,6 +172,10 @@ enum LaunchPlacement {
 }
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags (attached, declined, a pending error, settings shown), not states"
+)]
 struct Terminal {
     /// The terminals, oldest first (saved as `tabs`, their name from when
     /// this plugin drew them as tabs).
@@ -110,7 +185,7 @@ struct Terminal {
     active: Option<String>,
     /// Most-recently-focused/created terminal ids, oldest first (last = newest).
     recent: Vec<String>,
-    /// Next process number (ids are "term-<n>").
+    /// Next process number (ids are "term-<run>-<n>", see `next_id`).
     next: u64,
     /// The last spawn error, shown until dismissed.
     error: Option<String>,
@@ -134,8 +209,22 @@ struct Terminal {
     /// is ended, unless it's parked.
     seen: Vec<String>,
     /// Terminals "Toggle terminal" hid, kept running until this Mac shows
-    /// them again.
+    /// them again, and terminals a paired computer showed that no pane
+    /// shows any more (see `computer_seen`).
     parked: Vec<String>,
+    /// This host run's id part (see [`Self::next_id`]): kept in the session,
+    /// which a hot reload and a restart in place keep and a cold start
+    /// doesn't.
+    boot: String,
+    /// Computer creates written ahead of their spawn.
+    pending_creates: Vec<PendingCreate>,
+    /// Computer-created terminals that ended (see [`Tombstone`]).
+    tombstones: Vec<Tombstone>,
+    /// Terminals a paired computer's desktop view drew (not a phone's):
+    /// left without being closed (the computer went, its lid closed, its
+    /// tab closed), they're parked, never ended, so any paired computer can
+    /// take them up again.
+    computer_seen: Vec<String>,
     /// Seen terminals no pane shows now, with the [`REAP`] round that ends
     /// them if they're still gone when it fires. Not saved.
     missing: BTreeMap<String, u64>,
@@ -166,6 +255,10 @@ persist!(Terminal {
     closing,
     seen,
     parked,
+    computer_seen,
+    boot,
+    pending_creates,
+    tombstones,
     pending_launches,
     pending_opening
 });
@@ -267,8 +360,9 @@ impl Plugin for Terminal {
         let id = Ref::of(view)
             .and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned))
             .unwrap_or_default();
-        // Another device's view of the launcher: no shell here that it
-        // can't type into (its terminals are read-only until T-w0ki).
+        // A phone's view of the launcher: no shell here that it can't type
+        // into (a paired computer never mounts it: it opens a terminal with
+        // `computer-create`).
         if id == "new" && hal_sdk::remote::mounted_elsewhere(view) {
             return div()
                 .size_full()
@@ -283,8 +377,17 @@ impl Plugin for Terminal {
                 );
         }
         let id = if id == "new" { self.launch(view.id) } else { id };
+        let remote = hal_sdk::remote::mounted_elsewhere(view);
+        if view.form_factor == FormFactor::Desktop
+            && hal_sdk::remote::mounted_elsewhere(view)
+            && self.note_computer_seen(&id)
+        {
+            self.save_session();
+        }
         self.take_focus(view.id, &id);
-        self.single(view.id, &id)
+        // The pane picker and ⌘K are a computer's, not a phone's.
+        let hint = remote && view.form_factor == FormFactor::Desktop;
+        self.single(view.id, &id, remote, hint)
     }
 
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
@@ -298,6 +401,24 @@ impl Plugin for Terminal {
     }
 
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        if method == "computer-create" {
+            // Only the host calls it, for a paired computer's request: not
+            // another plugin, not a thread (and the host refuses `hal call`).
+            if caller.plugin.is_some() || caller.thread.is_some() {
+                return Err("Only the host opens terminals for paired computers.".into());
+            }
+            let [device, create, cwd, project] = args.as_slice() else {
+                return Err("Expected device, create id, folder and project.".into());
+            };
+            self.attach();
+            let created = Created {
+                device: device.clone(),
+                create: create.clone(),
+                project: project.clone(),
+                cwd: cwd.clone(),
+            };
+            return self.computer_create(created);
+        }
         if method != "run" {
             return Err(format!("Unknown method {method}"));
         }
@@ -347,7 +468,7 @@ impl Plugin for Terminal {
             }
         };
         let title = (!title.trim().is_empty()).then(|| title.clone());
-        self.tabs.push(Term { id: id.clone(), title, cwd, exited: None });
+        self.tabs.push(Term { id: id.clone(), title, cwd, exited: None, created_by: None });
         self.note_active(&id);
         self.focus_next = Some(id.clone());
         self.save_session();
@@ -458,6 +579,27 @@ impl Terminal {
             && id != "new"
         {
             self.note_active(&id);
+        }
+        // A paired computer's (or a phone's) view never starts or ends
+        // processes here: the host opens terminals for computers itself
+        // (`computer-create`), counted and deduplicated. The host refuses
+        // these too; this holds for any action id a view kept from before.
+        let remote = view.is_some_and(hal_sdk::remote::mounted_elsewhere);
+        if remote {
+            let name = match &event {
+                UiEvent::Action(a) | UiEvent::Command(a) => {
+                    Some(a.split_once(':').map_or(a.as_str(), |(n, _)| n))
+                }
+                UiEvent::InputChanged(state) | UiEvent::InputSubmit(state)
+                    if state.id == SHELL_INPUT =>
+                {
+                    Some("shell")
+                }
+                _ => None,
+            };
+            if name.is_some_and(|n| REMOTE_REFUSED.contains(&n)) {
+                return;
+            }
         }
         let action = match event {
             UiEvent::Action(a) | UiEvent::Command(a) => a,
@@ -578,15 +720,7 @@ impl Terminal {
             },
             "close" => self.close(arg),
             "close-hidden" => {
-                // Kept for Back counts as hidden here.
-                let shown = Shown::read();
-                let hidden: Vec<String> = self
-                    .tabs
-                    .iter()
-                    .filter(|t| !shown.here.contains(&t.id) && !shown.elsewhere.contains(&t.id))
-                    .map(|t| t.id.clone())
-                    .collect();
-                for id in hidden {
+                for id in self.hidden(&Shown::read()) {
                     self.close(&id);
                 }
             }
@@ -658,8 +792,10 @@ impl Terminal {
                 self.settings_open = settings_open;
             }
             HostEvent::ProcessExited((id, code)) => {
-                if let Some(term) = self.tabs.iter_mut().find(|t| t.id == id) {
-                    term.exited = Some(code);
+                if self.tabs.iter().any(|t| t.id == id) {
+                    if self.exited(&id, code, &Shown::read()) {
+                        self.close(&id);
+                    }
                 } else {
                     // A closed terminal's process finally exited.
                     host::process_forget(&id);
@@ -845,6 +981,7 @@ impl Terminal {
                         title: None,
                         cwd: entry.cwd,
                         exited: None,
+                        created_by: None,
                     });
                     if is_focused {
                         self.note_active(&id);
@@ -901,7 +1038,13 @@ impl Terminal {
         }
         match spawn_fn(self, &cwd) {
             Ok(id) => {
-                self.tabs.push(Term { id: id.clone(), title: None, cwd, exited: None });
+                self.tabs.push(Term {
+                    id: id.clone(),
+                    title: None,
+                    cwd,
+                    exited: None,
+                    created_by: None,
+                });
                 self.note_active(&id);
                 self.launched.insert(view, id.clone());
                 self.focus_next = Some(id.clone());
@@ -970,6 +1113,7 @@ impl Terminal {
                         title: None,
                         cwd: entry.cwd,
                         exited: None,
+                        created_by: None,
                     });
                     if is_focused {
                         self.note_active(&id);
@@ -989,7 +1133,13 @@ impl Terminal {
         if let Some(cwd) = self.pending_opening.take() {
             match spawn_fn(self, &cwd) {
                 Ok(id) => {
-                    self.tabs.push(Term { id: id.clone(), title: None, cwd, exited: None });
+                    self.tabs.push(Term {
+                        id: id.clone(),
+                        title: None,
+                        cwd,
+                        exited: None,
+                        created_by: None,
+                    });
                     self.note_active(&id);
                     self.focus_next = Some(id.clone());
                     on_open_beside(&id);
@@ -1004,11 +1154,13 @@ impl Terminal {
 
     /// One terminal (a `terminal:` reference), in a pane of its own. `id` is
     /// "" for a launcher that couldn't start one.
-    fn single(&self, view: u64, id: &str) -> El {
+    /// `remote`: another computer's view, which starts and ends nothing
+    /// here: no New terminal or Restart buttons.
+    fn single(&self, view: u64, id: &str, remote: bool, hint: bool) -> El {
         let waiting =
             id.is_empty() && (self.is_pending_view(view) || self.pending_opening.is_some());
         let body = match self.tabs.iter().find(|t| t.id == id) {
-            Some(term) => self.terminal_body(term),
+            Some(term) => self.terminal_body(term, remote),
             // The permission bar says what's happening.
             None if id.is_empty() && waiting => div().flex_1(),
             None => div()
@@ -1018,11 +1170,24 @@ impl Terminal {
                 .items_center()
                 .justify_center()
                 .gap(10.)
+                .px(16.)
+                .text_center()
                 .text_sm()
                 .text_color("text-faint")
                 .child(if id.is_empty() { "No terminal" } else { "This terminal was closed" })
-                .child(primary_button("New terminal").on_click("new-here"))
-                .child(text("ctrl-~").text_xs()),
+                .when(!remote, |d| {
+                    d.child(primary_button("New terminal").on_click("new-here"))
+                        .child(text("ctrl-~").text_xs())
+                })
+                // Shown on another computer: its New terminal and ctrl-~
+                // would open one here, or nowhere.
+                .when(hint, |d| {
+                    d.child(
+                        text("Open a new one from the pane picker or ⌘K.")
+                            .text_xs()
+                            .text_color("text-faint"),
+                    )
+                }),
         };
         div()
             .size_full()
@@ -1031,6 +1196,16 @@ impl Terminal {
             .when_some(self.error.clone(), |d, err| d.child(error_bar(&err)))
             .when(waiting && id.is_empty(), |d| d.child(self.permission_bar()))
             .child(body)
+    }
+
+    /// The terminals no pane shows, here or on another computer (kept for
+    /// Back counts as hidden here): what "close hidden terminals" ends.
+    fn hidden(&self, shown: &Shown) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter(|t| !shown.here.contains(&t.id) && !shown.elsewhere.contains(&t.id))
+            .map(|t| t.id.clone())
+            .collect()
     }
 
     /// Pick up our processes (after a load, reload or crash). Runs once, on
@@ -1051,8 +1226,17 @@ impl Terminal {
             self.recent = saved.recent;
             self.next = saved.next;
             self.closing = saved.closing;
+            // After a crash: what's parked stays parked.
+            self.seen = saved.seen;
+            self.parked = saved.parked;
+            self.computer_seen = saved.computer_seen;
+            self.pending_creates = saved.pending_creates;
+            self.tombstones = saved.tombstones;
+            self.boot = saved.boot;
         }
         let processes: Vec<ProcessInfo> = host::processes().into_iter().filter(|p| p.pty).collect();
+        let ids: Vec<String> = processes.iter().map(|p| p.id.clone()).collect();
+        self.reconcile_created(&ids, host::now());
         self.tabs.retain(|t| processes.iter().any(|p| p.id == t.id));
         let mut others: Vec<&ProcessInfo> = processes
             .iter()
@@ -1065,6 +1249,7 @@ impl Terminal {
                 title: None,
                 cwd: p.cwd.clone(),
                 exited: None,
+                created_by: None,
             });
         }
         for term in &mut self.tabs {
@@ -1080,8 +1265,14 @@ impl Terminal {
                 None => {}
             }
         }
+        // This run's ids: one made before the host last started cold may
+        // be in an old layout, and must never name a new shell.
+        if self.boot.is_empty() {
+            self.boot = fresh_boot();
+        }
+        let prefix = format!("term-{}-", self.boot);
         let highest =
-            processes.iter().filter_map(|p| p.id.strip_prefix("term-")?.parse::<u64>().ok()).max();
+            processes.iter().filter_map(|p| p.id.strip_prefix(&prefix)?.parse::<u64>().ok()).max();
         if let Some(n) = highest {
             self.next = self.next.max(n + 1);
         }
@@ -1090,6 +1281,7 @@ impl Terminal {
         self.recent.retain(live);
         self.seen.retain(live);
         self.parked.retain(live);
+        self.computer_seen.retain(live);
         if !self.active.as_ref().is_some_and(|a| self.tabs.iter().any(|t| &t.id == a)) {
             self.active =
                 self.recent.last().cloned().or_else(|| self.tabs.last().map(|t| t.id.clone()));
@@ -1109,7 +1301,7 @@ impl Terminal {
     }
 
     fn spawn_command(&mut self, cwd: &str, command: Vec<String>) -> Result<String, SpawnError> {
-        let id = format!("term-{}", self.next);
+        let id = self.next_id();
         self.next += 1;
         let custom = !command.is_empty();
         let opts = SpawnOptions {
@@ -1165,7 +1357,7 @@ impl Terminal {
 
     fn open_term(&mut self, cwd: String, activate: bool) -> Result<String, SpawnError> {
         let id = self.spawn(&cwd)?;
-        self.tabs.push(Term { id: id.clone(), title: None, cwd, exited: None });
+        self.tabs.push(Term { id: id.clone(), title: None, cwd, exited: None, created_by: None });
         if activate {
             self.note_active(&id);
         }
@@ -1179,13 +1371,28 @@ impl Terminal {
         if self.tabs.is_empty() {
             return;
         }
-        let (changed, arm) = self.note_shown(&Shown::read());
+        let shown = Shown::read();
+        let (changed, arm) = self.note_shown(&shown);
         if let Some(round) = arm {
             host::set_timer(REAP_AFTER_MS, &format!("{REAP}{round}"));
         }
         if changed {
             self.save_session();
         }
+        // A computer's that ended while shown there: its pane there went.
+        for id in self.ended_unshown(&shown) {
+            self.close(&id);
+        }
+    }
+
+    /// Parked terminals a computer created that ended and that no pane
+    /// shows now (nothing when the layout isn't known: every pane may be
+    /// gone only for the moment).
+    fn ended_unshown(&self, shown: &Shown) -> Vec<String> {
+        if shown.kept.is_none() {
+            return Vec::new();
+        }
+        self.parked.iter().filter(|id| self.ended_created(id) && !shown.has(id)).cloned().collect()
     }
 
     /// [`Self::track_shown`] without the host: bring `seen`, `parked` and
@@ -1244,18 +1451,264 @@ impl Terminal {
     /// pane is gone only for the moment, and the next change looks again.
     fn reap(&mut self, round: u64) {
         if host::views().iter().any(|v| v.slot == "layout") {
-            for id in self.due(round, &Shown::read()) {
+            let (close, parked) = self.settle(round, &Shown::read());
+            for id in close {
                 self.close(&id);
+            }
+            if parked {
+                self.save_session();
             }
         }
         self.missing.retain(|_, r| *r != round);
     }
 
+    /// [`Self::reap`] without the host: what round `round` ends, after
+    /// parking the terminals a paired computer showed (and whether it
+    /// parked any).
+    /// A terminal a computer created that ended and that no pane shows
+    /// goes (its outcome stays as a tombstone): nobody there can close it.
+    fn settle(&mut self, round: u64, shown: &Shown) -> (Vec<String>, bool) {
+        let (park, close): (Vec<String>, Vec<String>) = self
+            .due(round, shown)
+            .into_iter()
+            .partition(|id| self.computer_seen.contains(id) && !self.ended_created(id));
+        let parked = !park.is_empty();
+        for id in park {
+            self.missing.remove(&id);
+            if !self.parked.contains(&id) {
+                self.parked.push(id);
+            }
+        }
+        (close, parked)
+    }
+
+    /// `id`'s process ended with `code`. Whether it goes now: a computer's
+    /// that no pane shows, here or there (one that's shown keeps its final
+    /// screen; it goes when its last pane does, see [`Self::settle`]).
+    fn exited(&mut self, id: &str, code: Option<i32>, shown: &Shown) -> bool {
+        let Some(term) = self.tabs.iter_mut().find(|t| t.id == id) else { return false };
+        term.exited = Some(code);
+        let id = id.to_owned();
+        self.ended_created(&id) && self.parked.contains(&id) && !shown.has(&id)
+    }
+
+    /// Whether `id` is a terminal a computer created that has ended.
+    fn ended_created(&self, id: &str) -> bool {
+        self.tabs.iter().any(|t| t.id == id && t.created_by.is_some() && t.exited.is_some())
+    }
+
+    /// The id the next terminal gets: `term-<run>-<n>`, where the run
+    /// changes when the host starts cold (the session goes then), so an id
+    /// is never reused for another shell.
+    fn next_id(&self) -> String {
+        format!("term-{}-{}", self.boot, self.next)
+    }
+
+    /// `computer-create`: a terminal for a paired computer, at most once
+    /// per create id, whatever retries and reloads happen in between.
+    fn computer_create(&mut self, created: Created) -> Result<String, String> {
+        self.computer_create_with(created, host::now(), |t, cwd| t.spawn(cwd), Self::save_session)
+    }
+
+    /// [`Self::computer_create`] with the clock, the spawn and the save
+    /// given (tests).
+    fn computer_create_with(
+        &mut self,
+        created: Created,
+        now: u64,
+        spawn: impl FnOnce(&mut Self, &str) -> Result<String, SpawnError>,
+        save: impl Fn(&mut Self),
+    ) -> Result<String, String> {
+        let id = match self.create_step(&created, now) {
+            CreateStep::Have(id) => return Ok(id),
+            CreateStep::Refuse(word) => return Err(word.into()),
+            CreateStep::Spawn(id) => id,
+        };
+        save(self);
+        // The spawn's error and permission state are the computer's to
+        // hear, not this computer's panes': theirs stay as they were.
+        let (error, declined) = (self.error.take(), self.declined);
+        let result = spawn(self, &created.cwd);
+        let why = std::mem::replace(&mut self.error, error);
+        self.declined = declined;
+        let outcome = self.finish_create(&id, created, result, why);
+        save(self);
+        outcome
+    }
+
+    /// The decision for a create: the terminal it made already (a lost
+    /// reply), a refusal, or the id to spawn, written ahead.
+    fn create_step(&mut self, created: &Created, now: u64) -> CreateStep {
+        let same = |c: &Created| c.device == created.device && c.create == created.create;
+        if let Some(term) = self.tabs.iter().find(|t| t.created_by.as_ref().is_some_and(same)) {
+            let made = term.created_by.as_ref().map(|c| (&c.project, &c.cwd));
+            if made != Some((&created.project, &created.cwd)) {
+                return CreateStep::Refuse(CREATE_MISMATCH);
+            }
+            return CreateStep::Have(term.id.clone());
+        }
+        self.prune_tombstones(now);
+        if self.tombstones.iter().any(|t| t.device == created.device && t.create == created.create)
+        {
+            return CreateStep::Refuse(CREATE_ENDED);
+        }
+        // Every outcome a retry may still ask about must stay: with no room
+        // for another, refuse rather than forget one.
+        // Every created terminal still here, running or ended, shown or
+        // not, counts as an outcome to come: each takes a tombstone when it
+        // goes, which then stays through the window.
+        let recent = |t: &&Tombstone| now.saturating_sub(t.ended_at) < RETRY_SECS;
+        let live: Vec<&Created> = self
+            .tabs
+            .iter()
+            .filter_map(|t| t.created_by.as_ref())
+            .chain(self.pending_creates.iter().map(|p| &p.created))
+            .collect();
+        let in_window = self.tombstones.iter().filter(recent).count() + live.len();
+        let mine =
+            self.tombstones.iter().filter(recent).filter(|t| t.device == created.device).count()
+                + live.iter().filter(|c| c.device == created.device).count();
+        if in_window >= TOMBSTONES || mine >= TOMBSTONES_PER_DEVICE {
+            return CreateStep::Refuse(CREATE_BUSY);
+        }
+        // Only running shells hold a slot: ended ones go (as tombstones)
+        // once nothing shows them.
+        let live = self
+            .tabs
+            .iter()
+            .filter(|t| t.exited.is_none())
+            .filter(|t| t.created_by.as_ref().is_some_and(|c| c.device == created.device))
+            .count();
+        if live >= CREATED_PER_DEVICE {
+            return CreateStep::Refuse(CREATE_FULL);
+        }
+        let id = self.next_id();
+        self.pending_creates.retain(|p| !same(&p.created));
+        self.pending_creates.push(PendingCreate { created: created.clone(), id: id.clone() });
+        CreateStep::Spawn(id)
+    }
+
+    /// After the spawn of a create's `id`: the terminal, parked from birth
+    /// (a computer shows it), or the refusal; the pending record goes
+    /// either way.
+    /// `why`: what the spawn said, when it failed.
+    fn finish_create(
+        &mut self,
+        id: &str,
+        created: Created,
+        spawned: Result<String, SpawnError>,
+        why: Option<String>,
+    ) -> Result<String, String> {
+        self.pending_creates.retain(|p| p.id != id);
+        match spawned {
+            Ok(spawned) => {
+                debug_assert_eq!(spawned, id, "the id written ahead is the one spawned");
+                let cwd = created.cwd.clone();
+                self.tabs.push(Term {
+                    id: spawned.clone(),
+                    title: None,
+                    cwd,
+                    exited: None,
+                    created_by: Some(created),
+                });
+                self.computer_seen.push(spawned.clone());
+                self.parked.push(spawned.clone());
+                Ok(spawned)
+            }
+            Err(SpawnError::Permission) => Err(CREATE_NOT_ALLOWED.into()),
+            Err(SpawnError::Failed) => {
+                Err(why.unwrap_or_else(|| "Couldn't open a terminal.".into()))
+            }
+        }
+    }
+
+    /// After a reload or crash, with the processes there are (`ids`): a
+    /// create written ahead whose process exists happened (its terminal is
+    /// adopted); one whose process doesn't didn't (dropped, so a retry
+    /// spawns). Created terminals whose process is gone (the host started
+    /// cold) are buried, so a retry gets `ended`.
+    fn reconcile_created(&mut self, ids: &[String], now: u64) {
+        for pending in std::mem::take(&mut self.pending_creates) {
+            if !ids.contains(&pending.id) {
+                continue;
+            }
+            match self.tabs.iter_mut().find(|t| t.id == pending.id) {
+                Some(term) => term.created_by = Some(pending.created),
+                None => self.tabs.push(Term {
+                    id: pending.id.clone(),
+                    title: None,
+                    cwd: pending.created.cwd.clone(),
+                    exited: None,
+                    created_by: Some(pending.created),
+                }),
+            }
+            if !self.computer_seen.contains(&pending.id) {
+                self.computer_seen.push(pending.id.clone());
+                self.parked.push(pending.id);
+            }
+        }
+        let gone: Vec<Created> = self
+            .tabs
+            .iter()
+            .filter(|t| !ids.contains(&t.id))
+            .filter_map(|t| t.created_by.clone())
+            .collect();
+        for created in gone {
+            self.bury(&created, now);
+        }
+    }
+
+    fn bury(&mut self, created: &Created, now: u64) {
+        self.tombstones.push(Tombstone {
+            device: created.device.clone(),
+            create: created.create.clone(),
+            ended_at: now,
+        });
+        self.prune_tombstones(now);
+    }
+
+    fn prune_tombstones(&mut self, now: u64) {
+        self.tombstones.retain(|t| now.saturating_sub(t.ended_at) < TOMBSTONE_SECS);
+        // Past the bounds, the oldest go, but never one inside its retry
+        // window (they're oldest first).
+        let old = |t: &Tombstone| now.saturating_sub(t.ended_at) >= RETRY_SECS;
+        let mut per_device: BTreeMap<String, usize> = BTreeMap::new();
+        for t in &self.tombstones {
+            *per_device.entry(t.device.clone()).or_default() += 1;
+        }
+        let mut total = self.tombstones.len();
+        self.tombstones.retain(|t| {
+            let count = per_device.entry(t.device.clone()).or_default();
+            let over = *count > TOMBSTONES_PER_DEVICE || total > TOMBSTONES;
+            if over && old(t) {
+                *count -= 1;
+                total -= 1;
+                return false;
+            }
+            true
+        });
+    }
+
+    /// `id` was drawn for a paired computer's desktop view. Returns whether
+    /// that's new (to save).
+    fn note_computer_seen(&mut self, id: &str) -> bool {
+        let live = self.tabs.iter().any(|t| t.id == id);
+        if !live || self.computer_seen.iter().any(|s| s == id) {
+            return false;
+        }
+        self.computer_seen.push(id.to_owned());
+        true
+    }
+
     fn close(&mut self, id: &str) {
         let Some(ix) = self.tabs.iter().position(|t| t.id == id) else { return };
         let term = self.tabs.remove(ix);
+        if let Some(created) = &term.created_by {
+            self.bury(created, host::now());
+        }
         self.seen.retain(|s| s != id);
         self.parked.retain(|p| p != id);
+        self.computer_seen.retain(|s| s != id);
         self.missing.remove(id);
         if term.exited.is_some() {
             host::process_forget(id);
@@ -1279,11 +1732,16 @@ impl Terminal {
         let cwd = self.tabs[ix].cwd.clone();
         let Ok(new_id) = self.spawn(&cwd) else { return };
         host::process_forget(id);
-        self.tabs[ix] = Term { id: new_id.clone(), title: None, cwd, exited: None };
+        // A computer's create now names the new shell.
+        let created_by = self.tabs[ix].created_by.take();
+        self.tabs[ix] = Term { id: new_id.clone(), title: None, cwd, exited: None, created_by };
         // The pane switches to the new one: the old id going isn't a close.
         self.seen.retain(|s| s != id);
         self.parked.retain(|p| p != id);
         self.missing.remove(id);
+        if let Some(seen) = self.computer_seen.iter_mut().find(|s| *s == id) {
+            seen.clone_from(&new_id);
+        }
         self.recent.retain(|r| r != id);
         self.note_active(&new_id);
         self.save_session();
@@ -1410,7 +1868,7 @@ impl Terminal {
             )
     }
 
-    fn terminal_body(&self, term: &Term) -> El {
+    fn terminal_body(&self, term: &Term, remote: bool) -> El {
         div()
             .flex_1()
             .min_h_0()
@@ -1426,8 +1884,17 @@ impl Terminal {
                     .pr(8.)
                     .pt(6.),
             )
-            .when_some(term.exited, |d, code| d.child(exited_bar(&term.id, code)))
+            .when_some(term.exited, |d, code| d.child(exited_bar(&term.id, code, remote)))
     }
+}
+
+/// A random id for this run of the host (64 bits from the platform's
+/// random source, through std's hasher keys), never the clock: two runs
+/// started in the same second differ.
+fn fresh_boot() -> String {
+    use std::hash::BuildHasher as _;
+    let nonce = std::hash::RandomState::new().hash_one(0u8);
+    format!("{nonce:016x}")
 }
 
 fn term_title(term: &Term) -> String {
@@ -1438,7 +1905,7 @@ fn term_title(term: &Term) -> String {
     if name.is_empty() { "Terminal".into() } else { name.to_owned() }
 }
 
-fn exited_bar(id: &str, code: Option<i32>) -> El {
+fn exited_bar(id: &str, code: Option<i32>, remote: bool) -> El {
     let message = match code {
         Some(0) => "Process exited".to_owned(),
         Some(code) => format!("Process exited with code {code}"),
@@ -1462,8 +1929,10 @@ fn exited_bar(id: &str, code: Option<i32>) -> El {
             "warning"
         }))
         .child(div().flex_1().min_w_0().truncate().child(message))
-        .child(button("Restart").on_click(action("restart", id)))
-        .child(ghost_button("Close").on_click(action("close", id)))
+        .when(!remote, |d| {
+            d.child(button("Restart").on_click(action("restart", id)))
+                .child(ghost_button("Close").on_click(action("close", id)))
+        })
 }
 
 fn error_bar(err: &str) -> El {
@@ -1684,7 +2153,7 @@ mod workspace_tests {
     use super::*;
 
     fn term(id: &str, cwd: &str, exited: Option<Option<i32>>) -> Term {
-        Term { id: id.into(), title: None, cwd: cwd.into(), exited }
+        Term { id: id.into(), title: None, cwd: cwd.into(), exited, created_by: None }
     }
 
     fn view_entry(id: u64, slot: &str, reference: &str) -> ViewEntry {
@@ -1763,6 +2232,422 @@ mod workspace_tests {
             tabs: names.iter().map(|n| term(n, "/repo", None)).collect(),
             ..Terminal::default()
         }
+    }
+
+    fn created(create: &str, project: &str) -> Created {
+        Created {
+            device: "dev-1".into(),
+            create: create.into(),
+            project: project.into(),
+            cwd: format!("/p/{project}"),
+        }
+    }
+
+    /// A create as `computer_create` runs it, with a spawn that succeeds
+    /// (counted in `spawns`) or fails as `fail` says.
+    fn create(
+        t: &mut Terminal,
+        c: &Created,
+        spawns: &mut u32,
+        fail: Option<SpawnError>,
+    ) -> Result<String, String> {
+        match t.create_step(c, 1000) {
+            CreateStep::Have(id) => Ok(id),
+            CreateStep::Refuse(word) => Err(word.into()),
+            CreateStep::Spawn(id) => {
+                let result = match fail {
+                    Some(err) => Err(err),
+                    None => {
+                        *spawns += 1;
+                        t.next += 1;
+                        Ok(id.clone())
+                    }
+                };
+                t.finish_create(&id, c.clone(), result, None)
+            }
+        }
+    }
+
+    fn reload(t: &Terminal) -> Terminal {
+        util::restore::<Terminal>(util::save(t)).unwrap()
+    }
+
+    #[test]
+    fn a_retried_create_gets_the_same_terminal_and_one_shell() {
+        let mut t = Terminal::default();
+        let mut spawns = 0;
+        let a = created("c1", "/p");
+        // A lost resolution: asked again at once.
+        let id = create(&mut t, &a, &mut spawns, None).unwrap();
+        assert_eq!(create(&mut t, &a, &mut spawns, None), Ok(id.clone()));
+        assert_eq!(spawns, 1);
+        // Parked from birth: a computer shows it.
+        assert!(t.parked.contains(&id) && t.computer_seen.contains(&id));
+        // A lost reply, with the plugin reloaded in between.
+        let mut back = reload(&t);
+        back.reconcile_created(std::slice::from_ref(&id), 1000);
+        assert_eq!(create(&mut back, &a, &mut spawns, None), Ok(id.clone()));
+        assert_eq!(spawns, 1);
+        // The same id for another project or folder: refused.
+        let moved = created("c1", "/q");
+        assert_eq!(create(&mut back, &moved, &mut spawns, None), Err(CREATE_MISMATCH.into()));
+    }
+
+    #[test]
+    fn a_crash_around_the_spawn_neither_loses_nor_doubles_a_shell() {
+        let mut spawns = 0;
+        // Crashed before the spawn: the record was saved, no process.
+        let mut t = Terminal::default();
+        let a = created("c1", "/p");
+        let CreateStep::Spawn(id) = t.create_step(&a, 1000) else { panic!() };
+        let mut back = reload(&t);
+        assert_eq!(back.pending_creates.len(), 1);
+        back.reconcile_created(&[], 1000);
+        assert!(back.pending_creates.is_empty() && back.tombstones.is_empty());
+        assert_eq!(create(&mut back, &a, &mut spawns, None), Ok(id), "the retry spawns");
+        assert_eq!(spawns, 1);
+        // Crashed after the spawn: the process is there, so it's adopted.
+        let mut t = Terminal::default();
+        let CreateStep::Spawn(id) = t.create_step(&a, 1000) else { panic!() };
+        let mut back = reload(&t);
+        back.reconcile_created(std::slice::from_ref(&id), 1000);
+        assert_eq!(back.tabs.len(), 1);
+        assert_eq!(back.tabs[0].created_by.as_ref(), Some(&a));
+        assert!(back.parked.contains(&id));
+        let before = spawns;
+        assert_eq!(create(&mut back, &a, &mut spawns, None), Ok(id));
+        assert_eq!(spawns, before);
+    }
+
+    #[test]
+    fn after_a_cold_start_a_retry_is_told_the_terminal_ended() {
+        let mut t = Terminal::default();
+        let mut spawns = 0;
+        let a = created("c1", "/p");
+        create(&mut t, &a, &mut spawns, None).unwrap();
+        // The host started cold: no processes at all.
+        let mut back = reload(&t);
+        back.reconcile_created(&[], 2000);
+        back.tabs.clear();
+        assert_eq!(create(&mut back, &a, &mut spawns, None), Err(CREATE_ENDED.into()));
+        assert_eq!(spawns, 1);
+        // An hour on, it's forgotten.
+        back.prune_tombstones(2000 + TOMBSTONE_SECS);
+        assert!(back.tombstones.is_empty());
+    }
+
+    #[test]
+    fn an_ended_create_is_remembered_past_65_others() {
+        let mut t = Terminal::default();
+        let mut spawns = 0;
+        let first = created("first", "/p");
+        let id = create(&mut t, &first, &mut spawns, None).unwrap();
+        // It ends (closed: what `close` records).
+        t.tabs.retain(|term| term.id != id);
+        t.bury(&first, 1000);
+        for n in 0..65 {
+            let c = created(&format!("c{n}"), "/p");
+            let id = create(&mut t, &c, &mut spawns, None).unwrap();
+            t.tabs.retain(|term| term.id != id);
+            t.bury(&c, 1000);
+        }
+        assert_eq!(create(&mut t, &first, &mut spawns, None), Err(CREATE_ENDED.into()));
+    }
+
+    #[test]
+    fn another_devices_creates_never_push_out_a_recent_tombstone() {
+        let mut t = Terminal::default();
+        // Old outcomes of other devices (past their retry window by `now`)...
+        for n in 0..2000 {
+            let mut theirs = created(&format!("c{n}"), "/p");
+            theirs.device = format!("dev-{}", 2 + n % 7);
+            t.bury(&theirs, 0);
+        }
+        // ...and a recent one of this device.
+        let now = RETRY_SECS + 500;
+        let mine = created("mine", "/p");
+        t.bury(&mine, now - 100);
+        let mut spawns = 0;
+        assert_eq!(t.create_step(&mine, now), CreateStep::Refuse(CREATE_ENDED));
+        assert_eq!(spawns, 0);
+        assert!(t.tombstones.len() <= TOMBSTONES, "the old ones made room");
+        assert!(create(&mut t, &created("other", "/p"), &mut spawns, None).is_ok());
+    }
+
+    #[test]
+    fn several_devices_filling_the_total_cant_evict_a_recent_outcome() {
+        let mut t = Terminal::default();
+        let mine = created("mine", "/p");
+        t.bury(&mine, 1000);
+        // Recent outcomes of other devices, up to the total.
+        for n in 0..TOMBSTONES {
+            let mut theirs = created(&format!("c{n}"), "/p");
+            theirs.device = format!("dev-{}", 2 + n % 9);
+            t.bury(&theirs, 1000);
+        }
+        let mut spawns = 0;
+        assert_eq!(create(&mut t, &mine, &mut spawns, None), Err(CREATE_ENDED.into()));
+        // No room for another outcome: the next create is refused, nothing
+        // is forgotten.
+        let mut new = created("new", "/p");
+        new.device = "dev-5".into();
+        let before = t.tombstones.len();
+        assert_eq!(t.create_step(&new, 1000), CreateStep::Refuse(CREATE_BUSY));
+        assert_eq!(t.tombstones.len(), before);
+        // Once the window has passed, room comes back.
+        assert!(matches!(t.create_step(&new, 1000 + RETRY_SECS), CreateStep::Spawn(_)));
+    }
+
+    /// A computer's create, failed or not, leaves this computer's own
+    /// error and permission state as they were; its failure goes back to
+    /// the computer.
+    #[test]
+    fn a_computers_create_leaves_this_computers_error_alone() {
+        let mut t = Terminal { error: Some("mine".into()), declined: true, ..Terminal::default() };
+        let failed = t.computer_create_with(
+            created("a", "/p"),
+            1000,
+            |t, _| {
+                t.error = Some("Couldn't start a shell".into());
+                t.declined = false;
+                Err(SpawnError::Failed)
+            },
+            |_| {},
+        );
+        assert_eq!(failed, Err("Couldn't start a shell".into()));
+        assert_eq!((t.error.as_deref(), t.declined), (Some("mine"), true));
+        let made = t.computer_create_with(
+            created("b", "/p"),
+            1000,
+            |t, _| {
+                t.error = None;
+                t.declined = false;
+                let id = t.next_id();
+                t.next += 1;
+                Ok(id)
+            },
+            |_| {},
+        );
+        assert!(made.is_ok());
+        assert_eq!((t.error.as_deref(), t.declined), (Some("mine"), true));
+    }
+
+    /// Terminals a computer created that ended hold none of its slots: a
+    /// headless host whose terminals are opened and exited over and over
+    /// keeps taking new ones.
+    #[test]
+    fn ended_terminals_hold_no_slots() {
+        let mut t = Terminal::default();
+        let mut spawns = 0;
+        for n in 0..=CREATED_PER_DEVICE {
+            let id = create(&mut t, &created(&format!("c{n}"), "/p"), &mut spawns, None)
+                .unwrap_or_else(|e| panic!("create {n}: {e}"));
+            t.tabs.iter_mut().find(|term| term.id == id).unwrap().exited = Some(Some(0));
+        }
+        assert_eq!(spawns as usize, CREATED_PER_DEVICE + 1);
+        // Ended, its computer's view gone: it goes when the round settles,
+        // not parked.
+        let id = t.tabs[0].id.clone();
+        t.parked.retain(|p| *p != id);
+        t.note_shown(&shown(&[], &[id.as_str()], Some(&[])));
+        let (_, round) = t.note_shown(&shown(&[], &[], Some(&[])));
+        let (close, _) = t.settle(round.unwrap(), &shown(&[], &[], Some(&[])));
+        assert!(close.contains(&id), "{close:?}");
+        assert!(!t.parked.contains(&id));
+    }
+
+    /// A computer's terminal that ends while its pane there shows it stays
+    /// (with its final screen); once that pane goes, it goes.
+    #[test]
+    fn an_ended_terminal_shown_elsewhere_stays_until_its_pane_goes() {
+        let mut t = Terminal::default();
+        let mut spawns = 0;
+        let id = create(&mut t, &created("c", "/p"), &mut spawns, None).unwrap();
+        let there = shown(&[], &[id.as_str()], Some(&[]));
+        t.note_shown(&there);
+        assert!(!t.exited(&id, Some(0), &there), "shown: stays");
+        assert!(t.tabs.iter().any(|term| term.id == id && term.exited.is_some()));
+        // Its pane goes: it goes.
+        let gone = shown(&[], &[], Some(&[]));
+        t.note_shown(&gone);
+        assert_eq!(t.ended_unshown(&gone), [id.clone()]);
+        // Not while the layout isn't known.
+        assert!(t.ended_unshown(&shown(&[], &[], None)).is_empty());
+        // One that ends with no pane showing it goes at once.
+        let other = create(&mut t, &created("d", "/p"), &mut spawns, None).unwrap();
+        assert!(t.exited(&other, Some(0), &shown(&[], &[], Some(&[]))));
+    }
+
+    /// Live creates reserve their outcome: with the total full of recent
+    /// tombstones and live terminals together, a new create is refused, so
+    /// the caps hold when those terminals end.
+    #[test]
+    fn live_creates_count_toward_the_tombstone_caps() {
+        let mut t = Terminal::default();
+        for n in 0..TOMBSTONES - 1 {
+            let mut theirs = created(&format!("c{n}"), "/p");
+            theirs.device = format!("dev-{}", n % 9);
+            t.bury(&theirs, 1000);
+        }
+        let mut spawns = 0;
+        let mut live = created("live", "/p");
+        live.device = "dev-live".into();
+        assert!(create(&mut t, &live, &mut spawns, None).is_ok());
+        let mut new = created("new", "/p");
+        new.device = "dev-new".into();
+        assert_eq!(t.create_step(&new, 1000), CreateStep::Refuse(CREATE_BUSY));
+        // Per device too.
+        let mut t = Terminal::default();
+        for n in 0..TOMBSTONES_PER_DEVICE - 1 {
+            t.bury(&created(&format!("c{n}"), "/p"), 1000);
+        }
+        assert!(create(&mut t, &created("live", "/p"), &mut spawns, None).is_ok());
+        assert_eq!(t.create_step(&created("next", "/p"), 1000), CreateStep::Refuse(CREATE_BUSY));
+    }
+
+    /// Ended terminals still shown keep their outcome reserved: closing
+    /// many of them, long after they ended, near the caps, stays within
+    /// the caps.
+    #[test]
+    fn closing_long_shown_ended_terminals_stays_within_the_caps() {
+        let mut t = Terminal::default();
+        let shells = 10;
+        for n in 0..TOMBSTONES_PER_DEVICE - shells {
+            t.bury(&created(&format!("old{n}"), "/p"), 1000);
+        }
+        let mut spawns = 0;
+        for n in 0..shells {
+            let id = create(&mut t, &created(&format!("c{n}"), "/p"), &mut spawns, None).unwrap();
+            t.tabs.iter_mut().find(|term| term.id == id).unwrap().exited = Some(Some(0));
+        }
+        // Ended but shown: still reserved, so no room for another.
+        assert_eq!(t.create_step(&created("more", "/p"), 1000), CreateStep::Refuse(CREATE_BUSY));
+        // Their panes close much later, all inside the old ones' window.
+        let later = 1000 + RETRY_SECS - 1;
+        // As `close` does: the tab goes, its outcome is buried.
+        for created in std::mem::take(&mut t.tabs).into_iter().filter_map(|term| term.created_by) {
+            t.bury(&created, later);
+        }
+        let recent = t.tombstones.iter().filter(|s| later - s.ended_at < RETRY_SECS).count();
+        assert_eq!(recent, TOMBSTONES_PER_DEVICE);
+        // The same for the total.
+        let mut t = Terminal::default();
+        for n in 0..TOMBSTONES - shells {
+            let mut theirs = created(&format!("old{n}"), "/p");
+            theirs.device = format!("dev-{}", 2 + n % 9);
+            t.bury(&theirs, 1000);
+        }
+        for n in 0..shells {
+            let id = create(&mut t, &created(&format!("c{n}"), "/p"), &mut spawns, None).unwrap();
+            t.tabs.iter_mut().find(|term| term.id == id).unwrap().exited = Some(Some(0));
+        }
+        let mut other = created("more", "/p");
+        other.device = "dev-new".into();
+        assert_eq!(t.create_step(&other, 1000), CreateStep::Refuse(CREATE_BUSY));
+        // Running shells alone count toward the 32: these ended ones don't.
+        assert!(t.tabs.iter().all(|term| term.exited.is_some()));
+    }
+
+    #[test]
+    fn two_fresh_runs_never_share_an_id() {
+        // Whatever the clock says, two runs' ids differ.
+        assert_ne!(fresh_boot(), fresh_boot());
+        let (a, b) = (
+            Terminal { boot: fresh_boot(), ..Terminal::default() },
+            Terminal { boot: fresh_boot(), ..Terminal::default() },
+        );
+        assert_ne!(a.next_id(), b.next_id());
+    }
+
+    #[test]
+    fn ids_name_the_hosts_run() {
+        let mut t = Terminal { boot: "abc".into(), next: 4, ..Terminal::default() };
+        assert_eq!(t.next_id(), "term-abc-4");
+        // After a cold start the run differs, so an old layout's term-abc-4
+        // never names a new shell.
+        t.boot = "abd".into();
+        assert_ne!(t.next_id(), "term-abc-4");
+    }
+
+    #[test]
+    fn a_device_gets_32_terminals_and_a_refused_capability_leaves_no_record() {
+        let mut t = Terminal::default();
+        let mut spawns = 0;
+        for n in 0..CREATED_PER_DEVICE {
+            create(&mut t, &created(&format!("c{n}"), "/p"), &mut spawns, None).unwrap();
+        }
+        assert_eq!(
+            create(&mut t, &created("c33", "/p"), &mut spawns, None),
+            Err(CREATE_FULL.into())
+        );
+        let mut other = created("x", "/p");
+        other.device = "dev-2".into();
+        assert!(create(&mut t, &other, &mut spawns, None).is_ok(), "per device");
+        let mut t = Terminal::default();
+        let refused =
+            create(&mut t, &created("c1", "/p"), &mut spawns, Some(SpawnError::Permission));
+        assert_eq!(refused, Err(CREATE_NOT_ALLOWED.into()));
+        assert!(t.tabs.is_empty() && t.pending_creates.is_empty() && t.tombstones.is_empty());
+    }
+
+    #[test]
+    fn only_the_host_may_create_for_a_computer() {
+        let mut t = Terminal::default();
+        let args = || ["dev-1", "c1", "/p", "/p"].map(String::from).to_vec();
+        let plugin = Caller { plugin: Some("hal.git".into()), thread: None, cwd: String::new() };
+        let thread = Caller { plugin: None, thread: Some("t1".into()), cwd: String::new() };
+        for caller in [plugin, thread] {
+            let refused = t.call("computer-create", args(), &caller);
+            assert!(refused.unwrap_err().starts_with("Only the host"));
+        }
+        assert!(t.tabs.is_empty());
+    }
+
+    #[test]
+    fn a_terminal_a_computer_showed_is_parked_when_its_view_goes() {
+        let mut t = with_terms(&["term-1", "term-2"]);
+        // A paired computer's desktop view draws term-1; a phone draws
+        // term-2 (not recorded: phones only watch).
+        assert!(t.note_computer_seen("term-1"));
+        assert!(!t.note_computer_seen("term-1"), "once");
+        assert!(!t.note_computer_seen("term-9"), "not ours");
+        t.note_shown(&shown(&[], &["term-1", "term-2"], Some(&[])));
+        // Both views go.
+        let (_, round) = t.note_shown(&shown(&[], &[], Some(&[])));
+        let round = round.unwrap();
+        let (close, parked) = t.settle(round, &shown(&[], &[], Some(&[])));
+        assert_eq!(close, ids(&["term-2"]), "a phone's goes as before");
+        assert!(parked);
+        assert_eq!(t.parked, ids(&["term-1"]));
+        // Parked: never due again while no one shows it.
+        let (_, round) = t.note_shown(&shown(&[], &[], Some(&[])));
+        assert_eq!(round, None);
+        // A reload (the session saved and read back) keeps it parked.
+        let saved = util::save(&t).unwrap();
+        let mut back = util::restore::<Terminal>(Some(saved)).unwrap();
+        // term-2 was closed meanwhile.
+        back.tabs = t.tabs.iter().filter(|t| t.id == "term-1").cloned().collect();
+        assert_eq!(back.parked, ids(&["term-1"]));
+        assert_eq!(back.computer_seen, ids(&["term-1"]));
+        assert_eq!(back.note_shown(&shown(&[], &[], Some(&[]))).1, None);
+        // Shown here then closed here: parked again, not ended.
+        back.note_shown(&shown(&["term-1"], &[], Some(&[])));
+        assert!(back.parked.is_empty());
+        let (_, round) = back.note_shown(&shown(&[], &[], Some(&[])));
+        let (close, _) = back.settle(round.unwrap(), &shown(&[], &[], Some(&[])));
+        assert!(close.is_empty());
+        assert_eq!(back.parked, ids(&["term-1"]));
+    }
+
+    #[test]
+    fn closing_hidden_terminals_ends_parked_ones_too() {
+        let mut t = with_terms(&["term-1"]);
+        t.note_computer_seen("term-1");
+        t.parked.push("term-1".into());
+        // Parked ones are hidden, and close.
+        assert_eq!(t.hidden(&shown(&[], &[], Some(&[]))), ids(&["term-1"]));
+        // Shown on another computer: kept.
+        assert!(t.hidden(&shown(&[], &["term-1"], Some(&[]))).is_empty());
     }
 
     #[test]

@@ -22,6 +22,30 @@ pub(crate) mod pairing;
 mod rich;
 mod server;
 mod tailscale;
+mod term_stream;
+pub(crate) mod terminals;
+
+/// For `HAL_TERMINAL_DUMP`: each connection's terminal frames, parts and
+/// bytes written so far.
+pub fn terminal_counters(cx: &App) -> Vec<serde_json::Value> {
+    use std::sync::atomic::Ordering;
+    let Some(remote) = cx.try_global::<Remote>() else { return Vec::new() };
+    remote
+        .conns
+        .iter()
+        .map(|(conn, c)| {
+            let n = &c.out.terminals.counters;
+            serde_json::json!({
+                "conn": conn,
+                "frames": n.frames.load(Ordering::Relaxed),
+                "parts": n.parts.load(Ordering::Relaxed),
+                "bytes": n.bytes.load(Ordering::Relaxed),
+            })
+        })
+        .collect()
+}
+#[cfg(test)]
+mod terminals_bench;
 mod view_nodes;
 mod view_pace;
 pub mod views;
@@ -1342,6 +1366,7 @@ fn drop_connections_of(id: &str, cx: &mut App) {
         keep
     });
     for conn in dropped {
+        terminals::closed(conn, cx);
         views::closed(conn, cx);
     }
     let remote = cx.global_mut::<Remote>();
@@ -2228,6 +2253,10 @@ fn inbound(inbound: Inbound, cx: &mut App) {
             if mode == Mode::Full {
                 welcome(&out, granted, cx);
             }
+            if granted.create {
+                let boot = crate::handoff::boot_id().to_owned();
+                out.send(&ServerMessage::Event(proto::Event::TerminalBoot { boot }));
+            }
             let via = route.via;
             let entry = Conn { via, device, mode, granted, out, open: HashMap::new() };
             cx.global_mut::<Remote>().conns.insert(conn, entry);
@@ -2237,12 +2266,20 @@ fn inbound(inbound: Inbound, cx: &mut App) {
             settings_changed(cx);
         }
         Inbound::Request { conn, id, request, permit } => {
+            // For `HAL_DROP_REPLY` only.
+            let kind = crate::dev_terminals::dropping_replies().then_some(()).and_then(|()| {
+                serde_json::to_value(&request).ok()?.get("request")?.as_str().map(str::to_owned)
+            });
             cx.spawn(async move |cx| {
                 let result = handle(conn, request, &permit, cx).await;
                 cx.update(|cx| {
                     // Its place among the connection's requests under way
                     // goes once the reply is written (or now, if it's gone).
                     if let Some(conn) = cx.global::<Remote>().conns.get(&conn) {
+                        if kind.is_some_and(|kind| crate::dev_terminals::drop_reply(&kind)) {
+                            conn.out.hang_up_now();
+                            return;
+                        }
                         conn.out.reply(id, result, Some(permit));
                     }
                 });
@@ -2256,6 +2293,7 @@ fn inbound(inbound: Inbound, cx: &mut App) {
             settings_changed(cx);
         }
         Inbound::Closed { conn } => {
+            terminals::closed(conn, cx);
             views::closed(conn, cx);
             let remote = cx.global_mut::<Remote>();
             if remote.conns.remove(&conn).is_some() && !has_full(remote) {
@@ -2745,6 +2783,70 @@ async fn answer(
         Request::Hello { .. } => Err("This connection said hello already.".into()),
         Request::Unknown => {
             Err("The remote computer's app doesn't know that request: update it.".into())
+        }
+        Request::TerminalAttach { view, process } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            let handle = terminals::attach(conn, view, &process, cx)?;
+            Ok(Response::TerminalAttached { handle })
+        }),
+        Request::TerminalDetach { handle } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            terminals::detach(conn, handle, cx).map(|()| Response::Done)
+        }),
+        Request::TerminalAck { handle, rev } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            terminals::ack(conn, handle, rev, cx).map(|()| Response::Done)
+        }),
+        Request::TerminalSize { handle, seq, rows, cols, cell_w, cell_h, claim } => {
+            cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                terminals::size(conn, handle, seq, rows, cols, (cell_w, cell_h), claim, cx)
+                    .map(|()| Response::Done)
+            })
+        }
+        Request::TerminalKey { handle, key, modifiers } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            terminals::key(conn, handle, &key, modifiers, cx).map(|()| Response::Done)
+        }),
+        Request::TerminalText { handle, text } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            terminals::text(conn, handle, &text, cx).map(|()| Response::Done)
+        }),
+        Request::TerminalPaste { handle, paste, part, last, text } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            terminals::paste(conn, handle, paste, part, last, &text, cx).map(|()| Response::Done)
+        }),
+        Request::TerminalMouse { handle, size_seq, kind, button, row, col, modifiers } => cx
+            .update(|cx| {
+                allowed(conn, &device, cx)?;
+                terminals::mouse(conn, handle, size_seq, kind, button, (row, col), modifiers, cx)
+                    .map(|()| Response::Done)
+            }),
+        Request::TerminalCreate { create, project, thread, boot } => {
+            let plan = cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                terminals::plan_create(
+                    conn,
+                    create,
+                    project.as_deref(),
+                    thread.as_deref(),
+                    boot.as_deref(),
+                    cx,
+                )
+            })?;
+            // Whether the project's folder is there: off the main thread.
+            let (plan, folder) = cx
+                .background_executor()
+                .spawn(async move {
+                    let folder = plan.folder();
+                    (plan, folder)
+                })
+                .await;
+            let folder = folder?;
+            cx.update(|cx| {
+                allowed(conn, &device, cx)?;
+                terminals::finish_create(plan, folder, cx)
+            })
         }
         Request::MountView {
             view,

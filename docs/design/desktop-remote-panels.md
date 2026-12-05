@@ -111,7 +111,7 @@ Today one catalog feeds Welcome, every connection's updates, mount checks and pr
 - The computer catalog also lists what B's plugins published for B's own pane picker
   (`publish-catalog`: open items, plus `<kind>:new` launchers whose entry sets
   `resolves-in-place: true`, such as Changes' and Git history's; `terminal:new` stays
-  refused), as `entries` with their reference, title, icon, detail and a project plugin's
+  refused: A offers "New terminal on B" itself, see desktop-remote-terminals.md), as `entries` with their reference, title, icon, detail and a project plugin's
   project. B
   rebuilds it when they change, not per connection. A's picker lists them under B in place of
   A's own entries of the same kinds, opening `remote:<B>:<reference>` with the workspace's
@@ -260,6 +260,7 @@ panes and unmounts while a delayed `open` is on its way.
 2. **Per-view presentation state,** so A and B can select independently, if mirroring turns
    out to get in the way.
 3. **Fidelity:** hover callbacks, sliders, split commits and drags within one computer.
-4. **Interactive terminals:** input, resize and streaming, for paired computers.
+4. **Interactive terminals:** input, resize and streaming, for paired computers. See
+   [desktop-remote-terminals.md](desktop-remote-terminals.md): stage 1 is built.
 
 The `NOT_HERE` guard stays at every stage, for older and offline servers.

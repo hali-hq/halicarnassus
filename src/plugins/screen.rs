@@ -476,6 +476,23 @@ pub fn focus_view(view: u64, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// Tests: view `view` drew the focusable `handle` (as a plugin view
+/// registers its widgets).
+#[cfg(test)]
+pub fn register_for_test(view: u64, handle: FocusHandle, cx: &mut App) {
+    let screen = cx.default_global::<Screen>();
+    screen.views.push(ViewRecord {
+        id: view,
+        plugin: "test".into(),
+        surface: SharedString::default(),
+        reference: SharedString::default(),
+        props: SharedString::default(),
+        parent: None,
+        slot: SharedString::default(),
+    });
+    screen.focusables.entry(view).or_default().push(handle);
+}
+
 /// A modal (⌘K, a window panel, an approval card) closed: give the keyboard
 /// back to `handle`, the widget that had it when the modal opened, if it was
 /// drawn in the last frame; else to view `view` (`focus_view`), the focused

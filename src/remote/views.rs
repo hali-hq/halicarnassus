@@ -595,7 +595,8 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
         return Err(Refused::Error(format!("“{}” isn't a reference (kind:id).", m.show)));
     }
     if desktop && m.show == NEW_TERMINAL {
-        // Not until a computer's terminals take input (T-w0ki).
+        // Never mounted: a launcher's render would start a shell. A
+        // computer opens one with `Request::TerminalCreate` (`terminals`).
         return Err(Refused::Error(NEW_TERMINAL_REFUSAL.into()));
     }
     if desktop && !m.show.starts_with("panel:") {
@@ -857,6 +858,7 @@ pub(crate) fn phone_views(plugin: &str, cx: &App) -> Vec<t::ViewEntry> {
 /// it and hears that its phone views changed.
 fn ended(key: (u64, u64), view_id: u64, cx: &mut App) {
     interests::forget_view(view_id, cx);
+    super::terminals::view_gone(key.0, key.1, cx);
     cx.global_mut::<RemoteViews>().paced.forget(key);
     if let Some(entry) = cx.global_mut::<RemoteViews>().listed.remove(&key) {
         phone_views_changed(entry.plugin, cx);
@@ -944,12 +946,46 @@ pub(super) fn action(conn: u64, handle: u64, action: String, cx: &mut App) -> Re
     if !view.allows(&action) {
         return Err("That action isn't in the view.".into());
     }
+    if remote_lifecycle(&view.plugin, &action) {
+        return Err(LIFECYCLE_REFUSED.into());
+    }
     let seen_focus = cx.global::<RemoteViews>().seen_focus.contains(&conn);
     let (plugin, info, origin) =
         (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
     dispatch(origin, &plugin, &info, t::UiEvent::Action(action), cx);
     Ok(())
 }
+
+/// What a paired computer's (or a phone's) view may not run: the commands
+/// and actions that start or end a plugin's processes directly, by plugin.
+/// A computer opens a terminal with `Request::TerminalCreate` only, which is
+/// granted, counted and deduplicated; closing one remotely detaches (stage
+/// 2 brings close). Matched on the action's name, before any `:` argument.
+const REMOTE_LIFECYCLE: [(&str, &[&str]); 1] = [(
+    "hal.terminal",
+    &["new-terminal", "toggle", "close-hidden", "new-here", "close", "restart", "retry"],
+)];
+
+/// Plugin methods that start processes, by plugin: no remote view's
+/// handling may call them, through whichever plugin.
+const REMOTE_LIFECYCLE_CALLS: [(&str, &[&str]); 1] = [("hal.terminal", &["run"])];
+
+/// Whether `name` (a command, or an action with its `:argument`) of
+/// `plugin` starts or ends processes, which no remote view may do.
+pub(crate) fn remote_lifecycle(plugin: &str, name: &str) -> bool {
+    let name = name.split_once(':').map_or(name, |(name, _)| name);
+    REMOTE_LIFECYCLE.iter().any(|(p, names)| *p == plugin && names.contains(&name))
+}
+
+/// Whether calling `method` of `plugin` starts processes, which nothing a
+/// remote view led to may do.
+pub(crate) fn remote_lifecycle_call(plugin: &str, method: &str) -> bool {
+    REMOTE_LIFECYCLE_CALLS.iter().any(|(p, names)| *p == plugin && names.contains(&method))
+}
+
+/// What a remote view is told when it asks for one.
+const LIFECYCLE_REFUSED: &str =
+    "That starts or ends a process on the other computer: open a terminal from this one instead.";
 
 /// What the phone did to a text input (`Request::ViewInput`).
 pub(super) struct Input {
@@ -978,6 +1014,10 @@ pub(super) fn input(conn: u64, handle: u64, input: Input, cx: &mut App) -> Resul
         cx.global_mut::<RemoteViews>().views.get_mut(&(conn, handle)).ok_or("No such view.")?;
     if !view.named.inputs.contains(&id) && !view.named_before.inputs.contains(&id) {
         return Err("That input isn't in the view.".into());
+    }
+    // The shell new terminals start, which runs as the user.
+    if view.plugin == "hal.terminal" && id == "shell" {
+        return Err(LIFECYCLE_REFUSED.into());
     }
     if !matches!(event, wire::InputEvent::Focus | wire::InputEvent::Blur) {
         apply_edit(view, &id, &text, seq, reset);
@@ -1069,6 +1109,9 @@ pub(super) fn run_command(
     if !view.commands.iter().flatten().any(|c| c.name == command) {
         return Err("The view doesn't offer that command.".into());
     }
+    if remote_lifecycle(&view.plugin, &command) {
+        return Err(LIFECYCLE_REFUSED.into());
+    }
     let seen_focus = cx.global::<RemoteViews>().seen_focus.contains(&conn);
     let (plugin, info, origin) =
         (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
@@ -1093,6 +1136,38 @@ pub(super) fn terminal(
     }
     view.told.remove(process);
     Ok(view.plugin.clone())
+}
+
+/// `Request::TerminalAttach`: whose terminal `process` is, if desktop view
+/// `handle` of `conn` shows it in its current tree (not the one before, nor
+/// a list row).
+pub(super) fn desktop_terminal(
+    conn: u64,
+    handle: u64,
+    process: &str,
+    cx: &App,
+) -> Result<String, String> {
+    let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    check_grant(conn, view, cx)?;
+    if view.form_factor != t::FormFactor::Desktop {
+        return Err("Only a desktop view's terminals take input.".into());
+    }
+    if !view.named.processes.contains(process) {
+        return Err("That terminal isn't in the view.".into());
+    }
+    Ok(view.plugin.clone())
+}
+
+/// Whether desktop view `handle` of `conn` still shows terminal `process`
+/// in its current tree.
+pub(super) fn shows_terminal(conn: u64, handle: u64, process: &str, cx: &App) -> bool {
+    cx.try_global::<RemoteViews>().and_then(|views| views.views.get(&(conn, handle))).is_some_and(
+        |view| {
+            view.form_factor == t::FormFactor::Desktop
+                && view.named.processes.contains(process)
+                && desktop_allowed(conn, cx)
+        },
+    )
 }
 
 /// `Request::FileLines`: whose file `file` is, if the view's tree shows it.
@@ -1250,6 +1325,8 @@ pub(super) fn refresh(cx: &mut App) {
     for key in keys {
         refresh_view(key, cx);
     }
+    // Terminals a tree stopped showing, or whose plugin was swapped.
+    super::terminals::sweep(cx);
 }
 
 /// Render one view if it needs it, and send the phone its new scenes and
@@ -1384,6 +1461,7 @@ fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<St
             .map(|r| r.plugin_commands(&view.plugin, config, desktop))
             .unwrap_or_default()
             .into_iter()
+            .filter(|c| !remote_lifecycle(&view.plugin, &c.name))
             .map(|c| wire::ViewCommand { name: c.name, title: c.title, on: c.on, keys: c.keys })
             .collect();
         if view.commands.as_ref() != Some(&commands) {
@@ -1437,6 +1515,9 @@ pub(super) fn view_key(conn: u64, handle: u64, key: &str, cx: &mut App) -> Resul
     check_grant(conn, view, cx)?;
     if !view.keys.iter().flatten().any(|k| k.name == key) {
         return Err("The view doesn't take that key.".into());
+    }
+    if remote_lifecycle(&view.plugin, key) {
+        return Err(LIFECYCLE_REFUSED.into());
     }
     let config = cx.global::<crate::plugins::config::UiConfig>();
     if registry::generation(&view.plugin, cx) == 0 {
@@ -1652,8 +1733,46 @@ fn deliver_paced(key: (u64, u64), view_id: u64, held: Vec<view_pace::Held>, cx: 
         .collect();
     let (plugin, info, origin) = payload_target(key.0, key.1, view, cx);
     for action in actions {
-        registry::dispatch_remote(origin.clone(), &plugin, &info, t::UiEvent::Action(action), cx);
+        let event = t::UiEvent::Action(action);
+        if refused_remotely(&plugin, &event) {
+            continue;
+        }
+        registry::dispatch_remote(origin.clone(), &plugin, &info, event, cx);
     }
+}
+
+/// Whether `event` would reach what starts or ends processes, or the
+/// shell new terminals start, from a remote view: checked where every
+/// remote view's event goes to its plugin ([`dispatch`], paced events), so
+/// a new kind of event can't get past it.
+fn refused_remotely(plugin: &str, event: &t::UiEvent) -> bool {
+    let refused = match event {
+        t::UiEvent::Action(name) | t::UiEvent::Command(name) => remote_lifecycle(plugin, name),
+        t::UiEvent::InputChanged(state)
+        | t::UiEvent::InputSubmit(state)
+        | t::UiEvent::InputKey((state, _)) => plugin == "hal.terminal" && state.id == "shell",
+        t::UiEvent::InputFocus((id, _))
+        | t::UiEvent::InputAttachments((id, _))
+        | t::UiEvent::InputPaths((id, _)) => plugin == "hal.terminal" && id == "shell",
+        t::UiEvent::FilesDropped((action, _)) => remote_lifecycle(plugin, action),
+        t::UiEvent::Dropped(drop) | t::UiEvent::ReferenceDropped(drop) => {
+            remote_lifecycle(plugin, &drop.action)
+        }
+        t::UiEvent::FilesPicked((action, _)) | t::UiEvent::KeyCaptured(action) => {
+            remote_lifecycle(plugin, action)
+        }
+        // Nothing a remote view names: the plugin's own timers, a split's
+        // sizes, the layout's requests and notifications.
+        t::UiEvent::Timer(_)
+        | t::UiEvent::SplitResized(_)
+        | t::UiEvent::OpenRequested(_)
+        | t::UiEvent::CloseRequested(_)
+        | t::UiEvent::NotificationActivated(_) => false,
+    };
+    if refused {
+        log!("[remote] {plugin}: {LIFECYCLE_REFUSED}");
+    }
+    refused
 }
 
 /// Every other event a remote view's plugin gets goes through here: what
@@ -1666,6 +1785,9 @@ fn dispatch(
     cx: &mut App,
 ) {
     flush_paced_view((origin.origin.conn, origin.origin.view), cx);
+    if refused_remotely(plugin, &event) {
+        return;
+    }
     registry::dispatch_remote(origin, plugin, info, event, cx);
 }
 
@@ -1936,6 +2058,10 @@ pub(super) fn input_key(
     if !view.named.inputs.contains(&id) && !view.named_before.inputs.contains(&id) {
         return Err("That input isn't in the view.".into());
     }
+    // The shell new terminals start, which runs as the user.
+    if view.plugin == "hal.terminal" && id == "shell" {
+        return Err(LIFECYCLE_REFUSED.into());
+    }
     if key.len() > MAX_KEY
         || ![&view.named, &view.named_before]
             .into_iter()
@@ -2032,17 +2158,8 @@ fn apply(
         let actions = Actions::of(&nodes, shown);
         view.previous = std::mem::replace(&mut view.actions, actions);
         if tree_changed {
-            view.named_before = std::mem::replace(&mut view.named, Named::of(&nodes));
-            // Rows of keys neither list has any more can't be fired.
-            let (now, before) = (&view.named, &view.named_before);
-            view.rows.retain(|list, rows| {
-                let keys = [now.lists.get(list), before.lists.get(list)];
-                rows.retain(|key, _| keys.iter().flatten().any(|k| k.contains(key)));
-                !rows.is_empty()
-            });
-            view.inputs.retain(|id, _| now.inputs.contains(id) || before.inputs.contains(id));
-            view.told.retain(|p| now.processes.contains(p));
             view.rev += 1;
+            let named = Named::of(&nodes);
             let event = proto::Event::View {
                 view: handle,
                 rev: view.rev,
@@ -2053,6 +2170,17 @@ fn apply(
             if message.len() > proto::MAX_TREE_BYTES {
                 return Err("It drew more than the phone takes.".into());
             }
+            // Only a tree that passed is what the phone may ask about.
+            view.named_before = std::mem::replace(&mut view.named, named);
+            // Rows of keys neither list has any more can't be fired.
+            let (now, before) = (&view.named, &view.named_before);
+            view.rows.retain(|list, rows| {
+                let keys = [now.lists.get(list), before.lists.get(list)];
+                rows.retain(|key, _| keys.iter().flatten().any(|k| k.contains(key)));
+                !rows.is_empty()
+            });
+            view.inputs.retain(|id, _| now.inputs.contains(id) || before.inputs.contains(id));
+            view.told.retain(|p| now.processes.contains(p));
             messages.push(message);
             view.unoffered.extend(view.base_images.iter().cloned());
         }
@@ -2830,7 +2958,7 @@ pub(super) fn computer_catalog(cx: &App) -> proto::Catalog {
 
 /// The terminal plugin's launcher (`terminal:new`).
 const NEW_TERMINAL: &str = "terminal:new";
-const NEW_TERMINAL_REFUSAL: &str = "A new terminal can't be opened from another computer yet.";
+const NEW_TERMINAL_REFUSAL: &str = "A new terminal can't be opened from another computer this way.";
 
 /// Check the opt-in against the plugin that actually draws this launcher.
 fn check_desktop_launcher(
@@ -2854,9 +2982,9 @@ fn check_desktop_launcher(
 /// computer: anything but a launcher, unless the plugin declared that it
 /// resolves the launcher in place (`catalog-entry.resolves-in-place`). A
 /// launcher that does something when drawn would do it here for a view
-/// nobody here sees: a new terminal would be a shell the computer can only
-/// watch until its terminals take input (T-w0ki), so `terminal:new` stays
-/// refused even if a plugin flags it.
+/// nobody here sees: `terminal:new` stays refused even if a plugin flags
+/// it, and a computer offers "New terminal on <this Mac>" itself
+/// (`Request::TerminalCreate`).
 fn offered_entry(entry: &t::CatalogEntry) -> bool {
     !proto::view::is_launcher(&entry.reference)
         || (entry.resolves_in_place && entry.reference != NEW_TERMINAL)
@@ -3059,6 +3187,34 @@ pub fn test_mount(conn: u64, handle: u64, desktop: bool, cx: &mut App) {
         previous: Actions::default(),
     };
     cx.global_mut::<RemoteViews>().views.insert((conn, handle), view);
+}
+
+/// For tests elsewhere: desktop view `handle` of `conn`, of `plugin`,
+/// whose current tree shows terminals `now` and whose tree before showed
+/// `before`.
+#[cfg(test)]
+pub fn test_terminal_view(
+    conn: u64,
+    handle: u64,
+    plugin: &str,
+    now: &[&str],
+    before: &[&str],
+    cx: &mut App,
+) {
+    test_mount(conn, handle, true, cx);
+    let view = cx.global_mut::<RemoteViews>().views.get_mut(&(conn, handle)).unwrap();
+    view.plugin = plugin.to_owned();
+    view.named.processes = now.iter().map(|p| (*p).to_owned()).collect();
+    view.named_before.processes = before.iter().map(|p| (*p).to_owned()).collect();
+}
+
+/// For tests elsewhere: view `handle` of `conn`'s tree now shows terminals
+/// `now`.
+#[cfg(test)]
+pub fn test_show_terminals(conn: u64, handle: u64, now: &[&str], cx: &mut App) {
+    let view = cx.global_mut::<RemoteViews>().views.get_mut(&(conn, handle)).unwrap();
+    view.named_before = std::mem::take(&mut view.named);
+    view.named.processes = now.iter().map(|p| (*p).to_owned()).collect();
 }
 
 /// For tests elsewhere: a full connection `conn` with remote views, and a

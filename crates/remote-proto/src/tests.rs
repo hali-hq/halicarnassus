@@ -1351,6 +1351,8 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
             "all_alerts",
             "computer",
             "desktop_views",
+            "terminal_input",
+            "terminal_create",
             "desktop_events"
         ])
     );
@@ -1869,6 +1871,275 @@ fn desktop_viewer_titles_round_trip_and_remain_optional() {
     assert_eq!(wire["viewers"][0]["title"], "Check results");
     assert_eq!(serde_json::from_value::<Catalog>(wire.clone()).unwrap(), current);
     assert_eq!(serde_json::from_value::<OlderCatalog>(wire).unwrap().panels, older.panels);
+}
+
+// ---------------------------------------------------------------------------
+// Interactive terminals
+
+#[test]
+fn terminal_requests_round_trip() {
+    let requests = [
+        (
+            Request::TerminalCreate {
+                create: "ab12".into(),
+                project: Some("/p".into()),
+                thread: None,
+                boot: None,
+            },
+            json!({"id": 1, "request": "terminal_create", "create": "ab12", "project": "/p"}),
+        ),
+        (
+            Request::TerminalAttach { view: 3, process: "term-1".into() },
+            json!({"id": 1, "request": "terminal_attach", "view": 3, "process": "term-1"}),
+        ),
+        (
+            Request::TerminalDetach { handle: 9 },
+            json!({"id": 1, "request": "terminal_detach", "handle": 9}),
+        ),
+        (
+            Request::TerminalAck { handle: 9, rev: 4 },
+            json!({"id": 1, "request": "terminal_ack", "handle": 9, "rev": 4}),
+        ),
+        (
+            Request::TerminalSize {
+                handle: 9,
+                seq: 2,
+                rows: 40,
+                cols: 120,
+                cell_w: 7.5,
+                cell_h: 16.,
+                claim: true,
+            },
+            json!({"id": 1, "request": "terminal_size", "handle": 9, "seq": 2, "rows": 40,
+                   "cols": 120, "cell_w": 7.5, "cell_h": 16.0, "claim": true}),
+        ),
+        (
+            Request::TerminalKey {
+                handle: 9,
+                key: "up".into(),
+                modifiers: term::Modifiers { control: true, ..Default::default() },
+            },
+            json!({"id": 1, "request": "terminal_key", "handle": 9, "key": "up",
+                   "modifiers": {"control": true}}),
+        ),
+        (
+            Request::TerminalText { handle: 9, text: "日本".into() },
+            json!({"id": 1, "request": "terminal_text", "handle": 9, "text": "日本"}),
+        ),
+        (
+            Request::TerminalPaste { handle: 9, paste: 1, part: 0, last: true, text: "ls".into() },
+            json!({"id": 1, "request": "terminal_paste", "handle": 9, "paste": 1, "part": 0,
+                   "last": true, "text": "ls"}),
+        ),
+        (
+            Request::TerminalMouse {
+                handle: 9,
+                size_seq: 3,
+                kind: term::MouseKind::Down,
+                button: term::MouseButton::Right,
+                row: 1,
+                col: 2,
+                modifiers: term::Modifiers::default(),
+            },
+            json!({"id": 1, "request": "terminal_mouse", "handle": 9, "size_seq": 3,
+                   "kind": "down", "button": "right", "row": 1, "col": 2, "modifiers": {}}),
+        ),
+    ];
+    for (request, wire) in requests {
+        assert_eq!(round_trip(&ClientMessage { id: 1, request }), wire);
+    }
+    let created = ServerMessage::Reply {
+        id: 1,
+        result: ReplyResult::Ok(Response::TerminalCreated { reference: "terminal:term-3".into() }),
+    };
+    assert_eq!(
+        round_trip(&created),
+        json!({"message": "reply", "id": 1,
+               "ok": {"response": "terminal_created", "reference": "terminal:term-3"}})
+    );
+    let attached = ServerMessage::Reply {
+        id: 2,
+        result: ReplyResult::Ok(Response::TerminalAttached { handle: 7 }),
+    };
+    round_trip(&attached);
+}
+
+fn sample_frame() -> term::TermFrame {
+    use term::*;
+    TermFrame {
+        handle: 7,
+        rev: 2,
+        base: Some(1),
+        part: 0,
+        parts: 1,
+        meta: Some(FrameMeta {
+            rows: 2,
+            cols: 4,
+            size_seq: 1,
+            modes: mode::BRACKETED_PASTE | mode::SHOW_CURSOR,
+            cursor: Cursor { row: 1, col: 2, visible: true, shape: CursorShape::Beam },
+            palette: vec![
+                PaletteChange { index: 257, rgb: Some([1, 2, 3]) },
+                PaletteChange { index: 4, rgb: None },
+            ],
+            history_epoch: 1,
+            history_end: 30,
+            gap: Some(Gap { from: 10, to: 20 }),
+            history_retract: Some(25),
+            uncertain: false,
+            exit: Some(ExitStatus::Exited { code: 2 }),
+        }),
+        styles: vec![
+            Style::plain(),
+            Style {
+                fg: TermColor::Indexed(196),
+                bg: TermColor::Rgb([0, 0, 0]),
+                underline: Some(TermColor::Named(1)),
+                flags: flags::BOLD | flags::WIDE,
+            },
+        ],
+        links: vec!["https://example.com".into()],
+        rows: vec![TermRow {
+            line: 1,
+            wrapped: true,
+            text: "a漢 b".into(),
+            styles: vec![(0, 0), (1, 1)],
+            extras: vec![(3, "\u{301}".into())],
+            links: vec![(0, 1, 0)],
+        }],
+        history: vec![TermRow { line: 29, text: "$ ls".into(), ..TermRow::default() }],
+    }
+}
+
+#[test]
+fn terminal_events_round_trip_and_older_peers_skip_them() {
+    let frame =
+        ServerMessage::Event(Event::TerminalFrame(term::TermFramePart::encode(&sample_frame())));
+    let wire = round_trip(&frame);
+    assert_eq!(wire["event"], "terminal_frame");
+    // The part travels as text, decoded only once its size is known.
+    let part: serde_json::Value = serde_json::from_str(wire["part"].as_str().unwrap()).unwrap();
+    assert_eq!(part["styles"][0], json!({}), "the default style is empty");
+    assert_eq!(part["meta"]["exit"], json!({"status": "exited", "code": 2}));
+    let ServerMessage::Event(Event::TerminalFrame(wrapped)) = frame else { unreachable!() };
+    assert_eq!(wrapped.decode(), Some(sample_frame()));
+    // Another handle's inside: broken.
+    let lying = term::TermFramePart { handle: 1, ..wrapped.clone() };
+    assert_eq!(lying.decode(), None);
+    let gone =
+        ServerMessage::Event(Event::TerminalGone { handle: 7, reason: term::GoneReason::NotShown });
+    assert_eq!(
+        round_trip(&gone),
+        json!({"message": "event", "event": "terminal_gone", "handle": 7, "reason": "not_shown"})
+    );
+    // An older peer's Event has neither: it reads them as Unknown. A newer
+    // reason or exit status reads as Unknown here.
+    let newer: Event = serde_json::from_value(
+        json!({"event": "terminal_gone", "handle": 7, "reason": "eaten_by_a_grue"}),
+    )
+    .unwrap();
+    assert_eq!(newer, Event::TerminalGone { handle: 7, reason: term::GoneReason::Unknown });
+    let status: term::ExitStatus = serde_json::from_value(json!({"status": "vanished"})).unwrap();
+    assert_eq!(status, term::ExitStatus::Unknown);
+    let unknown: Event =
+        serde_json::from_value(json!({"event": "terminal_hologram", "handle": 7})).unwrap();
+    assert_eq!(unknown, Event::Unknown);
+}
+
+#[test]
+fn terminal_features_need_desktop_views_even_when_a_phone_asks_for_everything() {
+    // A phone asking for every feature: the host takes away DesktopViews,
+    // and the terminal features go with it.
+    let mut features = Feature::granted(&Feature::ALL, &Feature::ALL);
+    assert!(features.contains(&Feature::TerminalCreate));
+    features.retain(|f| *f != Feature::DesktopViews);
+    Feature::prune(&mut features);
+    assert!(!features.contains(&Feature::TerminalInput));
+    assert!(!features.contains(&Feature::TerminalCreate));
+    assert!(features.contains(&Feature::RichItems));
+    // Asking for create alone, or create without input, grants nothing new.
+    assert!(Feature::granted(&[Feature::TerminalCreate], &Feature::ALL).is_empty());
+    assert_eq!(
+        Feature::granted(&[Feature::DesktopViews, Feature::TerminalCreate], &Feature::ALL),
+        [Feature::DesktopViews]
+    );
+    // An older host knows neither.
+    let old = [Feature::RichItems, Feature::DesktopViews];
+    assert_eq!(Feature::granted(&Feature::ALL, &old), old);
+}
+
+/// The biggest part a host may send ([`term::MAX_PART`] of JSON, a long
+/// row of text), with the largest ids, as a whole message.
+pub(crate) fn largest_part_message() -> Vec<u8> {
+    let mut frame = term::TermFrame {
+        handle: u64::MAX,
+        rev: u64::MAX,
+        base: Some(u64::MAX),
+        part: u32::MAX,
+        parts: u32::MAX,
+        rows: vec![term::TermRow { line: u64::MAX, text: String::new(), ..Default::default() }],
+        ..Default::default()
+    };
+    let base = serde_json::to_vec(&frame).unwrap().len();
+    frame.rows[0].text = "x".repeat(term::MAX_PART - base);
+    assert_eq!(serde_json::to_vec(&frame).unwrap().len(), term::MAX_PART);
+    let wrapped = term::TermFramePart::encode(&frame);
+    assert!(wrapped.decode().is_some(), "the largest part decodes");
+    serde_json::to_vec(&ServerMessage::Event(Event::TerminalFrame(wrapped))).unwrap()
+}
+
+/// A part past what a host may send isn't decoded at all: its rows,
+/// styles and links never expand into memory.
+#[test]
+fn an_oversized_part_is_refused_before_it_is_decoded() {
+    // Short entries that would expand many times over in typed vectors.
+    let styles = vec!["{}"; (term::MAX_PART + term::PART_SLACK) / 3 + 1].join(",");
+    let part = format!(r#"{{"handle":1,"rev":1,"parts":1,"styles":[{styles}]}}"#);
+    assert!(part.len() > term::MAX_PART + term::PART_SLACK);
+    let message =
+        serde_json::to_vec(&ServerMessage::Event(Event::TerminalFrame(term::TermFramePart {
+            handle: 1,
+            part,
+        })))
+        .unwrap();
+    // As a client reads a message off its channel.
+    let ServerMessage::Event(Event::TerminalFrame(wrapped)) =
+        serde_json::from_slice::<ServerMessage>(&message).unwrap()
+    else {
+        panic!("a frame part");
+    };
+    assert_eq!(wrapped.decode(), None);
+}
+
+#[test]
+fn the_largest_terminal_part_fits_one_sealed_frame() {
+    assert!(largest_part_message().len() <= 65_518);
+}
+
+#[test]
+fn lines_go_through_a_parts_tables_and_back() {
+    use term::*;
+    let red = Style { fg: TermColor::Indexed(1), ..Style::plain() };
+    let mut line = Line::blank(6);
+    line.text = "ab漢 cd".into();
+    line.push_style(0, Style::plain());
+    line.push_style(1, red);
+    line.push_style(2, red);
+    line.push_style(4, Style::plain());
+    line.links.push((4, 6, "https://example.com/".into()));
+    line.extras.push((0, "\u{301}".into()));
+    assert_eq!(line.styles, [(1, red), (4, Style::plain())], "runs stay normal");
+    assert_eq!(line.style_at(0), Style::plain());
+    assert_eq!(line.style_at(3), red);
+    assert_eq!(line.style_at(5), Style::plain());
+    let mut tables = Tables::default();
+    let row = line.to_wire(4, &mut tables);
+    let again = Line { wrapped: true, ..line.clone() }.to_wire(5, &mut tables);
+    assert_eq!(tables.styles.len(), 2, "shared within the part");
+    assert_eq!(tables.links.len(), 1);
+    assert_eq!(Line::from_wire(&row, &tables.styles, &tables.links), Some(line.clone()));
+    assert!(Line::from_wire(&again, &tables.styles, &tables.links).unwrap().wrapped);
+    assert_eq!(Line::from_wire(&row, &[], &tables.links), None, "an unknown style");
 }
 
 #[test]

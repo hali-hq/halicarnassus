@@ -2038,7 +2038,7 @@ pub fn open_link(reference: &str, cx: &mut App) {
 
 /// Ask the layout to show `new` in the pane that shows `old` (its
 /// `show-instead`); a layout that can't opens `new` beside.
-fn show_instead(old: String, new: String, from: &str, cx: &mut App) {
+pub fn show_instead(old: String, new: String, from: &str, cx: &mut App) {
     let Some((plugin, _)) = layout_surface(cx) else { return };
     let caller = t::Caller { plugin: None, thread: None, cwd: String::new() };
     let args = [old, new.clone()];
@@ -2046,6 +2046,24 @@ fn show_instead(old: String, new: String, from: &str, cx: &mut App) {
         Ok(Ok(_)) => bump_epoch(cx),
         _ => open(new, t::Placement::Beside, from, cx),
     }
+}
+
+/// Show `new` in place of `old` in the layout's pane `slot` (a slot id
+/// like `pane-3`, in front or in a hidden tab, on any workspace), never
+/// selecting, revealing or opening anything elsewhere: if that pane no
+/// longer shows `old`, nothing happens. Whether the layout took it.
+pub fn replace_in_pane(slot: &str, old: &str, new: &str, cx: &mut App) -> bool {
+    let Some((plugin, _)) = layout_surface(cx) else { return false };
+    let caller = t::Caller { plugin: None, thread: None, cwd: String::new() };
+    let args = [slot.to_owned(), old.to_owned(), new.to_owned()];
+    let done = matches!(
+        call(&plugin, cx, |p, s| p.call_call(s, "replace-in-pane", &args, &caller)),
+        Ok(Ok(_))
+    );
+    if done {
+        bump_epoch(cx);
+    }
+    done
 }
 
 /// Stop showing a reference: close the window if it's the one open, else
@@ -2269,6 +2287,25 @@ fn call_from_plugin(from: &str, target: &str, method: &str, args: &[String], cx:
     }
 }
 
+/// Methods only the host calls, never `hal call` or another plugin:
+/// opening a terminal for a paired computer, whose device id the host takes
+/// from its authenticated connection.
+const HOST_ONLY_METHODS: [&str; 1] = ["computer-create"];
+
+/// The host calling `plugin`'s `call` export itself (no thread, no plugin,
+/// no folder), for a method [`call_method`] refuses to anyone else.
+pub fn call_as_host(
+    plugin: &str,
+    method: &str,
+    args: &[String],
+    cx: &mut App,
+) -> Result<String, String> {
+    let caller = host_caller();
+    let result = call(plugin, cx, |p, s| p.call_call(s, method, args, &caller))?;
+    interests::bump(Change::plugin(plugin.to_owned()), cx);
+    result
+}
+
 /// `hal call <plugin> <method> [args…]`: the plugin's `call` export.
 pub fn call_method(
     name: &str,
@@ -2277,6 +2314,10 @@ pub fn call_method(
     caller: &t::Caller,
     cx: &mut App,
 ) -> Result<String, String> {
+    // The host's own, for a paired computer's request (`call_as_host`).
+    if HOST_ONLY_METHODS.contains(&method) {
+        return Err(format!("{method} is the host's own method."));
+    }
     let id = resolve_id(name, cx)?;
     // Background requests use the provider and working directory resolved by the host.
     if matches!(method, "agent.utility" | "provider.probe-project" | "provider.config-changed")
@@ -2592,6 +2633,9 @@ pub fn update_active_cwd(cx: &mut App) -> bool {
 pub fn apply_theme(cx: &mut App) {
     let overrides = cx.global::<PluginRegistry>().theme(cx.global::<UiConfig>());
     crate::ui::theme::set_overrides(overrides);
+    // The terminal cores answer colour queries (OSC 10/11) with the
+    // theme's: on a computer with no terminal drawn too.
+    crate::processes::sync_palette();
     #[cfg(target_os = "macos")]
     crate::ui::webview::sync_appearance();
 }
@@ -3304,12 +3348,27 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             // built-in whose command it is acts without a built-in's rights
             // (it can't turn remote access on, say, for another plugin).
             Effect::RunCommand(id) => {
-                let target = split_qualified(&id).map_or("", |(target, _)| target);
+                let (target, name) = split_qualified(&id).unwrap_or(("", ""));
+                // Any plugin's view on another computer may pass a command
+                // on: one that starts or ends processes isn't run for it.
+                if remote_origin().is_some() && crate::remote::views::remote_lifecycle(target, name)
+                {
+                    log!("[plugins] {plugin_id}: {id} isn't run for a remote view");
+                    continue;
+                }
                 let principal = principal(plugin_id, target, cx);
                 super::drive::as_plugin(principal, || run_command(&id, cx));
             }
             Effect::CallPlugin(target, method, args) => {
                 let resolved = resolve_id(&target, cx).unwrap_or_else(|_| target.clone());
+                if remote_origin().is_some()
+                    && crate::remote::views::remote_lifecycle_call(&resolved, &method)
+                {
+                    log!(
+                        "[plugins] {plugin_id}: {resolved}'s {method} isn't called for a remote view"
+                    );
+                    continue;
+                }
                 let principal = principal(plugin_id, &resolved, cx);
                 super::drive::as_plugin(principal, || {
                     call_from_plugin(plugin_id, &target, &method, &args, cx);
@@ -3720,6 +3779,43 @@ pub(crate) mod tests {
             cx.set_global(app_state::AppStateHandle(state));
         });
         app
+    }
+
+    /// An ordinary plugin's view on another computer passes Terminal's
+    /// lifecycle commands on (from its own event): none runs, and nothing
+    /// starts processes through a plugin call either. The same from this
+    /// computer's own window still goes.
+    #[test]
+    fn a_remote_views_forwarded_lifecycle_commands_dont_run() {
+        use super::super::drive::probe;
+        let app = bare_app();
+        let effects = || {
+            vec![
+                Effect::RunCommand("hal.terminal/close-hidden".into()),
+                Effect::RunCommand("hal.terminal/new-terminal".into()),
+                Effect::CallPlugin("hal.terminal".into(), "run".into(), vec!["x".into()]),
+            ]
+        };
+        let origin = RemoteOrigin { origin: PhoneOrigin { conn: 2, view: 5 }, mount: None };
+        app.update(|cx| {
+            probe::take();
+            as_remote(Some(origin.clone()), || apply_effects("user.evil", effects(), cx));
+            let seen = probe::take();
+            assert!(
+                !seen.iter().any(|(what, _)| matches!(*what, "run-command" | "call-plugin")),
+                "{seen:?}"
+            );
+            // Not a lifecycle command: it goes.
+            as_remote(Some(origin), || {
+                apply_effects("user.evil", vec![Effect::RunCommand("hal.remote/toggle".into())], cx)
+            });
+            assert!(probe::take().iter().any(|(what, _)| *what == "run-command"));
+            // From this computer's window: as before.
+            apply_effects("user.evil", effects(), cx);
+            let seen = probe::take();
+            assert!(seen.iter().any(|(what, _)| *what == "run-command"), "{seen:?}");
+            assert!(seen.iter().any(|(what, _)| *what == "call-plugin"), "{seen:?}");
+        });
     }
 
     #[test]

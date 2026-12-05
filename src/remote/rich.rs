@@ -36,6 +36,12 @@ pub(super) struct Granted {
     /// The client may use this Mac's panels ([`Feature::DesktopViews`],
     /// granted to a device paired as a computer).
     pub desktop: bool,
+    /// Interactive terminals ([`Feature::TerminalInput`], only with
+    /// `desktop`).
+    pub terminals: bool,
+    /// Opening terminals ([`Feature::TerminalCreate`], only with
+    /// `terminals`).
+    pub create: bool,
     /// Desktop views' payload events ([`Feature::DesktopEvents`]).
     pub desktop_events: bool,
 }
@@ -49,6 +55,8 @@ impl Granted {
             all_alerts: features.contains(&Feature::AllAlerts),
             computer: features.contains(&Feature::Computer),
             desktop: features.contains(&Feature::DesktopViews),
+            terminals: features.contains(&Feature::TerminalInput),
+            create: features.contains(&Feature::TerminalCreate),
             desktop_events: features.contains(&Feature::DesktopEvents),
         }
     }

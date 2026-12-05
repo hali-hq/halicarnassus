@@ -252,7 +252,12 @@ impl Inner {
             let server = s.server_id().unwrap_or_default().to_owned();
             let granted = s.granted(hal_remote_proto::Feature::DesktopViews);
             let events = s.granted(hal_remote_proto::Feature::DesktopEvents);
-            let panels = s.ext_mut().take(&server, granted, events);
+            let terminals = super::panels::TermAccess {
+                input: s.granted(hal_remote_proto::Feature::TerminalInput),
+                create: s.granted(hal_remote_proto::Feature::TerminalCreate),
+                boot: s.ext().boot.clone(),
+            };
+            let panels = s.ext_mut().take(&server, granted, events, terminals);
             if granted && changes.plugins.is_none() && panels.catalog.is_some() {
                 changes.plugins = Some(s.plugins());
             }

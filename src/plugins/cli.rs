@@ -995,6 +995,10 @@ impl OpenArgs {
     }
 }
 
+/// Why `hal open` from a thread can't open a terminal on another computer.
+pub(super) const AGENT_REMOTE_TERMINAL: &str = "A thread can't open a terminal on another \
+     computer: only the user can, from the pane picker.";
+
 /// `hal open` (and `hal thread new --workspace/--pane`): show a reference.
 /// Aimed at a workspace or pane, the layout's `open-at` puts it there,
 /// without taking the user anywhere unless `--focus`. Run by a thread
@@ -1012,6 +1016,13 @@ pub(super) fn open(opts: &OpenArgs, thread: Option<&str>, cx: &mut App) -> Resul
         None => opts,
     };
     let reference = &opts.reference;
+    // A shell on another computer runs whatever it's typed, whatever a
+    // thread's Bash rules say: an agent can't open one.
+    if thread.is_some()
+        && crate::computers::panels::parse(reference).is_some_and(|r| r.reference == "terminal:new")
+    {
+        return Err(AGENT_REMOTE_TERMINAL.into());
+    }
     crate::computers::panels::reopened(reference, cx);
     // Another computer's panel is resolved there, never by a plugin here:
     // it goes in a pane, as any reference does.
@@ -1670,6 +1681,16 @@ fn window_number() -> Option<isize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn a_thread_cant_open_a_terminal_on_another_computer(cx: &mut gpui::TestAppContext) {
+        let opts = OpenArgs {
+            reference: "remote:0123456789abcdef:terminal:new".into(),
+            ..OpenArgs::default()
+        };
+        let refused = cx.update(|cx| open(&opts, Some("thread-1"), cx));
+        assert_eq!(refused, Err(AGENT_REMOTE_TERMINAL.to_owned()));
+    }
 
     fn build(git: Option<t::SourceGit>, off_main: bool) -> t::PluginBuild {
         t::PluginBuild {

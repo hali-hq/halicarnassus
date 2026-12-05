@@ -211,6 +211,14 @@ pub struct Desktop {
     /// up): the view, list and keys, asked for again after an error.
     rows_asked: HashMap<u64, (u64, String, Vec<String>)>,
     next_rows_tag: u64,
+    /// Its interactive terminals ([`Feature::TerminalInput`]).
+    pub(super) terms: super::term_worker::TermWorker,
+    /// The host's run ([`proto::Event::TerminalBoot`]), which a create
+    /// names: this connection's, none until it says.
+    pub(super) boot: Option<String>,
+    /// The host announced two different runs on this connection: no
+    /// creates until the next one.
+    boot_conflict: bool,
 }
 
 /// Where the tags of `ListRows` requests start: mounts are tagged by their
@@ -219,6 +227,8 @@ const ROWS_TAG: u64 = 1 << 63;
 
 /// Where the tags of hovers and slider stops start, below [`ROWS_TAG`].
 const PACED_TAG: u64 = 1 << 62;
+// Terminal requests' tags stay below: a reply goes to one or the other.
+const _: () = assert!(super::term_worker::LAST_TAG < PACED_TAG);
 
 impl Default for Desktop {
     fn default() -> Self {
@@ -239,6 +249,9 @@ impl Default for Desktop {
             focused: None,
             rows_asked: HashMap::new(),
             next_rows_tag: ROWS_TAG,
+            terms: Default::default(),
+            boot: None,
+            boot_conflict: false,
         }
     }
 }
@@ -304,6 +317,11 @@ impl Extension for Desktop {
         self.sent.clear();
         self.paced_asked.clear();
         self.rows_asked.clear();
+        // A new connection: the last one's terminal handles are gone, and
+        // its run waits to be said again.
+        self.terms.reset();
+        self.boot = None;
+        self.boot_conflict = false;
         for request in mounts {
             let Request::MountView { view, .. } = &request else { continue };
             let view = *view;
@@ -390,6 +408,17 @@ impl Extension for Desktop {
                 self.mounts.spec(view).is_some()
                     && self.effect(Effect::TerminalOutput { view, process })
             }
+            Event::TerminalFrame(part) => {
+                for (request, tag) in self.terms.frame(&part) {
+                    out.send(request, Some(tag));
+                }
+                self.terms.has_news()
+            }
+            Event::TerminalGone { handle, .. } => {
+                self.terms.gone(handle);
+                self.terms.has_news()
+            }
+            Event::TerminalBoot { boot } => self.terminal_boot(boot, out),
             // The session's own, or the phone's.
             _ => false,
         };
@@ -402,6 +431,15 @@ impl Extension for Desktop {
     /// [`ROWS_TAG`] up (an error lets its keys be asked for again), hovers
     /// and stops from [`PACED_TAG`] up (an error: not the computer's).
     fn reply(&mut self, view: u64, result: ReplyResult, out: &mut ExtOut) {
+        if super::term_worker::is_terminal_tag(view) {
+            for (request, tag) in self.terms.reply(view, result) {
+                out.send(request, Some(tag));
+            }
+            if self.terms.has_news() {
+                out.changed();
+            }
+            return;
+        }
         if view >= ROWS_TAG {
             if let Some((view, list, keys)) = self.rows_asked.remove(&view)
                 && matches!(result, ReplyResult::Error(_))
@@ -435,10 +473,43 @@ impl Extension for Desktop {
         self.focused = None;
         self.effects.clear();
         self.rows_asked.clear();
+        self.terms.reset();
+        self.boot = None;
+        self.boot_conflict = false;
     }
 }
 
+/// The longest run id a host may announce (its own are 16 hex digits).
+const MAX_BOOT: usize = 64;
+
 impl Desktop {
+    /// The host said which run it's in. Said once per connection: a
+    /// different one later can't be (a restart is a new connection), so
+    /// its terminals are dropped and no create goes until it reconnects.
+    fn terminal_boot(&mut self, boot: String, out: &mut ExtOut) -> bool {
+        if self.boot_conflict || boot.is_empty() || boot.len() > MAX_BOOT {
+            log!("[computers] ignoring a terminal run id of {} bytes", boot.len());
+            return false;
+        }
+        match &self.boot {
+            None => {
+                self.boot = Some(boot);
+                true
+            }
+            Some(known) if *known == boot => false,
+            Some(_) => {
+                log!("[computers] the host announced a second run on one connection: closing it");
+                self.boot = None;
+                self.boot_conflict = true;
+                // Nothing of its terminals goes on (attach, input, acks)
+                // until the next connection's Welcome.
+                self.terms.shut();
+                out.hang_up("The other computer said two different things about its terminals.");
+                true
+            }
+        }
+    }
+
     /// Whether an effect from `view` (none: the host doesn't say) may land:
     /// one from a view unmounted since is dropped.
     fn is_mounted(&self, view: Option<u64>) -> bool {
@@ -456,15 +527,22 @@ impl Desktop {
     /// What changed, its trees and scenes converted for this app's
     /// renderer, done here, off the main thread. `server`: the computer's
     /// id, which its pictures' handles name.
-    pub fn take(&mut self, server: &str, desktop_views: bool, events: bool) -> Drained {
+    pub fn take(
+        &mut self,
+        server: &str,
+        desktop_views: bool,
+        events: bool,
+        terminals: TermAccess,
+    ) -> Drained {
         let access = if desktop_views { Access::Granted } else { Access::Older };
+        let terms = self.terms.take_news();
         // Most drains are a thread's transcript: nothing of the views.
         if !self.mounts.is_dirty()
             && self.keys.is_empty()
             && self.effects.is_empty()
             && self.behaviours.is_empty()
         {
-            return Drained { access, ..Drained::default() };
+            return Drained { access, terminals, terms, ..Drained::default() };
         }
         let taken = self.mounts.take();
         let trees = taken.trees.into_iter().map(|tree| converted(server, tree, events)).collect();
@@ -502,6 +580,8 @@ impl Desktop {
             plugin_names: None,
             effects: std::mem::take(&mut self.effects),
             released: taken.released,
+            terminals,
+            terms,
         }
     }
 
@@ -524,6 +604,9 @@ impl Desktop {
     }
 
     pub fn unmount(s: &mut Session, view: u64) {
+        for request in s.ext_mut().terms.view_gone(view) {
+            s.send_tagged(request, None);
+        }
         s.ext_mut().keys.remove(&view);
         s.ext_mut().behaviours.remove(&view);
         s.ext_mut().sent.remove(&view);
@@ -763,11 +846,26 @@ pub enum Access {
     Older,
 }
 
+/// Which interactive terminal features a computer granted this connection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TermAccess {
+    /// [`proto::Feature::TerminalInput`].
+    pub input: bool,
+    /// [`proto::Feature::TerminalCreate`].
+    pub create: bool,
+    /// The host's run, which a create names.
+    pub boot: Option<String>,
+}
+
 /// What a computer's views did since the app last took it.
 #[derive(Debug, Default)]
 pub struct Drained {
     /// Whether the computer shares its panels (on this connection).
     pub access: Access,
+    /// Whether its terminals take input, and it opens new ones.
+    pub terminals: TermAccess,
+    /// What happened to its attached terminals.
+    pub terms: Vec<super::term_worker::TermNews>,
     pub trees: Vec<Tree>,
     pub rows: Vec<Rows>,
     pub commands: Vec<(u64, Vec<proto::ViewCommand>)>,
@@ -795,6 +893,7 @@ impl Drained {
             && self.plugin_names.is_none()
             && self.effects.is_empty()
             && self.released.is_empty()
+            && self.terms.is_empty()
     }
 }
 
@@ -970,6 +1069,7 @@ pub struct Panels {
     catalogs: HashMap<String, Arc<proto::Catalog>>,
     plugin_names: HashMap<String, Arc<[proto::PluginName]>>,
     access: HashMap<String, Access>,
+    term_access: HashMap<String, TermAccess>,
     pacing_armed: bool,
     /// The remote `(server, mount)` that currently has keyboard focus here.
     focused: Option<(String, u64)>,
@@ -982,7 +1082,7 @@ fn panels(cx: &mut App) -> &mut Panels {
 }
 
 /// Run `then` on computer `server`'s session; nothing if it has no link.
-fn on_session(server: &str, then: impl FnOnce(&mut Session) + Send + 'static, cx: &App) {
+pub(super) fn on_session(server: &str, then: impl FnOnce(&mut Session) + Send + 'static, cx: &App) {
     if let Some(global) = cx.try_global::<Global_>() {
         global.model.run_on(server, Box::new(then));
     }
@@ -1131,6 +1231,7 @@ pub fn relinked(server: &str, cx: &mut App) {
 pub fn unmount(view: u64, cx: &mut App) {
     let Some(held) = cx.try_global::<Panels>().and_then(|p| p.held.get(&view)) else { return };
     let server = held.server.clone();
+    super::terminals::unmounted(view, cx);
     let p = panels(cx);
     p.held.remove(&view);
     if p.focused.as_ref().is_some_and(|(_, m)| *m == view) {
@@ -1568,6 +1669,18 @@ pub fn scene(server: &str, plugin: &str, name: &str, cx: &App) -> Option<Arc<Sto
 }
 
 /// Whether views of `server` may act: it's connected.
+/// Whether `server`'s terminals take input, and it opens new ones, on its
+/// connection now.
+pub fn terminal_access(server: &str, cx: &App) -> TermAccess {
+    cx.try_global::<Panels>().and_then(|p| p.term_access.get(server).cloned()).unwrap_or_default()
+}
+
+/// Tests: what `server` granted, as if its connection said so.
+#[cfg(test)]
+pub fn set_terminal_access(server: &str, access: TermAccess, cx: &mut App) {
+    panels(cx).term_access.insert(server.to_owned(), access);
+}
+
 pub fn usable(server: &str, cx: &App) -> bool {
     super::mirror(cx)
         .and_then(|m| m.server(server))
@@ -1718,9 +1831,23 @@ pub fn computer_entries(place: &str, cx: &App) -> Result<Vec<t::CatalogItem>, St
         return Err("A computer's own place has no pane picker entries.".to_owned());
     }
     let context = RemoteProps { project: project.clone(), thread, props: String::new() };
-    Ok(catalog
-        .entries_for(project.as_deref())
-        .map(|e| t::CatalogItem {
+    // "New terminal on B", when B opens them for this computer.
+    let new_terminal = terminal_access(server, cx).create.then(|| t::CatalogItem {
+        plugin: "hal.terminal".into(),
+        entry: t::CatalogEntry {
+            reference: RemoteRef::new(server, "terminal:new", context.clone()).qualified(),
+            title: format!("New terminal on {}", server_name(server, cx)),
+            icon: Some("terminal".into()),
+            detail: None,
+            busy: false,
+            status: None,
+            keywords: vec!["shell".into(), "console".into(), "remote".into()],
+            resolves_in_place: true,
+        },
+    });
+    Ok(new_terminal
+        .into_iter()
+        .chain(catalog.entries_for(project.as_deref()).map(|e| t::CatalogItem {
             plugin: e.plugin.clone(),
             entry: t::CatalogEntry {
                 reference: RemoteRef::new(server, &e.reference, context.clone()).qualified(),
@@ -1732,7 +1859,7 @@ pub fn computer_entries(place: &str, cx: &App) -> Result<Vec<t::CatalogItem>, St
                 keywords: e.keywords.clone(),
                 resolves_in_place: false,
             },
-        })
+        }))
         .collect())
 }
 
@@ -1740,8 +1867,12 @@ pub fn computer_entries(place: &str, cx: &App) -> Result<Vec<t::CatalogItem>, St
 /// catalog, including this Mac's entries with matching ids, is irrelevant.
 pub fn computer_title(reference: &str, cx: &App) -> Option<String> {
     let remote = parse(reference)?;
-    let panels = cx.try_global::<Panels>()?;
-    let catalog = catalog(&remote.server, cx)?;
+    let known = cx.try_global::<Panels>().zip(catalog(&remote.server, cx));
+    let Some((panels, catalog)) = known else {
+        // Its catalog not in yet (the computer offline since this app
+        // started): a terminal is still a terminal, as a local one is called.
+        return remote.reference.starts_with("terminal:").then(|| "Terminal".to_owned());
+    };
     let project = remote.context.project.as_deref().or_else(|| {
         let thread = remote.context.thread.as_deref()?;
         super::mirror(cx)?.server(&remote.server)?.threads.get(thread).map(|t| t.project.as_str())
@@ -2044,6 +2175,7 @@ pub fn forget(server: &str, cx: &mut App) {
     }
     let panels = cx.global_mut::<Panels>();
     panels.scenes.retain(|(s, _, _), _| s != server);
+    panels.term_access.remove(server);
     panels.catalogs.remove(server);
     panels.plugin_names.remove(server);
     panels.access.remove(server);
@@ -2069,9 +2201,19 @@ pub fn forget(server: &str, cx: &mut App) {
 /// and carry out their effects.
 pub fn apply(server: &str, drained: Drained, cx: &mut App) {
     let before = cx.try_global::<Panels>().and_then(|p| p.access.get(server).copied());
+    let term_before = cx.try_global::<Panels>().and_then(|p| p.term_access.get(server).cloned());
+    if term_before.as_ref() != Some(&drained.terminals) {
+        // Panes asking to open a terminal wait on it (B's run).
+        cx.defer({
+            let server = server.to_owned();
+            move |cx| super::terminals::access_changed(&server, cx)
+        });
+    }
     let panels = panels(cx);
     panels.access.insert(server.to_owned(), drained.access);
-    let access_changed = before != Some(drained.access);
+    let access_changed =
+        before != Some(drained.access) || term_before.as_ref() != Some(&drained.terminals);
+    panels.term_access.insert(server.to_owned(), drained.terminals.clone());
     if drained.is_empty() && !access_changed {
         return;
     }
@@ -2114,6 +2256,7 @@ pub fn apply(server: &str, drained: Drained, cx: &mut App) {
     for effect in drained.effects {
         carry_out(server, effect, &mut touched, cx);
     }
+    super::terminals::news(server, drained.terms, cx);
     for view in touched {
         notify_view(view, cx);
     }
@@ -2309,7 +2452,7 @@ fn carry_out(server: &str, effect: Effect, touched: &mut HashSet<u64>, cx: &mut 
                 }
             }
         }
-        Effect::Copy { text } => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+        Effect::Copy { text } => crate::dev_terminals::write_clipboard(text, cx),
         Effect::CopyImage { image } => copy_image(server, image, cx),
         Effect::Toast { plugin_name, key, level, title, body } => {
             let name = super::actions::server_name(server, cx);

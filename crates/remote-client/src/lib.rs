@@ -30,6 +30,7 @@ mod detail;
 pub mod limits;
 pub mod mounts;
 mod session;
+pub mod terminals;
 mod transcript;
 mod wire;
 mod words;

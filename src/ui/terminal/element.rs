@@ -9,10 +9,10 @@ use alacritty_terminal::{
     vte::ansi::CursorShape,
 };
 use gpui::{
-    App, Bounds, ElementId, ElementInputHandler, Entity, Font, FontFeatures, FontStyle, FontWeight,
-    GlobalElementId, Hsla, LayoutId, Pixels, Point, SharedString, Size, StrikethroughStyle, Style,
-    TextAlign, TextRun, UnderlineStyle, Window, fill, outline, point, prelude::*, px, relative,
-    size,
+    App, Bounds, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Font,
+    FontFeatures, FontStyle, FontWeight, GlobalElementId, Hsla, LayoutId, Pixels, Point,
+    SharedString, Size, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window,
+    fill, outline, point, prelude::*, px, relative, size,
 };
 
 use super::{
@@ -66,6 +66,7 @@ pub fn cell_size(font_size: Pixels, window: &Window) -> (Pixels, Pixels) {
 }
 
 /// A run of same-styled cells on one row.
+#[derive(Debug)]
 struct Run {
     row: usize,
     col: usize,
@@ -74,6 +75,7 @@ struct Run {
     style: TextRun,
 }
 
+#[derive(Debug)]
 struct Rect {
     row: usize,
     col: usize,
@@ -81,6 +83,7 @@ struct Rect {
     color: Hsla,
 }
 
+#[derive(Debug)]
 enum CursorPaint {
     /// Filled block; the glyph under it is drawn in the background color.
     Block,
@@ -89,6 +92,7 @@ enum CursorPaint {
     Underline,
 }
 
+#[derive(Debug)]
 struct Cursor {
     row: usize,
     col: usize,
@@ -96,6 +100,7 @@ struct Cursor {
     shape: CursorPaint,
 }
 
+#[derive(Debug)]
 pub struct GridLayout {
     backgrounds: Vec<Rect>,
     selections: Vec<Rect>,
@@ -122,50 +127,119 @@ fn same_style(a: &TextRun, b: &TextRun) -> bool {
         && a.strikethrough == b.strikethrough
 }
 
-fn cell_style(cell: &Cell, fg: Hsla, base: &Font) -> TextRun {
+fn cell_style(flags: Flags, fg: Hsla, base: &Font) -> TextRun {
     let mut font = base.clone();
-    if cell.flags.contains(Flags::BOLD) {
+    if flags.contains(Flags::BOLD) {
         font.weight = FontWeight::BOLD;
     }
-    if cell.flags.contains(Flags::ITALIC) {
+    if flags.contains(Flags::ITALIC) {
         font.style = FontStyle::Italic;
     }
-    let underline = cell.flags.intersects(Flags::ALL_UNDERLINES).then(|| UnderlineStyle {
+    let underline = flags.intersects(Flags::ALL_UNDERLINES).then(|| UnderlineStyle {
         color: Some(fg),
-        thickness: if cell.flags.contains(Flags::DOUBLE_UNDERLINE) { px(2.) } else { px(1.) },
-        wavy: cell.flags.contains(Flags::UNDERCURL),
+        thickness: if flags.contains(Flags::DOUBLE_UNDERLINE) { px(2.) } else { px(1.) },
+        wavy: flags.contains(Flags::UNDERCURL),
     });
-    let strikethrough = cell
-        .flags
+    let strikethrough = flags
         .contains(Flags::STRIKEOUT)
         .then(|| StrikethroughStyle { color: Some(fg), thickness: px(1.) });
     TextRun { len: 0, font, color: fg, background_color: None, underline, strikethrough }
 }
 
-/// Lay out the visible screen.
-pub fn layout_grid(term: &Term<Listener>, focused: bool) -> GridLayout {
-    let content = term.renderable_content();
-    let overrides = content.colors;
-    let offset = content.display_offset as i32;
-    let base_font = font();
+/// One visible cell, as a [`GridSource`] gives it: colors resolved (before
+/// inverse and dim), alacritty's flags.
+pub struct GridCell<'a> {
+    pub row: usize,
+    pub col: usize,
+    pub c: char,
+    pub fg: Hsla,
+    /// `None`: the default background, left unpainted.
+    pub bg: Option<Hsla>,
+    pub flags: Flags,
+    /// Zero-width characters after `c`.
+    pub extra: &'a str,
+    pub selected: bool,
+}
 
-    let cursor_point = content.cursor.point;
-    let cursor_row = cursor_point.line.0 + offset;
-    let cursor = (content.cursor.shape != CursorShape::Hidden && cursor_row >= 0).then(|| {
-        let shape = match content.cursor.shape {
+/// The cursor as a [`GridSource`] gives it, in visible rows.
+pub struct GridCursor {
+    pub row: usize,
+    pub col: usize,
+    pub shape: CursorShape,
+    /// It's on a wide character.
+    pub wide: bool,
+}
+
+/// What [`layout_grid`] draws from: a local terminal's emulator, or a
+/// paired computer's screen as it sent it.
+pub trait GridSource {
+    fn cursor(&self) -> Option<GridCursor>;
+    /// Each visible cell, row by row, left to right.
+    fn cells(&self, f: &mut dyn FnMut(GridCell<'_>));
+}
+
+/// A local terminal's emulator.
+struct TermSource<'a>(&'a Term<Listener>);
+
+impl GridSource for TermSource<'_> {
+    fn cursor(&self) -> Option<GridCursor> {
+        let content = self.0.renderable_content();
+        let point = content.cursor.point;
+        let row = point.line.0 + i32::try_from(content.display_offset).unwrap_or(i32::MAX);
+        (content.cursor.shape != CursorShape::Hidden && row >= 0).then(|| GridCursor {
+            row: usize::try_from(row).unwrap_or_default(),
+            col: point.column.0,
+            shape: content.cursor.shape,
+            wide: self.0.grid()[point].flags.contains(Flags::WIDE_CHAR),
+        })
+    }
+
+    fn cells(&self, f: &mut dyn FnMut(GridCell<'_>)) {
+        let content = self.0.renderable_content();
+        let overrides = content.colors;
+        // Once per layout, not per cell.
+        let palette = colors::Palette::current();
+        let resolve = |color| colors::resolve_with(&palette, color, overrides);
+        let offset = i32::try_from(content.display_offset).unwrap_or(i32::MAX);
+        let mut extra = String::new();
+        for indexed in content.display_iter {
+            let GridPoint { line, column } = indexed.point;
+            let cell: &Cell = indexed.cell;
+            extra.clear();
+            if let Some(z) = cell.zerowidth() {
+                extra.extend(z.iter());
+            }
+            f(GridCell {
+                row: usize::try_from(line.0 + offset).unwrap_or_default(),
+                col: column.0,
+                c: if cell.c == '\t' { ' ' } else { cell.c },
+                fg: resolve(cell.fg),
+                bg: (!colors::is_default_bg(cell.bg)).then(|| resolve(cell.bg)),
+                flags: cell.flags,
+                extra: &extra,
+                selected: content.selection.is_some_and(|s| s.contains(indexed.point)),
+            });
+        }
+    }
+}
+
+/// Lay out a local terminal's visible screen.
+pub fn layout_grid(term: &Term<Listener>, focused: bool) -> GridLayout {
+    layout_source(&TermSource(term), focused)
+}
+
+/// Lay out what `source` shows.
+pub fn layout_source(source: &dyn GridSource, focused: bool) -> GridLayout {
+    let base_font = font();
+    let cursor = source.cursor().map(|c| {
+        let shape = match c.shape {
             _ if !focused => CursorPaint::Hollow,
             CursorShape::Block => CursorPaint::Block,
             CursorShape::Underline => CursorPaint::Underline,
             CursorShape::Beam => CursorPaint::Beam,
             _ => CursorPaint::Hollow,
         };
-        let wide = term.grid()[cursor_point].flags.contains(Flags::WIDE_CHAR);
-        Cursor {
-            row: cursor_row as usize,
-            col: cursor_point.column.0,
-            cells: if wide { 2 } else { 1 },
-            shape,
-        }
+        Cursor { row: c.row, col: c.col, cells: if c.wide { 2 } else { 1 }, shape }
     });
     let block_at =
         cursor.as_ref().filter(|c| matches!(c.shape, CursorPaint::Block)).map(|c| (c.row, c.col));
@@ -179,18 +253,14 @@ pub fn layout_grid(term: &Term<Listener>, focused: bool) -> GridLayout {
         }
     };
 
-    for indexed in content.display_iter {
-        let GridPoint { line, column } = indexed.point;
-        let row = (line.0 + offset) as usize;
-        let col = column.0;
-        let cell = indexed.cell;
-
+    source.cells(&mut |cell| {
+        let (row, col) = (cell.row, cell.col);
         if current.as_ref().is_some_and(|r| r.row != row) {
             flush(&mut current, &mut layout.runs);
         }
 
-        let mut fg = colors::resolve(cell.fg, overrides);
-        let mut bg = (!colors::is_default_bg(cell.bg)).then(|| colors::resolve(cell.bg, overrides));
+        let mut fg = cell.fg;
+        let mut bg = cell.bg;
         if cell.flags.contains(Flags::INVERSE) {
             let old_fg = fg;
             fg = bg.unwrap_or_else(colors::background);
@@ -206,24 +276,24 @@ pub fn layout_grid(term: &Term<Listener>, focused: bool) -> GridLayout {
         {
             push_rect(&mut layout.backgrounds, row, col, width, bg);
         }
-        if content.selection.is_some_and(|s| s.contains(indexed.point)) {
+        if cell.selected {
             push_rect(&mut layout.selections, row, col, 1, colors::selection());
         }
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-            continue;
+            return;
         }
 
-        let blank = (cell.c == ' ' || cell.c == '\t')
-            && cell.zerowidth().is_none_or(|z| z.is_empty())
+        let blank = cell.c == ' '
+            && cell.extra.is_empty()
             && !cell.flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
         if cell.flags.contains(Flags::HIDDEN) || (blank && current.is_none()) {
             flush(&mut current, &mut layout.runs);
-            continue;
+            return;
         }
         if block_at == Some((row, col)) {
             fg = colors::background();
         }
-        let style = cell_style(cell, fg, &base_font);
+        let style = cell_style(cell.flags, fg, &base_font);
 
         let continues = current
             .as_ref()
@@ -231,24 +301,21 @@ pub fn layout_grid(term: &Term<Listener>, focused: bool) -> GridLayout {
         if !continues {
             if blank {
                 flush(&mut current, &mut layout.runs);
-                continue;
+                return;
             }
             flush(&mut current, &mut layout.runs);
             current = Some(Run { row, col, cells: 0, text: String::new(), style });
         }
-        let run = current.as_mut().unwrap();
-        let c = if cell.c == '\t' { ' ' } else { cell.c };
-        run.text.push(c);
-        if let Some(extra) = cell.zerowidth() {
-            run.text.extend(extra.iter());
-        }
+        let Some(run) = current.as_mut() else { return };
+        run.text.push(cell.c);
+        run.text.push_str(cell.extra);
         run.cells += 1;
         // A wide glyph spans two cells, but a forced-width line advances one
         // cell per glyph: end the run after it.
         if width == 2 {
             flush(&mut current, &mut layout.runs);
         }
-    }
+    });
     flush(&mut current, &mut layout.runs);
 
     // Trailing blanks that joined a run add nothing.
@@ -267,8 +334,58 @@ pub fn layout_grid(term: &Term<Listener>, focused: bool) -> GridLayout {
 
 // ---- The element ----------------------------------------------------------------
 
-pub struct TerminalElement {
-    pub view: Entity<TerminalView>,
+/// What a [`TerminalElement`] draws: a local terminal's view, or a paired
+/// computer's terminal as this pane shows it.
+pub trait Surface: EntityInputHandler + 'static {
+    fn font_size(&self) -> f32;
+    fn focus_handle_of(&self) -> &FocusHandle;
+    /// Where it's painted, its cells' size in pixels, and how many fit.
+    fn place(
+        &mut self,
+        metrics: Metrics,
+        cell_px: (u16, u16),
+        fits: TermSize,
+        focused: bool,
+        cx: &mut gpui::Context<Self>,
+    );
+    fn layout(&self, focused: bool) -> GridLayout;
+    /// IME composition in progress.
+    fn marked(&self) -> Option<String>;
+}
+
+impl Surface for TerminalView {
+    fn font_size(&self) -> f32 {
+        self.font_size
+    }
+
+    fn focus_handle_of(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    fn place(
+        &mut self,
+        metrics: Metrics,
+        cell_px: (u16, u16),
+        fits: TermSize,
+        _focused: bool,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.metrics = Some(metrics);
+        self.state.cell_px = cell_px;
+        self.set_size(fits, cx);
+    }
+
+    fn layout(&self, focused: bool) -> GridLayout {
+        layout_grid(&self.state.term, focused)
+    }
+
+    fn marked(&self) -> Option<String> {
+        self.marked.clone()
+    }
+}
+
+pub struct TerminalElement<V: Surface = TerminalView> {
+    pub view: Entity<V>,
 }
 
 pub struct Prepainted {
@@ -278,7 +395,7 @@ pub struct Prepainted {
     marked: Option<String>,
 }
 
-impl Element for TerminalElement {
+impl<V: Surface> Element for TerminalElement<V> {
     type RequestLayoutState = ();
     type PrepaintState = Prepainted;
 
@@ -312,7 +429,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Prepainted {
-        let font_size = px(self.view.read(cx).font_size);
+        let font_size = px(self.view.read(cx).font_size());
         let (cell_width, line_height) = cell_size(font_size, window);
         let cols = (bounds.size.width / cell_width).floor().clamp(2., u16::MAX as f32) as u16;
         let rows = (bounds.size.height / line_height).floor().clamp(1., u16::MAX as f32) as u16;
@@ -324,19 +441,26 @@ impl Element for TerminalElement {
             cell_width,
             line_height,
         };
-        let focused = self.view.read(cx).focus.is_focused(window);
+        let focused = self.view.read(cx).focus_handle_of().is_focused(window);
+        let px = |v: f32| {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped to 0..=u16::MAX"
+            )]
+            let px = v.round().clamp(0., f32::from(u16::MAX)) as u16;
+            px
+        };
+        let cell_px = (px(f32::from(cell_width)), px(f32::from(line_height)));
         self.view.update(cx, |view, cx| {
-            view.metrics = Some(metrics);
-            view.state.cell_px =
-                (f32::from(cell_width).round() as u16, f32::from(line_height) as u16);
-            view.set_size(TermSize { rows, cols }, cx);
+            view.place(metrics, cell_px, TermSize { rows, cols }, focused, cx);
         });
         let view = self.view.read(cx);
         Prepainted {
             metrics,
             font_size,
-            layout: layout_grid(&view.state.term, focused),
-            marked: view.marked.clone().filter(|m| !m.is_empty()),
+            layout: view.layout(focused),
+            marked: view.marked().filter(|m| !m.is_empty()),
         }
     }
 
@@ -350,7 +474,7 @@ impl Element for TerminalElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus = self.view.read(cx).focus.clone();
+        let focus = self.view.read(cx).focus_handle_of().clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.view.clone()), cx);
 
         let Metrics { origin, cell_width, line_height } = state.metrics;

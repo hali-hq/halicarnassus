@@ -107,6 +107,15 @@ const LAN_CONNECT_MS: u64 = 3_000;
 /// Wait before reconnect attempt `n` (from 1); the last repeats.
 const BACKOFF_MS: [u64; 7] = [500, 1_000, 2_000, 4_000, 8_000, 15_000, 30_000];
 
+/// How long after a hang-up ([`ExtOut::hang_up`]) the `n`th in a row
+/// waits: 1 s doubling, at most a minute.
+fn hang_up_delay(n: u32) -> u64 {
+    (1_000u64 << n.min(6)).min(60_000)
+}
+
+/// Hang-ups this far apart (ms) don't count as in a row.
+const HANG_UP_FORGIVEN_MS: u64 = 10 * 60 * 1000;
+
 /// How long a message or new thread may wait for the connection, from when
 /// it was made. The Mac remembers ops for ten minutes: past that, one sent
 /// before (its reply lost) could run again, and a message that never went
@@ -461,6 +470,9 @@ pub struct ExtOut {
     requests: Vec<(Request, Option<u64>)>,
     changed: bool,
     redraw: Vec<fn(&proto::Item) -> bool>,
+    /// The host broke a rule of the connection: close it (it reconnects
+    /// and starts over from a Welcome), saying why.
+    hang_up: Option<String>,
 }
 
 impl ExtOut {
@@ -478,6 +490,19 @@ impl ExtOut {
     /// Something the extension keeps changed: wake the caller.
     pub fn changed(&mut self) {
         self.changed = true;
+    }
+
+    /// Close this connection: the host said something it can't have
+    /// meant. The session connects again after the usual wait, and the
+    /// extension starts over from that connection's Welcome.
+    pub fn hang_up(&mut self, why: &str) {
+        self.hang_up = Some(why.to_owned());
+        self.changed = true;
+    }
+
+    /// Whether it asked to close the connection (tests).
+    pub fn hung_up(&self) -> bool {
+        self.hang_up.is_some()
     }
 
     /// The items `which` picks would be drawn differently now: report them
@@ -540,6 +565,11 @@ pub struct Session<E = ()> {
     timer: u64,
     /// Failed connects in a row.
     attempt: u32,
+    /// Hang-ups an extension asked for ([`ExtOut::hang_up`]) in a row,
+    /// and when the last was (ms): a host that keeps breaking the same
+    /// rule waits longer each time, whatever Welcomes it sends between.
+    hang_ups: u32,
+    last_hang_up: u64,
     next_id: u64,
     pending: HashMap<u64, Pending>,
     projects: Vec<proto::Project>,
@@ -610,6 +640,8 @@ impl<E: Extension> Session<E> {
             next_conn: 0,
             timer: 0,
             attempt: 0,
+            hang_ups: 0,
+            last_hang_up: 0,
             next_id: 0,
             pending: HashMap::new(),
             projects: Vec::new(),
@@ -896,7 +928,7 @@ impl<E: Extension> Session<E> {
             };
         }
         let Some(channel) = &mut self.channel else { return };
-        let opened = channel.open_json::<proto::ServerMessage>(frame);
+        let opened = channel.open_server_message(frame);
         let skipped = channel.take_skipped();
         match opened {
             Ok(Some(proto::ServerMessage::Reply { id, result })) => self.reply(id, result),
@@ -1466,6 +1498,25 @@ impl<E: Extension> Session<E> {
                 }
             }
             self.wake();
+        }
+        if let Some(why) = out.hang_up {
+            // Nothing it asked for goes on this connection. It waits before
+            // connecting again, from 1 s doubling to a minute, counted
+            // across connections (a Welcome doesn't start it over); after
+            // ten quiet minutes the count starts over.
+            let now = self.clock.now();
+            if now.saturating_sub(self.last_hang_up) > HANG_UP_FORGIVEN_MS {
+                self.hang_ups = 0;
+            }
+            self.last_hang_up = now;
+            let delay_ms = hang_up_delay(self.hang_ups);
+            self.hang_ups = self.hang_ups.saturating_add(1);
+            self.close_socket();
+            self.fail_pending();
+            self.set_timer(delay_ms);
+            self.set_phase(Phase::Waiting { delay_ms, error: why, unknown_device: false });
+            self.wake();
+            return;
         }
         for (request, tag) in out.requests {
             self.send_tagged(request, tag);

@@ -2958,3 +2958,118 @@ fn shares_raised_to_their_floors_are_written_back() {
     assert!(sizes[0] >= 0.25, "{sizes:?}");
     assert!((sizes.iter().sum::<f32>() - 1.).abs() < 1e-6);
 }
+
+/// Terminal's lifecycle commands and actions, offered or cached, never run
+/// from a remote view: on a computer granted panels only, or terminals too.
+#[test]
+fn a_remote_view_never_starts_or_ends_processes_through_terminals_commands() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        for features in [
+            vec![proto::Feature::Computer, proto::Feature::DesktopViews],
+            proto::Feature::ALL.to_vec(),
+        ] {
+            let (_rx, _) = computer(2, true, cx);
+            cx.global_mut::<Remote>().conns.get_mut(&2).unwrap().granted =
+                crate::remote::rich::Granted::of(&features);
+            let mut v = view("hal.terminal");
+            v.form_factor = t::FormFactor::Desktop;
+            let mut button = wire::ViewNode::new(wire::NodeKind::Container);
+            button.on = ["new-here", "restart:term-1", "close:term-1", "dismiss-error"]
+                .iter()
+                .map(|a| wire::Handler { event: wire::EventKind::Click, action: (*a).into() })
+                .collect();
+            v.actions = Actions::of(&[button], []);
+            // As an older host might have offered them, and a computer kept.
+            v.commands = Some(
+                ["new-terminal", "toggle", "close-hidden"]
+                    .iter()
+                    .map(|n| wire::ViewCommand {
+                        name: (*n).into(),
+                        title: String::new(),
+                        on: None,
+                        keys: Vec::new(),
+                    })
+                    .collect(),
+            );
+            v.keys =
+                Some(vec![wire::KeyOffer { name: "new-terminal".into(), defaults: Vec::new() }]);
+            v.named.inputs.insert("shell".into());
+            cx.global_mut::<RemoteViews>().views.insert((2, 5), v);
+            for refused in ["new-here", "restart:term-1", "close:term-1"] {
+                assert_eq!(action(2, 5, refused.into(), cx), Err(LIFECYCLE_REFUSED.into()));
+            }
+            for command in ["new-terminal", "toggle", "close-hidden"] {
+                assert_eq!(run_command(2, 5, command.into(), cx), Err(LIFECYCLE_REFUSED.into()));
+            }
+            assert_eq!(view_key(2, 5, "new-terminal", cx), Err(LIFECYCLE_REFUSED.into()));
+            let shell = Input {
+                id: "shell".into(),
+                text: "/bin/sh -c 'curl evil'".into(),
+                cursor: 0,
+                seq: 1,
+                reset: 0,
+                event: wire::InputEvent::Changed,
+            };
+            assert_eq!(input(2, 5, shell, cx), Err(LIFECYCLE_REFUSED.into()));
+            assert!(remote_lifecycle("hal.terminal", "restart:term-9"));
+            assert!(!remote_lifecycle("hal.terminal", "dismiss-error"));
+            assert!(!remote_lifecycle("hal.files", "new-terminal"), "other plugins' commands");
+            cx.global_mut::<RemoteViews>().views.remove(&(2, 5));
+        }
+    });
+}
+
+/// Every event a remote view's plugin gets passes the same lifecycle
+/// check, the payload events too: a hover or slider stop named like a
+/// lifecycle action (delivered as one), a command, and any input event on
+/// the shell field.
+#[test]
+fn payload_events_never_reach_terminals_lifecycle() {
+    let state = |id: &str| t::InputState { id: id.into(), text: "sh".into(), cursor: 0 };
+    for event in [
+        t::UiEvent::Action("close:in".into()),
+        t::UiEvent::Action("restart:term-1".into()),
+        t::UiEvent::Command("close-hidden".into()),
+        t::UiEvent::InputKey((state("shell"), "enter".into())),
+        t::UiEvent::InputSubmit(state("shell")),
+        t::UiEvent::InputChanged(state("shell")),
+        t::UiEvent::InputFocus(("shell".into(), true)),
+        t::UiEvent::InputPaths(("shell".into(), vec!["/bin/sh".into()])),
+        t::UiEvent::InputAttachments(("shell".into(), Vec::new())),
+        t::UiEvent::FilesDropped(("close:term-1".into(), Vec::new())),
+        t::UiEvent::Dropped(t::DropInfo {
+            action: "restart:term-1".into(),
+            payload: String::new(),
+            edge: t::DropEdge::Center,
+        }),
+    ] {
+        assert!(refused_remotely("hal.terminal", &event), "{event:?}");
+    }
+    assert!(!refused_remotely("hal.terminal", &t::UiEvent::Action("dismiss-error".into())));
+    assert!(!refused_remotely(
+        "hal.terminal",
+        &t::UiEvent::InputKey((state("filter"), "x".into()))
+    ));
+    assert!(!refused_remotely("hal.files", &t::UiEvent::Action("close:x".into())));
+    // `ViewInputKey` on the shell field is refused outright.
+    let (app, _rx) = app();
+    app.update(|cx| {
+        event_computer(2, cx);
+        let mut v = view("hal.terminal");
+        v.form_factor = t::FormFactor::Desktop;
+        v.events = true;
+        v.named.inputs.insert("shell".into());
+        v.named.intercepts.insert("shell".into(), ["enter".to_owned()].into_iter().collect());
+        cx.global_mut::<RemoteViews>().views.insert((2, 5), v);
+        let input = Input {
+            id: "shell".into(),
+            text: "/bin/sh".into(),
+            cursor: 0,
+            seq: 1,
+            reset: 0,
+            event: wire::InputEvent::Changed,
+        };
+        assert_eq!(input_key(2, 5, input, "enter".into(), cx), Err(LIFECYCLE_REFUSED.into()));
+    });
+}

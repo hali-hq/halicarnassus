@@ -24,6 +24,10 @@
 pub mod grants;
 mod registry;
 pub(crate) mod ring;
+pub mod size;
+pub mod stdin;
+pub mod term_core;
+pub mod term_link;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -104,6 +108,7 @@ pub fn init(cx: &mut App) {
         }
     })
     .detach();
+    sync_palette();
     // Processes an earlier build handed over (a restart in place).
     global().adopt(crate::handoff::take_processes());
     cx.on_app_quit(|_| {
@@ -160,6 +165,9 @@ fn deliver(dirty: HashSet<Key>, delivered: &mut HashMap<Key, Delivered>, cx: &mu
                 listener(plugin, id, now.end, cx);
             }
         }
+        if let Some(write) = global().take_clipboard(&key) {
+            deliver_clipboard(&key, write, cx);
+        }
         for event in events {
             // Only the owner hears about its processes. A crashed or unloaded
             // plugin misses them; it re-reads with `processes()` after `init`.
@@ -170,6 +178,57 @@ fn deliver(dirty: HashSet<Key>, delivered: &mut HashMap<Key, Delivered>, cx: &mu
     for plugin in told {
         interests::bump(Change::plugin(plugin), cx);
     }
+}
+
+/// A program's clipboard write (OSC 52), to whoever was active on its
+/// terminal when it wrote it, if they still are; otherwise dropped, never
+/// sent elsewhere.
+pub(crate) fn deliver_clipboard(key: &Key, write: term_link::ClipboardWrite, cx: &mut App) {
+    let Some(term) = global().term(&key.0, &key.1) else { return };
+    if term.owner() != (write.owner, write.generation) {
+        return;
+    }
+    match write.owner {
+        Some(size::Side::Local) => {
+            crate::dev_terminals::write_clipboard(write.text, cx);
+        }
+        // A paired computer's handle: its connection delivers, up to the
+        // protocol's size (a bigger one is dropped whole, never cut).
+        Some(size::Side::Handle(handle))
+            if write.text.len() <= hal_remote_proto::term::MAX_CLIPBOARD =>
+        {
+            crate::remote::terminals::clipboard(handle, write.text, cx);
+        }
+        // Too big for the wire, or no one active yet (a parked shell on a
+        // headless host): dropped.
+        Some(size::Side::Handle(_)) | None => {}
+    }
+}
+
+/// The theme's terminal colours changed (or may have): pass them to the
+/// terminal cores, which answer colour queries with them.
+pub fn sync_palette() {
+    global().set_palette(&crate::ui::terminal::colors::Palette::current());
+}
+
+/// This computer's window shows `plugin`'s terminal `id` at `rows` ×
+/// `cols` cells of `cell_px` pixels: its preference (see [`size`]).
+/// Returns the size applied after it (rows, cols), if it's a PTY.
+pub fn prefer_local(
+    plugin: &str,
+    id: &str,
+    rows: u16,
+    cols: u16,
+    cell_px: (u16, u16),
+) -> Option<(u16, u16)> {
+    let pref = size::Pref { size: term_core::Size { rows, cols }, cell_px, seq: 0 };
+    global().size_prefer_applied(plugin, id, size::Side::Local, pref)
+}
+
+/// This computer's window is active on `plugin`'s terminal `id` (focus, a
+/// key): its size wins, and it gets the program's clipboard writes.
+pub fn claim_local(plugin: &str, id: &str) {
+    global().size_claim(plugin, id, size::Side::Local);
 }
 
 /// Stop every process `plugin` owns (it was disabled, reset or removed).
@@ -355,14 +414,16 @@ pub fn write_native(plugin: &str, id: &str, data: &[u8], _cx: &App) -> Result<()
     global().write(plugin, id, data)
 }
 
+/// Input for a paired computer's terminal from this window: refused while
+/// `hal` input is handled, as [`write_native`] refuses it for a local one.
+pub fn refuse_driven_terminal(what: &str) -> Result<(), String> {
+    refuse_driven(what, TERMINAL_REFUSAL)
+}
+
 /// The terminal element's answers to queries in a process's own output
 /// (cursor position, device attributes): not input, so never refused.
 pub fn answer_native(plugin: &str, id: &str, data: &[u8], _cx: &App) -> Result<(), String> {
     global().write(plugin, id, data)
-}
-
-pub fn resize_native(plugin: &str, id: &str, rows: u16, cols: u16, _cx: &App) {
-    global().resize(plugin, id, rows, cols);
 }
 
 /// A PTY's current size (rows, cols).

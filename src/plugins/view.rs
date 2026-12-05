@@ -1400,7 +1400,16 @@ impl PluginView {
                 el = el.child(self.remote_text(None, Some(spec.file), cx));
             }
             t::NodeKind::Terminal(spec) if self.remote.is_some() => {
-                el = el.child(self.remote_text(Some(&spec.process), None, cx));
+                // Interactive where the computer offers it, else its screen
+                // as text, as before.
+                let interactive = self.remote.as_ref().is_some_and(|r| {
+                    crate::computers::panels::terminal_access(&r.server, cx).input
+                });
+                if interactive {
+                    el = el.child(self.remote_terminal(spec, window, cx));
+                } else {
+                    el = el.child(self.remote_text(Some(&spec.process), None, cx));
+                }
             }
             t::NodeKind::FileView(spec) => {
                 el = el.child(crate::ui::file_view::element(&self.plugin, spec, cx));
@@ -2490,6 +2499,14 @@ impl PluginView {
             }
             None => (panels::parse(&spec.show)?, None),
         };
+        // A new terminal on that computer is never mounted there: this
+        // pane asks for one, then shows it.
+        if parent.is_none() && remote.reference == "terminal:new" {
+            let (pane, focus) =
+                crate::computers::terminals::create_pane(&remote, Some(&spec.id), cx);
+            self.focusables.push(focus);
+            return Some(pane);
+        }
         let qualified = remote.qualified();
         let shows = |view: &Entity<PluginView>| {
             let r = &view.read(cx).record;
@@ -2603,6 +2620,47 @@ impl PluginView {
             let start = u32::try_from(first).unwrap_or(u32::MAX);
             panels::rows_shown(mount, list, keys, start, cx);
         }
+    }
+
+    /// A remote view's terminal (`process`), interactive: its computer's
+    /// screen, and this pane's input going back to it.
+    /// A remote view's interactive terminal, at the font size its spec
+    /// asks (Terminal's setting), as a local one.
+    fn remote_terminal(
+        &mut self,
+        spec: &t::TerminalSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(remote) = self.remote.as_ref() else { return div().into_any_element() };
+        let (server, mount) = (remote.server.clone(), remote.mount);
+        let pane = crate::computers::terminals::pane(&server, mount, &spec.process, cx);
+        // The computer doesn't send its font size: this one's Terminal
+        // setting, as its own terminals use.
+        // Terminal busy (its store can't be read this frame): as it was.
+        let setting = match spec.font_size {
+            Some(size) => FontSetting::Set(size),
+            None => terminal_font_size(cx),
+        };
+        let font_size = match setting {
+            FontSetting::Set(size) if size >= 4. => size,
+            FontSetting::Set(_) | FontSetting::Unset => crate::ui::terminal::DEFAULT_FONT_SIZE,
+            FontSetting::Unknown => pane.read(cx).font_size,
+        };
+        pane.update(cx, |pane, cx| {
+            if pane.font_size != font_size {
+                pane.font_size = font_size;
+                cx.notify();
+            }
+        });
+        let focus = pane.read(cx).focus_handle(cx);
+        // The terminal the user just opened takes the keyboard, as a new
+        // local one does.
+        if crate::ui::terminal::remote::take_focus_request(&server, &spec.process, window, cx) {
+            window.focus(&focus, cx);
+        }
+        self.focusables.push(focus);
+        div().size_full().child(pane).into_any_element()
     }
 
     /// A remote view's terminal (`process`) or file (`file`), read only:
@@ -4616,6 +4674,28 @@ fn offline_banner(why: &str) -> impl IntoElement {
         // A long one (a computer that doesn't recognise this Mac) wraps
         // inside a narrow pane rather than running past its sides.
         .child(div().min_w_0().child(why.to_owned()))
+}
+
+/// Terminal's font size setting, as far as can be told now.
+enum FontSetting {
+    Set(f32),
+    /// The user left it as it comes.
+    Unset,
+    /// Terminal isn't running, or is busy (its store can't be read now).
+    Unknown,
+}
+
+/// Terminal's font size setting here, from the running plugin's store (no
+/// file read).
+fn terminal_font_size(cx: &App) -> FontSetting {
+    let Some(instance) = super::registry::instance("hal.terminal", cx) else {
+        return FontSetting::Unknown;
+    };
+    let Ok(mut instance) = instance.try_borrow_mut() else { return FontSetting::Unknown };
+    match instance.state().kv.get("font-size").and_then(|s| s.parse().ok()) {
+        Some(size) => FontSetting::Set(size),
+        None => FontSetting::Unset,
+    }
 }
 
 /// In place of a slot whose reference nothing can show.

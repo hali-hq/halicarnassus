@@ -114,6 +114,10 @@ pub struct Handoff {
     /// it over.
     #[serde(default)]
     remote_active: Option<String>,
+    /// This run's id ([`boot_id`]), kept across restarts in place. Older
+    /// builds didn't hand it over.
+    #[serde(default)]
+    boot: Option<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -381,6 +385,31 @@ fn reap_in_background(ending: Vec<Ending>) {
     if let Err(err) = std::thread::Builder::new().name("handoff-reaper".into()).spawn(reaper) {
         log!("[handoff] couldn't wait for ended processes: {err}");
     }
+}
+
+/// This run's id: random, the same across restarts in place (handed over),
+/// new when the app starts cold. Paired computers name it when they open a
+/// terminal, so a retry after a cold start never opens a second one.
+pub fn boot_id() -> &'static str {
+    use std::fmt::Write as _;
+    static BOOT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    BOOT.get_or_init(|| {
+        take(|h| h.boot.take()).flatten().unwrap_or_else(|| {
+            let mut bytes = [0u8; 8];
+            if getrandom::fill(&mut bytes).is_err() {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos());
+                let now = u64::try_from(now).unwrap_or(u64::MAX);
+                bytes = (now ^ u64::from(std::process::id())).to_le_bytes();
+            }
+            bytes.iter().fold(String::new(), |mut hex, b| {
+                // Writing to a String can't fail.
+                write!(hex, "{b:02x}").ok();
+                hex
+            })
+        })
+    })
 }
 
 /// Whether this run is a restart in place.
@@ -684,6 +713,7 @@ fn hand_over_and_exec(
         scrolls: plugins::scrolls::export(cx),
         curtain,
         remote_active: app_state::get(cx).read(cx).remote_active().map(str::to_owned),
+        boot: Some(boot_id().to_owned()),
     };
     let path = dir.join("handoff.json");
     let json = serde_json::to_vec(&handoff).map_err(|err| err.to_string())?;

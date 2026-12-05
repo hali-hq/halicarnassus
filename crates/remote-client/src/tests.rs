@@ -386,3 +386,65 @@ fn the_extension_gets_what_the_session_doesnt_keep() {
     assert_eq!(s.ext().events.len(), 1);
     assert!(s.take_effects().contains(&Effect::Wake));
 }
+
+/// A host that keeps breaking a rule the extension checks gets hung up on,
+/// and waits longer each time: the Welcome between doesn't start it over.
+#[test]
+fn hang_ups_back_off_across_welcomes() {
+    #[derive(Default)]
+    struct Strict;
+    impl Extension for Strict {
+        fn event(&mut self, _: Event, out: &mut ExtOut) {
+            out.hang_up("said two things");
+        }
+    }
+    let options = Options {
+        device_name: "Desk".into(),
+        mode: proto::Mode::Full,
+        hosts: proto::Hosts::Strict,
+        features: Vec::new(),
+    };
+    let mut s = Session::new(options, Strict);
+    s.set_server(paths(), device());
+    let mut delays = Vec::new();
+    for _ in 0..3 {
+        let conn = s
+            .take_effects()
+            .iter()
+            .find_map(|e| match e {
+                Effect::Open { conn, .. } => Some(*conn),
+                _ => None,
+            })
+            .expect("connects");
+        s.on_open(conn);
+        let opening = frames(&s.take_effects()).remove(0);
+        let (reply, mut channel) = HostOpening::read(&opening).unwrap().accept(TOKEN).unwrap();
+        s.on_binary(conn, &reply);
+        // The hello's id (they count on across connections).
+        let hello = frames(&s.take_effects())
+            .iter()
+            .find_map(|f| channel.open_json::<ClientMessage>(f).unwrap())
+            .expect("a hello")
+            .id;
+        let mut said = |s: &mut Session<Strict>, message: &ServerMessage| {
+            for frame in channel.seal_json(message).unwrap() {
+                s.on_binary(conn, &frame);
+            }
+        };
+        said(&mut s, &ServerMessage::Reply { id: hello, result: ReplyResult::Ok(welcome(&[])) });
+        let _ = s.take_effects();
+        said(&mut s, &ServerMessage::Event(Event::CopyText { text: "x".into(), view: None }));
+        let effects = s.take_effects();
+        assert!(effects.contains(&Effect::Close { conn }), "{effects:?}");
+        let (timer, delay) = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::SetTimer { timer, delay_ms } => Some((*timer, *delay_ms)),
+                _ => None,
+            })
+            .expect("waits");
+        delays.push(delay);
+        s.on_timer(timer);
+    }
+    assert_eq!(delays, [1_000, 2_000, 4_000]);
+}

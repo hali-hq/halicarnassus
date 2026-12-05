@@ -1757,4 +1757,49 @@ mod tests {
         );
         assert!(!w.list[0].tiling.shows("hal.github-pr:o/r#100"));
     }
+
+    /// A paired computer's new terminal (`remote:<server>:terminal:new`)
+    /// whose create succeeds late is swapped in place, as the host does
+    /// (`replace-in-pane` with the launcher's slot, no focus): in a hidden
+    /// tab and in another workspace nothing is selected, revealed or
+    /// switched; with its launcher closed, nothing opens anywhere.
+    #[test]
+    fn a_late_remote_terminal_replaces_only_its_own_launcher() {
+        const NEW: &str = "remote:srv:terminal:new";
+        let (mut w, b) = three_showing();
+        let other = SPAN + 1;
+        w.list[0].tiling.put(NEW, How::Tab, Some(3)).unwrap();
+        w.list[0].tiling.put("thread:a", How::Auto, Some(3)).unwrap();
+        w.list[1].tiling.put(NEW, How::Replace, Some(other)).unwrap();
+        w.list[0].tiling.focus_pane_for_test(b);
+        let layout =
+            |w: &Workspaces| w.list.iter().map(|ws| ws.tiling.panes().len()).collect::<Vec<_>>();
+        let before = layout(&w);
+
+        // A hidden tab: replaced there, its pane still in front of the
+        // same tab, focus left where it was.
+        let tab = w.list[0].tiling.panes().iter().find(|p| p.id == 3).unwrap().current_tab();
+        let one = "remote:srv:terminal:term-x-1#c1";
+        assert_eq!(w.replace_in_pane_tree(3, NEW, one, false), (true, false));
+        let p3 = w.list[0].tiling.panes().into_iter().find(|p| p.id == 3).unwrap();
+        assert_eq!((p3.current_tab(), p3.show.as_str()), (tab, "thread:a"));
+        assert!(p3.tab_shows().contains(&one));
+        assert!(w.list[0].tiling.is_focused(b));
+
+        // Another workspace: replaced there, no switch.
+        let two = "remote:srv:terminal:term-x-2#c2";
+        assert_eq!(w.replace_in_pane_tree(other, NEW, two, false), (true, false));
+        assert_eq!(w.active, 0);
+        assert!(w.list[1].tiling.shows(two));
+
+        // Its launcher closed (the pane shows something else, or is gone):
+        // nothing opens, beside or anywhere.
+        let three = "remote:srv:terminal:term-x-3#c3";
+        assert_eq!(w.replace_in_pane_tree(b, NEW, three, false), (false, false));
+        assert_eq!(w.replace_in_pane_tree(999_999, NEW, three, false), (false, false));
+        assert!(w.list.iter().all(|ws| !ws.tiling.shows(three)));
+        assert_eq!(layout(&w), before);
+        assert_eq!(w.active, 0);
+        assert!(w.list[0].tiling.is_focused(b));
+    }
 }

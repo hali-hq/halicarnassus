@@ -43,6 +43,8 @@ pub mod panels;
 pub mod routing;
 mod secrets;
 mod sends;
+pub mod term_worker;
+pub mod terminals;
 
 use std::sync::{Arc, mpsc as std_mpsc};
 
@@ -296,9 +298,11 @@ fn sync_servers(cx: &mut App) {
             actions::forgotten(gone, cx);
             panels::forget(gone, cx);
         }
-        // Their panels grey out or come back.
+        // Their panels grey out or come back, and panes asking to open a
+        // terminal there wait or offer it again.
         for server in &now {
             panels::notify_server(server, cx);
+            terminals::access_changed(server, cx);
         }
         // One that came back connected: what waited for it goes.
         actions::pump(cx);

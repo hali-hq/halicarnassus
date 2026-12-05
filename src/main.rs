@@ -14,6 +14,7 @@ mod claude;
 mod computers;
 mod data_folder;
 mod dev;
+mod dev_terminals;
 // Watches AppKit's display link; other platforms have no such stall.
 #[cfg(target_os = "macos")]
 mod frames;
@@ -83,6 +84,8 @@ fn inherit_login_shell_path() {
 fn main() {
     // First: it unsets an environment variable, which needs a single thread.
     handoff::take_from_env();
+    // Latched now: what was handed over goes once the app has started.
+    let _boot = handoff::boot_id();
     install_panic_log();
     // Before anything touches the data folder (stopping "leftover" sessions
     // would stop the other copy's).
