@@ -202,6 +202,11 @@ pub trait Plugin: Default + 'static {
     /// reading your [`ManifestBuilder::skill`]. Return the text to print:
     /// `Ok` for success, `Err` and `hal` exits non-zero. Work that outlives
     /// the call can answer [`pending::line`], and `hal call` waits for it.
+    ///
+    /// Every plugin answers `help`: when yours returns `Err` for a bare `help`
+    /// (no arguments; this default does), that error is dropped and the
+    /// answer is your skills' text, so agents can learn your methods without
+    /// guessing. Answer `help` yourself to say more.
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
         let _ = (args, caller);
         Err(format!("This plugin has no method \"{method}\"."))
@@ -247,7 +252,11 @@ macro_rules! export_plugin {
                 $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::save_state(p))
             }
             fn call(method: String, args: Vec<String>, caller: $crate::Caller) -> Result<String, String> {
-                $crate::__glue::with::<$ty, _>(|p| $crate::Plugin::call(p, &method, args, &caller))
+                let bare_help = method == "help" && args.is_empty();
+                $crate::__glue::with::<$ty, _>(|p| match $crate::Plugin::call(p, &method, args, &caller) {
+                    Err(_) if bare_help => Ok($crate::__glue::help(&$crate::Plugin::manifest(p))),
+                    answer => answer,
+                })
             }
             fn worker(name: String, message: String) {
                 $crate::__glue::with_worker::<$worker, _>(|w| $crate::Worker::message(w, &name, message))
@@ -278,6 +287,29 @@ pub mod __glue {
                 .expect("plugin type");
             f(plugin)
         })
+    }
+
+    /// The answer to `hal call <id> help` for a plugin that doesn't give its
+    /// own: its description and skills, or a line saying it documents none.
+    pub fn help(manifest: &crate::Manifest) -> String {
+        use std::fmt::Write;
+        let mut text = format!("# {} (`{}`)\n", manifest.name, manifest.id);
+        if !manifest.description.is_empty() {
+            let _ = write!(text, "\n{}\n", manifest.description);
+        }
+        if manifest.skills.is_empty() {
+            text.push_str("\nIt documents no `hal call` methods.\n");
+        }
+        for skill in &manifest.skills {
+            let _ = write!(
+                text,
+                "\n## {}\n\n{}\n\n{}\n",
+                skill.name,
+                skill.description,
+                skill.body.trim_end()
+            );
+        }
+        text
     }
 
     pub fn with_worker<W: crate::Worker, R>(f: impl FnOnce(&mut W) -> R) -> R {
@@ -987,6 +1019,30 @@ pub fn view_thread(view: &ViewInfo) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_without_skills_says_there_are_no_methods() {
+        let mut m = manifest("me.t", "Thing").build();
+        m.description = "Shows things.".into();
+        assert_eq!(
+            __glue::help(&m),
+            "# Thing (`me.t`)\n\nShows things.\n\nIt documents no `hal call` methods.\n"
+        );
+    }
+
+    #[test]
+    fn help_lists_each_skill() {
+        let m = manifest("me.t", "Thing")
+            .skill("things", "Use for things.", "`hal call me.t list`\n")
+            .skill("more", "Use for more.", "`hal call me.t more`")
+            .build();
+        let help = __glue::help(&m);
+        assert_eq!(
+            help,
+            "# Thing (`me.t`)\n\n## things\n\nUse for things.\n\n`hal call me.t list`\n\
+             \n## more\n\nUse for more.\n\n`hal call me.t more`\n"
+        );
+    }
 
     #[test]
     fn on_phone_marks_a_pane_panel_once() {

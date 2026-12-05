@@ -405,8 +405,8 @@ So waste turns into lag, not just into heat.
   `hal models` lists the model ids (`<provider>:<model>`) and effort levels `hal thread new`
   takes; don't guess them or dig them out with `hal query`. Built-in plugin ids are
   `hal.<name>`. Project plugins take their project's prefix (the Tasks plugin
-  is `halicarnassus.tasks`), and `hal status` lists them all. `help` is a Tasks method, not
-  one every plugin has.
+  is `halicarnassus.tasks`), and `hal status` lists them all. Every plugin answers
+  `hal call <id> help` with its methods (its skills' text, when it gives no answer of its own).
 - Plugin crates are named after their folder (`-p conversation`). The host has no lib target:
   `cargo test --bin halicarnassus`.
 - `plugins/sdk/src/bindings.rs` is generated. On a conflict, resolve the WIT and regenerate it
