@@ -367,6 +367,28 @@ fn is_echo(content: &Value) -> bool {
         })
 }
 
+/// The slash commands and skills a control response lists (`initialize`,
+/// `reload_plugins`), without internal ones (`__…`).
+pub fn commands(payload: &Value) -> Vec<CommandInfo> {
+    payload
+        .get("commands")
+        .and_then(Value::as_array)
+        .map(|cmds| {
+            cmds.iter()
+                .filter_map(|c| {
+                    let name = str_field(c, "name")?;
+                    // Internal commands are prefixed with `__`.
+                    (!name.starts_with("__")).then(|| CommandInfo {
+                        name,
+                        description: str_field(c, "description").unwrap_or_default(),
+                        argument_hint: str_field(c, "argumentHint").unwrap_or_default(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn parse_control_response(response: &Value) -> Option<Event> {
     let request_id = str_field(response, "request_id").unwrap_or_default();
     if response.get("subtype").and_then(Value::as_str) == Some("error") {
@@ -389,25 +411,8 @@ fn parse_control_response(response: &Value) -> Option<Event> {
         });
     }
     let models = payload.get("models")?.as_array()?;
-    let commands = payload
-        .get("commands")
-        .and_then(Value::as_array)
-        .map(|cmds| {
-            cmds.iter()
-                .filter_map(|c| {
-                    let name = str_field(c, "name")?;
-                    // Internal commands are prefixed with `__`.
-                    (!name.starts_with("__")).then(|| CommandInfo {
-                        name,
-                        description: str_field(c, "description").unwrap_or_default(),
-                        argument_hint: str_field(c, "argumentHint").unwrap_or_default(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     Some(Event::Initialized {
-        commands,
+        commands: commands(payload),
         models: models
             .iter()
             .filter_map(|m| {

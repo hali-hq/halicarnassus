@@ -1,7 +1,9 @@
 //! Discovery, project completions and command environment for Claude Code.
 
 use super::*;
-use hal_sdk::agent::{CommandInfo, Model};
+use hal_sdk::agent::{CommandInfo, ImportedSkills, Model};
+use imports::MAKE_DIR;
+use setup::{Owner, SKILLS_DIR, imports_answer};
 
 // Respect an explicit CLI override and installations made before the login
 // shell PATH included ~/.local/bin. No user-controlled text is shell code.
@@ -15,28 +17,80 @@ exit 1"#;
 const DETECT: &str = "provider-detect";
 const PROBE: &str = "provider-probe-";
 
-pub(super) fn claude_command(args: Vec<String>) -> Vec<String> {
+/// The launch preferences a process starts with: the config folder (as
+/// the setting has it) and 1-hour prompt caching.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Prefs {
+    pub config_dir: String,
+    pub cache_1h: bool,
+}
+persist!(Prefs { config_dir, cache_1h });
+
+impl Prefs {
+    /// As they're set now.
+    pub(super) fn current() -> Self {
+        Self {
+            config_dir: host::kv_get("config-dir").unwrap_or_default(),
+            cache_1h: host::kv_get("cache-1h").as_deref() == Some("on"),
+        }
+    }
+}
+
+/// The command that runs `claude` with `args`, in the chosen config folder.
+/// With a prep, the launch script first makes its generated plugin folder
+/// ([`MAKE_DIR`]) and passes it as `--plugin-dir` only if it did.
+pub(super) fn claude_command(args: Vec<String>, prep: Option<&imports::Prep>) -> Vec<String> {
+    claude_command_with(&Prefs::current(), args, prep)
+}
+
+/// [`claude_command`] with these preferences.
+pub(super) fn claude_command_with(
+    prefs: &Prefs,
+    args: Vec<String>,
+    prep: Option<&imports::Prep>,
+) -> Vec<String> {
     command_with_prefs(
         args,
-        host::kv_get("config-dir").unwrap_or_default(),
-        host::kv_get("cache-1h").as_deref() == Some("on"),
+        prefs.config_dir.clone(),
+        prefs.cache_1h,
+        prep.map_or(("", "", ""), |p| (p.dir.as_str(), p.bind_cwd(), p.token.as_str())),
     )
 }
 
-fn command_with_prefs(args: Vec<String>, chosen: String, cache_1h: bool) -> Vec<String> {
-    let script = format!(
-        r#"unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
-bin=$({LOCATE}) || {{ echo 'Claude Code CLI not found.' >&2; exit 127; }}
-case "$1" in
+/// Sets the config folder (`$1`, as the setting has it) and prompt caching
+/// (`$2`), then drops both arguments.
+const PROFILE: &str = r#"case "$1" in
   "") ;;
   "~/.claude"|"$HOME/.claude") unset CLAUDE_CONFIG_DIR ;;
-  "~/"*) export CLAUDE_CONFIG_DIR="$HOME/${{1#\~/}}" ;;
+  "~/"*) export CLAUDE_CONFIG_DIR="$HOME/${1#\~/}" ;;
   *) export CLAUDE_CONFIG_DIR="$1" ;;
 esac
 if [ "$2" = on ]; then export ENABLE_PROMPT_CACHING_1H=1; else unset ENABLE_PROMPT_CACHING_1H; fi
 shift 2
+"#;
+
+/// `imports`: the generated folder, the folder the process must run in for
+/// it, and its token ([`MAKE_DIR`]'s `$3`, `$4` and `$5`; empty for none).
+fn command_with_prefs(
+    args: Vec<String>,
+    chosen: String,
+    cache_1h: bool,
+    imports: (&str, &str, &str),
+) -> Vec<String> {
+    let script = format!(
+        r#"{MAKE_DIR}unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
+bin=$({LOCATE}) || {{ echo 'Claude Code CLI not found.' >&2; exit 127; }}
+{PROFILE}shift 3
+if [ -n "$made" ]; then set -- "$@" --plugin-dir "$imports"; fi
 exec "$bin" "$@""#
     );
+    let mut cmd = with_prefs(script, Vec::new(), chosen, cache_1h);
+    cmd.extend([imports.0.to_owned(), imports.1.to_owned(), imports.2.to_owned()]);
+    cmd.extend(args);
+    cmd
+}
+
+fn with_prefs(script: String, args: Vec<String>, chosen: String, cache_1h: bool) -> Vec<String> {
     let mut cmd = vec![
         "/bin/sh".into(),
         "-c".into(),
@@ -47,6 +101,17 @@ exec "$bin" "$@""#
     ];
     cmd.extend(args);
     cmd
+}
+
+/// [`imports::TRUST_SCRIPT`] for `cwd`, with the config folder `claude`
+/// gets from `prefs`.
+pub(super) fn trust_command(prefs: &Prefs, cwd: &str) -> Vec<String> {
+    with_prefs(
+        format!("{PROFILE}{}", imports::TRUST_SCRIPT),
+        vec![cwd.to_owned()],
+        prefs.config_dir.clone(),
+        false,
+    )
 }
 
 /// Model ids the CLI takes beyond its listed aliases: full ids, and Bedrock's
@@ -67,18 +132,46 @@ pub(super) struct Discovery {
     enable_after_detect: bool,
     catalog: Vec<Model>,
     version: Option<String>,
-    probes: BTreeMap<String, Probe>,
+    pub(super) probes: BTreeMap<String, Probe>,
     next: u64,
     /// A probe for the model list has ended (or couldn't start) since the
     /// config last changed: an empty catalog after that isn't "loading".
     probed: bool,
 }
 
-struct Probe {
+pub(super) struct Probe {
     cwd: Option<String>,
     lines: process::Lines,
     commands: Option<Vec<CommandInfo>>,
     skills: Option<Vec<String>>,
+    /// Its `initialize` commands, with a prep (used if the prep fails).
+    init_commands: Option<Vec<CommandInfo>>,
+    /// Setting up the imported skills it was given ([`imports::Prep`]):
+    /// its lists come from that, once done.
+    pub(super) prep: Option<imports::Prep>,
+    /// The skills generation it was given.
+    generation: Option<u64>,
+}
+
+impl Probe {
+    /// The prep's lists, once it's done, or (it failed) what it listed
+    /// itself.
+    pub(super) fn prep_done(&mut self, id: &str) {
+        let Some(prep) = &self.prep else { return };
+        match (&prep.commands, &prep.skills) {
+            (Some(commands), Some(skills)) => {
+                self.commands = Some(commands.clone());
+                self.skills = Some(skills.clone());
+            }
+            // Ask for its skills as a probe without imports does.
+            _ => {
+                let reload = object([("subtype", Value::String("reload_skills".into()))]);
+                if let Err(err) = write(id, &protocol::control_request("probe-skills", reload)) {
+                    host::log(&format!("[claude] probe skills: {err}"));
+                }
+            }
+        }
+    }
 }
 
 impl Claude {
@@ -150,7 +243,7 @@ impl Claude {
             fast_model,
             models,
             note: self.discovery.version.clone().unwrap_or_default(),
-            imports_skills: false,
+            imports_skills: true,
         };
         if let Err(err) = agent::provide(&info) {
             host::log(&format!("[claude] {err}"));
@@ -199,7 +292,7 @@ impl Claude {
         self.publish();
         if self.enabled
             && self.discovery.installed == Some(true)
-            && let Err(err) = self.probe(None)
+            && let Err(err) = self.probe(None, None)
         {
             host::log(&err);
         }
@@ -215,29 +308,73 @@ impl Claude {
         }
     }
 
-    pub(super) fn probe(&mut self, cwd: Option<String>) -> Result<(), String> {
-        if !self.enabled || self.discovery.probes.values().any(|p| p.cwd == cwd) {
+    pub(super) fn probe(
+        &mut self,
+        cwd: Option<String>,
+        imports: Option<ImportedSkills>,
+    ) -> Result<(), String> {
+        if !self.enabled {
             return Ok(());
+        }
+        let generation = imports.as_ref().map(|i| i.generation);
+        let running = self.discovery.probes.iter().find(|(_, p)| p.cwd == cwd);
+        match running.map(|(id, p)| (id.clone(), p.generation)) {
+            // A probe given other skills is replaced by this one.
+            Some((id, given)) if generation.is_some() && given != generation => {
+                self.finish_probe(&id);
+            }
+            Some(_) => return Ok(()),
+            None => {}
         }
         let id = format!("{PROBE}{}", self.discovery.next);
         self.discovery.next += 1;
-        let cmd = claude_command(
+        let mut args: Vec<String> =
             ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
                 .map(str::to_owned)
-                .into(),
-        );
-        if let Err(err) = Spawn::new(cmd).cwd(cwd.as_deref().unwrap_or("/tmp")).start(&id) {
+                .into();
+        let given = imports.filter(|i| cwd.is_some() && !i.skills.is_empty());
+        let prep = given.and_then(|imports| {
+            let (dir, token) = self.imports_dir('p')?;
+            // The app's skills too, so their names are reserved as in a
+            // session.
+            if let Some(builtin) = host::kv_get(SKILLS_DIR) {
+                args.extend(["--plugin-dir".to_owned(), builtin]);
+            }
+            let (mut prep, ask) = imports::Prep::new(dir, imports);
+            prep.token = token;
+            Some((prep, ask))
+        });
+        let prefs = Prefs::current();
+        let spawn =
+            Spawn::new(claude_command_with(&prefs, args, prep.as_ref().map(|(prep, _)| prep)))
+                .cwd(cwd.as_deref().unwrap_or("/tmp"));
+        if let Err(err) = spawn.start(&id) {
             if cwd.is_none() {
                 self.probe_ended();
             }
             return Err(err);
         }
+        let ask = prep.as_ref().is_some_and(|(_, ask)| *ask);
+        let preparing = prep.is_some();
         self.discovery.probes.insert(
             id.clone(),
-            Probe { cwd, lines: process::Lines::from_offset(&id, 0), commands: None, skills: None },
+            Probe {
+                cwd,
+                lines: process::Lines::from_offset(&id, 0),
+                commands: None,
+                skills: None,
+                init_commands: None,
+                prep: prep.map(|(prep, _)| prep),
+                generation,
+            },
         );
         host::set_timer(20_000, &id);
-        for (request, subtype) in [("probe", "initialize"), ("probe-skills", "reload_skills")] {
+        let second = if preparing {
+            (imports::BASE, "reload_plugins")
+        } else {
+            ("probe-skills", "reload_skills")
+        };
+        for (request, subtype) in [("probe", "initialize"), second] {
             write(
                 &id,
                 &protocol::control_request(
@@ -245,6 +382,9 @@ impl Claude {
                     object([("subtype", Value::String(subtype.into()))]),
                 ),
             )?;
+        }
+        if ask {
+            self.ask_trust(&Owner::Probe(id), &prefs, &[]);
         }
         Ok(())
     }
@@ -278,11 +418,24 @@ impl Claude {
     pub(super) fn probe_output(&mut self, id: &str) {
         let Some(probe) = self.discovery.probes.get_mut(id) else { return };
         let mut catalog = None;
+        let mut answers = Vec::new();
         for line in probe.lines.read() {
+            if probe.prep.is_some()
+                && let Some(answer) = imports_answer(&line)
+            {
+                answers.push(answer);
+                continue;
+            }
             for event in protocol::parse_events(&line) {
                 match event {
+                    // With imports, the prep's lists are the probe's,
+                    // unless it failed.
                     Event::Initialized { models, commands, version } => {
-                        probe.commands = Some(commands);
+                        if probe.prep.is_none() {
+                            probe.commands = Some(commands);
+                        } else {
+                            probe.init_commands = Some(commands);
+                        }
                         catalog = Some((models, version));
                     }
                     Event::Skills { names } => probe.skills = Some(names),
@@ -293,10 +446,21 @@ impl Claude {
                 }
             }
         }
-        let done = probe.commands.is_some() && (probe.cwd.is_none() || probe.skills.is_some());
         if let Some((models, version)) = catalog {
             self.remember_catalog(models, version);
         }
+        let owner = Owner::Probe(id.to_owned());
+        for (label, response) in answers {
+            self.prep_answer(&owner, label, &response);
+        }
+        let Some(probe) = self.discovery.probes.get_mut(id) else { return };
+        // A failed prep: what the probe listed itself.
+        if probe.prep.as_ref().is_some_and(|p| p.done && p.commands.is_none())
+            && probe.commands.is_none()
+        {
+            probe.commands = probe.init_commands.clone();
+        }
+        let done = probe.commands.is_some() && (probe.cwd.is_none() || probe.skills.is_some());
         if done {
             self.finish_probe(id);
         }
@@ -316,18 +480,24 @@ impl Claude {
         if probe.cwd.is_none() {
             self.probe_ended();
         }
+        if probe.prep.is_some() {
+            self.sweep_imports();
+        }
+        // Nothing of ours that isn't verified, whatever the list came from.
+        let offers = |name: &str| probe.prep.as_ref().is_none_or(|p| p.offers(name));
+        let mut skills = probe.skills.unwrap_or_default();
+        skills.retain(|n| offers(n));
         if let (Some(cwd), Some(commands)) = (probe.cwd, probe.commands) {
             let commands = commands
                 .into_iter()
+                .filter(|c| offers(&c.name))
                 .map(|c| SlashCommand {
                     name: c.name,
                     description: c.description,
                     argument_hint: c.argument_hint,
                 })
                 .collect::<Vec<_>>();
-            if let Err(e) =
-                host::agent_project_commands(&cwd, &commands, &probe.skills.unwrap_or_default())
-            {
+            if let Err(e) = host::agent_project_commands(&cwd, &commands, &skills) {
                 host::log(&e);
             }
         }
@@ -351,7 +521,7 @@ impl Claude {
                 self.publish();
                 if self.enabled
                     && *code == Some(0)
-                    && let Err(err) = self.probe(None)
+                    && let Err(err) = self.probe(None, None)
                 {
                     host::log(&err);
                 }
@@ -370,7 +540,7 @@ impl Claude {
 
 #[cfg(test)]
 mod tests {
-    use super::command_with_prefs;
+    use super::{PROFILE, command_with_prefs, imports, with_prefs};
 
     #[test]
     fn launch_passes_config_and_arguments_literally() {
@@ -381,7 +551,12 @@ mod tests {
                 "probe",
                 "$HOME/test ; x",
             ];
-            let cmd = command_with_prefs(args.map(str::to_owned).into(), chosen.into(), cache);
+            let cmd = command_with_prefs(
+                args.map(str::to_owned).into(),
+                chosen.into(),
+                cache,
+                ("", "", ""),
+            );
             let result = std::process::Command::new(&cmd[0])
                 .args(&cmd[1..])
                 .env("CLAUDE_BIN", "/bin/sh")
@@ -396,5 +571,116 @@ mod tests {
         assert_eq!(run("~/.claude", false), "unset|unset|$HOME/test ; x");
         assert_eq!(run("~/other dir", true), "/test home/other dir|1|$HOME/test ; x");
         assert_eq!(run("", true), "/old|1|$HOME/test ; x");
+    }
+
+    /// A fresh folder, by its real path (the trust check resolves links).
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("hal-claude-{name}-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn the_launch_passes_the_generated_plugin_only_when_it_made_it() {
+        let base = scratch("launch");
+        let run_in = |cwd: &std::path::Path, imports: &str, bind: &str| {
+            let args = ["-c", r#"printf '%s|' "$@""#, "probe", "x"];
+            let cmd = command_with_prefs(
+                args.map(str::to_owned).into(),
+                String::new(),
+                false,
+                (imports, bind, "0123456789abcdef"),
+            );
+            let out = std::process::Command::new(&cmd[0])
+                .args(&cmd[1..])
+                .current_dir(cwd)
+                .env("CLAUDE_BIN", "/bin/sh")
+                // An inherited variable of the old launch does nothing.
+                .env("HAL_IMPORTS", base.join("inherited"))
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let run = |imports: &str| run_in(&base, imports, "");
+        let dir = base.join("imports/s1-1").display().to_string();
+        assert_eq!(run(""), "x|");
+        assert!(!base.join("inherited").exists());
+        assert_eq!(run(&dir), format!("x|--plugin-dir|{dir}|"));
+        let manifest =
+            std::fs::read_to_string(format!("{dir}/.claude-plugin/plugin.json")).unwrap();
+        assert!(manifest.contains(r#""name":"hal-imported""#));
+        // There already: made by someone else, so not passed.
+        assert_eq!(run(&dir), "x|");
+        // With repository skills, only in the folder they were found for,
+        // by its real path: the trust check is for that one.
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::os::unix::fs::symlink(&repo, base.join("alias")).unwrap();
+        let (repo_s, other) =
+            (repo.display().to_string(), base.join("other").display().to_string());
+        let dir = base.join("imports/s1-2").display().to_string();
+        assert_eq!(run_in(&base, &dir, &repo_s), "x|", "another folder");
+        assert!(!std::path::Path::new(&dir).exists());
+        assert_eq!(run_in(&base.join("alias"), &dir, &other), "x|", "another real path");
+        assert_eq!(run_in(&base.join("alias"), &dir, &repo_s), format!("x|--plugin-dir|{dir}|"));
+        // A shared parent others may write to is refused.
+        let open = base.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::set_permissions(&open, std::os::unix::fs::PermissionsExt::from_mode(0o777))
+            .unwrap();
+        assert_eq!(run(&open.join("s1-3").display().to_string()), "x|");
+        assert!(!open.join("s1-3").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_trust_check_reads_the_config_claude_would() {
+        let base = scratch("trust");
+        let (home, repo) = (base.join("home"), base.join("repo"));
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let trusting =
+            format!(r#"{{"projects":{{"{}":{{"hasTrustDialogAccepted":true}}}}}}"#, repo.display());
+        std::fs::write(home.join(".claude.json"), &trusting).unwrap();
+        let sub = repo.join("sub").display().to_string();
+        let check = |chosen: &str, env: &[(&str, &str)]| {
+            let script = format!("{PROFILE}{}", imports::TRUST_SCRIPT);
+            let cmd = with_prefs(script, vec![sub.clone()], chosen.to_owned(), false);
+            let mut run = std::process::Command::new(&cmd[0]);
+            run.args(&cmd[1..]).env("HOME", &home).env_remove("CLAUDE_CONFIG_DIR");
+            for (k, v) in env {
+                run.env(k, v);
+            }
+            let out = run.output().unwrap();
+            imports::decide_trust(&String::from_utf8(out.stdout).unwrap(), &sub).0.is_some()
+        };
+        assert!(check("", &[]));
+        assert!(check("~/.claude", &[]));
+        // Another profile reads its own folder's `.claude.json`.
+        let profile = home.join("work");
+        std::fs::create_dir_all(&profile).unwrap();
+        assert!(!check("~/work", &[]));
+        std::fs::write(profile.join(".claude.json"), &trusting).unwrap();
+        assert!(check("~/work", &[]));
+        // Fail closed where Claude would read elsewhere, or nothing.
+        assert!(!check("", &[("CLAUDE_CODE_IGNORE_PERSISTED_TRUST", "1")]));
+        // A config that isn't a regular file fails at once.
+        std::fs::remove_file(home.join(".claude.json")).unwrap();
+        std::fs::create_dir(home.join(".claude.json")).unwrap();
+        assert!(!check("", &[]));
+        // A legacy `.config.json` in the profile's folder may hold them.
+        assert!(check("~/work", &[]));
+        std::fs::write(profile.join(".config.json"), "{}").unwrap();
+        assert!(!check("~/work", &[]));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

@@ -9,9 +9,11 @@
 //! storage: where in its output the next unread line starts, and the next
 //! control request's number. A fresh instance carries on from there.
 
+mod imports;
 mod protocol;
 mod provider;
 mod settings;
+mod setup;
 mod usage;
 
 use std::collections::BTreeMap;
@@ -27,6 +29,7 @@ use hal_sdk::{
     *,
 };
 use protocol::{CONTEXT_USAGE_REQUEST, object};
+use setup::{Op, Owner, SKILLS_DIR};
 
 const ID: &str = "hal.claude";
 
@@ -72,8 +75,19 @@ struct Sess {
     offset: u64,
     /// The next control request's number (request ids are `<label>_<n>`).
     next_request: u64,
+    /// Setting up its imported skills, if it was given any.
+    prep: Option<imports::Prep>,
+    /// Messages sent before the prep was done, to write once it is.
+    held: Vec<Value>,
+    /// Its `initialize` answer, while the prep isn't done (raw lines).
+    deferred: Vec<String>,
+    /// How to start it again without imports, with its settings as they
+    /// are now (with a prep, until it's released).
+    relaunch: Option<setup::Relaunch>,
+    /// Its process is being replaced by one without imports.
+    restarting: bool,
 }
-persist!(Sess { offset, next_request });
+persist!(Sess { offset, next_request, prep, held, deferred, relaunch, restarting });
 
 #[derive(Default)]
 struct Claude {
@@ -98,6 +112,13 @@ struct Claude {
     usage_error: Option<String>,
     /// The `CLAUDE_CONFIG_DIR` the cached usage belongs to.
     usage_dir: String,
+    /// Where generated plugins for imported skills go
+    /// (`<data>/claude-imports`).
+    imports_base: Option<String>,
+    /// Helper processes for imported skills, and whose they are.
+    helpers: BTreeMap<String, (Option<Owner>, Op)>,
+    /// The last helper's number.
+    helper_seq: u64,
 }
 
 /// Write one message (a line of JSON) to a session's CLI.
@@ -115,6 +136,20 @@ fn emit(session: &str, events: &[Event]) {
 
 /// Flags for a Claude stream-json session.
 fn command(config: &StartRequest) -> Vec<String> {
+    live(config).args(rest(config))
+}
+
+/// The settings a session changes as it runs, as it starts.
+fn live(config: &StartRequest) -> setup::Live {
+    setup::Live {
+        mode: protocol::mode_value(config.permission_mode).to_owned(),
+        model: config.model.clone(),
+        effort: config.effort.clone(),
+    }
+}
+
+/// The flags before [`rest`]: the fixed ones, then [`setup::Live`]'s.
+fn head(live: &setup::Live) -> Vec<String> {
     let mut cmd = Vec::new();
     let flags = [
         "-p",
@@ -138,14 +173,23 @@ fn command(config: &StartRequest) -> Vec<String> {
         "--permission-mode",
     ];
     cmd.extend(flags.map(str::to_owned));
-    cmd.push(protocol::mode_value(config.permission_mode).to_owned());
+    cmd.push(live.mode.clone());
+    for (name, value) in [("--model", &live.model), ("--effort", &live.effort)] {
+        if let Some(value) = value {
+            cmd.extend([name.to_owned(), value.clone()]);
+        }
+    }
+    cmd
+}
+
+/// The flags after [`head`]: what a session keeps from its start.
+fn rest(config: &StartRequest) -> Vec<String> {
+    let mut cmd = Vec::new();
     let mut flag = |name: &str, value: &Option<String>| {
         if let Some(value) = value {
             cmd.extend([name.to_owned(), value.clone()]);
         }
     };
-    flag("--model", &config.model);
-    flag("--effort", &config.effort);
     flag("--resume", &config.resume);
     // Cut there: what came after it stays in the original only.
     if config.resume.is_some() {
@@ -198,20 +242,64 @@ impl Claude {
         if !self.enabled {
             return Err("Claude Code is disabled.".into());
         }
-        let mut spawn = Spawn::new(provider::claude_command(command(config))).cwd(&config.cwd);
-        for (k, v) in &config.env {
-            spawn = spawn.env(k, v);
+        if let Some(dir) = &config.hal.skills_dir
+            && host::kv_get(SKILLS_DIR).as_ref() != Some(dir)
+        {
+            host::kv_set(SKILLS_DIR, Some(dir));
         }
+        let prep = config.hal.imported_skills.clone().filter(|i| !i.skills.is_empty()).and_then(
+            |imports| {
+                let (dir, token) = self.imports_dir('s')?;
+                let (mut prep, ask) = imports::Prep::new(dir, imports);
+                prep.token = token;
+                Some((prep, ask))
+            },
+        );
+        let args = command(config);
+        // Kept for a replacement: a setting changed meanwhile applies to new sessions.
+        let prefs = provider::Prefs::current();
+        let mut env: Vec<(String, String)> = config.env.clone().into_iter().collect();
         // A size in the thread's own environment wins over the setting.
         if let Some(window) = self.settings.compact.value()
             && !config.env.iter().any(|(k, _)| k == AUTO_COMPACT_WINDOW_ENV)
         {
-            spawn = spawn.env(AUTO_COMPACT_WINDOW_ENV, &window.to_string());
+            env.push((AUTO_COMPACT_WINDOW_ENV.to_owned(), window.to_string()));
+        }
+        // The generated plugin's folder goes to the launch script as an
+        // argument: it makes the folder, and passes it on only if it did.
+        let mut spawn = Spawn::new(provider::claude_command_with(
+            &prefs,
+            args,
+            prep.as_ref().map(|(prep, _)| prep),
+        ))
+        .cwd(&config.cwd);
+        for (k, v) in &env {
+            spawn = spawn.env(k, v);
         }
         spawn.start(id)?;
-        self.sessions.insert(id.to_owned(), Sess::default());
+        let ask = prep.as_ref().is_some_and(|(_, ask)| *ask);
+        let preparing = prep.is_some();
+        let relaunch = preparing.then(|| setup::Relaunch {
+            live: live(config),
+            prefs: prefs.clone(),
+            rest: rest(config),
+            cwd: config.cwd.clone(),
+            env: env.clone(),
+        });
+        let sess = Sess { prep: prep.map(|(prep, _)| prep), relaunch, ..Sess::default() };
+        let old = self.sessions.insert(id.to_owned(), sess);
+        if old.is_some_and(|s| s.prep.is_some()) {
+            self.sweep_imports();
+        }
         self.lines.remove(id);
+        // Armed first: whatever fails next, held messages don't wait forever.
+        if preparing {
+            host::set_timer(setup::PREP_TIMEOUT_MS, &format!("{}{id}", setup::PREP_TIMEOUT));
+        }
         self.control(id, "initialize", object([("subtype", Value::String("initialize".into()))]))?;
+        if preparing {
+            self.start_prep(id, &prefs, &env, ask);
+        }
         if let Some(pid) = host::process_pid(id).and_then(|p| i32::try_from(p).ok()) {
             emit(id, &[Event::ProcessStarted { pid }]);
         }
@@ -230,8 +318,26 @@ impl Claude {
     fn command(&mut self, id: &str, command: Command) -> Result<(), String> {
         let s = |text: &str| Value::String(text.to_owned());
         match command {
-            Command::Send { content } => write(id, &protocol::user_message(content)),
+            Command::Send { content } => {
+                let message = protocol::user_message(content);
+                // The first messages wait for the imported skills.
+                let Some(sess) = self.sessions.get_mut(id) else { return write(id, &message) };
+                match sess.hold(message) {
+                    Ok(()) => {
+                        self.save();
+                        Ok(())
+                    }
+                    Err(message) => write(id, &message),
+                }
+            }
             Command::Interrupt => {
+                // Messages still waiting for the imported skills never
+                // start their turn.
+                if self.sessions.get_mut(id).is_some_and(Sess::drop_held) {
+                    self.save();
+                    emit(id, &[setup::interrupted()]);
+                    return Ok(());
+                }
                 self.control(id, "interrupt", object([("subtype", s("interrupt"))]))
             }
             // The CLI's own `stop_task`, as its task list does.
@@ -240,27 +346,41 @@ impl Claude {
                 "stop_task",
                 object([("subtype", s("stop_task")), ("task_id", s(&task_id))]),
             ),
-            Command::SetModel { model } => self.control(
-                id,
-                "set_model",
-                object([("subtype", s("set_model")), ("model", s(&model))]),
-            ),
-            Command::SetEffort { effort } => self.control(
-                id,
-                "apply_flag_settings",
-                object([
-                    ("subtype", s("apply_flag_settings")),
-                    ("settings", object([("effortLevel", effort.to_json())])),
-                ]),
-            ),
-            Command::SetMode { mode } => self.control(
-                id,
-                "set_permission_mode",
-                object([
-                    ("subtype", s("set_permission_mode")),
-                    ("mode", s(protocol::mode_value(mode))),
-                ]),
-            ),
+            // A process about to be replaced gets these at its start.
+            Command::SetModel { model } => {
+                if self.change(id, |l| l.model = Some(model.clone())) {
+                    return Ok(());
+                }
+                self.control(
+                    id,
+                    "set_model",
+                    object([("subtype", s("set_model")), ("model", s(&model))]),
+                )
+            }
+            Command::SetEffort { effort } => {
+                if self.change(id, |l| l.effort.clone_from(&effort)) {
+                    return Ok(());
+                }
+                self.control(
+                    id,
+                    "apply_flag_settings",
+                    object([
+                        ("subtype", s("apply_flag_settings")),
+                        ("settings", object([("effortLevel", effort.to_json())])),
+                    ]),
+                )
+            }
+            Command::SetMode { mode } => {
+                let mode = protocol::mode_value(mode);
+                if self.change(id, |l| mode.clone_into(&mut l.mode)) {
+                    return Ok(());
+                }
+                self.control(
+                    id,
+                    "set_permission_mode",
+                    object([("subtype", s("set_permission_mode")), ("mode", s(mode))]),
+                )
+            }
             // Local only: no API request.
             Command::ContextUsage => self.control(
                 id,
@@ -285,9 +405,12 @@ impl Claude {
         if !process::is_running(id) {
             process::forget(id);
         }
-        self.sessions.remove(id);
+        let prep = self.sessions.remove(id).and_then(|s| s.prep);
         self.lines.remove(id);
         self.save();
+        if prep.is_some() {
+            self.sweep_imports();
+        }
     }
 
     /// Read what the session's process wrote since last time, and report it.
@@ -304,18 +427,41 @@ impl Claude {
         if read.is_empty() {
             return;
         }
-        let events: Vec<Event> = read
-            .iter()
-            .filter(|line| !line.trim().is_empty())
-            .flat_map(|line| match protocol::parse_events(line) {
+        let preparing = sess.prep.as_ref().is_some_and(|p| !p.done);
+        let mut answers = Vec::new();
+        let mut events = Vec::new();
+        for line in read.iter().filter(|line| !line.trim().is_empty()) {
+            if sess.prep.is_some()
+                && let Some(answer) = setup::imports_answer(line)
+            {
+                answers.push(answer);
+                continue;
+            }
+            // Its commands come with the imported skills.
+            if preparing && setup::is_initialize_answer(line) {
+                sess.deferred.push(line.clone());
+                continue;
+            }
+            match protocol::parse_events(line) {
                 // stderr shares the pipe: what isn't JSON is from there.
-                events if events.is_empty() && !line.trim_start().starts_with('{') => {
-                    vec![Event::Stderr { line: line.to_owned() }]
+                found if found.is_empty() && !line.trim_start().starts_with('{') => {
+                    events.push(Event::Stderr { line: line.to_owned() });
                 }
                 // Nothing, for a message a thread doesn't need.
-                events => events,
-            })
-            .collect();
+                found => events.extend(found),
+            }
+        }
+        // An imported skill Claude didn't list as chosen is never offered.
+        if let Some(prep) = &sess.prep {
+            setup::filter_events(&mut events, prep);
+        }
+        // Its final commands were needed only for this answer.
+        if events.iter().any(|e| matches!(e, Event::Initialized { .. }))
+            && !sess.waiting()
+            && let Some(prep) = &mut sess.prep
+        {
+            prep.trim(true);
+        }
         for event in &events {
             if let Event::Initialized { models, version, .. } = event {
                 self.remember_catalog(models.clone(), version.clone());
@@ -323,6 +469,10 @@ impl Claude {
         }
         emit(id, &events);
         self.save();
+        let owner = Owner::Session(id.to_owned());
+        for (label, response) in answers {
+            self.prep_answer(&owner, label, &response);
+        }
     }
 
     // ---- Usage allowance ----------------------------------------------------------
@@ -375,6 +525,7 @@ impl Claude {
             ]
             .map(str::to_owned)
             .into(),
+            None,
         );
         if let Err(err) = Spawn::new(cmd).cwd("/tmp").start(&id) {
             self.usage_error = Some(format!("Couldn't run Claude Code: {err}"));
@@ -408,6 +559,7 @@ impl Claude {
             ["-p", "/usage", "--output-format", "json", "--no-session-persistence"]
                 .map(str::to_owned)
                 .into(),
+            None,
         );
         if let Err(err) = Spawn::new(cmd).cwd("/tmp").start(&id) {
             self.usage_error = Some(format!("Couldn't run Claude Code: {err}"));
@@ -621,7 +773,10 @@ impl Plugin for Claude {
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         self.allowance = Emitter::load();
         self.usage_dir = host::claude_config().current;
+        self.imports_base = Some(format!("{}/claude-imports", host::app_info().data_dir))
+            .filter(|base| base.starts_with('/') && !base.contains("/../"));
         self.init_provider();
+        self.forget_helpers();
         // What happened while no instance was running (a crash, a reload).
         for info in process::list() {
             // An earlier instance's usage check (`usage` before they were
@@ -638,10 +793,11 @@ impl Plugin for Claude {
                 continue;
             }
             self.read(&info.id);
-            if !info.running {
+            if !info.running && !self.relaunch(&info.id) {
                 emit(&info.id, &[Event::Exited { code: info.exit_code }]);
             }
         }
+        self.resume_preps();
         // The last reading (or a stub), so readers list it before it's read.
         self.publish_allowance();
     }
@@ -663,6 +819,9 @@ impl Plugin for Claude {
             }
             if let Some(id) = token.strip_prefix(USAGE_TIMEOUT) {
                 return self.usage_timed_out(id);
+            }
+            if let Some(id) = token.strip_prefix(setup::PREP_TIMEOUT) {
+                return self.prep_timed_out(id);
             }
         }
         if let UiEvent::Action(action) = &event
@@ -687,6 +846,7 @@ impl Plugin for Claude {
             return;
         }
         match event {
+            HostEvent::ProcessExited((id, code)) if self.helper_exited(&id, code) => {}
             HostEvent::ProcessExited((id, code)) if id.starts_with("utility-") => {
                 hal_sdk::utility::exited(&id, code, utility_text);
             }
@@ -699,7 +859,10 @@ impl Plugin for Claude {
             HostEvent::ProcessOutput((id, _)) if self.sessions.contains_key(&id) => self.read(&id),
             HostEvent::ProcessExited((id, code)) if self.sessions.contains_key(&id) => {
                 self.read(&id);
-                emit(&id, &[Event::Exited { code }]);
+                // One replaced by a process without imports goes on.
+                if !self.relaunch(&id) {
+                    emit(&id, &[Event::Exited { code }]);
+                }
             }
             // A session we stopped: let its output go.
             HostEvent::ProcessExited((id, _)) => process::forget(&id),
@@ -744,7 +907,7 @@ impl Plugin for Claude {
                 args.extend(["--model", request.model]);
             }
             request.spawn(
-                provider::claude_command(args.into_iter().map(str::to_owned).collect()),
+                provider::claude_command(args.into_iter().map(str::to_owned).collect(), None),
                 &caller.cwd,
                 request.input,
             )?;
@@ -764,9 +927,10 @@ impl Plugin for Claude {
                 Some("off") => self.set_enabled(false)?,
                 _ => return Err("Expected on or off.".into()),
             },
-            None if method == "provider.probe-project" => {
-                self.probe(Some(args.first().ok_or("Missing cwd")?.clone()))?
-            }
+            None if method == "provider.probe-project" => self.probe(
+                Some(args.first().ok_or("Missing cwd")?.clone()),
+                agent::ImportedSkills::from_probe(&args),
+            )?,
             None => return Err(format!("There's no method `{method}`.")),
         }
         Ok(String::new())

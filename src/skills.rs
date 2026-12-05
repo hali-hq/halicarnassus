@@ -263,12 +263,12 @@ fn finished(cwd: &Path, generation: u64, found: Found, cx: &mut App) {
 /// folder above it up to its repository's root (the first with a `.git`),
 /// or `cwd` alone outside git, stopping below the home folder (whose
 /// skills are home skills, even when `cwd` is in or is the home folder).
-/// Symlinks resolved. The last is the repository's boundary.
+/// `cwd` comes resolved ([`collect`] resolves it once, for this and the
+/// trust keys). The last is the repository's boundary.
 fn repo_levels(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
-    let Ok(cwd) = cwd.canonicalize() else { return Vec::new() };
     let levels: Vec<PathBuf> = match cwd.ancestors().position(|d| d.join(".git").exists()) {
         Some(root) => cwd.ancestors().take(root + 1).map(Path::to_path_buf).collect(),
-        None => vec![cwd.clone()],
+        None => vec![cwd.to_path_buf()],
     };
     match home.and_then(|h| levels.iter().position(|l| l == h)) {
         Some(at) => levels[..at].to_vec(),
@@ -282,11 +282,13 @@ fn repo_levels(cwd: &Path, home: Option<&Path>) -> Vec<PathBuf> {
 /// resolved, then as given (for a linked worktree, its main checkout's
 /// root, once verified). The first entry the provider has decides, even one
 /// without a trust level; folders between `cwd` and the root never count.
-fn trust_chain(cwd: &Path) -> Vec<String> {
+/// `resolved` is `cwd` resolved, as the skills were found for it: the first
+/// key is the folder they came from, whatever the path points to now.
+fn trust_chain(cwd: &Path, resolved: Option<&Path>) -> Vec<String> {
     let mut keys = Vec::new();
-    let mut push = |path: &Path| {
+    let mut push = |path: &Path, resolved: Option<PathBuf>| {
         let given = path.display().to_string();
-        if let Ok(resolved) = path.canonicalize() {
+        if let Some(resolved) = resolved {
             let resolved = resolved.display().to_string();
             if resolved != given && !keys.contains(&resolved) {
                 keys.push(resolved);
@@ -296,9 +298,9 @@ fn trust_chain(cwd: &Path) -> Vec<String> {
             keys.push(given);
         }
     };
-    push(cwd);
+    push(cwd, resolved.map(Path::to_path_buf));
     if let Some(root) = trust_root(cwd) {
-        push(&root);
+        push(&root, root.canonicalize().ok());
     }
     keys
 }
@@ -374,8 +376,12 @@ fn main_checkout(root: &Path) -> Option<PathBuf> {
 /// module docs).
 fn collect(cwd: &Path, home: Option<&Path>) -> Found {
     let home = home.and_then(|h| h.canonicalize().ok());
-    let levels = repo_levels(cwd, home.as_deref());
-    let mut found = Found { trust_paths: trust_chain(cwd), ..Found::default() };
+    // Resolved once: the packages and the trust keys are for the same
+    // folder, even if a link on the way changes meanwhile.
+    let resolved = cwd.canonicalize().ok();
+    let levels = resolved.as_deref().map(|r| repo_levels(r, home.as_deref())).unwrap_or_default();
+    let trust_paths = trust_chain(cwd, resolved.as_deref());
+    let mut found = Found { trust_paths, ..Found::default() };
     if let Some(boundary) = levels.last().cloned() {
         for level in &levels {
             for (folder, kind) in FOLDERS {
@@ -1041,10 +1047,10 @@ mod tests {
         std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
         // Not pointing back yet: the main checkout isn't trusted by it.
         std::fs::write(gitdir.join("gitdir"), "/tmp/elsewhere/.git\n").unwrap();
-        assert_eq!(trust_chain(&wt), [wt.display().to_string()]);
+        assert_eq!(trust_chain(&wt, Some(&wt)), [wt.display().to_string()]);
         std::fs::write(gitdir.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
         assert_eq!(
-            trust_chain(&wt),
+            trust_chain(&wt, Some(&wt)),
             [wt.display().to_string(), t.0.join("main").display().to_string()]
         );
     }
@@ -1177,10 +1183,15 @@ mod tests {
         assert_eq!(collect(&app, None).trust_paths, [at("repo/pkg/app"), at("repo")]);
         // Reached through a link: resolved first, then as given.
         std::os::unix::fs::symlink(t.0.join("repo"), t.0.join("alias")).unwrap();
+        let alias = t.0.join("alias/pkg/app");
         assert_eq!(
-            trust_chain(&t.0.join("alias/pkg/app")),
+            trust_chain(&alias, alias.canonicalize().ok().as_deref()),
             [at("repo/pkg/app"), at("alias/pkg/app"), at("repo"), at("alias")]
         );
+        // The first key is the folder the skills were found in, as resolved
+        // then, not wherever the link points by the time keys are made.
+        t.mkdir("other/pkg/app");
+        assert_eq!(trust_chain(&alias, Some(&t.0.join("other/pkg/app")))[0], at("other/pkg/app"));
     }
 
     #[test]
