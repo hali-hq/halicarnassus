@@ -76,4 +76,27 @@ class ComposerMetaTest {
         assertEquals(listOf("Claude Code", "Codex"), groups.map { it.first })
         assertEquals(listOf("a", "b"), groups[0].second.map { it.value })
     }
+
+    private fun started(provider: String?, started: Boolean = true) =
+        thread("hal.claude:claude-opus-5-5", "hal.claude:claude-opus-5-5").copy(provider = provider, started = started)
+
+    @Test
+    fun anotherProvidersModelOnAStartedThreadAsksFirst() {
+        val codex = model("hal.codex:gpt-6.2", "Codex")
+        assertTrue(needsHandover(started("Claude Code"), codex))
+    }
+
+    @Test
+    fun theSameProviderOrAFreshThreadSwitchesAtOnce() {
+        val sonnet = model("hal.claude:claude-sonnet-5-5")
+        val codex = model("hal.codex:gpt-6.2", "Codex")
+        assertFalse(needsHandover(started("Claude Code"), sonnet))
+        assertFalse(needsHandover(started("Claude Code", started = false), codex))
+    }
+
+    @Test
+    fun anOlderMacNamingNoProviderIsNotAsked() {
+        // Its refusal shows in the sheet instead.
+        assertFalse(needsHandover(started(null), model("hal.codex:gpt-6.2", "Codex")))
+    }
 }

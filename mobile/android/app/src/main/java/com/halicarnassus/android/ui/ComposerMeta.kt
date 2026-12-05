@@ -1,7 +1,9 @@
 package com.halicarnassus.android.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,6 +32,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -40,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +64,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
@@ -110,6 +116,17 @@ fun shareLabel(tokens: Long, max: Long): String {
 /** Whether `model` is the one the thread runs (by the id the Mac lists it under). */
 fun isCurrentModel(thread: ThreadInfo, model: ModelInfo): Boolean =
     model.value == (thread.modelId ?: thread.model)
+
+/**
+ * Whether choosing `model` hands the thread over to another provider, so the user is
+ * asked first: the thread has had a session, and the model is another provider's
+ * (so never the one it runs). An older Mac names no provider: no question, and its
+ * refusal shows instead.
+ */
+fun needsHandover(thread: ThreadInfo, model: ModelInfo): Boolean {
+    val from = thread.provider ?: return false
+    return thread.started && model.provider != from
+}
 
 /** The models by provider, keeping the Mac's order. */
 fun byProvider(models: List<ModelInfo>): List<Pair<String, List<ModelInfo>>> =
@@ -276,6 +293,7 @@ internal fun HalSheet(
     onDismiss: () -> Unit,
     pinned: @Composable ColumnScope.() -> Unit = {},
     footer: (@Composable ColumnScope.() -> Unit)? = null,
+    scrollState: ScrollState = rememberScrollState(),
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val colors = HalTheme.colors
@@ -298,7 +316,7 @@ internal fun HalSheet(
             Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(scrollState)
                 .padding(horizontal = 16.dp)
                 .padding(top = 8.dp, bottom = if (footer == null) 20.dp else 8.dp)
                 .then(if (footer == null) Modifier.navigationBarsPadding() else Modifier),
@@ -343,6 +361,10 @@ fun ModelSheet(
     onModel: (ModelInfo) -> Unit,
     onEffort: (String) -> Unit,
     onDismiss: () -> Unit,
+    handover: Handover? = null,
+    handingOver: Boolean = false,
+    onHandover: () -> Unit = {},
+    onCancelHandover: () -> Unit = {},
 ) = ModelSheet(
     selected = { isCurrentModel(thread, it) },
     modelName = thread.modelName,
@@ -354,11 +376,17 @@ fun ModelSheet(
     onModel = onModel,
     onEffort = onEffort,
     onDismiss = onDismiss,
+    handover = handover,
+    handingOver = handingOver,
+    onHandover = onHandover,
+    onCancelHandover = onCancelHandover,
 )
 
 /**
  * [ModelSheet] for any model choice: `selected` says which of `models` is chosen,
  * `effortLevels` and `effort` are the chosen model's (a new thread's, say).
+ * With a `handover` to ask about, the sheet asks it in place of the list:
+ * `onHandover` confirms, `onCancelHandover` (or system back) returns to the list.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -373,15 +401,31 @@ fun ModelSheet(
     onModel: (ModelInfo) -> Unit,
     onEffort: (String) -> Unit,
     onDismiss: () -> Unit,
+    handover: Handover? = null,
+    handingOver: Boolean = false,
+    onHandover: () -> Unit = {},
+    onCancelHandover: () -> Unit = {},
 ) {
     val colors = HalTheme.colors
     val view = LocalView.current
+    // The list and the question share the sheet's scroll: each starts at its top.
+    val scroll = rememberScrollState()
+    val asking = handover != null
+    LaunchedEffect(asking) { scroll.scrollTo(0) }
     // No model yet (they're coming, or didn't): no effort to speak of.
-    val showEffort = !(models == null && modelName == null && effortLevels.isEmpty())
+    val showEffort = handover == null && !(models == null && modelName == null && effortLevels.isEmpty())
     HalSheet(
         onDismiss,
         pinned = {
-            SheetHeading(stringResource(R.string.model_sheet_title))
+            SheetHeading(
+                if (handover != null) {
+                    stringResource(R.string.handover_title, handover.model.provider)
+                } else {
+                    stringResource(R.string.model_sheet_title)
+                },
+                // TalkBack hears the sheet turn into the question; "Model" stays quiet.
+                if (asking) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier,
+            )
             error?.let {
                 Text(
                     if (models == null) stringResource(R.string.model_sheet_failed, it) else it,
@@ -428,8 +472,10 @@ fun ModelSheet(
         } else {
             null
         },
+        scrollState = scroll,
     ) {
         when {
+            handover != null -> HandoverQuestion(handover, handingOver, onHandover, onCancelHandover)
             models == null && error != null -> TextButton(onClick = onRetry) {
                 Text(stringResource(R.string.model_sheet_retry), color = colors.accent)
             }
@@ -469,6 +515,57 @@ fun ModelSheet(
                 }
             }
         }
+    }
+}
+
+/** Asks before handing the thread over: Hand over or Cancel. */
+@Composable
+private fun HandoverQuestion(
+    handover: Handover,
+    busy: Boolean,
+    onHandover: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    val shape = HalTheme.shapes.control
+    // In the sheet's own window, so back reaches it before the sheet closes. While the
+    // handover is out it does nothing: back must neither close the sheet nor return to
+    // the list, or the handover lands behind it with its refusal unseen.
+    BackHandler { if (!busy) onCancel() }
+    val busyLabel = stringResource(R.string.handover_busy)
+    Button(
+        onClick = {
+            HalHaptics.confirm(view)
+            onHandover()
+        },
+        enabled = !busy,
+        shape = shape,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = colors.accent,
+            contentColor = colors.appBg,
+            disabledContainerColor = colors.surfaceHover,
+            disabledContentColor = colors.textFaint,
+        ),
+        modifier = Modifier
+            .padding(top = 8.dp)
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .semantics { if (busy) stateDescription = busyLabel },
+    ) {
+        if (busy) {
+            PulsingDot(size = 8.dp)
+            Spacer(Modifier.width(10.dp))
+        }
+        Text(stringResource(R.string.handover_confirm, handover.model.displayName), textAlign = TextAlign.Center)
+    }
+    TextButton(
+        onClick = onCancel,
+        enabled = !busy,
+        shape = shape,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+    ) {
+        Text(stringResource(R.string.action_cancel), color = if (busy) colors.textFaint else colors.textMuted)
     }
 }
 

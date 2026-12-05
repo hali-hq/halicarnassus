@@ -233,7 +233,7 @@ impl Composer {
     pub(crate) fn model_menu(&self, info: &ThreadInfo) -> El {
         let (current, listed, levels, effort, loading) = menu_models(info);
         if let Some(model) = self.handover_for(&info.id) {
-            return self.handover_question(current.as_deref(), &listed, model);
+            return self.handover_question(&listed, model);
         }
         let rows = matching_menu(&listed, self.model_menu.query());
         // With more than one provider, each model says whose it is.
@@ -280,19 +280,11 @@ impl Composer {
 
 impl Composer {
     /// The menu asking whether to hand the thread over to `model`, another
-    /// provider's: what happens, then Hand over (Enter) and Cancel.
-    fn handover_question(&self, current: Option<&str>, listed: &[MenuModel], model: &str) -> El {
-        let row = |id: &str| listed.iter().find(|m| m.id == id);
-        let to = row(model);
+    /// provider's: Hand over (Enter) and Cancel.
+    fn handover_question(&self, listed: &[MenuModel], model: &str) -> El {
+        let to = listed.iter().find(|m| m.id == model);
         let to_provider = to.map_or_else(|| provider_of(model), |m| m.provider_name.clone());
         let to_model = to.map_or_else(|| model.to_owned(), |m| m.display_name.clone());
-        let from = current
-            .and_then(row)
-            .map_or_else(|| "this provider".to_owned(), |m| m.provider_name.clone());
-        let note = format!(
-            "{from}'s session ends here. {to_provider} gets a recap of this conversation with \
-             your next message and carries on from there."
-        );
         let picked = self.model_menu.picked();
         let glyph = models::provider_icon(
             &to.map_or_else(|| provider_of(model), |m| m.provider_id.clone()),
@@ -303,17 +295,11 @@ impl Composer {
             .max_height(280.)
             .header(
                 div()
-                    .flex_col()
-                    .gap(4.)
                     .px(6.)
                     .pb(4.)
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color("text")
-                            .child(format!("Hand over to {to_provider}?")),
-                    )
-                    .child(div().text_xs().text_color("text-muted").child(note)),
+                    .text_sm()
+                    .text_color("text")
+                    .child(format!("Hand over to {to_provider}?")),
             )
             .header(ui::menu_separator())
             .row(

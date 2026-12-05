@@ -243,6 +243,8 @@ class ThreadViewModel(
     fun closeSheet() {
         sheet = null
         modelError = null
+        handover = null
+        handingOver = false
         sheetSeq++
     }
 
@@ -268,7 +270,57 @@ class ThreadViewModel(
         }
     }
 
-    fun setModel(model: ModelInfo, effort: String?) = sheetCall { machine.setModel(thread, model.value, effort) }
+    /**
+     * The model sheet's choice: another provider's model on a started thread asks
+     * first ([handover]); anything else switches at once. `effort`: the thread's,
+     * when the new model takes it.
+     */
+    fun chooseModel(current: ThreadInfo, model: ModelInfo, effort: String?) {
+        if (needsHandover(current, model)) {
+            sheetSeq++
+            modelError = null
+            handover = Handover(model, effort)
+        } else {
+            sheetCall { machine.setModel(thread, model.value, effort) }
+        }
+    }
+
+    /** The handover the model sheet asks about, in place of its list. */
+    var handover by mutableStateOf<Handover?>(null)
+        private set
+
+    /** The confirmed handover is with the Mac: its button waits. */
+    var handingOver by mutableStateOf(false)
+        private set
+
+    /** Hand over as asked; done, the sheet shows the list again, now on the new model. */
+    fun confirmHandover() {
+        val ask = handover ?: return
+        if (handingOver) return
+        handingOver = true
+        sheetCall(onDone = { handingOver = false }) {
+            machine.setModel(thread, ask.model.value, ask.effort, handover = true)
+            if (handover === ask) handover = null
+        }
+    }
+
+    /**
+     * Keep the question true to the thread: drop it once the choice no longer hands
+     * over (handed over elsewhere, say).
+     */
+    fun threadChanged(current: ThreadInfo) {
+        val ask = handover ?: return
+        if (handingOver) return
+        if (!needsHandover(current, ask.model)) cancelHandover()
+    }
+
+    /** Back to the list without handing over (Cancel, or system back). */
+    fun cancelHandover() {
+        handover = null
+        handingOver = false
+        modelError = null
+        sheetSeq++
+    }
 
     fun setEffort(effort: String) = sheetCall { machine.setEffort(thread, effort) }
 
@@ -279,7 +331,7 @@ class ThreadViewModel(
      * A change from the model sheet: its refusal shows there, where the user is looking,
      * unless a later change (or closing the sheet) came since.
      */
-    private fun sheetCall(action: suspend () -> Unit) {
+    private fun sheetCall(onDone: () -> Unit = {}, action: suspend () -> Unit) {
         val seq = ++sheetSeq
         modelError = null
         viewModelScope.launch {
@@ -288,6 +340,8 @@ class ThreadViewModel(
             } catch (e: ClientException) {
                 failures++
                 if (seq == sheetSeq) modelError = e.message.orEmpty()
+            } finally {
+                if (seq == sheetSeq) onDone()
             }
         }
     }
@@ -320,6 +374,9 @@ class ThreadViewModel(
 internal const val DRAFT_SAVE_MS = 250L
 
 enum class ComposerSheet { Model, Context }
+
+/** A handover the model sheet asks about: to `model`'s provider, at `effort`. */
+data class Handover(val model: ModelInfo, val effort: String?)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -404,6 +461,7 @@ fun ThreadScreen(
         if (!hasContext && vm.sheet == ComposerSheet.Context) vm.closeSheet()
     }
     if (thread != null) {
+        if (vm.handover != null) LaunchedEffect(thread, vm.handover) { vm.threadChanged(thread) }
         when (vm.sheet) {
             ComposerSheet.Model -> ModelSheet(
                 thread = thread,
@@ -412,8 +470,12 @@ fun ThreadScreen(
                 onRetry = { vm.loadModels(thread.cwd) },
                 onModel = { m ->
                     // Keep the effort if the new model takes it; the Mac picks otherwise.
-                    vm.setModel(m, thread.effort?.takeIf { it in m.effortLevels })
+                    vm.chooseModel(thread, m, thread.effort?.takeIf { it in m.effortLevels })
                 },
+                handover = vm.handover,
+                handingOver = vm.handingOver,
+                onHandover = vm::confirmHandover,
+                onCancelHandover = vm::cancelHandover,
                 onEffort = vm::setEffort,
                 onDismiss = vm::closeSheet,
             )

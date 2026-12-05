@@ -795,9 +795,12 @@ class Machine internal constructor(
     /** Cancel a queued message in a thread's outbox on the Mac. */
     suspend fun unqueue(thread: String, id: Long) = live { client.unqueue(thread, id) }
 
-    /** Switch a thread's model (a [ModelInfo.value] for its folder), and its effort with it. */
-    suspend fun setModel(thread: String, model: String, effort: String?) =
-        live { client.setModel(thread, model, effort) }
+    /**
+     * Switch a thread's model (a [ModelInfo.value] for its folder), and its effort with it.
+     * `handover`: the user confirmed handing a started thread to another provider.
+     */
+    suspend fun setModel(thread: String, model: String, effort: String?, handover: Boolean = false) =
+        live { client.setModel(thread, model, effort, handover) }
 
     suspend fun setEffort(thread: String, effort: String) = live { client.setEffort(thread, effort) }
 

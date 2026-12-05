@@ -259,6 +259,9 @@
     <string name="model_sheet_loading">Reading the Mac\'s models…</string>
     <string name="model_sheet_failed">Couldn\'t read the models: %1$s</string>
     <string name="model_sheet_retry">Try again</string>
+    <string name="handover_title">Hand over to %1$s?</string>
+    <string name="handover_confirm">Hand over to %1$s</string>
+    <string name="handover_busy">Handing over</string>
     <string name="model_default">Default</string>
     <string name="context_sheet_title">Context window</string>
     <string name="context_sheet_used">%1$s / %2$s</string>

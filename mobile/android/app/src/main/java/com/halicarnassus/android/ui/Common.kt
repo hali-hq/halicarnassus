@@ -73,6 +73,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -661,12 +662,13 @@ internal fun formatTranscriptTime(
 @Composable
 fun transcriptTime(seconds: Long): String {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val is24Hour = DateFormat.is24HourFormat(context)
     return formatTranscriptTime(
         seconds = seconds,
         nowSeconds = System.currentTimeMillis() / 1000L,
         is24Hour = is24Hour,
-        formatYesterday = { clock -> context.getString(R.string.time_yesterday_at, clock) },
+        formatYesterday = { clock -> resources.getString(R.string.time_yesterday_at, clock) },
     )
 }
 
