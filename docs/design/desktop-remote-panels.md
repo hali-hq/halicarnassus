@@ -116,7 +116,8 @@ Today one catalog feeds Welcome, every connection's updates, mount checks and pr
   rebuilds it when they change, not per connection. A's picker lists them under B in place of
   A's own entries of the same kinds, opening `remote:<B>:<reference>` with the workspace's
   context (stage 1c). A mount of such a reference goes through B's check for references, as
-  a file a remote view opened does.
+  a file a remote view opened does. B's mount check applies the same launcher rule as its
+  catalog.
 - Every send, mount and prune picks the connection's own catalog. A test runs an old phone
   and a new desktop on one B at the same time, across a hot swap and a restart in place
   before plugins load.

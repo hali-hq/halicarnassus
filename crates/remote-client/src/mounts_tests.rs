@@ -92,6 +92,54 @@ fn a_child_waits_for_a_parent_that_isnt_offered() {
 }
 
 #[test]
+fn a_desktop_launcher_waits_until_the_catalog_lists_it() {
+    let mut m = Mounts::new(Policy::DESKTOP);
+    let (view, _) = m.mount(panel("foo:new"));
+    assert!(m.view_gone(view, "not now".into(), true));
+    let mut catalog = proto::Catalog {
+        entries: vec![proto::EntryOffer {
+            plugin: "foo".into(),
+            reference: "foo:open".into(),
+            title: "Foo".into(),
+            icon: None,
+            detail: None,
+            keywords: Vec::new(),
+            project: None,
+        }],
+        ..proto::Catalog::default()
+    };
+    assert!(m.set_catalog(catalog.clone()));
+    assert!(m.remount_offered().is_empty());
+
+    catalog.entries[0].reference = "foo:new".into();
+    assert!(m.set_catalog(catalog));
+    let again = m.remount_offered();
+    assert!(
+        matches!(
+            again.as_slice(),
+            [(id, Request::MountView { show, .. })] if *id == view && show == "foo:new"
+        ),
+        "{again:?}"
+    );
+}
+
+#[test]
+fn a_desktop_file_is_retried_on_the_next_catalog_change() {
+    let mut m = Mounts::new(Policy::DESKTOP);
+    let (view, _) = m.mount(panel("file:/x"));
+    assert!(m.view_gone(view, "still starting".into(), true));
+    assert!(m.set_catalog(offering(&[("p", "a")])));
+    let again = m.remount_offered();
+    assert!(
+        matches!(
+            again.as_slice(),
+            [(id, Request::MountView { show, .. })] if *id == view && show == "file:/x"
+        ),
+        "{again:?}"
+    );
+}
+
+#[test]
 fn a_fresh_welcome_drops_a_desktops_rows_and_commands_but_keeps_its_text() {
     let mut m = Mounts::new(Policy::DESKTOP);
     let (view, _) = m.mount(panel("panel:p/a"));

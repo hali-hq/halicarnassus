@@ -1,0 +1,20 @@
+[package]
+name = "catalog-probe"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[lib]
+path = "lib.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+hal-sdk = { path = "../../../../plugins/sdk" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+
+[workspace]

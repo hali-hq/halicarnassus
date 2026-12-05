@@ -286,24 +286,30 @@ pub(super) fn set_catalog(catalog: proto::Catalog, computer: proto::Catalog, cx:
     let views = cx.global_mut::<RemoteViews>();
     views.catalog = catalog;
     views.computer_catalog = computer;
-    // A panel in a slot isn't in the catalog: it goes with its parent. A
-    // desktop view of a reference (a file) by whether its panel still may.
-    let resource = |v: &RemoteView| {
-        v.form_factor == t::FormFactor::Desktop && !v.reference.starts_with("panel:")
-    };
-    let mut gone: Vec<(u64, u64)> = (views.views.iter())
-        .filter(|(_, v)| v.slot.is_none() && !resource(v) && !views.offers(v))
+    // Slot panels go with their parent. Desktop launchers need the
+    // viewer's opt-in even in a slot, and standalone desktop resources
+    // also need a panel that may show them.
+    let views = cx.global::<RemoteViews>();
+    let gone: Vec<(u64, u64)> = views
+        .views
+        .iter()
+        .filter(|(_, v)| {
+            if v.form_factor != t::FormFactor::Desktop || v.reference.starts_with("panel:") {
+                return v.slot.is_none() && !views.offers(v);
+            }
+            let project = v.project.as_deref();
+            if proto::view::is_launcher(&v.reference)
+                && (v.reference == NEW_TERMINAL
+                    || !views.computer_catalog.offers_entry_from(&v.reference, project, &v.plugin))
+            {
+                return true;
+            }
+            v.slot.is_none()
+                && slot_panel(&format!("{}/{}", v.plugin, v.surface), v.form_factor, project, cx)
+                    .is_err()
+        })
         .map(|(key, _)| *key)
         .collect();
-    let resources: Vec<((u64, u64), String, Option<String>)> = (views.views.iter())
-        .filter(|(_, v)| v.slot.is_none() && resource(v))
-        .map(|(key, v)| (*key, format!("{}/{}", v.plugin, v.surface), v.project.clone()))
-        .collect();
-    for (key, panel, project) in resources {
-        if slot_panel(&panel, t::FormFactor::Desktop, project.as_deref(), cx).is_err() {
-            gone.push(key);
-        }
-    }
     for key in gone {
         let Some(view) = cx.global_mut::<RemoteViews>().views.remove(&key) else { continue };
         ended(key, view.view_id, cx);
@@ -491,6 +497,10 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
     }
     if let Some(slot) = m.slot.take() {
         let child = mount_slot(conn, &mut m, &slot, cx)?;
+        if child.form == t::FormFactor::Desktop {
+            let catalog = &cx.global::<RemoteViews>().computer_catalog;
+            check_desktop_launcher(&m, &child.plugin, catalog)?;
+        }
         insert(conn, handle, child, m, Some(slot), cx);
         return Ok(());
     }
@@ -532,9 +542,7 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
     }
     if desktop && m.show == NEW_TERMINAL {
         // Not until a computer's terminals take input (T-w0ki).
-        return Err(Refused::Error(
-            "A new terminal can't be opened from another computer yet.".into(),
-        ));
+        return Err(Refused::Error(NEW_TERMINAL_REFUSAL.into()));
     }
     if desktop && !m.show.starts_with("panel:") {
         // A file, a terminal or another reference one of this Mac's panels
@@ -553,6 +561,7 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
         };
         let (plugin, surface) = registry::split_qualified(&panel)
             .ok_or_else(|| Refused::Error(format!("No panel “{panel}”.")))?;
+        check_desktop_launcher(&m, plugin, &remote.computer_catalog)?;
         let child = Child {
             plugin: plugin.to_owned(),
             surface: surface.to_owned(),
@@ -2203,6 +2212,25 @@ pub(super) fn computer_catalog(cx: &App) -> proto::Catalog {
 
 /// The terminal plugin's launcher (`terminal:new`).
 const NEW_TERMINAL: &str = "terminal:new";
+const NEW_TERMINAL_REFUSAL: &str = "A new terminal can't be opened from another computer yet.";
+
+/// Check the opt-in against the plugin that actually draws this launcher.
+fn check_desktop_launcher(
+    mount: &Mount,
+    plugin: &str,
+    catalog: &proto::Catalog,
+) -> Result<(), Refused> {
+    let show = &mount.show;
+    if show == NEW_TERMINAL {
+        return Err(Refused::Error(NEW_TERMINAL_REFUSAL.into()));
+    }
+    if proto::view::is_launcher(show)
+        && !catalog.offers_entry_from(show, mount.project.as_deref(), plugin)
+    {
+        return Err(Refused::NotOffered(format!("“{show}” isn't offered to other computers.")));
+    }
+    Ok(())
+}
 
 /// Whether a plugin's published catalog `entry` is offered to a paired
 /// computer: anything but a launcher, unless the plugin declared that it
@@ -2212,8 +2240,8 @@ const NEW_TERMINAL: &str = "terminal:new";
 /// watch until its terminals take input (T-w0ki), so `terminal:new` stays
 /// refused even if a plugin flags it.
 fn offered_entry(entry: &t::CatalogEntry) -> bool {
-    let launcher = entry.reference.split_once(':').is_some_and(|(_, id)| id == "new");
-    !launcher || (entry.resolves_in_place && entry.reference != NEW_TERMINAL)
+    !proto::view::is_launcher(&entry.reference)
+        || (entry.resolves_in_place && entry.reference != NEW_TERMINAL)
 }
 
 /// What running plugins published for this Mac's pane picker, as a paired
@@ -2232,6 +2260,11 @@ fn computer_entries(cx: &App) -> Vec<proto::EntryOffer> {
                 .and_then(|e| e.project_root())
                 .map(|p| p.display().to_string());
             let panel = registry::resolve_reference(&entry.reference, cx).ok()?;
+            if proto::view::is_launcher(&entry.reference)
+                && !registry::split_qualified(&panel).is_some_and(|(owner, _)| owner == plugin)
+            {
+                return None;
+            }
             let root = project.as_deref().map(std::path::Path::new);
             registry.computer_slot_panel(config, &panel, root).ok()?;
             Some(proto::EntryOffer {

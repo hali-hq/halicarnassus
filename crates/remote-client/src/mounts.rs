@@ -499,7 +499,8 @@ impl Mounts {
         (mounts, changed)
     }
 
-    /// The catalog changed: the waiting views it offers now, to mount again.
+    /// The catalog changed: retry waiting views it now offers and desktop
+    /// resources the host resolves on mount.
     pub fn remount_offered(&mut self) -> Vec<(u64, Request)> {
         self.remount_where(|_| false)
     }
@@ -943,12 +944,17 @@ fn rows_requests(view: u64, list: &str, keys: Vec<String>) -> Vec<Request> {
         .collect()
 }
 
-/// Whether the catalog offers what `v` shows, by the host's own rule: a
-/// desktop's is the computer catalog, which takes any context.
+/// Whether to retry a waiting view. The computer catalog lists panels and
+/// launchers. Other desktop references, such as files, may be available
+/// as soon as a plugin for that kind loads.
 fn offered(catalog: &proto::Catalog, v: &View, policy: Policy) -> bool {
     let (show, project) = (&v.spec.show, v.spec.project.as_deref());
     match policy.form_factor {
-        proto::FormFactor::Desktop => catalog.offers_desktop(show, project),
+        proto::FormFactor::Desktop => {
+            catalog.offers_desktop(show, project)
+                || catalog.offers_entry(show, project)
+                || (!show.starts_with("panel:") && !proto::view::is_launcher(show))
+        }
         _ => catalog.offers(show, project, v.spec.thread.as_deref()),
     }
 }

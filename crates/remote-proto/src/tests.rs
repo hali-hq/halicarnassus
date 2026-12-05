@@ -1823,6 +1823,24 @@ fn published_entries_are_a_computers_and_a_phones_catalog_is_unchanged() {
     assert_eq!(listed(None), ["hal.changes.pane:new"]);
     assert_eq!(listed(Some("/site/docs")), ["hal.changes.pane:new", "site.x:a"]);
     assert_eq!(listed(Some("/other")), ["hal.changes.pane:new"]);
+    assert!(computer.offers_entry("hal.changes.pane:new", None));
+    assert!(computer.offers_entry("site.x:a", Some("/site/docs")));
+    assert!(!computer.offers_entry("site.x:a", Some("/site-other")));
+    assert!(!computer.offers_entry("site.x:a", None));
+    assert!(!computer.offers_entry("site.x:new", Some("/site")));
+    assert!(computer.offers_entry_from("hal.changes.pane:new", None, "hal.changes"));
+    assert!(!computer.offers_entry_from("hal.changes.pane:new", None, "hal.files"));
+    assert!(!computer.offers_entry_from("hal.changes:new", None, "hal.changes"));
+    assert!(computer.offers_entry_from("site.x:a", Some("/site/docs"), "hal.changes"));
+    assert!(!computer.offers_entry_from("site.x:a", Some("/other"), "hal.changes"));
+}
+
+#[test]
+fn launchers_have_new_as_the_full_reference_id() {
+    assert!(view::is_launcher("hal.changes:new"));
+    assert!(!view::is_launcher("file:/new"));
+    assert!(!view::is_launcher("new"));
+    assert!(!view::is_launcher("panel:hal.files/pane"));
 }
 
 #[test]

@@ -73,6 +73,11 @@ pub struct ViewerOffer {
     pub project: Option<String>,
 }
 
+/// Whether `reference` is a launcher (`<kind>:new`): the id after the first `:` is `new`.
+pub fn is_launcher(reference: &str) -> bool {
+    reference.split_once(':').is_some_and(|(_, id)| id == "new")
+}
+
 impl Catalog {
     /// Whether it offers the phone `show` (the reference it mounts) for
     /// `project` and `thread`, by the panel's [scope](PanelOffer::scope):
@@ -103,6 +108,16 @@ impl Catalog {
     /// it doesn't restrict the mount. Code blocks aren't offered.
     pub fn offers_desktop(&self, show: &str, project: Option<&str>) -> bool {
         self.desktop_offer(show, project).is_some()
+    }
+
+    /// Whether the pane picker in `project` lists the exact published reference `show`.
+    pub fn offers_entry(&self, show: &str, project: Option<&str>) -> bool {
+        self.entries_for(project).any(|e| e.reference == show)
+    }
+
+    /// Whether `plugin` itself offers the entry `show` for `project`.
+    pub fn offers_entry_from(&self, show: &str, project: Option<&str>, plugin: &str) -> bool {
+        self.entries_for(project).any(|e| e.reference == show && e.plugin == plugin)
     }
 
     /// The offer [`Self::offers_desktop`] goes by, and the plugin and panel

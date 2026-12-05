@@ -747,6 +747,7 @@ pub fn publish(plugin: &str, entries: Vec<t::CatalogEntry>, cx: &mut App) {
             && old.iter().zip(&entries).all(|(a, b)| {
                 (&a.reference, &a.title, &a.icon, &a.detail, a.busy)
                     == (&b.reference, &b.title, &b.icon, &b.detail, b.busy)
+                    && a.resolves_in_place == b.resolves_in_place
                     && same_status(a.status.as_ref(), b.status.as_ref())
             })
     });

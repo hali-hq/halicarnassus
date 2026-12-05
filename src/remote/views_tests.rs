@@ -1,7 +1,8 @@
 //! Remote views with a fake connection: trees and scenes as the phone gets
 //! them, re-renders, a plugin that stops, forged actions, and effects routed
-//! to the phone. The plugin's side is played by hand ([`Rendered`]): the
-//! end-to-end run with a real plugin is on a test instance.
+//! to the phone. Most tests supply the plugin's render results by hand
+//! ([`Rendered`]). Launcher tests load the compatibility fixture to
+//! exercise catalog publication and viewer resolution together.
 
 use std::sync::Arc;
 
@@ -1326,6 +1327,8 @@ fn only_a_computers_connection_mounts_desktop_views() {
         // Not a new terminal: a computer's terminals don't take input yet.
         let e = err(super::mount(4, 9, desktop("terminal:new", Some("/site"), None), cx));
         assert!(e.contains("new terminal"), "{e}");
+        let launcher = super::mount(4, 10, desktop("hal.changes:new", Some("/site"), None), cx);
+        assert!(matches!(launcher, Err(Refused::NotOffered(_))), "{launcher:?}");
         // A computer's phone-layout mount goes by the phone catalog.
         let phone = super::mount(4, 5, mounting("panel:hal.files/pane", Some("/site")), cx);
         assert!(matches!(phone, Err(Refused::NotOffered(_))), "{phone:?}");
@@ -1337,6 +1340,265 @@ fn only_a_computers_connection_mounts_desktop_views() {
         let m = desktop("panel:hal.background/drawer", Some("/site"), Some("gone"));
         let e = err(super::mount(4, 8, m, cx));
         assert!(e.contains("isn't on this computer any more"), "{e}");
+    });
+}
+
+/// Register the compatibility fixture's inert renderer with this test's
+/// viewer claims. A real instance is needed for registry resolution.
+fn load_catalog_plugin(id: &str, origin: registry::Origin, kinds: &[&str], cx: &mut App) {
+    use crate::plugins::runtime::runtime;
+    use wasmtime::component::Component;
+
+    static COMPONENT: std::sync::OnceLock<Component> = std::sync::OnceLock::new();
+    let rt = runtime().unwrap();
+    let component = COMPONENT.get_or_init(|| {
+        Component::new(rt.engine(), include_bytes!("../plugins/fixtures/compat_probe.wasm"))
+            .unwrap()
+    });
+    let (instance, mut manifest) = rt.instantiate(component, BTreeMap::new(), cx).unwrap();
+    manifest.id = id.into();
+    manifest.panels = ["pane", "parent"]
+        .into_iter()
+        .map(|name| t::SurfaceInfo {
+            name: name.into(),
+            title: name.into(),
+            description: String::new(),
+            window: None,
+            form_factors: Vec::new(),
+            phone_scope: t::PanelScope::Project,
+            icon: None,
+            desktop: true,
+            computers: true,
+            listed: true,
+        })
+        .collect();
+    manifest.viewers = kinds
+        .iter()
+        .map(|&kind| t::ViewerInfo { kind: kind.into(), panel: "pane".into() })
+        .collect();
+    let mut entry = registry::PluginEntry::new(id.into(), origin, None, Default::default());
+    entry.manifest = Some(manifest);
+    entry.instance = Some(std::rc::Rc::new(std::cell::RefCell::new(instance)));
+    entry.generation = 1;
+    let registry = cx.global_mut::<registry::PluginRegistry>();
+    registry.entries.push(entry);
+    registry.ready = true;
+}
+
+fn publish_launcher(plugin: &str, reference: &str, resolves_in_place: bool, cx: &mut App) {
+    // The tests apply the rebuilt catalog explicitly so they can also
+    // exercise mounts against the catalog sent before a viewer changed.
+    cx.global_mut::<Remote>().catalog_pending = true;
+    crate::plugins::screen::publish(plugin, vec![launcher_entry(reference, resolves_in_place)], cx);
+}
+
+#[test]
+fn a_desktop_launcher_requires_the_current_viewers_own_offer() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let (_desktop_rx, _) = computer(4, true, cx);
+        load_catalog_plugin("test.publisher", registry::Origin::Builtin, &[], cx);
+        load_catalog_plugin("test.viewer", registry::Origin::Builtin, &["foo"], cx);
+        let show = "foo:new";
+        let denied =
+            || Err(Refused::NotOffered("“foo:new” isn't offered to other computers.".into()));
+
+        publish_launcher("test.publisher", show, true, cx);
+        assert!(computer_entries(cx).is_empty());
+        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
+        assert_eq!(super::mount(4, 1, desktop(show, Some("/site"), None), cx), denied());
+
+        publish_launcher("test.viewer", show, true, cx);
+        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
+        super::mount(4, 1, desktop(show, Some("/site"), None), cx).unwrap();
+        assert_eq!(cx.global::<RemoteViews>().views[&(4, 1)].plugin, "test.viewer");
+
+        // The user viewer takes over before the client gets a fresh catalog.
+        load_catalog_plugin("test.override", registry::Origin::User, &["foo"], cx);
+        assert_eq!(registry::resolve_reference(show, cx).unwrap(), "test.override/pane");
+        assert!(cx.global::<RemoteViews>().computer_catalog.offers_entry(show, Some("/site")));
+        assert_eq!(super::mount(4, 2, desktop(show, Some("/site"), None), cx), denied());
+        assert!(computer_entries(cx).is_empty());
+    });
+}
+
+#[test]
+fn withdrawing_a_launcher_offer_drops_the_pane_and_slot_but_keeps_the_file() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let (rx, _) = computer(4, true, cx);
+        let plugin = "test.viewer";
+        let show = "x:new";
+        load_catalog_plugin(plugin, registry::Origin::Builtin, &["x", "file", "terminal"], cx);
+        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
+        super::mount(4, 1, desktop("panel:test.viewer/parent", Some("/site"), None), cx).unwrap();
+        let parent = cx.global_mut::<RemoteViews>().views.get_mut(&(4, 1)).unwrap();
+        parent.named.slots.extend([
+            ("launcher".into(), show.into(), String::new()),
+            ("terminal".into(), "terminal:new".into(), String::new()),
+        ]);
+
+        // The request says Phone, but its slot inherits the parent's Desktop layout.
+        let launcher_slot = || into_slot(show, "", 1, "launcher");
+        let denied =
+            || Err(Refused::NotOffered("“x:new” isn't offered to other computers.".into()));
+        assert_eq!(super::mount(4, 2, launcher_slot(), cx), denied());
+        assert_eq!(
+            super::mount(4, 2, into_slot("terminal:new", "", 1, "terminal"), cx),
+            Err(Refused::Error(NEW_TERMINAL_REFUSAL.into()))
+        );
+
+        publish_launcher(plugin, show, true, cx);
+        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
+        super::mount(4, 2, launcher_slot(), cx).unwrap();
+        super::mount(4, 3, desktop(show, Some("/site"), None), cx).unwrap();
+        super::mount(4, 4, desktop("file:/site/a.rs", Some("/site"), None), cx).unwrap();
+        let views = &cx.global::<RemoteViews>().views;
+        assert_eq!(views[&(4, 2)].form_factor, t::FormFactor::Desktop);
+        assert_eq!(views[&(4, 2)].project.as_deref(), Some("/site"));
+        assert!(views.contains_key(&(4, 3)) && views.contains_key(&(4, 4)));
+        sent(&rx);
+
+        publish_launcher(plugin, show, false, cx);
+        let published = crate::plugins::screen::published(cx);
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].1.reference, show);
+        assert!(!published[0].1.resolves_in_place);
+        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
+        let remaining: Vec<_> = cx.global::<RemoteViews>().views.keys().copied().collect();
+        assert_eq!(remaining, [(4, 1), (4, 4)]);
+        let gone: Vec<_> = sent(&rx)
+            .iter()
+            .map(|m| {
+                (
+                    m["event"].as_str() == Some("view_gone"),
+                    m["view"].as_u64(),
+                    m["not_offered"].as_bool(),
+                )
+            })
+            .collect();
+        assert_eq!(gone, [(true, Some(2), Some(true)), (true, Some(3), Some(true))]);
+        assert_eq!(super::mount(4, 3, desktop(show, Some("/site"), None), cx), denied());
+    });
+}
+
+#[test]
+fn a_same_id_reload_only_offers_the_replacement_builds_entries() {
+    use crate::plugins::screen;
+
+    let (app, _rx) = app();
+    app.update(|cx| {
+        let state = gpui::AppContext::new(cx, |cx| {
+            crate::app_state::AppState::new(None, Default::default(), cx)
+        });
+        cx.set_global(crate::app_state::AppStateHandle(state));
+        offer_panels(cx);
+        let (rx, _) = computer(4, true, cx);
+        let plugin = "test.viewer";
+        let show = "x:new";
+        load_catalog_plugin(plugin, registry::Origin::Builtin, &["x"], cx);
+        let local_entries = |cx: &App| -> Vec<String> {
+            screen::catalog(cx)
+                .into_iter()
+                .filter(|item| item.plugin == plugin)
+                .map(|item| item.entry.reference)
+                .collect()
+        };
+        cx.global_mut::<Remote>().catalog_pending = true;
+        screen::publish(
+            plugin,
+            vec![launcher_entry(show, true), launcher_entry("x:old", false)],
+            cx,
+        );
+        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
+        assert_eq!(local_entries(cx), [show, "x:old"]);
+        let request = || desktop(show, Some("/site"), None);
+        super::mount(4, 1, request(), cx).unwrap();
+        assert!(cx.global::<RemoteViews>().views.contains_key(&(4, 1)));
+        sent(&rx);
+
+        // The replacement keeps the same viewer and republishes its launcher during init.
+        screen::forget_plugin(plugin, cx);
+        publish_launcher(plugin, show, true, cx);
+        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
+        assert_eq!(local_entries(cx), [show]);
+        assert!(cx.global::<RemoteViews>().views.contains_key(&(4, 1)));
+        assert!(sent(&rx).is_empty());
+        super::mount(4, 2, request(), cx).unwrap();
+        assert!(cx.global::<RemoteViews>().views.contains_key(&(4, 2)));
+        super::unmount(4, 2, cx);
+        sent(&rx);
+
+        // A subsequent replacement keeps the viewer and publishes nothing.
+        screen::forget_plugin(plugin, cx);
+        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
+        assert!(local_entries(cx).is_empty());
+        assert!(cx.global::<RemoteViews>().views.is_empty());
+        let messages = sent(&rx);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["event"], "view_gone");
+        assert_eq!(messages[0]["view"], 1);
+        assert_eq!(messages[0]["not_offered"], true);
+        assert_eq!(
+            super::mount(4, 1, request(), cx),
+            Err(Refused::NotOffered("“x:new” isn't offered to other computers.".into()))
+        );
+    });
+}
+
+#[test]
+fn a_renamed_copy_cannot_leave_its_launcher_offer_with_the_builtin() {
+    use crate::plugins::manager::adopt_publications;
+
+    let (app, _rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let (rx, _) = computer(4, true, cx);
+        let old_id = "test.viewer";
+        let new_id = "test.renamed";
+        let show = "x:new";
+        load_catalog_plugin(old_id, registry::Origin::Builtin, &["x"], cx);
+        load_catalog_plugin(old_id, registry::Origin::User, &["x"], cx);
+        let serving = |cx: &App| {
+            cx.global::<registry::PluginRegistry>()
+                .active(old_id, cx.global::<UiConfig>())
+                .unwrap()
+                .origin
+        };
+        assert_eq!(serving(cx), registry::Origin::User);
+        publish_launcher(old_id, show, true, cx);
+        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
+        let request = || desktop(show, Some("/site"), None);
+        super::mount(4, 1, request(), cx).unwrap();
+        assert!(cx.global::<RemoteViews>().views.contains_key(&(4, 1)));
+        sent(&rx);
+
+        // Simulate swap_in replacing the copy's manifest, then apply the
+        // same publication cleanup and rebuild the computer catalog.
+        let copy = cx.global_mut::<registry::PluginRegistry>().entries.last_mut().unwrap();
+        let manifest = copy.manifest.as_mut().unwrap();
+        manifest.id = new_id.into();
+        manifest.viewers.clear();
+        adopt_publications(Some(old_id), new_id, false, cx);
+        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
+        assert_eq!(serving(cx), registry::Origin::Builtin);
+        assert!(cx.global::<RemoteViews>().views.is_empty());
+        let messages = sent(&rx);
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0]["event"], "view_gone");
+        assert_eq!(messages[0]["view"], 1);
+        assert_eq!(messages[0]["not_offered"], true);
+        assert_eq!(
+            super::mount(4, 1, request(), cx),
+            Err(Refused::NotOffered("“x:new” isn't offered to other computers.".into()))
+        );
+
+        publish_launcher(old_id, show, true, cx);
+        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
+        super::mount(4, 1, request(), cx).unwrap();
+        assert!(cx.global::<RemoteViews>().views.contains_key(&(4, 1)));
     });
 }
 
@@ -1632,13 +1894,8 @@ fn a_phones_copy_for_a_view_it_unmounted_is_dropped() {
     assert!(sent(&rx).is_empty());
 }
 
-/// A paired computer's picker gets what plugins published, but no launcher
-/// that does something when drawn (a new terminal would be a shell here
-/// that computer can't type into): only launchers whose plugin declared
-/// `resolves_in_place`, and never `terminal:new`.
-#[test]
-fn a_computer_is_offered_no_launcher_that_acts_when_drawn() {
-    let entry = |reference: &str, resolves_in_place: bool| t::CatalogEntry {
+fn launcher_entry(reference: &str, resolves_in_place: bool) -> t::CatalogEntry {
+    t::CatalogEntry {
         reference: reference.into(),
         title: String::new(),
         icon: None,
@@ -1647,7 +1904,16 @@ fn a_computer_is_offered_no_launcher_that_acts_when_drawn() {
         status: None,
         keywords: Vec::new(),
         resolves_in_place,
-    };
+    }
+}
+
+/// A paired computer's picker gets what plugins published, but no launcher
+/// that does something when drawn (a new terminal would be a shell here
+/// that computer can't type into): only launchers whose plugin declared
+/// `resolves_in_place`, and never `terminal:new`.
+#[test]
+fn a_computer_is_offered_no_launcher_that_acts_when_drawn() {
+    let entry = launcher_entry;
     assert!(super::offered_entry(&entry("hal.changes.pane:new", true)));
     assert!(super::offered_entry(&entry("hal.git-history:new", true)));
     assert!(super::offered_entry(&entry("me.thing:new", true)), "third-party in-place launcher");

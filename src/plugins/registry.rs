@@ -785,11 +785,22 @@ impl PluginRegistry {
         }
         let builtin =
             self.entries.iter().find(|b| b.origin == Origin::Builtin && b.key == entry.key)?;
-        let copy = match (entry.id(), builtin.id()) {
+        Self::matches_builtin_id(entry, builtin.id()).then_some(builtin)
+    }
+
+    fn matches_builtin_id(user: &PluginEntry, builtin_id: Option<&str>) -> bool {
+        match (user.id(), builtin_id) {
             (Some(ours), Some(theirs)) => ours == theirs,
-            _ => super::upstream::base_dir(&entry.key).exists(),
-        };
-        copy.then_some(builtin)
+            _ => super::upstream::base_dir(&user.key).exists(),
+        }
+    }
+
+    fn copy_for(&self, key: &str, builtin_id: Option<&str>) -> Option<&PluginEntry> {
+        self.entries.iter().find(|entry| {
+            entry.origin == Origin::User
+                && entry.key == key
+                && Self::matches_builtin_id(entry, builtin_id)
+        })
     }
 
     /// The user's copy of the built-in `builtin` (see [`Self::builtin_of`]).
@@ -797,10 +808,15 @@ impl PluginRegistry {
         if builtin.origin != Origin::Builtin {
             return None;
         }
-        self.entries
-            .iter()
-            .filter(|e| e.origin == Origin::User && e.key == builtin.key)
-            .find(|e| self.builtin_of(e).is_some())
+        self.copy_for(&builtin.key, builtin.id())
+    }
+
+    /// The copy that will hide a built-in after it installs its incoming manifest.
+    pub(super) fn incoming_copy_loaded(&self, key: &str, origin: Origin, id: &str) -> Option<bool> {
+        if origin != Origin::Builtin {
+            return None;
+        }
+        self.copy_for(key, Some(id)).map(|copy| copy.instance.is_some())
     }
 
     /// For the built-in crate `key` (`origin` is `Builtin`) that the user has

@@ -973,12 +973,15 @@ fn swap_in(
     build: LoadedBuild,
     cx: &mut App,
 ) {
-    let old = cx
-        .global::<PluginRegistry>()
-        .entries
-        .iter()
-        .find(|e| e.key == key && e.origin == origin)
-        .and_then(|e| e.instance.clone());
+    let (old, previous_serving_id) = {
+        let registry = cx.global::<PluginRegistry>();
+        let entry = registry.entries.iter().find(|e| e.key == key && e.origin == origin);
+        let previous_serving_id = entry
+            .and_then(PluginEntry::id)
+            .filter(|id| registry.installed(id).is_some_and(|e| e.key == key && e.origin == origin))
+            .map(str::to_owned);
+        (entry.and_then(|e| e.instance.clone()), previous_serving_id)
+    };
     // Ask the running build for its state (unless it crashed).
     let mut previous = old.as_ref().and_then(|old| {
         let mut old = old.try_borrow_mut().ok()?;
@@ -1036,7 +1039,7 @@ fn swap_in(
     // A built-in the user's copy of it hides (they share the id): `Some(true)`
     // once the copy has loaded, `Some(false)` while it hasn't (at launch it
     // loads after the built-in, and it may not load at all).
-    let copy_loaded = cx.global::<PluginRegistry>().copy_loaded(key, origin);
+    let copy_loaded = cx.global::<PluginRegistry>().incoming_copy_loaded(key, origin, &manifest.id);
     if old.is_none() {
         // First load after a restart in place: what the plugin saved before it.
         previous = HANDED_OVER_STATE.lock().unwrap_or_else(PoisonError::into_inner).take(
@@ -1112,18 +1115,12 @@ fn swap_in(
         }
     });
     plugin_log!(plugin_id, "[plugins] loaded {plugin_id} ({key})");
-    // What the previous build published goes, and only what this one
-    // publishes (in `init`, applied below) counts from now on; unless it's a
-    // built-in its loaded copy hides.
-    super::channels::adopt_serving(&plugin_id, cx);
-    // The new build sets its own (in `init`, applied below). A hidden
-    // built-in's would be its copy's.
-    if copy_loaded != Some(true) {
-        super::hint::forget(&plugin_id, cx);
-        super::notifications::forget(&plugin_id, cx);
-    }
+    adopt_publications(previous_serving_id.as_deref(), &plugin_id, copy_loaded == Some(true), cx);
     if !effects.is_empty() {
         registry::apply_effects(&plugin_id, effects, cx);
+    }
+    if let Some(id) = previous_serving_id.as_deref().filter(|id| *id != plugin_id) {
+        reload_resuming_builtin(id, cx);
     }
     if !cx.global::<config::UiConfig>().disabled.contains(&plugin_id)
         && cx.global::<PluginRegistry>().installed(&plugin_id).is_some_and(|e| !e.setup.ready())
@@ -1132,6 +1129,26 @@ fn swap_in(
     }
     if cx.global::<PluginRegistry>().ready {
         registry::plugins_changed(cx);
+    }
+}
+
+/// Clear the outgoing build's publications before applying the new build's
+/// init effects. A hidden built-in leaves its serving copy's publications.
+pub(crate) fn adopt_publications(previous: Option<&str>, id: &str, hidden: bool, cx: &mut App) {
+    let forget = |id, cx: &mut App| {
+        super::screen::forget_plugin(id, cx);
+        super::hint::forget(id, cx);
+        super::notifications::forget(id, cx);
+    };
+    // If the serving build changed ids, its old id may now belong to the
+    // built-in. That build must publish its own entries and values again.
+    if let Some(previous) = previous.filter(|previous| *previous != id) {
+        super::channels::adopt_serving(previous, cx);
+        forget(previous, cx);
+    }
+    super::channels::adopt_serving(id, cx);
+    if !hidden {
+        forget(id, cx);
     }
 }
 
@@ -1562,26 +1579,11 @@ fn untrusted_project_plugins(cx: &App) -> Vec<(String, Origin)> {
 /// it was a customized copy, the built-in it shadowed runs again, as after
 /// [`reset`].
 fn remove(key: &str, origin: Origin, cx: &mut App) {
-    let (plugin_id, shared) = cx.update_global::<PluginRegistry, _>(|r, _| {
-        let plugin_id = r
-            .entries
-            .iter()
-            .find(|e| e.key == key && e.origin == origin)
-            .and_then(|e| e.id().map(str::to_owned));
-        r.entries.retain(|e| !(e.key == key && e.origin == origin));
-        if origin == Origin::User {
-            r.updates.remove(key);
-        }
-        // A customized copy's built-in goes on under the same id.
-        let shared =
-            plugin_id.as_deref().is_some_and(|id| r.entries.iter().any(|e| e.id() == Some(id)));
-        (plugin_id, shared)
-    });
+    let (plugin_id, shared, was_serving) = remove_entry(key, origin, cx);
     if let Some(id) = &plugin_id {
         // Its values go; a built-in going on under its id takes over.
         super::channels::adopt_serving(id, cx);
         if !shared {
-            super::screen::forget_plugin(id, cx);
             // Watches go by id: a built-in going on under it keeps them.
             super::fs::unwatch_plugin(id, cx);
             crate::textfiles::close_plugin(id);
@@ -1591,10 +1593,43 @@ fn remove(key: &str, origin: Origin, cx: &mut App) {
         crate::processes::kill_plugin(id);
         crate::http::close_plugin(id);
         super::session_store::clear(id);
+        if was_serving {
+            reload_resuming_builtin(id, cx);
+        }
     }
     registry::plugins_changed(cx);
     registry::bump_epoch(cx);
     plugin_log!(key, "[plugins] removed {key}: its files are gone");
+}
+
+/// Remove a registry entry and clear its catalog if it owned the id. A
+/// hidden built-in being removed must leave the serving copy's catalog alone.
+fn remove_entry(key: &str, origin: Origin, cx: &mut App) -> (Option<String>, bool, bool) {
+    let (plugin_id, shared, was_serving) = cx.update_global::<PluginRegistry, _>(|r, _| {
+        let plugin_id = r
+            .entries
+            .iter()
+            .find(|e| e.key == key && e.origin == origin)
+            .and_then(|e| e.id().map(str::to_owned));
+        let was_serving = plugin_id
+            .as_deref()
+            .and_then(|id| r.installed(id))
+            .is_some_and(|e| e.key == key && e.origin == origin);
+        r.entries.retain(|e| !(e.key == key && e.origin == origin));
+        if origin == Origin::User {
+            r.updates.remove(key);
+        }
+        // A customized copy's built-in goes on under the same id.
+        let shared =
+            plugin_id.as_deref().is_some_and(|id| r.entries.iter().any(|e| e.id() == Some(id)));
+        (plugin_id, shared, was_serving)
+    });
+    if let Some(id) = &plugin_id
+        && (!shared || was_serving)
+    {
+        super::screen::forget_plugin(id, cx);
+    }
+    (plugin_id, shared, was_serving)
 }
 
 // ---- Commands from the UI --------------------------------------------------------------
@@ -1632,6 +1667,19 @@ pub fn reload_by_id(id: &str, cx: &mut App) {
 /// Rebuild (if needed) and reload one registry entry.
 pub fn reload_entry(key: &str, origin: Origin, cx: &mut App) {
     reload(key.to_owned(), origin, cx);
+}
+
+/// Reload the built-in taking over a previously served id so its `init`
+/// publishes on its own behalf now that the copy no longer hides it.
+fn reload_resuming_builtin(id: &str, cx: &mut App) {
+    let key = cx
+        .global::<PluginRegistry>()
+        .installed(id)
+        .filter(|entry| entry.origin == Origin::Builtin)
+        .map(|entry| entry.key.clone());
+    if let Some(key) = key {
+        reload_entry(&key, Origin::Builtin, cx);
+    }
 }
 
 /// Publish one plugin for the user (Load changes, Reload): what goes wrong
@@ -2034,37 +2082,48 @@ pub fn reset(id: &str, cx: &mut App) -> Result<PathBuf, String> {
     let (key, ours, _) = customized(id, cx)?;
     let backup = upstream::retire(&key, &ours)
         .map_err(|e| format!("Couldn't move your copy aside: {e:#}"))?;
-    let plugin_ids: Vec<(String, bool)> = cx.update_global::<PluginRegistry, _>(|r, _| {
+    let plugin_ids: Vec<(String, bool, bool)> = cx.update_global::<PluginRegistry, _>(|r, _| {
         #[expect(
             clippy::needless_collect,
             reason = "the ids are taken before `retain` removes their entries"
         )]
-        let ids: Vec<String> = r
+        let ids: Vec<_> = r
             .entries
             .iter()
             .filter(|e| e.key == key && e.origin == Origin::User)
-            .filter_map(|e| e.id().map(str::to_owned))
+            .filter_map(|entry| {
+                let id = entry.id()?;
+                let was_serving =
+                    r.installed(id).is_some_and(|e| e.key == entry.key && e.origin == entry.origin);
+                Some((id.to_owned(), was_serving))
+            })
             .collect();
         r.entries.retain(|e| !(e.key == key && e.origin == Origin::User));
         r.updates.remove(&key);
         // Whether the built-in goes on under the same id.
         ids.into_iter()
-            .map(|id| {
+            .map(|(id, was_serving)| {
                 let shared = r.entries.iter().any(|e| e.id() == Some(id.as_str()));
-                (id, shared)
+                (id, shared, was_serving)
             })
             .collect()
     });
     // The copy's processes and session state go with it, and its file
     // watches unless the built-in has its id (watches go by id; the
     // built-in may have set the same ones).
-    for (plugin_id, shared) in plugin_ids {
+    for (plugin_id, shared, was_serving) in plugin_ids {
         super::channels::adopt_serving(&plugin_id, cx);
+        if was_serving {
+            super::screen::forget_plugin(&plugin_id, cx);
+        }
         crate::processes::kill_plugin(&plugin_id);
         crate::http::close_plugin(&plugin_id);
         super::session_store::clear(&plugin_id);
         if !shared {
             super::fs::unwatch_plugin(&plugin_id, cx);
+        }
+        if was_serving {
+            reload_resuming_builtin(&plugin_id, cx);
         }
     }
     registry::plugins_changed(cx);
@@ -2296,6 +2355,179 @@ pub fn plugin_thread_prompt(plugin_id: &str, dir: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn catalog_entry(reference: &str, resolves_in_place: bool) -> runtime::t::CatalogEntry {
+        runtime::t::CatalogEntry {
+            reference: reference.into(),
+            title: "New viewer".into(),
+            icon: None,
+            detail: None,
+            busy: false,
+            status: None,
+            keywords: Vec::new(),
+            resolves_in_place,
+        }
+    }
+
+    fn catalog_instance(cx: &mut App) -> Rc<RefCell<runtime::Instance>> {
+        let rt = runtime::runtime().unwrap();
+        let component = fixture_component(include_bytes!("fixtures/compat_probe.wasm"));
+        let (instance, _) = rt.instantiate(&component, Default::default(), cx).unwrap();
+        Rc::new(RefCell::new(instance))
+    }
+
+    fn fixture_component(wasm: &[u8]) -> wasmtime::component::Component {
+        wasmtime::component::Component::new(runtime::runtime().unwrap().engine(), wasm).unwrap()
+    }
+
+    fn fixture_build() -> LoadedBuild {
+        LoadedBuild { wasm_mtime: SystemTime::UNIX_EPOCH, fresh: false, from_cache: false }
+    }
+
+    #[test]
+    fn removing_a_customized_copy_clears_its_publications_for_the_shared_id() {
+        use crate::plugins::{registry::tests::entry, screen};
+
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(UiConfig::default());
+            let instance = catalog_instance(cx);
+            let key = "viewer";
+            let id = "test.viewer";
+            let loaded_entry = |origin| {
+                let mut entry = entry(key, origin, id);
+                entry.instance = Some(instance.clone());
+                entry
+            };
+            cx.set_global(registry::tests::registry(vec![
+                loaded_entry(Origin::Builtin),
+                loaded_entry(Origin::User),
+            ]));
+            screen::publish(id, vec![catalog_entry("x:new", true)], cx);
+            remove_entry(key, Origin::Builtin, cx);
+            assert_eq!(screen::published(cx)[0].1.reference, "x:new");
+            cx.global_mut::<PluginRegistry>().entries.push(loaded_entry(Origin::Builtin));
+            remove_entry(key, Origin::User, cx);
+            assert_eq!(
+                cx.global::<PluginRegistry>().installed(id).unwrap().origin,
+                Origin::Builtin
+            );
+            assert!(screen::published(cx).is_empty());
+        });
+    }
+
+    const COPY_ID: &str = "test.copy";
+    const CATALOG_PROBE_ID: &str = "test.catalog-probe";
+    const CATALOG_PROBE: &[u8] = include_bytes!("fixtures/catalog_probe.wasm");
+
+    fn catalog_after_builtin_rename(outgoing: &str, copy_id: &str) -> Vec<(String, bool)> {
+        use crate::plugins::{
+            registry::tests::{bare_app, entry},
+            screen,
+        };
+
+        let app = bare_app();
+        app.update(|cx| {
+            let instance = catalog_instance(cx);
+            let key = "viewer";
+            let mut builtin = entry(key, Origin::Builtin, outgoing);
+            builtin.instance = Some(instance.clone());
+            let mut copy = entry(key, Origin::User, copy_id);
+            copy.instance = Some(instance);
+            cx.set_global(registry::tests::registry(vec![builtin, copy]));
+            screen::publish(copy_id, vec![catalog_entry("x:new", false)], cx);
+            let component = fixture_component(CATALOG_PROBE);
+            swap_in(key, Origin::Builtin, &component, fixture_build(), cx);
+            assert_eq!(cx.global::<PluginRegistry>().entries[0].id(), Some(CATALOG_PROBE_ID));
+            let mut published: Vec<_> = screen::published(cx)
+                .into_iter()
+                .map(|(id, entry)| (id, entry.resolves_in_place))
+                .collect();
+            published.sort();
+            published
+        })
+    }
+
+    #[test]
+    fn a_builtin_renamed_to_its_copys_id_preserves_the_copys_publications() {
+        assert_eq!(
+            catalog_after_builtin_rename("test.previous", CATALOG_PROBE_ID),
+            [(CATALOG_PROBE_ID.into(), false)]
+        );
+    }
+
+    #[test]
+    fn a_builtin_renamed_away_from_its_copys_id_applies_its_init_publications() {
+        assert_eq!(
+            catalog_after_builtin_rename(COPY_ID, COPY_ID),
+            [(CATALOG_PROBE_ID.into(), true), (COPY_ID.into(), false)]
+        );
+    }
+
+    fn assert_resuming_builtin_republishes(change: impl FnOnce(&str, &mut App)) {
+        use crate::plugins::{
+            registry::tests::{bare_app, entry},
+            screen,
+        };
+
+        let app = bare_app();
+        let key = format!("catalog-{}", uuid::Uuid::new_v4());
+        let dir = crate::store::data_dir().join(&key);
+        let builtin_dir = dir.join("builtin");
+        let user_dir = dir.join("copy");
+        std::fs::create_dir_all(&builtin_dir).unwrap();
+        std::fs::create_dir_all(&user_dir).unwrap();
+        let wasm = dir.join("catalog-probe.wasm");
+        std::fs::write(&wasm, CATALOG_PROBE).unwrap();
+
+        app.update(|cx| {
+            let mut builtin = entry(&key, Origin::Builtin, CATALOG_PROBE_ID);
+            builtin.source_dir = Some(builtin_dir);
+            builtin.wasm_path = wasm;
+            let mut copy = entry(&key, Origin::User, CATALOG_PROBE_ID);
+            copy.source_dir = Some(user_dir);
+            copy.instance = Some(catalog_instance(cx));
+            cx.set_global(registry::tests::registry(vec![builtin, copy]));
+            swap_in(&key, Origin::Builtin, &fixture_component(CATALOG_PROBE), fixture_build(), cx);
+            assert!(screen::published(cx).is_empty(), "the hidden init was suppressed");
+            screen::publish(CATALOG_PROBE_ID, vec![catalog_entry("x:new", false)], cx);
+            assert_eq!(screen::published(cx)[0].1.title, "New viewer");
+            change(&key, cx);
+            assert!(screen::published(cx).is_empty(), "the copy's offer is already gone");
+        });
+        app.run_until_parked();
+        let published = app.update(|cx| {
+            screen::published(cx)
+                .into_iter()
+                .map(|(id, entry)| (id, entry.title, entry.resolves_in_place))
+                .collect::<Vec<_>>()
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(published, [(CATALOG_PROBE_ID.into(), "Built-in launcher".into(), true)]);
+    }
+
+    #[test]
+    fn resetting_a_copy_reloads_the_builtin_to_republish_its_catalog() {
+        let mut backup = None;
+        assert_resuming_builtin_republishes(|_, cx| {
+            backup = Some(reset(CATALOG_PROBE_ID, cx).unwrap());
+        });
+        std::fs::remove_dir_all(backup.unwrap().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn removing_a_copy_reloads_the_builtin_to_republish_its_catalog() {
+        assert_resuming_builtin_republishes(|key, cx| remove(key, Origin::User, cx));
+    }
+
+    #[test]
+    fn renaming_a_copy_reloads_the_builtin_to_republish_its_catalog() {
+        assert_resuming_builtin_republishes(|key, cx| {
+            let component = fixture_component(include_bytes!("fixtures/compat_probe.wasm"));
+            swap_in(key, Origin::User, &component, fixture_build(), cx);
+            assert_eq!(cx.global::<PluginRegistry>().entries[1].id(), Some("test.compat-probe"));
+        });
+    }
 
     #[test]
     fn a_new_plugin_is_named_for_its_folder() {

@@ -68,9 +68,9 @@ pub(crate) const PART_NAMES: [&str; 5] =
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Source {
     /// `new`: the launcher, which opens the cross-thread overview once drawn.
-    #[default]
     Launcher,
-    /// `overview`: cross-thread cost, tokens and charts across all threads.
+    /// `overview` or an empty id: cross-thread cost, tokens and charts across all threads.
+    #[default]
     Overview,
     /// `allowance`: provider rate-limit windows and reset credits.
     Allowance,
@@ -83,8 +83,8 @@ pub enum Source {
 impl Source {
     pub fn parse(id: &str) -> Source {
         match id {
-            "" | LAUNCHER => Source::Launcher,
-            OVERVIEW => Source::Overview,
+            LAUNCHER => Source::Launcher,
+            "" | OVERVIEW => Source::Overview,
             ALLOWANCE => Source::Allowance,
             FOLLOW => Source::Follow,
             thread => Source::Thread(thread.to_owned()),
@@ -1693,7 +1693,9 @@ mod tests {
         {
             assert_eq!(Source::parse(&source.id()), source);
         }
-        assert_eq!(Source::parse(""), Source::Launcher);
+        assert_eq!(Source::parse(""), Source::Overview);
+        assert_eq!(Source::parse("new"), Source::Launcher);
+        assert_eq!(Source::default(), Source::Overview);
     }
 
     #[test]

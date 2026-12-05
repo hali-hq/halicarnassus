@@ -41,9 +41,9 @@ const NARROW: f32 = 480.;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Source {
     /// `new`: the launcher, which becomes one of the others once drawn.
-    #[default]
     Launcher,
-    /// `follow`: what the workspace you're in is about, as it changes.
+    /// `follow` or an unrecognized id: what the workspace is about as it changes.
+    #[default]
     Follow,
     /// `thread:<id>`: the checkout the thread works in.
     Thread(String),
@@ -53,8 +53,8 @@ pub enum Source {
 
 impl Source {
     pub fn parse(id: &str) -> Source {
-        if id == FOLLOW {
-            return Source::Follow;
+        if id == LAUNCHER {
+            return Source::Launcher;
         }
         if let Some(thread) = id.strip_prefix(THREAD).filter(|t| !t.is_empty()) {
             return Source::Thread(thread.to_owned());
@@ -62,7 +62,7 @@ impl Source {
         if id.starts_with('/') {
             return Source::Folder(id.to_owned());
         }
-        Source::Launcher
+        Source::Follow
     }
 
     pub fn id(&self) -> String {
@@ -619,9 +619,10 @@ mod tests {
         ] {
             assert_eq!(Source::parse(&source.id()), source);
         }
-        // Anything else is the launcher, which shows what the workspace is about.
-        assert_eq!(Source::parse(""), Source::Launcher);
-        assert_eq!(Source::parse("thread:"), Source::Launcher);
-        assert_eq!(Source::parse("relative/path"), Source::Launcher);
+        assert_eq!(Source::parse("new"), Source::Launcher);
+        assert_eq!(Source::parse(""), Source::Follow);
+        assert_eq!(Source::parse("thread:"), Source::Follow);
+        assert_eq!(Source::parse("relative/path"), Source::Follow);
+        assert_eq!(Source::default(), Source::Follow);
     }
 }
