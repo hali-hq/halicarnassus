@@ -48,6 +48,7 @@ use hal_sdk::{
     },
     json::Value,
     process::{self, Lines, Spawn},
+    token_setting::{self, Handled, TokenSetting},
     *,
 };
 use rpc::{object, str_field, string};
@@ -364,6 +365,27 @@ fn times_out(token: &str, current: Option<&str>) -> bool {
     token.strip_prefix(RESET_TIMEOUT).is_some_and(|id| current == Some(id))
 }
 
+/// When Codex compacts a conversation on its own: the context size it works
+/// to (`model_auto_compact_token_limit`). Auto leaves it to Codex, which
+/// compacts near the model's window. The presets stay under the smallest
+/// window its models have (about 258k).
+const AUTO_COMPACT: token_setting::Spec = token_setting::Spec {
+    key: "auto-compact-window",
+    stops: &[None, Some(100_000), Some(150_000), Some(200_000), Some(250_000)],
+    default: None,
+    none_label: "Auto",
+    size_prefix: "",
+    min: 50_000,
+};
+
+/// The auto-compact window setting ([`AUTO_COMPACT`]).
+struct AutoCompact(TokenSetting);
+
+impl Default for AutoCompact {
+    fn default() -> Self {
+        Self(TokenSetting::new(AUTO_COMPACT))
+    }
+}
 #[derive(Default)]
 struct Codex {
     queries: Queries,
@@ -380,6 +402,8 @@ struct Codex {
     quota_error: Option<String>,
     /// The Settings view that last triggered an automatic usage check.
     settings_view: Option<u64>,
+    /// The auto-compact window, applied to sessions started after it changes.
+    compact: AutoCompact,
     /// When the read under way began.
     quota_started: u64,
     /// When the last full read began: its reset credits are that recent.
@@ -457,11 +481,15 @@ fn toml_table(map: &BTreeMap<String, String>) -> String {
     format!("{{{}}}", pairs.join(","))
 }
 
-/// `codex app-server`, with the thread's environment and the `hal` tool.
-fn command(config: &StartRequest) -> Vec<String> {
+/// `codex app-server`, with the thread's environment, the `hal` tool and the
+/// auto-compact window (`None`: Codex's own).
+fn command(config: &StartRequest, compact_window: Option<u64>) -> Vec<String> {
     let mut cmd = vec!["/usr/bin/env".to_owned()];
     cmd.extend(config.env.iter().map(|(k, v)| format!("{k}={v}")));
     cmd.extend(["codex".to_owned(), "app-server".to_owned()]);
+    if let Some(window) = compact_window {
+        cmd.extend(["-c".to_owned(), format!("model_auto_compact_token_limit={window}")]);
+    }
     let mcp = &config.hal.mcp;
     let key = format!("mcp_servers.{}", mcp.name);
     let args: Vec<Value> = mcp.args.iter().map(|a| string(a)).collect();
@@ -515,7 +543,7 @@ impl Codex {
     }
 
     fn start(&mut self, id: &str, config: &StartRequest) -> Result<(), String> {
-        Spawn::new(command(config)).cwd(&config.cwd).start(id)?;
+        Spawn::new(command(config, self.compact.0.value())).cwd(&config.cwd).start(id)?;
         self.lines.remove(id);
         self.sessions.insert(
             id.to_owned(),
@@ -1749,6 +1777,11 @@ impl Plugin for Codex {
                 "codex openai quota limit allowance remaining weekly 5-hour refill reset",
             )
             .setting("models", "Models in the picker", "codex gpt hide show model list picker")
+            .setting(
+                "auto-compact",
+                "Auto-compact",
+                "codex auto compact autocompact context window size limit tokens summarize",
+            )
             .command(TOGGLE, "Codex: Turn on or off", None)
             .build()
     }
@@ -1763,6 +1796,8 @@ impl Plugin for Codex {
             interests::Interest::all(interests::Topic::Plugins),
         ]);
         self.sessions = session::load(SESSIONS).unwrap_or_default();
+        host::sliders(&[self.compact.0.slider()]);
+        self.compact.0.load();
         Queries::recover_imports();
         host::extend(&[settings_subsection(
             SETTINGS_PROVIDERS,
@@ -1844,6 +1879,7 @@ impl Plugin for Codex {
         match view.surface.as_str() {
             "thread-cost" => self.drawer.render(view, self.enabled),
             SETTINGS => {
+                self.compact.0.seen(view.id);
                 if self.settings_view != Some(view.id) {
                     self.settings_view = Some(view.id);
                     if self.enabled
@@ -1866,6 +1902,9 @@ impl Plugin for Codex {
     fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         if let Some((record, begun)) = self.allowance.saved(&event) {
             return self.send_reset(record, begun);
+        }
+        if self.compact.0.handle(&event) != Handled::No {
+            return;
         }
         match event {
             UiEvent::Timer(id) if id == QUOTA_CHECK => {
@@ -2117,6 +2156,15 @@ impl Codex {
                 let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
                 d.child(div().h(6.)).child(mount(panel, "models", props).h_auto().flex_none())
             })
+            .child(div().h(6.))
+            .child(settings_heading("Auto-compact", hl == Some("auto-compact")))
+            .child(note(
+                "Codex summarizes a conversation on its own once its context nears this size, \
+                 so long threads don't keep paying for everything said so far. Auto leaves it \
+                 to Codex, which compacts near the model's window. Applies to sessions started \
+                 after the change.",
+            ))
+            .child(self.compact.0.row())
     }
 
     /// What the probe found, with a button to look again.

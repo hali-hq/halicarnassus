@@ -142,6 +142,7 @@ mod sender;
 pub mod session;
 pub mod setup;
 pub mod subagent;
+pub mod token_setting;
 pub mod ui;
 pub mod usage;
 pub mod util;

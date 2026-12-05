@@ -1,6 +1,9 @@
 //! Settings contributed by the Claude Code provider.
 
-use hal_sdk::*;
+use hal_sdk::{
+    token_setting::{self, Handled, TokenSetting},
+    *,
+};
 
 const CLAUDE_DIR_INPUT: &str = "claude-config-dir";
 /// Compacting idle threads before Claude's cache expires: its own plugin,
@@ -11,9 +14,22 @@ const IDLE_COMPACT: &str = "hal.idle-compact";
 const COMPOSER: &str = "hal.composer";
 /// The Usage plugin: its `card` panel renders this provider's allowance.
 const USAGE: &str = "hal.usage";
+/// When Claude Code compacts a conversation on its own: the context size it
+/// works to (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`). Auto leaves it to the CLI,
+/// which uses the model's whole window when it has no tuned size for it.
+pub(super) const AUTO_COMPACT: token_setting::Spec = token_setting::Spec {
+    key: "auto-compact-window",
+    stops: &[None, Some(200_000), Some(300_000), Some(400_000), Some(500_000), Some(750_000)],
+    default: Some(400_000),
+    none_label: "Auto",
+    size_prefix: "",
+    // The CLI refuses anything smaller.
+    min: 100_000,
+};
 
-#[derive(Default)]
 pub(super) struct Settings {
+    /// The auto-compact window, applied to sessions started after it changes.
+    pub(super) compact: TokenSetting,
     /// What's typed in the Claude folder field.
     claude_dir: String,
     /// Why the last folder change was refused.
@@ -22,6 +38,18 @@ pub(super) struct Settings {
     cache_error: Option<String>,
     /// Why turning Claude Code off was refused (the last provider on).
     pub(super) claude_off_error: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            compact: TokenSetting::new(AUTO_COMPACT),
+            claude_dir: String::new(),
+            claude_dir_error: None,
+            cache_error: None,
+            claude_off_error: None,
+        }
+    }
 }
 
 pub(super) fn manifest(builder: ManifestBuilder) -> ManifestBuilder {
@@ -34,6 +62,11 @@ pub(super) fn manifest(builder: ManifestBuilder) -> ManifestBuilder {
             "claude quota limit allowance remaining session week reset",
         )
         .setting("config-dir", "Claude config folder", "account login profile CLAUDE_CONFIG_DIR")
+        .setting(
+            "auto-compact",
+            "Auto-compact",
+            "auto compact autocompact context window size limit tokens summarize",
+        )
         .setting("prompt-cache", "Prompt cache", "cost cache lifetime 1 hour 5 minutes ttl")
         .setting(
             "models",
@@ -50,6 +83,9 @@ pub(super) fn manifest(builder: ManifestBuilder) -> ManifestBuilder {
 
 impl Settings {
     pub(super) fn handle(&mut self, event: &UiEvent) -> bool {
+        if self.compact.handle(event) != Handled::No {
+            return true;
+        }
         let a = match event {
             UiEvent::InputChanged(state) if state.id == CLAUDE_DIR_INPUT => {
                 self.claude_dir.clone_from(&state.text);
@@ -164,6 +200,16 @@ impl Settings {
             .when_some(self.claude_dir_error.clone(), |d, err| {
                 d.child(text(err).text_xs().text_color("danger"))
             })
+            .child(div().h(6.))
+            .child(settings_heading("Auto-compact", hl == Some("auto-compact")))
+            .child(note(
+                "Claude Code summarizes a conversation on its own once its context nears this \
+                 size, so long threads don't keep paying for (and slowing down on) everything \
+                 said so far. Auto leaves it to Claude Code, which goes up to the model's whole \
+                 window (1M on most models) unless it has a smaller size tuned for it. Applies \
+                 to sessions started after the change.",
+            ))
+            .child(self.compact.row())
             .child(div().h(6.))
             .child(settings_heading("Prompt cache", hl == Some("prompt-cache")))
             .child(note(

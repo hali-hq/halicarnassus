@@ -25,37 +25,36 @@
 //! As a built-in, its lone `/compact` goes to the CLI without the sender
 //! line, which would stop it running.
 
-use hal_sdk::*;
+use hal_sdk::{
+    token_setting::{self, TokenSetting},
+    *,
+};
 
 const ID: &str = "hal.idle-compact";
 /// The provider whose threads are compacted (`host::thread-provider`).
 const CLAUDE: &str = "hal.claude";
 const SETTINGS: &str = "settings";
-/// `host::kv_*`: the smallest context (in tokens) worth compacting. Unset: off.
-const MIN_TOKENS_KEY: &str = "min-tokens";
-/// The slider's preset stops: off, then the smallest context compacted, in
-/// tokens. A "custom" stop comes after them ([`CUSTOM`]).
-const STOPS: &[Option<u64>] = &[
-    None,
-    Some(25_000),
-    Some(50_000),
-    Some(75_000),
-    Some(100_000),
-    Some(150_000),
-    Some(200_000),
-    Some(300_000),
-    Some(400_000),
-    Some(500_000),
-];
-/// The slider's action prefix (`host::sliders`).
-const SLIDER: &str = "min-tokens";
-/// The slider's last stop, after the presets: whatever's typed in [`INPUT`].
-#[allow(clippy::cast_possible_truncation, reason = "ten stops; `try_from` isn't const")]
-const CUSTOM: u32 = STOPS.len() as u32;
-/// The field for the smallest context compacted, in tokens (empty: off).
-const INPUT: &str = "min-tokens-field";
-/// `set-timer` token: put the size in [`INPUT`] once it's drawn.
-const SYNC_INPUT: &str = "sync-input";
+/// The smallest context compacted, in tokens: a slider of presets and a
+/// field for any other size. Kept in `kv` under its key (none: off).
+const MIN_TOKENS: token_setting::Spec = token_setting::Spec {
+    key: "min-tokens",
+    stops: &[
+        None,
+        Some(25_000),
+        Some(50_000),
+        Some(75_000),
+        Some(100_000),
+        Some(150_000),
+        Some(200_000),
+        Some(300_000),
+        Some(400_000),
+        Some(500_000),
+    ],
+    default: None,
+    none_label: "Off",
+    size_prefix: "Over ",
+    min: 0,
+};
 /// The command sent.
 const COMPACT: &str = "/compact";
 /// `send-options.meta`: why the message was sent (the conversation plugin
@@ -69,23 +68,18 @@ const MARGIN_SECS: u64 = 20;
 /// thread was just compacted.
 const LOOKBACK_ITEMS: usize = 500;
 
-#[derive(Default)]
 struct IdleCompact {
-    /// Compact threads with at least this many tokens of context. `None`: off.
-    min_tokens: Option<u64>,
+    /// Compact threads with at least this many tokens of context. None: off.
+    min_tokens: TokenSetting,
     /// Tags this instance's timers, so a chain left by an earlier build (timers
     /// outlive hot reloads) or by turning the setting off and on again dies out.
     generation: u64,
-    /// The slider is at "custom" though the size is a preset: picked, and
-    /// waiting for a number to be typed.
-    custom: bool,
-    /// What's typed in [`INPUT`] since it was last filled in, if anything:
-    /// applied on Enter or when it loses the keyboard.
-    typed: Option<String>,
-    /// Why the typed size wasn't taken.
-    error: Option<String>,
-    /// The settings view, to fill its field in when it's new.
-    view: Option<u64>,
+}
+
+impl Default for IdleCompact {
+    fn default() -> Self {
+        Self { min_tokens: TokenSetting::new(MIN_TOKENS), generation: 0 }
+    }
 }
 
 /// What a thread looks like from here (from `thread-info`).
@@ -136,37 +130,6 @@ fn due(thread: Watched, now: u64, min_tokens: u64) -> Due {
     }
 }
 
-/// The slider's stop for `min_tokens`: a preset's (off is the first); the
-/// custom stop for any other size, or when `custom` was picked.
-fn stop_of(min_tokens: Option<u64>, custom: bool) -> u32 {
-    match STOPS.iter().position(|stop| *stop == min_tokens) {
-        Some(ix) if !custom => u32::try_from(ix).unwrap_or(CUSTOM),
-        _ => CUSTOM,
-    }
-}
-
-/// A typed number of tokens: empty (or 0) is off. Spaces, commas and
-/// underscores between digits are ignored.
-fn parse_tokens(typed: &str) -> Result<Option<u64>, std::num::ParseIntError> {
-    let digits: String = typed.chars().filter(|c| !matches!(c, ' ' | ',' | '_')).collect();
-    if digits.is_empty() {
-        return Ok(None);
-    }
-    digits.parse::<u64>().map(|n| (n > 0).then_some(n))
-}
-
-/// The slider faded while it's on "custom": the field sets the size, and the
-/// slider (parked at its end) says nothing about it. Hovering brings it
-/// partway back, as it still takes a press or a drag.
-fn dimmed_when(slider: El, custom: bool) -> El {
-    slider.when(custom, |d| d.opacity(0.35).hover(|s| s.opacity(0.7)))
-}
-
-/// Put the size in the field (empty: off).
-fn fill_input(min_tokens: Option<u64>) {
-    host::set_input_text(INPUT, &min_tokens.map(|n| n.to_string()).unwrap_or_default());
-}
-
 /// The message is a `/compact` (with or without instructions).
 fn is_compact(text: &str) -> bool {
     let text = text.trim();
@@ -188,51 +151,10 @@ fn just_compacted(thread: &str) -> bool {
 }
 
 impl IdleCompact {
-    fn set_min_tokens(&mut self, min_tokens: Option<u64>) {
-        if min_tokens != self.min_tokens {
-            self.min_tokens = min_tokens;
-            host::kv_set(MIN_TOKENS_KEY, min_tokens.map(|n| n.to_string()).as_deref());
-            self.restart();
-        }
-        fill_input(self.min_tokens);
-        self.typed = None;
-    }
-
-    /// The slider moved to `stop`.
-    fn slid(&mut self, stop: u32) {
-        if stop == CUSTOM {
-            // Keep the size until a number is typed.
-            self.custom = true;
-            host::focus_input(INPUT);
-        } else if let Some(&min_tokens) =
-            usize::try_from(stop).ok().and_then(|stop| STOPS.get(stop))
-        {
-            self.custom = false;
-            self.error = None;
-            self.set_min_tokens(min_tokens);
-        }
-    }
-
-    /// Apply what's typed in the field, if anything was.
-    fn apply_typed(&mut self) {
-        let Some(typed) = self.typed.take() else { return };
-        match parse_tokens(&typed) {
-            Ok(min_tokens) => {
-                self.custom = false;
-                self.set_min_tokens(min_tokens);
-            }
-            Err(_) => {
-                self.error = Some("Type a number of tokens, or leave it empty for off.".into());
-                // Still unapplied: try again on Enter.
-                self.typed = Some(typed);
-            }
-        }
-    }
-
     /// Drop any pending timer and look now (if on).
     fn restart(&mut self) {
         self.generation += 1;
-        if self.min_tokens.is_some() {
+        if self.min_tokens.value().is_some() {
             self.check();
         }
     }
@@ -241,7 +163,7 @@ impl IdleCompact {
     /// will be. Threads that change meanwhile bring a look of their own
     /// (`on_host_event`).
     fn check(&mut self) {
-        let Some(min_tokens) = self.min_tokens else {
+        let Some(min_tokens) = self.min_tokens.value() else {
             return;
         };
         let now = host::now();
@@ -295,13 +217,6 @@ impl IdleCompact {
     /// Settings › Providers › Claude, under Prompt cache (mounted there, so it sizes to
     /// its content).
     fn settings(&self, hl: Option<&str>) -> El {
-        let stop = stop_of(self.min_tokens, self.custom);
-        // "Custom" while it's picked and the size is still a preset.
-        let label = match self.min_tokens {
-            n if self.custom && STOPS.contains(&n) => "Custom".to_owned(),
-            Some(n) => format!("Over {}", util::format_tokens(n)),
-            None => "Off".to_owned(),
-        };
         div()
             .flex_col()
             .gap(10.)
@@ -325,36 +240,7 @@ impl IdleCompact {
                 .text_xs()
                 .text_color("text-muted"),
             )
-            .child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(12.)
-                    .child(div().flex_1().child(dimmed_when(slider(SLIDER, stop), stop == CUSTOM)))
-                    .child(text(label).w(90.).flex_none().text_sm().text_color("text"))
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex_row()
-                            .items_center()
-                            .gap(6.)
-                            .child(
-                                div()
-                                    .w(90.)
-                                    .px(10.)
-                                    .py(8.)
-                                    .rounded(8.)
-                                    .bg("surface")
-                                    .border_1()
-                                    .border_color("border-strong")
-                                    .text_sm()
-                                    .child(text_input(INPUT, "off").max_lines(1)),
-                            )
-                            // As wide as Settings' units, so the fields line up.
-                            .child(text("tokens").w(48.).text_xs().text_color("text-muted")),
-                    ),
-            )
-            .when_some(self.error.clone(), |d, err| d.child(text(err).text_xs().text_color("danger")))
+            .child(self.min_tokens.row())
     }
 }
 
@@ -376,8 +262,8 @@ impl Plugin for IdleCompact {
         // due may have too. Its panel draws only its own setting.
         interests::subscribe(&[interests::Interest::all(interests::Topic::Threads)]);
         // The presets, and the custom stop after them.
-        host::sliders(&[(SLIDER.to_owned(), CUSTOM + 1)]);
-        self.min_tokens = host::kv_get(MIN_TOKENS_KEY).and_then(|v| v.parse().ok());
+        host::sliders(&[self.min_tokens.slider()]);
+        self.min_tokens.load();
         // A fresh tag per load: an earlier build's timer chain still fires
         // into this one, and must not double up with ours. Random, not the
         // time: two loads within a second would share it.
@@ -391,11 +277,7 @@ impl Plugin for IdleCompact {
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
             SETTINGS => {
-                if self.view != Some(view.id) {
-                    // A new view: its field exists once it's drawn.
-                    self.view = Some(view.id);
-                    host::set_timer(30, SYNC_INPUT);
-                }
+                self.min_tokens.seen(view.id);
                 self.settings(highlighted_setting(view).as_deref())
             }
             _ => div(),
@@ -403,25 +285,16 @@ impl Plugin for IdleCompact {
     }
 
     fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
-        match event {
-            UiEvent::Timer(token) if token == self.token() => self.check(),
-            UiEvent::Timer(token) if token == SYNC_INPUT => {
-                fill_input(self.min_tokens);
-                self.typed = None;
-            }
-            UiEvent::Action(a) => {
-                let stop = a.strip_prefix(SLIDER).and_then(|rest| rest.strip_prefix(':'));
-                if let Some(stop) = stop.and_then(|s| s.parse().ok()) {
-                    self.slid(stop);
+        match self.min_tokens.handle(&event) {
+            token_setting::Handled::Changed => self.restart(),
+            token_setting::Handled::Yes => {}
+            token_setting::Handled::No => {
+                if let UiEvent::Timer(token) = event
+                    && token == self.token()
+                {
+                    self.check();
                 }
             }
-            UiEvent::InputChanged(state) if state.id == INPUT => {
-                self.typed = Some(state.text);
-                self.error = None;
-            }
-            UiEvent::InputSubmit(state) if state.id == INPUT => self.apply_typed(),
-            UiEvent::InputFocus((id, false)) if id == INPUT => self.apply_typed(),
-            _ => {}
         }
     }
 
@@ -482,30 +355,6 @@ mod tests {
         // Small or not known yet: looked at again when it would be due.
         assert_eq!(due(HOUR, 6_400, 100_000), Due::At(9_880));
         assert_eq!(due(Watched { tokens: None, ..HOUR }, 6_400, 50_000), Due::At(9_880));
-    }
-
-    #[test]
-    fn sizes_map_to_slider_stops() {
-        for (ix, &size) in STOPS.iter().enumerate() {
-            assert_eq!(stop_of(size, false) as usize, ix);
-            // Custom picked: there, whatever the size.
-            assert_eq!(stop_of(size, true), CUSTOM);
-        }
-        assert_eq!(stop_of(None, false), 0);
-        // Any other size is a custom one.
-        assert_eq!(stop_of(Some(60_000), false), CUSTOM);
-        assert_eq!(stop_of(Some(10_000_000), false), CUSTOM);
-    }
-
-    #[test]
-    fn typed_sizes() {
-        assert_eq!(parse_tokens("120000"), Ok(Some(120_000)));
-        assert_eq!(parse_tokens(" 120,000 "), Ok(Some(120_000)));
-        assert_eq!(parse_tokens("1_000_000"), Ok(Some(1_000_000)));
-        assert_eq!(parse_tokens(""), Ok(None));
-        assert_eq!(parse_tokens("0"), Ok(None));
-        assert!(parse_tokens("120k").is_err());
-        assert!(parse_tokens("-1").is_err());
     }
 
     #[test]

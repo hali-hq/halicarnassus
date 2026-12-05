@@ -44,6 +44,8 @@ const USAGE_TIMEOUT_MS: u32 = 30_000;
 const GET_USAGE_REQUEST: &str = "get_usage_1";
 /// The allowance source this plugin publishes (`hal_sdk::allowance`).
 const SOURCE: &str = "claude";
+/// The CLI's auto-compact window, in tokens (`settings::AUTO_COMPACT`).
+const AUTO_COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 /// The terminal tab `/limit-reset` opens in (`hal.terminal` allows only it).
 const LIMIT_RESET_TITLE: &str = "Claude limit reset";
 
@@ -199,6 +201,12 @@ impl Claude {
         let mut spawn = Spawn::new(provider::claude_command(command(config))).cwd(&config.cwd);
         for (k, v) in &config.env {
             spawn = spawn.env(k, v);
+        }
+        // A size in the thread's own environment wins over the setting.
+        if let Some(window) = self.settings.compact.value()
+            && !config.env.iter().any(|(k, _)| k == AUTO_COMPACT_WINDOW_ENV)
+        {
+            spawn = spawn.env(AUTO_COMPACT_WINDOW_ENV, &window.to_string());
         }
         spawn.start(id)?;
         self.sessions.insert(id.to_owned(), Sess::default());
@@ -608,6 +616,8 @@ impl Plugin for Claude {
             models::provider_icon(ID),
             0,
         )]);
+        host::sliders(&[self.settings.compact.slider()]);
+        self.settings.compact.load();
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         self.allowance = Emitter::load();
         self.usage_dir = host::claude_config().current;
@@ -638,7 +648,10 @@ impl Plugin for Claude {
 
     fn render(&mut self, view: &ViewInfo) -> El {
         match view.surface.as_str() {
-            "settings" => self.settings.render(highlighted_setting(view).as_deref(), self.enabled),
+            "settings" => {
+                self.settings.compact.seen(view.id);
+                self.settings.render(highlighted_setting(view).as_deref(), self.enabled)
+            }
             _ => div(),
         }
     }
