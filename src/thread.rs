@@ -197,6 +197,47 @@ pub struct Outgoing {
     pub envelope: Envelope,
 }
 
+impl Outgoing {
+    /// Whether it can go out with other queued messages as one (see
+    /// `Thread::take_queued_batch`): sent by another thread, a plugin or a
+    /// session outside the app, and not a slash command the CLI would run
+    /// on its own.
+    fn batches(&self) -> bool {
+        self.envelope.sender.as_ref().is_some_and(|s| !s.is_user())
+            && !is_lone_command(&wire_text(&self.text, &self.envelope))
+    }
+}
+
+/// Where messages that can't go yet wait in the queue (see
+/// `Thread::not_yet`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// Behind what's queued: a new message.
+    Last,
+    /// In front, in order: messages just taken off the front of the queue,
+    /// which were next.
+    First,
+}
+
+/// A message on its way to the agent (see `Thread::dispatch_all`).
+struct Message {
+    text: String,
+    attachments: Vec<Attachment>,
+    envelope: Envelope,
+    submitted_at_ms: Option<u64>,
+}
+
+impl From<Outgoing> for Message {
+    fn from(o: Outgoing) -> Self {
+        Self {
+            text: o.text,
+            attachments: o.attachments,
+            envelope: o.envelope,
+            submitted_at_ms: o.submitted_at_ms,
+        }
+    }
+}
+
 /// Labels kept with a message in the app's own transcript, never sent to
 /// Claude: (key, value). Keys starting `hal.` are the app's own.
 pub type Meta = BTreeMap<String, String>;
@@ -589,6 +630,11 @@ pub struct Thread {
     /// (a task notification, a wakeup) or a tool's result. A turn that ends
     /// without was a slash command's (see [`take_command`]).
     turn_took_input: bool,
+    /// Messages sent as one (see `Thread::dispatch_all`): the first one's
+    /// item id, and the others'. The CLI makes one checkpoint for the
+    /// message, given to the first, and to them with it (see
+    /// [`Thread::name_message`]).
+    batch_tail: Option<(u64, Vec<u64>)>,
     /// Tests: act as a session that echoes would, without one.
     #[cfg(test)]
     test_echoes: bool,
@@ -868,6 +914,7 @@ impl Thread {
             unnamed_from: 0,
             took_in_message: false,
             turn_took_input: false,
+            batch_tail: None,
             #[cfg(test)]
             test_echoes: false,
             imported: None,
@@ -1804,8 +1851,19 @@ impl Thread {
             item.fork_from =
                 Some(ResumePoint::At { session: message.session.clone(), at: message.id.clone() });
         }
-        item.message = Some(message);
+        let head = item.id;
+        item.message = Some(message.clone());
         self.mark_dirty(ix);
+        // The rest of a batch went in the same message. So a fork from one
+        // of them starts before the whole batch.
+        if user && let Some((_, tail)) = self.batch_tail.take_if(|(first, _)| *first == head) {
+            for id in tail {
+                if let Some(ix) = self.item_index(id) {
+                    self.items[ix].message = Some(message.clone());
+                    self.mark_dirty(ix);
+                }
+            }
+        }
     }
 
     /// Note on the turn's end `item` the state of the checkout the session
@@ -1974,59 +2032,76 @@ impl Thread {
         foreground: Foreground,
         cx: &mut Context<Self>,
     ) {
-        let text = text.trim().to_owned();
-        if text.is_empty() && attachments.is_empty() {
+        let message = Message { text, attachments, envelope, submitted_at_ms };
+        self.dispatch_all(vec![message], Place::Last, foreground, cx);
+    }
+
+    /// Send messages as one: a single message to the agent, holding each
+    /// one's blocks in turn (each with its own sender's header), and an item
+    /// apiece in the transcript. Mid-turn they steer, one by one; waiting
+    /// for a worktree or a session's transcript, they're held, at `place`
+    /// in the queue (see [`Thread::not_yet`]).
+    fn dispatch_all(
+        &mut self,
+        messages: Vec<Message>,
+        place: Place,
+        foreground: Foreground,
+        cx: &mut Context<Self>,
+    ) {
+        let messages: Vec<Message> = messages
+            .into_iter()
+            .map(|m| Message { text: m.text.trim().to_owned(), ..m })
+            .filter(|m| !m.text.is_empty() || !m.attachments.is_empty())
+            .collect();
+        if messages.is_empty() {
             return;
         }
         if let Err(err) = self.prepare_history() {
             log!("[thread] {err}");
             return;
         }
-        if self.worktree_pending.is_some() || self.resume_pending.is_some() {
-            self.hold(text, attachments, envelope, submitted_at_ms, foreground, cx);
+        let Some(messages) = self.not_yet(messages, place, foreground, cx) else { return };
+        let alone = messages.len() == 1;
+        let Batch { content, sent, failed } = batch_content(messages);
+        for (m, err) in failed {
+            let err = match &m.envelope.sender {
+                _ if alone => err,
+                Some(sender) => format!("Couldn't send the message from {}: {err}", sender.name()),
+                None => format!("Couldn't send your message: {err}"),
+            };
+            self.notice(err, true);
+        }
+        let Some((first, _)) = sent.first() else {
+            cx.notify();
             return;
-        }
-        if self.is_running() {
-            self.steer(text, attachments, envelope, submitted_at_ms, foreground, cx);
-            return;
-        }
-        if self.session.is_none()
-            && let Some(session_id) = self.resume_to_prepare()
-        {
-            let id = self.hold(text, attachments, envelope, submitted_at_ms, foreground, cx);
-            return self.prepare_resume(session_id, id, cx);
-        }
+        };
         if self.title.is_none() {
-            let title = if text.is_empty() { "Image" } else { &text };
+            let title = if first.text.is_empty() { "Image" } else { &first.text };
             self.title = Some(make_title(title).into());
-            if !text.is_empty() {
-                self.suggest_title(text.clone(), cx);
+            if !first.text.is_empty() {
+                self.suggest_title(first.text.clone(), cx);
             }
         }
-        self.quiet_turn = envelope.quiet;
-        if !envelope.quiet {
+        self.quiet_turn = sent.iter().all(|(m, _)| m.envelope.quiet);
+        if !self.quiet_turn {
             self.updated_at = store::now_unix();
         }
-
-        let wire = wire_text(&text, &envelope);
-        let content = match message_content(&wire, &attachments) {
-            Ok(content) => content,
-            Err(err) => {
-                self.notice(err, true);
-                cx.notify();
-                return;
-            }
-        };
         if foreground == Foreground::Promote {
             self.set_background(false, cx);
         }
-        let user_ix = self.push(ItemKind::User {
-            text,
-            attachments,
-            sender: envelope.sender,
-            meta: envelope.meta,
-        });
-        let user_item_id = self.items[user_ix].id;
+        let submitted_at_ms = first.submitted_at_ms;
+        let mut wires = Vec::with_capacity(sent.len());
+        let mut user_ixs = Vec::with_capacity(sent.len());
+        for (m, wire) in sent {
+            wires.push(wire);
+            user_ixs.push(self.push(ItemKind::User {
+                text: m.text,
+                attachments: m.attachments,
+                sender: m.envelope.sender,
+                meta: m.envelope.meta,
+            }));
+        }
+        let user_item_id = self.items[user_ixs[0]].id;
 
         if self.session.is_none()
             && let Err(err) = self.start_session(cx)
@@ -2046,10 +2121,16 @@ impl Thread {
                     Some(store::now_unix_ms()),
                     Some(user_item_id),
                 );
-                self.items[user_ix].turn_id = Some(turn_id);
-                self.mark_dirty(user_ix);
+                for &ix in &user_ixs {
+                    self.items[ix].turn_id = Some(turn_id.clone());
+                    self.mark_dirty(ix);
+                }
+                let tail: Vec<u64> = user_ixs[1..].iter().map(|&ix| self.items[ix].id).collect();
+                self.batch_tail = (!tail.is_empty()).then_some((user_item_id, tail));
                 self.tokens_touched();
-                push_written(&mut self.written, None, Some(wire));
+                for wire in wires {
+                    push_written(&mut self.written, None, Some(wire));
+                }
                 self.set_running(true, cx);
             }
             Err(err) => {
@@ -2059,6 +2140,72 @@ impl Thread {
         }
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
+    }
+
+    /// [`Thread::dispatch_all`]'s messages, unless they can't start a turn
+    /// now: mid-turn they steer, one by one; waiting for a worktree or a
+    /// session's transcript, they're held at `place` (the first to go once
+    /// it's there).
+    fn not_yet(
+        &mut self,
+        messages: Vec<Message>,
+        place: Place,
+        foreground: Foreground,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<Message>> {
+        let resume = if self.worktree_pending.is_some() || self.resume_pending.is_some() {
+            None
+        } else if self.is_running() {
+            for m in messages {
+                self.steer(m.text, m.attachments, m.envelope, m.submitted_at_ms, foreground, cx);
+            }
+            return None;
+        } else if self.session.is_none()
+            && let Some(session_id) = self.resume_to_prepare()
+        {
+            Some(session_id)
+        } else {
+            return Some(messages);
+        };
+        let ids: Vec<u64> = messages
+            .into_iter()
+            .map(|m| {
+                self.hold(m.text, m.attachments, m.envelope, m.submitted_at_ms, foreground, cx)
+            })
+            .collect();
+        if place == Place::First {
+            let (held, rest): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut self.outbox).into_iter().partition(|o| ids.contains(&o.id));
+            self.outbox = held.into_iter().chain(rest).collect();
+        }
+        if let (Some(session_id), Some(&first)) = (resume, ids.first()) {
+            self.prepare_resume(session_id, first, cx);
+        }
+        None
+    }
+
+    /// Take the next messages to go from the queue: the oldest, and while
+    /// it and those queued right after it came from another thread, a
+    /// plugin or a session outside the app, those too, to go as one (see
+    /// [`Outgoing::batches`]). The user's own go one by one, as they may
+    /// mean "once that's done".
+    fn take_queued_batch(&mut self) -> Vec<Message> {
+        let mut batch = Vec::new();
+        while let Some(ix) = self.outbox.iter().position(|o| o.state == OutgoingState::Queued) {
+            if !batch.is_empty() && !self.outbox[ix].batches() {
+                break;
+            }
+            let next = self.outbox.remove(ix);
+            let batches = next.batches();
+            batch.push(Message::from(next));
+            if !batches {
+                break;
+            }
+        }
+        if !batch.is_empty() {
+            self.persist_dirty = true;
+        }
+        batch
     }
 
     /// Write a message to the CLI mid-turn. It waits in the outbox until the
@@ -2253,23 +2400,14 @@ impl Thread {
         self.resume_prepared = Some(target);
         // Taken back or sent again meanwhile (which queued it anew): the
         // next one waiting goes instead.
-        if let Some(ix) = self
-            .outbox
-            .iter()
-            .position(|o| o.id == id)
-            .or_else(|| self.outbox.iter().position(|o| o.state == OutgoingState::Queued))
-        {
+        // It goes first, with those that may go along (see
+        // `take_queued_batch`).
+        if let Some(ix) = self.outbox.iter().position(|o| o.id == id) {
             let next = self.outbox.remove(ix);
-            self.persist_dirty = true;
-            self.dispatch_with(
-                next.text,
-                next.attachments,
-                next.envelope,
-                next.submitted_at_ms,
-                Foreground::Keep,
-                cx,
-            );
+            self.outbox.insert(0, next);
         }
+        let batch = self.take_queued_batch();
+        self.dispatch_all(batch, Place::First, Foreground::Keep, cx);
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
     }
@@ -3545,21 +3683,9 @@ impl Thread {
                 // Next in the queue, unless the turn failed (or was stopped), or
                 // a steered message is about to start a turn of its own.
                 let steering = self.outbox.iter().any(|o| o.state == OutgoingState::Steering);
-                if succeeded
-                    && !steering
-                    && let Some(ix) =
-                        self.outbox.iter().position(|o| o.state == OutgoingState::Queued)
-                {
-                    let next = self.outbox.remove(ix);
-                    self.persist_dirty = true;
-                    self.dispatch_with(
-                        next.text,
-                        next.attachments,
-                        next.envelope,
-                        next.submitted_at_ms,
-                        Foreground::Keep,
-                        cx,
-                    );
+                if succeeded && !steering {
+                    let batch = self.take_queued_batch();
+                    self.dispatch_all(batch, Place::First, Foreground::Keep, cx);
                 }
             }
             AgentEvent::Task(event) => {
@@ -4229,6 +4355,35 @@ fn adopt_written(ids: Vec<Option<u64>>, texts: Vec<Option<String>>) -> VecDeque<
         push_written(&mut written, id, texts.next().flatten().filter(|_| known));
     }
     written
+}
+
+/// Messages sent as one (see [`batch_content`]).
+struct Batch {
+    /// The one message's content: each message's blocks in turn.
+    content: Vec<Value>,
+    /// The messages in it, each with its text as written, for matching the
+    /// echo.
+    sent: Vec<(Message, String)>,
+    /// Those that couldn't be (an attachment gone), and why.
+    failed: Vec<(Message, String)>,
+}
+
+/// One message's content for `messages` sent as one (see
+/// `Thread::dispatch_all`). One whose content can't be made is left out,
+/// not the rest with it.
+fn batch_content(messages: Vec<Message>) -> Batch {
+    let mut batch = Batch { content: Vec::new(), sent: Vec::new(), failed: Vec::new() };
+    for m in messages {
+        let wire = wire_text(&m.text, &m.envelope);
+        match message_content(&wire, &m.attachments) {
+            Ok(blocks) => {
+                batch.content.extend(blocks);
+                batch.sent.push((m, wire));
+            }
+            Err(err) => batch.failed.push((m, err)),
+        }
+    }
+    batch
 }
 
 /// A user message's content blocks: images first, then the text (the order
@@ -5376,6 +5531,173 @@ mod tests {
                 t.handle_event(0, result(), cx);
                 assert!(t.outbox.is_empty());
                 assert_eq!(users(t), ["ping", "/cost", "Report: done"]);
+            });
+        });
+    }
+
+    /// A batch goes as one message: its echo, the blocks joined, takes every
+    /// message in it. One whose attachment is gone is left out, the rest go.
+    #[test]
+    fn a_batch_is_one_message_and_one_echo() {
+        let report = |id: &str, text: &str, attachments: Vec<Attachment>| Message {
+            text: text.into(),
+            attachments,
+            envelope: Some(Sender::Thread { id: id.into(), title: None }).into(),
+            submitted_at_ms: None,
+        };
+        let gone = Attachment {
+            path: "/nonexistent/hal-test/shot.png".into(),
+            media_type: "image/png".into(),
+            name: "shot.png".into(),
+        };
+        let batch = batch_content(vec![
+            report("w1", "Report A", Vec::new()),
+            report("w2", "Report B", vec![gone]),
+            report("w3", "Report C", Vec::new()),
+        ]);
+        assert_eq!(batch.failed.len(), 1);
+        assert_eq!(batch.failed[0].0.text, "Report B");
+        assert!(batch.failed[0].1.contains("shot.png"));
+        assert_eq!(batch.content.len(), 2);
+        assert_eq!(batch.sent.len(), 2);
+
+        // Written as dispatch_all writes them, echoed as the CLI echoes a
+        // message of text blocks (`user_text` joins them with newlines).
+        let mut queue = VecDeque::new();
+        for (_, wire) in &batch.sent {
+            push_written(&mut queue, None, Some(wire.clone()));
+        }
+        let echo = batch
+            .content
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(echo.contains("Report A") && echo.contains("Report C"));
+        assert_eq!(take(&mut queue, &echo), [None, None]);
+        assert!(queue.is_empty());
+    }
+
+    /// The CLI makes one checkpoint for a batch: every message in it gets
+    /// it, and the next one names the message after the batch.
+    #[test]
+    fn a_batch_shares_its_checkpoint() {
+        let user = |text: &str| ItemKind::User {
+            text: text.into(),
+            attachments: Vec::new(),
+            sender: None,
+            meta: Meta::new(),
+        };
+        let mut t = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        let a = t.push(user("Report A"));
+        let b = t.push(user("Report B"));
+        t.batch_tail = Some((t.items[a].id, vec![t.items[b].id]));
+        let c = t.push(user("steered"));
+        t.name_message("s1", "u1", true);
+        t.name_message("s1", "u2", true);
+        let named = |ix: usize| t.items[ix].message.as_ref().map(|m| m.id.clone());
+        assert_eq!(named(a).as_deref(), Some("u1"));
+        assert_eq!(named(b).as_deref(), Some("u1"));
+        assert_eq!(named(c).as_deref(), Some("u2"));
+        assert!(t.batch_tail.is_none());
+    }
+
+    /// Messages that can't go yet wait in order: new ones behind what's
+    /// queued, a batch taken off the front back at the front.
+    #[test]
+    fn held_messages_keep_their_order() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some("org.test".into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                let queued =
+                    |t: &Thread| t.outbox.iter().map(|o| o.text.clone()).collect::<Vec<_>>();
+                // Sent while the worktree is being made: in the order sent.
+                t.worktree_pending = Some("/repo".into());
+                for text in ["first", "second", "third"] {
+                    t.send_from(text.into(), Vec::new(), None, cx);
+                }
+                assert_eq!(queued(t), ["first", "second", "third"]);
+
+                // A batch taken at a turn's end that has to wait goes back
+                // in front of what was queued behind it.
+                t.outbox.clear();
+                t.worktree_pending = None;
+                t.set_running(true, cx);
+                let worker = |id: &str| Some(Sender::Thread { id: id.into(), title: None });
+                t.queue_from("Report A".into(), Vec::new(), worker("w1"), cx);
+                t.queue_from("Report B".into(), Vec::new(), worker("w2"), cx);
+                t.queue_from("mine".into(), Vec::new(), None, cx);
+                t.worktree_pending = Some("/repo".into());
+                let done = TurnResult { subtype: "success".into(), ..Default::default() };
+                t.handle_event(0, AgentEvent::Result(done), cx);
+                assert_eq!(queued(t), ["Report A", "Report B", "mine"]);
+            });
+        });
+    }
+
+    /// Reports queued by other threads go out together, as one message with
+    /// an item apiece; the user's own queued messages go one by one, and a
+    /// slash command alone.
+    #[test]
+    fn queued_reports_go_out_together() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some("org.test".into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.set_running(true, cx);
+                let worker = |id: &str| Some(Sender::Thread { id: id.into(), title: None });
+                t.queue_from("Report A".into(), Vec::new(), worker("w1"), cx);
+                t.queue_from("Report B".into(), Vec::new(), worker("w2"), cx);
+                t.queue_from("then do this".into(), Vec::new(), None, cx);
+                t.queue_from("Report C".into(), Vec::new(), worker("w3"), cx);
+                let compact = Envelope {
+                    sender: Some(Sender::Plugin { id: "p".into(), name: "P".into() }),
+                    trusted: true,
+                    ..Envelope::default()
+                };
+                t.queue_with("/compact".into(), Vec::new(), compact, cx);
+                t.queue_from("Report D".into(), Vec::new(), worker("w4"), cx);
+                assert_eq!(t.outbox.len(), 6);
+                let result = || {
+                    AgentEvent::Result(TurnResult {
+                        subtype: "success".into(),
+                        ..Default::default()
+                    })
+                };
+                let queued =
+                    |t: &Thread| t.outbox.iter().map(|o| o.text.clone()).collect::<Vec<_>>();
+
+                t.handle_event(0, result(), cx);
+                assert_eq!(users(t), ["Report A", "Report B"]);
+                assert_eq!(queued(t), ["then do this", "Report C", "/compact", "Report D"]);
+
+                t.handle_event(0, result(), cx);
+                assert_eq!(users(t).last(), Some(&"then do this"));
+                t.handle_event(0, result(), cx);
+                assert_eq!(users(t).last(), Some(&"Report C"));
+                assert_eq!(queued(t), ["/compact", "Report D"]);
+                t.handle_event(0, result(), cx);
+                assert_eq!(users(t).last(), Some(&"/compact"));
+                t.handle_event(0, result(), cx);
+                assert_eq!(users(t).last(), Some(&"Report D"));
+                assert!(t.outbox.is_empty());
             });
         });
     }
