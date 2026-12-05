@@ -390,16 +390,22 @@ impl HalClient {
 
     /// Switch a thread to another model (a [`ModelInfo::value`] from
     /// [`HalClient::models`] for its folder), and to `effort` with it (one
-    /// of that model's levels; `None`: the Mac keeps or picks one). A
-    /// thread that has started is handed over to another provider only from
-    /// the computer, which asks first.
+    /// of that model's levels; `None`: the Mac keeps or picks one).
+    ///
+    /// Another provider's model for a thread that has started
+    /// ([`ThreadInfo::started`]) hands it over: its session ends and the new
+    /// provider gets a recap with the next message. Ask the user first, then
+    /// send `handover`; without it the Mac refuses such a switch, and it
+    /// refuses one while the thread is busy.
+    #[uniffi::method(default(effort = None, handover = false))]
     pub async fn set_model(
         &self,
         thread: String,
         model: String,
         effort: Option<String>,
+        handover: bool,
     ) -> Result<(), ClientError> {
-        self.done(Request::SetModel { thread, model, effort }).await
+        self.done(Request::SetModel { thread, model, effort, handover }).await
     }
 
     /// Change a thread's effort: one of [`ThreadInfo::effort_levels`].

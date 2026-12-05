@@ -88,6 +88,22 @@ fn remote_path() -> String {
 }
 
 #[test]
+fn a_started_remote_thread_says_it_has_a_session() {
+    // The composer asks before handing a thread with a session over to
+    // another provider; a remote one's session isn't named here.
+    let app = colliding_app();
+    app.update(|cx| {
+        let mut host = host(cx);
+        assert_eq!(host.thread(remote_id()).unwrap().session_id, None);
+        let mut started = summary(SHARED_ID, SHARED_PATH);
+        started.started = true;
+        let remotes = cx.global_mut::<Remotes>();
+        remotes.mirror.apply(A, Changes { threads: vec![started], ..Default::default() });
+        assert_eq!(host.thread(remote_id()).unwrap().session_id.as_deref(), Some(""));
+    });
+}
+
+#[test]
 fn reads_route_by_target_and_never_mix_up_colliding_ids() {
     let app = colliding_app();
     app.update(|cx| {

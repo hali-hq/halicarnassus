@@ -44,6 +44,8 @@ pub(crate) fn summary(id: &str, project: &str) -> proto::ThreadSummary {
         model_name: None,
         effort: None,
         effort_levels: Vec::new(),
+        provider: None,
+        started: false,
         mode: None,
         context: None,
         outbox: Vec::new(),

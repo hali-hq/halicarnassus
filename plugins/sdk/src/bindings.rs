@@ -12575,7 +12575,9 @@ pub mod hal {
                 /// rather than a tool permission approval.
                 pub pending_question: bool,
                 pub plugin_source: ::core::option::Option<_rt::String>,
-                /// The Claude Code session this thread resumes.
+                /// The agent session this thread resumes, once it has one. A paired
+                /// computer's thread that has one there says so with an empty id:
+                /// its id isn't known here.
                 pub session_id: ::core::option::Option<_rt::String>,
                 /// Messages steered or queued while a turn runs, oldest first.
                 pub outbox: _rt::Vec<Outgoing>,

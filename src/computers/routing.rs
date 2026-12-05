@@ -385,7 +385,10 @@ pub fn info(thread: Remote, cx: &App) -> Option<t::ThreadInfo> {
         needs_input: s.needs_input,
         pending_question: s.pending_question,
         plugin_source: None,
-        session_id: None,
+        // Its session lives on that computer, which doesn't name it. An
+        // empty one says it has one: the composer then asks before handing
+        // it over to another provider.
+        session_id: s.started.then(String::new),
         outbox: s
             .outbox
             .iter()

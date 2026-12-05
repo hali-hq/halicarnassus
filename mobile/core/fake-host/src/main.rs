@@ -506,7 +506,9 @@ impl World {
         for (id, total) in
             [("t-hal", 52_000), ("t-backoff", 144_000), ("t-site", 18_500), ("t-dark", 158_000)]
         {
-            self.thread_mut(id).context = Some(context(total));
+            let t = self.thread_mut(id);
+            t.context = Some(context(total));
+            t.started = true;
         }
         let site = self.thread_mut("t-site");
         set_model(site, &models()[1], None);
@@ -548,6 +550,8 @@ impl World {
                 model_name: None,
                 effort: None,
                 effort_levels: vec![],
+                provider: None,
+                started: false,
                 mode: Some(PermissionMode::Auto),
                 context: None,
                 outbox: Vec::new(),
@@ -730,7 +734,9 @@ impl World {
             thread,
             ItemKind::Assistant { text: streaming.into(), streaming: true, images: vec![] },
         );
-        self.thread_mut(thread).status = ThreadStatus::Running;
+        let t = self.thread_mut(thread);
+        t.status = ThreadStatus::Running;
+        t.started = true;
     }
 
     /// Calls of the Mac's own `hal` tool, which the app draws as what they
@@ -839,6 +845,7 @@ impl World {
         self.push(thread, ItemKind::Tool(bash));
         let t = self.thread_mut(thread);
         t.status = ThreadStatus::Running;
+        t.started = true;
         t.needs_input = true;
         t.pending_question = false;
     }
@@ -889,6 +896,7 @@ impl World {
         self.push(thread, ItemKind::Tool(ask));
         let t = self.thread_mut(thread);
         t.status = ThreadStatus::Running;
+        t.started = true;
         t.needs_input = true;
         t.pending_question = true;
     }
@@ -1634,7 +1642,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             w.uploads.insert(id.clone(), (media_type, bytes));
             ok(Response::Uploaded { upload: Upload(id) })
         }
-        Request::SetModel { thread, model, effort } => {
+        Request::SetModel { thread, model, effort, handover } => {
             let Some(m) = models().into_iter().find(|m| m.value == model) else {
                 return err("That model isn't on the Mac now");
             };
@@ -1644,24 +1652,40 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 return err(&format!("{} doesn't take {e} effort.", m.display_name));
             }
             let Some(t) = w.threads.get_mut(&thread) else { return err("No such thread") };
-            let provider = |v: &str| v.split_once(':').map(|(p, _)| p.to_owned());
-            let started = t.context.is_some() || t.status == ThreadStatus::Running;
-            if started && t.model.as_deref().and_then(provider) != provider(&m.value) {
+            // As the Mac does: a started thread goes to another provider
+            // only as a handover the user confirmed, and only while idle.
+            let from = t.provider.clone().unwrap_or_default();
+            let hands_over = t.started && from != m.provider;
+            if hands_over && !handover {
                 return err(&format!(
-                    "This thread runs on {}. Start a new thread to use {}.",
-                    if t.model.as_deref().is_some_and(|v| v.starts_with("codex:")) {
-                        "Codex"
-                    } else {
-                        "Claude Code"
-                    },
+                    "This thread runs on {from}. Hand it over to {} from the computer's model menu.",
                     m.provider,
                 ));
             }
-            eprintln!("set model {thread}: {model} effort={effort:?}");
+            if hands_over && (t.status == ThreadStatus::Running || !t.outbox.is_empty()) {
+                return err(&format!(
+                    "It's busy (a turn, a background task, a message on its way or a question \
+                     for you); hand it over to {} once that's done.",
+                    m.provider,
+                ));
+            }
+            eprintln!("set model {thread}: {model} effort={effort:?} handover={hands_over}");
             set_model(t, &m, effort.as_deref());
             // The window's size depends on the model.
             if let Some(c) = &t.context {
                 t.context = Some(context(c.total_tokens));
+            }
+            if hands_over {
+                // The session ends there; the next message starts one on the
+                // new provider.
+                t.started = false;
+                t.context = None;
+                let notice = format!(
+                    "Handed over from {from} to {to}. {to} gets a recap of this conversation \
+                     with your next message.",
+                    to = m.provider,
+                );
+                w.push_and_tell(&thread, ItemKind::Notice { text: notice, error: false });
             }
             w.tell_thread(&thread);
             ok(Response::Done)
@@ -1883,6 +1907,7 @@ fn set_model(thread: &mut ThreadSummary, m: &Model, effort: Option<&str>) {
         .map(str::to_owned);
     thread.model = Some(m.value.clone());
     thread.model_id = Some(m.value.clone());
+    thread.provider = Some(m.provider.clone());
     thread.model_name = Some(m.display_name.clone());
     thread.effort_levels = levels.clone();
     thread.effort = effort;
@@ -1947,6 +1972,7 @@ fn stream_reply(world: Shared, thread: String, prompt: String) {
         w.streams.insert(thread.clone(), control.clone());
         let t = w.thread_mut(&thread);
         t.status = ThreadStatus::Running;
+        t.started = true;
         w.tell_thread(&thread);
         control
     };
@@ -2078,6 +2104,46 @@ mod tests {
         assert_eq!(parse_release_path(b"POST /release HTTP/1.\r\n\r\n"), None);
         assert_eq!(parse_release_path(b"POST /release HTTP/1.2\r\n\r\n"), None);
         assert_eq!(parse_release_path(b"POST /release HTTP/1.1 extra\r\n\r\n"), None);
+    }
+
+    #[test]
+    fn started_threads_change_provider_only_as_a_confirmed_handover_while_idle() {
+        let world: Shared = Arc::new(Mutex::new(World::new("code".into())));
+        let set = |thread: &str, model: &str, handover: bool| {
+            let request = Request::SetModel {
+                thread: thread.into(),
+                model: model.into(),
+                effort: None,
+                handover,
+            };
+            match request_ready(&world, 1, request).0 {
+                ReplyResult::Ok(_) => Ok(()),
+                ReplyResult::Error(e) => Err(e),
+            }
+        };
+        {
+            let w = lock(&world);
+            let t = &w.threads["t-hal"];
+            assert!(t.started);
+            assert_eq!(t.provider.as_deref(), Some("Claude Code"));
+        }
+        // The same provider needs no handover.
+        assert_eq!(set("t-hal", "claude:sonnet", false), Ok(()));
+        // Another one: refused unconfirmed, and while it runs.
+        assert!(set("t-hal", "codex:gpt", false).unwrap_err().contains("Hand it over"));
+        lock(&world).thread_mut("t-hal").status = ThreadStatus::Running;
+        assert!(set("t-hal", "codex:gpt", true).unwrap_err().contains("busy"));
+        lock(&world).thread_mut("t-hal").status = ThreadStatus::Idle;
+        assert_eq!(set("t-hal", "codex:gpt", true), Ok(()));
+        let w = lock(&world);
+        let t = &w.threads["t-hal"];
+        assert_eq!(t.provider.as_deref(), Some("Codex"));
+        assert!(!t.started, "the next message starts a new session");
+        let notice = w.items["t-hal"].last().unwrap();
+        assert!(
+            matches!(&notice.kind, ItemKind::Notice { text, .. } if text.starts_with("Handed over")),
+            "{notice:?}"
+        );
     }
 
     #[test]

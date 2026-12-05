@@ -501,10 +501,23 @@ fn plain_summary() -> ThreadSummary {
         model_name: None,
         effort: None,
         effort_levels: vec![],
+        provider: None,
+        started: false,
         mode: None,
         context: None,
         outbox: vec![],
     }
+}
+
+#[test]
+fn summaries_carry_provider_and_started() {
+    let summary =
+        ThreadSummary { provider: Some("Claude Code".into()), started: true, ..plain_summary() };
+    let wire = round_trip(&summary);
+    assert_eq!(wire["provider"], "Claude Code");
+    assert_eq!(wire["started"], true);
+    let back: ThreadSummary = serde_json::from_value(wire).unwrap();
+    assert_eq!(back, summary);
 }
 
 #[test]
@@ -626,6 +639,7 @@ fn model_effort_and_mode_changes_are_requests() {
             thread: "t".into(),
             model: "hal.claude:claude-sonnet-5-5".into(),
             effort: Some("high".into()),
+            handover: false,
         },
     };
     assert_eq!(
@@ -635,11 +649,30 @@ fn model_effort_and_mode_changes_are_requests() {
     );
     let bare = ClientMessage {
         id: 2,
-        request: Request::SetModel { thread: "t".into(), model: "m".into(), effort: None },
+        request: Request::SetModel {
+            thread: "t".into(),
+            model: "m".into(),
+            effort: None,
+            handover: false,
+        },
     };
     assert_eq!(
         round_trip(&bare),
         json!({"id": 2, "request": "set_model", "thread": "t", "model": "m"})
+    );
+    let handover = ClientMessage {
+        id: 4,
+        request: Request::SetModel {
+            thread: "t".into(),
+            model: "hal.codex:gpt".into(),
+            effort: None,
+            handover: true,
+        },
+    };
+    assert_eq!(
+        round_trip(&handover),
+        json!({"id": 4, "request": "set_model", "thread": "t",
+               "model": "hal.codex:gpt", "handover": true})
     );
     let effort = ClientMessage {
         id: 3,

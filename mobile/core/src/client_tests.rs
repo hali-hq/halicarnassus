@@ -283,14 +283,38 @@ fn pairs_then_answers_requests() {
     futures_executor::block_on(send).unwrap();
 
     // Switching model, effort and mode are plain requests the Mac answers.
-    let set_model = start(client.set_model("t".into(), "m".into(), Some("low".into())));
+    let set_model = start(client.set_model("t".into(), "m".into(), Some("low".into()), false));
     let request = mac.last(&fake.take());
     assert_eq!(
         request.request,
-        Request::SetModel { thread: "t".into(), model: "m".into(), effort: Some("low".into()) }
+        Request::SetModel {
+            thread: "t".into(),
+            model: "m".into(),
+            effort: Some("low".into()),
+            handover: false,
+        }
     );
     mac.reply(&client, request.id, Response::Done);
     futures_executor::block_on(set_model).unwrap();
+    // A confirmed handover says so; the Mac's refusal comes back as an error.
+    let hand_over = start(client.set_model("t".into(), "codex:m".into(), None, true));
+    let request = mac.last(&fake.take());
+    assert_eq!(
+        request.request,
+        Request::SetModel {
+            thread: "t".into(),
+            model: "codex:m".into(),
+            effort: None,
+            handover: true
+        }
+    );
+    let busy =
+        ServerMessage::Reply { id: request.id, result: ReplyResult::Error("It's busy".into()) };
+    for frame in mac.1.seal_json(&busy).unwrap() {
+        client.on_data(1, mac.0.say(Message::binary(frame)));
+    }
+    let error = futures_executor::block_on(hand_over).unwrap_err();
+    assert_eq!(error.to_string(), "It's busy");
     let set_effort = start(client.set_effort("t".into(), "max".into()));
     let request = mac.last(&fake.take());
     assert_eq!(request.request, Request::SetEffort { thread: "t".into(), effort: "max".into() });

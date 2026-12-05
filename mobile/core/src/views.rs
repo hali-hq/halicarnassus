@@ -116,6 +116,16 @@ pub struct ThreadInfo {
     pub effort: Option<String>,
     /// The efforts its model takes (empty: none, or the Mac doesn't know).
     pub effort_levels: Vec<String>,
+    /// The provider it runs on ("Claude Code"), as [`ModelInfo::provider`]
+    /// names it. `None` from an older Mac. Defaults to `None` in Kotlin and
+    /// Swift.
+    #[uniffi(default = None)]
+    pub provider: Option<String>,
+    /// It has had a session, so another provider's model hands it over
+    /// (see [`crate::HalClient::set_model`]). False from an older Mac.
+    /// Defaults to false in Kotlin and Swift.
+    #[uniffi(default = false)]
+    pub started: bool,
     pub mode: Option<PermissionMode>,
     /// How full its context window is, once its agent has said.
     pub context: Option<ContextInfo>,
@@ -228,6 +238,8 @@ impl From<proto::ThreadSummary> for ThreadInfo {
             model_name,
             effort,
             effort_levels: t.effort_levels,
+            provider: t.provider,
+            started: t.started,
             mode: t.mode.and_then(PermissionMode::from_wire),
             context: t.context.map(Into::into),
             outbox: t.outbox.into_iter().filter_map(OutgoingMessage::from_wire).collect(),

@@ -144,7 +144,10 @@ impl DrawerReads {
             view.id,
             &[interests::Interest::threads(interests::Topic::Threads, [thread.as_str()])],
         );
-        let session = host::thread(&thread).and_then(|t| t.session_id);
+        // A paired computer's thread has no session here to read.
+        let session = host::thread(&thread)
+            .and_then(|t| t.session_id)
+            .filter(|_| !hal_sdk::is_remote(&thread));
         let Some(session) = session else {
             return text("No session usage yet").text_color("text-muted");
         };

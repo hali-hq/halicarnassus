@@ -432,14 +432,23 @@ pub enum Request {
     /// [`Request::Models`] lists them for its folder), and to `effort` (one
     /// of that model's [`Model::effort_levels`]) with it. Left out, the
     /// thread keeps its effort if the new model takes it, else it gets the
-    /// one the Mac would pick. A thread that has started stays on its
-    /// provider: switching it to another's model is an error. Answered with
-    /// [`Response::Done`]; the change comes back in an [`Event::Thread`].
+    /// one the Mac would pick. Answered with [`Response::Done`]; the change
+    /// comes back in an [`Event::Thread`].
+    ///
+    /// A thread that has started ([`ThreadSummary::started`]) and goes to
+    /// another provider's model is handed over: its session ends there and
+    /// the new provider gets a recap with the next message. `handover` says
+    /// the client may do that: it asked the user, or (a paired computer)
+    /// acts for them as its own model change would. Without it, such a
+    /// switch is an error (as it is from an older app, which never sends
+    /// it), and so is one while the thread is busy.
     SetModel {
         thread: String,
         model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effort: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        handover: bool,
     },
     /// Change a thread's effort: one of its model's
     /// [`ThreadSummary::effort_levels`]. Answered with [`Response::Done`].
@@ -1264,6 +1273,14 @@ pub struct ThreadSummary {
     /// doesn't know).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effort_levels: Vec<String>,
+    /// The display name of the provider it runs on, as [`Model::provider`]
+    /// carries it ("Claude Code"). Left out by an older Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// It has had a session, so switching it to another provider's model is
+    /// a handover (see [`Request::SetModel`]). False from an older Mac.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub started: bool,
     /// What it may do unasked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<PermissionMode>,

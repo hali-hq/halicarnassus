@@ -258,6 +258,8 @@ fn wire_summary() -> proto::ThreadSummary {
         model_name: None,
         effort: None,
         effort_levels: Vec::new(),
+        provider: None,
+        started: false,
         mode: None,
         context: None,
         outbox: Vec::new(),
@@ -310,6 +312,17 @@ fn threads_show_their_model_and_the_effort_the_desktop_shows() {
     assert!(!old.pending_question);
     assert!(!old.background);
     assert_eq!((old.bg_agents, old.bg_commands), (0, 0));
+    assert_eq!(old.provider, None);
+    assert!(!old.started);
+
+    // The provider it runs on, and whether another one's model hands it over.
+    let started = ThreadInfo::from(proto::ThreadSummary {
+        provider: Some("Codex".into()),
+        started: true,
+        ..wire_summary()
+    });
+    assert_eq!(started.provider.as_deref(), Some("Codex"));
+    assert!(started.started);
 
     // Pending question, background flag and background task counts pass through (saturating at i32::MAX).
     let with_status = ThreadInfo::from(proto::ThreadSummary {

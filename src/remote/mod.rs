@@ -3107,21 +3107,22 @@ async fn answer(
             });
             Ok(Response::Done)
         }),
-        Request::SetModel { thread, model, effort } => cx.update(|cx| {
+        Request::SetModel { thread, model, effort, handover } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
             let entity = find(&thread, cx)?;
             let t = entity.read(cx);
             let started = t.has_started().then(|| t.effective_provider(cx)).flatten();
-            let effort = model_switch(
+            let switch = model_switch(
                 &model,
                 effort.as_deref(),
                 t.effort.as_deref(),
                 started.as_deref(),
+                handover.then(|| t.can_hand_over()),
                 &switchable(cx),
             )?;
             entity.update(cx, |t, cx| {
                 t.set_model(Some(model), cx);
-                t.set_effort(effort, cx);
+                t.set_effort(switch.effort, cx);
             });
             Ok(Response::Done)
         }),
@@ -3698,15 +3699,19 @@ fn switchable(cx: &App) -> Vec<(String, crate::agent::ModelInfo)> {
 /// the effort it runs at after: `effort` if the model takes it, else the one
 /// it had if the model takes that, else the desktop's pick
 /// ([`convert::pinned_effort`]). `started`: the provider a thread that has
-/// started runs on, which the phone can't hand it over from (the computer's
-/// model menu asks first).
+/// started runs on. Another provider's model hands it over, which only a
+/// request that asked for it may do: `handover` is then whether the thread
+/// can be handed over now ([`Thread::can_hand_over`]). A busy one is an
+/// error here, so the caller replies with it rather than `set_model` only
+/// posting a notice.
 fn model_switch(
     model: &str,
     effort: Option<&str>,
     current: Option<&str>,
     started: Option<&str>,
+    handover: Option<Result<(), String>>,
     catalog: &[(String, crate::agent::ModelInfo)],
-) -> Result<Option<String>, String> {
+) -> Result<ModelSwitch, String> {
     let (raw, m) = catalog
         .iter()
         .find(|(raw, m)| {
@@ -3714,8 +3719,11 @@ fn model_switch(
         })
         .ok_or("That model isn't on the remote computer now (its provider may be off).")?;
     let provider = crate::agent::plugins::provider_of(raw);
-    if let Some(started) = started
-        && provider.as_deref() != Some(started)
+    let hands_over = started.is_some_and(|started| provider.as_deref() != Some(started));
+    if hands_over && let Some(ready) = handover {
+        ready?;
+    } else if let Some(started) = started
+        && hands_over
     {
         return Err(format!(
             "This thread runs on {}. Hand it over to {} from the computer's model menu.",
@@ -3728,7 +3736,20 @@ fn model_switch(
     {
         return Err(format!("{} doesn't take {effort} effort.", m.display_name));
     }
-    Ok(convert::pinned_effort(effort.or(current), &m.effort_levels))
+    Ok(ModelSwitch {
+        effort: convert::pinned_effort(effort.or(current), &m.effort_levels),
+        hands_over,
+    })
+}
+
+/// What [`model_switch`] allows.
+#[derive(Debug, PartialEq, Eq)]
+struct ModelSwitch {
+    /// The effort the thread runs at after.
+    effort: Option<String>,
+    /// The thread goes to another provider: it's handed over, so it must be
+    /// idle.
+    hands_over: bool,
 }
 
 /// Whether a thread on the model `view` describes may run at `effort`.
@@ -4501,32 +4522,48 @@ mod tests {
 
     #[test]
     fn phones_switch_models_the_picker_lists() {
-        let switch =
-            |model: &str, effort: Option<&str>, current: Option<&str>, started: Option<&str>| {
-                model_switch(model, effort, current, started, &models())
-            };
+        let effort = |model: &str, effort: Option<&str>, current: Option<&str>| {
+            model_switch(model, effort, current, None, None, &models()).map(|s| s.effort)
+        };
         // By the id the phone's picker has, or the provider's own value.
-        assert_eq!(
-            switch("hal.claude:claude-opus-5-5", Some("low"), None, None),
-            Ok(Some("low".into()))
-        );
-        assert_eq!(switch("hal.claude:opus", None, Some("max"), None), Ok(Some("max".into())));
+        assert_eq!(effort("hal.claude:claude-opus-5-5", Some("low"), None), Ok(Some("low".into())));
+        assert_eq!(effort("hal.claude:opus", None, Some("max")), Ok(Some("max".into())));
         // Without an effort: the one it had if the model takes it, else the pinned one.
-        assert_eq!(switch("hal.claude:opus", None, None, None), Ok(Some("high".into())));
-        assert_eq!(switch("hal.codex:gpt-5.5", None, Some("max"), None), Ok(Some("medium".into())));
-        assert_eq!(switch("hal.claude:haiku", None, Some("high"), None), Ok(None));
+        assert_eq!(effort("hal.claude:opus", None, None), Ok(Some("high".into())));
+        assert_eq!(effort("hal.codex:gpt-5.5", None, Some("max")), Ok(Some("medium".into())));
+        assert_eq!(effort("hal.claude:haiku", None, Some("high")), Ok(None));
         // An effort the model doesn't take, or a model the Mac doesn't have.
-        assert!(
-            switch("hal.claude:haiku", Some("high"), None, None).unwrap_err().contains("Haiku")
-        );
-        assert!(switch("hal.claude:claude-opus-4-1", None, None, None).is_err());
-        // A started thread is handed over only from the computer, which
-        // asks first; the phone can't yet.
-        assert!(switch("hal.claude:haiku", None, None, Some("hal.claude")).is_ok());
-        let across = switch("hal.codex:gpt-5.5", None, None, Some("hal.claude")).unwrap_err();
+        assert!(effort("hal.claude:haiku", Some("high"), None).unwrap_err().contains("Haiku"));
+        assert!(effort("hal.claude:claude-opus-4-1", None, None).is_err());
+    }
+
+    #[test]
+    fn phones_hand_a_started_thread_over_only_when_confirmed() {
+        let switch = |model: &str, started: Option<&str>, handover: bool| {
+            let ready = handover.then_some(Ok(()));
+            model_switch(model, None, None, started, ready, &models()).map(|s| s.hands_over)
+        };
+        // The same provider: no handover, asked for or not.
+        assert_eq!(switch("hal.claude:haiku", Some("hal.claude"), false), Ok(false));
+        assert_eq!(switch("hal.claude:haiku", Some("hal.claude"), true), Ok(false));
+        // Another provider: refused unless the user confirmed it (an older
+        // app never does), then it's a handover.
+        let across = switch("hal.codex:gpt-5.5", Some("hal.claude"), false).unwrap_err();
         assert!(across.contains("Hand it over"), "{across}");
-        // One that hasn't started may change provider.
-        assert!(switch("hal.codex:gpt-5.5", None, None, None).is_ok());
+        assert_eq!(switch("hal.codex:gpt-5.5", Some("hal.claude"), true), Ok(true));
+        // One that hasn't started just changes provider.
+        assert_eq!(switch("hal.codex:gpt-5.5", None, false), Ok(false));
+        assert_eq!(switch("hal.codex:gpt-5.5", None, true), Ok(false));
+        // A model the Mac doesn't have is refused all the same.
+        assert!(switch("hal.codex:nope", Some("hal.claude"), true).is_err());
+        // A busy thread isn't handed over: the caller hears why.
+        let busy = |started: Option<&str>| {
+            let ready = Some(Err("It's busy".to_owned()));
+            model_switch("hal.codex:gpt-5.5", None, None, started, ready, &models())
+        };
+        assert_eq!(busy(Some("hal.claude")), Err("It's busy".to_owned()));
+        // Busy doesn't matter when nothing is handed over.
+        assert!(busy(None).is_ok());
     }
 
     #[test]

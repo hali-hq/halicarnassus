@@ -651,9 +651,12 @@ pub fn set(plugin: &str, thread: Remote, setting: Setting, cx: &mut App) {
     }
     let id = thread.id.to_owned();
     let (request, what) = match setting {
-        Setting::Model(Some(model)) => {
-            (Request::SetModel { thread: id, model, effort: None }, "change the model")
-        }
+        // The composer asks before a started thread goes to another
+        // provider, so a provider change here is a confirmed handover.
+        Setting::Model(Some(model)) => (
+            Request::SetModel { thread: id, model, effort: None, handover: true },
+            "change the model",
+        ),
         Setting::Effort(Some(effort)) => {
             (Request::SetEffort { thread: id, effort }, "change the effort")
         }
