@@ -96,6 +96,11 @@ Asking is for features, not for everything:
 
 ## Plans: the task tracker (`.tasks/`)
 
+> **Frozen since 2026-12-04: the tracker is moving to GitHub Issues.** Until this note is gone,
+> don't create, edit, claim, comment on or finish tasks, in `.tasks/` or with `hal call tasks`.
+> Put anything you'd have filed in your report or reply instead. A change to `.tasks/` stops the
+> import (`docs/design/tasks-to-github-issues.md`).
+
 Work for later lives in the repo's task tracker, so any thread can pick it up: one JSON file
 per issue in `.tasks/`, committed with the code.
 
