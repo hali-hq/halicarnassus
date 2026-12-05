@@ -10,7 +10,7 @@
 //!   conversation read back from the thread's transcript ([`transcript`]),
 //!   and typed tools ([`tools`]).
 //! - **Tools:** read files and folders, search, read threads, list and show
-//!   tasks; filing a task and messaging a thread ask first, as permission
+//!   GitHub issues; filing an issue and messaging a thread ask first, as permission
 //!   cards. No editing and no shell: those are a bigger model's (`escalate`).
 //! - **Escalation:** `escalate(reason)` starts a thread in the same
 //!   folder, nested under this one, seeded with the conversation and the
@@ -1437,7 +1437,7 @@ impl Local {
             .child(note(
                 "Run threads on small models served on this machine: Ollama, LM Studio, llama.cpp or \
                  an MLX server, at any OpenAI-compatible URL. They answer quick questions about \
-                 your threads, files and tasks without leaving the machine, and hand anything \
+                 your threads, files and issues without leaving the machine, and hand anything \
                  bigger to a bigger model.",
             ))
             .child(

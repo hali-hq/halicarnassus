@@ -80,7 +80,7 @@ pub trait Env {
     /// The app's project folders: reads in them (and in the thread's own
     /// folder) need no asking.
     fn known_folders(&self) -> Vec<String>;
-    /// A plugin's full id from what `hal call` was given (`tasks`), as rules
+    /// A plugin's full id from what `hal call` was given (`github-pr`), as rules
     /// name plugins by it.
     fn plugin_id(&self, name: &str) -> Option<String>;
 }
@@ -623,7 +623,7 @@ impl Sess {
                     if matches!(key, "--file" | "--instructions-file")
                         && let Some(path) = value.or_else(|| words.next().map(String::as_str))
                     {
-                        files.push(crate::jobs::absolute(path, &self.cwd));
+                        files.push(crate::jobs::absolute_in(path, &self.cwd, &env.home_dir()));
                     }
                 }
                 if files.is_empty() {
@@ -636,26 +636,19 @@ impl Sess {
             Job::Search { dir, .. } => self.path_verdict(env, &["Grep", "Read"], dir),
             Job::ReadThread { id, .. } => hal(&["thread", "show", id], false),
             Job::Send { thread, text } => hal(&["thread", "send", thread, text], false),
-            Job::Tasks { .. } | Job::CreateTask { .. } => {
-                let words = job.tasks_args().unwrap_or_default();
-                let verdict = rules::hal(&self.rules, &words, true, &resolve);
-                match job {
-                    Job::CreateTask { files, .. } if !files.is_empty() => {
-                        self.attach_verdict(env, files, verdict.as_ref())
-                    }
-                    _ => verdict,
-                }
+            Job::Issues { .. } | Job::CreateIssue { .. } => {
+                let words = job.issue_args().unwrap_or_default();
+                rules::hal(&self.rules, &words, true, &resolve)
             }
             Job::Escalate { .. } => None,
         }
     }
 
-    /// What the rules say about a task that attaches `files`, given the
-    /// `hal` rules' `verdict` on the command. Attaching copies each file
-    /// into the project, so it's a read too: the `Read` rules and the
-    /// folders apply (a deny refuses, outside a folder asks), and no allow
-    /// rule runs it unasked (the card shows which files; an earlier "always"
-    /// for `create_task` still does, for files inside the folders).
+    /// What the rules say about a `hal` command that attaches `files`
+    /// (`--file`), given the `hal` rules' `verdict` on the command. Attaching
+    /// sends each file somewhere, so it's a read too: the `Read` rules and
+    /// the folders apply (a deny refuses, outside a folder asks), and no
+    /// allow rule runs it unasked (the card shows which files).
     fn attach_verdict(
         &self,
         env: &dyn Env,
@@ -1072,8 +1065,9 @@ mod tests {
         fn resolve(&mut self, _sess: &Sess, call: &Call) -> Result<Job, String> {
             Ok(match call.clone() {
                 Call::ReadFile { path, offset } => Job::Read { path, offset },
-                Call::CreateTask { title, description, files, .. } => {
-                    Job::CreateTask { dir: "/p".into(), title, description, files }
+                Call::Hal { args } => Job::Hal { args },
+                Call::CreateIssue { title, body, .. } => {
+                    Job::CreateIssue { dir: "/p".into(), title, body, op: "o1".into() }
                 }
                 Call::SendToThread { id, text } => Job::Send { thread: id, text },
                 Call::Escalate { reason } => Job::Escalate { reason },
@@ -1116,7 +1110,7 @@ mod tests {
             vec!["/Users/pi/git/halicarnassus".into()]
         }
         fn plugin_id(&self, name: &str) -> Option<String> {
-            (name == "tasks").then(|| "halicarnassus.tasks".into())
+            (name == "github-pr").then(|| "hal.github-pr".into())
         }
     }
 
@@ -1283,7 +1277,7 @@ mod tests {
 
     #[test]
     fn actions_ask_and_a_no_goes_back_to_the_model() {
-        let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","index":0,"function":{"name":"create_task","arguments":"{\"project\":\"p\",\"title\":\"Docs\"}"}}]},"finish_reason":"tool_calls"}]}
+        let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","index":0,"function":{"name":"create_issue","arguments":"{\"project\":\"p\",\"title\":\"Docs\"}"}}]},"finish_reason":"tool_calls"}]}
 
 data: [DONE]
 
@@ -1297,7 +1291,7 @@ data: [DONE]
             ..Fake::default()
         };
         let mut s = sess();
-        s.send(&mut env, "a", "File a task".into());
+        s.send(&mut env, "a", "File an issue".into());
         pump(&mut s, &mut env);
         let request = env
             .events
@@ -1317,7 +1311,7 @@ data: [DONE]
 
     #[test]
     fn allowed_actions_run_in_a_process() {
-        let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","index":0,"function":{"name":"create_task","arguments":"{\"project\":\"p\",\"title\":\"Docs\"}"}}]},"finish_reason":"tool_calls"}]}
+        let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","index":0,"function":{"name":"create_issue","arguments":"{\"project\":\"p\",\"title\":\"Docs\"}"}}]},"finish_reason":"tool_calls"}]}
 
 "#;
         let mut env = Fake {
@@ -1329,7 +1323,7 @@ data: [DONE]
             ..Fake::default()
         };
         let mut s = sess();
-        s.send(&mut env, "a", "File a task".into());
+        s.send(&mut env, "a", "File an issue".into());
         pump(&mut s, &mut env);
         let request = env
             .events
@@ -1341,8 +1335,8 @@ data: [DONE]
             .unwrap();
         s.answer(&mut env, "a", &request, true, true).unwrap();
         assert_eq!(s.processes(), ["p-c1"]);
-        assert_eq!(s.allowed, ["create_task"]);
-        s.process_done(&mut env, "a", "p-c1", "T-ab12".into(), false);
+        assert_eq!(s.allowed, ["create_issue"]);
+        s.process_done(&mut env, "a", "p-c1", "Created #12".into(), false);
         pump(&mut s, &mut env);
         assert!(s.turn.is_none());
         assert!(!result(&env).unwrap().is_error);
@@ -1393,15 +1387,15 @@ data: [DONE]
     }
 
     #[test]
-    fn a_deny_rule_on_tasks_names_the_plugin_any_way() {
+    fn a_deny_rule_on_issues_names_the_plugin_any_way() {
         let mut env = Fake {
             transport: Replay::new([
-                calling("create_task", r#"{\"project\":\"p\",\"title\":\"T\"}"#),
+                calling("create_issue", r#"{\"project\":\"p\",\"title\":\"T\"}"#),
                 Recording::ok(include_str!("../tests/recorded/text.sse")),
             ]),
             ..Fake::default()
         };
-        let mut s = rules_session(&[], &["hal(call halicarnassus.tasks create)"], &[]);
+        let mut s = rules_session(&[], &["hal(call hal.github-pr issue-create)"], &[]);
         s.send(&mut env, "a", "File it".into());
         pump(&mut s, &mut env);
         assert!(card(&env).is_none());
@@ -1409,17 +1403,25 @@ data: [DONE]
     }
 
     #[test]
-    fn attaching_files_to_a_task_is_a_read() {
-        let task = |files: &str| {
+    fn attaching_files_to_an_issue_is_a_read() {
+        let comment = |files: &str| {
+            let files: Vec<String> = files
+                .split(' ')
+                .filter(|f| !f.is_empty())
+                .map(|f| format!(r#",\"--file\",\"{f}\""#))
+                .collect();
             calling(
-                "create_task",
-                &format!(r#"{{\"project\":\"p\",\"title\":\"T\",\"files\":{files}}}"#),
+                "hal",
+                &format!(
+                    r#"{{\"args\":[\"call\",\"github-pr\",\"issue-comment\",\"1\",\"x\",\"--op\",\"a1\"{}]}}"#,
+                    files.concat()
+                ),
             )
         };
         let run = |files: &str, s: &mut Sess| {
             let mut env = Fake {
                 transport: Replay::new([
-                    task(files),
+                    comment(files),
                     Recording::ok(include_str!("../tests/recorded/text.sse")),
                 ]),
                 ..Fake::default()
@@ -1430,23 +1432,23 @@ data: [DONE]
         };
         // A Read deny rule refuses it.
         let mut s = rules_session(&[], &["Read(~/.ssh/**)"], &[]);
-        let env = run(r#"[\"/h/.ssh/id\"]"#, &mut s);
+        let env = run("/h/.ssh/id", &mut s);
         assert!(card(&env).is_none());
         assert!(env.ran.is_empty());
         assert!(tool_result(&env).unwrap().is_error);
         // Outside the folders: asks, even with an allow rule for the command.
-        let mut s = rules_session(&["hal(call halicarnassus.tasks create)"], &[], &[]);
-        let env = run(r#"[\"/Users/pi/secret.txt\"]"#, &mut s);
+        let mut s = rules_session(&["hal(call hal.github-pr issue-comment)"], &[], &[]);
+        let env = run("/Users/pi/secret.txt", &mut s);
         assert!(card(&env).expect("a card").description.unwrap_or_default().contains("outside"));
         assert!(env.ran.is_empty());
         // An allow rule doesn't skip the card once it attaches files.
-        let mut s = rules_session(&["hal(call halicarnassus.tasks create)"], &[], &[]);
-        let env = run(r#"[\"/p/shot.png\"]"#, &mut s);
+        let mut s = rules_session(&["hal(call hal.github-pr issue-comment)"], &[], &[]);
+        let env = run("/p/shot.png", &mut s);
         assert!(card(&env).is_some());
         assert!(env.ran.is_empty());
         // Without files, the allow rule runs it.
-        let mut s = rules_session(&["hal(call halicarnassus.tasks create)"], &[], &[]);
-        let env = run("[]", &mut s);
+        let mut s = rules_session(&["hal(call hal.github-pr issue-comment)"], &[], &[]);
+        let env = run("", &mut s);
         assert!(card(&env).is_none());
         assert_eq!(env.ran.len(), 1);
     }
@@ -1881,12 +1883,12 @@ data: [DONE]
 
     #[test]
     fn interrupting_withdraws_cards() {
-        let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","index":0,"function":{"name":"create_task","arguments":"{\"title\":\"Docs\"}"}}]}}]}
+        let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"c1","index":0,"function":{"name":"create_issue","arguments":"{\"title\":\"Docs\"}"}}]}}]}
 
 "#;
         let mut env = Fake { transport: Replay::new([Recording::ok(call)]), ..Fake::default() };
         let mut s = sess();
-        s.send(&mut env, "a", "File a task".into());
+        s.send(&mut env, "a", "File an issue".into());
         pump(&mut s, &mut env);
         s.interrupt(&mut env, "a");
         assert!(env.events.iter().any(|e| matches!(e, Event::PermissionWithdrawn { .. })));

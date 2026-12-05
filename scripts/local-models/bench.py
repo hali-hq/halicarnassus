@@ -44,8 +44,8 @@ SYSTEM = f"""You are Hal's mini-agent. Halicarnassus ("Hal") is a desktop app wh
 Rules:
 - Be brief: a few lines. Answer, then stop.
 - Answer from the context below when you can. Use a tool only when the context doesn't have what you need.
-- Projects: when the user doesn't name one, ask which. Most threads being in one project does not make it the default. Don't call create_task without a project the user named.
-- Actions (create_task, send_to_thread) are shown to the user to approve; just call them.
+- Projects: when the user doesn't name one, ask which. Most threads being in one project does not make it the default. Don't call create_issue without a project the user named.
+- Actions (create_issue, send_to_thread) are shown to the user to approve; just call them.
 - Requests that need real work (writing or changing code, refactoring, debugging, running tests, design, long investigation) are not yours: call the escalate tool. Don't answer them in text and don't ask questions first; escalating hands the whole request to a bigger model.
 
 Projects: {", ".join(f"{name} = {path}" for name, path in PROJECTS.items())}.
@@ -66,9 +66,9 @@ def fn(name, desc, props, required):
 S = {"type": "string"}
 TOOLS = [
     fn("read_thread", "Read a thread's latest transcript entries.", {"id": S, "last": {"type": "integer"}}, ["id"]),
-    fn("list_tasks", "List a project's open tasks.", {"project": S}, ["project"]),
-    fn("create_task", "File a task in a project's tracker (the user approves first).",
-       {"project": S, "title": S, "description": S}, ["project", "title"]),
+    fn("issues", "List a project's open GitHub issues.", {"project": S}, ["project"]),
+    fn("create_issue", "File a GitHub issue in a project (the user approves first).",
+       {"project": S, "title": S, "body": S}, ["project", "title"]),
     fn("send_to_thread", "Send a message to a thread (the user approves first).", {"id": S, "text": S}, ["id", "text"]),
     fn("escalate", "Hand the question to a bigger model when it needs real work or you can't answer confidently.",
        {"reason": S}, ["reason"]),
@@ -77,8 +77,8 @@ TOOLS = [
 QUESTIONS = [
     ("context", "Which of my threads are working right now?"),
     ("read", "What did the 'Truncated text fade hint' thread end up doing?"),
-    ("act", "File a task in halicarnassus: sidebar keyboard navigation should reach the mini-agent rows."),
-    ("ask-project", "File a task to update the docs about local models."),
+    ("act", "File an issue in halicarnassus: sidebar keyboard navigation should reach the mini-agent rows."),
+    ("ask-project", "File an issue to update the docs about local models."),
     ("escalate", "Refactor the sidebar plugin's render function into smaller functions and make sure the tests pass."),
     ("here", "What's this thread about, in one line?"),
 ]
@@ -97,13 +97,13 @@ def run_tool(call):
     name, args = call["function"]["name"], call["function"].get("arguments", {})
     if name == "read_thread":
         return hal("thread", "show", str(args.get("id", "")), "--last", str(args.get("last", 4)))[:3000] or "No such thread."
-    if name == "list_tasks":
+    if name == "issues":
         project = str(args.get("project", ""))
         path = PROJECTS.get(project, project)
         if not path.startswith("/"):
             return f"No project {project!r}."
         try:
-            return hal("call", "tasks", "list", cwd=path)[:3000] or "No tasks."
+            return hal("call", "github-pr", "issue-list", cwd=path)[:3000] or "No issues."
         except OSError:
             return f"No project {project!r}."
     return f"(The user was shown this {name} to approve. Stop here.)"
@@ -124,7 +124,7 @@ def ask(model, question, history=None):
             return {"answer": msg.get("content", "").strip(), "calls": calls, "steps": steps, "wall": wall}, messages
         for c in tcs:
             calls.append({"name": c["function"]["name"], "args": c["function"].get("arguments")})
-            if c["function"]["name"] in ("escalate", "create_task", "send_to_thread"):
+            if c["function"]["name"] in ("escalate", "create_issue", "send_to_thread"):
                 return {"answer": msg.get("content", "").strip(), "calls": calls, "steps": steps, "wall": wall}, messages
             messages.append({"role": "tool", "content": run_tool(c)})
     return {"answer": "(gave up after 4 steps)", "calls": calls, "steps": steps, "wall": wall}, messages

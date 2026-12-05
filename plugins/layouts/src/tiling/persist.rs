@@ -137,7 +137,13 @@ impl Persist for Tile {
 
 /// A saved reference to something this build shows another way.
 fn upgraded(show: String) -> String {
-    if show == OLD_TERMINAL_PANEL { TERMINAL.to_owned() } else { show }
+    if show == OLD_TERMINAL_PANEL {
+        TERMINAL.to_owned()
+    } else if show.starts_with(OLD_TASKS_PANELS) {
+        ISSUES.to_owned()
+    } else {
+        show
+    }
 }
 
 impl TabName {

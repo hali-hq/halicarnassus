@@ -3,8 +3,8 @@
 //! Each call is read ([`Call::parse`]), resolved against the app (projects,
 //! thread ids: [`Job`]), shown in the transcript under the name the app
 //! already draws well ([`Job::display`]: `Read`, `Grep`, the `hal` tool, a
-//! `hal call tasks` command line), then run. Reads run at once; actions
-//! (filing a task, messaging a thread) ask the user first, as permission
+//! `hal call github-pr issue-…` command line), then run. Reads run at once;
+//! actions (filing an issue, messaging a thread) ask the user first, as permission
 //! cards. There's no editing and no shell: those need Claude (`escalate`).
 
 use hal_sdk::json::Value;
@@ -29,16 +29,15 @@ pub enum Call {
         id: String,
         last: u32,
     },
-    Tasks {
+    /// A project's open GitHub issues, or one of them (`id`: its number).
+    Issues {
         project: Option<String>,
         id: Option<String>,
     },
-    /// `files`: paths to attach to its first comment (`--file`).
-    CreateTask {
+    CreateIssue {
         project: Option<String>,
         title: String,
-        description: String,
-        files: Vec<String>,
+        body: String,
     },
     SendToThread {
         id: String,
@@ -68,18 +67,6 @@ impl Call {
             })
         };
         let need = |key: &str| text(key).ok_or_else(|| format!("{name} needs `{key}`."));
-        // A list of strings, or one string (a small model may send either).
-        let list = |key: &str| -> Vec<String> {
-            match args.get(key) {
-                Some(Value::Array(items)) => items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-                _ => text(key).into_iter().collect(),
-            }
-        };
         let number = |key: &str| {
             args.get(key).and_then(|v| match v {
                 Value::Number(n) => Some(*n),
@@ -112,12 +99,11 @@ impl Call {
                 last: number("last")
                     .map_or(6, |n| u32::try_from(count(n.clamp(1., 40.))).unwrap_or(40)),
             },
-            "tasks" => Call::Tasks { project: text("project"), id: text("id") },
-            "create_task" => Call::CreateTask {
+            "issues" => Call::Issues { project: text("project"), id: text("id") },
+            "create_issue" => Call::CreateIssue {
                 project: text("project"),
                 title: need("title")?,
-                description: text("description").unwrap_or_default(),
-                files: list("files"),
+                body: text("body").or_else(|| text("description")).unwrap_or_default(),
             },
             "send_to_thread" => Call::SendToThread { id: need("id")?, text: need("text")? },
             ESCALATE => Call::Escalate {
@@ -148,17 +134,18 @@ pub enum Job {
         id: String,
         last: u32,
     },
-    /// `hal call tasks list`, or `show <id>`, in `dir`.
-    Tasks {
+    /// `hal call github-pr issue-list`, or `issue-show <id>`, in `dir`.
+    Issues {
         dir: String,
         id: Option<String>,
     },
-    CreateTask {
+    /// `hal call github-pr issue-create`, in `dir`.
+    CreateIssue {
         dir: String,
         title: String,
-        description: String,
-        /// Absolute paths, attached with `--file`.
-        files: Vec<String>,
+        body: String,
+        /// The write's operation id: the same request again never files twice.
+        op: String,
     },
     Send {
         thread: String,
@@ -195,24 +182,22 @@ impl Job {
     pub fn acts(&self) -> bool {
         match self {
             Job::Hal { args } => !hal_reads(args),
-            Job::CreateTask { .. } | Job::Send { .. } => true,
+            Job::CreateIssue { .. } | Job::Send { .. } => true,
             _ => false,
         }
     }
 
-    /// The command line of a `hal call tasks` job: `cli` and its arguments.
-    pub fn tasks_args(&self) -> Option<Vec<String>> {
+    /// The command line of an issue job: `hal`'s arguments.
+    pub fn issue_args(&self) -> Option<Vec<String>> {
         let words: Vec<&str> = match self {
-            Job::Tasks { id: None, .. } => vec!["call", "tasks", "list"],
-            Job::Tasks { id: Some(id), .. } => vec!["call", "tasks", "show", id],
-            Job::CreateTask { title, description, files, .. } => {
-                let mut words = vec!["call", "tasks", "create", title];
-                if !description.is_empty() {
-                    words.extend(["--description", description]);
+            Job::Issues { id: None, .. } => vec!["call", "github-pr", "issue-list"],
+            Job::Issues { id: Some(id), .. } => vec!["call", "github-pr", "issue-show", id],
+            Job::CreateIssue { title, body, op, .. } => {
+                let mut words = vec!["call", "github-pr", "issue-create", title];
+                if !body.is_empty() {
+                    words.extend(["--body", body]);
                 }
-                for file in files {
-                    words.extend(["--file", file]);
-                }
+                words.extend(["--op", op]);
                 words
             }
             _ => return None,
@@ -221,8 +206,8 @@ impl Job {
     }
 
     /// How the transcript shows it: a tool name the app knows and its input.
-    /// Tasks show as the shell command they amount to (`cd <dir> && hal call
-    /// tasks …`), which the mini-agent's cards already describe.
+    /// Issue calls show as the shell command they amount to (`cd <dir> && hal
+    /// call github-pr …`), which the mini-agent's cards already describe.
     pub fn display(&self) -> (String, Value) {
         let hal = |args: Vec<String>| {
             let args = args.iter().map(|a| string(a)).collect();
@@ -241,8 +226,8 @@ impl Job {
                 "--last".into(),
                 last.to_string(),
             ]),
-            Job::Tasks { dir, .. } | Job::CreateTask { dir, .. } => {
-                let words = self.tasks_args().unwrap_or_default();
+            Job::Issues { dir, .. } | Job::CreateIssue { dir, .. } => {
+                let words = self.issue_args().unwrap_or_default();
                 let words: Vec<String> = words.iter().map(|w| shell_word(w)).collect();
                 let command = format!("cd {} && hal {}", shell_word(dir), words.join(" "));
                 ("Bash".into(), object([("command", string(&command))]))
@@ -315,16 +300,17 @@ pub fn definitions() -> Value {
             &["id"],
         ),
         tool(
-            "tasks",
-            "List a project's open tasks, or show one task by id.",
+            "issues",
+            "List a project's open GitHub issues, or show one by its number.",
             vec![("project", s()), ("id", s())],
             &["project"],
         ),
         tool(
-            "create_task",
-            "File a task in a project's tracker (the user approves first). `files`: paths to \
-             attach to it (screenshots, logs).",
-            vec![("project", s()), ("title", s()), ("description", s()), ("files", strings())],
+            "create_issue",
+            "File a GitHub issue in a project (the user approves first). `body`: markdown. To \
+             attach files (screenshots, logs), comment on it afterwards with hal: `call \
+             github-pr issue-comment <number> <text> --file <path> --op <any new id>`.",
+            vec![("project", s()), ("title", s()), ("body", s())],
             &["project", "title"],
         ),
         tool(
@@ -384,25 +370,21 @@ mod tests {
             Ok(Call::ReadThread { id: "ab12".into(), last: 40 })
         );
         assert_eq!(
-            Call::parse("create_task", r#"{"project":" ","title":"T"}"#),
-            Ok(Call::CreateTask {
-                project: None,
+            Call::parse("create_issue", r#"{"project":" ","title":"T"}"#),
+            Ok(Call::CreateIssue { project: None, title: "T".into(), body: String::new() })
+        );
+        assert_eq!(
+            Call::parse("create_issue", r#"{"project":"app","title":"T","description":"D"}"#),
+            Ok(Call::CreateIssue {
+                project: Some("app".into()),
                 title: "T".into(),
-                description: String::new(),
-                files: Vec::new()
+                body: "D".into()
             })
         );
         assert_eq!(
-            Call::parse("create_task", r#"{"project":"app","title":"T","files":["/a.png"," "]}"#),
-            Ok(Call::CreateTask {
-                project: Some("app".into()),
-                title: "T".into(),
-                description: String::new(),
-                files: vec!["/a.png".into()]
-            })
+            Call::parse("issues", r#"{"project":"app","id":"12"}"#),
+            Ok(Call::Issues { project: Some("app".into()), id: Some("12".into()) })
         );
-        let one = Call::parse("create_task", r#"{"title":"T","files":"/a.png"}"#);
-        assert!(matches!(one, Ok(Call::CreateTask { files, .. }) if files == ["/a.png"]));
         assert!(Call::parse("send_to_thread", r#"{"id":"x"}"#).unwrap_err().contains("`text`"));
         assert!(Call::parse("rm", "{}").is_err());
         assert!(Call::parse("read_file", "{nope").is_err());
@@ -410,31 +392,28 @@ mod tests {
 
     #[test]
     fn jobs_show_as_tools_the_app_knows() {
-        let job = Job::CreateTask {
+        let job = Job::CreateIssue {
             dir: "/p/my app".into(),
             title: "Fix it".into(),
-            description: "It's broken".into(),
-            files: Vec::new(),
+            body: "It's broken".into(),
+            op: "local-fix-it-1".into(),
         };
         let (name, input) = job.display();
         assert_eq!(name, "Bash");
         assert_eq!(
             input.get("command").and_then(Value::as_str),
             Some(
-                "cd '/p/my app' && hal call tasks create 'Fix it' --description 'It'\\''s broken'"
+                "cd '/p/my app' && hal call github-pr issue-create 'Fix it' --body 'It'\\''s \
+                 broken' --op local-fix-it-1"
             )
         );
         assert!(job.acts());
-        let with_files = Job::CreateTask {
-            dir: "/p".into(),
-            title: "Shot".into(),
-            description: String::new(),
-            files: vec!["/tmp/Screen Shot.png".into()],
-        };
+        let list = Job::Issues { dir: "/p".into(), id: None };
         assert_eq!(
-            with_files.display().1.get("command").and_then(Value::as_str),
-            Some("cd /p && hal call tasks create Shot --file '/tmp/Screen Shot.png'")
+            list.display().1.get("command").and_then(Value::as_str),
+            Some("cd /p && hal call github-pr issue-list")
         );
+        assert!(!list.acts());
         let send = Job::Send { thread: "t1".into(), text: "hi".into() };
         assert_eq!(send.display().0, "mcp__hal__hal");
         assert!(!Job::Read { path: "/a".into(), offset: 0 }.acts());

@@ -9,9 +9,19 @@ use hal_sdk::{
 };
 
 use super::view::{self, Filter};
-use super::{PANEL, PHONE_PANEL, Repo};
+use super::{PANEL, PHONE_PANEL, Repo, mentions};
 use crate::list::ProbeRetry;
 use crate::{ID, Prs};
+
+/// Show issue `n` in a view's detail, keeping what it showed to go back to.
+fn open_in(ui: &mut view::Ui, n: u64) {
+    if ui.open == Some(n) {
+        return;
+    }
+    if let Some(prev) = ui.open.replace(n) {
+        ui.trail.push(prev);
+    }
+}
 
 /// Whether `view` is one of the Issues views.
 pub(crate) fn is_issues(view: &ViewInfo) -> bool {
@@ -66,9 +76,15 @@ impl Prs {
         }
         let first = !self.issues.views.contains_key(&view.id);
         let folder = Self::issues_folder(view);
+        let pending = if phone { None } else { self.issues.pending_open.take() };
+        // Asked for a while ago and no pane drew it then: not now either.
+        let pending = pending.filter(|(_, at)| host::now() <= at + 5).map(|(n, _)| n);
         let ui = {
             let ui = self.issues.views.entry(view.id).or_default();
             ui.folder.clone_from(&folder);
+            if let Some(n) = pending {
+                open_in(ui, n);
+            }
             ui.clone()
         };
         let repo = self.issues_repo(folder.as_deref(), first);
@@ -132,6 +148,60 @@ impl Prs {
             thread_title: &title,
             hints,
         })
+    }
+
+    /// Offer the workspace repository's open issues to `@`-mention, reading
+    /// its list when it's due: only for a clone configured for issues
+    /// ([`super::Issues::configured_repo`]). Cheap when nothing changed: run on thread
+    /// switches and when a `gh` run ends (a list read).
+    pub(crate) fn sync_issue_mentions(&mut self) {
+        let folder = workspace::here().or_active_thread().folder();
+        let repo = folder.as_deref().and_then(|f| self.issues.configured_repo(f));
+        let offer = match (folder, repo) {
+            (Some(folder), Some(repo)) => {
+                self.issues.want_list(&repo, "OPEN", false);
+                let key = (repo, "OPEN".to_owned());
+                let read_at = self.issues.lists.get(&key).map_or(0, |l| l.read_at);
+                Some((folder, key.0, read_at))
+            }
+            _ => None,
+        };
+        if offer == self.issues.offered {
+            return;
+        }
+        let source = match &offer {
+            Some((folder, repo, _)) => mentions::source(
+                repo,
+                folder,
+                self.issues.lists.get(&(repo.clone(), "OPEN".to_owned())),
+                &self.issues.claims,
+            ),
+            None => mentions::none(),
+        };
+        host::set_mentionables(&source);
+        self.issues.offered = offer;
+    }
+
+    /// `open-issue <n>`: show issue `n` in the Issues pane (a mention's chip
+    /// was clicked). `n` may be an old tracker id (`T-k3f9`) of the
+    /// repository those became issues in.
+    pub(crate) fn open_issue_call(&mut self, args: &[String]) -> Result<String, String> {
+        let [token] = args else { return Err("Usage: open-issue <number>".into()) };
+        let repo = self.issues.offered.as_ref().map(|(_, r, _)| r.clone());
+        let n = mentions::token_issue(token, repo.as_ref())
+            .ok_or_else(|| format!("“{token}” isn't an issue of this repository."))?;
+        let reference = reference();
+        let shown: Vec<u64> =
+            host::views().into_iter().filter(|v| v.reference == reference).map(|v| v.id).collect();
+        host::open(&reference, Placement::Auto);
+        if shown.is_empty() {
+            self.issues.pending_open = Some((n, host::now()));
+        }
+        for id in shown {
+            open_in(self.issues.views.entry(id).or_default(), n);
+        }
+        host::request_render();
+        Ok(format!("Showing #{n} in the Issues pane."))
     }
 
     /// The repository a view showed when it last drew, if it's known.

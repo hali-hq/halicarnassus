@@ -6,8 +6,8 @@
 //!   bare `hal`) are read as the host reads them (`src/plugins/hal_rules.rs`,
 //!   ported here: plugins can't call it) and matched against the command each
 //!   tool amounts to: `read_thread` is `hal thread show <id>`,
-//!   `send_to_thread` is `hal thread send <id> <text>`, `tasks` and
-//!   `create_task` are `hal call tasks …`. A bare `Bash` rule covers those
+//!   `send_to_thread` is `hal thread send <id> <text>`, `issues` and
+//!   `create_issue` are `hal call github-pr issue-…`. A bare `Bash` rule covers those
 //!   last two as well: they run the CLI as a process.
 //! - **Path rules:** `Read(…)` covers `read_file` and `search`; `Grep(…)`
 //!   covers `search`; a bare `Read` or `Grep` covers every path. Patterns

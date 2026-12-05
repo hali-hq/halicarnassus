@@ -275,7 +275,7 @@ hal: drive the running Halicarnassus app.
   hal project                       the projects: name, folder and how many threads
   hal project add <folder>          open a folder as a project, so clients can start threads in it
   hal project remove <folder|name>  close a project, archiving its threads
-  hal call <plugin> <method> [args…]  run a plugin's own command (e.g. `hal call tasks help`)
+  hal call <plugin> <method> [args…]  run a plugin's own command (e.g. `hal call github-pr help`)
   hal status [id]                   plugins: state, source, which build (when, git commit, worktree), errors
   hal panels                        layouts, panels, and the kinds of reference plugins show
   hal new <name> [idea…]            scaffold a plugin (opened in a pane); prints its folder

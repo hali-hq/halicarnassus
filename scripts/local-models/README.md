@@ -12,7 +12,7 @@ Ollama server (`ollama serve`) with the models pulled.
   `hal.local` provider runs a thread: its own system prompt, state block, labelled question
   and seven tools (read from a running app with `hal call local prompt`, so set `HAL_CLI`
   and `HAL_DATA_DIR` for a test instance), over the OpenAI-compatible API. Tool calls get
-  canned results; nothing touches the app's threads or tasks. Results go to `$BENCH_DIR`
+  canned results; nothing touches the app's threads or issues. Results go to `$BENCH_DIR`
   (default `/tmp/local-llm-provider`); the snapshot is read from `$SNAPSHOT_DIR` (default
   `/tmp/local-llm`).
 - `summary.py`: per model, which questions passed and Ollama's timings (`bench.py`

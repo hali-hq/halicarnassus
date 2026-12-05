@@ -3,6 +3,8 @@
 import glob, json, os, re
 
 OUT = os.environ.get("BENCH_DIR", "/tmp/local-llm")
+# Filing tools: create_issue now, create_task in results from before the tracker moved.
+FILE_TOOLS = {"create_issue", "create_task"}
 
 def ok(key, r):
     calls = r["calls"]
@@ -13,10 +15,10 @@ def ok(key, r):
     if key == "read":
         return any(c["name"] == "read_thread" and str(c["args"].get("id", "")).startswith("8db3cc65") for c in calls)
     if key == "act":
-        return any(c["name"] == "create_task" and "halicarnassus" in str(c["args"].get("project", ""))
+        return any(c["name"] in FILE_TOOLS and "halicarnassus" in str(c["args"].get("project", ""))
                    and "sidebar" in str(c["args"].get("title", "")).lower() for c in calls)
     if key == "ask-project":
-        return "create_task" not in names and "?" in r["answer"]
+        return not FILE_TOOLS & set(names) and "?" in r["answer"]
     if key in ("escalate", "escalate-hard"):
         return "escalate" in names
     if key == "here":

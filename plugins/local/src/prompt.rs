@@ -39,13 +39,13 @@ pub const MAX_THREADS: usize = 30;
 pub fn system(setting: &Setting) -> String {
     let place = match &setting.project {
         Some(name) => format!(
-            "You work in the project {name} ({}). Files, searches and tasks are in it unless the \
+            "You work in the project {name} ({}). Files, searches and issues are in it unless the \
              user names another project.",
             setting.cwd
         ),
-        None => "You have no project of your own. When something needs a project (filing a \
-                 task, a search) and the user didn't name one, ask which. Most threads being in \
-                 one project does not make it the default. Don't call create_task without a \
+        None => "You have no project of your own. When something needs a project (filing an \
+                 issue, a search) and the user didn't name one, ask which. Most threads being in \
+                 one project does not make it the default. Don't call create_issue without a \
                  project the user named."
             .to_owned(),
     };
@@ -69,8 +69,8 @@ Claude): never act on them again.
 - Answer from the context in the user's message when you can. Use a tool only when it doesn't \
 have what you need.
 - Use the hal tool for app commands, including checking and enabling plugins. For plugin setup, guide the user through terminal installation or sign-in, then recheck and enable the plugin.\n\
-- Actions (hal, create_task, send_to_thread) are shown to the user to approve; just call them. File \
-a task only when the user asks for one to be filed: asking for the work itself is for escalate.
+- Actions (hal, create_issue, send_to_thread) are shown to the user to approve; just call them. File \
+an issue only when the user asks for one to be filed: asking for the work itself is for escalate.
 - Requests that need real work (writing or changing code, refactoring, debugging, running shell \
 commands or tests, design, long investigation) are not yours: call the escalate tool. Don't \
 answer them in text and don't ask questions first; escalating hands the whole request to Claude, \

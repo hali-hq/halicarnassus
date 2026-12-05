@@ -82,6 +82,12 @@ const TERMINAL: &str = "terminal:new";
 /// The terminal plugin's tabbed panel, gone since terminals became panes:
 /// a saved pane showing it starts a terminal instead ([`TERMINAL`]).
 const OLD_TERMINAL_PANEL: &str = "panel:hal.terminal/terminal";
+/// The panels of this repository's old Tasks plugin, gone since its tracker
+/// moved to GitHub Issues: a saved pane showing one shows the issues instead
+/// ([`ISSUES`]).
+const OLD_TASKS_PANELS: &str = "panel:halicarnassus.tasks/";
+/// The GitHub PR plugin's Issues pane.
+const ISSUES: &str = "panel:hal.github-pr/issues";
 
 const FILES: &str = "panel:hal.files/files";
 

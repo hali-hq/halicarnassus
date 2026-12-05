@@ -31,7 +31,9 @@ use hal_sdk::{
 mod api;
 mod claims;
 mod cli;
+mod mentions;
 mod model;
+mod old_tasks;
 mod ops;
 mod optable;
 pub(crate) mod pane;
@@ -136,6 +138,16 @@ pub(crate) struct Issues {
     pub(crate) shown: HashMap<String, Shown>,
     /// Per view: what it shows.
     pub(crate) views: HashMap<u64, view::Ui>,
+    /// An issue `open-issue` asked for before an Issues pane was there to
+    /// show it: the next pane that draws opens it.
+    /// When it was asked for, so one no pane showed doesn't open later.
+    pub(crate) pending_open: Option<(u64, u64)>,
+    /// By folder: the repository its clone configures for issues
+    /// (`hal.issues-repo`), read once.
+    configured: HashMap<String, Option<Repo>>,
+    /// What's offered to `@`-mention now: the folder, its repository and
+    /// when its list was read (None: nothing).
+    pub(crate) offered: Option<(String, Repo, u64)>,
 }
 
 fn read(path: &str) -> Result<Vec<u8>, String> {
@@ -502,6 +514,26 @@ impl Issues {
 
     // ---- Views' reads ----------------------------------------------------------------
 
+    /// The repository `folder`'s clone configures for issues
+    /// (`hal.issues-repo`): only those offer their issues to `@`-mention,
+    /// so a clone that didn't opt in costs no GitHub reads. Read once per
+    /// folder (a few small files) and kept while the plugin runs, so a clone
+    /// configured later offers them after the plugin reloads; not read at
+    /// all without read-files.
+    pub(crate) fn configured_repo(&mut self, folder: &str) -> Option<Repo> {
+        if let Some(known) = self.configured.get(folder) {
+            return known.clone();
+        }
+        files_readable().ok()?;
+        let repo = target::locate(folder, &read).and_then(|checkout| {
+            let text = read(&format!("{}/config", checkout.common)).ok()?;
+            let config = target::parse_config(&String::from_utf8_lossy(&text));
+            config.issues_repo.as_deref().and_then(Repo::parse)
+        });
+        self.configured.insert(folder.to_owned(), repo.clone());
+        repo
+    }
+
     /// Read a repository's list for a view if it's due.
     pub(crate) fn want_list(&mut self, repo: &Repo, state: &str, force: bool) {
         let now = host::now();
@@ -640,6 +672,9 @@ impl Issues {
     ) -> Result<String, String> {
         let cwd = &caller.cwd;
         let (from_url, n) = if method == "issue-show" { Self::number(args)? } else { (None, 0) };
+        // An old tracker id names its repository's issue: only read from there.
+        let old_id = args.positional.first().filter(|a| old_tasks::is_task_id(a.trim()));
+        let from_url = from_url.filter(|_| old_id.is_none());
         let repo = match named.or(from_url) {
             Some(repo) => repo,
             None => {
@@ -653,6 +688,15 @@ impl Issues {
                 })?
             }
         };
+        if let Some(id) = old_id
+            && repo.to_string() != old_tasks::REPO
+        {
+            return Err(format!(
+                "{id} is an id of {}'s old tracker, and this reads {repo}. Give the issue's \
+                 number.",
+                old_tasks::REPO
+            ));
+        }
         let thread = caller.thread.clone().unwrap_or_default();
         let fp = Self::fingerprint(method, &repo, &thread, args);
         if let Some(op) = args.get("op").and_then(|id| self.ops.get(id))

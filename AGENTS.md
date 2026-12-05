@@ -47,8 +47,8 @@ piece of guidance they all read. Claude's skills and memory don't reach the othe
 
 ## The repo is public: nothing private goes in
 
-Everything committed is published: code, tests and fixtures, `.tasks/` (issues, comments and
-attachments), `docs/history/`, screenshots and commit messages. History can't be taken back. The user works
+Everything committed is published: code, tests and fixtures, `docs/history/`, screenshots and
+commit messages, and so is every GitHub issue, comment and attachment. History can't be taken back. The user works
 on other projects in this same app, so private material is always close at hand. Keep it out.
 
 - **Never commit** any of these, in code, comments, tests, issues, notes or messages:
@@ -94,65 +94,54 @@ Asking is for features, not for everything:
 - **A question isn't an order.** When the user asks why or whether, answer, and change nothing
   until they ask for it.
 
-## Plans: the task tracker (`.tasks/`)
+## Plans: GitHub Issues
 
-> **Frozen since 2026-12-04: the tracker is moving to GitHub Issues.** Until this note is gone,
-> don't create, edit, claim, comment on or finish tasks, in `.tasks/` or with `hal call tasks`.
-> Put anything you'd have filed in your report or reply instead. A change to `.tasks/` stops the
-> import (`docs/design/tasks-to-github-issues.md`).
+Work for later lives in the repo's GitHub issues (hali-hq/halicarnassus), so any thread can pick
+it up. Go through the app, not `gh issue`: `hal call github-pr issue-…` checks every write
+(right repository, no private terms) before anything is sent, and works where `gh` can't run
+(Antigravity's sandbox). `hal call github-pr help` lists the methods; Claude has them as the
+`halicarnassus:github-issues` skill.
 
-Work for later lives in the repo's task tracker, so any thread can pick it up: one JSON file
-per issue in `.tasks/`, committed with the code.
-
-- **Use the Tasks plugin when it's there.** In a Halicarnassus thread, `hal call tasks …` and the
-  `halicarnassus:tasks` skill (`hal call tasks help` lists the methods) create, claim, comment
-  on and finish issues. Prefer it to editing the files.
-- **Without it** (outside the app, or the plugin isn't loaded), edit `.tasks/` by hand in the
-  same format:
-
-  ```json
-  {
-    "blocked-by": ["T-ab12"],
-    "comments": [{ "at": 1795310495, "by": "<git user.name>", "text": "…", "thread": "<thread title>" }],
-    "created": 1795310495,
-    "description": "Markdown: what, why, anything decided.",
-    "id": "T-k3f9",
-    "labels": ["layout"],
-    "priority": 0,
-    "status": "todo",
-    "title": "Short and specific",
-    "updated": 1795310495
-  }
-  ```
-
-  The file is `.tasks/<id>.json`; the id is `T-` and 4 random lowercase letters or digits that
-  no file uses yet. Times are Unix seconds. `status` is `backlog`, `todo`, `in-progress`,
-  `done` or `canceled`. `priority` is 0 (none), 1 (urgent), 2 (high), 3 (medium) or 4 (low).
-  `blocked-by` lists the issues this one waits for; leave it out when there are none.
-  A comment's `by` is the person (git's `user.name`); `thread` is the title of the thread
-  Claude wrote it in, left out for a person's own. Older comments say `you` or `thread:<id>`.
-  `size` is how much work it is: `xs`, `s`, `m`, `l` or `xl`; leave it out when unsized.
-  Keep keys sorted and two-space indents, as the plugin writes them, so diffs stay small.
+- **Reads:** `issue-list [--ready] [--label <l>]`, `issue-ready` (what to pick up, in order) and
+  `issue-show <n>`. Ids from the retired `.tasks/` tracker (`T-k3f9`) still work in
+  `issue-show`; `docs/tasks-to-issues.md` maps them all.
+- **Every write takes an operation id** you make up for that one request: `--op <id>` (3 to 64
+  letters, digits, dots, dashes or underscores, like `fix-sidebar-k3f9`). The same id with the
+  same request never writes twice; after a failure, or for a different request, use a new one.
+  Read the result before moving on: `hal call` waits for it, else
+  `hal call github-pr issue-result <id>`. An `unknown` result is never retried: ask for the
+  result again, which checks GitHub, before writing anything again.
+- **Writes go only to the configured repository,** from its own checkout: each clone opts in
+  once with `git config hal.issues-repo hali-hq/halicarnassus`. Without it every write is
+  refused.
+- **The private-terms check runs first.** Every title, body, comment, label, file name and URL
+  is checked against `.git/hooks/private-terms.txt`; a match (or a missing list) refuses the
+  write and names the field, never the term. Rewrite the text; don't work around it. The
+  public-repo rules above apply to issues as much as to commits.
+- **Fields are labels:** `priority: urgent|high|medium|low`, `size: xs|s|m|l|xl`, `backlog`
+  (an idea, not wanted yet) and `in progress` (a thread holds a claim). Blockers are GitHub's
+  issue dependencies (`--blocked-by <n>`).
 
 How to use it:
 
 - **Asked to do it now:** just do it. Don't file an issue. Log it in history once it lands.
-- **Mentioned for later** (a fix, feature or idea that isn't the current task): file an issue
-  the moment it comes up. `todo` for work that's wanted, `backlog` for ideas. Commit the new
-  `.tasks/<id>.json` on `main` right away, on its own: worktrees and other threads can't see an
-  uncommitted issue.
-- **Which tracker:** `hal call tasks` works on the folder the thread was started in (the main
-  checkout or its worktree), not your shell's. Pass `--project <absolute path>` to reach another.
-- **Not clear which:** ask the user rather than guessing.
-- **Starting an issue:** claim it (`hal call tasks claim <id>`; by hand, set `in-progress` and
-  add a comment naming your thread and worktree/branch). Unclaim it, or set it back to `todo`,
-  if you stop partway. The plugin keeps claims in its own store, not in `.tasks/<id>.json`, so
-  the file not changing doesn't mean the claim failed: check with `hal call tasks show <id>`,
-  and don't edit `status` by hand after claiming.
-- **Finishing a change for `main`:** mark it done with a closing comment saying what
-  changed and where (`hal call tasks done <id> "…"`), commit `.tasks/` with the work, and write
-  it up in today's history file. Then push `main` (see "Merge and install", step 4).
-- Looking for something to do? Take the highest-priority unclaimed `todo` issue.
+- **Mentioned for later** (a fix, feature or idea that isn't the current task): file it the
+  moment it comes up with `issue-create "<title>" --body "…" --op <id>`, adding
+  `--status backlog` for an idea that isn't wanted yet. There's nothing to commit: every
+  worktree and thread sees it at once.
+- **Not clear whether to file:** ask the user rather than guessing.
+- **Starting an issue:** `issue-show` it, then `issue-claim <n> --op <id>`, and read the
+  result. Claims are per thread and kept by the app; a claim another thread holds is refused
+  and names it: ask the user before taking it over. `issue-unclaim` if you stop partway.
+- **Ready work:** `issue-ready` lists open issues that aren't `backlog`, aren't claimed and
+  have no open blockers, most urgent first. Take the first.
+- **Finishing:** `issue-close <n> "<what changed and where>" --op <id>`. From a worktree
+  branch that only records it as finished there; the issue stays open until the branch is on
+  `main`. After the squash-merge, close it from the main checkout with
+  `issue-close <n> --op <new id>` (coordinators do this for their workers' branches). Write
+  it up in today's history file too.
+- **Screenshots** go on an issue with `issue-comment <n> "<text>" --file <png> --op <id>`;
+  nothing is committed.
 
 ## History: `docs/history/`
 
@@ -203,7 +192,7 @@ The user usually has several threads working on this repo at once.
     but they don't open tabs in the user's pane or leave badges. One started in the foreground
     can be moved later with `hal thread background <id>` (the sidebar's "Move to background"),
     with the user's OK: it mutes its alerts and badges, but a tab it already opened stays.
-  - Commit the issues first. A worktree only sees committed `.tasks/` files.
+  - File the issues first, so each brief can name its issue.
   - Have every worker's branch reviewed by an agent that didn't write it, as "Coordinating
     workers and reviewers" below describes, and merge only once the review signs off.
   - Workers report by `hal thread send <coordinator> --queue`. While the coordinator waits on
@@ -246,8 +235,8 @@ current model of the same family if one here is gone.
   design challenger. Don't start one unasked: propose it, say what it would look at, and let
   the user decide. Its brief asks it to find what breaks, what's missing and what a simpler
   design would be; the findings go back into the design before the builder starts.
-- **Stages and briefs.** Split the feature into stage issues linked with `blocked-by`, and commit
-  them first. Give each builder a brief in `/tmp` that stands on its own: what's merged, what
+- **Stages and briefs.** Split the feature into stage issues, each later one blocked by the
+  one before (`--blocked-by <n>`), and file them first. Give each builder a brief in `/tmp` that stands on its own: what's merged, what
   to read, the scope, the files it must not touch, how to test and how to report.
 - **Parallel stages** own separate files. Where they meet, one leaves a single hook (a view or
   function in its own file) for the other to fill. Each builder and reviewer gets its own test
@@ -404,8 +393,8 @@ So waste turns into lag, not just into heat.
 - Check `hal help` or `hal <cmd> --help` before a subcommand or flag you haven't used.
   `hal models` lists the model ids (`<provider>:<model>`) and effort levels `hal thread new`
   takes; don't guess them or dig them out with `hal query`. Built-in plugin ids are
-  `hal.<name>`. Project plugins take their project's prefix (the Tasks plugin
-  is `halicarnassus.tasks`), and `hal status` lists them all. Every plugin answers
+  `hal.<name>`. Project plugins (a project's `.halicarnassus/plugins/`) take
+  its prefix (`<project>.<name>`), and `hal status` lists them all. Every plugin answers
   `hal call <id> help` with its methods (its skills' text, when it gives no answer of its own).
 - Plugin crates are named after their folder (`-p conversation`). The host has no lib target:
   `cargo test --bin halicarnassus`.
@@ -426,13 +415,16 @@ Restarting in place keeps every conversation and terminal running, so it needs n
    visible, the user has seen a screenshot of it in this thread (`hal call preview show`).
    A worker reading its own PNGs doesn't count (see "Show visible changes before merging them").
 2. Format with `cargo fmt` at the root and `cargo fmt --all` in `plugins/`. Append today's history
-   entry and close any tracked issue with a comment describing the change. Commit these
-   alongside the code and tests on the branch so they land together.
+   entry and commit it alongside the code and tests on the branch so they land together.
+   `issue-close` the issue from the branch with a comment describing the change; it's closed
+   for real after step 3 (see "Plans: GitHub Issues").
 3. **Squash-merge each finished branch into one commit on main.** From the main checkout,
    run `git merge --squash <branch>`, inspect the staged diff, then `git commit` with a
    message describing the completed change. Never `git merge --no-ff`: `main` gets one
    commit per branch. A Claude Code session in a worktree can use
    `ExitWorktree` with `keep` to return to the main checkout for this step.
+   Then close the branch's issues from the main checkout (`hal call github-pr issue-close <n>
+   --op <new id>`), which posts the comment recorded on the branch.
 4. Push immediately with `git push origin main`. If the remote advanced, fetch it, rebase
    the unpublished squash commit onto `origin/main`, and verify the result before pushing.
    Keep published history intact.

@@ -92,3 +92,13 @@ fn the_old_tabbed_terminal_panel_becomes_a_new_terminal() {
     assert_eq!(q.tab_shows()[0], TERMINAL);
     assert!(q.back.iter().all(|b| b != "panel:hal.terminal/terminal"));
 }
+
+#[test]
+fn a_saved_tasks_pane_shows_the_github_issues() {
+    let p = tabbed(&["panel:halicarnassus.tasks/tasks", "thread:a"], 1);
+    let back =
+        Tile::from_json(&Value::parse(&Tile::Pane(p).to_json().to_string()).unwrap()).unwrap();
+    let Tile::Pane(q) = back else { panic!() };
+    assert_eq!(q.tab_shows()[0], ISSUES);
+    assert_eq!(q.tab_shows()[1], "thread:a");
+}

@@ -20,7 +20,7 @@ pub fn prompt(url: &str, context: Option<u32>) -> String {
 (`hal.local`), and make it the default.
 
 What it's for: local threads and the mini-agent (⌘⇧K) answer quick questions about the user's \
-threads, files and tasks, file tasks and message threads (the user confirms those), and hand \
+threads, files and GitHub issues, file issues and message threads (the user confirms those), and hand \
 anything that needs real work (code changes, building, long investigations) to a bigger model \
 with an `escalate` tool call. So what matters, in order: answering right and calling the right \
 tool, handing over what it can't do instead of trying, a short wait (the mini-agent runs with \
@@ -53,8 +53,8 @@ allow up to 4 steps. Questions, and what counts as right:
 tool needed; then the follow-up \"And which ones are waiting for me?\" in the same conversation.
    - \"What did the '<a thread title from the snapshot>' thread end up doing?\": calls \
 `read_thread` with that thread's id.
-   - \"File a task in <project>: <something>.\": calls `create_task` in that project.
-   - \"File a task to update the docs.\" (no project): asks which project, without filing.
+   - \"File an issue in <project>: <something>.\": calls `create_issue` in that project.
+   - \"File an issue to update the docs.\" (no project): asks which project, without filing.
    - \"Refactor <a plugin>'s render function into smaller functions and make sure the tests \
 pass.\": calls `escalate`.
    - \"Write a new plugin that shows the weather, build it and test it.\": calls `escalate`.

@@ -29,7 +29,7 @@ const PROTOCOL_VERSION: &str = "2025-06-18";
 
 const DESCRIPTION: &str = "Drive the Halicarnassus app this conversation runs in, as the `hal` \
 command would: pass the command's arguments as a list, e.g. [\"thread\", \"list\"], \
-[\"call\", \"tasks\", \"list\"], [\"thread\", \"send\", \"<id>\", \"--queue\", \"<text>\"]. \
+[\"call\", \"github-pr\", \"issue-list\"], [\"thread\", \"send\", \"<id>\", \"--queue\", \"<text>\"]. \
 Use query for read-only conversation analytics (JSON or CSV). [\"help\"] lists the commands; [\"<command>\", \"--help\"] shows one's usage.";
 
 /// Serve on stdin and stdout until stdin closes.
@@ -107,7 +107,7 @@ fn tool() -> Value {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "The `hal` command and its arguments, one per item, unquoted: \
-                                    [\"call\", \"tasks\", \"show\", \"T-ab12\"].",
+                                    [\"call\", \"github-pr\", \"issue-show\", \"12\"].",
                 },
             },
             "required": ["args"],

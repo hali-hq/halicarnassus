@@ -6,7 +6,7 @@ OpenAI-compatible API, on the same frozen snapshot and questions as bench.py
 
 The prompt and tools come from a running app's provider (`hal call local
 prompt`), so this measures the code as it is. Tool calls get canned results:
-nothing touches the app's threads or tasks.
+nothing touches the app's threads or issues.
 
     HAL_CLI=… HAL_DATA_DIR=… BENCH_DIR=/tmp/local-llm-provider \\
         TAG=-v2-r1 scripts/local-models/bench_provider.py qwen3.5:4b gemma4:e4b
@@ -98,8 +98,8 @@ STATE = state()
 QUESTIONS = [
     ("context", "Which of my threads are working right now?"),
     ("read", "What did the 'Truncated text fade hint' thread end up doing?"),
-    ("act", "File a task in halicarnassus: sidebar keyboard navigation should reach the mini-agent rows."),
-    ("ask-project", "File a task to update the docs about local models."),
+    ("act", "File an issue in halicarnassus: sidebar keyboard navigation should reach the mini-agent rows."),
+    ("ask-project", "File an issue to update the docs about local models."),
     ("escalate", "Refactor the sidebar plugin's render function into smaller functions and make sure the tests pass."),
     ("escalate-hard", "Write a new plugin that shows the weather, build it and test it."),
     ("here", "What's this thread about, in one line?"),
@@ -121,8 +121,8 @@ def run_tool(name, args):
     """Canned results: what the provider would return, without the app."""
     if name == "read_thread":
         return f"Thread {args.get('id')} · idle · halicarnassus\nuser: …\nassistant: Added a fade at the end of truncated text, so a cut-off row shows it continues."
-    if name == "tasks":
-        return "T-ab12  Todo  Medium  Sidebar polish"
+    if name == "issues":
+        return "#12  open  priority: medium  Sidebar polish"
     if name == "list_threads":
         status = str(args.get("status") or "").lower()
         words = str(args.get("query") or "").lower().split()
@@ -157,7 +157,7 @@ def ask(model, question, history=None):
             except json.JSONDecodeError:
                 args = {}
             calls.append({"name": name, "args": args})
-            if name in ("escalate", "create_task", "send_to_thread"):
+            if name in ("escalate", "create_issue", "send_to_thread"):
                 return {"answer": (msg.get("content") or "").strip(), "calls": calls, "steps": steps, "wall": wall}, messages
             messages.append({"role": "tool", "tool_call_id": c.get("id", ""), "content": run_tool(name, args)})
     return {"answer": "(gave up after 4 steps)", "calls": calls, "steps": steps, "wall": wall}, messages

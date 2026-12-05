@@ -1,6 +1,6 @@
 # Contributing to Halicarnassus
 
-This guide covers how Halicarnassus is built, how its host and WebAssembly plugin architecture fit together, how to test changes, and how releases work. For workflow conventions, task tracking (`.tasks/`), performance rules, and history logs, see [`AGENTS.md`](AGENTS.md).
+This guide covers how Halicarnassus is built, how its host and WebAssembly plugin architecture fit together, how to test changes, and how releases work. For workflow conventions, issue tracking (GitHub Issues, through `hal call github-pr`), performance rules, and history logs, see [`AGENTS.md`](AGENTS.md).
 
 ## Architecture
 

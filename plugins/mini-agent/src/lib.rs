@@ -28,7 +28,7 @@
 //! - **Model:** ⌥M picks another for the next question only.
 //! - **Files:** dropped on the window or pasted into its input, they wait
 //!   as chips under it and go with the next question as paths ([`files`]),
-//!   which the model opens or puts on a task. ⌫ in an empty input takes off
+//!   which the model opens or puts on a GitHub issue. ⌫ in an empty input takes off
 //!   the last one.
 //! - **Hand-off:** ⌘↵ picks a project and starts a normal thread there with
 //!   the question and the answer so far.
@@ -932,7 +932,7 @@ conversation ({}); there's one a day.
 Be brief: a few lines, no preamble. Answer, then stop.
 
 You stand above every project: you have none of your own (your folder is Hal's data folder). \
-Never assume one. When something needs a project (filing a task, starting a thread) and the user \
+Never assume one. When something needs a project (filing an issue, starting a thread) and the user \
 didn't name it, ask which, offering the likely ones.
 
 A message may start with a `<focused-thread …/>` line: the thread the user was in when they \
@@ -945,15 +945,15 @@ entries (start small, read further only if you need to); also `views`, `status`,
 `notifications`, `log`. Threads titled \"Mini-agent · …\" are you: leave them out of answers \
 about the user's threads.
 - {files}{docs}
-- A project's tasks, with the `hal` tool: `[\"call\", \"tasks\", \"list\", \"--project\", \
-\"<project>\"]` (or `show <id>`, `help`). `<project>` is its folder or its name as `thread list` \
-shows it; you have no project of your own, so always name one.{earlier}
+- A project's GitHub issues, in the shell from its folder: `cd '<folder>' && hal call github-pr \
+issue-list` (or `issue-ready`, `issue-show <n>`, `help`). `<folder>` is the project's folder as \
+`thread list` shows it; you have no project of your own, so always name one.{earlier}
 
-Anything that changes something (messaging, stopping or starting a thread, filing or editing a \
-task, opening panes, any other command) shows the user a card to allow or skip before it runs. \
+Anything that changes something (messaging, stopping or starting a thread, filing or editing an \
+issue, opening panes, any other command) shows the user a card to allow or skip before it runs. \
 So don't ask in text first: make the call, and the card asks. If they skip it, stop or offer \
-something else. To file a task: the `hal` tool with `[\"call\", \"tasks\", \"create\", \"<title>\", \
-\"--description\", \"…\", \"--project\", \"<project>\"]`. To message a thread: the `hal` tool with `[\"thread\", \"send\", \"<id>\", \
+something else. To file an issue: `cd '<folder>' && hal call github-pr \
+issue-create '<title>' --body '…' --op <a new id>` in the shell (`help` says what the id is). To message a thread: the `hal` tool with `[\"thread\", \"send\", \"<id>\", \
 \"<text>\"]`.
 
 Don't edit files and don't start subagents. When a request needs real work (code changes, a long \

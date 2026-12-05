@@ -282,7 +282,7 @@ every save; `hal status <id>` says when it's on.)
 
 The `hal` tool (`mcp__hal__hal`) talks to the running app. Use it rather than guessing. Its
 input is a command's words as a list: `{{"args": ["thread", "list"]}}`,
-`{{"args": ["call", "tasks", "show", "T-ab12"]}}`, one word per item and no shell quoting. Below,
+`{{"args": ["call", "github-pr", "issue-show", "12"]}}`, one word per item and no shell quoting. Below,
 `hal thread list` means the tool with `["thread", "list"]`. Load its schema the first time with
 ToolSearch (`select:mcp__hal__hal`). It's your tool, not the user's: don't hand them `hal`
 commands or ids unless they ask about it.
@@ -295,7 +295,7 @@ Reading state, `build`, `restart`, `call` and the commands that drive the window
 asking; `grant`, `revoke`, `reset`, `merge`, `place`, `layout`, `new`, `customize`,
 `thread new` and `thread send` need the user's go-ahead (or auto mode's). A thread's own rules
 name commands by their first words: `--deny 'hal(thread send)'` keeps a thread from
-sending, through the tool and the CLI alike; `hal(call tasks done)` covers one plugin method.
+sending, through the tool and the CLI alike; `hal(call github-pr issue-close)` covers one plugin method.
 
 - `hal thread …` starts and talks to other threads in the app, which the user sees in
   the sidebar: `hal thread new [--cwd DIR] [--model M] [--wait] <prompt…>`
@@ -516,9 +516,9 @@ Read these before writing code:
   app lists it (`surface-info.phone-scope`): `App` in the drawer, opened full screen, with
   `view.project` and `view.thread` `None` (token usage, schedules); `Project` beside a
   conversation in a project, for every project or only in its own for a project plugin that
-  isn't `app_wide` (Tasks); `Thread` beside a conversation after the project's, with
+  isn't `app_wide`; `Thread` beside a conversation after the project's, with
   `view.thread` the conversation's id and `view.project` its project (its changes, its agents).
-  Show what they name, ahead of the workspace (Tasks uses `view.project` as its repo); both are
+  Show what they name, ahead of the workspace (GitHub issues use `view.project` as their repository); both are
   `None` in the Mac's window. `.panel_icon("<panel>", "<icon>")` names the built-in icon it's
   listed with (`surface-info.icon`). Windows and panels without a phone layout never reach the
   phone. `.phone_only("<panel>")` / `.phone_only_in("<panel>", scope)` instead makes a panel the
@@ -785,7 +785,7 @@ files. The ⌘K window *Import conversations…* lists every importer's offers.
 A plugin can be driven by an agent: implement `Plugin::call(method, args, caller)`, which
 `hal call <plugin-id> <method> [args…]` runs (the tool with `["call", "<plugin-id>", "<method>",
 …]`; `<plugin-id>` may be just its last part,
-`tasks` for `halicarnassus.tasks`). `caller` has the calling thread's id and folder; the `Ok`
+`github-pr` for `hal.github-pr`). `caller` has the calling thread's id and folder; the `Ok`
 or `Err` text is returned to the agent. Declare a skill in the manifest with
 `.skill(name, description, body)` to teach the methods: Claude Code loads it as `halicarnassus:<name>`, and only the description sits in context until it's used.
 Keep the description to when it applies.
@@ -805,12 +805,12 @@ folder), and its answer isn't returned. The composer takes `insert <text>` and
 `host::call_plugin("hal.composer", "mention", &[path])`.
 
 A plugin can add to the composer's `@` popup: `host::set_mentionables(&MentionSource {{ kind:
-"task", name: "Tasks", icon, folders, open_method: "open", items, .. }})`, where each
-`Mentionable` has a `token` (`T-k3f9`), a `title` and `detail` for the popup row, a `label` for
+"issue", name: "Issues", icon, folders, open_method: "open-issue", items, .. }})`, where each
+`Mentionable` has a `token` (`12`), a `title` and `detail` for the popup row, a `label` for
 its chip, an `icon` (empty: the source's), and `context` that's sent to the agent with a message
-that mentions it. The composer writes `@task:T-k3f9`, draws it as a chip (a click runs your
+that mentions it. The composer writes `@issue:12`, draws it as a chip (a click runs your
 `open_method` with the token), and appends a `<mention-context …>` block. Sent messages show
-it as a chip too, with the label and icon you offer now (a task marked done changes every chip
+it as a chip too, with the label and icon you offer now (an issue that's claimed changes every chip
 for it), and a click runs `open_method` again. Offer them again whenever they change (they're
 dropped when your plugin reloads); no items withdraws them. `folders` limits them to threads
 in those folders (e.g. a repository's checkouts). Add `.draggable_mention(kind, token)` to an

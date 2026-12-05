@@ -2,7 +2,7 @@
 //! and `/command` completion, image attachments, and the toolbar (model and
 //! effort, permission mode, context-window meter, send/stop). `@` also offers
 //! threads and what plugins offer to mention (`host::mentionables`, e.g.
-//! `@task:T-k3f9`), whose context goes to Claude with the message.
+//! `@issue:12`), whose context goes to Claude with the message.
 //!
 //! Several composers can be mounted at once (one per conversation pane); everything that
 //! isn't the draft text itself (which lives in the host's input) is kept per
@@ -2899,16 +2899,25 @@ fn completion_popup(thread: &str, c: &Completion) -> El {
                 .rounded(8.)
                 .when(selected, |d| d.bg("surface-hover"))
                 .hover(|s| s.bg("surface-hover"))
+                .overflow_hidden()
                 .on_click(format!("pick:{i}:{thread}"))
-                .child(icon(&item.icon).size(14.).text_color(if selected {
+                .child(icon(&item.icon).size(14.).flex_none().text_color(if selected {
                     "accent"
                 } else {
                     "text-faint"
                 }))
-                .child(text(item.label.clone()).flex_none().text_sm().text_color("text").nowrap())
+                // Both shrink to fit, the label (a long issue or thread
+                // title) much sooner than the detail (`#12 · high`, a folder).
+                .child(
+                    text(item.label.clone())
+                        .shrink(4.)
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .text_color("text"),
+                )
                 .child(
                     text(item.detail.clone())
-                        .flex_1()
                         .min_w_0()
                         .truncate()
                         .text_xs()

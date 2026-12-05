@@ -7,13 +7,13 @@ use hal_sdk::json::Value;
 use super::claims::{Claim, Claims};
 use super::model::{self, Issue, Repo};
 use super::ops::{Cmd, EditPlan, For, Run, What, object, strings};
-use super::ready;
+use super::{old_tasks, ready};
 
 pub(crate) const SKILL_NAME: &str = "github-issues";
 
 pub(crate) const SKILL_DESCRIPTION: &str = "Use to read, file, claim, comment on or close the \
-project's GitHub issues through the app (`hal call github-pr issue-…`), or to find ready work \
-in them.";
+repository's GitHub issues through the app (`hal call github-pr issue-…`), to find ready work \
+in them, or to attach a screenshot to one.";
 
 pub(crate) const SKILL: &str = r#"# GitHub issues through Hal
 
@@ -67,7 +67,8 @@ but don't need it.
   what it blocks, its claim and its latest 100 comments.
 
 Reads go to the repository configured for this checkout, else its `origin`; `--repo` reads
-any repository `gh` can see. `<n>` is a number, `#12`, or the issue's URL.
+any repository `gh` can see. `<n>` is a number, `#12`, or the issue's URL; in
+hali-hq/halicarnassus, an id of its old `.tasks/` tracker (`T-k3f9`) reads the issue it became.
 
 ## Writing
 
@@ -235,10 +236,15 @@ impl Args {
     }
 }
 
-/// An issue named as `12`, `#12`, `owner/repo#12` or its URL: the repository
-/// when it names one, and the number.
+/// An issue named as `12`, `#12`, `owner/repo#12`, its URL or the old
+/// tracker's id (`T-k3f9`, see [`old_tasks`]): the repository when it names
+/// one, and the number.
 pub(crate) fn parse_issue(s: &str) -> Option<(Option<Repo>, u64)> {
     let s = s.trim();
+    if old_tasks::is_task_id(s) {
+        let (repo, n) = old_tasks::resolve(s)?;
+        return Some((Some(repo), n));
+    }
     if let Some(rest) = s
         .strip_prefix("https://github.com/")
         .or_else(|| s.strip_prefix("http://github.com/"))
@@ -821,6 +827,9 @@ mod tests {
     fn issues_by_number_hash_slug_or_url() {
         assert_eq!(parse_issue("12"), Some((None, 12)));
         assert_eq!(parse_issue("#12"), Some((None, 12)));
+        let hal = Repo::parse(old_tasks::REPO);
+        assert_eq!(parse_issue("T-058q"), Some((hal, 5)));
+        assert_eq!(parse_issue("T-zz00"), None);
         assert_eq!(parse_issue("o/r#3"), Some((Repo::parse("o/r"), 3)));
         assert_eq!(
             parse_issue("https://github.com/o/r/issues/9#issuecomment-1"),

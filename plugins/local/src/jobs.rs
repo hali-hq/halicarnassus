@@ -1,6 +1,6 @@
 //! Running the model's tool calls against the app: looking up what they
 //! name ([`resolve`]) and doing them ([`run`]). Reads of files and threads
-//! answer at once; searches and `hal call tasks` run as processes, whose
+//! answer at once; searches and `hal call github-pr issue-…` run as processes, whose
 //! output is the result ([`finish`]).
 
 use hal_sdk::{
@@ -33,7 +33,7 @@ pub const DEADLINE: &str = "deadline:";
 const SKIP_DIRS: [&str; 7] = [".git", "target", "node_modules", ".build", "dist", "build", ".venv"];
 
 /// A plugin's full id from a `hal call` name: the id itself, or its last
-/// dot-separated part (`tasks` for `halicarnassus.tasks`), as the host
+/// dot-separated part (`github-pr` for `hal.github-pr`), as the host
 /// resolves it.
 pub fn plugin_id(name: &str) -> Option<String> {
     let plugins = host::plugins();
@@ -135,18 +135,33 @@ pub fn resolve(sess: &Sess, call: &Call, no_project: bool) -> Result<Job, String
             Job::Search { query, dir }
         }
         Call::ReadThread { id, last } => Job::ReadThread { id: thread_id(&id)?, last },
-        Call::Tasks { project, id } => {
-            Job::Tasks { dir: project_for(sess, project, no_project, &projects)?, id }
+        Call::Issues { project, id } => {
+            Job::Issues { dir: project_for(sess, project, no_project, &projects)?, id }
         }
-        Call::CreateTask { project, title, description, files } => Job::CreateTask {
+        Call::CreateIssue { project, title, body } => Job::CreateIssue {
             dir: project_for(sess, project, no_project, &projects)?,
+            op: op_id(&title, host::now()),
             title,
-            description,
-            files: files.iter().map(|f| absolute(f, &sess.cwd)).collect(),
+            body,
         },
         Call::SendToThread { id, text } => Job::Send { thread: thread_id(&id)?, text },
         Call::Escalate { reason } => Job::Escalate { reason },
     })
+}
+
+/// An operation id for filing `title` at `now`: the title's first words and
+/// the time, so the same request made again in the same second is the same
+/// operation (filed once). Another request with that title in that second
+/// (a different body) is refused as a reuse of the id, not filed twice.
+fn op_id(title: &str, now: u64) -> String {
+    let words: Vec<String> = title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .take(3)
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let slug: String = words.join("-").chars().take(32).collect();
+    format!("local-{slug}-{now}")
 }
 
 fn which_project(what: &str, projects: &[(String, String)]) -> String {
@@ -169,14 +184,14 @@ fn project_for(
         && let Some(name) = &project
         && !named(&sess.said(), name, projects)
     {
-        return Err(which_project("task", projects));
+        return Err(which_project("issue", projects));
     }
     match project {
         Some(name) => project_dir(&name, &sess.cwd, projects).ok_or_else(|| {
             let names: Vec<&str> = projects.iter().map(|(n, _)| n.as_str()).collect();
             format!("There's no project called {name}. Projects: {}.", names.join(", "))
         }),
-        None if no_project => Err(which_project("task", projects)),
+        None if no_project => Err(which_project("issue", projects)),
         None => Ok(sess.cwd.clone()),
     }
 }
@@ -226,7 +241,7 @@ pub(crate) fn absolute(path: &str, cwd: &str) -> String {
 
 /// [`absolute`], with the home folder given, and `.` and `..` worked out, so
 /// a path can't climb out of a folder it seems to be in.
-fn absolute_in(path: &str, cwd: &str, home: &str) -> String {
+pub(crate) fn absolute_in(path: &str, cwd: &str, home: &str) -> String {
     let path = path.trim();
     let joined = if path == "~" {
         home.to_owned()
@@ -315,8 +330,8 @@ pub fn run(sess: &Sess, key: &str, job: &Job) -> Started {
             started
         }
         Job::Hal { args } => run_hal(sess, key, &sess.cwd, args.clone(), done),
-        Job::Tasks { dir, .. } | Job::CreateTask { dir, .. } => {
-            run_hal(sess, key, dir, job.tasks_args().unwrap_or_default(), done)
+        Job::Issues { dir, .. } | Job::CreateIssue { dir, .. } => {
+            run_hal(sess, key, dir, job.issue_args().unwrap_or_default(), done)
         }
         Job::Escalate { .. } => done(Err("Escalating isn't run as a job.".into())),
     }

@@ -19,9 +19,9 @@ const CLOSE: &str = "</attached-files>";
 const FILE_OPEN: &str = "<file name=\"";
 const FILE_CLOSE: &str = "</file>";
 
-/// For a task, on Claude Code and Codex.
-const ON_A_TASK: &str =
-    "To put one on a task: `--file <path>` on `hal call tasks create` or `comment`.";
+/// For an issue, on Claude Code and Codex.
+const ON_AN_ISSUE: &str =
+    "To put one on a GitHub issue: `--file <path>` on `hal call github-pr issue-comment`.";
 
 /// An attached file: where it is, and what to call it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -103,14 +103,17 @@ pub fn append(question: &str, files: &[File], provider: &str) -> String {
     let hint = match provider {
         flow::LOCAL => "The user attached these files. read_file opens text files. You can't \
                         see images or videos: escalate when the question needs one looked at. \
-                        create_task's `files` puts them on a new task."
+                        To put one on a GitHub issue, comment on it with hal: `call github-pr \
+                        issue-comment <n> <text> --file <path> --op <new id>`."
             .to_owned(),
         CLAUDE => format!(
             "The user attached these files. Open the ones the question needs with Read (it \
-             shows images and PDFs too). {ON_A_TASK}"
+             shows images and PDFs too). {ON_AN_ISSUE}"
         ),
         _ => {
-            format!("The user attached these files. Open the ones the question needs. {ON_A_TASK}")
+            format!(
+                "The user attached these files. Open the ones the question needs. {ON_AN_ISSUE}"
+            )
         }
     };
     let mut out = question.trim_end().to_owned();
@@ -166,7 +169,7 @@ mod tests {
         assert_eq!(split(&sent), ("What's this?".to_owned(), files.clone()));
         // Files alone.
         let alone = append("", &files, flow::LOCAL);
-        assert!(alone.starts_with("<attached-files") && alone.contains("create_task"));
+        assert!(alone.starts_with("<attached-files") && alone.contains("issue-comment"));
         assert_eq!(split(&alone), (String::new(), files));
     }
 

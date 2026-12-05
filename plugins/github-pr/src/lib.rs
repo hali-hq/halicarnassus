@@ -818,6 +818,56 @@ impl Plugin for Prs {
     }
 
     fn on_host_event(&mut self, event: HostEvent) {
+        // A thread switch can change the workspace's repository, and a `gh`
+        // run's end can bring its probe or its issue list.
+        let mentions = matches!(
+            event,
+            HostEvent::ActiveThreadChanged(_)
+                | HostEvent::ProcessExited(_)
+                | HostEvent::PluginsChanged
+        );
+        self.on_host_event_inner(event);
+        if mentions {
+            self.sync_issue_mentions();
+        }
+    }
+
+    fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
+        match method {
+            "open" => {
+                let which = args.first().map(|a| a.trim()).filter(|a| !a.is_empty());
+                if which.is_some_and(|w| w.starts_with('-')) {
+                    return Err(NOT_A_PR.into());
+                }
+                if let Some(key) = which.and_then(Key::parse) {
+                    self.open(&key, false);
+                    return Ok(format!("Showing {key}."));
+                }
+                self.spawn(gh::resolve_args(which), &caller.cwd, Job::Resolve(None))?;
+                Ok(match which {
+                    Some(w) => format!(
+                        "Looking up pull request {w} in {}; it opens once found.",
+                        caller.cwd
+                    ),
+                    None => format!(
+                        "Looking up the pull request of the branch in {}; it opens once found.",
+                        caller.cwd
+                    ),
+                })
+            }
+            "help" => Ok(format!("{SKILL}\n\n{}", issues::SKILL)),
+            "open-issue" => self.open_issue_call(&args),
+            m if m.starts_with("issue-") => self.issues.call(m, args, caller),
+            _ => Err(format!(
+                "Pull requests have no method \"{method}\": there's open [which], help, and the \
+                 issue-* methods (`hal call github-pr help`)."
+            )),
+        }
+    }
+}
+
+impl Prs {
+    fn on_host_event_inner(&mut self, event: HostEvent) {
         match event {
             HostEvent::ProcessOutput((id, _)) if !issues::Issues::owns(&id) => self.heard(&id),
             HostEvent::ProcessExited((id, code)) if issues::Issues::owns(&id) => {
@@ -897,38 +947,6 @@ impl Plugin for Prs {
                 }
             }
             _ => {}
-        }
-    }
-
-    fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
-        match method {
-            "open" => {
-                let which = args.first().map(|a| a.trim()).filter(|a| !a.is_empty());
-                if which.is_some_and(|w| w.starts_with('-')) {
-                    return Err(NOT_A_PR.into());
-                }
-                if let Some(key) = which.and_then(Key::parse) {
-                    self.open(&key, false);
-                    return Ok(format!("Showing {key}."));
-                }
-                self.spawn(gh::resolve_args(which), &caller.cwd, Job::Resolve(None))?;
-                Ok(match which {
-                    Some(w) => format!(
-                        "Looking up pull request {w} in {}; it opens once found.",
-                        caller.cwd
-                    ),
-                    None => format!(
-                        "Looking up the pull request of the branch in {}; it opens once found.",
-                        caller.cwd
-                    ),
-                })
-            }
-            "help" => Ok(format!("{SKILL}\n\n{}", issues::SKILL)),
-            m if m.starts_with("issue-") => self.issues.call(m, args, caller),
-            _ => Err(format!(
-                "Pull requests have no method \"{method}\": there's open [which], help, and the \
-                 issue-* methods (`hal call github-pr help`)."
-            )),
         }
     }
 }

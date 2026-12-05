@@ -24,16 +24,12 @@ const READ_COMMANDS: &[&str] = &["whoami", "status", "panels", "commands", "proc
 /// Plugin methods (`hal call <plugin> <method>`) known to only read, by
 /// plugin (its short and full id). Any plugin's `help` reads too; other
 /// methods ask, whatever their names say (`preview show` opens a window).
-/// Not the tasks plugin's `status`: it sets an issue's. The GitHub PR
-/// plugin's issue reads (`issue-result` only reads an operation, or GitHub
+/// The GitHub PR plugin's issue reads (`issue-result` only reads an operation, or GitHub
 /// to settle one), not its writes or `open` (which opens a pane).
-const READ_METHODS: &[(&[&str], &[&str])] = &[
-    (&["tasks", "halicarnassus.tasks"], &["help", "list", "ls", "show"]),
-    (
-        &["github-pr", "hal.github-pr"],
-        &["help", "issue-list", "issue-ready", "issue-show", "issue-result", "issue-check"],
-    ),
-];
+const READ_METHODS: &[(&[&str], &[&str])] = &[(
+    &["github-pr", "hal.github-pr"],
+    &["help", "issue-list", "issue-ready", "issue-show", "issue-result", "issue-check"],
+)];
 
 /// Whether tool `name` with `input` (its JSON) only reads. `cli` is the
 /// `hal` CLI's full path: in the shell, only it (or a bare `hal`) counts.
@@ -76,7 +72,7 @@ pub fn hal_reads(args: &[String]) -> bool {
 
 /// Whether a shell command only reads: `hal …` that [`hal_reads`] (the CLI
 /// at `cli`, or a bare `hal`), maybe after `cd <folder> &&` (how the
-/// mini-agent, which has no project, reads a project's tasks). Anything
+/// mini-agent, which has no project, reads a project's issues). Anything
 /// with other shell syntax asks.
 pub fn bash_reads(command: &str, cli: &str) -> bool {
     let command = command.trim();
@@ -184,10 +180,7 @@ mod tests {
             "views",
             "log hal.sidebar -n 20",
             "notifications",
-            "call tasks list --ready",
-            "call tasks show T-1",
-            "call tasks",
-            "call halicarnassus.tasks ls",
+            "call someone",
             "call preview help",
             "call github-pr issue-list --ready",
             "call github-pr issue-ready",
@@ -200,8 +193,6 @@ mod tests {
         for act in [
             "thread send abc hello",
             "thread new do it",
-            "call tasks create Thing",
-            "call tasks status T-1 done",
             "call github-pr issue-create Thing --op a-1",
             "call github-pr issue-edit 3 --title X --op a-2",
             "call github-pr issue-comment 3 hi --op a-3",
@@ -239,8 +230,8 @@ mod tests {
     fn only_plain_hal_reads_pass_in_the_shell() {
         let hal = CLI;
         for read in [
-            format!("cd /Users/me/proj && {hal} call tasks list"),
-            format!("cd '/Users/me/My Proj' && '{hal}' call tasks show T-1"),
+            format!("cd /Users/me/proj && {hal} call github-pr issue-list"),
+            format!("cd '/Users/me/My Proj' && '{hal}' call github-pr issue-show 12"),
             "hal thread list".to_owned(),
         ] {
             assert!(bash_reads(&read, CLI), "{read}");
@@ -252,16 +243,16 @@ mod tests {
             // Only the app's CLI, not any program called hal.
             "cd /Users/me/repo && ./hal whoami".to_owned(),
             "/tmp/x/hal whoami".to_owned(),
-            format!("cd /x && {hal} call tasks create \"New thing\""),
-            format!("cd /x && {hal} call tasks list; rm -rf /x"),
-            format!("cd /x && {hal} call tasks list && rm -rf /x"),
-            format!("cd /x && {hal} call tasks list | sh"),
-            format!("cd /x && {hal} call tasks list > /x/out"),
-            format!("cd $(evil) && {hal} call tasks list"),
-            format!("cd /x /y && {hal} call tasks list"),
-            format!("{hal} call tasks list &"),
+            format!("cd /x && {hal} call github-pr issue-create \"New thing\" --op a-1"),
+            format!("cd /x && {hal} call github-pr issue-list; rm -rf /x"),
+            format!("cd /x && {hal} call github-pr issue-list && rm -rf /x"),
+            format!("cd /x && {hal} call github-pr issue-list | sh"),
+            format!("cd /x && {hal} call github-pr issue-list > /x/out"),
+            format!("cd $(evil) && {hal} call github-pr issue-list"),
+            format!("cd /x /y && {hal} call github-pr issue-list"),
+            format!("{hal} call github-pr issue-list &"),
             "git log".to_owned(),
-            "cd /x && 'hal call tasks list".to_owned(),
+            "cd /x && 'hal call github-pr issue-list".to_owned(),
         ] {
             assert!(!bash_reads(&act, CLI), "{act}");
         }
