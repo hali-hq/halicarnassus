@@ -584,6 +584,14 @@ pub struct Thread {
     /// agent took in (ours echoed, or a peer's): a checkpoint right after it
     /// names it.
     took_in_message: bool,
+    /// The turn took in some input since the last one ended: a message of
+    /// ours (echoed, or a `/compact` run), a peer's, or one the CLI made
+    /// (a task notification, a wakeup) or a tool's result. A turn that ends
+    /// without was a slash command's (see [`take_command`]).
+    turn_took_input: bool,
+    /// Tests: act as a session that echoes would, without one.
+    #[cfg(test)]
+    test_echoes: bool,
     /// Imported from another app: where from (see `crate::import`).
     pub imported: Option<ImportOrigin>,
     /// Tokens per API request and per turn (`token-usage`).
@@ -859,6 +867,9 @@ impl Thread {
             checkpoint: None,
             unnamed_from: 0,
             took_in_message: false,
+            turn_took_input: false,
+            #[cfg(test)]
+            test_echoes: false,
             imported: None,
             tokens: TokenLog::default(),
             turns: Vec::new(),
@@ -2038,7 +2049,7 @@ impl Thread {
                 self.items[user_ix].turn_id = Some(turn_id);
                 self.mark_dirty(user_ix);
                 self.tokens_touched();
-                self.written.push_back(Written { id: None, text: Some(wire) });
+                push_written(&mut self.written, None, Some(wire));
                 self.set_running(true, cx);
             }
             Err(err) => {
@@ -2094,7 +2105,7 @@ impl Thread {
             submitted_at_ms,
             envelope,
         });
-        self.written.push_back(Written { id: Some(id), text: Some(wire) });
+        push_written(&mut self.written, Some(id), Some(wire));
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
@@ -2546,7 +2557,11 @@ impl Thread {
     /// CLI just started one for them.
     fn user_echo(&mut self, text: &str, cx: &mut Context<Self>) {
         let echoed = take_echoed(&mut self.written, text);
-        if echoed.is_empty() {
+        // A command's output says only that the command ran; anything else
+        // was a prompt read, even one we couldn't match.
+        let output = is_command_output(text);
+        self.turn_took_input |= !output || !echoed.is_empty();
+        if echoed.is_empty() && !output {
             log!("[thread {}] an echo of nothing it wrote", self.id);
         }
         let mut first_delivered: Option<(usize, Option<u64>)> = None;
@@ -2577,6 +2592,7 @@ impl Thread {
     /// on its own: it joins the transcript, marked with who sent it. Read
     /// while idle, it starts a turn.
     fn peer_message(&mut self, peer: &protocol::PeerMessage, cx: &mut Context<Self>) {
+        self.turn_took_input = true;
         let sender = Self::peer_sender(peer, cx);
         let text = Sender::strip_header(&peer.body).trim().to_owned();
         let user_ix = self.push(ItemKind::User {
@@ -2633,6 +2649,10 @@ impl Thread {
 
     /// The process echoes user messages as it reads them.
     fn echoes(&self) -> bool {
+        #[cfg(test)]
+        if self.test_echoes {
+            return true;
+        }
         self.session.as_ref().is_some_and(AgentSession::replays_user_messages)
     }
 
@@ -2912,6 +2932,7 @@ impl Thread {
     }
 
     fn start_session(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
+        self.turn_took_input = false;
         if self.provider.is_none() && self.model.is_none() {
             self.model = self.effective_model(cx);
             self.provider = self.model.as_deref().and_then(agent::plugins::provider_of);
@@ -3247,6 +3268,14 @@ impl Thread {
                 // One the CLI did on its own, near the context limit, has no
                 // message of ours to go with.
                 if trigger.as_deref() != Some("auto") {
+                    // The CLI doesn't echo a `/compact` as written: one steered
+                    // in joins the transcript now.
+                    if let Some(taken) = take_compact(&mut self.written) {
+                        self.turn_took_input = true;
+                        if let Some(id) = taken.id {
+                            self.deliver(id);
+                        }
+                    }
                     self.compacted(pre_tokens, post_tokens);
                 }
                 cx.notify();
@@ -3316,6 +3345,11 @@ impl Thread {
                 // A user-side line that isn't a message we have an item for
                 // (tools' results, one the CLI made itself) names nothing.
                 let names = !user || took_in_message;
+                // A user-side line that isn't an echo: one the CLI made (a
+                // task notification, a wakeup) or a tool's result.
+                if user && !took_in_message {
+                    self.turn_took_input = true;
+                }
                 if let Some(session) = self.session_id.clone() {
                     if names {
                         self.name_message(&session, &id, user);
@@ -3492,6 +3526,16 @@ impl Thread {
                     for id in std::mem::take(&mut self.written).into_iter().filter_map(|w| w.id) {
                         self.deliver(id);
                     }
+                } else {
+                    let mut taken = take_overdue(&mut self.written);
+                    let took_command =
+                        taken.iter().any(|w| w.text.as_deref().is_some_and(is_lone_command));
+                    if !std::mem::take(&mut self.turn_took_input) && !took_command {
+                        taken.extend(take_command(&mut self.written));
+                    }
+                    for id in taken.into_iter().filter_map(|w| w.id) {
+                        self.deliver(id);
+                    }
                 }
                 if self.restart_after_turn {
                     self.end_process();
@@ -3548,6 +3592,7 @@ impl Thread {
             AgentEvent::ProcessStarted { .. } | AgentEvent::Skills { .. } => {}
             AgentEvent::Exited { code } => {
                 self.session = None;
+                self.turn_took_input = false;
                 self.turn_usage = None;
                 self._events = None;
                 self.scheduled = Scheduled::default();
@@ -4013,52 +4058,151 @@ struct Written {
     /// Its text as written; `None` when a build that didn't keep it handed
     /// it over.
     text: Option<String>,
+    /// Turns that ended since it was written (see [`take_overdue`]).
+    turns_ended: u32,
+    /// How many turns may end before it can't still be waiting in the CLI.
+    turns_allowed: u32,
+}
+
+/// Add a message to [`Thread::written`]. It may wait in the CLI through
+/// the turn it was written into, the one it starts, and one for each
+/// command written ahead of it (each runs in a turn of its own).
+fn push_written(written: &mut VecDeque<Written>, id: Option<u64>, text: Option<String>) {
+    let commands = written.iter().filter(|w| w.text.as_deref().is_some_and(is_lone_command));
+    let turns_allowed = u32::try_from(commands.count()).unwrap_or(u32::MAX).saturating_add(2);
+    written.push_back(Written { id, text, turns_ended: 0, turns_allowed });
 }
 
 /// Take the messages `echo` echoes from `written`, oldest first. The CLI
-/// reads what we write in order, and echoes each input it reads; inputs it
-/// reads at once it merges into one, texts joined with newlines (with one
-/// another, or with its own: a task notification). So it takes the run of
-/// consecutive messages starting earliest whose texts, joined so, are:
+/// echoes each input it reads; prompts it reads at once it merges into
+/// one, texts joined with newlines (with one another, or with its own: a
+/// task notification), a blank line after a block in places. So it takes
+/// the run of consecutive prompts starting earliest whose texts, joined so
+/// and blank lines aside, are:
 ///
 /// - the echo itself, or else
 /// - in the echo, on whole lines: merged with something else, or the end
 ///   of a merged input whose start came back on its own (the longest such
 ///   run from that start).
 ///
-/// Failing that, the oldest message if its text isn't known (handed over by
-/// an older build, which matched by position); otherwise nothing: an echo
-/// of nothing we wrote.
+/// Prompts are read in the order written, so the prompts written before
+/// that run were read too: their echo came back in a form we didn't know.
+/// Those go with it, rather than waiting forever (a steered message
+/// waiting blocks the queue). Slash commands are not read in order: the
+/// CLI keeps one it knows for the turn's end, and doesn't echo it as
+/// written (see [`take_compact`], [`take_command`]). So the ones ahead of
+/// the run stay, and the run takes one only where its text matches (a
+/// slash line the CLI doesn't know, a path, is read as a prompt; see
+/// [`echoed_run`]).
+///
+/// Failing all that, the oldest message if its text isn't known (handed
+/// over by an older build, which matched by position); otherwise nothing:
+/// an echo of nothing we wrote.
 fn take_echoed(written: &mut VecDeque<Written>, echo: &str) -> Vec<Written> {
-    let echo = echo.trim();
-    let run = (0..written.len())
-        .find_map(|start| echoed_run(written, start, echo))
-        .or_else(|| written.front().is_some_and(|w| w.text.is_none()).then_some(0..1))
-        .unwrap_or_default();
-    written.drain(run).collect()
+    let echo = without_blank_lines(echo);
+    let texts: Vec<Option<String>> =
+        written.iter().map(|w| w.text.as_deref().map(without_blank_lines)).collect();
+    let taken = match (0..texts.len()).find_map(|start| echoed_run(&texts, start, &echo)) {
+        Some(run) => {
+            let command = |ix: &usize| texts[*ix].as_deref().is_some_and(is_lone_command);
+            let ahead = (0..run[0]).filter(|ix| !command(ix));
+            ahead.chain(run).collect()
+        }
+        None if written.front().is_some_and(|w| w.text.is_none()) => vec![0],
+        None => Vec::new(),
+    };
+    // Back to front, so the indices stay put.
+    let mut out: Vec<Written> =
+        taken.into_iter().rev().filter_map(|ix| written.remove(ix)).collect();
+    out.reverse();
+    out
+}
+
+/// Take the oldest `/compact` written: the CLI just ran it.
+fn take_compact(written: &mut VecDeque<Written>) -> Option<Written> {
+    let ix = written.iter().position(|w| w.text.as_deref().is_some_and(is_compact_command))?;
+    written.remove(ix)
+}
+
+/// Take the oldest slash command written: a turn ended that took nothing
+/// we wrote, so it was that command's. The CLI runs a command it knows
+/// after the turn it was steered into, in a turn of its own, echoing
+/// nothing (`/cost`) or only its output (a `/compact` that couldn't run).
+/// Any other input in that turn rules it out, so a signal missed errs
+/// toward the command waiting longer (see [`take_overdue`]), not toward
+/// taking it before it runs.
+fn take_command(written: &mut VecDeque<Written>) -> Option<Written> {
+    let ix = written.iter().position(|w| w.text.as_deref().is_some_and(is_lone_command))?;
+    written.remove(ix)
+}
+
+/// A turn ended: take what can't still be waiting in the CLI (see
+/// [`push_written`]), its echo missed. Without this, one missed echo would
+/// leave its message steering for good, holding the queue behind it.
+///
+/// It only counts turns' ends, so it can't help a thread with no turns
+/// left to run (its queue held behind the message): don't rely on it
+/// there. Turns that aren't the message's (a task notification, a wakeup)
+/// count too, so on a busy thread it can take one a turn or two early;
+/// its echo then matches nothing, at worst opening a turn.
+fn take_overdue(written: &mut VecDeque<Written>) -> Vec<Written> {
+    let mut taken = Vec::new();
+    let mut ix = 0;
+    while let Some(w) = written.get_mut(ix) {
+        w.turns_ended = w.turns_ended.saturating_add(1);
+        if w.turns_ended > w.turns_allowed {
+            taken.extend(written.remove(ix));
+        } else {
+            ix += 1;
+        }
+    }
+    taken
+}
+
+/// What the CLI echoes for a slash command it ran: its output, which
+/// names nothing we wrote.
+fn is_command_output(echo: &str) -> bool {
+    let echo = echo.trim_start();
+    echo.starts_with("<local-command-stdout>") || echo.starts_with("<local-command-stderr>")
+}
+
+/// `text` with blank lines gone (the CLI adds them between inputs it
+/// merges) and each line trimmed.
+fn without_blank_lines(text: &str) -> String {
+    let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// The run of messages from `start` that `echo` echoes (see
-/// [`take_echoed`]): the one that is the echo, else the longest that's in
-/// it on whole lines. Only messages with known texts.
-fn echoed_run(
-    written: &VecDeque<Written>,
-    start: usize,
-    echo: &str,
-) -> Option<std::ops::Range<usize>> {
+/// [`take_echoed`]), as the indices it joined: the one that is the echo,
+/// else the longest that's in it on whole lines. A slash line after
+/// `start` is in it only if the text still matches: one the CLI knows
+/// isn't merged with prompts, but one it doesn't (a path: `/tmp/x.log has
+/// the error`) is read as words and can be. The run stops at a text that
+/// isn't known. `texts` and `echo` are [`without_blank_lines`] already.
+fn echoed_run(texts: &[Option<String>], start: usize, echo: &str) -> Option<Vec<usize>> {
     let mut joined = String::new();
+    let mut run = Vec::new();
     let mut within = None;
-    for (end, w) in written.iter().enumerate().skip(start) {
-        let Some(text) = w.text.as_deref() else { break };
-        if end > start {
-            joined.push('\n');
+    for (ix, text) in texts.iter().enumerate().skip(start) {
+        let Some(text) = text.as_deref() else { break };
+        if text.is_empty() {
+            // Images alone: no text to join, so in whatever run it's in.
+            run.push(ix);
+        } else {
+            let candidate =
+                if joined.is_empty() { text.to_owned() } else { format!("{joined}\n{text}") };
+            if !on_whole_lines(echo, &candidate) {
+                if ix > start && is_lone_command(text) {
+                    continue;
+                }
+                break;
+            }
+            joined = candidate;
+            run.push(ix);
         }
-        joined.push_str(text.trim());
-        if joined == echo {
-            return Some(start..end + 1);
-        }
-        if on_whole_lines(echo, &joined) {
-            within = Some(start..end + 1);
+        if !joined.is_empty() || joined == echo {
+            within = Some(run.clone());
         }
     }
     within
@@ -4080,9 +4224,11 @@ fn on_whole_lines(text: &str, part: &str) -> bool {
 fn adopt_written(ids: Vec<Option<u64>>, texts: Vec<Option<String>>) -> VecDeque<Written> {
     let known = texts.len() == ids.len();
     let mut texts = texts.into_iter();
-    ids.into_iter()
-        .map(|id| Written { id, text: texts.next().flatten().filter(|_| known) })
-        .collect()
+    let mut written = VecDeque::new();
+    for id in ids {
+        push_written(&mut written, id, texts.next().flatten().filter(|_| known));
+    }
+    written
 }
 
 /// A user message's content blocks: images first, then the text (the order
@@ -4167,7 +4313,11 @@ mod tests {
     use super::*;
 
     fn written(entries: &[(Option<u64>, Option<&str>)]) -> VecDeque<Written> {
-        entries.iter().map(|&(id, text)| Written { id, text: text.map(str::to_owned) }).collect()
+        let mut queue = VecDeque::new();
+        for &(id, text) in entries {
+            push_written(&mut queue, id, text.map(str::to_owned));
+        }
+        queue
     }
 
     /// The ids [`take_echoed`] takes for `echo`.
@@ -4177,12 +4327,107 @@ mod tests {
 
     #[test]
     fn echoes_match_by_text_before_position() {
-        let mut queue = written(&[(None, Some("first")), (Some(1), Some("steered"))]);
-        // The steered message's echo takes it, even with an unechoed one ahead.
-        assert_eq!(take(&mut queue, " steered\n"), [Some(1)]);
-        assert_eq!(take(&mut queue, "first"), [None]);
+        let mut queue = written(&[(Some(1), Some("first")), (Some(2), Some("steered"))]);
+        // The steered message's echo takes it, and the one ahead of it,
+        // read first though its echo didn't match.
+        assert_eq!(take(&mut queue, " steered\n"), [Some(1), Some(2)]);
         assert!(queue.is_empty());
         assert!(take(&mut queue, "nothing written").is_empty());
+    }
+
+    #[test]
+    fn merged_echoes_match_with_the_blank_lines_the_cli_adds() {
+        // As the CLI echoed two inputs it read at once: a blank line after
+        // the first block, which already ended in a newline.
+        let mut queue = written(&[
+            (Some(1), Some("[From a thread]\n\nreview\n")),
+            (Some(2), Some("[From the phone]\n\nare you stuck?")),
+        ]);
+        let echo = "[From a thread]\n\nreview\n\n\n[From the phone]\n\nare you stuck?";
+        assert_eq!(take(&mut queue, echo), [Some(1), Some(2)]);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn commands_stay_until_they_run() {
+        // The CLI folds prompts in past the commands it keeps for the
+        // turn's end: a prompt's echo takes the prompts ahead of it, not them.
+        let mut queue = written(&[
+            (Some(1), Some("/compact")),
+            (Some(2), Some("missed")),
+            (Some(3), Some("/cost")),
+            (Some(4), Some("a")),
+            (Some(5), Some("/context")),
+            (Some(6), Some("b")),
+        ]);
+        assert_eq!(take(&mut queue, "a\nb"), [Some(2), Some(4), Some(6)]);
+        // What a command prints names nothing we wrote.
+        assert!(
+            take(&mut queue, "<local-command-stdout>Compacted </local-command-stdout>").is_empty()
+        );
+        assert_eq!(take_compact(&mut queue).map(|w| w.id), Some(Some(1)));
+        assert!(take_compact(&mut queue).is_none());
+        // A turn that took nothing of ours: the oldest other command's.
+        assert_eq!(take_command(&mut queue).map(|w| w.id), Some(Some(3)));
+        // A slash line the CLI doesn't know is read as a prompt, echoed as is.
+        assert_eq!(take(&mut queue, "/context"), [Some(5)]);
+        assert!(queue.is_empty());
+        // A command is in a prompt's run only where its text matches.
+        let mut queue = written(&[(Some(7), Some("/cost")), (Some(8), Some("x"))]);
+        assert_eq!(take(&mut queue, "x"), [Some(8)]);
+        assert!(take_command(&mut queue).is_some());
+        // A slash line the CLI read as words, merged with the next prompt.
+        let mut queue = written(&[
+            (Some(9), Some("/tmp/build.log has the error")),
+            (Some(10), Some("/cost")),
+            (Some(11), Some("also check the tests")),
+        ]);
+        let echo = "/tmp/build.log has the error\n\nalso check the tests";
+        assert_eq!(take(&mut queue, echo), [Some(9), Some(11)]);
+        assert_eq!(take_command(&mut queue).map(|w| w.id), Some(Some(10)));
+        let mut queue = written(&[(Some(12), Some("look")), (Some(13), Some("/tmp/x.rs"))]);
+        assert_eq!(take(&mut queue, "look\n/tmp/x.rs"), [Some(12), Some(13)]);
+    }
+
+    #[test]
+    fn image_only_messages_match() {
+        // Its text is empty, and so is its echo.
+        let mut queue = written(&[(Some(1), Some(""))]);
+        assert_eq!(take(&mut queue, ""), [Some(1)]);
+        // Read with a prompt: nothing to join, so it's in that prompt's run.
+        let mut queue = written(&[(Some(2), Some("look")), (Some(3), Some(""))]);
+        assert_eq!(take(&mut queue, "look"), [Some(2), Some(3)]);
+        let mut queue = written(&[(Some(4), Some("a")), (Some(5), Some("")), (Some(6), Some("b"))]);
+        assert_eq!(take(&mut queue, "a\nb"), [Some(4), Some(5), Some(6)]);
+        // But not an echo of something else.
+        let mut queue = written(&[(Some(7), Some(""))]);
+        assert!(take(&mut queue, "a hook's context").is_empty());
+    }
+
+    #[test]
+    fn missed_echoes_go_once_they_cant_still_be_waiting() {
+        let ids = |taken: Vec<Written>| taken.into_iter().map(|w| w.id).collect::<Vec<_>>();
+        // Two commands, then a prompt the CLI reads after both have run.
+        let mut queue = written(&[(Some(1), Some("/c1")), (Some(2), Some("/c2"))]);
+        push_written(&mut queue, Some(3), Some("p".into()));
+        assert!(take_overdue(&mut queue).is_empty()); // the turn they were written in
+        assert_eq!(take_command(&mut queue).map(|w| w.id), Some(Some(1)));
+        assert!(take_overdue(&mut queue).is_empty()); // /c1's
+        assert_eq!(take_command(&mut queue).map(|w| w.id), Some(Some(2)));
+        assert!(take_overdue(&mut queue).is_empty()); // /c2's
+        assert!(take_overdue(&mut queue).is_empty()); // p's, its echo missed
+        // Allowing for one more turn, it goes, rather than never.
+        assert_eq!(ids(take_overdue(&mut queue)), [Some(3)]);
+
+        // A /compact whose echo and compaction never came (handed over from
+        // an older build): it goes after three turns, not never.
+        let mut queue = written(&[(Some(4), Some("/compact"))]);
+        push_written(&mut queue, None, Some("next".into()));
+        assert_eq!(take(&mut queue, "next"), [None]);
+        assert!(take_overdue(&mut queue).is_empty());
+        assert!(take_overdue(&mut queue).is_empty());
+        assert_eq!(ids(take_overdue(&mut queue)), [Some(4)]);
+        assert!(queue.is_empty());
     }
 
     #[test]
@@ -4190,7 +4435,7 @@ mod tests {
         let mut queue = written(&[(Some(1), Some("a")), (Some(2), Some("b"))]);
         assert!(take(&mut queue, "a hook's context").is_empty());
         assert_eq!(queue.len(), 2);
-        assert_eq!(take(&mut queue, "b"), [Some(2)]);
+        assert_eq!(take(&mut queue, "a"), [Some(1)]);
     }
 
     #[test]
@@ -4960,6 +5205,179 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Steered messages the CLI read without echoing them as written still
+    /// leave the outbox, so the queued message behind them goes out once
+    /// they're all done. In the order CLI 2.1.333 does it: prompts folded in
+    /// mid-turn (merged, a blank line between), commands it knows kept for
+    /// the turn's end, each in a turn of its own: `/compact` echoes only its
+    /// output, `/cost` nothing at all.
+    #[test]
+    fn steered_messages_echoed_otherwise_leave_the_outbox() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some("org.test".into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.test_echoes = true;
+                t.set_running(true, cx);
+                let steer = |t: &mut Thread, id: u64, text: &str| {
+                    t.outbox.push(Outgoing {
+                        id,
+                        text: text.into(),
+                        attachments: Vec::new(),
+                        state: OutgoingState::Steering,
+                        submitted_at_ms: None,
+                        envelope: Envelope::default(),
+                    });
+                    push_written(&mut t.written, Some(id), Some(text.into()));
+                };
+                steer(t, 0, "/compact");
+                steer(t, 1, "review\n");
+                steer(t, 2, "/cost");
+                steer(t, 3, "are you stuck?");
+                t.next_outgoing_id = 4;
+                t.queue_from("Report: done".into(), Vec::new(), None, cx);
+                assert_eq!(t.outbox.len(), 5);
+                let result = || {
+                    AgentEvent::Result(TurnResult {
+                        subtype: "success".into(),
+                        ..Default::default()
+                    })
+                };
+                let steering = |t: &Thread| {
+                    t.outbox
+                        .iter()
+                        .filter(|o| o.state == OutgoingState::Steering)
+                        .map(|o| o.text.clone())
+                        .collect::<Vec<_>>()
+                };
+
+                // The prompts, read at once mid-turn, past the commands.
+                let merged = AgentEvent::UserEcho { text: "review\n\n\nare you stuck?".into() };
+                t.handle_event(0, merged, cx);
+                assert_eq!(users(t), ["review\n", "are you stuck?"]);
+                assert_eq!(steering(t), ["/compact", "/cost"]);
+
+                // The turn ends: the commands still wait, and so does the queue.
+                t.handle_event(0, result(), cx);
+                assert_eq!(steering(t), ["/compact", "/cost"]);
+                assert_eq!(t.outbox.len(), 3);
+
+                // The /compact runs, echoing only its output, then its result.
+                let compacted = AgentEvent::Compacted {
+                    trigger: Some("manual".into()),
+                    pre_tokens: Some(400),
+                    post_tokens: Some(20),
+                };
+                t.handle_event(0, compacted, cx);
+                let output = "<local-command-stdout>Compacted </local-command-stdout>";
+                t.handle_event(0, AgentEvent::UserEcho { text: output.into() }, cx);
+                assert_eq!(users(t), ["review\n", "are you stuck?", "/compact"]);
+                let compact =
+                    t.items.iter().rev().find(|i| matches!(i.kind, ItemKind::User { .. }));
+                assert!(matches!(
+                    &compact.unwrap().kind,
+                    ItemKind::User { meta, .. }
+                        if meta.get("hal.compact.post-tokens").map(String::as_str) == Some("20")
+                ));
+                t.handle_event(0, result(), cx);
+                assert_eq!(steering(t), ["/cost"]);
+
+                // /cost: an answer and a result, no echo. That turn was its.
+                let cost = AgentEvent::Assistant {
+                    message_id: "m-cost".into(),
+                    parent_tool_use_id: None,
+                    blocks: vec![ContentBlock::Text { text: "Total cost: $0.01".into() }],
+                    cache: None,
+                };
+                t.handle_event(0, cost, cx);
+                t.handle_event(0, result(), cx);
+                assert!(t.outbox.is_empty());
+                assert_eq!(users(t).last(), Some(&"Report: done"));
+            });
+        });
+    }
+
+    /// A turn the CLI opened on its own (a peer's message, a task
+    /// notification) isn't a slash command's: a command steered into it
+    /// stays, and holds the queue, until its own turn.
+    #[test]
+    fn a_turn_not_opened_by_us_isnt_a_commands() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some("org.test".into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.test_echoes = true;
+                let result = || {
+                    AgentEvent::Result(TurnResult {
+                        subtype: "success".into(),
+                        ..Default::default()
+                    })
+                };
+                let steer = |t: &mut Thread, id: u64, text: &str| {
+                    t.outbox.push(Outgoing {
+                        id,
+                        text: text.into(),
+                        attachments: Vec::new(),
+                        state: OutgoingState::Steering,
+                        submitted_at_ms: None,
+                        envelope: Envelope::default(),
+                    });
+                    push_written(&mut t.written, Some(id), Some(text.into()));
+                };
+                let checkpoint = |id: &str| AgentEvent::Checkpoint { id: id.into(), user: true };
+
+                // A peer's message opens a turn; /cost is steered into it.
+                let peer = protocol::PeerMessage {
+                    from: "uds:/tmp/x.sock".into(),
+                    name: Some("other".into()),
+                    pid: None,
+                    body: "ping".into(),
+                    handback: None,
+                };
+                t.handle_event(0, AgentEvent::PeerMessage(peer), cx);
+                assert!(t.is_running());
+                steer(t, 0, "/cost");
+                t.next_outgoing_id = 1;
+                t.queue_from("Report: done".into(), Vec::new(), None, cx);
+                t.handle_event(0, result(), cx);
+                assert_eq!(t.outbox.len(), 2);
+
+                // A task notification's turn: still not the command's.
+                t.handle_event(0, checkpoint("n1"), cx);
+                t.handle_event(0, result(), cx);
+                assert_eq!(t.outbox.len(), 2);
+
+                // /cost's own turn: an answer, no input.
+                let cost = AgentEvent::Assistant {
+                    message_id: "m-cost".into(),
+                    parent_tool_use_id: None,
+                    blocks: vec![ContentBlock::Text { text: "Total cost: $0.01".into() }],
+                    cache: None,
+                };
+                t.handle_event(0, cost, cx);
+                t.handle_event(0, result(), cx);
+                assert!(t.outbox.is_empty());
+                assert_eq!(users(t), ["ping", "/cost", "Report: done"]);
+            });
+        });
     }
 
     /// `hal thread send --queue` to a thread waiting on the user: the message
