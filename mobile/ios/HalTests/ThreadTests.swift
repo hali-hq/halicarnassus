@@ -330,9 +330,11 @@ final class ThreadTests: XCTestCase {
 
     // New-thread choices
 
-    private func model(_ value: String, efforts: [String] = [], isDefault: Bool = false) -> ModelInfo {
+    private func model(
+        _ value: String, efforts: [String] = [], isDefault: Bool = false, provider: String = "p"
+    ) -> ModelInfo {
         ModelInfo(
-            value: value, displayName: value, description: "", provider: "p", effortLevels: efforts,
+            value: value, displayName: value, description: "", provider: provider, effortLevels: efforts,
             default: isDefault)
     }
 
@@ -519,5 +521,123 @@ final class ThreadTests: XCTestCase {
         machine.applyHeldOps([])
         XCTAssertTrue(machine.heldOps.isEmpty)
         XCTAssertFalse(machine.canCancel(heldItem))
+    }
+
+    // Handing a thread over to another provider
+
+    func testOnlyAStartedThreadOnAnotherProviderAsks() {
+        let codex = model("codex:gpt", provider: "Codex")
+        let opus = model("claude:opus", provider: "Claude Code")
+        let started = makeThread("t", nil, 1, provider: "Claude Code", started: true)
+        XCTAssertTrue(needsHandover(started, codex))
+        XCTAssertFalse(needsHandover(started, opus), "the same provider switches")
+        let fresh = makeThread("t", nil, 1, provider: "Claude Code", started: false)
+        XCTAssertFalse(needsHandover(fresh, codex), "no session yet: nothing to hand over")
+        let older = makeThread("t", nil, 1, provider: nil, started: true)
+        XCTAssertFalse(needsHandover(older, codex), "an older Mac names no provider: its refusal shows")
+    }
+
+    func testTheSheetAsksThenCancelsOrHandsOver() async {
+        let (drafts, _) = store()
+        let owner = DraftOwner(drafts: drafts)
+        let machine = testMachine(owner: owner)
+        defer { machine.dispose() }
+        let model = ThreadModel(machine: machine, thread: "t", drafts: drafts)
+        defer { model.close() }
+        let started = makeThread("t", nil, 1, provider: "Claude Code", started: true)
+        let codex = self.model("codex:gpt", provider: "Codex")
+        model.sheet = .model
+
+        model.chooseModel(codex, in: started)
+        XCTAssertEqual(model.handover?.value, "codex:gpt", "another provider's model asks first")
+        model.cancelHandover()
+        XCTAssertNil(model.handover, "Cancel goes back to the list")
+
+        // Same provider: switches straight away (here the offline Mac refuses it).
+        model.chooseModel(self.model("claude:sonnet", provider: "Claude Code"), in: started)
+        XCTAssertNil(model.handover)
+
+        // Hand over: the question stays up with the refusal in it.
+        model.chooseModel(codex, in: started)
+        model.confirmHandover(in: started)
+        XCTAssertTrue(model.handingOver)
+        for _ in 0..<100 where model.handingOver { try? await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertFalse(model.handingOver)
+        XCTAssertNotNil(model.modelError, "the refusal shows in the sheet")
+        XCTAssertEqual(model.handover?.value, "codex:gpt", "a refused handover keeps asking")
+
+        model.closeSheet()
+        XCTAssertNil(model.handover, "closing the sheet forgets the question")
+        XCTAssertNil(model.modelError)
+    }
+
+    func testNothingDropsAHandoverOnItsWay() async {
+        let (drafts, _) = store()
+        let owner = DraftOwner(drafts: drafts)
+        let machine = testMachine(owner: owner)
+        defer { machine.dispose() }
+        let model = ThreadModel(machine: machine, thread: "t", drafts: drafts)
+        defer { model.close() }
+        let started = makeThread("t", nil, 1, provider: "Claude Code", started: true)
+        let codex = self.model("codex:gpt", provider: "Codex")
+        model.sheet = .model
+
+        model.chooseModel(codex, in: started)
+        model.confirmHandover(in: started)
+        XCTAssertTrue(model.handingOver)
+        model.cancelHandover()
+        XCTAssertEqual(model.handover?.value, "codex:gpt", "Cancel waits for the Mac's answer")
+        model.threadChanged(makeThread("t", nil, 1, provider: "Codex", started: false))
+        XCTAssertEqual(model.handover?.value, "codex:gpt", "a thread change waits for it too")
+        model.closeSheet()
+        XCTAssertNil(model.sheet)
+        XCTAssertTrue(model.handingOver, "closing the sheet leaves the call to finish")
+        for _ in 0..<100 where model.handingOver { try? await Task.sleep(for: .milliseconds(20)) }
+        // Refused with the sheet gone: a toast says why, and the question is forgotten.
+        XCTAssertNil(model.handover)
+        XCTAssertNil(model.modelError)
+        XCTAssertNotNil(model.toast, "the refusal wasn't dropped")
+    }
+
+    func testARefusalUnderAnotherSheetComesAsAToast() async {
+        let (drafts, _) = store()
+        let owner = DraftOwner(drafts: drafts)
+        let machine = testMachine(owner: owner)
+        defer { machine.dispose() }
+        let model = ThreadModel(machine: machine, thread: "t", drafts: drafts)
+        defer { model.close() }
+        let started = makeThread("t", nil, 1, provider: "Claude Code", started: true)
+        model.sheet = .model
+        model.chooseModel(self.model("codex:gpt", provider: "Codex"), in: started)
+        model.confirmHandover(in: started)
+        // The context sheet takes the model sheet's place while the Mac answers.
+        model.sheet = .context
+        for _ in 0..<100 where model.handingOver { try? await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNil(model.handover, "the question would come back on the next model sheet")
+        XCTAssertNil(model.modelError)
+        XCTAssertNotNil(model.toast, "the refusal wasn't seen")
+    }
+
+    func testTheQuestionGoesWhenTheThreadNoLongerNeedsIt() {
+        let (drafts, _) = store()
+        let owner = DraftOwner(drafts: drafts)
+        let machine = testMachine(owner: owner)
+        defer { machine.dispose() }
+        let model = ThreadModel(machine: machine, thread: "t", drafts: drafts)
+        defer { model.close() }
+        let codex = self.model("codex:gpt", provider: "Codex")
+        model.chooseModel(codex, in: makeThread("t", nil, 1, provider: "Claude Code", started: true))
+
+        // Another provider still: it keeps asking.
+        model.threadChanged(makeThread("t", nil, 1, provider: "Gemini", started: true))
+        XCTAssertNotNil(model.handover)
+        // Handed to Codex elsewhere: nothing left to ask.
+        model.threadChanged(makeThread("t", nil, 1, provider: "Codex", started: true))
+        XCTAssertNil(model.handover)
+
+        // A new session not yet started: a plain switch, no question.
+        model.chooseModel(codex, in: makeThread("t", nil, 1, provider: "Claude Code", started: true))
+        model.threadChanged(makeThread("t", nil, 1, provider: "Claude Code", started: false))
+        XCTAssertNil(model.handover)
     }
 }

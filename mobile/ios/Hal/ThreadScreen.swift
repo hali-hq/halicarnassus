@@ -44,6 +44,11 @@ final class ThreadModel: TranscriptActions {
     private(set) var models: [ModelInfo]?
     /// Why the models couldn't be read, or a switch the Mac refused: shown in the sheet.
     private(set) var modelError: String?
+    /// Another provider's model the user tapped on a started thread: the
+    /// sheet asks whether to hand the thread over to it.
+    private(set) var handover: ModelInfo?
+    /// A handover the Mac hasn't answered yet: its button waits.
+    private(set) var handingOver = false
     @ObservationIgnored let attachments: Attachments
     @ObservationIgnored let gallery: GalleryState
     /// The views its code blocks a Mac plugin draws have mounted.
@@ -146,7 +151,10 @@ final class ThreadModel: TranscriptActions {
 
     func closeSheet() {
         sheet = nil
+        // A handover on its way finishes by itself: its refusal comes as a toast.
+        guard !handingOver else { return }
         modelError = nil
+        handover = nil
         sheetSeq += 1
     }
 
@@ -163,6 +171,62 @@ final class ThreadModel: TranscriptActions {
         }
     }
 
+    /// A model tapped in the sheet: another provider's on a started thread
+    /// asks first (`handover`), any other switches straight away.
+    func chooseModel(_ model: ModelInfo, in info: ThreadInfo) {
+        if needsHandover(info, model) {
+            sheetSeq += 1
+            modelError = nil
+            handover = model
+        } else {
+            setModel(model, effort: keptEffort(info, model))
+        }
+    }
+
+    /// Hand the thread over to the model it asked about. The question stays
+    /// up until the Mac agrees, and shows its refusal (a busy thread, an older Mac).
+    func confirmHandover(in info: ThreadInfo) {
+        guard let model = handover, !handingOver else { return }
+        handingOver = true
+        sheetCall(
+            { [self] in
+                try await machine.setModel(
+                    thread: thread, model: model.value, effort: keptEffort(info, model), handover: true)
+            },
+            done: { [self] ok in
+                handingOver = false
+                if ok {
+                    Haptics.confirm()
+                    handover = nil
+                } else if sheet != .model {
+                    // The model sheet went while it was out (closed, or another
+                    // sheet in its place): say why, and forget the question.
+                    handover = nil
+                    if let why = modelError { say(why) }
+                    modelError = nil
+                } else if let info = machine.threads[thread] {
+                    // Refused: the thread may have changed meanwhile, so the question may no longer apply.
+                    threadChanged(info)
+                }
+            })
+    }
+
+    /// Back to the list from the question. Not while the Mac has the
+    /// handover: its answer is still to come.
+    func cancelHandover() {
+        guard !handingOver else { return }
+        sheetSeq += 1
+        modelError = nil
+        handover = nil
+    }
+
+    /// The thread changed while the sheet asked: the question goes once it
+    /// no longer applies (handed over elsewhere, or a new session not yet started).
+    func threadChanged(_ info: ThreadInfo) {
+        guard let model = handover, !handingOver, !needsHandover(info, model) else { return }
+        cancelHandover()
+    }
+
     func setModel(_ model: ModelInfo, effort: String?) {
         sheetCall { [self] in try await machine.setModel(thread: thread, model: model.value, effort: effort) }
     }
@@ -172,17 +236,26 @@ final class ThreadModel: TranscriptActions {
     }
 
     /// A change from the model sheet: its refusal shows there, unless a
-    /// later change (or closing the sheet) came since.
-    private func sheetCall(_ action: @escaping @MainActor () async throws -> Void) {
+    /// later change (or closing the sheet) came since. `done` hears whether
+    /// it went, but only then too (`seq == sheetSeq`): state it would reset
+    /// (`handingOver`) is reset by whatever bumped `sheetSeq` instead
+    /// (`closeSheet`, `cancelHandover`, which leave a handover on its way alone).
+    private func sheetCall(
+        _ action: @escaping @MainActor () async throws -> Void, done: (@MainActor (Bool) -> Void)? = nil
+    ) {
         sheetSeq += 1
         let seq = sheetSeq
         modelError = nil
         Task {
             do {
                 try await action()
+                if seq == sheetSeq { done?(true) }
             } catch {
                 failures += 1
-                if seq == sheetSeq { modelError = clientMessage(error) }
+                if seq == sheetSeq {
+                    modelError = clientMessage(error)
+                    done?(false)
+                }
             }
         }
     }
@@ -390,11 +463,16 @@ private struct ComposerSheetView: View {
                     selected: { isCurrentModel(thread, $0) }, modelName: thread.modelName,
                     effortLevels: thread.effortLevels, effort: thread.effort, models: model.models,
                     error: model.modelError, onRetry: { model.loadModels(cwd: thread.cwd) },
-                    onModel: { m in
-                        // Keep the effort if the new model takes it; the Mac picks otherwise.
-                        model.setModel(m, effort: thread.effort.flatMap { m.effortLevels.contains($0) ? $0 : nil })
-                    },
-                    onEffort: model.setEffort)
+                    onModel: { model.chooseModel($0, in: thread) },
+                    onEffort: model.setEffort,
+                    handover: model.handover.map { target in
+                        HandoverQuestion(
+                            to: target, busy: model.handingOver,
+                            onConfirm: { model.confirmHandover(in: thread) }, onCancel: model.cancelHandover)
+                    }
+                )
+                .onChange(of: thread.provider) { _, _ in model.threadChanged(thread) }
+                .onChange(of: thread.started) { _, _ in model.threadChanged(thread) }
             case .context:
                 if let context = thread.context { ContextSheet(context: context) }
             }

@@ -233,9 +233,11 @@ extension Machine {
     }
 
     /// Switch a thread's model (a `ModelInfo.value` for its folder), and its effort with it.
-    func setModel(thread: String, model: String, effort: String?) async throws {
+    /// `handover`: the user agreed to hand a started thread to another provider
+    /// (see `needsHandover`); without it the Mac refuses such a switch.
+    func setModel(thread: String, model: String, effort: String?, handover: Bool = false) async throws {
         try live()
-        try await client.setModel(thread: thread, model: model, effort: effort)
+        try await client.setModel(thread: thread, model: model, effort: effort, handover: handover)
     }
 
     func setEffort(thread: String, effort: String) async throws {

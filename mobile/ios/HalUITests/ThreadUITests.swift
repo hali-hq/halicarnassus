@@ -115,6 +115,28 @@ final class ThreadUITests: XCTestCase {
         shot("thread-context")
         dismissSheet()
 
+        // Another provider's model on a started thread asks before handing it over.
+        app.buttons["composer.model"].tap()
+        let gpt = app.buttons.matching(identifier: "model.option")
+            .matching(NSPredicate(format: "label CONTAINS %@", "GPT-5.5")).firstMatch
+        XCTAssertTrue(gpt.waitForExistence(timeout: timeout), "no other provider's model")
+        gpt.tap()
+        XCTAssertTrue(app.staticTexts["Hand over to Codex?"].waitForExistence(timeout: 5), "it didn't ask")
+        shot("thread-handover")
+        app.buttons["handover.cancel"].tap()
+        XCTAssertTrue(gpt.waitForExistence(timeout: 5), "Cancel didn't go back to the list")
+        XCTAssertTrue(app.buttons["composer.model"].label.contains("Opus"), "Cancel switched anyway")
+        gpt.tap()
+        let confirm = app.buttons["handover.confirm"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), "no Hand over button")
+        XCTAssertEqual(confirm.label, "Hand over to GPT-5.5")
+        confirm.tap()
+        XCTAssertTrue(
+            waitUntil(timeout: timeout) { app.buttons["composer.model"].label.contains("GPT-5.5") },
+            "it didn't hand over")
+        XCTAssertTrue(gpt.waitForExistence(timeout: 5), "the sheet didn't go back to the list")
+        dismissSheet()
+
         // A draft outlives the app.
         let field = composerField()
         XCTAssertTrue(field.waitForExistence(timeout: 5), "no composer")

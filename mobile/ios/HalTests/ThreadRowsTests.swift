@@ -5,13 +5,14 @@ import XCTest
 func makeThread(
     _ id: String, _ title: String?, _ updatedAt: Int64, project: String = "/p", cwd: String? = nil,
     parent: String? = nil, running: Bool = false, needsInput: Bool = false, unseen: Bool = false,
-    branch: String? = nil, modelName: String? = nil, bgAgents: Int32 = 0, bgCommands: Int32 = 0
+    branch: String? = nil, modelName: String? = nil, bgAgents: Int32 = 0, bgCommands: Int32 = 0,
+    provider: String? = nil, started: Bool = false
 ) -> ThreadInfo {
     ThreadInfo(
         id: id, title: title, project: project, cwd: cwd ?? project, branch: branch, running: running,
         needsInput: needsInput, pendingQuestion: false, bgAgents: bgAgents, bgCommands: bgCommands,
         unseen: unseen, background: false, updatedAt: updatedAt, parent: parent, model: nil, modelId: nil,
-        modelName: modelName, effort: nil, effortLevels: [], mode: nil, context: nil, outbox: [])
+        modelName: modelName, effort: nil, effortLevels: [], provider: provider, started: started, mode: nil, context: nil, outbox: [])
 }
 
 func makeProject(_ path: String, _ ids: String...) -> ProjectInfo {

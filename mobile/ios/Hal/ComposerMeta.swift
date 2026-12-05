@@ -50,6 +50,29 @@ func isCurrentModel(_ thread: ThreadInfo, _ model: ModelInfo) -> Bool {
     model.value == (thread.modelId ?? thread.model)
 }
 
+/// Whether switching `thread` to `model` hands it over to another provider,
+/// so the sheet asks first: a thread that has had a session, on a provider
+/// other than the model's. An older Mac says no provider: no question, and
+/// the Mac's refusal of the switch shows.
+func needsHandover(_ thread: ThreadInfo, _ model: ModelInfo) -> Bool {
+    guard thread.started, let provider = thread.provider else { return false }
+    return provider != model.provider
+}
+
+/// The thread's effort if `model` takes it; nil lets the Mac pick.
+func keptEffort(_ thread: ThreadInfo, _ model: ModelInfo) -> String? {
+    thread.effort.flatMap { model.effortLevels.contains($0) ? $0 : nil }
+}
+
+/// The model sheet's question before handing a thread to another provider.
+struct HandoverQuestion {
+    let to: ModelInfo
+    /// The Mac hasn't answered the handover yet.
+    let busy: Bool
+    let onConfirm: () -> Void
+    let onCancel: () -> Void
+}
+
 /// The models by provider, in the Mac's order.
 func byProvider(_ models: [ModelInfo]) -> [(provider: String, models: [ModelInfo])] {
     var out: [(provider: String, models: [ModelInfo])] = []
@@ -224,12 +247,78 @@ struct ModelSheet: View {
     let onRetry: () -> Void
     let onModel: (ModelInfo) -> Void
     let onEffort: (String) -> Void
+    /// Asking whether to hand the thread over: shown instead of the list.
+    var handover: HandoverQuestion?
+
+    /// VoiceOver's place: the heading of whichever the sheet shows.
+    @AccessibilityFocusState private var headingFocused: Bool
+    /// How tall the question is with nothing in its way: the sheet's height while it asks.
+    @State private var questionHeight: CGFloat = 0
+    /// The list's height (half or full), the question's, and the list's
+    /// again on the way back.
+    @State private var detent: PresentationDetent = .medium
+    @State private var listDetent: PresentationDetent = .medium
+
+    /// Bottom padding, part of the sheet's height.
+    private static let bottomPadding: CGFloat = 12
 
     var body: some View {
+        Group {
+            if let handover {
+                HandoverView(question: handover, error: error) { height in
+                    // The height and the detent change together, so the sheet doesn't jump.
+                    questionHeight = height
+                    if let question = questionDetent { detent = question }
+                }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            } else {
+                list
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, Self.bottomPadding)
+        .background(HalColors.menuBg)
+        .presentationDetents(detents, selection: $detent)
+        // Where the list is (half or full), to go back to after a question.
+        .onChange(of: detent) { _, detent in
+            if handover == nil, detent == .medium || detent == .large { listDetent = detent }
+        }
+        // Back to the list: where it was before, and VoiceOver on its heading.
+        // The next question is measured afresh (no flash of this one's height).
+        .onChange(of: handover == nil) { _, listed in
+            guard listed else { return }
+            questionHeight = 0
+            detent = listDetent
+            focusSoon($headingFocused)
+        }
+        .presentationDragIndicator(.visible)
+        .presentationBackground(HalColors.menuBg)
+        // A container, so its rows and buttons keep their own identifiers.
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sheet.model")
+        // A handover's answer shows in the question: no swiping it away meanwhile.
+        .interactiveDismissDisabled(handover?.busy ?? false)
+    }
+
+    /// The question's height once measured (a sheet taller than the screen
+    /// stops at full height, and the question scrolls).
+    private var questionDetent: PresentationDetent? {
+        guard handover != nil, questionHeight > 0 else { return nil }
+        // Rounded up, with a point to spare: the sheet's frame is pixel-rounded,
+        // and a hair short would make the question take its scrolling form.
+        return .height(questionHeight.rounded(.up) + Self.bottomPadding + 1)
+    }
+
+    private var detents: Set<PresentationDetent> {
+        questionDetent.map { [$0] } ?? [.medium, .large]
+    }
+
+    @ViewBuilder private var list: some View {
         // No model yet (they're coming, or didn't): no effort to speak of.
         let showEffort = !(models == nil && modelName == nil && effortLevels.isEmpty)
         VStack(alignment: .leading, spacing: 8) {
             SheetHeading(text: Strings.modelTitle).padding(.top, 20)
+                .accessibilityFocused($headingFocused)
             if let error {
                 Text(models == nil ? Strings.modelsFailed(error) : error)
                     .font(.callout)
@@ -303,13 +392,120 @@ struct ModelSheet: View {
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 12)
-        .background(HalColors.menuBg)
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .presentationBackground(HalColors.menuBg)
-        .accessibilityIdentifier("sheet.model")
+    }
+}
+
+/// Move VoiceOver to a view once the sheet's change has settled (focus set
+/// in the same pass as the change is lost).
+@MainActor
+func focusSoon(_ focus: AccessibilityFocusState<Bool>.Binding) {
+    Task {
+        try? await Task.sleep(for: .milliseconds(300))
+        focus.wrappedValue = true
+    }
+}
+
+/// "Hand over to Codex?": the Mac's refusal if it gave one, then Hand over
+/// and Cancel.
+private struct HandoverView: View {
+    let question: HandoverQuestion
+    let error: String?
+    /// Its height with room to spare, for the sheet to take.
+    let onHeight: (CGFloat) -> Void
+    @AccessibilityFocusState private var headingFocused: Bool
+
+    var body: some View {
+        // At the largest text sizes it may not fit even a full-height sheet:
+        // then the heading and refusal scroll, and the buttons stay in reach.
+        ViewThatFits(in: .vertical) {
+            VStack(alignment: .leading, spacing: 12) {
+                message(focus: true)
+                buttons
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                ScrollView {
+                    message(focus: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.bottom, 12)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollIndicators(.visible)
+                HalDivider()
+                buttons
+            }
+        }
+        .background(alignment: .top) {
+            // Measured at its own height, whatever the sheet's is now.
+            VStack(alignment: .leading, spacing: 12) {
+                message(focus: false)
+                buttons
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .hidden()
+            .accessibilityHidden(true)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { onHeight($0) }
+        }
+        .onAppear { focusSoon($headingFocused) }
+        .onChange(of: error) { _, error in
+            if let error { AccessibilityNotification.Announcement(error).post() }
+        }
+    }
+
+    /// The heading; `focus` for the one VoiceOver goes to, not the measuring copy.
+    @ViewBuilder private func heading(focus: Bool) -> some View {
+        let heading = SheetHeading(text: Strings.handoverTitle(question.to.provider)).padding(.top, 20)
+        if focus { heading.accessibilityFocused($headingFocused) } else { heading }
+    }
+
+    private func message(focus: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            heading(focus: focus)
+            if let error {
+                Text(error)
+                    .font(.callout)
+                    .foregroundStyle(HalColors.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("handover.error")
+            }
+        }
+    }
+
+    private var buttons: some View {
+        VStack(spacing: 4) {
+            Button {
+                // The success haptic waits for the Mac's yes (`ThreadModel.confirmHandover`).
+                Haptics.click()
+                question.onConfirm()
+            } label: {
+                HStack(spacing: 10) {
+                    if question.busy {
+                        PulsingDot(size: 8, color: HalColors.textFaint)
+                            .frame(width: 8, height: 8)
+                            .accessibilityHidden(true)
+                    }
+                    Text(Strings.handoverConfirm(question.to.displayName)).multilineTextAlignment(.center)
+                }
+            }
+            .buttonStyle(.halPrimary)
+            .disabled(question.busy)
+            .accessibilityValue(question.busy ? Strings.handingOver : "")
+            .accessibilityIdentifier("handover.confirm")
+            // Quiet, as Android's text button: the choice that changes nothing.
+            Button {
+                Haptics.click()
+                question.onCancel()
+            } label: {
+                Text(Strings.cancel)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(question.busy ? HalColors.textFaint : HalColors.textMuted)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(question.busy)
+            .accessibilityIdentifier("handover.cancel")
+        }
+        .padding(.top, 8)
     }
 }
 

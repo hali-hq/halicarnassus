@@ -92,9 +92,31 @@ final class DesignShotsUITests: XCTestCase {
         composer.tap()
         shot("thread-keyboard")
         app.buttons["composer.model"].tap()
-        if app.buttons["model.option"].firstMatch.waitForExistence(timeout: 5) { shot("model-sheet") }
-        app.swipeDown(velocity: .fast)
-        Thread.sleep(forTimeInterval: 1)
+        if app.buttons["model.option"].firstMatch.waitForExistence(timeout: 5) {
+            shot("model-sheet")
+            // Another provider's model: the handover question, then back to the list.
+            if openHandover(shots: true) {
+                shot("model-handover")
+                app.buttons["handover.cancel"].tap()
+            }
+        }
+        closeModelSheet()
+        // A busy thread (t-backoff's reply holds before its end): the Mac's refusal in the question.
+        if composer.exists {
+            composer.tap()
+            composer.typeText("Keep going")
+            app.buttons["composer.send"].tap()
+            if app.buttons["composer.stop"].waitForExistence(timeout: timeout) {
+                app.buttons["composer.model"].tap()
+                if app.buttons["model.option"].firstMatch.waitForExistence(timeout: 5), openHandover(shots: false) {
+                    app.buttons["handover.confirm"].tap()
+                    if app.staticTexts["handover.error"].waitForExistence(timeout: 10) { shot("model-handover-error") }
+                    app.buttons["handover.cancel"].tap()
+                }
+                closeModelSheet()
+                app.buttons["composer.stop"].tap()
+            }
+        }
         app.buttons["thread.back"].tap()
 
         // Settings, top and scrolled; Add Mac.
@@ -127,6 +149,43 @@ final class DesignShotsUITests: XCTestCase {
 
     private func hubTab(_ title: String) -> XCUIElement {
         app.buttons.matching(identifier: "hub.tab").matching(NSPredicate(format: "label CONTAINS %@", title)).firstMatch
+    }
+
+    /// Tap GPT-5.5 in the open model sheet (pulling the sheet up and
+    /// scrolling to it when it's out of sight) and wait for the question.
+    private func openHandover(shots: Bool) -> Bool {
+        let gpt = app.buttons.matching(identifier: "model.option")
+            .matching(NSPredicate(format: "label CONTAINS %@", "GPT-5.5")).firstMatch
+        let window = app.windows.firstMatch
+        let options = app.buttons.matching(identifier: "model.option")
+        if !options.allElementsBoundByIndex.contains(where: { $0.isHittable }) {
+            // At a large text size the effort levels fill the half-height sheet: pull it up.
+            window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.49))
+                .press(forDuration: 0.05, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.02)))
+            Thread.sleep(forTimeInterval: 1)
+            if shots { shot("model-sheet-full") }
+        }
+        for _ in 0..<12 where !gpt.isHittable {
+            // Scroll the list by its middle (a row may be half out of it).
+            let list = app.buttons.matching(identifier: "model.option").allElementsBoundByIndex
+                .first { $0.isHittable }?.frame ?? .zero
+            guard !list.isEmpty else { break }
+            let from = CGVector(dx: 0.5, dy: list.midY / window.frame.height)
+            let to = CGVector(dx: 0.5, dy: max(list.midY - 60, 1) / window.frame.height)
+            window.coordinate(withNormalizedOffset: from)
+                .press(forDuration: 0.05, thenDragTo: window.coordinate(withNormalizedOffset: to))
+        }
+        guard gpt.exists else { return false }
+        gpt.tap()
+        return app.buttons["handover.confirm"].waitForExistence(timeout: 5)
+    }
+
+    /// Pulled up to full height, one swipe only brings the sheet back to half.
+    private func closeModelSheet() {
+        for _ in 0..<3 where app.otherElements["sheet.model"].exists || app.buttons["model.option"].exists {
+            app.swipeDown(velocity: .fast)
+            Thread.sleep(forTimeInterval: 1)
+        }
     }
 
     private func shot(_ name: String) {

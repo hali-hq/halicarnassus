@@ -501,7 +501,8 @@ run_pass() {
     start_host fake-host-5 "Settings Mac" --chunk-ms 300; fifth=$link ;;
   esac
   case " $classes " in *" DesignShotsUITests "*)
-    start_host fake-host-6 "Design Mac"; sixth=$link ;;
+    # t-backoff's replies hold, so the handover question's refusal (a busy thread) can be shot.
+    start_host fake-host-6 "Design Mac" --hold-thread t-backoff; sixth=$link ;;
   esac
   export TEST_RUNNER_HAL_PAIR_LINK="$first" TEST_RUNNER_HAL_PAIR_LINK_2="$second" \
     TEST_RUNNER_HAL_PAIR_LINK_3="$third" TEST_RUNNER_HAL_PAIR_LINK_4="$fourth" \
