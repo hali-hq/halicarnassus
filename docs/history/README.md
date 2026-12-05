@@ -3,6 +3,8 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-04](2026-12-04.md): Tracker moving to GitHub Issues (issue service, `hal call`
+  waiting, import); release signing in its own job; `hal models`, `hal quota`, search tabs.
 - [2026-12-03](2026-12-03.md): Repo public under hali-hq (licence, privacy rules, signing and
   notarization); remote panels get in-place launchers, this Mac's keys, real titles and initials.
 - [2026-12-02](2026-12-02.md): Remote panels: another computer's panels drawn on this Mac,
