@@ -151,6 +151,7 @@ pub(super) struct CreatePlan {
     create: String,
     /// The project's folder; `None`: the home folder.
     project: Option<String>,
+    thread: Option<String>,
 }
 
 impl CreatePlan {
@@ -193,22 +194,7 @@ pub(super) fn plan_create(
         return Err("A create id is 1 to 64 characters.".into());
     }
     let device = entry.device.clone();
-    let project = match (thread, project) {
-        (Some(thread), _) => {
-            let summary = remote.sent_threads.get(thread).ok_or(errors::NO_SUCH_PROJECT)?;
-            if project.is_some_and(|p| p != summary.project) {
-                return Err(errors::NO_SUCH_PROJECT.into());
-            }
-            Some(summary.project.clone())
-        }
-        (None, Some(project)) => {
-            if !remote.sent_projects.iter().any(|p| p.path == project) {
-                return Err(errors::NO_SUCH_PROJECT.into());
-            }
-            Some(project.to_owned())
-        }
-        (None, None) => None,
-    };
+    let project = create_project(project, thread, cx)?.map(str::to_owned);
     let now = Instant::now();
     let creates = &mut terminals(cx).creates;
     // Devices with nothing in the last minute are forgotten.
@@ -224,7 +210,38 @@ pub(super) fn plan_create(
         }
         recent.push_back((now, create.clone()));
     }
-    Ok(CreatePlan { device, create, project })
+    Ok(CreatePlan { device, create, project, thread: thread.map(str::to_owned) })
+}
+
+/// The advertised target must also be in live app state. The broadcast list
+/// can lag behind project removals and thread moves.
+fn create_project<'a>(
+    project: Option<&'a str>,
+    thread: Option<&str>,
+    cx: &'a App,
+) -> Result<Option<&'a str>, String> {
+    let remote = cx.global::<Remote>();
+    let path = match (thread, project) {
+        (Some(thread), _) => {
+            let summary = remote.sent_threads.get(thread).ok_or(errors::NO_SUCH_PROJECT)?;
+            if project.is_some_and(|p| p != summary.project) {
+                return Err(errors::NO_SUCH_PROJECT.into());
+            }
+            summary.project.as_str()
+        }
+        (None, Some(project)) if remote.sent_projects.iter().any(|p| p.path == project) => project,
+        (None, Some(_)) => return Err(errors::NO_SUCH_PROJECT.into()),
+        (None, None) => return Ok(None),
+    };
+    let state = crate::app_state::get(cx).read(cx);
+    let offered = state.projects.iter().any(|p| {
+        p.path.to_str() == Some(path)
+            && thread.is_none_or(|id| p.threads.iter().any(|t| t.read(cx).id == id))
+    });
+    if !offered {
+        return Err(errors::NO_SUCH_PROJECT.into());
+    }
+    Ok(Some(path))
 }
 
 /// Opens the terminal (`hal.terminal`'s `computer-create`, as the host) in
@@ -234,6 +251,7 @@ pub(super) fn finish_create(
     folder: String,
     cx: &mut App,
 ) -> Result<proto::Response, String> {
+    create_project(plan.project.as_deref(), plan.thread.as_deref(), cx)?;
     let args = [plan.device, plan.create, folder, plan.project.unwrap_or_default()];
     let id = registry::call_as_host(TERMINAL_PLUGIN, "computer-create", &args, cx)?;
     Ok(proto::Response::TerminalCreated { reference: format!("terminal:{id}") })

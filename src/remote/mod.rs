@@ -52,7 +52,7 @@ pub mod views;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -3554,82 +3554,131 @@ fn models(dir: Option<&std::path::Path>, hidden: &[String], cx: &mut App) -> Res
     Response::Models { models }
 }
 
+const PROJECTS_CHANGED: &str =
+    "The remote computer's projects changed while opening the thread. Try again.";
+
 async fn new_thread(
-    new: proto::NewThread,
+    mut new: proto::NewThread,
     conn: u64,
     device: &str,
     cx: &mut AsyncApp,
 ) -> Result<Response, String> {
-    let proto::NewThread {
-        cwd,
-        prompt,
-        images,
-        worktree,
-        new_worktree,
-        model,
-        effort,
-        mode,
-        title,
-        op: _,
-    } = new;
     // Refused, not dropped: the Mac's default mode may allow more than the
     // phone asked for.
-    let mode = new_thread_mode(mode)?;
-    let projects = project_paths(cx);
-    let auto_worktree = worktree.is_none() && new_worktree;
-    let (dir, named, auto_main) = cx
-        .background_executor()
-        .spawn(async move {
-            let dir = project_folder(&cwd, &projects)?;
-            // Reported below, once the device is known to be allowed.
-            let named = worktree.map(|name| crate::git::new_worktree(&dir, &name));
-            let auto_main = if auto_worktree {
-                let main = crate::git::checkout(&dir).and_then(|c| c.main).ok_or_else(|| {
-                    format!("{} isn't in a git repository with a main checkout.", dir.display())
-                })?;
-                Some(main)
-            } else {
-                None
-            };
-            Ok::<_, String>((dir, named, auto_main))
-        })
-        .await?;
-    cx.update(|cx| {
-        allowed(conn, device, cx)?;
-        let effort = effort.map(|e| e.trim().to_owned()).filter(|e| !e.is_empty());
-        let model = match model.filter(|m| !m.trim().is_empty()) {
-            Some(model) => {
-                Some(crate::agent::plugins::check_new_model(&model, effort.as_deref(), cx)?)
+    let mode = new_thread_mode(new.mode)?;
+    let mut projects = project_paths(cx);
+    // One retry lets a surviving parent authorize the folder while bounding
+    // the work a request can hold onto when other requests change the list.
+    let mut may_retry = true;
+    loop {
+        let cwd = new.cwd.clone();
+        let worktree = new.worktree.clone();
+        let auto_worktree = new.new_worktree;
+        let (checked, folder) = cx
+            .background_executor()
+            .spawn(async move {
+                let folder = thread_folder(&cwd, &projects, worktree.as_deref(), auto_worktree);
+                (projects, folder)
+            })
+            .await;
+        projects = checked;
+        // Resolve paths off-main, but compare against live AppState in the
+        // same update that creates the thread. If the roots have changed,
+        // resolve again so another enclosing project can still authorize it.
+        let commit = cx.update(|cx| {
+            let current =
+                app_state::get(cx).read(cx).projects.iter().map(|p| &p.path).eq(&projects);
+            if !current {
+                if let Err(err) = allowed(conn, device, cx) {
+                    return Some(Err(err));
+                }
+                if !may_retry {
+                    return Some(Err(PROJECTS_CHANGED.into()));
+                }
+                may_retry = false;
+                projects = app_state::get(cx).read(cx).project_paths();
+                return None;
             }
-            None => None,
-        };
-        let attachments = take_uploads(device, &images, cx)?;
-        let setup = app_state::NewThread { model, effort, mode, title, ..Default::default() };
-        let state = app_state::get(cx);
-        let thread = match (named, auto_main) {
-            (Some(named), _) => {
-                let named = named?;
-                state.update(cx, |s, cx| s.start_in_worktree(named, None, setup, cx))?
-            }
-            (None, Some(main)) => {
-                let thread =
-                    state.update(cx, |s, cx| s.start_thread_with(main.clone(), None, setup, cx));
-                thread.update(cx, |t, cx| t.move_to_titled_worktree_in(main, &prompt, cx))?;
-                thread
-            }
-            (None, None) => state.update(cx, |s, cx| s.start_thread_with(dir, None, setup, cx)),
-        };
-        if !prompt.trim().is_empty() || !attachments.is_empty() {
-            let envelope = from_device(device, granted(conn, cx).computer);
-            thread.update(cx, |t, cx| t.send_with(prompt, attachments, envelope, cx));
+            Some(
+                folder
+                    .and_then(|folder| start_new_thread(&mut new, folder, mode, conn, device, cx)),
+            )
+        });
+        if let Some(result) = commit {
+            return result;
         }
-        Ok(Response::ThreadStarted { thread: thread.read(cx).id.clone() })
-    })
+    }
+}
+
+struct ThreadFolder {
+    dir: PathBuf,
+    named: Option<Result<crate::git::NewWorktree, String>>,
+    auto_main: Option<PathBuf>,
+}
+
+fn thread_folder(
+    cwd: &str,
+    projects: &[PathBuf],
+    worktree: Option<&str>,
+    auto_worktree: bool,
+) -> Result<ThreadFolder, String> {
+    let dir = project_folder(cwd, projects)?;
+    // Reported once the device is known to be allowed.
+    let named = worktree.map(|name| crate::git::new_worktree(&dir, name));
+    let auto_main = if named.is_none() && auto_worktree {
+        let main = crate::git::checkout(&dir).and_then(|c| c.main).ok_or_else(|| {
+            format!("{} isn't in a git repository with a main checkout.", dir.display())
+        })?;
+        Some(main)
+    } else {
+        None
+    };
+    Ok(ThreadFolder { dir, named, auto_main })
+}
+
+fn start_new_thread(
+    new: &mut proto::NewThread,
+    folder: ThreadFolder,
+    mode: Option<crate::agent::PermissionMode>,
+    conn: u64,
+    device: &str,
+    cx: &mut App,
+) -> Result<Response, String> {
+    allowed(conn, device, cx)?;
+    let effort = new.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_owned);
+    let model = new.model.as_deref().filter(|m| !m.trim().is_empty());
+    let model = model
+        .map(|model| crate::agent::plugins::check_new_model(model, effort.as_deref(), cx))
+        .transpose()?;
+    let attachments = take_uploads(device, &new.images, cx)?;
+    let setup =
+        app_state::NewThread { model, effort, mode, title: new.title.take(), ..Default::default() };
+    let thread = match (folder.named, folder.auto_main) {
+        (Some(named), _) => {
+            let named = named?;
+            app_state::get(cx).update(cx, |s, cx| s.start_in_worktree(named, None, setup, cx))?
+        }
+        (None, Some(main)) => {
+            let thread = app_state::get(cx)
+                .update(cx, |s, cx| s.start_thread_with(main.clone(), None, setup, cx));
+            thread.update(cx, |t, cx| t.move_to_titled_worktree_in(main, &new.prompt, cx))?;
+            thread
+        }
+        (None, None) => {
+            app_state::get(cx).update(cx, |s, cx| s.start_thread_with(folder.dir, None, setup, cx))
+        }
+    };
+    if !new.prompt.trim().is_empty() || !attachments.is_empty() {
+        let envelope = from_device(device, granted(conn, cx).computer);
+        let prompt = std::mem::take(&mut new.prompt);
+        thread.update(cx, |t, cx| t.send_with(prompt, attachments, envelope, cx));
+    }
+    Ok(Response::ThreadStarted { thread: thread.read(cx).id.clone() })
 }
 
 /// The projects' folders.
 fn project_paths(cx: &mut AsyncApp) -> Vec<PathBuf> {
-    cx.update(|cx| app_state::get(cx).read(cx).projects.iter().map(|p| p.path.clone()).collect())
+    cx.update(|cx| app_state::get(cx).read(cx).project_paths())
 }
 
 /// The folder whose project defaults `Models` marks: `cwd` if it's in a
@@ -3648,7 +3697,7 @@ fn project_folder(cwd: &str, projects: &[PathBuf]) -> Result<PathBuf, String> {
         _ => return Err(format!("{cwd} isn't a folder on the remote computer.")),
     };
     let roots: Vec<PathBuf> = projects.iter().filter_map(|p| p.canonicalize().ok()).collect();
-    let inside = |dir: &std::path::Path| roots.iter().any(|root| dir.starts_with(root));
+    let inside = |dir: &Path| roots.iter().any(|root| dir.starts_with(root));
     let main = || {
         crate::git::checkout(&dir).and_then(|c| c.main).and_then(|main| main.canonicalize().ok())
     };
@@ -3765,9 +3814,46 @@ fn effort_ok(effort: &str, view: Option<&convert::ModelView>) -> Result<(), Stri
 }
 
 #[cfg(test)]
+mod test_resources {
+    use super::{PathBuf, SHARED, devices};
+
+    pub(super) struct TempProject(pub(super) PathBuf);
+
+    impl TempProject {
+        pub(super) fn new() -> Self {
+            let dir = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("hal-remote-project-{}", devices::random_hex(8)));
+            std::fs::create_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempProject {
+        fn drop(&mut self) {
+            if let Err(err) = std::fs::remove_dir_all(&self.0) {
+                eprintln!("Could not remove test project: {err}");
+            }
+        }
+    }
+
+    pub(super) struct TestPairing(pub(super) String);
+
+    impl Drop for TestPairing {
+        fn drop(&mut self) {
+            if let Some(devices) = SHARED.devices.peek().as_mut() {
+                devices.revoke(&self.0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use server::Login;
+    use test_resources::{TempProject, TestPairing};
 
     #[test]
     fn qr_codes_hold_a_pairing_link() {
@@ -3808,6 +3894,164 @@ mod tests {
         assert_eq!(models_dir(other.to_str().unwrap(), &projects), None);
         assert_eq!(models_dir("/no/such/folder", &projects), None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    struct CreateDuringLookup {
+        response: Result<Response, String>,
+        threads: Vec<PathBuf>,
+        project: PathBuf,
+        lookups: usize,
+    }
+
+    /// Change live state as each background lookup starts. Keep the
+    /// advertised catalog stale, as it is before a flush.
+    fn create_during_lookup(
+        keep_parent: bool,
+        request: impl FnOnce(String, String) -> Request,
+        mut during_lookup: impl FnMut(usize, &Path, &str, &mut App) + 'static,
+    ) -> CreateDuringLookup {
+        use gpui::AppContext as _;
+
+        let (app, _rx) = app_with(server::Via::Lan);
+        let parent = TempProject::new();
+        let project = parent.0.join("nested");
+        std::fs::create_dir_all(&project).unwrap();
+        let device = TestPairing(
+            SHARED
+                .devices
+                .peek()
+                .get_or_insert_with(Default::default)
+                .add("Example Computer", 0, devices::Kind::Computer)
+                .id,
+        );
+        let request = app.update(|cx| {
+            let state = cx.new(|cx| app_state::AppState::new(None, Default::default(), cx));
+            cx.set_global(app_state::AppStateHandle(state.clone()));
+            if keep_parent {
+                state
+                    .update(cx, |s, cx| s.add_project(project.parent().unwrap().to_path_buf(), cx));
+            }
+            state.update(cx, |s, cx| s.add_project(project.clone(), cx));
+            let id = state.read(cx).active_id(cx).unwrap();
+            drop(state);
+            let projects = convert::projects(cx, &mut convert::Images::default());
+            let threads = convert::summaries(cx);
+            let remote = cx.global_mut::<Remote>();
+            remote.sent_projects = projects;
+            remote.sent_threads = threads;
+            let conn = remote.conns.get_mut(&1).unwrap();
+            conn.device.clone_from(&device.0);
+            conn.granted = rich::Granted::of(&proto::Feature::ALL);
+            request(project.to_str().unwrap().to_owned(), id)
+        });
+        let (done, response) = std::sync::mpsc::channel();
+        let lookup_project = project.clone();
+        let lookup_device = device.0.clone();
+        app.spawn(move |cx| async move {
+            let permit = server::Permit::detached();
+            let mut request_cx = cx.clone();
+            let mut pending = std::pin::pin!(answer(1, request, &permit, &mut request_cx));
+            let mut lookups = 0;
+            let result = std::future::poll_fn(|task| {
+                let polled = pending.as_mut().poll(task);
+                if polled.is_pending() {
+                    lookups += 1;
+                    cx.update(|cx| during_lookup(lookups, &lookup_project, &lookup_device, cx));
+                }
+                polled
+            })
+            .await;
+            done.send((result, lookups)).unwrap();
+        })
+        .detach();
+        app.run_until_parked();
+        let (response, lookups) = response.try_recv().unwrap();
+        let threads = app.update(|cx| {
+            app_state::get(cx).read(cx).all_threads().map(|t| t.read(cx).cwd.clone()).collect()
+        });
+        assert!(lookups > 0, "the request must wait for the first lookup");
+        CreateDuringLookup { response, threads, project, lookups }
+    }
+
+    fn remove_create_project(project: &Path, cx: &mut App) {
+        app_state::get(cx).update(cx, |s, cx| s.remove_project(project, cx)).unwrap();
+    }
+
+    fn create_after_removal(
+        keep_parent: bool,
+        request: impl FnOnce(String, String) -> Request,
+    ) -> (Result<Response, String>, Vec<PathBuf>, PathBuf) {
+        let result = create_during_lookup(keep_parent, request, |lookup, project, _, cx| {
+            if lookup == 1 {
+                remove_create_project(project, cx);
+            }
+        });
+        (result.response, result.threads, result.project)
+    }
+
+    #[test]
+    fn terminal_create_rechecks_its_advertised_project_or_thread_before_dispatch() {
+        for by_thread in [false, true] {
+            let (response, threads, project) =
+                create_after_removal(true, |path, id| Request::TerminalCreate {
+                    create: "example-terminal".into(),
+                    project: (!by_thread).then_some(path),
+                    thread: by_thread.then_some(id),
+                    boot: Some(crate::handoff::boot_id().into()),
+                });
+            // No terminal plugin is installed in the test, so reaching the
+            // dispatch would never return this project refusal.
+            assert_eq!(response.unwrap_err(), proto::term::errors::NO_SUCH_PROJECT);
+            assert_eq!(threads, [project.parent().unwrap().to_path_buf()]);
+        }
+    }
+
+    #[test]
+    fn new_thread_rechecks_the_last_enclosing_project_before_starting() {
+        let request = |cwd, _| Request::NewThread(proto::NewThread { cwd, ..Default::default() });
+        let (response, threads, project) = create_after_removal(false, request);
+        assert_eq!(
+            response.unwrap_err(),
+            format!("{} isn't in one of the remote computer's projects.", project.display())
+        );
+        assert!(threads.is_empty());
+
+        let (response, threads, project) = create_after_removal(true, request);
+        assert!(matches!(response.unwrap(), Response::ThreadStarted { .. }));
+        assert!(threads.contains(&project));
+        assert_eq!(threads.len(), 2);
+    }
+
+    #[test]
+    fn new_thread_refuses_if_the_projects_change_on_both_lookups() {
+        let request = |cwd, _| Request::NewThread(proto::NewThread { cwd, ..Default::default() });
+        let result = create_during_lookup(true, request, |lookup, project, _, cx| {
+            assert!(lookup <= 2, "an in-flight request gets at most one retry");
+            if lookup == 1 {
+                remove_create_project(project, cx);
+            } else {
+                app_state::get(cx).update(cx, |s, cx| s.add_project(project.to_path_buf(), cx));
+            }
+        });
+        assert_eq!(result.lookups, 2);
+        assert_eq!(result.response.unwrap_err(), PROJECTS_CHANGED);
+        assert_eq!(result.threads.len(), 2, "only the test's two local threads exist");
+    }
+
+    #[test]
+    fn new_thread_does_not_retry_after_the_device_is_revoked() {
+        let request = |cwd, _| Request::NewThread(proto::NewThread { cwd, ..Default::default() });
+        let result = create_during_lookup(true, request, |lookup, project, device, cx| {
+            assert_eq!(lookup, 1, "revocation must prevent a second lookup");
+            remove_create_project(project, cx);
+            assert!(SHARED.devices.peek().as_mut().unwrap().revoke(device));
+        });
+        assert_eq!(result.lookups, 1);
+        assert_eq!(
+            result.response.unwrap_err(),
+            "This device isn't paired with the remote computer any more."
+        );
+        assert_eq!(result.threads, [result.project.parent().unwrap().to_path_buf()]);
     }
 
     #[test]

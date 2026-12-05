@@ -983,6 +983,11 @@ struct Held {
 }
 
 impl Permit {
+    #[cfg(test)]
+    pub(super) fn detached() -> Self {
+        Arc::new(Budget::default()).acquire().unwrap()
+    }
+
     fn bytes(&self) -> MutexGuard<'_, (usize, usize)> {
         self.0.bytes.lock().unwrap_or_else(|e| e.into_inner())
     }

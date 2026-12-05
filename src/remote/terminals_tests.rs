@@ -11,6 +11,7 @@ use crate::{
     remote::{
         Conn,
         server::{Out, Outbox, Via},
+        test_resources::{TempProject, TestPairing},
         views,
     },
 };
@@ -535,44 +536,37 @@ fn a_programs_clipboard_write_reaches_only_the_side_active_when_it_wrote() {
 
 // ---- Creating -----------------------------------------------------------------------
 
-fn summary(id: &str, project: &str) -> proto::ThreadSummary {
-    let json = serde_json::json!({
-        "id": id, "project": project, "cwd": project, "status": "idle",
-        "needs_input": false, "updated_at": 1, "unseen": false, "background": false,
-    });
-    serde_json::from_value(json).unwrap()
-}
+/// A live project and thread plus a project whose folder will disappear
+/// after planning. Advertise them just as the host would on a connection.
+fn live_catalog(project: &std::path::Path, gone: &std::path::Path, cx: &mut App) -> String {
+    use crate::{app_state, remote::convert};
+    use gpui::AppContext as _;
 
-/// A folder that exists (the temporary folder, so nothing is left behind),
-/// as a project B sent.
-fn sent_project(cx: &mut App) -> String {
-    let path = std::env::temp_dir().display().to_string();
+    let state = cx.new(|cx| app_state::AppState::new(None, Default::default(), cx));
+    cx.set_global(app_state::AppStateHandle(state.clone()));
+    state.update(cx, |s, cx| s.add_project(gone.to_path_buf(), cx));
+    state.update(cx, |s, cx| s.add_project(project.to_path_buf(), cx));
+    let id = state.read(cx).active_id(cx).unwrap();
+    drop(state);
+    let projects = convert::projects(cx, &mut convert::Images::default());
+    let threads = convert::summaries(cx);
     let remote = cx.global_mut::<Remote>();
-    remote.sent_projects.push(proto::Project {
-        path: path.clone(),
-        name: "p".into(),
-        icon: None,
-        threads: vec!["t1".into()],
-        git: None,
-    });
-    remote.sent_projects.push(proto::Project {
-        path: "/gone/folder".into(),
-        name: "gone".into(),
-        icon: None,
-        threads: Vec::new(),
-        git: None,
-    });
-    remote.sent_threads.insert("t1".into(), summary("t1", &path));
-    path
+    remote.sent_projects = projects;
+    remote.sent_threads = threads;
+    id
 }
 
 #[test]
 fn creating_needs_the_grant_and_a_project_this_connection_was_sent() {
     let app = app();
-    app.update(|cx| {
-        let (_phone, _) = connect(1, false, cx);
+    let project = TempProject::new();
+    let gone = TempProject::new();
+    let plan = app.update(|cx| {
+        let (_phone, phone) = connect(1, false, cx);
+        let _phone_pairing = TestPairing(phone);
         let (_rx, device) = connect(2, true, cx);
-        let project = sent_project(cx);
+        let device = TestPairing(device);
+        let thread = live_catalog(&project.0, &gone.0, cx);
         // A phone: never.
         let phone = plan_create_now(1, "c0".into(), None, None, cx).err();
         assert_eq!(phone.as_deref(), Some(NOT_GRANTED));
@@ -584,19 +578,48 @@ fn creating_needs_the_grant_and_a_project_this_connection_was_sent() {
         let other = plan_create_now(2, "c1".into(), Some("/elsewhere"), None, cx).err();
         assert_eq!(other.as_deref(), Some(errors::NO_SUCH_PROJECT));
         // A thread opens in its project; the device is the connection's.
-        let plan = plan_create_now(2, "c2".into(), None, Some("t1"), cx).unwrap();
-        assert_eq!(plan.project.as_deref(), Some(project.as_str()));
-        assert_eq!(plan.device, device);
-        assert_eq!(plan.folder(), Ok(project));
+        let plan = plan_create_now(2, "c2".into(), None, Some(&thread), cx).unwrap();
+        assert_eq!(plan.project.as_deref(), project.0.to_str());
+        assert_eq!(plan.device, device.0);
+        assert_eq!(plan.folder(), Ok(project.0.display().to_string()));
         // A thread with another project than it says: refused.
-        let wrong = plan_create_now(2, "c3".into(), Some("/gone/folder"), Some("t1"), cx);
+        let wrong = plan_create_now(2, "c3".into(), gone.0.to_str(), Some(&thread), cx);
         assert!(wrong.is_err());
-        // A project whose folder is gone: refused, never home instead.
-        let gone = plan_create_now(2, "c4".into(), Some("/gone/folder"), None, cx).unwrap();
-        assert_eq!(gone.folder(), Err(errors::NO_SUCH_PROJECT.to_owned()));
         // No project: home.
         let home = plan_create_now(2, "c5".into(), None, None, cx).unwrap();
         assert_eq!(home.folder(), Ok(std::env::var("HOME").unwrap()));
+        plan_create_now(2, "c4".into(), gone.0.to_str(), None, cx).unwrap()
+    });
+    // A project whose folder is gone: refused, never home instead.
+    drop(gone);
+    assert_eq!(plan.folder(), Err(errors::NO_SUCH_PROJECT.to_owned()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lossy_advertised_path_does_not_authorize_a_terminal() {
+    use crate::{app_state, remote::convert};
+    use gpui::AppContext as _;
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let app = app();
+    let project = TempProject::new();
+    let non_utf8 = project.0.join(OsStr::from_bytes(b"example-\xff"));
+    let advertised = non_utf8.to_string_lossy().into_owned();
+    app.update(|cx| {
+        let state =
+            cx.new(|cx| app_state::AppState::new(Some(project.0.clone()), Default::default(), cx));
+        cx.set_global(app_state::AppStateHandle(state));
+        app_state::get(cx).update(cx, |s, _| s.projects[0].path = non_utf8);
+        let projects = convert::projects(cx, &mut convert::Images::default());
+        assert_eq!(projects[0].path, advertised);
+        cx.global_mut::<Remote>().sent_projects = projects;
+
+        let refusal = create_project(Some(&advertised), None, cx).unwrap_err();
+        assert_eq!(refusal, errors::NO_SUCH_PROJECT);
+        app_state::get(cx)
+            .update(cx, |s, _| s.projects[0].path = std::path::PathBuf::from(&advertised));
+        assert_eq!(create_project(Some(&advertised), None, cx), Ok(Some(advertised.as_str())));
     });
 }
 
