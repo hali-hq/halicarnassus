@@ -50,6 +50,17 @@ pub enum Feature {
     /// none of the above, and refuses desktop mounts as it always has; an
     /// older host never grants it.
     DesktopViews,
+    /// Desktop views' events that carry a payload: hover callbacks, slider
+    /// stops, split sizes, drags and drops, and keys a text input intercepts
+    /// ([`crate::Request::ViewHover`], [`crate::Request::ViewSlide`],
+    /// [`crate::Request::ViewSplit`], [`crate::Request::ViewDrop`],
+    /// [`crate::Request::ViewInputKey`], [`crate::Event::ViewBehaviours`], and the
+    /// handlers, `intercept` and `min_size` fields a tree carries for them).
+    ///
+    /// Granted only together with [`Feature::DesktopViews`]. Without it a host
+    /// sends none of the above and a client sends none of those requests; an
+    /// older host never grants it.
+    DesktopEvents,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -57,13 +68,14 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 6] = [
+    pub const ALL: [Feature; 7] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
         Feature::AllAlerts,
         Feature::Computer,
         Feature::DesktopViews,
+        Feature::DesktopEvents,
     ];
 
     /// The features of `asked` that `known` has too, once each, in

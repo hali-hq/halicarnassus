@@ -29,12 +29,8 @@ pub struct Images {
     /// [`MAX_FILE_IMAGES`] are kept, so a Mac that runs for weeks doesn't
     /// pile them up. Attachments and icons are few and stay.
     files: VecDeque<String>,
-    /// [`Images::web`] refs: the URL each stands for.
-    web: HashMap<String, String>,
-    /// Those refs, oldest first, the last [`MAX_FILE_IMAGES`] kept.
-    web_order: VecDeque<String>,
-    /// [`Images::web_markdown`]'s last answers, by a hash of the text, and
-    /// those hashes, oldest first.
+    /// [`Images::stage_web_markdown`]'s last reads (the URLs), by a hash
+    /// of the text, and those hashes, oldest first.
     read: HashMap<u64, Vec<String>>,
     read_order: VecDeque<u64>,
     /// Pictures a desktop view's action copied ([`Images::copied`]): the
@@ -43,10 +39,17 @@ pub struct Images {
     copied: VecDeque<(String, u64, std::sync::Arc<[u8]>)>,
 }
 
+/// A picture a view's tree names, and what serving it reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Staged {
+    File(PathBuf),
+    Web(String),
+}
+
 /// How many copied pictures are kept for computers to fetch.
 const MAX_COPIED: usize = 4;
 
-/// How many texts [`Images::web_markdown`] remembers: a pull request's
+/// How many texts [`Images::stage_web_markdown`] remembers: a pull request's
 /// comments, and some.
 const MAX_READ: usize = 256;
 
@@ -98,12 +101,9 @@ impl Images {
     /// runs on the main thread): serving it checks it's a regular file and
     /// not one of the app's secrets.
     pub fn file(&mut self, path: &Path) -> Option<proto::ImageRef> {
-        if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        let (proto::ImageRef(key), Staged::File(path)) = Self::stage_file(path)? else {
             return None;
-        }
-        attachments::media_type_for(path)?;
-        let path: PathBuf = path.components().collect();
-        let key = format!("f:{:016x}", fnv(path.as_os_str().as_encoded_bytes()));
+        };
         if self.paths.insert(key.clone(), path).is_none() {
             self.files.push_back(key.clone());
             while self.files.len() > MAX_FILE_IMAGES {
@@ -115,39 +115,11 @@ impl Images {
         Some(proto::ImageRef(key))
     }
 
-    /// A picture on the web a view's web markdown shows (`http(s)` only),
-    /// named by a hash of its URL, so the ref is the same each time it's
-    /// shown and a phone's cache stays good. Nothing is fetched here: the
-    /// Mac downloads it when a phone asks (`remote_image::for_phone`).
-    /// Another URL with the same hash keeps the first's ref, and gets none.
-    pub fn web(&mut self, url: &str) -> Option<proto::ImageRef> {
-        if !crate::ui::markdown::is_web(url) {
-            return None;
-        }
-        let key = format!("w:{:016x}", fnv(url.as_bytes()));
-        match self.web.get(&key) {
-            Some(known) if known != url => return None,
-            Some(_) => {}
-            None => {
-                self.web.insert(key.clone(), url.to_owned());
-                self.web_order.push_back(key.clone());
-                while self.web_order.len() > MAX_FILE_IMAGES {
-                    if let Some(old) = self.web_order.pop_front() {
-                        self.web.remove(&old);
-                    }
-                }
-            }
-        }
-        Some(proto::ImageRef(key))
-    }
-
-    /// The web pictures `text` (web markdown) shows, with their refs
-    /// ([`Images::web`]). Reading the text is remembered for the last
-    /// [`MAX_READ`] texts, since a view's tree is converted again whenever
-    /// any of it changes (this runs on the main thread).
-    pub fn web_markdown(&mut self, text: &str) -> Vec<proto::LinkedImage> {
+    /// The web pictures' URLs in `text`, remembered for the last
+    /// [`MAX_READ`] texts.
+    fn web_pictures(&mut self, text: &str) -> Vec<String> {
         let hash = fnv(text.as_bytes());
-        let urls = match self.read.entry(hash) {
+        match self.read.entry(hash) {
             std::collections::hash_map::Entry::Occupied(e) => e.get().clone(),
             std::collections::hash_map::Entry::Vacant(e) => {
                 let urls = crate::ui::markdown::web_pictures(text);
@@ -160,20 +132,43 @@ impl Images {
                 }
                 urls
             }
-        };
-        urls.into_iter()
-            .filter_map(|url| Some(proto::LinkedImage { image: self.web(&url)?, target: url }))
+        }
+    }
+
+    /// [`Images::file`]'s ref for `path`, handing nothing out: for a view's
+    /// tree, which offers it only once it's sent (`views::offer_images`).
+    pub fn stage_file(path: &Path) -> Option<(proto::ImageRef, Staged)> {
+        if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+            return None;
+        }
+        attachments::media_type_for(path)?;
+        let path: PathBuf = path.components().collect();
+        let key = format!("f:{:016x}", fnv(path.as_os_str().as_encoded_bytes()));
+        Some((proto::ImageRef(key), Staged::File(path)))
+    }
+
+    /// The web pictures (`http(s)` only) web markdown `text` shows, with
+    /// refs named by a hash of the URL, so the ref is the same each time it's
+    /// shown and a phone's cache stays good. Nothing is fetched or handed
+    /// out here: offered to a connection once sent (`views::offer_images`),
+    /// the Mac downloads it when a phone asks (`remote_image::for_phone`).
+    pub fn stage_web_markdown(&mut self, text: &str) -> Vec<(proto::LinkedImage, Staged)> {
+        self.web_pictures(text)
+            .into_iter()
+            .filter_map(|url| {
+                if !crate::ui::markdown::is_web(&url) {
+                    return None;
+                }
+                let key = format!("w:{:016x}", fnv(url.as_bytes()));
+                let image = proto::ImageRef(key);
+                Some((proto::LinkedImage { image, target: url.clone() }, Staged::Web(url)))
+            })
             .collect()
     }
 
     /// Where a ref handed out points.
     pub fn get(&self, image: &proto::ImageRef) -> Option<&Path> {
         self.paths.get(&image.0).map(PathBuf::as_path)
-    }
-
-    /// The URL a [`Images::web`] ref stands for.
-    pub fn web_url(&self, image: &proto::ImageRef) -> Option<&str> {
-        self.web.get(&image.0).map(String::as_str)
     }
 }
 
@@ -1402,30 +1397,22 @@ mod tests {
     }
 
     #[test]
-    fn web_pictures_have_stable_refs_of_their_own() {
+    fn view_pictures_are_staged_not_handed_out() {
         let mut images = Images::default();
-        let url = "https://x.y/badge.svg?v=1";
-        let badge = images.web(url).unwrap();
-        assert_eq!(images.web(url), Some(badge.clone()));
+        let text = "<img src=\"https://x.y/badge.svg?v=1\"> ![](https://x.y/b.png) \
+                    ![](file:///etc/passwd)";
+        let staged = images.stage_web_markdown(text);
+        assert_eq!(staged.len(), 2, "{staged:?}");
+        let badge = staged[0].0.image.clone();
         assert!(badge.0.starts_with("w:"));
-        assert_eq!(images.web_url(&badge), Some(url));
-        assert_eq!(images.get(&badge), None, "it isn't a file");
-        assert_eq!(images.web("file:///etc/passwd"), None);
-        assert_eq!(images.web("/tmp/a.png"), None);
-        let file = images.file(Path::new("/tmp/a.png")).unwrap();
-        assert_eq!(images.web_url(&file), None);
-        // A collision keeps the first URL's ref.
-        let key = format!("w:{:016x}", fnv(b"https://x.y/other.png"));
-        images.web.insert(key, "https://x.y/first.png".into());
-        assert_eq!(images.web("https://x.y/other.png"), None);
-        // Reading web markdown is remembered, and gives refs.
-        let text = "<img src=\"https://x.y/badge.svg?v=1\"> ![](https://x.y/b.png)";
-        let first = images.web_markdown(text);
-        assert_eq!(first.len(), 2, "{first:?}");
-        assert_eq!(first[0].image, badge);
+        assert_eq!(staged[0].1, Staged::Web("https://x.y/badge.svg?v=1".into()));
+        assert_eq!(images.get(&badge), None, "not anyone's");
         assert_eq!(images.read.len(), 1);
-        assert_eq!(images.web_markdown(text), first);
-        assert_eq!(images.read.len(), 1);
+        assert_eq!(images.stage_web_markdown(text), staged, "the same refs");
+        assert_eq!(images.read.len(), 1, "read once");
+        let (file, source) = Images::stage_file(Path::new("/tmp/a.png")).unwrap();
+        assert_eq!(source, Staged::File("/tmp/a.png".into()));
+        assert_eq!(images.get(&file), None, "nor is a file");
     }
 
     #[test]

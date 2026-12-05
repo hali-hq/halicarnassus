@@ -23,6 +23,7 @@ mod rich;
 mod server;
 mod tailscale;
 mod view_nodes;
+mod view_pace;
 pub mod views;
 
 use std::{
@@ -2825,6 +2826,39 @@ async fn answer(
             views::view_keybindings(conn, view, keys, cx)?;
             Ok(Response::Done)
         }),
+        Request::ViewHover { view, action, hovered } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            views::hover(conn, view, &action, hovered, cx)?;
+            Ok(Response::Done)
+        }),
+        Request::ViewSlide { view, slider, stop } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            views::slide(conn, view, &slider, stop, cx)?;
+            Ok(Response::Done)
+        }),
+        Request::ViewSplit { view, split, sizes } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            views::split(conn, view, split, sizes, cx)?;
+            Ok(Response::Done)
+        }),
+        Request::ViewDrop { view, target, from, payload, edge, reference } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            views::drop(conn, view, views::Dropped { target, from, payload, edge, reference }, cx)?;
+            Ok(Response::Done)
+        }),
+        Request::ViewInputKey { view, input, key, text, cursor, seq, reset } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            let input = views::Input {
+                id: input,
+                text,
+                cursor,
+                seq,
+                reset,
+                event: proto::InputEvent::Changed,
+            };
+            views::input_key(conn, view, input, key, cx)?;
+            Ok(Response::Done)
+        }),
         Request::TerminalScreen { view, process } => {
             // It replays the process's output through an emulator: off the
             // main thread, one at a time per terminal. Claimed first, so a
@@ -3037,10 +3071,15 @@ async fn answer(
                 let images = &cx.global::<Remote>().images;
                 if let Some(png) = images.copied_for(&image, conn) {
                     Ok(Served::Copied(png))
+                } else if let Some(source) = views::offered_image(conn, &image.0, cx) {
+                    // A view's picture, only for a connection it was sent
+                    // to: exactly what it was sent as.
+                    Ok(match source {
+                        convert::Staged::File(path) => Served::File(path),
+                        convert::Staged::Web(url) => Served::Web(url),
+                    })
                 } else if let Some(path) = images.get(&image) {
                     Ok(Served::File(path.to_path_buf()))
-                } else if let Some(url) = images.web_url(&image) {
-                    Ok(Served::Web(url.to_owned()))
                 } else {
                     Err("No such image.".to_owned())
                 }

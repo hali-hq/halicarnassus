@@ -175,6 +175,10 @@
 //!   the events for what their effects open on the client. Granted to
 //!   every device paired as a computer; never to a phone. An older host
 //!   never grants it, which is how a client tells one apart.
+//! - [`Feature::DesktopEvents`]: payload events for a desktop view: hover,
+//!   slider stops, split sizes, drops and intercepted text input keys. The
+//!   view's trees and behaviour offers carry what the client needs to send
+//!   them. Granted only together with [`Feature::DesktopViews`].
 //!
 //! # Compatibility
 //!
@@ -195,9 +199,9 @@ pub use rich::{
 };
 
 pub use view::{
-    Catalog, EntryOffer, FenceClaim, FormFactor, InputEvent, KeyOffer, LinkOffer, LinkOrigin,
-    ListRow, PanelOffer, PanelScope, VectorScene, ViewCommand, ViewNode, ViewerOffer, link_matches,
-    link_pattern_ok,
+    Behaviours, Catalog, DropEdge, EntryOffer, FenceClaim, FormFactor, InputEvent, KeyOffer,
+    LinkOffer, LinkOrigin, ListDropOffer, ListRow, PanelOffer, PanelScope, SliderOffer,
+    VectorScene, ViewCommand, ViewNode, ViewerOffer, link_matches, link_pattern_ok,
 };
 
 /// The protocol version both sides must speak. See "Compatibility" above.
@@ -508,6 +512,58 @@ pub enum Request {
         view: u64,
         #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
         keys: std::collections::BTreeMap<String, Vec<String>>,
+    },
+    /// The pointer entered (`hovered`) or left a node with this hover action.
+    /// The plugin gets `<action>:in` or `<action>:out`. Sent at most once a
+    /// frame per action, the latest winning. Only with [`Feature::DesktopEvents`],
+    /// for a desktop view. Answered with [`Response::Done`], or an error for
+    /// an action no hover handler has.
+    ViewHover { view: u64, action: String, hovered: bool },
+    /// A slider of the view ([`view::Behaviours::sliders`]) moved to `stop`:
+    /// the plugin gets `<slider>:<stop>`. Sent at most once a frame per slider,
+    /// the latest winning. Only with [`Feature::DesktopEvents`], for a desktop
+    /// view. Answered with [`Response::Done`], or an error for a slider the
+    /// plugin didn't register or the tree doesn't draw, or a stop past its last.
+    ViewSlide { view: u64, slider: String, stop: u32 },
+    /// The user let go of a split's divider: its children's new shares, one
+    /// each (the host normalizes them). Only with [`Feature::DesktopEvents`],
+    /// for a desktop view. Answered with [`Response::Done`], or an error for
+    /// a split the tree doesn't have or sizes that don't fit it.
+    ViewSplit { view: u64, split: String, sizes: Vec<f32> },
+    /// A drag from view `from` (this connection's; may be `view` itself),
+    /// whose node's `drag` (or, with `reference`, `drag-reference`) action is
+    /// `payload`, was dropped on view `view`'s node whose `drop` (or
+    /// `drop-reference`) action is `target`, at `edge`. Without `reference`,
+    /// both views must be the same plugin's. Only with [`Feature::DesktopEvents`],
+    /// for a desktop view. Answered with [`Response::Done`], or an error for
+    /// handlers the trees (or their rows) don't have.
+    ViewDrop {
+        view: u64,
+        target: String,
+        from: u64,
+        payload: String,
+        #[serde(default)]
+        edge: view::DropEdge,
+        #[serde(default, skip_serializing_if = "is_false")]
+        reference: bool,
+    },
+    /// A key text input `input` intercepts (its tree's `intercept`) was
+    /// pressed, with the input's whole `text`, cursor, `seq` and `reset` as
+    /// [`Request::ViewInput`] has them (the text applies first, as an edit).
+    /// Only with [`Feature::DesktopEvents`], for a desktop view. Answered with
+    /// [`Response::Done`], or an error for an input the tree doesn't have or
+    /// a key it doesn't intercept.
+    ViewInputKey {
+        view: u64,
+        input: String,
+        key: String,
+        text: String,
+        #[serde(default)]
+        cursor: u32,
+        #[serde(default)]
+        seq: u64,
+        #[serde(default)]
+        reset: u64,
     },
     /// The screen of a terminal in the view's tree
     /// ([`view::NodeKind::TerminalText`]), as text. Answered with
@@ -925,6 +981,10 @@ pub enum Event {
     /// keymap rebinds that id, only while that view is focused; pressing
     /// one sends [`Request::ViewKey`] with the name.
     ViewKeys { view: u64, keys: Vec<view::KeyOffer> },
+    /// Only with [`Feature::DesktopEvents`]: what desktop view `view`'s plugin
+    /// registered that changes how the client draws it (sliders, list drop
+    /// targets), after its first tree and whenever it changes.
+    ViewBehaviours { view: u64, behaviours: view::Behaviours },
     /// Only with [`Feature::DesktopViews`]: a desktop view's action copied a
     /// picture: put it on the client's clipboard, fetched as
     /// [`Request::Image`] does.

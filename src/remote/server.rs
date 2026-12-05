@@ -1596,15 +1596,13 @@ fn handshake<S: Socket>(
     let now = crate::store::now_unix();
     let computer = asked.contains(&Feature::Computer);
     // Saving: a pairing always, a known device only when its last-seen
-    // time is stale (not on every connection) or it's one paired before its
-    // kind was kept, which is learned now.
+    // time is stale (not on every connection). A device paired before its
+    // kind was kept stays unknown, a phone's, whatever it says now.
     let mut save = true;
     let welcomed = match &auth {
         Auth::Device { device_id } => {
-            save = shared.devices.lock().as_mut().is_some_and(|d| {
-                let seen = d.seen(device_id.as_str(), now);
-                d.learn_kind(device_id.as_str(), computer) || seen
-            });
+            save =
+                (shared.devices.lock().as_mut()).is_some_and(|d| d.seen(device_id.as_str(), now));
             Ok((device_id.clone(), None))
         }
         Auth::Pair => pair(conn, route, &digits, device_name, computer, shared, tx, ws),
@@ -1642,6 +1640,9 @@ fn handshake<S: Socket>(
         features.retain(|f| *f != Feature::DesktopViews);
     }
     let desktop = features.contains(&Feature::DesktopViews);
+    if !desktop {
+        features.retain(|f| *f != Feature::DesktopEvents);
+    }
     let paths = shared.paths.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let welcome = ServerMessage::Reply {
         id,

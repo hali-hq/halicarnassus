@@ -511,6 +511,8 @@ pub struct Handler {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// Hover, drag, drop, drag-reference and drop-reference only cross to a
+/// desktop view with [`crate::Feature::DesktopEvents`]. Drop-files stays local.
 pub enum EventKind {
     /// A tap.
     Click,
@@ -569,6 +571,11 @@ pub enum NodeKind {
         /// value replaces the phone's, focused or not.
         #[serde(default, skip_serializing_if = "is_zero")]
         reset: u64,
+        /// Only to a [`crate::Feature::DesktopEvents`] connection: keystrokes the
+        /// plugin takes as keys rather than text ("up", "enter", "cmd-enter"), sent
+        /// back as [`crate::Request::ViewInputKey`].
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        intercept: Vec<String>,
     },
     /// A lazily rendered list: `items` are its rows' keys, a row's content
     /// never changing under its key. Its rows come on request
@@ -602,6 +609,10 @@ pub enum NodeKind {
         /// the plugin gave none.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         titles: Vec<String>,
+        /// Only to a [`crate::Feature::DesktopEvents`] connection: no child is
+        /// dragged smaller than this (px). 0 from an older host.
+        #[serde(default, skip_serializing_if = "is_zero_f32")]
+        min_size: f32,
     },
     /// A terminal on one of the plugin's processes, read only: its screen
     /// comes on request ([`crate::Request::TerminalScreen`]). What a newer
@@ -627,6 +638,10 @@ pub enum NodeKind {
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
+}
+
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.
 }
 
 /// What happened to a text input on the phone ([`crate::Request::ViewInput`]).
@@ -685,6 +700,49 @@ pub struct KeyOffer {
     /// binds unless its keymap rebinds `<plugin>/<name>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub defaults: Vec<String>,
+}
+
+/// Where on a drop target something was dropped ([`crate::Request::ViewDrop`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DropEdge {
+    #[default]
+    Center,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    /// One this peer doesn't know yet: the host refuses it.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What a desktop view's plugin registered that changes how the client
+/// draws and sends its events ([`crate::Event::ViewBehaviours`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Behaviours {
+    /// Nodes whose `click` action is `<prefix>:<stop>` draw as sliders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sliders: Vec<SliderOffer>,
+    /// Drop targets whose action starts with `prefix` (whole, or followed
+    /// by `:`) are items of a list: a drop lands before or after them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub list_drops: Vec<ListDropOffer>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliderOffer {
+    pub prefix: String,
+    /// At least 2.
+    pub stops: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListDropOffer {
+    pub prefix: String,
+    /// Tabs (true) or rows (false).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub horizontal: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

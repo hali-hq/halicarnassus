@@ -2,6 +2,7 @@
 //! turns the returned nodes into GPUI elements, and routes events back.
 
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::HashMap,
     rc::Rc,
@@ -529,6 +530,15 @@ struct RemoteView {
     /// The tree version drawn, and the connection it came on.
     version: u64,
     generation: u64,
+    /// Its tree came on a connection granted desktop payload events.
+    events: bool,
+    /// Split shares sent to its computer, drawn until a newer tree arrives.
+    splits: HashMap<String, (Vec<f32>, u64)>,
+    /// Slider stops sent to its computer, drawn until a newer tree arrives.
+    slides: HashMap<String, (u32, u64)>,
+    /// Where its drags come from, shared by every drag it starts.
+    source: Option<Rc<panels::DragSource>>,
+    drag_owner: SharedString,
     /// The plugin on that computer that draws it.
     plugin: String,
     /// Why it isn't shown (it went, or waits to be offered again).
@@ -787,6 +797,8 @@ impl PluginView {
             || (String::new(), remote.reference.clone()),
             |(p, s)| (p.to_owned(), s.to_owned()),
         );
+        let source = panels::drag_source(handle, cx).map(Rc::new);
+        let drag_owner = remote_drag_owner(&remote.server, &plugin);
         let key = panels::scope_key(&remote.server, handle);
         let mut view = Self::new(key, surface, mount, cx);
         // Links in what it draws never open this computer's files or threads.
@@ -796,6 +808,11 @@ impl PluginView {
             mount: handle,
             version: 0,
             generation: 0,
+            events: false,
+            splits: HashMap::new(),
+            slides: HashMap::new(),
+            source,
+            drag_owner,
             plugin,
             gone: None,
             rows_drawn: panels::RowsDrawn::default(),
@@ -817,6 +834,16 @@ impl PluginView {
     /// view went. Drawn greyed, and nothing it does is sent.
     fn remote_inert(&self, cx: &App) -> bool {
         self.remote.as_ref().is_some_and(|r| r.gone.is_some() || !panels::usable(&r.server, cx))
+    }
+
+    /// Who its drags belong to: its local plugin, or its computer's plugin.
+    fn drag_owner(&self) -> SharedString {
+        self.remote.as_ref().map_or(&self.record.plugin, |r| &r.drag_owner).clone()
+    }
+
+    /// The computer drawing this view (none for this Mac).
+    fn computer(&self) -> Option<&str> {
+        self.remote.as_ref().map(|r| r.server.as_str())
     }
 
     /// Unique per mounted view (`view-info.id`).
@@ -934,7 +961,13 @@ impl PluginView {
             return false;
         }
         remote.version = shown.version;
-        remote.plugin = shown.plugin;
+        remote.events = shown.events;
+        remote.splits.clear();
+        remote.slides.clear();
+        if remote.plugin != shown.plugin {
+            remote.plugin = shown.plugin;
+            remote.drag_owner = remote_drag_owner(&remote.server, &remote.plugin);
+        }
         remote.gone = shown.gone;
         if remote.generation != shown.generation {
             // A new connection: rows drawn for the old one go.
@@ -960,13 +993,27 @@ impl PluginView {
     }
 
     fn fire(&mut self, event: t::UiEvent, cx: &mut Context<Self>) {
-        if let Some(remote) = &self.remote {
-            // Only actions cross; inputs go by their own path, and the
-            // rest (drops, split sizes, keys) carry what can't.
-            if let t::UiEvent::Action(action) = event
-                && !self.remote_inert(cx)
-            {
-                panels::action(remote.mount, remote.generation, action, cx);
+        if self.remote_inert(cx) {
+            return;
+        }
+        if let Some(remote) = &mut self.remote {
+            // Inputs go by their own path. Split sizes cross with DesktopEvents.
+            match event {
+                t::UiEvent::Action(action) => {
+                    panels::action(remote.mount, remote.generation, action, cx);
+                }
+                t::UiEvent::SplitResized((id, sizes))
+                    if panels::split(
+                        remote.mount,
+                        remote.generation,
+                        id.clone(),
+                        sizes.clone(),
+                        cx,
+                    ) =>
+                {
+                    remote.splits.insert(id, (sizes, remote.version));
+                }
+                _ => {}
             }
             return;
         }
@@ -1617,8 +1664,20 @@ impl PluginView {
                 t::EventKind::Hover => {
                     let at = at();
                     el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        let edge = if *hovered { "in" } else { "out" };
-                        this.fire(t::UiEvent::Action(format!("{}:{edge}", at.action(h))), cx)
+                        if let Some(remote) = &this.remote {
+                            if remote.events && !this.remote_inert(cx) {
+                                panels::hover(
+                                    remote.mount,
+                                    remote.generation,
+                                    at.action(h).to_owned(),
+                                    *hovered,
+                                    cx,
+                                );
+                            }
+                        } else {
+                            let edge = if *hovered { "in" } else { "out" };
+                            this.fire(t::UiEvent::Action(format!("{}:{edge}", at.action(h))), cx);
+                        }
                     }))
                 }
                 t::EventKind::Drag | t::EventKind::DragReference => {
@@ -1627,7 +1686,8 @@ impl PluginView {
                     }
                     dragging = true;
                     let drag = NodeDrag {
-                        plugin: self.record.plugin.clone(),
+                        plugin: self.drag_owner(),
+                        from: self.remote.as_ref().and_then(|r| r.source.clone()),
                         node: at(),
                         handler: h,
                         alive: Rc::new(()),
@@ -1636,14 +1696,17 @@ impl PluginView {
                     el
                         // Keep the press from starting a window drag or a text selection.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .when(is_dragged(&self.plugin, &handler.action, cx), |el| el.opacity(0.4))
+                        .when(is_dragged(&drag.plugin, &handler.action, drag.mount(), cx), |el| {
+                            el.opacity(0.4)
+                        })
                         .on_drag(drag, move |drag, grab, _, cx| {
                             let alive = Rc::downgrade(&drag.alive);
-                            cx.set_global(DraggedNode(Some((
-                                drag.plugin.to_string(),
-                                drag.payload().to_owned(),
-                                alive.clone(),
-                            ))));
+                            cx.set_global(DraggedNode(Some(ActiveNodeDrag {
+                                plugin: drag.plugin.clone(),
+                                payload: drag.payload().to_owned(),
+                                mount: drag.mount(),
+                                alive: alive.clone(),
+                            })));
                             cx.set_global(DropState::default());
                             // Dim it where it was (`is_dragged`).
                             cx.refresh_windows();
@@ -1690,16 +1753,26 @@ impl PluginView {
         // Each drop handler, with the axis of the list the node is an item of.
         let drop_handler = |event| {
             let h = handler_of(node, event)?;
-            let axis = cx
-                .try_global::<registry::PluginRegistry>()
-                .and_then(|r| r.list_axis(&self.plugin, &node.on[h].action));
+            let action = &node.on[h].action;
+            let axis = if let Some(remote) = &self.remote {
+                panels::list_axis(remote.mount, action, cx)
+            } else {
+                cx.try_global::<registry::PluginRegistry>()
+                    .and_then(|r| r.list_axis(&self.plugin, action))
+            };
             Some((h, axis))
         };
         let (own, reference) =
             (drop_handler(t::EventKind::Drop), drop_handler(t::EventKind::DropReference));
         if own.is_some() || reference.is_some() {
-            let targets =
-                DropTargets { plugin: self.record.plugin.clone(), node: at(), own, reference };
+            let targets = DropTargets {
+                plugin: self.drag_owner(),
+                computer: self.computer().map(str::to_owned),
+                mount: self.remote.as_ref().map(|r| r.mount),
+                node: at(),
+                own,
+                reference,
+            };
             el = Self::drop_target(el, targets, cx);
         }
         el
@@ -1707,12 +1780,18 @@ impl PluginView {
 
     /// The slider `node` is (`sliders`), if it's one: by its click action.
     fn slider_of(&self, node: &t::Node, cx: &App) -> Option<registry::Slider> {
-        // A slider's values don't cross (yet): a remote one is a button.
-        if self.remote.is_some() {
-            return None;
-        }
         let h = handler_of(node, t::EventKind::Click)?;
-        cx.try_global::<registry::PluginRegistry>()?.slider(&self.plugin, &node.on[h].action)
+        let action = &node.on[h].action;
+        if let Some(remote) = &self.remote {
+            let mut slider = panels::slider(remote.mount, action, cx)?;
+            if let Some(&(stop, version)) = remote.slides.get(&slider.prefix)
+                && version == remote.version
+            {
+                slider.stop = stop;
+            }
+            return Some(slider);
+        }
+        cx.try_global::<registry::PluginRegistry>()?.slider(&self.plugin, action)
     }
 
     /// Make `el` the slider: draw its track and thumb, and move it by
@@ -1815,8 +1894,15 @@ impl PluginView {
     /// Move the slider with `prefix` from stop `from` to `to`: tell the
     /// plugin, which renders it there.
     fn slide(&mut self, prefix: &str, from: u32, to: u32, cx: &mut Context<Self>) {
-        if from != to {
-            self.fire(t::UiEvent::Action(format!("{prefix}:{to}")), cx);
+        if from != to && !self.remote_inert(cx) {
+            if let Some(remote) = &mut self.remote {
+                if remote.events {
+                    panels::slide(remote.mount, remote.generation, prefix.to_owned(), to, cx);
+                    remote.slides.insert(prefix.to_owned(), (to, remote.version));
+                }
+            } else {
+                self.fire(t::UiEvent::Action(format!("{prefix}:{to}")), cx);
+            }
         }
         cx.notify();
     }
@@ -1842,12 +1928,12 @@ impl PluginView {
         // GPUI dispatches by payload type. A node may also accept Finder files.
         el.on_drag_move(cx.listener(move |this, event: &DragMoveEvent<NodeDrag>, _, cx| {
             let drag = event.drag(cx);
-            let accepts = targets.action_for(drag);
-            // Owned, as `cx` is lent below; only for a target that takes it.
-            let reference =
-                accepts.and_then(|_| drag.reference().then(|| drag.payload().to_owned()));
+            let (accepts, reference) =
+                targets.action_for(drag).map_or((None, None), |(action, axis, payload)| {
+                    (Some((action, axis)), drag.reference().then(|| payload.into_owned()))
+                });
             let view = cx.weak_entity();
-            let mover = Mover { view_id: this.view_id, view, plugin: &this.record.plugin };
+            let mover = Mover { view_id: this.view_id, view, plugin: &targets.plugin };
             let check = cx.update_default_global::<DropState, _>(|state, _| {
                 state.track(mover, accepts, reference, event.bounds, event.event.position)
             });
@@ -1864,24 +1950,64 @@ impl PluginView {
         let Some(owner) = cx.update_default_global::<DropState, _>(|state, _| state.take()) else {
             return;
         };
-        let action = if drag.reference()
-            && let Some(action) = owner.action.strip_prefix(MENTION_TARGET)
+        let arrival = DropArrival {
+            payload: drag.payload().to_owned(),
+            reference: drag.reference(),
+            from: drag.from.clone(),
+        };
+        if owner.view_id == self.view_id {
+            self.receive_drop(owner.action, owner.edge, arrival, cx);
+        } else if let Some(view) = owner.view.upgrade() {
+            view.update(cx, |view, cx| view.receive_drop(owner.action, owner.edge, arrival, cx));
+        }
+    }
+
+    fn receive_drop(
+        &mut self,
+        action: String,
+        edge: t::DropEdge,
+        drag: DropArrival,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remote_inert(cx) {
+            return;
+        }
+        if let Some(remote) = &self.remote {
+            if remote.events
+                && let Some(from) = drag.from.filter(|from| from.server == remote.server)
+            {
+                panels::drop(
+                    remote.mount,
+                    remote.generation,
+                    from.mount,
+                    action,
+                    drag.payload,
+                    edge,
+                    drag.reference,
+                    cx,
+                );
+            }
+            return;
+        }
+        let Some(payload) =
+            drag_payload_for(drag.from.as_deref(), drag.reference, &drag.payload, None)
+        else {
+            return;
+        };
+        let action = if drag.reference
+            && let Some(action) = action.strip_prefix(MENTION_TARGET)
         {
             action.to_owned()
         } else {
-            owner.action
+            action
         };
-        let info = t::DropInfo { action, payload: drag.payload().to_owned(), edge: owner.edge };
-        let event = if drag.reference() {
+        let info = t::DropInfo { action, payload: payload.into_owned(), edge };
+        let event = if drag.reference {
             t::UiEvent::ReferenceDropped(info)
         } else {
             t::UiEvent::Dropped(info)
         };
-        if owner.view_id == self.view_id {
-            self.fire(event, cx);
-        } else if let Some(view) = owner.view.upgrade() {
-            view.update(cx, |view, cx| view.fire(event, cx));
-        }
+        self.fire(event, cx);
     }
 
     /// Frosted glass behind node `id` if the plugin asked for it there
@@ -2573,7 +2699,16 @@ impl PluginView {
     ) -> Stateful<Div> {
         let count = node.children.len();
         let horizontal = matches!(spec.axis, t::Axis::Horizontal);
-        let declared = normalize_sizes(&spec.sizes, count);
+        let declared = self
+            .remote
+            .as_ref()
+            .and_then(|r| {
+                r.splits
+                    .get(&spec.id)
+                    .filter(|(sizes, version)| *version == r.version && sizes.len() == count)
+            })
+            .map(|(sizes, _)| sizes.clone())
+            .unwrap_or_else(|| normalize_sizes(&spec.sizes, count));
         let sizes = self
             .split_drag
             .get(&spec.id)
@@ -2880,9 +3015,11 @@ impl PluginView {
         }
         if list.is_some() {
             // Over the dragged item itself: it would stay where it is.
+            let drag_owner = self.drag_owner();
+            let mount = self.remote.as_ref().map(|r| r.mount);
             let dragged = node.on.iter().any(|h| {
                 matches!(h.event, t::EventKind::Drag | t::EventKind::DragReference)
-                    && is_dragged(&self.plugin, &h.action, cx)
+                    && is_dragged(&drag_owner, &h.action, mount, cx)
             });
             if dragged {
                 return el;
@@ -2904,12 +3041,13 @@ impl PluginView {
         // A drag the plugin follows, over a target where it shows where the
         // drag lands itself (`watch-drags`), or a reference over a target
         // where it shows what it becomes (`watch-reference-drops`).
-        if following(&self.plugin, cx).is_some_and(|d| d.watch.draws(action)) {
+        let drag_owner = self.drag_owner();
+        if following(&drag_owner, cx).is_some_and(|d| d.watch.draws(action)) {
             return el;
         }
         let registry = cx.try_global::<registry::PluginRegistry>();
         if reference.is_some()
-            && registry.is_some_and(|r| r.reference_watch(&self.plugin, action).is_some())
+            && registry.is_some_and(|r| r.reference_watch(&drag_owner, action).is_some())
         {
             return el;
         }
@@ -3827,6 +3965,7 @@ const JUNCTION_SLACK: f32 = 4.;
 /// A `drag-reference` goes to any plugin's `drop-reference`.
 struct NodeDrag {
     plugin: SharedString,
+    from: Option<Rc<panels::DragSource>>,
     /// The node, and which of its handlers is the drag.
     node: NodeAt,
     handler: usize,
@@ -3835,6 +3974,14 @@ struct NodeDrag {
 }
 
 impl NodeDrag {
+    fn mount(&self) -> Option<u64> {
+        self.from.as_ref().map(|from| from.mount)
+    }
+
+    fn payload_for(&self, target: Option<&str>) -> Option<Cow<'_, str>> {
+        drag_payload_for(self.from.as_deref(), self.reference(), self.payload(), target)
+    }
+
     /// The drag's action.
     fn payload(&self) -> &str {
         self.node.action(self.handler)
@@ -3860,15 +4007,41 @@ impl NodeDrag {
     }
 }
 
+fn remote_drag_owner(server: &str, plugin: &str) -> SharedString {
+    crate::computers::ids::qualify(server, &format!("drag/{plugin}")).into()
+}
+
+struct DropArrival {
+    payload: String,
+    reference: bool,
+    from: Option<Rc<panels::DragSource>>,
+}
+
+fn drag_payload_for<'a>(
+    from: Option<&panels::DragSource>,
+    reference: bool,
+    payload: &'a str,
+    target: Option<&str>,
+) -> Option<Cow<'a, str>> {
+    match (from, target) {
+        (None, None) => Some(Cow::Borrowed(payload)),
+        (Some(from), Some(target)) if from.server == target => Some(Cow::Borrowed(payload)),
+        (Some(from), None) if reference => from.qualify(payload).map(Cow::Owned),
+        _ => None,
+    }
+}
+
 // Private marker added by the SDK's mention_drop_target. Ordinary plugin
 // action names (including "mention:…") keep their existing behavior.
-const MENTION_TARGET: &str = "\0mention:";
+pub(crate) const MENTION_TARGET: &str = "\0mention:";
 
 /// A node's drop handlers: for its plugin's own drags (`drop`), and for
 /// references (`drop-reference`), each with the axis of the list it's an
 /// item of, if it is one (`list-drops`).
 struct DropTargets {
     plugin: SharedString,
+    computer: Option<String>,
+    mount: Option<u64>,
     node: NodeAt,
     own: Option<(usize, Option<t::Axis>)>,
     reference: Option<(usize, Option<t::Axis>)>,
@@ -3879,12 +4052,16 @@ impl DropTargets {
     /// doesn't when the drag started inside it (a pane dragged by its own
     /// header, a tab over itself): dropping there would leave it where it is,
     /// so it shouldn't look like it does something.
-    fn action_for(&self, drag: &NodeDrag) -> Option<(&str, Option<t::Axis>)> {
+    fn action_for<'a, 'b>(
+        &'a self,
+        drag: &'b NodeDrag,
+    ) -> Option<(&'a str, Option<t::Axis>, Cow<'b, str>)> {
+        let payload = drag.payload_for(self.computer.as_deref())?;
         let (handler, axis) = if drag.reference() {
             let target = self.reference?;
             // Mention references go to opted-in editors. Pane targets accept
             // references they can open. The SDK marks editor targets.
-            if drag.payload().starts_with("mention:")
+            if payload.starts_with("mention:")
                 != self.node.action(target.0).starts_with(MENTION_TARGET)
             {
                 return None;
@@ -3895,10 +4072,13 @@ impl DropTargets {
         } else {
             return None;
         };
-        if drag.plugin == self.plugin && holds_drag(&self.node.tree, self.node.ix, drag) {
+        if drag.plugin == self.plugin
+            && drag.mount() == self.mount
+            && holds_drag(&self.node.tree, self.node.ix, drag)
+        {
             return None;
         }
-        Some((self.node.action(handler), axis))
+        Some((self.node.action(handler), axis, payload))
     }
 }
 
@@ -4030,15 +4210,21 @@ impl DropState {
 /// with it, so a drag of something else (a divider, files from Finder)
 /// isn't taken for this one.
 #[derive(Default)]
-struct DraggedNode(Option<(String, String, std::rc::Weak<()>)>);
+struct DraggedNode(Option<ActiveNodeDrag>);
+
+struct ActiveNodeDrag {
+    plugin: SharedString,
+    payload: String,
+    mount: Option<u64>,
+    alive: std::rc::Weak<()>,
+}
 
 impl Global for DraggedNode {}
 
-/// The node being dragged, while it is: (plugin, `drag` action).
-fn dragged_node(cx: &App) -> Option<(&str, &str)> {
-    let (plugin, payload, alive) = cx.try_global::<DraggedNode>()?.0.as_ref()?;
-    (cx.has_active_drag() && alive.strong_count() > 0)
-        .then_some((plugin.as_str(), payload.as_str()))
+/// The node being dragged, while its drag is still active.
+fn dragged_node(cx: &App) -> Option<&ActiveNodeDrag> {
+    let drag = cx.try_global::<DraggedNode>()?.0.as_ref()?;
+    (cx.has_active_drag() && drag.alive.strong_count() > 0).then_some(drag)
 }
 
 /// Esc: give up the node drag under way, if there's one. Nothing gets the
@@ -4054,8 +4240,10 @@ pub(super) fn cancel_drag(window: &mut Window, cx: &mut App) -> bool {
 }
 
 /// Whether `plugin`'s node with the drag action `payload` is being dragged.
-fn is_dragged(plugin: &str, payload: &str, cx: &App) -> bool {
-    dragged_node(cx) == Some((plugin, payload))
+fn is_dragged(plugin: &str, payload: &str, mount: Option<u64>, cx: &App) -> bool {
+    dragged_node(cx).is_some_and(|drag| {
+        drag.plugin.as_str() == plugin && drag.payload == payload && drag.mount == mount
+    })
 }
 
 /// A drag its plugin follows (`watch-drags`), while it's under way.
@@ -4355,7 +4543,7 @@ fn drop_edge(bounds: Bounds<Pixels>, at: Point<Pixels>) -> t::DropEdge {
 }
 
 /// One positive share per child, summing to 1 (missing or bad = equal).
-fn normalize_sizes(sizes: &[f32], count: usize) -> Vec<f32> {
+pub(crate) fn normalize_sizes(sizes: &[f32], count: usize) -> Vec<f32> {
     if count == 0 {
         return Vec::new();
     }
@@ -4824,12 +5012,15 @@ mod tests {
         );
         let at = |ix| NodeAt { tree: tree.clone(), ix };
         let target = |ix| DropTargets {
+            computer: None,
+            mount: None,
             plugin: "layouts".into(),
             node: at(ix),
             own: Some((0, None)),
             reference: None,
         };
         let drag = |plugin: &str, ix| NodeDrag {
+            from: None,
             plugin: plugin.to_owned().into(),
             node: at(ix),
             handler: 0,
@@ -4837,9 +5028,128 @@ mod tests {
         };
         // Pane 1 dragged over itself: nothing to show; over pane 2: it moves there.
         assert!(target(1).action_for(&drag("layouts", 0)).is_none());
-        assert_eq!(target(3).action_for(&drag("layouts", 0)).map(|(a, _)| a), Some("tile-drop:2"));
+        assert_eq!(
+            target(3).action_for(&drag("layouts", 0)).map(|(a, _, _)| a),
+            Some("tile-drop:2")
+        );
         // A drag that started on the target node itself (a tab over itself).
         assert!(target(0).action_for(&drag("layouts", 0)).is_none());
+    }
+
+    #[test]
+    fn remote_drags_stay_on_their_computer() {
+        use t::EventKind as E;
+        const B: &str = "0123456789abcdef";
+        const C: &str = "abcdef0123456789";
+        let root = node(
+            t::NodeKind::Container,
+            None,
+            vec![
+                t::Handler { event: E::Drop, action: "own-drop".into() },
+                t::Handler { event: E::DropReference, action: "reference-drop".into() },
+            ],
+        );
+        let tree = Rc::new(
+            Tree::new(vec![
+                node(
+                    t::NodeKind::Container,
+                    None,
+                    vec![t::Handler { event: E::Drag, action: "row".into() }],
+                ),
+                node(
+                    t::NodeKind::Container,
+                    None,
+                    vec![t::Handler { event: E::DragReference, action: "file:/site/a.rs".into() }],
+                ),
+                t::Node { children: vec![0, 1], ..root },
+            ])
+            .unwrap()
+            .unwrap(),
+        );
+        let source = Rc::new(panels::DragSource::test_source(B, 1));
+        let drag = |ix, from: Option<Rc<panels::DragSource>>| NodeDrag {
+            plugin: from
+                .as_ref()
+                .map_or_else(|| "p".into(), |from| remote_drag_owner(&from.server, "p")),
+            node: NodeAt { tree: tree.clone(), ix },
+            handler: 0,
+            alive: Rc::new(()),
+            from,
+        };
+        let target = |computer: Option<&str>, mount| DropTargets {
+            plugin: computer.map_or_else(|| "p".into(), |server| remote_drag_owner(server, "p")),
+            computer: computer.map(str::to_owned),
+            mount,
+            node: NodeAt { tree: tree.clone(), ix: 2 },
+            own: Some((0, Some(t::Axis::Vertical))),
+            reference: Some((1, None)),
+        };
+
+        let own = drag(0, Some(source.clone()));
+        assert!(target(Some(B), Some(1)).action_for(&own).is_none(), "source's own subtree");
+        assert!(
+            target(Some(B), Some(2)).action_for(&own).is_some(),
+            "same row key in another mount"
+        );
+        assert!(target(None, None).action_for(&own).is_none());
+        assert!(target(Some(C), Some(3)).action_for(&own).is_none());
+
+        let reference = drag(1, Some(source));
+        let local = target(None, None);
+        assert!(matches!(local.action_for(&reference), Some(("reference-drop", None, payload))
+            if payload == "remote:0123456789abcdef:file:/site/a.rs"));
+        assert!(matches!(target(Some(B), Some(2)).action_for(&reference), Some((_, _, payload))
+            if payload == "file:/site/a.rs"));
+        assert!(target(Some(C), Some(3)).action_for(&reference).is_none());
+        assert!(target(Some(B), Some(2)).action_for(&drag(1, None)).is_none());
+    }
+
+    #[test]
+    fn a_split_on_an_older_computer_keeps_no_optimistic_sizes() {
+        use crate::computers::{Remotes, ServerInfo, ServerState};
+
+        let app = registry::tests::bare_app();
+        app.update(|cx| {
+            let server = "0123456789abcdef";
+            let mut remotes = Remotes::default();
+            remotes.mirror.set_servers(vec![ServerInfo {
+                id: server.into(),
+                name: "Demo host".into(),
+                initials: None,
+                state: ServerState::Connected,
+                device_id: None,
+            }]);
+            cx.set_global(remotes);
+            let reference = panels::RemoteRef::new(server, "panel:p/a", Default::default());
+            let view = cx.new(|cx| {
+                PluginView::new_remote(&reference, None, Mount::top("pane", String::new()), cx)
+            });
+            let mount = view.read(cx).remote.as_ref().unwrap().mount;
+            for (events, generation) in [(false, 1), (true, 2)] {
+                panels::apply(
+                    server,
+                    panels::Drained {
+                        access: panels::Access::Granted,
+                        trees: vec![panels::Tree {
+                            view: mount,
+                            generation,
+                            events,
+                            plugin: "p".into(),
+                            nodes: vec![],
+                            inputs: HashMap::new(),
+                        }],
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                view.update(cx, |view, cx| {
+                    assert!(view.refresh_remote(cx));
+                    assert!(!view.remote_inert(cx));
+                    view.fire(t::UiEvent::SplitResized(("split".into(), vec![0.25, 0.75])), cx);
+                    assert_eq!(view.remote.as_ref().unwrap().splits.contains_key("split"), events);
+                });
+            }
+        });
     }
 
     #[test]
@@ -4864,27 +5174,32 @@ mod tests {
         );
         let at = |ix| NodeAt { tree: tree.clone(), ix };
         let drag = |ix| NodeDrag {
+            from: None,
             plugin: "bookmarks".into(),
             node: at(ix),
             handler: 0,
             alive: Rc::new(()),
         };
         let composer = DropTargets {
+            computer: None,
+            mount: None,
             plugin: "composer".into(),
             node: at(1),
             own: None,
             reference: Some((0, None)),
         };
         let pane = DropTargets {
+            computer: None,
+            mount: None,
             plugin: "layouts".into(),
             node: at(2),
             own: None,
             reference: Some((0, None)),
         };
-        assert_eq!(composer.action_for(&drag(0)).map(|(a, _)| a), Some("\0mention:insert"));
+        assert_eq!(composer.action_for(&drag(0)).map(|(a, _, _)| a), Some("\0mention:insert"));
         assert!(pane.action_for(&drag(0)).is_none());
         assert!(composer.action_for(&drag(3)).is_none());
-        assert_eq!(pane.action_for(&drag(3)).map(|(a, _)| a), Some("open"));
+        assert_eq!(pane.action_for(&drag(3)).map(|(a, _, _)| a), Some("open"));
     }
 
     fn changes(old: &str, new: &str) -> (Vec<usize>, Option<(std::ops::Range<usize>, usize)>) {

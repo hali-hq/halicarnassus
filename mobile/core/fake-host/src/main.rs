@@ -1826,6 +1826,13 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
         Request::MarkSeen { .. }
         | Request::ItemDetail(_)
         | Request::ViewKey { .. }
+        | Request::FocusView { .. }
+        | Request::ViewKeybindings { .. }
+        | Request::ViewHover { .. }
+        | Request::ViewSlide { .. }
+        | Request::ViewSplit { .. }
+        | Request::ViewDrop { .. }
+        | Request::ViewInputKey { .. }
         | Request::Unknown => err("This Mac doesn't know that request"),
     }
 }

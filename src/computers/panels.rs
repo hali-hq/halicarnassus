@@ -22,6 +22,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{App, ClipboardItem, Entity, SharedString, WeakEntity};
 use hal_remote_client::mounts::{self, InputEvent, MountSpec, Mounts, Policy, TakenTree};
@@ -195,6 +196,14 @@ pub struct Desktop {
     effects: Vec<Effect>,
     /// Views whose keys changed, with all of them now.
     keys: HashMap<u64, Vec<proto::KeyOffer>>,
+    behaviours: HashMap<u64, proto::Behaviours>,
+    /// Each view's hovers and slider stops sent on this connection.
+    sent: HashMap<u64, Sent>,
+    /// Hovers and stops sent and not answered, by their tags (from
+    /// [`PACED_TAG`] up): one refused (the computer was over its budget)
+    /// isn't the computer's after all.
+    paced_asked: HashMap<u64, (u64, Paced)>,
+    next_paced_tag: u64,
     /// The mounted view on this server that currently has keyboard focus on
     /// this Mac, if any.
     focused: Option<u64>,
@@ -208,6 +217,9 @@ pub struct Desktop {
 /// handles, which never get this high.
 const ROWS_TAG: u64 = 1 << 63;
 
+/// Where the tags of hovers and slider stops start, below [`ROWS_TAG`].
+const PACED_TAG: u64 = 1 << 62;
+
 impl Default for Desktop {
     fn default() -> Self {
         // Each link's store counts its connections apart from the last
@@ -220,6 +232,10 @@ impl Default for Desktop {
             welcome_catalog: None,
             effects: Vec::new(),
             keys: HashMap::new(),
+            behaviours: HashMap::new(),
+            sent: HashMap::new(),
+            paced_asked: HashMap::new(),
+            next_paced_tag: PACED_TAG,
             focused: None,
             rows_asked: HashMap::new(),
             next_rows_tag: ROWS_TAG,
@@ -284,6 +300,9 @@ impl Extension for Desktop {
         let desktop_views = self.welcome_catalog.is_some();
         let (mounts, _) = self.mounts.welcome(self.welcome_catalog.take());
         self.keys.clear();
+        self.behaviours.clear();
+        self.sent.clear();
+        self.paced_asked.clear();
         self.rows_asked.clear();
         for request in mounts {
             let Request::MountView { view, .. } = &request else { continue };
@@ -313,6 +332,13 @@ impl Extension for Desktop {
                     return;
                 }
                 self.keys.insert(view, keys);
+                true
+            }
+            Event::ViewBehaviours { view, behaviours } => {
+                if self.mounts.spec(view).is_none() {
+                    return;
+                }
+                self.behaviours.insert(view, behaviours);
                 true
             }
             Event::Scene { plugin, name, version, scene } => {
@@ -373,13 +399,23 @@ impl Extension for Desktop {
     }
 
     /// Mounts are tagged by their view (an error ends it), `ListRows` from
-    /// [`ROWS_TAG`] up (an error lets its keys be asked for again).
+    /// [`ROWS_TAG`] up (an error lets its keys be asked for again), hovers
+    /// and stops from [`PACED_TAG`] up (an error: not the computer's).
     fn reply(&mut self, view: u64, result: ReplyResult, out: &mut ExtOut) {
         if view >= ROWS_TAG {
             if let Some((view, list, keys)) = self.rows_asked.remove(&view)
                 && matches!(result, ReplyResult::Error(_))
             {
                 self.mounts.rows_failed(view, &list, &keys);
+            }
+            return;
+        }
+        if view >= PACED_TAG {
+            if let Some((view, paced)) = self.paced_asked.remove(&view)
+                && matches!(result, ReplyResult::Error(_))
+                && let Some(sent) = self.sent.get_mut(&view)
+            {
+                sent.refused(&paced);
             }
             return;
         }
@@ -393,6 +429,9 @@ impl Extension for Desktop {
     fn clear(&mut self) {
         self.mounts.forget(FORGOTTEN);
         self.keys.clear();
+        self.behaviours.clear();
+        self.sent.clear();
+        self.paced_asked.clear();
         self.focused = None;
         self.effects.clear();
         self.rows_asked.clear();
@@ -417,20 +456,26 @@ impl Desktop {
     /// What changed, its trees and scenes converted for this app's
     /// renderer, done here, off the main thread. `server`: the computer's
     /// id, which its pictures' handles name.
-    pub fn take(&mut self, server: &str, desktop_views: bool) -> Drained {
+    pub fn take(&mut self, server: &str, desktop_views: bool, events: bool) -> Drained {
         let access = if desktop_views { Access::Granted } else { Access::Older };
         // Most drains are a thread's transcript: nothing of the views.
-        if !self.mounts.is_dirty() && self.keys.is_empty() && self.effects.is_empty() {
+        if !self.mounts.is_dirty()
+            && self.keys.is_empty()
+            && self.effects.is_empty()
+            && self.behaviours.is_empty()
+        {
             return Drained { access, ..Drained::default() };
         }
         let taken = self.mounts.take();
-        let trees = taken.trees.into_iter().map(|tree| converted(server, tree)).collect();
+        let trees = taken.trees.into_iter().map(|tree| converted(server, tree, events)).collect();
         let rows = (taken.rows.into_iter())
             .map(|r| Rows {
                 view: r.view,
                 list: r.list,
                 rows: (r.rows.into_iter())
-                    .map(|(key, nodes)| (key, super::panel_nodes::tree(server, &nodes).into()))
+                    .map(|(key, nodes)| {
+                        (key, super::panel_nodes::tree(server, &nodes, events).into())
+                    })
                     .collect(),
             })
             .collect();
@@ -450,6 +495,7 @@ impl Desktop {
             rows,
             commands: taken.commands,
             keys: self.keys.drain().collect(),
+            behaviours: self.behaviours.drain().filter(|_| events).collect(),
             gone: taken.gone,
             scenes,
             catalog: taken.catalog,
@@ -479,6 +525,8 @@ impl Desktop {
 
     pub fn unmount(s: &mut Session, view: u64) {
         s.ext_mut().keys.remove(&view);
+        s.ext_mut().behaviours.remove(&view);
+        s.ext_mut().sent.remove(&view);
         if s.ext().focused == Some(view) {
             s.ext_mut().focused = None;
         }
@@ -520,6 +568,87 @@ impl Desktop {
             return;
         }
         if let Some(request) = s.ext_mut().mounts.input(view, input, text, cursor, event) {
+            s.send_tagged(request, None);
+        }
+    }
+
+    /// Sent only if the computer doesn't have that hover state yet.
+    pub fn hover(s: &mut Session, view: u64, generation: u64, action: String, hovered: bool) {
+        if Self::current(s, view, generation)
+            && s.granted(proto::Feature::DesktopEvents)
+            && s.ext_mut().sent.entry(view).or_default().hover(&action, hovered)
+        {
+            let request = Request::ViewHover { view, action: action.clone(), hovered };
+            Self::send_paced(s, view, request, Paced::Hover { action, hovered });
+        }
+    }
+
+    /// Sent only if `stop` isn't the one last sent.
+    pub fn slide(s: &mut Session, view: u64, generation: u64, slider: String, stop: u32) {
+        if Self::current(s, view, generation)
+            && s.granted(proto::Feature::DesktopEvents)
+            && s.ext_mut().sent.entry(view).or_default().slide(&slider, stop)
+        {
+            let request = Request::ViewSlide { view, slider: slider.clone(), stop };
+            Self::send_paced(s, view, request, Paced::Slide { slider, stop });
+        }
+    }
+
+    /// Send a hover or stop tagged, so a refusal un-marks it ([`Sent::refused`]).
+    fn send_paced(s: &mut Session, view: u64, request: Request, paced: Paced) {
+        let desktop = s.ext_mut();
+        let tag = desktop.next_paced_tag;
+        desktop.next_paced_tag = if tag + 1 >= ROWS_TAG { PACED_TAG } else { tag + 1 };
+        desktop.paced_asked.insert(tag, (view, paced));
+        if !s.send_tagged(request, Some(tag))
+            && let Some((view, paced)) = s.ext_mut().paced_asked.remove(&tag)
+            && let Some(sent) = s.ext_mut().sent.get_mut(&view)
+        {
+            sent.refused(&paced);
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Fields of a ViewDrop request and its connection generation"
+    )]
+    pub fn drop(
+        s: &mut Session,
+        view: u64,
+        generation: u64,
+        from: u64,
+        target: String,
+        payload: String,
+        edge: proto::DropEdge,
+        reference: bool,
+    ) {
+        if Self::current(s, view, generation)
+            && s.granted(proto::Feature::DesktopEvents)
+            && s.ext().mounts.spec(from).is_some()
+        {
+            s.send_tagged(Request::ViewDrop { view, target, from, payload, edge, reference }, None);
+        }
+    }
+
+    pub fn split(s: &mut Session, view: u64, generation: u64, split: String, sizes: Vec<f32>) {
+        if Self::current(s, view, generation) && s.granted(proto::Feature::DesktopEvents) {
+            s.send_tagged(Request::ViewSplit { view, split, sizes }, None);
+        }
+    }
+
+    pub fn input_key(
+        s: &mut Session,
+        view: u64,
+        generation: u64,
+        input: String,
+        key: String,
+        text: String,
+        cursor: u32,
+    ) {
+        if Self::current(s, view, generation)
+            && s.granted(proto::Feature::DesktopEvents)
+            && let Some(request) = s.ext_mut().mounts.input_key(view, input, key, text, cursor)
+        {
             s.send_tagged(request, None);
         }
     }
@@ -586,12 +715,13 @@ impl Desktop {
     }
 }
 
-fn converted(server: &str, tree: TakenTree) -> Tree {
+fn converted(server: &str, tree: TakenTree, events: bool) -> Tree {
     Tree {
         view: tree.view,
         generation: tree.generation,
+        events,
         plugin: tree.plugin,
-        nodes: super::panel_nodes::tree(server, &tree.nodes),
+        nodes: super::panel_nodes::tree(server, &tree.nodes, events),
         inputs: tree.inputs,
     }
 }
@@ -601,6 +731,8 @@ fn converted(server: &str, tree: TakenTree) -> Tree {
 pub struct Tree {
     pub view: u64,
     pub generation: u64,
+    /// Its connection granted desktop payload events.
+    pub events: bool,
     pub plugin: String,
     pub nodes: Vec<t::Node>,
     /// Its inputs' text as the store merged it.
@@ -640,6 +772,7 @@ pub struct Drained {
     pub rows: Vec<Rows>,
     pub commands: Vec<(u64, Vec<proto::ViewCommand>)>,
     pub keys: Vec<(u64, Vec<proto::KeyOffer>)>,
+    pub behaviours: Vec<(u64, proto::Behaviours)>,
     pub gone: Vec<mounts::Gone>,
     pub scenes: Vec<Scene>,
     pub catalog: Option<Arc<proto::Catalog>>,
@@ -655,6 +788,7 @@ impl Drained {
             && self.rows.is_empty()
             && self.commands.is_empty()
             && self.keys.is_empty()
+            && self.behaviours.is_empty()
             && self.gone.is_empty()
             && self.scenes.is_empty()
             && self.catalog.is_none()
@@ -665,6 +799,105 @@ impl Drained {
 }
 
 // ---- The main side ---------------------------------------------------------------------
+
+/// How often a remote view's hovers and slider stops go, at most.
+const PACE: Duration = Duration::from_millis(16);
+
+/// Pending hovers and slider stops: the latest of each wins. What the
+/// computer already has is left out on the session's side ([`Sent`]), once
+/// each actually goes.
+#[derive(Debug, Default)]
+pub struct Pacing {
+    hovers: BTreeMap<String, bool>,
+    stops: BTreeMap<String, u32>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Paced {
+    Hover { action: String, hovered: bool },
+    Slide { slider: String, stop: u32 },
+}
+
+impl Pacing {
+    pub fn hover(&mut self, action: String, hovered: bool) {
+        self.hovers.insert(action, hovered);
+    }
+
+    pub fn slide(&mut self, slider: String, stop: u32) {
+        self.stops.insert(slider, stop);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hovers.is_empty() && self.stops.is_empty()
+    }
+
+    /// The latest state of each hover, then the latest stop of each slider.
+    pub fn take(&mut self) -> Vec<Paced> {
+        let hovers = std::mem::take(&mut self.hovers)
+            .into_iter()
+            .map(|(action, hovered)| Paced::Hover { action, hovered });
+        let stops = std::mem::take(&mut self.stops)
+            .into_iter()
+            .map(|(slider, stop)| Paced::Slide { slider, stop });
+        hovers.chain(stops).collect()
+    }
+}
+
+/// What a view's computer was sent of its hovers and slider stops, on the
+/// current connection: marked as each request goes, so one that couldn't
+/// go is sent with the next.
+#[derive(Debug, Default)]
+pub struct Sent {
+    /// Hover actions the computer was last told are hovered.
+    hovered: HashSet<String>,
+    /// The last stop sent per slider.
+    stops: HashMap<String, u32>,
+}
+
+impl Sent {
+    /// Whether the computer doesn't have this hover state yet (and now
+    /// counts it as having it).
+    pub fn hover(&mut self, action: &str, hovered: bool) -> bool {
+        if hovered {
+            !self.hovered.contains(action) && self.hovered.insert(action.to_owned())
+        } else {
+            self.hovered.remove(action)
+        }
+    }
+
+    /// Whether `stop` isn't the slider's last sent (and now is).
+    pub fn slide(&mut self, slider: &str, stop: u32) -> bool {
+        if self.stops.get(slider) == Some(&stop) {
+            return false;
+        }
+        self.stops.insert(slider.to_owned(), stop);
+        true
+    }
+
+    /// The computer refused `paced` (it was over its budget): unless
+    /// something sent since replaced it, it's not the computer's, so the
+    /// same hover state or stop goes again next time.
+    pub fn refused(&mut self, paced: &Paced) {
+        match paced {
+            Paced::Hover { action, hovered: true } => {
+                self.hovered.remove(action);
+            }
+            Paced::Hover { action, hovered: false } => {
+                if !self.hovered.contains(action) {
+                    self.hovered.insert(action.clone());
+                }
+            }
+            Paced::Slide { slider, stop } => {
+                // Put back if a later stop went since (rare: a refusal).
+                if let Some((key, sent)) = self.stops.remove_entry(slider)
+                    && sent != *stop
+                {
+                    self.stops.insert(key, sent);
+                }
+            }
+        }
+    }
+}
 
 /// A mounted view as the app has it.
 struct Held {
@@ -677,6 +910,8 @@ struct Held {
     spec: MountSpec,
     plugin: String,
     generation: u64,
+    /// Its tree came on a connection granted desktop payload events.
+    events: bool,
     /// Goes up with each tree.
     version: u64,
     /// Its latest tree, until its view takes it ([`shown`]).
@@ -684,6 +919,11 @@ struct Held {
     rows: HashMap<String, HashMap<String, Arc<[t::Node]>>>,
     commands: Vec<proto::ViewCommand>,
     keys: Vec<proto::KeyOffer>,
+    /// Its plugin's sliders and list drop targets (`Event::ViewBehaviours`).
+    sliders: Vec<(String, u32)>,
+    list_drops: Vec<(String, t::Axis)>,
+    /// Hovers and slider stops waiting to go, at most once a frame.
+    pacing: Pacing,
     /// Keybinding overrides last sent to the server for this view's current
     /// connection generation (empty when matching defaults).
     sent_keybindings: BTreeMap<String, Vec<String>>,
@@ -691,6 +931,15 @@ struct Held {
     gone: Option<(String, bool)>,
     terminals: HashMap<String, Text>,
     files: HashMap<u32, Text>,
+}
+
+impl Held {
+    fn clear_behaviours(&mut self) {
+        self.events = false;
+        self.sliders.clear();
+        self.list_drops.clear();
+        self.pacing = Pacing::default();
+    }
 }
 
 /// A terminal's screen or a file's lines, as last fetched.
@@ -721,6 +970,7 @@ pub struct Panels {
     catalogs: HashMap<String, Arc<proto::Catalog>>,
     plugin_names: HashMap<String, Arc<[proto::PluginName]>>,
     access: HashMap<String, Access>,
+    pacing_armed: bool,
     /// The remote `(server, mount)` that currently has keyboard focus here.
     focused: Option<(String, u64)>,
 }
@@ -741,6 +991,7 @@ fn on_session(server: &str, then: impl FnOnce(&mut Session) + Send + 'static, cx
 /// What a remote view is now, for drawing.
 pub struct Shown {
     pub generation: u64,
+    pub events: bool,
     pub version: u64,
     pub plugin: String,
     /// Its tree, when there's one newer than the version drawn: handed over,
@@ -774,11 +1025,15 @@ pub fn mount(
             spec: MountSpec::default(),
             plugin: remote.panel().map(|(p, _)| p.to_owned()).unwrap_or_default(),
             generation: 0,
+            events: false,
             version: 0,
             nodes: None,
             rows: HashMap::new(),
             commands: Vec::new(),
             keys: Vec::new(),
+            sliders: Vec::new(),
+            list_drops: Vec::new(),
+            pacing: Pacing::default(),
             sent_keybindings: BTreeMap::new(),
             gone: None,
             terminals: HashMap::new(),
@@ -837,6 +1092,13 @@ pub fn reopened(reference: &str, cx: &mut App) {
 /// session has none of the views, so each goes to it again, in the order
 /// they were mounted (a slot's parent before it).
 pub fn relinked(server: &str, cx: &mut App) {
+    // A fresh session can reuse generation numbers. Its first trees have
+    // to establish their grant and behaviours again.
+    if cx.has_global::<Panels>() {
+        for held in cx.global_mut::<Panels>().held.values_mut().filter(|h| h.server == server) {
+            held.clear_behaviours();
+        }
+    }
     let mut views: Vec<(u64, MountSpec)> = (cx.try_global::<Panels>().into_iter())
         .flat_map(|p| p.held.iter())
         .filter(|(_, h)| h.server == server)
@@ -990,6 +1252,190 @@ pub fn key(view: u64, generation: u64, key: String, cx: &App) {
     }
 }
 
+pub fn split(view: u64, generation: u64, split: String, sizes: Vec<f32>, cx: &App) -> bool {
+    let Some(held) = cx.try_global::<Panels>().and_then(|p| p.held.get(&view)) else {
+        return false;
+    };
+    if !held.events || held.generation != generation || !usable(&held.server, cx) {
+        return false;
+    }
+    on_session(&held.server, move |s| Desktop::split(s, view, generation, split, sizes), cx);
+    true
+}
+
+/// The pointer entered or left a remote view's node with a hover handler.
+pub fn hover(view: u64, generation: u64, action: String, hovered: bool, cx: &mut App) {
+    if let Some(pacing) = pacing_for(view, generation, cx) {
+        pacing.hover(action, hovered);
+        arm_pacing(cx);
+    }
+}
+
+/// A remote view's slider moved to `stop`.
+pub fn slide(view: u64, generation: u64, slider: String, stop: u32, cx: &mut App) {
+    if let Some(pacing) = pacing_for(view, generation, cx) {
+        pacing.slide(slider, stop);
+        arm_pacing(cx);
+    }
+}
+
+fn pacing_for(view: u64, generation: u64, cx: &mut App) -> Option<&mut Pacing> {
+    let held = cx.try_global::<Panels>()?.held.get(&view)?;
+    if !held.events
+        || held.generation != generation
+        || held.gone.is_some()
+        || !usable(&held.server, cx)
+    {
+        return None;
+    }
+    Some(&mut cx.global_mut::<Panels>().held.get_mut(&view)?.pacing)
+}
+
+fn arm_pacing(cx: &mut App) {
+    if std::mem::replace(&mut panels(cx).pacing_armed, true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(PACE).await;
+        cx.update(flush_pacing);
+    })
+    .detach();
+}
+
+/// Hand each view's pending hovers and stops to its session, which leaves
+/// out what the computer has. A view whose computer isn't connected keeps
+/// them: its next connection resets them ([`Held::clear_behaviours`]).
+fn flush_pacing(cx: &mut App) {
+    panels(cx).pacing_armed = false;
+    let pending: Vec<(u64, String)> = (cx.global::<Panels>().held.iter())
+        .filter(|(_, held)| !held.pacing.is_empty())
+        .map(|(&view, held)| (view, held.server.clone()))
+        .collect();
+    for (view, server) in pending {
+        if !usable(&server, cx) {
+            continue;
+        }
+        let Some(held) = panels(cx).held.get_mut(&view) else { continue };
+        let (generation, events) = (held.generation, held.pacing.take());
+        on_session(
+            &server,
+            move |s| {
+                for event in events {
+                    match event {
+                        Paced::Hover { action, hovered } => {
+                            Desktop::hover(s, view, generation, action, hovered);
+                        }
+                        Paced::Slide { slider, stop } => {
+                            Desktop::slide(s, view, generation, slider, stop);
+                        }
+                    }
+                }
+            },
+            cx,
+        );
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Fields of a ViewDrop request and its connection generation"
+)]
+pub fn drop(
+    view: u64,
+    generation: u64,
+    from: u64,
+    target: String,
+    payload: String,
+    edge: t::DropEdge,
+    reference: bool,
+    cx: &App,
+) {
+    let Some(panels) = cx.try_global::<Panels>() else { return };
+    let (Some(held), Some(source)) = (panels.held.get(&view), panels.held.get(&from)) else {
+        return;
+    };
+    if !held.events
+        || !source.events
+        || held.server != source.server
+        || held.generation != generation
+        || source.generation != generation
+        || !usable(&held.server, cx)
+    {
+        return;
+    }
+    let edge = match edge {
+        t::DropEdge::Center => proto::DropEdge::Center,
+        t::DropEdge::Left => proto::DropEdge::Left,
+        t::DropEdge::Right => proto::DropEdge::Right,
+        t::DropEdge::Top => proto::DropEdge::Top,
+        t::DropEdge::Bottom => proto::DropEdge::Bottom,
+    };
+    on_session(
+        &held.server,
+        move |s| Desktop::drop(s, view, generation, from, target, payload, edge, reference),
+        cx,
+    );
+}
+
+/// `view`'s slider for click `action`, from its plugin's behaviours.
+pub fn slider(view: u64, action: &str, cx: &App) -> Option<crate::plugins::registry::Slider> {
+    let held = cx.try_global::<Panels>()?.held.get(&view)?;
+    crate::plugins::registry::slider_in(&held.sliders, action)
+}
+
+/// The axis of the list `view`'s drop target `action` is an item of.
+pub fn list_axis(view: u64, action: &str, cx: &App) -> Option<t::Axis> {
+    let held = cx.try_global::<Panels>()?.held.get(&view)?;
+    held.list_drops
+        .iter()
+        .find(|(prefix, _)| crate::plugins::registry::action_has_prefix(action, prefix))
+        .map(|(_, axis)| *axis)
+}
+
+/// What a drag from a remote view knows of where it came from.
+pub struct DragSource {
+    pub server: String,
+    pub mount: u64,
+    context: RemoteProps,
+}
+
+pub fn drag_source(view: u64, cx: &App) -> Option<DragSource> {
+    let held = cx.try_global::<Panels>()?.held.get(&view)?;
+    Some(DragSource { server: held.server.clone(), mount: view, context: held.context.clone() })
+}
+
+impl DragSource {
+    #[cfg(test)]
+    pub(crate) fn test_source(server: &str, mount: u64) -> Self {
+        Self { server: server.to_owned(), mount, context: RemoteProps::default() }
+    }
+
+    /// `reference` (one of its computer's) as this Mac names it, if it can
+    /// open it as that computer's.
+    pub fn qualify(&self, reference: &str) -> Option<String> {
+        qualify_reference(&self.server, &self.context, reference)
+    }
+}
+
+/// A reference from one computer as this Mac can open it.
+pub fn qualify_reference(server: &str, context: &RemoteProps, reference: &str) -> Option<String> {
+    if let Some(thread) = reference.strip_prefix("thread:") {
+        return Some(format!("thread:{}", ids::qualify(server, thread)));
+    }
+    let (kind, _) = reference.split_once(':')?;
+    if (kind.eq_ignore_ascii_case("http") || kind.eq_ignore_ascii_case("https"))
+        && reference.get(kind.len() + 1..)?.starts_with("//")
+    {
+        return Some(reference.to_owned());
+    }
+    if kind == "mention" {
+        return None;
+    }
+    let remote = RemoteRef::new(server, reference, context.clone());
+    let qualified = remote.qualified();
+    (parse(&qualified) == Some(remote)).then_some(qualified)
+}
+
 /// A remote view's input (by [`scope_key`]) did `event`.
 pub fn input(key: &str, event: t::UiEvent, cx: &mut App) {
     let Some((server, view)) = parse_scope(key) else { return };
@@ -1003,7 +1449,25 @@ pub fn input(key: &str, event: t::UiEvent, cx: &mut App) {
         t::UiEvent::InputSubmit(s) => (s.id, s.text, s.cursor, InputEvent::Submit),
         t::UiEvent::InputFocus((id, true)) => (id, String::new(), 0, InputEvent::Focus),
         t::UiEvent::InputFocus((id, false)) => (id, String::new(), 0, InputEvent::Blur),
-        // Intercepted keys, pastes and attachments don't cross.
+        t::UiEvent::InputKey((input, key)) if held.events && !input.id.is_empty() => {
+            on_session(
+                server,
+                move |s| {
+                    Desktop::input_key(
+                        s,
+                        view,
+                        generation,
+                        input.id,
+                        key,
+                        input.text,
+                        input.cursor,
+                    );
+                },
+                cx,
+            );
+            return;
+        }
+        // Pastes and attachments don't cross.
         _ => return,
     };
     let server = server.to_owned();
@@ -1031,6 +1495,7 @@ pub fn shown(view: u64, drawn: u64, cx: &mut App) -> Option<Shown> {
     let nodes = if held.version == drawn { None } else { held.nodes.take() };
     Some(Shown {
         generation: held.generation,
+        events: held.events,
         version: held.version,
         plugin: held.plugin.clone(),
         nodes,
@@ -1590,6 +2055,7 @@ pub fn forget(server: &str, cx: &mut App) {
         held.rows.clear();
         held.commands.clear();
         held.keys.clear();
+        held.clear_behaviours();
         held.sent_keybindings.clear();
         held.terminals.clear();
         held.files.clear();
@@ -1631,7 +2097,7 @@ pub fn apply(server: &str, drained: Drained, cx: &mut App) {
     let inputs =
         panels.keep_rows(server, drained.released, drained.trees, drained.rows, &mut touched);
     let key_views: Vec<u64> = drained.keys.iter().map(|(v, _)| *v).collect();
-    panels.keep_offers(server, drained.commands, drained.keys);
+    panels.keep_offers(server, drained.commands, drained.keys, drained.behaviours, &mut touched);
     panels.keep_gone(server, drained.gone, &mut touched);
     if access_changed {
         touched.extend(panels.held.iter().filter(|(_, h)| mine(h)).map(|(id, _)| *id));
@@ -1693,8 +2159,10 @@ impl Panels {
                 held.terminals.clear();
                 held.files.clear();
                 held.sent_keybindings.clear();
+                held.clear_behaviours();
             }
             held.generation = tree.generation;
+            held.events = tree.events;
             held.plugin = tree.plugin;
             held.nodes = Some(tree.nodes);
             held.gone = None;
@@ -1722,12 +2190,14 @@ impl Panels {
         }
     }
 
-    /// The commands and keys `server`'s views offer now.
+    /// The commands, keys and behaviours `server`'s views offer now.
     fn keep_offers(
         &mut self,
         server: &str,
         commands: Vec<(u64, Vec<proto::ViewCommand>)>,
         keys: Vec<(u64, Vec<proto::KeyOffer>)>,
+        behaviours: Vec<(u64, proto::Behaviours)>,
+        touched: &mut HashSet<u64>,
     ) {
         for (view, commands) in commands {
             if let Some(held) = self.mine(server, view) {
@@ -1739,6 +2209,18 @@ impl Panels {
                 held.keys = keys;
             }
         }
+        for (view, behaviours) in behaviours {
+            let Some(held) = self.mine(server, view).filter(|held| held.events) else { continue };
+            held.sliders = behaviours.sliders.into_iter().map(|s| (s.prefix, s.stops)).collect();
+            held.list_drops = behaviours
+                .list_drops
+                .into_iter()
+                .map(|d| {
+                    (d.prefix, if d.horizontal { t::Axis::Horizontal } else { t::Axis::Vertical })
+                })
+                .collect();
+            touched.insert(view);
+        }
     }
 
     /// Views of `server` that went (or wait to be offered again).
@@ -1749,6 +2231,7 @@ impl Panels {
             held.rows.clear();
             held.commands.clear();
             held.keys.clear();
+            held.clear_behaviours();
             held.sent_keybindings.clear();
             held.gone = Some((gone.reason, gone.waiting));
             held.version += 1;

@@ -398,6 +398,38 @@ impl Mounts {
         Some(Request::ViewInput { view, input, text, cursor, seq, reset, event: event.into() })
     }
 
+    /// A key text input `input` of `view` intercepts was pressed with `text`
+    /// in it: kept as an edit if the text changed, and the request that tells
+    /// the host. `None` for a view or input it doesn't have.
+    pub fn input_key(
+        &mut self,
+        view: u64,
+        input: String,
+        key: String,
+        text: String,
+        cursor: u32,
+    ) -> Option<Request> {
+        let v = self.views.get_mut(&view)?;
+        let tree = v.tree.as_ref()?;
+        if !input_ids(&tree.nodes).any(|id| id == input) {
+            return None;
+        }
+        let local = v.inputs.entry(input.clone()).or_default();
+        if local.text != text {
+            local.text = text;
+            local.seq += 1;
+        }
+        Some(Request::ViewInputKey {
+            view,
+            input,
+            key,
+            text: local.text.clone(),
+            cursor,
+            seq: local.seq,
+            reset: local.reset,
+        })
+    }
+
     /// The rows of `view`'s list `list` from `start` (`count` of them) the
     /// store doesn't hold and hasn't asked for: the requests that ask.
     pub fn list_rows(&mut self, view: u64, list: &str, start: u32, count: u32) -> Vec<Request> {

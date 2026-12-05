@@ -36,6 +36,8 @@ pub(super) struct Granted {
     /// The client may use this Mac's panels ([`Feature::DesktopViews`],
     /// granted to a device paired as a computer).
     pub desktop: bool,
+    /// Desktop views' payload events ([`Feature::DesktopEvents`]).
+    pub desktop_events: bool,
 }
 
 impl Granted {
@@ -47,6 +49,7 @@ impl Granted {
             all_alerts: features.contains(&Feature::AllAlerts),
             computer: features.contains(&Feature::Computer),
             desktop: features.contains(&Feature::DesktopViews),
+            desktop_events: features.contains(&Feature::DesktopEvents),
         }
     }
 

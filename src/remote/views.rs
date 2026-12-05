@@ -27,7 +27,9 @@ use std::sync::{Mutex, PoisonError};
 use gpui::{App, Global, Subscription};
 use hal_remote_proto::{self as proto, ServerMessage, view as wire};
 
+use super::convert::Staged;
 use super::view_nodes::{self, Actions, Named};
+use super::view_pace;
 use super::{Remote, arm_flush};
 use crate::plugins::registry::{self, MountContext, PhoneOrigin, RemoteOrigin, RenderEpoch};
 use crate::plugins::runtime::{Effect, t};
@@ -60,6 +62,12 @@ pub struct RemoteViews {
     /// connection does, its desktop views report as focused so older clients
     /// that never send focus messages keep showing key hints.
     seen_focus: HashSet<u64>,
+    /// Each connection's budget for payload events ([`spend`]).
+    budgets: HashMap<u64, view_pace::Budget>,
+    /// Hovers and slider stops accepted and not dispatched yet, and whether
+    /// the timer that dispatches them is set ([`pace`]).
+    paced: view_pace::Coalesced,
+    paced_armed: bool,
     _epoch: Option<Subscription>,
 }
 
@@ -86,6 +94,7 @@ enum Gone {
     NotOffered,
 }
 
+#[allow(clippy::struct_excessive_bools, reason = "Independent view state and a negotiated feature")]
 struct RemoteView {
     /// The plugin's `view-info.id` for it, from the registry's counter.
     view_id: u64,
@@ -96,6 +105,8 @@ struct RemoteView {
     width: f32,
     height: f32,
     form_factor: t::FormFactor,
+    /// A desktop view on a connection granted `DesktopEvents`.
+    events: bool,
     /// The project and thread the phone shows it for (`view-info.project`,
     /// `view-info.thread`).
     project: Option<String>,
@@ -133,6 +144,21 @@ struct RemoteView {
     /// The keys a desktop view was sent (`Event::ViewKeys`): what
     /// `Request::ViewKey` may name.
     keys: Option<Vec<wire::KeyOffer>>,
+    /// The pictures its tree (as converted) names, and those of a tree sent
+    /// since they were last offered ([`offer_images`]).
+    base_images: Vec<(String, Staged)>,
+    unoffered: Vec<(String, Staged)>,
+    /// The pictures its trees and rows were sent, by ref, with exactly what
+    /// each stands for: what its connection may fetch of a view's pictures
+    /// ([`offered_image`]). The last [`MAX_OFFERED_IMAGES`], oldest first
+    /// in `offered_order`.
+    offered: HashMap<String, Staged>,
+    offered_order: std::collections::VecDeque<String>,
+    /// Its plugin's sliders its trees were converted by (a desktop view
+    /// with payload events): a slider's insides aren't drawn, so aren't sent.
+    sliders: Vec<(String, u32)>,
+    /// The behaviours it was sent (`Event::ViewBehaviours`).
+    behaviours: Option<wire::Behaviours>,
     /// Whether this desktop view currently has keyboard focus on the client.
     focused: bool,
     /// The client's overridden keybindings for this view's declared keys
@@ -200,6 +226,22 @@ impl RemoteView {
             })
     }
 
+    /// Whether the tree, the one before, or a row it was sent has this handler.
+    fn has_handler(&self, kind: wire::EventKind, action: &str) -> bool {
+        self.actions.has(kind, action)
+            || self.previous.has(kind, action)
+            || self.rows.values().flat_map(HashMap::values).any(|r| r.actions.has(kind, action))
+    }
+
+    /// Whether the tree, the one before, or a row draws slider `prefix` of
+    /// `sliders` (its plugin's), as this Mac's renderer would.
+    fn draws_slider(&self, sliders: &[(String, u32)], prefix: &str) -> bool {
+        [&self.actions, &self.previous]
+            .into_iter()
+            .chain(self.rows.values().flat_map(HashMap::values).map(|r| &r.actions))
+            .any(|actions| actions.draws_slider(sliders, prefix))
+    }
+
     /// Every scene its tree and rows show, each once.
     fn shown_scenes(&self) -> Vec<String> {
         let mut names = self.scenes.clone();
@@ -261,6 +303,9 @@ pub(super) fn init(cx: &mut App) {
         unheard: BTreeSet::new(),
         listening: std::cell::RefCell::default(),
         seen_focus: HashSet::new(),
+        budgets: HashMap::new(),
+        paced: view_pace::Coalesced::default(),
+        paced_armed: false,
         _epoch: Some(epoch),
     });
     crate::processes::on_output(cx, |plugin, process, _end, cx| {
@@ -380,6 +425,15 @@ fn check_grant(conn: u64, view: &RemoteView, cx: &App) -> Result<(), String> {
         return Err(NOT_A_COMPUTER.into());
     }
     Ok(())
+}
+
+/// Checked on every payload request: a desktop view of a paired computer's
+/// connection granted `DesktopEvents`.
+fn check_events(conn: u64, view: &RemoteView, cx: &App) -> Result<(), String> {
+    if view.form_factor != t::FormFactor::Desktop || !view.events {
+        return Err("That view doesn't take these events.".into());
+    }
+    check_grant(conn, view, cx)
 }
 
 /// What a connection that isn't a paired computer's is told when it asks
@@ -749,6 +803,8 @@ fn insert(
         width: size(width),
         height: size(height),
         form_factor: form,
+        events: form == t::FormFactor::Desktop
+            && cx.global::<Remote>().conns.get(&conn).is_some_and(|c| c.granted.desktop_events),
         project,
         thread,
         slot,
@@ -766,6 +822,12 @@ fn insert(
         rows_asked: 0,
         commands: None,
         keys: None,
+        sliders: Vec::new(),
+        base_images: Vec::new(),
+        unoffered: Vec::new(),
+        offered: HashMap::new(),
+        offered_order: std::collections::VecDeque::new(),
+        behaviours: None,
         focused: false,
         client_keys: std::sync::Arc::default(),
         told: HashSet::new(),
@@ -795,6 +857,7 @@ pub(crate) fn phone_views(plugin: &str, cx: &App) -> Vec<t::ViewEntry> {
 /// it and hears that its phone views changed.
 fn ended(key: (u64, u64), view_id: u64, cx: &mut App) {
     interests::forget_view(view_id, cx);
+    cx.global_mut::<RemoteViews>().paced.forget(key);
     if let Some(entry) = cx.global_mut::<RemoteViews>().listed.remove(&key) {
         phone_views_changed(entry.plugin, cx);
     }
@@ -856,7 +919,10 @@ pub(super) fn closed(conn: u64, cx: &mut App) {
     let Some(views) = cx.try_global::<RemoteViews>() else { return };
     let gone: Vec<((u64, u64), u64)> =
         views.views.range((conn, 0)..=(conn, u64::MAX)).map(|(k, v)| (*k, v.view_id)).collect();
-    cx.global_mut::<RemoteViews>().seen_focus.remove(&conn);
+    let views = cx.global_mut::<RemoteViews>();
+    views.seen_focus.remove(&conn);
+    views.budgets.remove(&conn);
+    views.paced.closed(conn);
     if gone.is_empty() {
         return;
     }
@@ -881,7 +947,7 @@ pub(super) fn action(conn: u64, handle: u64, action: String, cx: &mut App) -> Re
     let seen_focus = cx.global::<RemoteViews>().seen_focus.contains(&conn);
     let (plugin, info, origin) =
         (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
-    registry::dispatch_remote(origin, &plugin, &info, t::UiEvent::Action(action), cx);
+    dispatch(origin, &plugin, &info, t::UiEvent::Action(action), cx);
     Ok(())
 }
 
@@ -913,24 +979,11 @@ pub(super) fn input(conn: u64, handle: u64, input: Input, cx: &mut App) -> Resul
     if !view.named.inputs.contains(&id) && !view.named_before.inputs.contains(&id) {
         return Err("That input isn't in the view.".into());
     }
-    let state = view.inputs.entry(id.clone()).or_default();
-    // Not an edit made before the plugin set the text itself, which the
-    // phone hadn't seen yet: that would undo it (a field cleared on submit).
-    let current = seq >= state.edit && reset >= state.reset;
-    if current && !matches!(event, wire::InputEvent::Focus | wire::InputEvent::Blur) {
-        if state.text != text || state.edit != seq {
-            view.inputs_changed = true;
-        }
-        state.text.clone_from(&text);
-        state.edit = seq;
+    if !matches!(event, wire::InputEvent::Focus | wire::InputEvent::Blur) {
+        apply_edit(view, &id, &text, seq, reset);
     }
-    let text = state.text.clone();
-    // The cursor on a character boundary of the text the plugin gets.
-    let mut cursor = (cursor as usize).min(text.len());
-    while !text.is_char_boundary(cursor) {
-        cursor -= 1;
-    }
-    let cursor = u32::try_from(cursor).unwrap_or(u32::MAX);
+    let text = view.inputs.entry(id.clone()).or_default().text.clone();
+    let cursor = clamp_cursor(&text, cursor);
     let state = t::InputState { id: id.clone(), text, cursor };
     let event = match event {
         wire::InputEvent::Changed => t::UiEvent::InputChanged(state),
@@ -942,7 +995,7 @@ pub(super) fn input(conn: u64, handle: u64, input: Input, cx: &mut App) -> Resul
     let changed = view.inputs_changed;
     let (plugin, info, origin) =
         (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
-    registry::dispatch_remote(origin, &plugin, &info, event, cx);
+    dispatch(origin, &plugin, &info, event, cx);
     // The edit's acknowledgement (`edit`) goes with the next tree, even if
     // the plugin draws nothing new for it.
     if changed {
@@ -950,6 +1003,27 @@ pub(super) fn input(conn: u64, handle: u64, input: Input, cx: &mut App) -> Resul
         arm_flush(cx);
     }
     Ok(())
+}
+
+/// Reconcile the edit with the state the plugin has already set.
+fn apply_edit(view: &mut RemoteView, id: &str, text: &str, seq: u64, reset: u64) {
+    let state = view.inputs.entry(id.to_owned()).or_default();
+    // An edit made before the plugin set the text itself would undo it
+    // (for example, a field cleared on submit).
+    if seq >= state.edit && reset >= state.reset && (state.text != text || state.edit != seq) {
+        view.inputs_changed = true;
+        state.text.clear();
+        state.text.push_str(text);
+        state.edit = seq;
+    }
+}
+
+fn clamp_cursor(text: &str, cursor: u32) -> u32 {
+    let mut cursor = (cursor as usize).min(text.len());
+    while !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    u32::try_from(cursor).unwrap_or(u32::MAX)
 }
 
 /// `Request::ListRows`: render the rows of `list` it asks for (keys the list
@@ -998,7 +1072,7 @@ pub(super) fn run_command(
     let seen_focus = cx.global::<RemoteViews>().seen_focus.contains(&conn);
     let (plugin, info, origin) =
         (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
-    registry::dispatch_remote(origin, &plugin, &info, t::UiEvent::Command(command), cx);
+    dispatch(origin, &plugin, &info, t::UiEvent::Command(command), cx);
     Ok(())
 }
 
@@ -1257,6 +1331,27 @@ fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<St
         })
     });
     view.rendered = last;
+    // New sliders draw other nodes: convert the tree (and rows) again.
+    let sliders = if view.events {
+        let config = cx.global::<crate::plugins::config::UiConfig>();
+        (cx.try_global::<registry::PluginRegistry>())
+            .map(|r| r.remote_sliders(&view.plugin, config).to_vec())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let rendered = if sliders == view.sliders {
+        rendered
+    } else {
+        view.sliders = sliders;
+        match rendered {
+            Rendered::Nodes { nodes, .. } => Rendered::Nodes { nodes, rebuilt: true },
+            Rendered::Skipped => match view.nodes.clone() {
+                Some(nodes) => Rendered::Nodes { nodes: Ok(nodes), rebuilt: true },
+                None => Rendered::Skipped,
+            },
+        }
+    };
     let rebuilt = matches!(rendered, Rendered::Nodes { rebuilt: true, .. });
     let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
     let plugin = view.plugin.clone();
@@ -1264,6 +1359,9 @@ fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<St
     let result = apply(view, handle, rendered, &lookup, &mut images);
     cx.global_mut::<Remote>().images = images;
     let mut messages = result?;
+    // Its pictures may be fetched once the tree naming them goes.
+    let unoffered = std::mem::take(&mut view.unoffered);
+    offer_images(view, unoffered);
     // A new build may draw its rows otherwise: the phone's go again.
     if rebuilt {
         let lists: Vec<(String, Vec<String>)> = (view.rows.iter())
@@ -1301,8 +1399,29 @@ fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<St
                 view.keys = Some(keys);
             }
         }
+        send_behaviours(view, handle, registry, config, &mut messages)?;
     }
     Ok(messages)
+}
+
+fn send_behaviours(
+    view: &mut RemoteView,
+    handle: u64,
+    registry: Option<&registry::PluginRegistry>,
+    config: &crate::plugins::config::UiConfig,
+    messages: &mut Vec<String>,
+) -> Result<(), String> {
+    if view.events && view.sent.is_some() {
+        let behaviours =
+            registry.map(|r| r.remote_behaviours(&view.plugin, config)).unwrap_or_default();
+        if view.behaviours.as_ref() != Some(&behaviours) {
+            let event =
+                proto::Event::ViewBehaviours { view: handle, behaviours: behaviours.clone() };
+            messages.push(encode(&ServerMessage::Event(event))?);
+            view.behaviours = Some(behaviours);
+        }
+    }
+    Ok(())
 }
 
 /// `Request::ViewKey`: a key a desktop view's keys listed (by name),
@@ -1332,7 +1451,7 @@ pub(super) fn view_key(conn: u64, handle: u64, key: &str, cx: &mut App) -> Resul
         (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
     let state = t::InputState { id: String::new(), text: key.to_owned(), cursor: 0 };
     let event = t::UiEvent::InputKey((state, stroke));
-    registry::dispatch_remote(origin, &plugin, &info, event, cx);
+    dispatch(origin, &plugin, &info, event, cx);
     Ok(())
 }
 
@@ -1438,6 +1557,432 @@ pub(super) fn view_keybindings(
     Ok(())
 }
 
+/// The longest action, handler, input, slider or split name a payload
+/// request may carry.
+const MAX_NAME: usize = 1024;
+/// The longest drag payload (a reference, with `reference`) it may carry.
+const MAX_PAYLOAD: usize = 16 * 1024;
+
+/// Refused before anything is looked up by it.
+fn check_len(value: &str, max: usize) -> Result<(), String> {
+    if value.len() > max {
+        return Err("That's longer than the remote computer takes.".into());
+    }
+    Ok(())
+}
+
+/// Whether connection `conn` may send one more payload event now (its
+/// [`view_pace::Budget`]). One over budget is dropped, with one error reply
+/// (so the computer doesn't count it as delivered); drops are logged once a
+/// second at most.
+fn spend(conn: u64, cx: &mut App) -> Result<(), String> {
+    const TOO_FAST: &str = "The remote computer dropped that: too many events at once.";
+    let now = std::time::Instant::now();
+    let budget = (cx.global_mut::<RemoteViews>().budgets.entry(conn))
+        .or_insert_with(|| view_pace::Budget::new(now));
+    match budget.take(now) {
+        view_pace::Spent::Ok => Ok(()),
+        view_pace::Spent::Dropped => Err(TOO_FAST.into()),
+        view_pace::Spent::DroppedLog(dropped) => {
+            log!("[remote] connection {conn} sent views' events too fast: dropped {dropped}");
+            Err(TOO_FAST.into())
+        }
+    }
+}
+
+/// How often a view's hovers and slider stops reach its plugin, at most,
+/// whatever pace the computer sends them at.
+const PACE: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// Dispatch view `key`'s hover or slider stop with the next batch (in
+/// [`PACE`]), unless a later one for the same hover or slider replaces it.
+fn pace(key: (u64, u64), kind: view_pace::Paced, name: &str, value: u32, cx: &mut App) {
+    let Some(view_id) = cx.global::<RemoteViews>().views.get(&key).map(|v| v.view_id) else {
+        return;
+    };
+    let views = cx.global_mut::<RemoteViews>();
+    views.paced.offer(key, view_id, kind, name, value);
+    if std::mem::replace(&mut views.paced_armed, true) {
+        return;
+    }
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(PACE).await;
+        cx.update(flush_paced);
+    })
+    .detach();
+}
+
+/// Dispatch the hovers and slider stops held, each to the mount it was
+/// accepted for if it's still there, and still offers it.
+fn flush_paced(cx: &mut App) {
+    let views = cx.global_mut::<RemoteViews>();
+    views.paced_armed = false;
+    for (key, view_id, held) in views.paced.take() {
+        deliver_paced(key, view_id, held, cx);
+    }
+}
+
+/// Dispatch what view `key` holds now, before another of its events, so
+/// its plugin hears them in order.
+fn flush_paced_view(key: (u64, u64), cx: &mut App) {
+    if !cx.has_global::<RemoteViews>() {
+        return;
+    }
+    let held = cx.global_mut::<RemoteViews>().paced.take_view(key);
+    if let Some((view_id, held)) = held {
+        deliver_paced(key, view_id, held, cx);
+    }
+}
+
+fn deliver_paced(key: (u64, u64), view_id: u64, held: Vec<view_pace::Held>, cx: &mut App) {
+    let Some(view) = cx.global::<RemoteViews>().views.get(&key) else { return };
+    if view.view_id != view_id || check_events(key.0, view, cx).is_err() {
+        return;
+    }
+    let actions: Vec<String> = held
+        .into_iter()
+        .filter_map(|(kind, name, value)| match kind {
+            view_pace::Paced::Hover => view
+                .has_handler(wire::EventKind::Hover, &name)
+                .then(|| format!("{name}:{}", if value == 1 { "in" } else { "out" })),
+            view_pace::Paced::Slide => {
+                check_slide(view, &name, value, cx).ok().map(|()| format!("{name}:{value}"))
+            }
+        })
+        .collect();
+    let (plugin, info, origin) = payload_target(key.0, key.1, view, cx);
+    for action in actions {
+        registry::dispatch_remote(origin.clone(), &plugin, &info, t::UiEvent::Action(action), cx);
+    }
+}
+
+/// Every other event a remote view's plugin gets goes through here: what
+/// its view holds of hovers and stops goes first.
+fn dispatch(
+    origin: RemoteOrigin,
+    plugin: &str,
+    info: &t::ViewInfo,
+    event: t::UiEvent,
+    cx: &mut App,
+) {
+    flush_paced_view((origin.origin.conn, origin.origin.view), cx);
+    registry::dispatch_remote(origin, plugin, info, event, cx);
+}
+
+/// `Request::ViewHover`: paced ([`pace`]).
+pub(super) fn hover(
+    conn: u64,
+    handle: u64,
+    action: &str,
+    hovered: bool,
+    cx: &mut App,
+) -> Result<(), String> {
+    spend(conn, cx)?;
+    check_len(action, MAX_NAME)?;
+    let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    check_events(conn, view, cx)?;
+    if !view.has_handler(wire::EventKind::Hover, action) {
+        return Err("That hover isn't in the view.".into());
+    }
+    pace((conn, handle), view_pace::Paced::Hover, action, u32::from(hovered), cx);
+    Ok(())
+}
+
+/// Whether `view` may move its plugin's slider `slider` to `stop`: the
+/// plugin registered it, the stop is on it, and the tree draws it as this
+/// Mac would.
+fn check_slide(view: &RemoteView, slider: &str, stop: u32, cx: &App) -> Result<(), String> {
+    let config = cx.global::<crate::plugins::config::UiConfig>();
+    let sliders = cx
+        .try_global::<registry::PluginRegistry>()
+        .map_or(&[][..], |r| r.remote_sliders(&view.plugin, config));
+    let stops = sliders
+        .iter()
+        .find_map(|(prefix, stops)| (prefix == slider && *stops > 1).then_some(*stops))
+        .ok_or("That slider isn't the plugin's.")?;
+    if stop >= stops {
+        return Err("That stop is past the slider's last.".into());
+    }
+    if !view.draws_slider(sliders, slider) {
+        return Err("That slider isn't in the view.".into());
+    }
+    Ok(())
+}
+
+/// `Request::ViewSlide`: a slider the plugin registered and the tree draws
+/// as this Mac would draw it; paced ([`pace`]).
+pub(super) fn slide(
+    conn: u64,
+    handle: u64,
+    slider: &str,
+    stop: u32,
+    cx: &mut App,
+) -> Result<(), String> {
+    spend(conn, cx)?;
+    check_len(slider, MAX_NAME)?;
+    let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    check_events(conn, view, cx)?;
+    check_slide(view, slider, stop, cx)?;
+    pace((conn, handle), view_pace::Paced::Slide, slider, stop, cx);
+    Ok(())
+}
+
+/// The smallest share each of a split's children may be committed at:
+/// what a local divider drag can leave it at. A drag moves the two panes
+/// beside one divider, holding each to the split's minimum over the view's
+/// width (or height), or to half the pair when they're smaller together;
+/// the panes it doesn't touch keep their declared shares, under the minimum
+/// or not. So each pane's floor is the least of the minimum, its declared
+/// share, and half of each pair it's in. The split is no bigger than its
+/// view, so this is never stricter than here; when the size isn't known,
+/// the view counts as [`UNKNOWN_EXTENT`].
+fn pane_minimums(shape: &view_nodes::SplitShape, (width, height): (f32, f32)) -> Vec<f32> {
+    let extent = if shape.horizontal { width } else { height };
+    let extent = if extent > 0. { extent } else { UNKNOWN_EXTENT };
+    let floor = shape.min_size.max(0.) / extent;
+    let declared = &shape.declared;
+    (0..declared.len())
+        .map(|i| {
+            let before = i.checked_sub(1).map(|b| (declared[b] + declared[i]) / 2.);
+            let after = declared.get(i + 1).map(|a| (declared[i] + a) / 2.);
+            [Some(floor), Some(declared[i]), before, after]
+                .into_iter()
+                .flatten()
+                .fold(f32::MAX, f32::min)
+        })
+        .collect()
+}
+
+/// Raise each share under its floor (by no more than the slack) to it,
+/// taking the difference from the shares above theirs, in proportion to
+/// how far above: the total stays 1. The floors add up to 1 at most (each
+/// is at most its pane's declared share), so there's always room.
+#[allow(clippy::cast_possible_truncation, reason = "Shares are between zero and one")]
+fn snap_to_floors(sizes: &mut [f32], floors: &[f32]) {
+    let raised: Vec<f64> =
+        sizes.iter().zip(floors).map(|(&s, &f)| f64::from(s).max(f64::from(f))).collect();
+    let total: f64 = raised.iter().sum();
+    let above: f64 = raised.iter().zip(floors).map(|(r, &f)| r - f64::from(f)).sum();
+    let excess = total - 1.;
+    if excess <= 0. || above <= 0. {
+        // Nothing to take back (rounding aside): the raised shares as they are.
+        for (size, raised) in sizes.iter_mut().zip(raised) {
+            *size = raised as f32;
+        }
+        return;
+    }
+    let take = (excess / above).min(1.);
+    for ((size, raised), &floor) in sizes.iter_mut().zip(raised).zip(floors) {
+        let floor = f64::from(floor);
+        *size = (raised - (raised - floor) * take) as f32;
+    }
+}
+
+/// The size a split's view is taken to have when the computer didn't say.
+const UNKNOWN_EXTENT: f32 = 4000.;
+
+/// `Request::ViewSplit`: the split's children's shares, normalized, each
+/// at least what a local drag could leave it at ([`pane_minimums`]).
+#[allow(clippy::cast_possible_truncation, reason = "Shares are between zero and one")]
+pub(super) fn split(
+    conn: u64,
+    handle: u64,
+    split: String,
+    mut sizes: Vec<f32>,
+    cx: &mut App,
+) -> Result<(), String> {
+    spend(conn, cx)?;
+    check_len(&split, MAX_NAME)?;
+    let view = cx.global::<RemoteViews>().views.get(&(conn, handle)).ok_or("No such view.")?;
+    check_events(conn, view, cx)?;
+    let shape = (view.named.splits.get(&split))
+        .or_else(|| view.named_before.splits.get(&split))
+        .ok_or("That split isn't in the view.")?;
+    // The count first, against the tree's: nothing longer is summed.
+    let n = shape.declared.len();
+    if sizes.len() != n || n < 2 {
+        return Err("Those sizes don't fit the split.".into());
+    }
+    let sum: f64 = sizes.iter().map(|&size| f64::from(size)).sum();
+    if sum <= 0. || !sum.is_finite() || !sizes.iter().all(|size| size.is_finite() && *size >= 0.) {
+        return Err("Those sizes don't fit the split.".into());
+    }
+    for size in &mut sizes {
+        *size = (f64::from(*size) / sum) as f32;
+    }
+    // Rounding: a share dragged to its floor may land a hair under it,
+    // relative to the floor (a small one at a large size still counts).
+    let floors = pane_minimums(shape, (view.width, view.height));
+    if sizes.iter().zip(&floors).any(|(&share, &floor)| share < floor - floor * 1e-3) {
+        return Err("Those sizes don't fit the split.".into());
+    }
+    // What the plugin keeps is no less than each floor: saved, it would be
+    // the next tree's declared share, and the next commit's floor.
+    snap_to_floors(&mut sizes, &floors);
+    dispatch_payload(
+        payload_target(conn, handle, view, cx),
+        t::UiEvent::SplitResized((split, sizes)),
+        cx,
+    );
+    Ok(())
+}
+
+/// What a computer dropped (`Request::ViewDrop`).
+pub(super) struct Dropped {
+    pub target: String,
+    pub from: u64,
+    pub payload: String,
+    pub edge: wire::DropEdge,
+    pub reference: bool,
+}
+
+/// `Request::ViewDrop`: both handlers in their views' trees (or rows), and
+/// for an item of a list, an edge along the list.
+pub(super) fn drop(conn: u64, handle: u64, drop: Dropped, cx: &mut App) -> Result<(), String> {
+    use crate::plugins::view::MENTION_TARGET;
+    use wire::{DropEdge, EventKind};
+
+    spend(conn, cx)?;
+    check_len(&drop.target, MAX_NAME)?;
+    check_len(&drop.payload, MAX_PAYLOAD)?;
+    let views = &cx.global::<RemoteViews>().views;
+    let view = views.get(&(conn, handle)).ok_or("No such view.")?;
+    check_events(conn, view, cx)?;
+    let edge = match drop.edge {
+        DropEdge::Center => t::DropEdge::Center,
+        DropEdge::Left => t::DropEdge::Left,
+        DropEdge::Right => t::DropEdge::Right,
+        DropEdge::Top => t::DropEdge::Top,
+        DropEdge::Bottom => t::DropEdge::Bottom,
+        DropEdge::Unknown => return Err("The remote computer doesn't know that drop edge.".into()),
+    };
+    let from = views.get(&(conn, drop.from)).ok_or("No such view.")?;
+    check_events(conn, from, cx)?;
+    let (target_kind, source_kind) = if drop.reference {
+        if drop.payload.starts_with("mention:") != drop.target.starts_with(MENTION_TARGET) {
+            return Err("That drop target isn't in the view.".into());
+        }
+        (EventKind::DropReference, EventKind::DragReference)
+    } else {
+        if from.plugin != view.plugin {
+            return Err("Only the plugin's own views take its drags.".into());
+        }
+        (EventKind::Drop, EventKind::Drag)
+    };
+    if !view.has_handler(target_kind, &drop.target) {
+        return Err("That drop target isn't in the view.".into());
+    }
+    if !from.has_handler(source_kind, &drop.payload) {
+        return Err("That drag isn't in the view.".into());
+    }
+    // An item of a list (`list-drops`, by its handler's action as drawn)
+    // takes a drop before or after it, as this Mac's list_edge picks.
+    let config = cx.global::<crate::plugins::config::UiConfig>();
+    let axis = cx.try_global::<registry::PluginRegistry>().and_then(|r| {
+        let entry = r.active(&view.plugin, config)?;
+        let list =
+            entry.list_drops.iter().find(|(p, _)| registry::action_has_prefix(&drop.target, p));
+        list.map(|(_, axis)| *axis)
+    });
+    let along = match axis {
+        None => true,
+        Some(t::Axis::Vertical) => matches!(edge, t::DropEdge::Top | t::DropEdge::Bottom),
+        Some(t::Axis::Horizontal) => matches!(edge, t::DropEdge::Left | t::DropEdge::Right),
+    };
+    if !along {
+        return Err("That edge isn't along the list.".into());
+    }
+    let action = if drop.reference {
+        drop.target.strip_prefix(MENTION_TARGET).map(str::to_owned).unwrap_or(drop.target)
+    } else {
+        drop.target
+    };
+    let info = t::DropInfo { action, payload: drop.payload, edge };
+    let event =
+        if drop.reference { t::UiEvent::ReferenceDropped(info) } else { t::UiEvent::Dropped(info) };
+    dispatch_payload(payload_target(conn, handle, view, cx), event, cx);
+    Ok(())
+}
+
+/// The longest text an intercepted key may carry or leave in its input
+/// (the input's whole text): what a whole tree may be, so any text a tree
+/// could show in the field passes (a big pasted prompt's submit key too).
+/// `Request::ViewInput` has no bound of its own past the channel's.
+const MAX_INPUT_TEXT: usize = proto::MAX_TREE_BYTES;
+
+/// The longest key name an input may intercept.
+const MAX_KEY: usize = 64;
+
+/// `Request::ViewInputKey`: the text applies first, as an edit, then the
+/// plugin gets the key.
+pub(super) fn input_key(
+    conn: u64,
+    handle: u64,
+    input: Input,
+    key: String,
+    cx: &mut App,
+) -> Result<(), String> {
+    let Input { id, text, cursor, seq, reset, .. } = input;
+    spend(conn, cx)?;
+    check_len(&id, MAX_NAME)?;
+    check_len(&text, MAX_INPUT_TEXT)?;
+    // An empty id is a view's own key (`Request::ViewKey`), never an input's.
+    if id.is_empty() {
+        return Err("That input isn't in the view.".into());
+    }
+    let remote = cx.global::<RemoteViews>();
+    let view = remote.views.get(&(conn, handle)).ok_or("No such view.")?;
+    check_events(conn, view, cx)?;
+    if !view.named.inputs.contains(&id) && !view.named_before.inputs.contains(&id) {
+        return Err("That input isn't in the view.".into());
+    }
+    if key.len() > MAX_KEY
+        || ![&view.named, &view.named_before]
+            .into_iter()
+            .any(|named| named.intercepts.get(&id).is_some_and(|keys| keys.contains(&key)))
+    {
+        return Err("That input doesn't take that key.".into());
+    }
+    let seen_focus = remote.seen_focus.contains(&conn);
+    let view =
+        cx.global_mut::<RemoteViews>().views.get_mut(&(conn, handle)).ok_or("No such view.")?;
+    apply_edit(view, &id, &text, seq, reset);
+    // The text the plugin gets: the field's, which an older edit leaves as
+    // it was (set by the plugin, or a `ViewInput`), checked too.
+    let field = &view.inputs[&id].text;
+    check_len(field, MAX_INPUT_TEXT)?;
+    let text = field.clone();
+    let cursor = clamp_cursor(&text, cursor);
+    let event = t::UiEvent::InputKey((t::InputState { id, text, cursor }, key));
+    let changed = view.inputs_changed;
+    let (plugin, info, origin) =
+        (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
+    dispatch(origin, &plugin, &info, event, cx);
+    if changed {
+        cx.global_mut::<Remote>().dirty.views = true;
+        arm_flush(cx);
+    }
+    Ok(())
+}
+
+fn payload_target(
+    conn: u64,
+    handle: u64,
+    view: &RemoteView,
+    cx: &App,
+) -> (String, t::ViewInfo, registry::RemoteOrigin) {
+    let seen_focus = cx.global::<RemoteViews>().seen_focus.contains(&conn);
+    (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus))
+}
+
+fn dispatch_payload(
+    (plugin, info, origin): (String, t::ViewInfo, registry::RemoteOrigin),
+    event: t::UiEvent,
+    cx: &mut App,
+) {
+    dispatch(origin, &plugin, &info, event, cx);
+}
+
 /// [`render`]'s outcome for `view`: the phone's new scenes (by `scene`,
 /// which looks one up by name) and tree, if they changed.
 fn apply(
@@ -1456,10 +2001,16 @@ fn apply(
                     .map_err(|why| format!("The plugin drew a broken tree: {why}"))?;
             }
             let desktop = view.form_factor == t::FormFactor::Desktop;
-            let converted = view_nodes::tree(&nodes, images, desktop);
+            let converted = view_nodes::tree(
+                &nodes,
+                images,
+                view_nodes::Detail { desktop, events: view.events },
+                &view.sliders,
+            );
             view.nodes = Some(nodes);
             view.base = Some(converted.nodes);
             view.scenes = converted.scenes;
+            view.base_images = converted.images;
             restamp = true;
         }
     }
@@ -1503,6 +2054,7 @@ fn apply(
                 return Err("It drew more than the phone takes.".into());
             }
             messages.push(message);
+            view.unoffered.extend(view.base_images.iter().cloned());
         }
     }
     Ok(messages)
@@ -1591,15 +2143,24 @@ fn send_rows(
         };
         let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
         let desktop = view.form_factor == t::FormFactor::Desktop;
-        let converted = view_nodes::tree(&nodes, &mut images, desktop);
+        let converted = view_nodes::tree(
+            &nodes,
+            &mut images,
+            view_nodes::Detail { desktop, events: view.events },
+            &view.sliders,
+        );
         cx.global_mut::<Remote>().images = images;
         rows.push((key.clone(), converted));
     }
+    // Each row as it goes: one too big goes without nodes, and so without
+    // the scenes it names.
+    let rows: Vec<Fitted> =
+        rows.into_iter().map(|(key, converted)| fit_row(key, converted)).collect();
     let plugin = view.plugin.clone();
     let lookup = |name: &str| vector::lookup(&plugin, name, cx);
     let mut names: Vec<String> = Vec::new();
-    for (_, row) in &rows {
-        for name in &row.scenes {
+    for fitted in &rows {
+        for name in &fitted.scenes {
             if !names.contains(name) {
                 names.push(name.clone());
             }
@@ -1615,19 +2176,11 @@ fn send_rows(
             rows,
         }))
     };
-    for (key, row) in rows {
-        let hotspots = row.scenes.iter().filter_map(|n| view.hotspots.get(n)).flatten();
-        let slots = Named::of(&row.nodes).slots;
-        let actions = Actions::of(&row.nodes, hotspots);
-        view.rows_asked += 1;
-        let sent = SentRow { asked: view.rows_asked, actions, scenes: row.scenes, slots };
-        let mut row = wire::ListRow { key: key.clone(), nodes: row.nodes };
-        let mut bytes = serde_json::to_string(&row).map_or(usize::MAX, |json| json.len());
-        // Room for the event around it.
-        if bytes > proto::MAX_TREE_BYTES - 1024 {
-            row.nodes.clear();
-            bytes = key.len() + 32;
-        }
+    let mut pictures = Vec::new();
+    for Fitted { row, bytes, scenes, images } in rows {
+        pictures.extend(images);
+        let key = row.key.clone();
+        let sent = sent_row(view, &row, scenes);
         if size + bytes > proto::MAX_TREE_BYTES - 1024 && !batch.is_empty() {
             messages.push(event(std::mem::take(&mut batch))?);
             size = 0;
@@ -1639,11 +2192,76 @@ fn send_rows(
     if !batch.is_empty() {
         messages.push(event(batch)?);
     }
+    offer_images(view, pictures);
     // Only the latest asked for are kept (and drawn again on a rebuild).
     if let Some(held) = view.rows.get_mut(list) {
         forget_oldest_rows(held, proto::MAX_ROWS_HELD);
     }
     Ok(messages)
+}
+
+/// A row as it goes ([`fit_row`]).
+struct Fitted {
+    row: wire::ListRow,
+    /// Its size in the event.
+    bytes: usize,
+    /// The scenes and pictures it shows, as sent.
+    scenes: Vec<String>,
+    images: Vec<(String, Staged)>,
+}
+
+/// Row `key` as it goes: without its nodes (and so naming no scene or
+/// picture) if it's too big alone.
+fn fit_row(key: String, converted: view_nodes::Converted) -> Fitted {
+    let row = wire::ListRow { key, nodes: converted.nodes };
+    let bytes = serde_json::to_string(&row).map_or(usize::MAX, |json| json.len());
+    // Room for the event around it.
+    if bytes > proto::MAX_TREE_BYTES - 1024 {
+        let bytes = row.key.len() + 32;
+        let row = wire::ListRow { key: row.key, nodes: Vec::new() };
+        return Fitted { row, bytes, scenes: Vec::new(), images: Vec::new() };
+    }
+    Fitted { row, bytes, scenes: converted.scenes, images: converted.images }
+}
+
+/// How many picture refs a view remembers it was sent.
+const MAX_OFFERED_IMAGES: usize = 4096;
+
+/// `staged` (pictures a tree or row of `view` named) went to its
+/// connection: it may fetch them, each as exactly what it stood for. A ref
+/// the view was already sent for something else (a hash collision) keeps
+/// the first.
+fn offer_images(view: &mut RemoteView, staged: Vec<(String, Staged)>) {
+    for (key, source) in staged {
+        if let std::collections::hash_map::Entry::Vacant(e) = view.offered.entry(key) {
+            view.offered_order.push_back(e.key().clone());
+            e.insert(source);
+        }
+    }
+    while view.offered_order.len() > MAX_OFFERED_IMAGES {
+        if let Some(old) = view.offered_order.pop_front() {
+            view.offered.remove(&old);
+        }
+    }
+}
+
+/// What picture `image` stands for, if a view of connection `conn` was
+/// sent it: exactly what that view was sent.
+pub(super) fn offered_image(conn: u64, image: &str, cx: &App) -> Option<Staged> {
+    let views = cx.try_global::<RemoteViews>()?;
+    (views.views.range((conn, 0)..=(conn, u64::MAX)))
+        .find_map(|(_, v)| v.offered.get(image).cloned())
+}
+
+/// What `row` (as sent, showing `scenes`) may fire, show and mount: only
+/// what the computer was sent of it, so a row sent empty offers nothing.
+/// Its scenes' hotspots as the view has them now (sent before the row).
+fn sent_row(view: &mut RemoteView, row: &wire::ListRow, scenes: Vec<String>) -> SentRow {
+    let hotspots = scenes.iter().filter_map(|n| view.hotspots.get(n)).flatten();
+    let actions = Actions::of(&row.nodes, hotspots);
+    let slots = Named::of(&row.nodes).slots;
+    view.rows_asked += 1;
+    SentRow { asked: view.rows_asked, actions, scenes, slots }
 }
 
 /// Keep the `max` rows of `held` asked for last.
@@ -2407,6 +3025,7 @@ pub fn test_mount(conn: u64, handle: u64, desktop: bool, cx: &mut App) {
         width: 0.,
         height: 0.,
         form_factor,
+        events: desktop,
         project: None,
         thread: None,
         slot: None,
@@ -2424,6 +3043,12 @@ pub fn test_mount(conn: u64, handle: u64, desktop: bool, cx: &mut App) {
         rows_asked: 0,
         commands: None,
         keys: None,
+        sliders: Vec::new(),
+        base_images: Vec::new(),
+        unoffered: Vec::new(),
+        offered: HashMap::new(),
+        offered_order: std::collections::VecDeque::new(),
+        behaviours: None,
         focused: false,
         client_keys: std::sync::Arc::default(),
         told: HashSet::new(),

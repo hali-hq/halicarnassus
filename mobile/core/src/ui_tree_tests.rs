@@ -345,6 +345,7 @@ fn input(value: Option<&str>, max_lines: u32) -> NodeKind {
         value: value.map(str::to_owned),
         edit: 0,
         reset: 0,
+        intercept: vec![],
     }
 }
 
@@ -415,6 +416,7 @@ fn lists_splits_terminals_and_files_from_a_newer_mac() {
                 horizontal: true,
                 sizes: vec![1., 2.],
                 titles: vec!["Issues".into()],
+                min_size: 0.,
             },
             vec![],
             vec![0, 1, 2],

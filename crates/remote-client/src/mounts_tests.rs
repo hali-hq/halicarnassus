@@ -47,6 +47,7 @@ fn tree(items: &[&str], input: &str) -> Vec<proto::ViewNode> {
             value: Some(input.into()),
             edit: 0,
             reset: 0,
+            intercept: vec![],
         }),
     ]
 }
@@ -246,4 +247,29 @@ fn a_refused_view_mounts_again_under_its_own_handle() {
     assert!(m.remount_as(b + 5, panel("panel:p/x")).is_none(), "never issued");
     let (c, _) = m.mount(panel("panel:p/c"));
     assert_eq!(c, b + 1);
+}
+
+#[test]
+fn an_intercepted_key_carries_the_text_as_an_edit() {
+    let mut mounts = Mounts::new(Policy::DESKTOP);
+    let (view, _) = mounts.mount(panel("panel:p/a"));
+    mounts.welcome(Some(offering(&[("p", "a")])));
+    mounts.tree(view, 1, "p".into(), tree(&[], ""));
+
+    let press = |mounts: &mut Mounts, id: &str, text: &str| {
+        mounts.input_key(
+            view,
+            id.into(),
+            "enter".into(),
+            text.into(),
+            u32::try_from(text.len()).unwrap(),
+        )
+    };
+    assert!(press(&mut mounts, "missing", "a").is_none());
+    assert!(matches!(press(&mut mounts, "q", ""),
+        Some(Request::ViewInputKey { seq: 0, reset: 0, cursor: 0, input, key, text, .. })
+        if input == "q" && key == "enter" && text.is_empty()));
+    assert!(matches!(press(&mut mounts, "q", "ab"),
+        Some(Request::ViewInputKey { seq: 1, reset: 0, cursor: 2, text, .. }) if text == "ab"));
+    assert!(matches!(press(&mut mounts, "q", "ab"), Some(Request::ViewInputKey { seq: 1, .. })));
 }

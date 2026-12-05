@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, mem::drop};
 
 use gpui::{AppContext as _, SharedString};
 use hal_remote_client::{ExtOut, Extension};
@@ -125,7 +125,7 @@ fn identical_ids_on_both_computers_stay_the_other_computers() {
     ];
     let mut out = ExtOut::default();
     desktop.event(Event::View { view: 1, rev: 1, plugin: "hal.terminal".into(), nodes }, &mut out);
-    let drained = desktop.take(S, true);
+    let drained = desktop.take(S, true, false);
     let tree = &drained.trees[0];
     assert_eq!(tree.plugin, "hal.terminal");
     // Drawn by the remote view's adapters, by that view's mount.
@@ -204,14 +204,14 @@ fn rows_on_screen_stay_held_as_the_list_scrolls() {
     );
     // Rows far above, then the 31 on screen, all held.
     desktop.event(Event::ListRows { view: 1, list: "l".into(), rows: rows(0..200) }, &mut out);
-    desktop.take(S, true);
+    desktop.take(S, true, false);
     let on_screen: Vec<String> = (100..131).map(|i| format!("k{i}")).collect();
     let keep: HashSet<&str> = on_screen.iter().map(String::as_str).collect();
     desktop.mounts.release_rows(1, "l", &keep, row_slack(keep.len()));
     // Those on screen stay; the rest go, here and (by `released`) on the
     // main side.
     assert!(desktop.mounts.list_rows(1, "l", 100, 31).is_empty(), "all 31 still held");
-    let drained = desktop.take(S, true);
+    let drained = desktop.take(S, true, false);
     let released: usize = drained.released.iter().map(|(_, _, keys)| keys.len()).sum();
     assert_eq!(released, 200 - 31);
     assert!(
@@ -237,7 +237,7 @@ fn rows_whose_request_failed_are_asked_for_again() {
     assert_eq!(desktop.mounts.list_rows(1, "l", 0, 3).len(), 1, "asked again");
     // A mount's error still ends its view.
     desktop.reply(1, proto::ReplyResult::Error("gone".into()), &mut out);
-    assert_eq!(desktop.take(S, true).gone.len(), 1);
+    assert_eq!(desktop.take(S, true, false).gone.len(), 1);
 }
 
 #[test]
@@ -273,8 +273,9 @@ fn a_remote_view_never_reaches_the_local_plugin_of_the_same_id(cx: &mut gpui::Te
         let tree = Tree {
             view: mount,
             generation: 1,
+            events: false,
             plugin: "hal.palette".into(),
-            nodes: super::super::panel_nodes::tree(S, &[button]),
+            nodes: super::super::panel_nodes::tree(S, &[button], false),
             inputs: HashMap::new(),
         };
         apply(S, Drained { trees: vec![tree], access: Access::Granted, ..Drained::default() }, cx);
@@ -318,11 +319,11 @@ fn effects_of_views_no_longer_mounted_are_dropped() {
         Event::OpenUrl { url: "https://a.b".into(), browser: false, view: Some(99) },
         &mut out,
     );
-    assert!(desktop.take(S, true).effects.is_empty());
+    assert!(desktop.take(S, true, false).effects.is_empty());
     // From a mounted view, or one the host doesn't name, it lands.
     desktop.event(toast(Some(1)), &mut out);
     desktop.event(toast(None), &mut out);
-    assert_eq!(desktop.take(S, true).effects.len(), 2);
+    assert_eq!(desktop.take(S, true, false).effects.len(), 2);
 }
 
 /// A view of `server` held on the main side, with no view drawing it.
@@ -334,11 +335,15 @@ fn held(server: &str) -> Held {
         spec: MountSpec::default(),
         plugin: "p".into(),
         generation: 0,
+        events: false,
         version: 0,
         nodes: None,
         rows: HashMap::new(),
         commands: Vec::new(),
         keys: Vec::new(),
+        sliders: Vec::new(),
+        list_drops: Vec::new(),
+        pacing: Pacing::default(),
         sent_keybindings: BTreeMap::new(),
         gone: None,
         terminals: HashMap::new(),
@@ -359,7 +364,7 @@ fn a_row_let_go_and_asked_again_before_the_drain_stays() {
     desktop.event(Event::ListRows { view: 1, list: "l".into(), rows: rows(0..200) }, &mut out);
     let mut panels = Panels::default();
     panels.held.insert(1, held(S));
-    let first = desktop.take(S, true);
+    let first = desktop.take(S, true, false);
     let mut touched = HashSet::new();
     panels.keep_rows(S, first.released, first.trees, first.rows, &mut touched);
     // Rows 100..130 on screen: the rest let go, and nothing drains yet.
@@ -370,7 +375,7 @@ fn a_row_let_go_and_asked_again_before_the_drain_stays() {
     // their release.
     assert_eq!(desktop.mounts.list_rows(1, "l", 60, 30).len(), 1);
     desktop.event(Event::ListRows { view: 1, list: "l".into(), rows: rows(60..90) }, &mut out);
-    let second = desktop.take(S, true);
+    let second = desktop.take(S, true, false);
     assert!(second.released.iter().any(|(_, _, keys)| keys.contains(&"k60".to_owned())));
     panels.keep_rows(S, second.released, second.trees, second.rows, &mut touched);
     let list = &panels.held[&1].rows["l"];
@@ -406,8 +411,9 @@ fn a_server_only_plugin_draws_from_its_mount_and_forgetting_clears_it(
             let tree = Tree {
                 view: mount,
                 generation: 1,
+                events: false,
                 plugin: remote.panel().unwrap().0.into(),
-                nodes: super::super::panel_nodes::tree(S, &nodes),
+                nodes: super::super::panel_nodes::tree(S, &nodes, false),
                 inputs: HashMap::new(),
             };
             apply(
@@ -625,4 +631,375 @@ fn remote_titles_prefer_exact_entries_then_the_projects_declared_viewer() {
     catalog.viewers.clear();
     let names = [proto::PluginName { id: "example.tools".into(), name: "Example tools".into() }];
     assert_eq!(catalog_title(&remote, Some("/repo"), &catalog, &names), Some("Example tools"));
+}
+
+/// In-memory peer, using the same Welcome and frame path as a running
+/// paired computer. Only the peer's advertised grant varies.
+struct DesktopPeer {
+    channel: proto::secure::Channel,
+}
+
+impl DesktopPeer {
+    fn connect(events: bool) -> (Session, Self) {
+        use hal_remote_client::{Credentials, Options, Secret, ServerPaths};
+        use proto::{Feature, ReplyResult, ServerMessage};
+
+        let mut session = Session::new(
+            Options {
+                device_name: "Client".into(),
+                mode: proto::Mode::Full,
+                hosts: proto::Hosts::Any,
+                features: Feature::ALL.to_vec(),
+            },
+            Desktop::default(),
+        );
+        let secret = "0123456789abcdef0123456789abcdef";
+        session.set_server(
+            ServerPaths {
+                server_id: S.into(),
+                tailnet: Some("demo.tail.ts.net:7841".into()),
+                lan: None,
+            },
+            Credentials::Device { device_id: "d1".into(), token: Secret::new(secret.into()) },
+        );
+        let conn = session.conn();
+        session.take_effects();
+        session.on_open(conn);
+        let opening = session
+            .take_effects()
+            .into_iter()
+            .find_map(|effect| match effect {
+                hal_remote_client::Effect::Send { frame, .. } => Some(frame),
+                _ => None,
+            })
+            .unwrap();
+        let (reply, channel) =
+            proto::secure::HostOpening::read(&opening).unwrap().accept(secret).unwrap();
+        session.on_binary(conn, &reply);
+        let mut peer = Self { channel };
+        let hello = peer.take(&mut session).pop().unwrap();
+        assert!(matches!(hello.request, Request::Hello { .. }));
+        let mut features = vec![Feature::Computer, Feature::DesktopViews];
+        if events {
+            features.push(Feature::DesktopEvents);
+        }
+        peer.say(
+            &mut session,
+            &ServerMessage::Reply {
+                id: hello.id,
+                result: ReplyResult::Ok(Response::Welcome(proto::Welcome {
+                    protocol: proto::PROTOCOL,
+                    host_name: "Demo host".into(),
+                    host_version: "1".into(),
+                    device_id: "d1".into(),
+                    mac_id: S.into(),
+                    tailnet: Some("demo.tail.ts.net:7841".into()),
+                    lan_port: None,
+                    plugins: vec![],
+                    features,
+                    token: None,
+                    catalog: None,
+                    computer_catalog: Some(catalog(vec![offer("p", "a")])),
+                })),
+            },
+        );
+        Desktop::mount(
+            &mut session,
+            1,
+            MountSpec { show: "panel:p/a".into(), ..Default::default() },
+        );
+        let input = NodeKind::TextInput {
+            id: "q".into(),
+            placeholder: String::new(),
+            max_lines: 1,
+            value: Some(String::new()),
+            edit: 0,
+            reset: 0,
+            intercept: if events { vec!["enter".into()] } else { Vec::new() },
+        };
+        peer.say(
+            &mut session,
+            &ServerMessage::Event(Event::View {
+                view: 1,
+                rev: 1,
+                plugin: "p".into(),
+                nodes: vec![node(input, vec![])],
+            }),
+        );
+        peer.take(&mut session);
+        assert!(session.ready());
+        (session, peer)
+    }
+
+    fn say(&mut self, session: &mut Session, message: &proto::ServerMessage) {
+        for frame in self.channel.seal_json(message).unwrap() {
+            session.on_binary(session.conn(), &frame);
+        }
+    }
+
+    fn take(&mut self, session: &mut Session) -> Vec<proto::ClientMessage> {
+        session
+            .take_effects()
+            .into_iter()
+            .filter_map(|effect| match effect {
+                hal_remote_client::Effect::Send { frame, .. } => {
+                    self.channel.open_json(&frame).unwrap()
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn payload_requests_need_the_grant_and_the_current_connection() {
+    for events in [false, true] {
+        let (mut session, mut peer) = DesktopPeer::connect(events);
+        let generation = session.ext().mounts.generation();
+        let send = |session: &mut Session, generation| {
+            Desktop::split(session, 1, generation, "s".into(), vec![0.25, 0.75]);
+            Desktop::input_key(session, 1, generation, "q".into(), "enter".into(), "ab".into(), 2);
+            Desktop::hover(session, 1, generation, "h".into(), true);
+            Desktop::slide(session, 1, generation, "idle".into(), 3);
+            Desktop::drop(
+                session,
+                1,
+                generation,
+                2,
+                "target".into(),
+                "absent".into(),
+                proto::DropEdge::Center,
+                false,
+            );
+            Desktop::drop(
+                session,
+                1,
+                generation,
+                1,
+                "target".into(),
+                "row".into(),
+                proto::DropEdge::Top,
+                false,
+            );
+        };
+        send(&mut session, generation - 1);
+        assert!(peer.take(&mut session).is_empty());
+        send(&mut session, generation);
+        let requests: Vec<_> = peer.take(&mut session).into_iter().map(|m| m.request).collect();
+        if events {
+            assert_eq!(
+                requests,
+                [
+                    Request::ViewSplit { view: 1, split: "s".into(), sizes: vec![0.25, 0.75] },
+                    Request::ViewInputKey {
+                        view: 1,
+                        input: "q".into(),
+                        key: "enter".into(),
+                        text: "ab".into(),
+                        cursor: 2,
+                        seq: 1,
+                        reset: 0,
+                    },
+                    Request::ViewHover { view: 1, action: "h".into(), hovered: true },
+                    Request::ViewSlide { view: 1, slider: "idle".into(), stop: 3 },
+                    Request::ViewDrop {
+                        view: 1,
+                        from: 1,
+                        target: "target".into(),
+                        payload: "row".into(),
+                        edge: proto::DropEdge::Top,
+                        reference: false,
+                    },
+                ]
+            );
+        } else {
+            assert!(requests.is_empty());
+        }
+    }
+}
+
+#[test]
+fn pacing_keeps_the_latest_of_each() {
+    let mut pace = Pacing::default();
+    assert!(pace.is_empty());
+    pace.hover("h".into(), true);
+    pace.hover("h".into(), false);
+    pace.slide("idle".into(), 2);
+    pace.slide("idle".into(), 5);
+    pace.slide("idle".into(), 3);
+    assert!(!pace.is_empty());
+    assert_eq!(
+        pace.take(),
+        [
+            Paced::Hover { action: "h".into(), hovered: false },
+            Paced::Slide { slider: "idle".into(), stop: 3 },
+        ]
+    );
+    assert!(pace.is_empty());
+    assert!(pace.take().is_empty());
+}
+
+#[test]
+fn sent_leaves_out_what_the_computer_has() {
+    let mut sent = Sent::default();
+    assert!(!sent.hover("h", false), "never told it's hovered: an in and out in one frame");
+    assert!(sent.hover("h", true));
+    assert!(!sent.hover("h", true));
+    assert!(sent.hover("h", false));
+    assert!(sent.slide("idle", 3));
+    assert!(!sent.slide("idle", 3));
+    assert!(sent.slide("idle", 4));
+}
+
+#[test]
+fn hovers_and_stops_that_couldnt_go_go_with_the_next() {
+    let (mut session, mut peer) = DesktopPeer::connect(true);
+    let generation = session.ext().mounts.generation();
+    // A stale connection's: not sent, so not counted as the computer's.
+    Desktop::hover(&mut session, 1, generation - 1, "h".into(), true);
+    Desktop::slide(&mut session, 1, generation - 1, "idle".into(), 3);
+    assert!(peer.take(&mut session).is_empty());
+    Desktop::hover(&mut session, 1, generation, "h".into(), true);
+    Desktop::slide(&mut session, 1, generation, "idle".into(), 3);
+    Desktop::hover(&mut session, 1, generation, "h".into(), true);
+    Desktop::slide(&mut session, 1, generation, "idle".into(), 3);
+    let requests: Vec<_> = peer.take(&mut session).into_iter().map(|m| m.request).collect();
+    assert_eq!(
+        requests,
+        [
+            Request::ViewHover { view: 1, action: "h".into(), hovered: true },
+            Request::ViewSlide { view: 1, slider: "idle".into(), stop: 3 },
+        ]
+    );
+}
+
+#[test]
+fn a_hover_or_stop_the_computer_refused_goes_again() {
+    use proto::{ReplyResult, ServerMessage};
+    let (mut session, mut peer) = DesktopPeer::connect(true);
+    let generation = session.ext().mounts.generation();
+    let refuse = |peer: &mut DesktopPeer, session: &mut Session, id| {
+        let result = ReplyResult::Error("too many events at once".into());
+        peer.say(session, &ServerMessage::Reply { id, result });
+    };
+    Desktop::hover(&mut session, 1, generation, "h".into(), true);
+    Desktop::slide(&mut session, 1, generation, "idle".into(), 3);
+    let sent = peer.take(&mut session);
+    assert_eq!(sent.len(), 2);
+    for message in &sent {
+        refuse(&mut peer, &mut session, message.id);
+    }
+    assert!(session.ext().paced_asked.is_empty());
+    // Not the computer's: the same go again, and once answered, don't.
+    Desktop::hover(&mut session, 1, generation, "h".into(), true);
+    Desktop::slide(&mut session, 1, generation, "idle".into(), 3);
+    let again = peer.take(&mut session);
+    assert_eq!(again.len(), 2);
+    for message in &again {
+        peer.say(
+            &mut session,
+            &ServerMessage::Reply { id: message.id, result: ReplyResult::Ok(Response::Done) },
+        );
+    }
+    Desktop::hover(&mut session, 1, generation, "h".into(), true);
+    Desktop::slide(&mut session, 1, generation, "idle".into(), 3);
+    assert!(peer.take(&mut session).is_empty());
+    // A refused "out" leaves it hovered there: the next "out" goes.
+    Desktop::hover(&mut session, 1, generation, "h".into(), false);
+    let out = peer.take(&mut session);
+    refuse(&mut peer, &mut session, out[0].id);
+    Desktop::hover(&mut session, 1, generation, "h".into(), false);
+    assert_eq!(peer.take(&mut session).len(), 1);
+}
+
+#[test]
+fn a_refusal_doesnt_undo_what_was_sent_since() {
+    let mut sent = Sent::default();
+    assert!(sent.hover("h", true));
+    assert!(sent.hover("h", false));
+    sent.refused(&Paced::Hover { action: "h".into(), hovered: true });
+    assert!(!sent.hover("h", false), "the later out stands");
+    assert!(sent.slide("idle", 3));
+    assert!(sent.slide("idle", 4));
+    sent.refused(&Paced::Slide { slider: "idle".into(), stop: 3 });
+    assert!(!sent.slide("idle", 4), "the later stop stands");
+}
+
+#[test]
+fn behaviours_are_held_per_view_and_cleared_on_welcome() {
+    let mut desktop = Desktop::default();
+    for view in [1, 2] {
+        desktop.mounts.mount_as(view, MountSpec { show: "panel:p/a".into(), ..Default::default() });
+    }
+    welcomed(&mut desktop, vec![offer("p", "a")]);
+    let mut out = ExtOut::default();
+    let behaviours = |prefix: &str| proto::Behaviours {
+        sliders: vec![proto::SliderOffer { prefix: prefix.into(), stops: 4 }],
+        list_drops: vec![],
+    };
+    desktop.event(Event::ViewBehaviours { view: 1, behaviours: behaviours("a") }, &mut out);
+    desktop.event(Event::ViewBehaviours { view: 2, behaviours: behaviours("b") }, &mut out);
+    desktop.event(Event::ViewBehaviours { view: 3, behaviours: behaviours("missing") }, &mut out);
+    let drained: HashMap<_, _> = desktop.take(S, true, true).behaviours.into_iter().collect();
+    assert_eq!(drained, HashMap::from([(1, behaviours("a")), (2, behaviours("b"))]));
+    desktop.event(Event::ViewBehaviours { view: 1, behaviours: behaviours("was") }, &mut out);
+    welcomed(&mut desktop, vec![offer("p", "a")]);
+    assert!(desktop.take(S, true, true).behaviours.is_empty());
+    desktop.event(Event::ViewBehaviours { view: 1, behaviours: behaviours("invalid") }, &mut out);
+    assert!(desktop.take(S, true, false).behaviours.is_empty());
+}
+
+#[test]
+fn a_replaced_link_clears_held_behaviours_and_pacing() {
+    let app = crate::plugins::registry::tests::bare_app();
+    app.update(|cx| {
+        let mut mounted = held(S);
+        mounted.events = true;
+        mounted.pacing.hover("h".into(), true);
+        panels(cx).held.insert(1, mounted);
+        apply(
+            S,
+            Drained {
+                access: Access::Granted,
+                behaviours: vec![(
+                    1,
+                    proto::Behaviours {
+                        sliders: vec![proto::SliderOffer { prefix: "idle".into(), stops: 8 }],
+                        list_drops: vec![proto::ListDropOffer {
+                            prefix: "tabs".into(),
+                            horizontal: true,
+                        }],
+                    },
+                )],
+                ..Default::default()
+            },
+            cx,
+        );
+        assert_eq!(slider(1, "idle:3", cx).map(|slider| slider.stop), Some(3));
+        assert_eq!(list_axis(1, "tabs:first", cx), Some(t::Axis::Horizontal));
+        relinked(S, cx);
+        assert!(slider(1, "idle:3", cx).is_none());
+        assert!(list_axis(1, "tabs:first", cx).is_none());
+        let held = &cx.global::<Panels>().held[&1];
+        assert!(!held.events && held.pacing.is_empty());
+    });
+}
+
+#[test]
+fn dragged_references_are_qualified_as_the_computers() {
+    let context = RemoteProps {
+        project: Some("/site".into()),
+        thread: Some("t1".into()),
+        ..Default::default()
+    };
+    let qualify = |r| qualify_reference(S, &context, r);
+    assert_eq!(qualify("thread:t1"), Some(format!("thread:remote:{S}:t1")));
+    assert_eq!(
+        qualify("file:/site/a.rs").and_then(|r| parse(&r)),
+        Some(RemoteRef::new(S, "file:/site/a.rs", context.clone()))
+    );
+    assert_eq!(qualify("https://x"), Some("https://x".into()));
+    assert_eq!(qualify("HTTPS://x"), Some("HTTPS://x".into()));
+    assert!(qualify("mention:task:T").is_none());
+    assert!(qualify(":bad").is_none());
 }

@@ -19,6 +19,7 @@ fn diagrams() -> Catalog {
         panels: Vec::new(),
         links: Vec::new(),
         entries: Vec::new(),
+        viewers: Vec::new(),
     }
 }
 
@@ -621,6 +622,7 @@ fn panel(value: &str, edit: u64, reset: u64, keys: &[&str]) -> Vec<ViewNode> {
         value: Some(value.into()),
         edit,
         reset,
+        intercept: vec![],
     });
     let list = ViewNode::new(NodeKind::List {
         id: "issues".into(),

@@ -44,9 +44,10 @@ pub struct Device {
     /// (`Some(true)`, by its hello's [`hal_remote_proto::Feature::Computer`])
     /// or as a phone (`Some(false)`): a computer gets this Mac's panels
     /// ([`hal_remote_proto::Feature::DesktopViews`]), a phone never does.
-    /// `None`: paired before this was kept, and learned from its next hello
-    /// ([`Devices::learn_kind`]). (An older `panels` field, from a switch
-    /// that's gone, is read and ignored.)
+    /// `None`: paired before this was kept. Such a device is taken for a
+    /// phone, whatever its hellos say, until it pairs again (as a computer):
+    /// a hello isn't proof of what the user paired. (An older `panels`
+    /// field, from a switch that's gone, is read and ignored.)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computer: Option<bool>,
 }
@@ -216,17 +217,12 @@ impl Devices {
         stale
     }
 
-    /// Device `id`, paired before its kind was kept, said in its hello
-    /// whether it's another computer: kept from now on. Whether that changed
-    /// what's kept (worth saving). A device whose kind is known keeps it,
-    /// whatever a later hello says: it's what the user paired.
-    pub fn learn_kind(&mut self, id: &str, computer: bool) -> bool {
-        let Some(device) = self.list.iter_mut().find(|d| d.id == id) else { return false };
-        if device.computer.is_some() {
-            return false;
+    /// Device `id` as kept before kinds were (its kind unknown).
+    #[cfg(test)]
+    pub fn forget_kind(&mut self, id: &str) {
+        if let Some(device) = self.list.iter_mut().find(|d| d.id == id) {
+            device.computer = None;
         }
-        device.computer = Some(computer);
-        true
     }
 
     /// Whether device `id` paired as a computer ([`Device::is_computer`]).
@@ -463,25 +459,22 @@ mod tests {
     #[test]
     fn a_device_keeps_the_kind_it_paired_as() {
         // Paired before the kind was kept, with a field from the dropped
-        // "Can use panels" switch: read, the field ignored.
+        // "Can use panels" switch: read, the field ignored, and a phone's
+        // until it pairs again.
         let mut devices = Devices::parse(
             r#"{"devices": [{"id": "a", "name": "Mac", "token": "t", "paired_at": 1,
                  "panels": true}]}"#,
         )
         .unwrap();
-        assert!(!devices.is_computer("a"), "not known yet");
-        assert!(devices.learn_kind("a", true), "learned at its next connection");
-        assert!(!devices.learn_kind("a", false), "then kept, whatever it says");
-        assert!(devices.is_computer("a"));
+        assert!(!devices.is_computer("a"), "an unknown kind is never a computer's");
         let json = devices.to_json();
         assert!(!json.contains("panels"), "not written back: {json}");
-        assert!(Devices::parse(&json).unwrap().is_computer("a"), "kept across a save");
+        assert!(!Devices::parse(&json).unwrap().is_computer("a"), "nor after a save");
         // Paired now: as what its hello said.
         let mac = devices.add("Mac 2", 5, Kind::Computer);
         let phone = devices.add("Pixel", 5, Kind::Phone);
         assert!(devices.is_computer(&mac.id) && !devices.is_computer(&phone.id));
-        assert!(!devices.learn_kind(&phone.id, true), "a phone stays a phone");
-        assert!(!devices.is_computer(&phone.id));
+        assert!(Devices::parse(&devices.to_json()).unwrap().is_computer(&mac.id));
     }
 
     #[test]

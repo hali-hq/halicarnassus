@@ -50,6 +50,8 @@ use futures::{StreamExt as _, channel::mpsc};
 use gpui::{App, AppContext as _, Global};
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+pub(crate) use mirror::ServerInfo;
 pub use mirror::{Presence, ServerState};
 pub use model::{Action, Listed, State};
 

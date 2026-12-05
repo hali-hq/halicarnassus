@@ -1153,6 +1153,7 @@ fn interactive_nodes_are_optional_fields_and_new_kinds() {
             value: Some("x".into()),
             edit: 2,
             reset: 1,
+            intercept: vec![],
         }),
         ViewNode::new(NodeKind::List {
             id: "l".into(),
@@ -1165,6 +1166,7 @@ fn interactive_nodes_are_optional_fields_and_new_kinds() {
             horizontal: true,
             sizes: vec![1., 2.],
             titles: vec!["Issues".into(), "Detail".into()],
+            min_size: 0.,
         }),
         ViewNode::new(NodeKind::TerminalText { process: "sh".into() }),
         ViewNode::new(NodeKind::FileText { file: 3, line_numbers: true }),
@@ -1348,7 +1350,8 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
             "seen_apart",
             "all_alerts",
             "computer",
-            "desktop_views"
+            "desktop_views",
+            "desktop_events"
         ])
     );
     // An older host reads it as a feature it doesn't know, and grants it
@@ -1866,4 +1869,91 @@ fn desktop_viewer_titles_round_trip_and_remain_optional() {
     assert_eq!(wire["viewers"][0]["title"], "Check results");
     assert_eq!(serde_json::from_value::<Catalog>(wire.clone()).unwrap(), current);
     assert_eq!(serde_json::from_value::<OlderCatalog>(wire).unwrap().panels, older.panels);
+}
+
+#[test]
+fn fidelity_requests_round_trip() {
+    for (request, tag) in [
+        (Request::ViewHover { view: 1, action: "row".into(), hovered: true }, "view_hover"),
+        (Request::ViewSlide { view: 1, slider: "idle".into(), stop: 3 }, "view_slide"),
+        (Request::ViewSplit { view: 1, split: "s".into(), sizes: vec![0.25, 0.75] }, "view_split"),
+        (
+            Request::ViewInputKey {
+                view: 2,
+                input: "filter".into(),
+                key: "enter".into(),
+                text: "ab".into(),
+                cursor: 2,
+                seq: 4,
+                reset: 1,
+            },
+            "view_input_key",
+        ),
+    ] {
+        assert_eq!(round_trip(&ClientMessage { id: 1, request })["request"], tag);
+    }
+    for edge in [
+        DropEdge::Center,
+        DropEdge::Left,
+        DropEdge::Right,
+        DropEdge::Top,
+        DropEdge::Bottom,
+        DropEdge::Unknown,
+    ] {
+        for reference in [false, true] {
+            let request = Request::ViewDrop {
+                view: 1,
+                target: "target".into(),
+                from: 2,
+                payload: "row".into(),
+                edge,
+                reference,
+            };
+            let wire = round_trip(&ClientMessage { id: 1, request });
+            assert_eq!(wire["request"], "view_drop");
+            assert_eq!(wire.get("reference"), reference.then_some(&serde_json::Value::Bool(true)));
+        }
+    }
+    let behaviours = Behaviours {
+        sliders: vec![SliderOffer { prefix: "idle".into(), stops: 8 }],
+        list_drops: vec![ListDropOffer { prefix: "tabs".into(), horizontal: true }],
+    };
+    assert_eq!(
+        round_trip(&Event::ViewBehaviours { view: 1, behaviours })["event"],
+        "view_behaviours"
+    );
+}
+
+#[test]
+fn fidelity_fields_are_optional_both_ways() {
+    use view::NodeKind;
+    let input: NodeKind = serde_json::from_value(json!({"t": "text_input", "v": {
+        "id": "i", "placeholder": "", "max_lines": 1
+    }}))
+    .unwrap();
+    assert!(matches!(&input, NodeKind::TextInput { intercept, .. } if intercept.is_empty()));
+    assert!(round_trip(&input)["v"].get("intercept").is_none());
+    let split: NodeKind = serde_json::from_value(json!({"t": "split", "v": {
+        "id": "s", "horizontal": true, "sizes": [1, 2]
+    }}))
+    .unwrap();
+    assert!(matches!(&split, NodeKind::Split { min_size: 0., .. }));
+    assert!(round_trip(&split)["v"].get("min_size").is_none());
+
+    let mut wire = json!({"id": 1, "request": "view_drop", "view": 1, "from": 2, "payload": "row", "target": "here"});
+    let parsed: ClientMessage = serde_json::from_value(wire.clone()).unwrap();
+    assert!(matches!(
+        parsed.request,
+        Request::ViewDrop { edge: DropEdge::Center, reference: false, .. }
+    ));
+    wire["edge"] = json!("diagonal");
+    let parsed: ClientMessage = serde_json::from_value(wire).unwrap();
+    assert!(matches!(parsed.request, Request::ViewDrop { edge: DropEdge::Unknown, .. }));
+}
+
+#[test]
+fn desktop_events_is_granted_only_by_a_peer_that_knows_it() {
+    assert!(Feature::granted(&[Feature::DesktopEvents], &Feature::ALL[..6]).is_empty());
+    assert!(Feature::granted(&Feature::ALL, &Feature::ALL).contains(&Feature::DesktopEvents));
+    assert_eq!(round_trip(&Feature::DesktopEvents), json!("desktop_events"));
 }

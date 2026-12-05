@@ -241,6 +241,7 @@ impl Tracker {
                     value: Some(held.text.clone()),
                     edit: held.edit,
                     reset: held.reset,
+                    intercept: vec![],
                 },
                 vec![
                     Style::P(10.0),
@@ -268,6 +269,7 @@ impl Tracker {
                 horizontal: true,
                 sizes: vec![1.0, 1.0],
                 titles: vec!["Issues".into(), "Detail".into()],
+                min_size: 0.,
             },
             vec![Style::Grow(1.0)],
             vec![issues_pane, detail],

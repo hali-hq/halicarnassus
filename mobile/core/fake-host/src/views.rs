@@ -48,6 +48,7 @@ pub fn catalog() -> Catalog {
         links: vec![notes],
         // Phones get no published entries: those are a computer's.
         entries: Vec::new(),
+        viewers: Vec::new(),
     }
 }
 
@@ -1177,6 +1178,7 @@ fn kitchen_sink(width: f32) -> (Vec<ViewNode>, Vec<(String, VectorScene)>) {
             value: None,
             edit: 0,
             reset: 0,
+            intercept: vec![],
         },
         NodeKind::List {
             id: "l".into(),

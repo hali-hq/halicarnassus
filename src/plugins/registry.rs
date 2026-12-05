@@ -635,6 +635,14 @@ pub struct Slider {
     pub stop: u32,
 }
 
+pub(crate) fn slider_in(sliders: &[(String, u32)], action: &str) -> Option<Slider> {
+    sliders.iter().filter(|(_, stops)| *stops > 1).find_map(|(prefix, stops)| {
+        let stop = action.strip_prefix(prefix.as_str())?.strip_prefix(':')?;
+        let stop = stop.parse::<u32>().unwrap_or(0).min(stops - 1);
+        Some(Slider { prefix: prefix.clone(), stops: *stops, stop })
+    })
+}
+
 #[derive(Default)]
 pub struct PluginRegistry {
     pub entries: Vec<PluginEntry>,
@@ -690,7 +698,7 @@ pub struct ReferenceWatch {
 
 /// Whether `action` is `prefix`, or `prefix` and then `:` and more: how
 /// `list-drops` and `watch-drags` name a plugin's targets.
-fn action_has_prefix(action: &str, prefix: &str) -> bool {
+pub(crate) fn action_has_prefix(action: &str, prefix: &str) -> bool {
     action.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
 }
 
@@ -1244,11 +1252,40 @@ impl PluginRegistry {
     /// names (clamped; 0 if it names none).
     pub fn slider(&self, plugin: &str, action: &str) -> Option<Slider> {
         let entry = self.entries.iter().find(|e| e.instance.is_some() && e.id() == Some(plugin))?;
-        entry.sliders.iter().filter(|(_, stops)| *stops > 1).find_map(|(prefix, stops)| {
-            let stop = action.strip_prefix(prefix.as_str())?.strip_prefix(':')?;
-            let stop = stop.parse::<u32>().unwrap_or(0).min(stops - 1);
-            Some(Slider { prefix: prefix.clone(), stops: *stops, stop })
-        })
+        slider_in(&entry.sliders, action)
+    }
+
+    /// `plugin`'s sliders and list drop targets, as a paired computer draws them.
+    pub fn remote_behaviours(
+        &self,
+        plugin: &str,
+        config: &UiConfig,
+    ) -> hal_remote_proto::Behaviours {
+        use hal_remote_proto::{Behaviours, ListDropOffer, SliderOffer};
+
+        let Some(entry) = self.active(plugin, config) else { return Behaviours::default() };
+        Behaviours {
+            sliders: entry
+                .sliders
+                .iter()
+                .filter(|(_, stops)| *stops > 1)
+                .map(|(prefix, stops)| SliderOffer { prefix: prefix.clone(), stops: *stops })
+                .collect(),
+            list_drops: entry
+                .list_drops
+                .iter()
+                .map(|(prefix, axis)| ListDropOffer {
+                    prefix: prefix.clone(),
+                    horizontal: *axis == t::Axis::Horizontal,
+                })
+                .collect(),
+        }
+    }
+
+    /// `plugin`'s sliders as a paired computer may move them: the active
+    /// entry's, as [`Self::remote_behaviours`] offers them.
+    pub fn remote_sliders(&self, plugin: &str, config: &UiConfig) -> &[(String, u32)] {
+        self.active(plugin, config).map_or(&[], |entry| entry.sliders.as_slice())
     }
 
     /// Every active plugin's menus (`set-menus`), in load order.
@@ -2270,6 +2307,8 @@ pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, 
     {
         super::drive::probe::saw("dispatch");
         tests::DISPATCHED.with_borrow_mut(|seen| seen.push(remote_origin()));
+        tests::DISPATCHED_EVENTS
+            .with_borrow_mut(|seen| seen.push((plugin_id.to_owned(), event.clone())));
     }
     if trace_epoch() {
         eprintln!("[epoch] event for {plugin_id}: {event:?}");
@@ -3660,6 +3699,8 @@ pub(crate) mod tests {
     thread_local! {
         /// The remote origin each `dispatch` ran with, for tests to take.
         pub(crate) static DISPATCHED: std::cell::RefCell<Vec<Option<RemoteOrigin>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        pub(crate) static DISPATCHED_EVENTS: std::cell::RefCell<Vec<(String, t::UiEvent)>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
 

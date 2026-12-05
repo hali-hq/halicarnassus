@@ -855,7 +855,7 @@ impl Builder<'_, '_> {
                 };
                 (UiKind::Overlay { anchor, anchor_node: None, dismiss: None }, false)
             }
-            wire::NodeKind::Split { id, horizontal, sizes, titles } => {
+            wire::NodeKind::Split { id, horizontal, sizes, titles, .. } => {
                 let split = UiKind::Split {
                     id: id.clone(),
                     horizontal: *horizontal,

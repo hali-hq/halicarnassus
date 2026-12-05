@@ -251,7 +251,8 @@ impl Inner {
         let panels = self.client.run(|s| {
             let server = s.server_id().unwrap_or_default().to_owned();
             let granted = s.granted(hal_remote_proto::Feature::DesktopViews);
-            let panels = s.ext_mut().take(&server, granted);
+            let events = s.granted(hal_remote_proto::Feature::DesktopEvents);
+            let panels = s.ext_mut().take(&server, granted, events);
             if granted && changes.plugins.is_none() && panels.catalog.is_some() {
                 changes.plugins = Some(s.plugins());
             }

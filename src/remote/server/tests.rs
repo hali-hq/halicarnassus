@@ -1433,11 +1433,13 @@ fn a_computer_always_gets_desktop_views_and_a_phone_never() {
     let (mac, token) = pair_computer(&mut fixture);
     let welcome = connect(&mut fixture, &mac, &token, Feature::ALL.to_vec());
     assert!(welcome.features.contains(&Feature::DesktopViews));
+    assert!(welcome.features.contains(&Feature::DesktopEvents));
     assert_eq!(welcome.computer_catalog.map(|c| c.panels.len()), Some(1));
     // The same pairing from an older client that doesn't say it's a
     // computer: not granted (it didn't ask), and still a computer after.
     let welcome = connect(&mut fixture, &mac, &token, vec![Feature::RichItems]);
     assert!(!welcome.features.contains(&Feature::DesktopViews));
+    assert!(!welcome.features.contains(&Feature::DesktopEvents));
     assert_eq!(welcome.computer_catalog, None);
     let welcome = connect(&mut fixture, &mac, &token, Feature::ALL.to_vec());
     assert!(welcome.features.contains(&Feature::DesktopViews), "still a computer");
@@ -1447,7 +1449,18 @@ fn a_computer_always_gets_desktop_views_and_a_phone_never() {
     fixture.connected();
     let welcome = connect(&mut fixture, &phone, &token, Feature::ALL.to_vec());
     assert!(!welcome.features.contains(&Feature::DesktopViews));
+    assert!(!welcome.features.contains(&Feature::DesktopEvents));
     assert_eq!(welcome.computer_catalog, None);
+    // Paired before kinds were kept: a phone's, even saying it's a computer,
+    // until it pairs again.
+    let (old, token) = pair_computer(&mut fixture);
+    fixture.shared.devices.lock().as_mut().unwrap().forget_kind(&old);
+    let welcome = connect(&mut fixture, &old, &token, Feature::ALL.to_vec());
+    assert!(!welcome.features.contains(&Feature::DesktopViews));
+    assert!(!welcome.features.contains(&Feature::DesktopEvents));
+    let welcome = connect(&mut fixture, &old, &token, Feature::ALL.to_vec());
+    assert!(!welcome.features.contains(&Feature::DesktopViews), "not learned from a hello");
+    fixture.shared.devices.lock().as_mut().unwrap().revoke(&old);
     // Kept on disk as what each paired as.
     let saved = std::fs::read_to_string(fixture.dir.join("devices.json")).unwrap();
     assert!(saved.contains("\"computer\": true") && saved.contains("\"computer\": false"));

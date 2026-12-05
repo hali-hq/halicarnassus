@@ -11,8 +11,8 @@
 //!   the view draws them through read-only adapters that ask that server,
 //!   never this app's PTYs or open files.
 //!
-//! Handlers a desktop can't send back (drags, drops, hovers) are left out by
-//! the server; any that come anyway are dropped here, so they never fire.
+//! Hover and drag and drop handlers are used with `DesktopEvents`. Finder
+//! drops stay local, even if a server includes one in a tree.
 
 use hal_remote_proto::view as wire;
 
@@ -20,11 +20,11 @@ use crate::plugins::runtime::t;
 
 /// `nodes` from server `server` as WIT nodes. Unknown kinds become empty
 /// boxes (without children, as the protocol says); unknown styles go.
-pub fn tree(server: &str, nodes: &[wire::ViewNode]) -> Vec<t::Node> {
-    nodes.iter().map(|node| self::node(server, node)).collect()
+pub fn tree(server: &str, nodes: &[wire::ViewNode], events: bool) -> Vec<t::Node> {
+    nodes.iter().map(|node| self::node(server, node, events)).collect()
 }
 
-fn node(server: &str, node: &wire::ViewNode) -> t::Node {
+fn node(server: &str, node: &wire::ViewNode, events: bool) -> t::Node {
     use wire::NodeKind as K;
     let mut children = node.children.clone();
     let kind = match &node.kind {
@@ -39,13 +39,15 @@ fn node(server: &str, node: &wire::ViewNode) -> t::Node {
         K::Image(image) => t::NodeKind::Image(super::images::view_handle(server, image)),
         K::Vector(name) => t::NodeKind::Image(format!("{}{name}", crate::plugins::vector::PREFIX)),
         K::Spinner => t::NodeKind::Spinner,
-        K::TextInput { id, placeholder, max_lines, .. } => t::NodeKind::TextInput(t::InputSpec {
-            id: id.clone(),
-            placeholder: placeholder.clone(),
-            // Keys a plugin intercepts don't cross: typing stays text.
-            intercept: Vec::new(),
-            max_lines: *max_lines,
-        }),
+        K::TextInput { id, placeholder, max_lines, intercept, .. } => {
+            t::NodeKind::TextInput(t::InputSpec {
+                id: id.clone(),
+                placeholder: placeholder.clone(),
+                // Keys a plugin intercepts cross only with `DesktopEvents`.
+                intercept: if events { intercept.clone() } else { Vec::new() },
+                max_lines: *max_lines,
+            })
+        }
         // A list without rows the server sends draws nothing it could ask for.
         K::List { id, items, follow_tail, rows } => t::NodeKind::List(t::ListSpec {
             id: id.clone(),
@@ -73,11 +75,11 @@ fn node(server: &str, node: &wire::ViewNode) -> t::Node {
             line_numbers: *line_numbers,
             font_size: None,
         }),
-        K::Split { id, horizontal, sizes, titles } => t::NodeKind::Split(t::SplitSpec {
+        K::Split { id, horizontal, sizes, titles, min_size } => t::NodeKind::Split(t::SplitSpec {
             id: id.clone(),
             axis: if *horizontal { t::Axis::Horizontal } else { t::Axis::Vertical },
             sizes: sizes.clone(),
-            min_size: 0.,
+            min_size: if events { min_size.max(0.) } else { 0. },
             titles: titles.clone(),
         }),
         K::Unknown(_) => {
@@ -94,14 +96,16 @@ fn node(server: &str, node: &wire::ViewNode) -> t::Node {
         on: node
             .on
             .iter()
-            .filter_map(|h| Some(t::Handler { event: event(h.event)?, action: h.action.clone() }))
+            .filter_map(|h| {
+                Some(t::Handler { event: event(h.event, events)?, action: h.action.clone() })
+            })
             .collect(),
         tooltip: node.tooltip.clone(),
     }
 }
 
-/// The events a remote view sends back as actions; the rest never fire.
-fn event(event: wire::EventKind) -> Option<t::EventKind> {
+/// Events a remote view can send back on this connection.
+fn event(event: wire::EventKind, events: bool) -> Option<t::EventKind> {
     use wire::EventKind as E;
     Some(match event {
         E::Click => t::EventKind::Click,
@@ -110,7 +114,11 @@ fn event(event: wire::EventKind) -> Option<t::EventKind> {
         E::Link => t::EventKind::Link,
         E::CmdClick => t::EventKind::CmdClick,
         E::MiddleClick => t::EventKind::MiddleClick,
-        // Their payloads (paths, references, positions) don't cross.
+        E::Hover if events => t::EventKind::Hover,
+        E::Drag if events => t::EventKind::Drag,
+        E::Drop if events => t::EventKind::Drop,
+        E::DragReference if events => t::EventKind::DragReference,
+        E::DropReference if events => t::EventKind::DropReference,
         E::DropFiles
         | E::Hover
         | E::Drag
@@ -330,26 +338,62 @@ mod tests {
     fn nothing_converted_names_this_macs_files_or_processes() {
         let image =
             wire::ViewNode::new(wire::NodeKind::Image(hal_remote_proto::ImageRef("a.png".into())));
-        let nodes = tree(S, &[image]);
+        let nodes = tree(S, &[image], false);
         let t::NodeKind::Image(path) = &nodes[0].kind else { panic!("{:?}", nodes[0].kind) };
         assert!(crate::computers::ids::is_remote(path), "{path}");
         assert!(crate::computers::ids::refuse_path(path).is_err());
         // An older server's terminal and file view have nothing to read.
-        let old = tree(S, &[wire::ViewNode::new(wire::NodeKind::Terminal)]);
+        let old = tree(S, &[wire::ViewNode::new(wire::NodeKind::Terminal)], false);
         assert!(matches!(old[0].kind, t::NodeKind::Container));
     }
 
     #[test]
-    fn handlers_whose_payloads_dont_cross_never_fire() {
-        let mut node = wire::ViewNode::new(wire::NodeKind::Container);
-        node.on = vec![
-            wire::Handler { event: wire::EventKind::Click, action: "go".into() },
-            wire::Handler { event: wire::EventKind::DropFiles, action: "drop".into() },
-            wire::Handler { event: wire::EventKind::Hover, action: "hover".into() },
-        ];
-        let nodes = tree(S, &[node]);
-        assert_eq!(nodes[0].on.len(), 1);
-        assert_eq!(nodes[0].on[0].action, "go");
+    fn payload_handlers_intercepts_and_minimums_require_the_grant() {
+        use wire::EventKind as E;
+        let input = wire::ViewNode::new(wire::NodeKind::TextInput {
+            id: "filter".into(),
+            placeholder: String::new(),
+            max_lines: 1,
+            value: Some(String::new()),
+            edit: 0,
+            reset: 0,
+            intercept: vec!["down".into()],
+        });
+        let mut row = wire::ViewNode::new(wire::NodeKind::Container);
+        row.on = [
+            E::Click,
+            E::DropFiles,
+            E::Hover,
+            E::Drag,
+            E::Drop,
+            E::DragReference,
+            E::DropReference,
+        ]
+        .into_iter()
+        .map(|event| wire::Handler { event, action: "go".into() })
+        .collect();
+        let mut split = wire::ViewNode::new(wire::NodeKind::Split {
+            id: "s".into(),
+            horizontal: true,
+            sizes: vec![1., 1.],
+            titles: vec![],
+            min_size: 60.,
+        });
+        split.children = vec![0, 1];
+        let nodes = [input, row, split];
+        let old = tree(S, &nodes, false);
+        let new = tree(S, &nodes, true);
+        assert!(matches!(&old[0].kind, t::NodeKind::TextInput(spec) if spec.intercept.is_empty()));
+        assert!(matches!(&new[0].kind, t::NodeKind::TextInput(spec) if spec.intercept == ["down"]));
+        assert!(matches!(&old[2].kind, t::NodeKind::Split(spec) if spec.min_size == 0.));
+        assert!(matches!(&new[2].kind, t::NodeKind::Split(spec) if spec.min_size == 60.));
+        use t::EventKind as T;
+        let kinds = |node: &t::Node| node.on.iter().map(|h| h.event).collect::<Vec<_>>();
+        assert_eq!(kinds(&old[1]), [T::Click]);
+        assert_eq!(
+            kinds(&new[1]),
+            [T::Click, T::Hover, T::Drag, T::Drop, T::DragReference, T::DropReference]
+        );
     }
 
     #[test]
@@ -357,7 +401,7 @@ mod tests {
         let mut node: wire::ViewNode =
             serde_json::from_str(r#"{"kind":{"t":"hologram","v":1},"children":[0]}"#).unwrap();
         node.children = vec![0];
-        let nodes = tree(S, &[node]);
+        let nodes = tree(S, &[node], false);
         assert!(matches!(nodes[0].kind, t::NodeKind::Container));
         assert!(nodes[0].children.is_empty());
     }
