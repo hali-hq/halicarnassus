@@ -47,7 +47,6 @@ pub const MAX_STAGED: usize = 1 << 20;
 const PART_SLACK: usize = 256;
 
 /// One item of a frame: a screen row or a history row.
-#[derive(Clone)]
 struct Item {
     line: u64,
     row: Arc<Line>,
@@ -240,13 +239,9 @@ impl FrameJob {
         let part = u32::try_from(self.next).unwrap_or(u32::MAX);
         let parts = u32::try_from(self.parts.len()).unwrap_or(u32::MAX);
         let meta = (part == 0).then(|| self.meta.clone());
-        let items: Vec<Item> = self.items[range].to_vec();
+        let json = self.encode_part(part, parts, meta, &self.items[range]);
         self.next += 1;
-        Some((self.encode_part(part, parts, meta, &items), self.next == self.parts.len()))
-    }
-
-    pub fn rev(&self) -> u64 {
-        self.rev
+        Some((json, self.next == self.parts.len()))
     }
 
     /// A part as the message it goes in: its JSON wrapped as text
@@ -412,9 +407,9 @@ fn palette_changes(
 // ---------------------------------------------------------------------------
 // The connection's streams
 
-/// One attached terminal, as the writer streams it.
-/// What the writer alone works on (behind [`Cell::work`], which only the
-/// writer locks, so building a frame never holds up the main thread).
+/// One attached terminal, as the writer streams it: what the writer alone
+/// works on (behind [`Cell::work`], which only the writer locks, so
+/// building a frame never holds up the main thread).
 pub struct Stream {
     sub: Subscription,
     /// The screen the last frame committed to: what A has, which the next
@@ -628,7 +623,7 @@ impl Stream {
                 return Pull::Idle;
             };
             if last {
-                cell.written.store(job.rev(), Ordering::Release);
+                cell.written.store(job.rev, Ordering::Release);
                 self.job = None;
             }
             return Pull::Part(json, false);

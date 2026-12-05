@@ -198,11 +198,6 @@ fn budget(cx: &mut App) {
     }
 }
 
-/// `server`'s mount `mount` went: its panes go, and its handles.
-pub fn unmounted(mount: u64, cx: &mut App) {
-    remote::unmounted(mount, cx);
-}
-
 // ---- Creating a terminal on a computer ------------------------------------------------
 
 /// How long a pane retries a create it never heard back about, from the
@@ -498,18 +493,7 @@ pub fn create_pane(
             // Panes closed while they asked or failed leave theirs behind:
             // past a few, drop those not opening anything and not drawn
             // for a while (gone from the layout, not just covered).
-            let creates = cx.default_global::<Creates>().0.clone();
-            if creates.len() >= MAX_CREATE_PANES {
-                let idle: Vec<String> = creates
-                    .iter()
-                    .filter(|(_, op)| op.read(cx).idle())
-                    .map(|(r, _)| r.clone())
-                    .collect();
-                let creates = &mut cx.default_global::<Creates>().0;
-                for reference in idle {
-                    creates.remove(&reference);
-                }
-            }
+            evict(|cx| &mut cx.default_global::<Creates>().0, CreateOp::idle, cx);
             cx.default_global::<Creates>().0.insert(reference.clone(), op.clone());
             op
         }
@@ -533,39 +517,33 @@ pub fn create_pane(
                 } else {
                     None
                 };
-            let pane = cx.new(|cx| CreatePane {
-                follow: cx.observe(&op, |_, _, cx| cx.notify()),
-                server: remote.server.clone(),
-                op,
-                slot: key.1.clone(),
-                focus: cx.focus_handle(),
-                focused: false,
-                inherit_focus,
-                button_focus: cx.focus_handle(),
-                last_focus: None,
-                armed: false,
-                drawn: std::time::Instant::now(),
-            });
-            let mounts = cx.default_global::<Mounts>().0.clone();
-            if mounts.len() >= MAX_CREATE_PANES {
-                let idle: Vec<_> = mounts
-                    .iter()
-                    // By its own drawing alone: a create still asking
-                    // keeps its own record.
-                    .filter(|(_, p)| p.read(cx).drawn.elapsed() > UNDRAWN)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                let mounts = &mut cx.default_global::<Mounts>().0;
-                for key in idle {
-                    mounts.remove(&key);
-                }
-            }
+            let pane = CreatePane::new(&op, key.1.clone(), inherit_focus, cx);
+            // By its own drawing alone: a create still asking keeps its own
+            // record.
+            evict(|cx| &mut cx.default_global::<Mounts>().0, |p| p.drawn.elapsed() > UNDRAWN, cx);
             cx.default_global::<Mounts>().0.insert(key, pane.clone());
             pane
         }
     };
     let focus = pane.read(cx).focus.clone();
     (pane.into_any_element(), focus)
+}
+
+/// Past [`MAX_CREATE_PANES`], drop the entries `idle` picks.
+fn evict<K: Clone + Eq + std::hash::Hash, V: 'static>(
+    map: fn(&mut App) -> &mut std::collections::HashMap<K, gpui::Entity<V>>,
+    idle: impl Fn(&V) -> bool,
+    cx: &mut App,
+) {
+    if map(cx).len() < MAX_CREATE_PANES {
+        return;
+    }
+    let idle: Vec<K> =
+        map(cx).clone().iter().filter(|(_, v)| idle(v.read(cx))).map(|(k, _)| k.clone()).collect();
+    let map = map(cx);
+    for key in idle {
+        map.remove(&key);
+    }
 }
 
 /// What a refusal says to the user. `name`: the computer's.
@@ -834,19 +812,7 @@ impl CreateOp {
                 cx.notify();
                 return;
             }
-            approve(
-                Approval {
-                    server: self.server.clone(),
-                    boot,
-                    project: self.context.project.clone(),
-                    thread: self.context.thread.clone(),
-                    create: props.create,
-                    reference: self.reference.clone(),
-                    slot,
-                    minted: now_ms(),
-                },
-                cx,
-            );
+            self.grant(boot, props.create, self.reference.clone(), slot, cx);
             self.state = CreateState::Waiting;
             cx.notify();
             return;
@@ -855,19 +821,7 @@ impl CreateOp {
         let mut context = self.context.clone();
         context.props = serde_json::to_string(&props).unwrap_or_default();
         let new = panels::RemoteRef::new(&self.server, "terminal:new", context).qualified();
-        approve(
-            Approval {
-                server: self.server.clone(),
-                boot,
-                project: self.context.project.clone(),
-                thread: self.context.thread.clone(),
-                create: props.create,
-                reference: new.clone(),
-                slot: slot.clone(),
-                minted: now_ms(),
-            },
-            cx,
-        );
+        self.grant(boot, props.create, new.clone(), slot.clone(), cx);
         let old = self.reference.clone();
         if let Some(from) = focus {
             cx.default_global::<HandOnFocus>().0 =
@@ -883,7 +837,58 @@ impl CreateOp {
     }
 }
 
+impl CreateOp {
+    /// Record the user's click: `create` in this create's computer, project
+    /// and thread, in B's run `boot`, for the pane reference `reference` in
+    /// the layout's pane `slot`, minted now.
+    fn grant(
+        &self,
+        boot: String,
+        create: String,
+        reference: String,
+        slot: Option<String>,
+        cx: &mut App,
+    ) {
+        approve(
+            Approval {
+                server: self.server.clone(),
+                boot,
+                project: self.context.project.clone(),
+                thread: self.context.thread.clone(),
+                create,
+                reference,
+                slot,
+                minted: now_ms(),
+            },
+            cx,
+        );
+    }
+}
+
 impl CreatePane {
+    fn new(
+        op: &gpui::Entity<CreateOp>,
+        slot: Option<String>,
+        inherit_focus: Option<gpui::FocusHandle>,
+        cx: &mut App,
+    ) -> gpui::Entity<Self> {
+        use gpui::AppContext as _;
+        let server = op.read(cx).server.clone();
+        cx.new(|cx| CreatePane {
+            follow: cx.observe(op, |_, _, cx| cx.notify()),
+            server,
+            op: op.clone(),
+            slot,
+            focus: cx.focus_handle(),
+            focused: false,
+            inherit_focus,
+            button_focus: cx.focus_handle(),
+            last_focus: None,
+            armed: false,
+            drawn: std::time::Instant::now(),
+        })
+    }
+
     /// Show `op` (made again since this pane last drew).
     fn show(&mut self, op: gpui::Entity<CreateOp>, cx: &mut gpui::Context<Self>) {
         self.follow = cx.observe(&op, |_, _, cx| cx.notify());
@@ -1186,23 +1191,35 @@ mod tests {
         slot: Option<&str>,
         cx: &mut App,
     ) -> gpui::Entity<CreatePane> {
-        use gpui::AppContext as _;
-        let pane = cx.new(|cx| CreatePane {
-            follow: cx.observe(op, |_, _, cx| cx.notify()),
-            op: op.clone(),
-            server: SERVER.into(),
-            slot: slot.map(str::to_owned),
-            focus: cx.focus_handle(),
-            focused: false,
-            inherit_focus: None,
-            button_focus: cx.focus_handle(),
-            last_focus: None,
-            armed: false,
-            drawn: std::time::Instant::now(),
-        });
+        let pane = CreatePane::new(op, slot.map(str::to_owned), None, cx);
         let key = (op.read(cx).reference.clone(), slot.map(str::to_owned));
         cx.default_global::<Mounts>().0.insert(key, pane.clone());
         pane
+    }
+
+    /// No layout: where a terminal goes is recorded in [`Placed`].
+    fn no_layout(cx: &mut App) {
+        cx.set_global(crate::plugins::registry::PluginRegistry::default());
+        cx.set_global(crate::plugins::config::UiConfig::default());
+        cx.set_global(Placed::default());
+    }
+
+    /// B's reply to `op`'s ask for `create`: `process` opened.
+    fn created(op: &gpui::Entity<CreateOp>, create: &str, process: &str, cx: &mut App) {
+        let reference = format!("terminal:{process}");
+        op.update(cx, |op, cx| {
+            let reply = Ok(Ok(hal_remote_proto::Response::TerminalCreated { reference }));
+            op.answered(create, reply, cx);
+        });
+    }
+
+    /// A launcher carrying `props` (asked before this app restarted).
+    fn with_props(props: &CreateProps) -> panels::RemoteRef {
+        let context = panels::RemoteProps {
+            props: serde_json::to_string(props).unwrap(),
+            ..panels::RemoteProps::default()
+        };
+        panels::RemoteRef::new(SERVER, "terminal:new", context)
     }
 
     fn connected(boot: &str, cx: &mut gpui::TestAppContext) {
@@ -1250,20 +1267,13 @@ mod tests {
             assert!(!ready(SERVER, cx), "its run known, but offline");
             online(ServerState::Connected, cx);
             assert!(ready(SERVER, cx));
-            cx.set_global(crate::plugins::registry::PluginRegistry::default());
-            cx.set_global(crate::plugins::config::UiConfig::default());
-            cx.set_global(Placed::default());
+            no_layout(cx);
         });
         // A plain launcher and one with an id, drawn with their buttons.
         let plain = panels::RemoteRef::new(SERVER, "terminal:new", panels::RemoteProps::default());
         let [pane, _] = mounted(&plain, ["pane-1", "pane-2"], cx);
         let props = CreateProps::fresh(Some("boot-1".into()));
-        let context = panels::RemoteProps {
-            props: serde_json::to_string(&props).unwrap(),
-            ..panels::RemoteProps::default()
-        };
-        let same = panels::RemoteRef::new(SERVER, "terminal:new", context);
-        let [same, _] = mounted(&same, ["pane-3", "pane-4"], cx);
+        let [same, _] = mounted(&with_props(&props), ["pane-3", "pane-4"], cx);
         let (_, cx) = cx.add_window_view(|_, cx| Typing {
             field: cx.focus_handle(),
             typed: std::rc::Rc::default(),
@@ -1303,20 +1313,8 @@ mod tests {
     /// a new pane.
     fn approved(pane: &gpui::Entity<CreateOp>, boot: &str, cx: &mut gpui::TestAppContext) {
         pane.update(cx, |pane, cx| {
-            let props = pane.props.clone().unwrap();
-            approve(
-                Approval {
-                    server: pane.server.clone(),
-                    boot: boot.into(),
-                    project: pane.context.project.clone(),
-                    thread: pane.context.thread.clone(),
-                    create: props.create,
-                    reference: pane.reference.clone(),
-                    slot: None,
-                    minted: now_ms(),
-                },
-                cx,
-            );
+            let create = pane.props.clone().unwrap().create;
+            pane.grant(boot.into(), create, pane.reference.clone(), None, cx);
         });
     }
 
@@ -1532,12 +1530,7 @@ mod tests {
         cx.update(|window, cx| {
             cx.set_global(crate::plugins::registry::PluginRegistry::default());
             cx.set_global(crate::plugins::config::UiConfig::default());
-            op.update(cx, |op, cx| {
-                let reply = Ok(Ok(hal_remote_proto::Response::TerminalCreated {
-                    reference: "terminal:term-x-0".into(),
-                }));
-                op.answered(&props.create, reply, cx);
-            });
+            created(&op, &props.create, "term-x-0", cx);
             assert!(!remote::take_focus_request(SERVER, "term-x-0", window, cx));
         });
         // The user moves to it themselves: Enter approves it, and the
@@ -1588,23 +1581,15 @@ mod tests {
         cx.update(|_, cx| assert!(approval(&props.create, cx).is_none()));
         // The user's own Tab there arms it: Enter approves.
         cx.simulate_keystrokes("tab enter");
-        let created = |op: &gpui::Entity<CreateOp>, cx: &mut gpui::App| {
-            op.update(cx, |op, cx| {
-                let reply = Ok(Ok(hal_remote_proto::Response::TerminalCreated {
-                    reference: "terminal:term-x-1".into(),
-                }));
-                op.answered(&props.create, reply, cx);
-            });
-        };
         cx.update(|window, cx| {
             assert!(approval(&props.create, cx).is_some(), "approved by the user's key");
             assert!(pane.read(cx).focused);
             // The reply lands, the terminal shows: it takes the focus.
-            created(&op, cx);
+            created(&op, &props.create, "term-x-1", cx);
             assert!(remote::take_focus_request(SERVER, "term-x-1", window, cx));
             // Again, but the user moved to the field before it showed:
             // their choice stands.
-            created(&op, cx);
+            created(&op, &props.create, "term-x-1", cx);
             let field = root.read(cx).field.clone();
             window.focus(&field, cx);
         });
@@ -1630,13 +1615,6 @@ mod tests {
             typed: std::rc::Rc::default(),
             pane: pane.clone(),
         });
-        let created = |process: &str, cx: &mut gpui::App| {
-            let reference = format!("terminal:{process}");
-            op.update(cx, |op, cx| {
-                let reply = Ok(Ok(hal_remote_proto::Response::TerminalCreated { reference }));
-                op.answered(&props.create, reply, cx);
-            });
-        };
         // The fresh-id path: the replaced pane's button had the keyboard;
         // the new pane takes it on the pane itself (not armed).
         cx.update(|window, cx| {
@@ -1651,7 +1629,7 @@ mod tests {
         cx.update(|window, cx| {
             assert!(pane.read(cx).focus.is_focused(window), "on the pane");
             assert!(!pane.read(cx).button_focus.is_focused(window) && !pane.read(cx).armed);
-            created("term-x-1", cx);
+            created(&op, &props.create, "term-x-1", cx);
             assert!(remote::take_focus_request(SERVER, "term-x-1", window, cx));
         });
         // The pane itself has it (a focus put on the view): it hands that on.
@@ -1662,7 +1640,7 @@ mod tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            created("term-x-2", cx);
+            created(&op, &props.create, "term-x-2", cx);
             assert!(remote::take_focus_request(SERVER, "term-x-2", window, cx));
         });
         // Neither: nothing to hand on.
@@ -1672,7 +1650,7 @@ mod tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            created("term-x-3", cx);
+            created(&op, &props.create, "term-x-3", cx);
             assert!(!remote::take_focus_request(SERVER, "term-x-3", window, cx));
         });
         // No layout to place it in: it says where the shell is, and offers
@@ -1711,17 +1689,11 @@ mod tests {
     fn a_create_shown_twice_goes_to_the_pane_confirmed_in(cx: &mut gpui::TestAppContext) {
         connected("boot-1", cx);
         cx.update(|cx| {
-            cx.set_global(crate::plugins::registry::PluginRegistry::default());
-            cx.set_global(crate::plugins::config::UiConfig::default());
-            cx.set_global(Placed::default());
+            no_layout(cx);
         });
         // Its id, asked before this app restarted: the same id again.
         let props = CreateProps::fresh(Some("boot-1".into()));
-        let context = panels::RemoteProps {
-            props: serde_json::to_string(&props).unwrap(),
-            ..panels::RemoteProps::default()
-        };
-        let remote = panels::RemoteRef::new(SERVER, "terminal:new", context);
+        let remote = with_props(&props);
         let [first, second] = mounted(&remote, ["pane-1", "pane-2"], cx);
         let op = first.read_with(cx, |p, _| p.op.clone());
         assert!(second.read_with(cx, |p, _| p.op == op), "one create");
@@ -1732,12 +1704,7 @@ mod tests {
         });
         // The second draws again; then the reply lands.
         mounted(&remote, ["pane-2", "pane-1"], cx);
-        op.update(cx, |op, cx| {
-            let reply = Ok(Ok(hal_remote_proto::Response::TerminalCreated {
-                reference: "terminal:term-x-1".into(),
-            }));
-            op.answered(&props.create, reply, cx);
-        });
+        cx.update(|cx| created(&op, &props.create, "term-x-1", cx));
         cx.run_until_parked();
         let old = remote.qualified();
         cx.update(|cx| {
@@ -1786,17 +1753,11 @@ mod tests {
     fn a_stale_press_while_a_create_is_on_its_way_mints_nothing(cx: &mut gpui::TestAppContext) {
         connected("boot-1", cx);
         cx.update(|cx| {
-            cx.set_global(crate::plugins::registry::PluginRegistry::default());
-            cx.set_global(crate::plugins::config::UiConfig::default());
-            cx.set_global(Placed::default());
+            no_layout(cx);
         });
         // The same id again (asked before a restart).
         let props = CreateProps::fresh(Some("boot-1".into()));
-        let context = panels::RemoteProps {
-            props: serde_json::to_string(&props).unwrap(),
-            ..panels::RemoteProps::default()
-        };
-        let remote = panels::RemoteRef::new(SERVER, "terminal:new", context);
+        let remote = with_props(&props);
         let [first, second] = mounted(&remote, ["pane-1", "pane-2"], cx);
         press(cx, |cx| first.update(cx, |pane, cx| pane.confirm(cx)));
         press(cx, |cx| first.update(cx, |pane, cx| pane.confirm(cx)));
@@ -1857,9 +1818,7 @@ mod tests {
     fn a_copied_id_approved_elsewhere_gets_a_new_one(cx: &mut gpui::TestAppContext) {
         connected("boot-1", cx);
         cx.update(|cx| {
-            cx.set_global(crate::plugins::registry::PluginRegistry::default());
-            cx.set_global(crate::plugins::config::UiConfig::default());
-            cx.set_global(Placed::default());
+            no_layout(cx);
         });
         let props = CreateProps::fresh(Some("boot-1".into()));
         let theirs =

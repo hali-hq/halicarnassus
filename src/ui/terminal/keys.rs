@@ -9,7 +9,30 @@
 use std::borrow::Cow;
 
 use alacritty_terminal::term::TermMode;
-use gpui::Keystroke;
+use gpui::{Keystroke, Modifiers};
+use hal_remote_proto::term as wire;
+
+/// Modifiers as a paired computer's terminal input carries them.
+pub fn to_wire(m: Modifiers) -> wire::Modifiers {
+    wire::Modifiers {
+        control: m.control,
+        alt: m.alt,
+        shift: m.shift,
+        platform: m.platform,
+        function: m.function,
+    }
+}
+
+/// A paired computer's modifiers as a keystroke's.
+pub fn from_wire(m: wire::Modifiers) -> Modifiers {
+    Modifiers {
+        control: m.control,
+        alt: m.alt,
+        shift: m.shift,
+        platform: m.platform,
+        function: m.function,
+    }
+}
 
 /// The bytes for `keystroke`, or `None` if it isn't a terminal key (plain
 /// text, ⌘ shortcuts, unbound ctrl combinations like the app's ctrl-`).

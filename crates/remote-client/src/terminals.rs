@@ -83,8 +83,6 @@ pub struct ScreenModel {
     /// resize, a buffer switch, a history clear, history dropped. A pane
     /// clears or clamps its selection and scroll when it changes.
     pub resets: u64,
-    /// Goes up with every frame applied.
-    pub changes: u64,
 }
 
 impl ScreenModel {
@@ -221,7 +219,6 @@ impl ScreenModel {
         }
         self.trim(MAX_HISTORY_ROWS);
         self.rev = first.rev;
-        self.changes += 1;
         Ok(())
     }
 
@@ -547,9 +544,9 @@ pub struct InputQueue {
     turn: u64,
 }
 
-/// The longest text sent at once: what a request takes, on a character
-/// boundary.
-fn split_text(text: &str, max: usize) -> (&str, &str) {
+/// `text` split where a request of at most `max` bytes ends, on a
+/// character boundary.
+pub fn split_text(text: &str, max: usize) -> (&str, &str) {
     if text.len() <= max {
         return (text, "");
     }
@@ -687,16 +684,6 @@ impl InputQueue {
             }
         })
     }
-}
-
-/// Of the panes showing one terminal, the one whose size counts: the most
-/// recently focused, else the most recently shown. `panes`: (pane, when it
-/// was last focused, when it was first shown).
-pub fn elect<P: Copy>(panes: &[(P, Option<u64>, u64)]) -> Option<P> {
-    panes
-        .iter()
-        .max_by_key(|(_, focused, shown)| (focused.is_some(), focused.unwrap_or(0), *shown))
-        .map(|(pane, _, _)| *pane)
 }
 
 #[cfg(test)]

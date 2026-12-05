@@ -162,6 +162,7 @@ pub struct GridCell<'a> {
 }
 
 /// The cursor as a [`GridSource`] gives it, in visible rows.
+#[derive(Clone)]
 pub struct GridCursor {
     pub row: usize,
     pub col: usize,

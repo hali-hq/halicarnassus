@@ -7,6 +7,7 @@ use std::{collections::HashMap, sync::mpsc::Receiver, time::Duration};
 use super::*;
 use crate::{
     plugins::{config::UiConfig, runtime::t},
+    processes::eventually,
     remote::{
         Conn,
         server::{Out, Outbox, Via},
@@ -282,14 +283,6 @@ fn recorder(plugin: &str, id: &str, setup: &str) -> Recording {
     };
     processes::global().spawn(plugin, id, opts).unwrap();
     Recording(file)
-}
-
-fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !cond() {
-        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(10));
-    }
 }
 
 fn recorded(file: &std::path::Path, expect: &[u8]) {

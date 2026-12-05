@@ -99,7 +99,7 @@ struct Sink(Arc<Mutex<Vec<Event>>>);
 
 impl EventListener for Sink {
     fn send_event(&self, event: Event) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(event);
+        super::lock(&self.0).push(event);
     }
 }
 
@@ -388,7 +388,7 @@ impl TermCore {
     }
 
     fn drain(&mut self, live: bool, fed: &mut Fed) {
-        let events = std::mem::take(&mut *self.sink.0.lock().unwrap_or_else(|e| e.into_inner()));
+        let events = std::mem::take(&mut *super::lock(&self.sink.0));
         if !live {
             return;
         }
@@ -783,10 +783,10 @@ fn line32(rows: usize) -> i32 {
     i32::try_from(rows).unwrap_or(i32::MAX)
 }
 
-/// Alacritty's modes as [`wire::mode`] bits.
-pub fn modes_of(mode: TermMode) -> u64 {
+/// Alacritty's modes and their [`wire::mode`] bits.
+const MODES: [(TermMode, u64); 21] = {
     use wire::mode as m;
-    const MAP: [(TermMode, u64); 21] = [
+    [
         (TermMode::APP_CURSOR, m::APP_CURSOR),
         (TermMode::APP_KEYPAD, m::APP_KEYPAD),
         (TermMode::BRACKETED_PASTE, m::BRACKETED_PASTE),
@@ -808,43 +808,18 @@ pub fn modes_of(mode: TermMode) -> u64 {
         (TermMode::INSERT, m::INSERT),
         (TermMode::ORIGIN, m::ORIGIN),
         (TermMode::LINE_WRAP, m::LINE_WRAP),
-    ];
-    MAP.iter().filter(|(t, _)| mode.contains(*t)).fold(0, |bits, (_, b)| bits | b)
+    ]
+};
+
+/// Alacritty's modes as [`wire::mode`] bits.
+pub fn modes_of(mode: TermMode) -> u64 {
+    MODES.iter().filter(|(t, _)| mode.contains(*t)).fold(0, |bits, (_, b)| bits | b)
 }
 
 /// [`wire::mode`] bits as alacritty's modes (input encoding on the main
 /// thread).
 pub fn mode_from(bits: u64) -> TermMode {
-    use wire::mode as m;
-    let mut mode = TermMode::NONE;
-    for (t, b) in [
-        (TermMode::APP_CURSOR, m::APP_CURSOR),
-        (TermMode::APP_KEYPAD, m::APP_KEYPAD),
-        (TermMode::BRACKETED_PASTE, m::BRACKETED_PASTE),
-        (TermMode::MOUSE_REPORT_CLICK, m::MOUSE_CLICK),
-        (TermMode::MOUSE_DRAG, m::MOUSE_DRAG),
-        (TermMode::MOUSE_MOTION, m::MOUSE_MOTION),
-        (TermMode::SGR_MOUSE, m::SGR_MOUSE),
-        (TermMode::UTF8_MOUSE, m::UTF8_MOUSE),
-        (TermMode::ALTERNATE_SCROLL, m::ALTERNATE_SCROLL),
-        (TermMode::ALT_SCREEN, m::ALT_SCREEN),
-        (TermMode::FOCUS_IN_OUT, m::FOCUS_REPORTS),
-        (TermMode::LINE_FEED_NEW_LINE, m::LINE_FEED_NEW_LINE),
-        (TermMode::SHOW_CURSOR, m::SHOW_CURSOR),
-        (TermMode::DISAMBIGUATE_ESC_CODES, m::KITTY_DISAMBIGUATE),
-        (TermMode::REPORT_EVENT_TYPES, m::KITTY_EVENT_TYPES),
-        (TermMode::REPORT_ALTERNATE_KEYS, m::KITTY_ALTERNATE_KEYS),
-        (TermMode::REPORT_ALL_KEYS_AS_ESC, m::KITTY_ALL_AS_ESC),
-        (TermMode::REPORT_ASSOCIATED_TEXT, m::KITTY_ASSOCIATED_TEXT),
-        (TermMode::INSERT, m::INSERT),
-        (TermMode::ORIGIN, m::ORIGIN),
-        (TermMode::LINE_WRAP, m::LINE_WRAP),
-    ] {
-        if bits & b != 0 {
-            mode.insert(t);
-        }
-    }
-    mode
+    MODES.iter().filter(|(_, b)| bits & b != 0).fold(TermMode::NONE, |mode, (t, _)| mode | *t)
 }
 
 fn color_of(color: Color) -> TermColor {
@@ -855,9 +830,10 @@ fn color_of(color: Color) -> TermColor {
     }
 }
 
-fn flags_of(flags: Flags) -> u16 {
+/// Alacritty's cell flags and their [`wire::flags`] bits.
+pub const FLAGS: [(Flags, u16); 14] = {
     use wire::flags as f;
-    const MAP: [(Flags, u16); 14] = [
+    [
         (Flags::BOLD, f::BOLD),
         (Flags::DIM, f::DIM),
         (Flags::ITALIC, f::ITALIC),
@@ -872,8 +848,11 @@ fn flags_of(flags: Flags) -> u16 {
         (Flags::WIDE_CHAR, f::WIDE),
         (Flags::WIDE_CHAR_SPACER, f::WIDE_SPACER),
         (Flags::LEADING_WIDE_CHAR_SPACER, f::LEADING_WIDE_SPACER),
-    ];
-    MAP.iter().filter(|(a, _)| flags.contains(*a)).fold(0, |bits, (_, b)| bits | b)
+    ]
+};
+
+fn flags_of(flags: Flags) -> u16 {
+    FLAGS.iter().filter(|(a, _)| flags.contains(*a)).fold(0, |bits, (_, b)| bits | b)
 }
 
 /// One alacritty row as a [`Line`] of exactly `cols` cells.

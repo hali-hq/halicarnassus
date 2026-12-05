@@ -320,9 +320,7 @@ impl TermWorker {
 
     /// `Event::TerminalGone`.
     pub fn gone(&mut self, handle: u64) {
-        if self.handles.remove(&handle).is_some() {
-            self.input.forget(handle);
-            self.assembler.drop_handle(handle);
+        if self.detach(handle).is_some() {
             self.news.push(TermNews::Gone { handle, retry_in: None });
         }
     }
@@ -348,12 +346,8 @@ impl TermWorker {
         let Some((view, process)) = self.attaching.remove(&tag) else { return Vec::new() };
         match result {
             // Tags are made from handles: one past them can't be told
-            // apart from other replies.
-            ReplyResult::Ok(Response::TerminalAttached { handle }) if handle > MAX_HANDLE => {
-                let reason = "The computer answered something else.".to_owned();
-                self.news.push(TermNews::Failed { view, process, reason });
-            }
-            ReplyResult::Ok(Response::TerminalAttached { handle }) => {
+            // apart from other replies, so it's refused below.
+            ReplyResult::Ok(Response::TerminalAttached { handle }) if handle <= MAX_HANDLE => {
                 self.handles.insert(handle, (view, process.clone()));
                 self.news.push(TermNews::Attached { view, process, handle });
                 let (mine, others): (Vec<_>, Vec<_>) =
@@ -403,10 +397,9 @@ impl TermWorker {
 
 /// Whether a reply's tag is a terminal request's.
 pub fn is_terminal_tag(tag: u64) -> bool {
-    (ATTACH_TAG..=INPUT_TAG + MAX_HANDLE).contains(&tag)
+    (ATTACH_TAG..=LAST_TAG).contains(&tag)
 }
 
-/// For the docs of the tags: mounts' handles stay below this.
 /// The last tag a terminal request may have.
 pub const LAST_TAG: u64 = INPUT_TAG + MAX_HANDLE;
 

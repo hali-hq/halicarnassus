@@ -60,7 +60,7 @@ impl Stdin {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Lanes> {
-        self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+        super::lock(&self.lanes)
     }
 
     /// Queue user input, whole or not at all.

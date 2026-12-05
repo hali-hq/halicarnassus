@@ -49,6 +49,21 @@ use crate::plugins::{
     runtime::{HostState, t},
 };
 
+/// Locks `mutex`, taking it over from a thread that panicked holding it.
+pub fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Tests: waits up to 10 s for `cond`, failing with `what` past it.
+#[cfg(test)]
+pub fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !cond() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Set or clear close-on-exec on a descriptor.
 pub fn set_cloexec(fd: RawFd, on: bool) {
     // SAFETY: F_GETFD takes only the descriptor and command.

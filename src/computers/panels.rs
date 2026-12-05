@@ -1231,7 +1231,7 @@ pub fn relinked(server: &str, cx: &mut App) {
 pub fn unmount(view: u64, cx: &mut App) {
     let Some(held) = cx.try_global::<Panels>().and_then(|p| p.held.get(&view)) else { return };
     let server = held.server.clone();
-    super::terminals::unmounted(view, cx);
+    crate::ui::terminal::remote::unmounted(view, cx);
     let p = panels(cx);
     p.held.remove(&view);
     if p.focused.as_ref().is_some_and(|(_, m)| *m == view) {

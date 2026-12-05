@@ -296,14 +296,6 @@ fn a_paste_goes_in_parts_back_to_back() {
     assert!(matches!(sent[2].1, Request::TerminalText { .. }), "nothing inside the paste");
 }
 
-#[test]
-fn the_most_recently_focused_pane_is_elected_else_the_newest_shown() {
-    assert_eq!(elect::<u32>(&[]), None);
-    assert_eq!(elect(&[(1, None, 5), (2, None, 9)]), Some(2));
-    assert_eq!(elect(&[(1, Some(3), 5), (2, None, 9)]), Some(1));
-    assert_eq!(elect(&[(1, Some(3), 5), (2, Some(4), 1)]), Some(2));
-}
-
 /// A model with one good frame applied, and a check that a refused frame
 /// leaves it exactly so.
 fn good() -> ScreenModel {

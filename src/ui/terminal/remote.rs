@@ -232,10 +232,9 @@ pub fn by_mount(mount: u64, process: &str, cx: &App) -> Option<Entity<RemoteTerm
 
 /// Mount `mount` went: its terminals' panes go.
 pub fn unmounted(mount: u64, cx: &mut App) {
-    if let Some(store) = cx.try_global::<Store>() {
-        if !store.views.keys().any(|(m, _)| *m == mount) {
-            return;
-        }
+    // Only when it had some: a global's change wakes its observers.
+    let had = cx.try_global::<Store>().is_some_and(|s| s.views.keys().any(|(m, _)| *m == mount));
+    if had {
         cx.global_mut::<Store>().views.retain(|(m, _), _| *m != mount);
     }
 }
@@ -367,14 +366,7 @@ impl RemoteTerminalView {
         if keys::to_esc(keystroke, self.modes(), true).is_none() {
             return false;
         }
-        let modifiers = wire::Modifiers {
-            control: m.control,
-            alt: m.alt,
-            shift: m.shift,
-            platform: m.platform,
-            function: m.function,
-        };
-        let input = Input::Key { key: keystroke.key.clone(), modifiers };
+        let input = Input::Key { key: keystroke.key.clone(), modifiers: keys::to_wire(*m) };
         if self.send(input, cx) {
             self.back_to_screen(cx);
         }
@@ -382,9 +374,7 @@ impl RemoteTerminalView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = crate::dev_terminals::read_clipboard(cx).filter(|t| !t.is_empty()) else {
-            return;
-        };
+        let Some(text) = crate::dev_terminals::read_clipboard(cx) else { return };
         if text.len() > wire::MAX_PASTE {
             self.notice = Some(format!(
                 "That paste is too big for a terminal on another computer ({} KiB at most).",
@@ -393,12 +383,7 @@ impl RemoteTerminalView {
             cx.notify();
             return;
         }
-        if self.model.uncertain {
-            return;
-        }
-        if self.send(Input::Paste(text), cx) {
-            self.back_to_screen(cx);
-        }
+        self.paste_text(text, cx);
     }
 
     // ---- Rows ---------------------------------------------------------------------
@@ -495,13 +480,7 @@ impl RemoteTerminalView {
             MouseButton::Right => wire::MouseButton::Right,
             _ => wire::MouseButton::Left,
         };
-        let modifiers = wire::Modifiers {
-            control: mods.control,
-            alt: mods.alt,
-            shift: mods.shift,
-            platform: mods.platform,
-            function: mods.function,
-        };
+        let modifiers = keys::to_wire(mods);
         self.send(
             Input::Mouse {
                 size_seq: self.model.size_seq,
@@ -700,7 +679,6 @@ impl RemoteTerminalView {
         Some(GridCursor { row: c.row as usize, col: c.col as usize, shape, wide })
     }
 
-    /// The message shown over it, if any.
     /// What the banner under the rows says, and whether the user may
     /// dismiss it. Offline and an ended program aren't here: the remote
     /// view says the first, Terminal's own bar the second.
@@ -825,36 +803,15 @@ impl ModelSource<'_> {
 
 /// The protocol's style flags as alacritty's, which the layout reads.
 pub fn flags_of(bits: u16) -> Flags {
-    use wire::flags as f;
-    [
-        (f::BOLD, Flags::BOLD),
-        (f::DIM, Flags::DIM),
-        (f::ITALIC, Flags::ITALIC),
-        (f::UNDERLINE, Flags::UNDERLINE),
-        (f::DOUBLE_UNDERLINE, Flags::DOUBLE_UNDERLINE),
-        (f::UNDERCURL, Flags::UNDERCURL),
-        (f::DOTTED_UNDERLINE, Flags::DOTTED_UNDERLINE),
-        (f::DASHED_UNDERLINE, Flags::DASHED_UNDERLINE),
-        (f::INVERSE, Flags::INVERSE),
-        (f::HIDDEN, Flags::HIDDEN),
-        (f::STRIKEOUT, Flags::STRIKEOUT),
-        (f::WIDE, Flags::WIDE_CHAR),
-        (f::WIDE_SPACER, Flags::WIDE_CHAR_SPACER),
-        (f::LEADING_WIDE_SPACER, Flags::LEADING_WIDE_CHAR_SPACER),
-    ]
-    .iter()
-    .filter(|(bit, _)| bits & bit != 0)
-    .fold(Flags::empty(), |all, (_, flag)| all | *flag)
+    crate::processes::term_core::FLAGS
+        .iter()
+        .filter(|(_, bit)| bits & bit != 0)
+        .fold(Flags::empty(), |all, (flag, _)| all | *flag)
 }
 
 impl GridSource for ModelSource<'_> {
     fn cursor(&self) -> Option<GridCursor> {
-        self.cursor.as_ref().map(|c| GridCursor {
-            row: c.row,
-            col: c.col,
-            shape: c.shape,
-            wide: c.wide,
-        })
+        self.cursor.clone()
     }
 
     fn cells(&self, f: &mut dyn FnMut(GridCell<'_>)) {
@@ -1167,17 +1124,8 @@ impl RemoteTerminalView {
 
     /// `HAL_TERMINAL_INPUT`'s key: as the keystroke would be.
     pub fn dev_key(&mut self, key: &str, mods: wire::Modifiers, cx: &mut Context<Self>) {
-        let keystroke = Keystroke {
-            modifiers: gpui::Modifiers {
-                control: mods.control,
-                alt: mods.alt,
-                shift: mods.shift,
-                platform: mods.platform,
-                function: mods.function,
-            },
-            key: key.to_owned(),
-            key_char: None,
-        };
+        let keystroke =
+            Keystroke { modifiers: keys::from_wire(mods), key: key.to_owned(), key_char: None };
         self.keystroke(&keystroke, cx);
     }
 
@@ -1208,11 +1156,7 @@ impl RemoteTerminalView {
     pub fn commit(&mut self, text: &str, cx: &mut Context<Self>) {
         let mut rest = text;
         while !rest.is_empty() {
-            let mut at = rest.len().min(wire::MAX_TEXT);
-            while !rest.is_char_boundary(at) {
-                at -= 1;
-            }
-            let (now, later) = rest.split_at(at);
+            let (now, later) = hal_remote_client::terminals::split_text(rest, wire::MAX_TEXT);
             if !self.send(Input::Text(now.to_owned()), cx) {
                 return;
             }

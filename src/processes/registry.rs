@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -85,7 +85,7 @@ impl Drop for Proc {
     /// output ring and the wake pipes it keeps alive) lives on for good.
     /// What's queued is dropped: nobody wants it written any more.
     fn drop(&mut self) {
-        let input = self.shared.input.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let input = super::lock(&self.shared.input).take();
         if let Some(input) = input {
             input.drain_user(Duration::ZERO);
             input.close();
@@ -215,13 +215,13 @@ impl Registry {
 
     /// The theme's terminal colours changed: tell every terminal core.
     pub fn set_palette(&self, palette: &Palette) {
-        let mut current = self.palette.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut current = super::lock(&self.palette);
         if current.as_ref() == Some(palette) {
             return;
         }
         *current = Some(*palette);
         drop(current);
-        for proc in self.procs.lock().unwrap_or_else(PoisonError::into_inner).values() {
+        for proc in super::lock(&self.procs).values() {
             if let Some(term) = &proc.shared.term {
                 term.ask(|inbox| inbox.palette = Some(*palette));
             }
@@ -229,7 +229,7 @@ impl Registry {
     }
 
     fn palette(&self) -> Palette {
-        self.palette.lock().unwrap_or_else(PoisonError::into_inner).unwrap_or_else(Palette::current)
+        super::lock(&self.palette).unwrap_or_else(Palette::current)
     }
 
     fn get(&self, plugin: &str, id: &str) -> Option<Arc<Proc>> {
@@ -321,13 +321,7 @@ impl Registry {
         if proc.shared.stdin_broken.load(Ordering::Acquire) {
             return Err(closed());
         }
-        let input = proc
-            .shared
-            .input
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-            .ok_or_else(closed)?;
+        let input = super::lock(&proc.shared.input).clone().ok_or_else(closed)?;
         input.user(data).map_err(|err| match err {
             super::stdin::BUSY => err.to_owned(),
             _ => closed(),
@@ -344,12 +338,12 @@ impl Registry {
         data: &[u8],
     ) -> Result<(), String> {
         let proc = self.get(plugin, id).ok_or_else(|| format!("There's no process “{id}”."))?;
-        if proc.shared.out.lock().unwrap_or_else(PoisonError::into_inner).exit.is_some()
+        if super::lock(&proc.shared.out).exit.is_some()
             || proc.shared.stdin_broken.load(Ordering::Acquire)
         {
             return Err(format!("The process “{id}” has exited."));
         }
-        let input = proc.shared.input.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let input = super::lock(&proc.shared.input).clone();
         let input = input.ok_or_else(|| format!("The input of “{id}” is closed."))?;
         if input.frozen() {
             return Err(super::stdin::BUSY.to_owned());
@@ -361,7 +355,7 @@ impl Registry {
     /// process and the writer hasn't taken yet.
     pub fn purge_remote(&self, plugin: &str, id: &str, handle: u64) {
         let Some(proc) = self.get(plugin, id) else { return };
-        let input = proc.shared.input.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let input = super::lock(&proc.shared.input).clone();
         if let Some(input) = input {
             input.purge(handle);
         }
@@ -452,14 +446,7 @@ impl Registry {
 
     /// A clipboard write the PTY's program made, if one is waiting.
     pub fn take_clipboard(&self, key: &Key) -> Option<ClipboardWrite> {
-        self.procs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(key)?
-            .shared
-            .term
-            .as_ref()?
-            .take_clipboard()
+        super::lock(&self.procs).get(key)?.shared.term.as_ref()?.take_clipboard()
     }
 
     /// The process's serial: a new one under the same id has another.
@@ -470,14 +457,14 @@ impl Registry {
     /// Piped: close stdin (EOF). PTY: send ^D, the terminal's EOF.
     pub fn close_stdin(&self, plugin: &str, id: &str) {
         let Some(proc) = self.get(plugin, id) else { return };
-        let input = proc.shared.input.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let input = super::lock(&proc.shared.input).clone();
         if proc.master.is_some() {
             if let Some(lanes) = input {
                 // Busy: the ^D is dropped, as a key would be.
                 lanes.user(&[0x04]).ok();
             }
         } else {
-            let taken = proc.shared.input.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let taken = super::lock(&proc.shared.input).take();
             if let Some(input) = taken {
                 input.close();
             }
@@ -566,10 +553,7 @@ impl Registry {
                 proc.shared.parked.store(false, Ordering::Release);
             }
             // A restart that didn't happen takes input again.
-            if !pause
-                && let Some(input) =
-                    proc.shared.input.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
-            {
+            if !pause && let Some(input) = super::lock(&proc.shared.input).as_ref() {
                 input.thaw();
             }
             proc.shared.pause.store(pause, Ordering::Release);
@@ -591,7 +575,7 @@ impl Registry {
         // written, then is dropped: never written twice, by both builds.
         let deadline = Instant::now() + INPUT_DRAIN;
         for ((plugin, id), proc) in procs.iter() {
-            let input = proc.shared.input.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let input = super::lock(&proc.shared.input).clone();
             if let Some(input) = input {
                 input.freeze();
                 let dropped = input.drain_user(deadline.saturating_duration_since(Instant::now()));
@@ -608,13 +592,7 @@ impl Registry {
             std::fs::write(&ring_file, &data)?;
             // Stdin goes along only while it's open: once `input` is `None` the writer may
             // have closed it, and its number may be someone else's.
-            let in_fd = proc
-                .shared
-                .input
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_some()
-                .then_some(proc.in_fd);
+            let in_fd = super::lock(&proc.shared.input).is_some().then_some(proc.in_fd);
             out.push(ProcHandoff {
                 plugin: plugin.clone(),
                 id: id.clone(),
@@ -1047,7 +1025,7 @@ fn run(
             // handoff passes its number on while `Shared::input` is `Some` (see `Proc::in_fd`).
             writer.write_loop(input, &writer_shared.stdin_broken);
         })?;
-        *proc.shared.input.lock().unwrap_or_else(PoisonError::into_inner) = Some(lanes);
+        *super::lock(&proc.shared.input) = Some(lanes);
     }
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let reader_shared = proc.shared.clone();
@@ -1250,7 +1228,7 @@ fn group_has_others(_pgid: i32, _member: &mut Option<i32>) -> bool {
 
 /// Queue a reply on the process's reply lane.
 fn reply(shared: &Shared, data: &[u8]) -> bool {
-    let input = shared.input.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let input = super::lock(&shared.input).clone();
     input.is_some_and(|input| input.reply(data))
 }
 
@@ -1305,7 +1283,7 @@ fn read_output(
                             dropping = !sent;
                         }
                     }
-                    let mut out = shared.out.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut out = super::lock(&shared.out);
                     out.ring.push(data);
                     if is_pty && let Some(title) = out.titles.feed(data) {
                         out.title = title;
@@ -1747,14 +1725,7 @@ mod tests {
         assert!(all_output(&r, "p", "sh").contains("40 120"));
     }
 
-    /// Waits until `cond` holds, for up to ten seconds.
-    fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !cond() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
+    use crate::processes::eventually;
 
     #[test]
     fn a_device_attributes_query_gets_exactly_one_answer_from_the_core() {

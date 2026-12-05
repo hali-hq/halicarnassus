@@ -35,6 +35,7 @@ use crate::{
         size::{Pref, Side},
         term_core,
     },
+    ui::terminal::keys,
 };
 
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
@@ -300,16 +301,6 @@ fn write(id: u64, handle: &Handle, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-fn modifiers(m: wire::Modifiers) -> gpui::Modifiers {
-    gpui::Modifiers {
-        control: m.control,
-        alt: m.alt,
-        shift: m.shift,
-        platform: m.platform,
-        function: m.function,
-    }
-}
-
 /// `Request::TerminalKey`: encoded with the terminal's modes now, as a key
 /// pressed in this computer's window would be.
 pub(super) fn key(
@@ -321,9 +312,9 @@ pub(super) fn key(
 ) -> Result<(), String> {
     let handle = valid(conn, id, cx)?;
     let now = now(&handle)?;
-    let keystroke =
-        gpui::Keystroke { modifiers: modifiers(mods), key: key.to_owned(), key_char: None };
-    match crate::ui::terminal::keys::to_esc(&keystroke, now.modes, true) {
+    let modifiers = keys::from_wire(mods);
+    let keystroke = gpui::Keystroke { modifiers, key: key.to_owned(), key_char: None };
+    match keys::to_esc(&keystroke, now.modes, true) {
         Some(bytes) => write(id, &handle, bytes.as_bytes()),
         // Not a terminal key: still the user at it.
         None => {
@@ -448,7 +439,7 @@ pub(super) fn mouse(
         wire::MouseKind::Unknown => return Err("An unknown mouse event.".into()),
     };
     let cell = (usize::from(row), usize::from(col));
-    match crate::ui::terminal::mouse_report(code, pressed, cell, modifiers(mods), now.modes) {
+    match crate::ui::terminal::mouse_report(code, pressed, cell, keys::from_wire(mods), now.modes) {
         Some(bytes) => write(id, &handle, &bytes),
         None => Ok(()),
     }

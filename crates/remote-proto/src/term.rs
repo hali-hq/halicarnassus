@@ -660,8 +660,4 @@ impl Tables {
         self.link_ids.insert(target.to_owned(), id);
         id
     }
-
-    pub fn is_empty(&self) -> bool {
-        self.styles.is_empty() && self.links.is_empty()
-    }
 }

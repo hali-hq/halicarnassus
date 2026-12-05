@@ -119,12 +119,12 @@ impl TermShared {
     }
 
     pub fn ask(&self, f: impl FnOnce(&mut Inbox)) {
-        f(&mut self.inbox.lock().unwrap_or_else(|e| e.into_inner()));
+        f(&mut super::lock(&self.inbox));
         self.wake();
     }
 
     pub fn take_inbox(&self) -> Inbox {
-        std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(&mut *super::lock(&self.inbox))
     }
 
     pub fn modes(&self) -> u64 {
@@ -146,23 +146,18 @@ impl TermShared {
     }
 
     pub fn followed(&self) -> bool {
-        !self.subscribers.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        !super::lock(&self.subscribers).is_empty()
     }
 
     pub fn latest(&self) -> Option<Arc<Screen>> {
-        self.latest.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        super::lock(&self.latest).clone()
     }
 
     /// The reader published `screen`: keep it and wake every follower.
     pub fn published(&self, screen: Arc<Screen>) {
-        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(screen);
-        let wakers: Vec<Waker> = self
-            .subscribers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(_, w)| w.clone())
-            .collect();
+        *super::lock(&self.latest) = Some(screen);
+        let wakers: Vec<Waker> =
+            super::lock(&self.subscribers).iter().map(|(_, w)| w.clone()).collect();
         for waker in wakers {
             waker();
         }
@@ -170,12 +165,12 @@ impl TermShared {
 
     /// No one follows any more: drop the last screen.
     pub fn unpublish(&self) {
-        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *super::lock(&self.latest) = None;
     }
 
     /// The active side and its generation: who a clipboard write goes to.
     pub fn owner(&self) -> (Option<Side>, u64) {
-        self.arbiter.lock().unwrap_or_else(|e| e.into_inner()).owner()
+        super::lock(&self.arbiter).owner()
     }
 
     /// Runs `f` on the size arbiter. What it says to apply is passed on to
@@ -185,7 +180,7 @@ impl TermShared {
         &self,
         f: impl FnOnce(&mut SizeArbiter) -> R,
     ) -> (R, Option<super::size::Apply>) {
-        let mut arbiter = self.arbiter.lock().unwrap_or_else(|e| e.into_inner());
+        let mut arbiter = super::lock(&self.arbiter);
         let before = arbiter.applied();
         let result = f(&mut arbiter);
         let after = arbiter.applied();
@@ -202,20 +197,20 @@ impl TermShared {
 
     /// The size the arbiter applied last.
     pub fn applied_size(&self) -> Option<Size> {
-        self.arbiter.lock().unwrap_or_else(|e| e.into_inner()).applied().map(|a| a.size)
+        super::lock(&self.arbiter).applied().map(|a| a.size)
     }
 
     /// The cell size the arbiter applied last (pixels).
     pub fn applied_cell_px(&self) -> Option<(u16, u16)> {
-        self.arbiter.lock().unwrap_or_else(|e| e.into_inner()).applied().map(|a| a.cell_px)
+        super::lock(&self.arbiter).applied().map(|a| a.cell_px)
     }
 
     pub fn offer_clipboard(&self, write: ClipboardWrite) {
-        *self.clipboard.lock().unwrap_or_else(|e| e.into_inner()) = Some(write);
+        *super::lock(&self.clipboard) = Some(write);
     }
 
     pub fn take_clipboard(&self) -> Option<ClipboardWrite> {
-        self.clipboard.lock().unwrap_or_else(|e| e.into_inner()).take()
+        super::lock(&self.clipboard).take()
     }
 }
 
@@ -229,7 +224,7 @@ pub struct Subscription {
 impl Subscription {
     pub fn new(shared: Arc<TermShared>, waker: Waker) -> Self {
         let id = shared.next_subscriber.fetch_add(1, Ordering::Relaxed);
-        shared.subscribers.lock().unwrap_or_else(|e| e.into_inner()).push((id, waker));
+        super::lock(&shared.subscribers).push((id, waker));
         shared.ask(|inbox| inbox.publish = true);
         Subscription { shared, id }
     }
@@ -242,11 +237,7 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        self.shared
-            .subscribers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(id, _)| *id != self.id);
+        super::lock(&self.shared.subscribers).retain(|(id, _)| *id != self.id);
     }
 }
 
