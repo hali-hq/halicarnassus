@@ -80,8 +80,15 @@ Every write below also takes `--op <id>` (required).
 - `issue-comment <n> "<text>" [--file <path>]…`: `--file` uploads an image or video with the
   comment (nothing is committed).
 - `issue-claim <n>` / `issue-unclaim <n>`: say you're working on it, or stop.
-- `issue-close <n> "<closing comment>" [--reason completed|not-planned]`
+- `issue-close <n> "<closing comment>" [--reason completed|not-planned]`: from the main
+  checkout, `--no-comment` instead of the comment closes it without posting one.
 - `issue-reopen <n> ["<comment>"]`
+- `issue-label-create "<name>" [--color <hex>] [--description "<text>"]`: a repository label
+  (one that's already there is left as it is).
+
+To check text before sending it, `issue-check [--title …] [--body …] [--label <l>]…
+[--comment …] [--file-name …]… [--url …]…` runs the same private-terms check and sends
+nothing (no `--op`): it answers `Passed` or names the field that failed.
 
 Writes go only to the repository configured for this clone, and only from a checkout whose
 `origin` is that repository. The user turns them on once per clone:
@@ -132,7 +139,7 @@ pub(crate) struct Args {
     options: Vec<(String, Option<String>)>,
 }
 
-const SWITCHES: &[&str] = &["ready", "json"];
+const SWITCHES: &[&str] = &["ready", "json", "no-comment"];
 
 impl Args {
     pub(crate) fn parse(method: &str, args: Vec<String>) -> Result<Args, String> {
@@ -173,11 +180,17 @@ impl Args {
                 "repo",
             ],
             "issue-comment" => &["file", "repo"],
-            "issue-close" => &["reason", "repo"],
+            "issue-close" => &["reason", "no-comment", "repo"],
+            "issue-check" => &["title", "body", "label", "comment", "file-name", "url"],
+            "issue-label-create" => &["color", "description", "repo"],
             _ => &["repo"],
         };
-        if let Some((name, _)) =
-            out.options.iter().find(|(n, _)| n != "op" && !allowed.contains(&n.as_str()))
+        // `issue-check` sends nothing, so it has no operation to name.
+        let takes_op = method != "issue-check";
+        if let Some((name, _)) = out
+            .options
+            .iter()
+            .find(|(n, _)| (n != "op" || !takes_op) && !allowed.contains(&n.as_str()))
         {
             return Err(format!(
                 "{method} doesn't take --{name}. `hal call github-pr help` lists what it takes."
@@ -417,6 +430,59 @@ pub(crate) fn comment(
         args.extend(["--attach".into(), (*f).to_owned()]);
     }
     Ok((run.then(Cmd::Gh { args, stdin: Some(text.to_owned()) }, What::Attached), fields))
+}
+
+/// `issue-label-create`: a repository label with a colour (six hex digits)
+/// and a description. One that's already there is done, and left as it is.
+pub(crate) fn label_create(repo: &Repo, op: &str, args: &Args) -> Result<(Run, Fields), String> {
+    let name = args.positional.join(" ").trim().to_owned();
+    if name.is_empty() {
+        return Err("Name the label: hal call github-pr issue-label-create \"<name>\"".into());
+    }
+    let color = args.get("color").unwrap_or("ededed").trim().trim_start_matches('#').to_lowercase();
+    if color.len() != 6 || !color.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("--color takes six hex digits (like d73a4a), not “{color}”."));
+    }
+    let description = args.get("description").unwrap_or_default().trim().to_owned();
+    let path = format!("repos/{repo}/labels");
+    let fields: Fields = vec![
+        ("label", name.clone()),
+        ("label description", description.clone()),
+        ("operation id", op.to_owned()),
+        ("URL", path.clone()),
+    ];
+    let mut body = vec![("name", Value::String(name.clone())), ("color", Value::String(color))];
+    if !description.is_empty() {
+        body.push(("description", Value::String(description)));
+    }
+    let run = Run::new(For::Op(op.to_owned()), repo.clone(), 0)
+        .then(Cmd::Api { method: "POST", path, body: Some(object(body)) }, What::LabelMade(name));
+    Ok((run, fields))
+}
+
+/// `issue-check`'s fields: every option given, by the name of the field it
+/// stands for. Nothing is sent; the caller checks them against the terms.
+pub(crate) fn check_fields(args: &Args) -> Result<Fields, String> {
+    if let Some(word) = args.positional.first() {
+        return Err(format!("issue-check takes only options; “{word}” isn't one."));
+    }
+    let mut fields: Fields = Vec::new();
+    for (option, field) in [
+        ("title", "title"),
+        ("body", "body"),
+        ("label", "label"),
+        ("comment", "comment"),
+        ("file-name", "file name"),
+        ("url", "URL"),
+    ] {
+        fields.extend(args.all(option).into_iter().map(|v| (field, v.to_owned())));
+    }
+    if fields.is_empty() {
+        return Err("Nothing to check: give --title, --body, --label, --comment, --file-name or \
+                    --url."
+            .into());
+    }
+    Ok(fields)
 }
 
 /// Closing (from the main checkout) or reopening, with a comment first.
@@ -841,6 +907,37 @@ mod tests {
         let a = args("issue-edit", &["4", "--unblock", "2"]).unwrap();
         let (run, _) = edit(&repo(), 4, "op-1", &a).unwrap();
         assert_eq!(run.steps.len(), 1, "no read when only links change");
+    }
+
+    #[test]
+    fn label_create_checks_its_colour_and_lists_its_fields() {
+        let a = args("issue-label-create", &["priority: high", "--color", "#D93F0B"]).unwrap();
+        let (run, fields) = label_create(&repo(), "lbl-1", &a).unwrap();
+        let Cmd::Api { method, path, body: Some(body) } = &run.steps[0].cmd else { panic!() };
+        assert_eq!((*method, path.as_str()), ("POST", "repos/example-org/example-app/labels"));
+        assert_eq!(body.to_string(), r#"{"color":"d93f0b","name":"priority: high"}"#);
+        let names: Vec<&str> = fields.iter().map(|(f, _)| *f).collect();
+        assert_eq!(names, ["label", "label description", "operation id", "URL"]);
+        let bad = args("issue-label-create", &["x", "--color", "red"]).unwrap();
+        assert!(label_create(&repo(), "lbl-1", &bad).unwrap_err().contains("six hex"));
+        let none = args("issue-label-create", &[]).unwrap();
+        assert!(label_create(&repo(), "lbl-1", &none).is_err());
+    }
+
+    #[test]
+    fn check_fields_name_each_option_and_need_one() {
+        let a = args(
+            "issue-check",
+            &["--title", "T", "--label", "a", "--label", "b", "--url", "https://x", "--body", "B"],
+        )
+        .unwrap();
+        let names: Vec<&str> = check_fields(&a).unwrap().iter().map(|(f, _)| *f).collect();
+        assert_eq!(names, ["title", "body", "label", "label", "URL"]);
+        assert!(check_fields(&args("issue-check", &[]).unwrap()).is_err());
+        assert!(check_fields(&args("issue-check", &["loose"]).unwrap()).is_err());
+        assert!(args("issue-check", &["--op", "x1y", "--title", "t"]).is_err());
+        assert!(args("issue-check", &["--repo", "o/r"]).is_err());
+        assert!(args("issue-close", &["3", "--no-comment"]).unwrap().has("no-comment"));
     }
 
     #[test]

@@ -174,7 +174,7 @@ pub enum Job {
 /// writes, and `open` (a pane), ask.
 const READ_METHODS: &[(&[&str], &[&str])] = &[(
     &["github-pr", "hal.github-pr"],
-    &["help", "issue-list", "issue-ready", "issue-show", "issue-result"],
+    &["help", "issue-list", "issue-ready", "issue-show", "issue-result", "issue-check"],
 )];
 
 /// Whether `hal <args…>` only reads.

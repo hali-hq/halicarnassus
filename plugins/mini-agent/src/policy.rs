@@ -31,7 +31,7 @@ const READ_METHODS: &[(&[&str], &[&str])] = &[
     (&["tasks", "halicarnassus.tasks"], &["help", "list", "ls", "show"]),
     (
         &["github-pr", "hal.github-pr"],
-        &["help", "issue-list", "issue-ready", "issue-show", "issue-result"],
+        &["help", "issue-list", "issue-ready", "issue-show", "issue-result", "issue-check"],
     ),
 ];
 

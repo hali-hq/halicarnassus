@@ -557,8 +557,11 @@ impl Issues {
             "issue-list" | "issue-ready" | "issue-show" => {
                 self.read_call(method, &args, named, caller)
             }
+            "issue-check" => Self::check_call(&args, caller),
             "issue-create" | "issue-edit" | "issue-comment" | "issue-claim" | "issue-unclaim"
-            | "issue-close" | "issue-reopen" => self.write_call(method, &args, named, caller),
+            | "issue-close" | "issue-reopen" | "issue-label-create" => {
+                self.write_call(method, &args, named, caller)
+            }
             _ => Err(format!("Pull requests have no method “{method}”.")),
         }
     }
@@ -586,6 +589,21 @@ impl Issues {
             ));
         }
         self.ops.describe(id, now)
+    }
+
+    /// `issue-check`: run the private-terms check a write would, over the
+    /// fields given, and send nothing. It needs only the caller's checkout
+    /// and its list, not `hal.issues-repo`, so a dry run can use it anywhere.
+    fn check_call(args: &Args, caller: &Caller) -> Result<String, String> {
+        let fields = cli::check_fields(args)?;
+        files_readable()?;
+        let checkout = target::locate(&caller.cwd, &read).ok_or_else(|| {
+            format!("{} isn't in a git checkout, so it has no private-terms list.", caller.cwd)
+        })?;
+        let path = checkout.terms_path();
+        let terms = terms::Terms::from_read(&path, read(&path))?;
+        terms.check(fields.iter().map(|(f, t)| (*f, t.as_str())))?;
+        Ok(format!("Passed: no private terms in {} fields. Nothing was sent.", fields.len()))
     }
 
     fn number(args: &Args) -> Result<(Option<Repo>, u64), String> {
@@ -731,7 +749,7 @@ impl Issues {
         }
         let path = checkout.terms_path();
         let terms = terms::Terms::from_read(&path, read(&path))?;
-        let n = if method == "issue-create" {
+        let n = if matches!(method, "issue-create" | "issue-label-create") {
             0
         } else {
             let (from, n) = Self::number(args)?;
@@ -759,6 +777,7 @@ impl Issues {
         let op_field = ("operation id", op.to_owned());
         let (run, fields) = match method {
             "issue-create" => cli::create(&repo, op, args)?,
+            "issue-label-create" => cli::label_create(&repo, op, args)?,
             "issue-edit" => cli::edit(&repo, n, op, args)?,
             "issue-comment" => {
                 let files = args.all("file");
@@ -776,6 +795,18 @@ impl Issues {
             "issue-close" => {
                 let reason = cli::close_reason(args)?;
                 let text = args.text_after(1);
+                // `--no-comment`: close without posting anything (an import
+                // whose body already says how it ended). Only from main.
+                let quiet = args.has("no-comment");
+                if quiet && !text.is_empty() {
+                    return Err("Give a closing comment or --no-comment, not both.".into());
+                }
+                if quiet && checkout.is_worktree() {
+                    return Err(format!(
+                        "--no-comment closes at once, so it works only from the main checkout; \
+                         from a worktree, give a closing comment. Nothing was sent. (#{n})"
+                    ));
+                }
                 if checkout.is_worktree() {
                     if text.is_empty() {
                         return Err(format!(
@@ -815,12 +846,12 @@ impl Issues {
                     return self.result(&id);
                 }
                 let recorded = self.claims.get(&key).and_then(|c| c.finished.clone());
-                let text = if text.is_empty() {
+                let text = if text.is_empty() && !quiet {
                     recorded.as_ref().map(|f| f.comment.clone()).unwrap_or_default()
                 } else {
                     text
                 };
-                if text.is_empty() {
+                if text.is_empty() && !quiet {
                     return Err(format!(
                         "Say what was done: hal call github-pr issue-close {n} \"<closing \
                          comment>\" --op <id>"

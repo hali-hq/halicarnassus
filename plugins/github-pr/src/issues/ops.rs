@@ -79,6 +79,9 @@ pub(crate) enum What {
     LabelOff,
     /// Keep the answer's body as is (in `out`), for a check to read.
     Raw,
+    /// A repository label made (its name); one that's already there is
+    /// left as it is.
+    LabelMade(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -577,6 +580,21 @@ pub(crate) fn advance(run: &mut Run, what: What, answer: &Answer, ok: bool, writ
             run.claim_checked = true;
             Next::Go
         }
+        What::LabelMade(name) => {
+            let exists = answer.status == 422 && answer.body.contains("already_exists");
+            if exists {
+                // Sent, and GitHub answered: say so, not "nothing was sent".
+                run.wrote.push(format!("found label “{name}” already there, unchanged"));
+                run.out.push(format!("Label “{name}” is already in {}; left as it is.", run.repo));
+                return Next::Go;
+            }
+            if !ok {
+                return Next::Fail(answer.error());
+            }
+            run.wrote.push(format!("created label “{name}”"));
+            run.out.push(format!("Created label “{name}” in {}.", run.repo));
+            Next::Go
+        }
         What::Raw => {
             if !ok {
                 return Next::Fail(answer.error());
@@ -634,6 +652,24 @@ mod tests {
         }
         assert!(answers.next().is_none(), "unused answers");
         Ok(())
+    }
+
+    #[test]
+    fn a_label_already_there_is_done_and_other_refusals_fail() {
+        let made = || {
+            let cmd = Cmd::Api { method: "POST", path: "repos/o/r/labels".into(), body: None };
+            Run::new(For::Op("l".into()), repo(), 0).then(cmd, What::LabelMade("backlog".into()))
+        };
+        let mut run = made();
+        drive(&mut run, &[(201, r#"{"name":"backlog"}"#)]).unwrap();
+        assert_eq!(run.wrote, ["created label “backlog”"]);
+        let mut run = made();
+        let exists = r#"{"message":"Validation Failed","errors":[{"resource":"Label","code":"already_exists","field":"name"}]}"#;
+        drive(&mut run, &[(422, exists)]).unwrap();
+        assert_eq!(run.wrote, ["found label “backlog” already there, unchanged"]);
+        assert!(run.out[0].contains("already"));
+        let mut run = made();
+        assert!(drive(&mut run, &[(403, r#"{"message":"Must have admin rights"}"#)]).is_err());
     }
 
     #[test]
