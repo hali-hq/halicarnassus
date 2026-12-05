@@ -696,6 +696,10 @@ impl PluginSession {
         &self.id
     }
 
+    pub fn provider(&self) -> &str {
+        &self.plugin
+    }
+
     pub fn echoes(&self) -> bool {
         self.echoes
     }

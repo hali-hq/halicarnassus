@@ -1,7 +1,7 @@
 //! The task manager: what the app and everything it runs costs, in memory and
 //! CPU, like a browser's. One row for the app (split into window and GPU
 //! memory, the heap, and the rest), one for the plugins, and one per thread's
-//! Claude session, terminal and anything else running under the app, each
+//! agent session, terminal and anything else running under the app, each
 //! with its processes underneath.
 //!
 //! The figures come from `host::resource-usage`, read once a second while the

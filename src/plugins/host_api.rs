@@ -2887,15 +2887,17 @@ fn resource_usage(host: &HostState) -> t::UsageSample {
     let plugins = plugin_usage(host);
     let sample = crate::usage::latest();
 
-    let sessions: std::collections::HashMap<u32, String> = app_state::get(cx)
+    let sessions: std::collections::HashMap<u32, (String, String)> = app_state::get(cx)
         .read(cx)
         .all_threads()
         .filter_map(|t| {
             let t = t.read(cx);
-            Some((u32::try_from(t.session_pid()?).ok()?, t.id.clone()))
+            let pid = u32::try_from(t.session_pid()?).ok()?;
+            let name = agent::plugins::name(t.session_provider());
+            Some((pid, (t.id.clone(), name)))
         })
         .collect();
-    let mut owners = crate::processes::owners();
+    let owners = crate::processes::owners();
     let app = &sample.app;
     t::UsageSample {
         sampled_at: sample.at_ms,
@@ -2909,21 +2911,34 @@ fn resource_usage(host: &HostState) -> t::UsageSample {
             heap_in_use: app.heap_in_use,
         },
         plugins,
-        processes: sample
-            .processes
-            .iter()
-            .map(|p| t::ProcessUsage {
+        processes: process_usages(&sample.processes, &sessions, owners),
+    }
+}
+
+/// Tag each sampled process with its thread session (labeled by its provider's
+/// name rather than a versioned or wrapper executable) or owning plugin.
+fn process_usages(
+    processes: &[crate::usage::ProcSample],
+    sessions: &std::collections::HashMap<u32, (String, String)>,
+    mut owners: std::collections::HashMap<u32, (String, String)>,
+) -> Vec<t::ProcessUsage> {
+    processes
+        .iter()
+        .map(|p| {
+            let session = sessions.get(&p.pid);
+            t::ProcessUsage {
                 pid: p.pid,
                 parent: p.ppid,
-                // A session's executable is named for its version ("2.1.3").
-                name: if sessions.contains_key(&p.pid) { "claude".into() } else { p.name.clone() },
+                // Session executables can be version numbers ("2.1.3") or wrapper
+                // runtimes, so label each live session by its provider's name.
+                name: session.map_or_else(|| p.name.clone(), |(_, name)| name.clone()),
                 footprint: p.footprint,
                 cpu_ns: p.cpu_ns,
-                thread: sessions.get(&p.pid).cloned(),
+                thread: session.map(|(id, _)| id.clone()),
                 plugin_process: owners.remove(&p.pid),
-            })
-            .collect(),
-    }
+            }
+        })
+        .collect()
 }
 
 /// Every running plugin's memory and time. The caller's own instance is
@@ -3250,5 +3265,56 @@ mod tests {
         assert!(loosens(Some(Ask), Some(Auto)));
         // No default: new threads take the mode last picked, maybe full access.
         assert!(loosens(Some(Plan), None));
+    }
+
+    #[test]
+    fn session_processes_use_their_provider_name() {
+        let sampled = vec![
+            crate::usage::ProcSample {
+                pid: 10,
+                ppid: 1,
+                name: "2.1.3".into(),
+                footprint: 100,
+                cpu_ns: 1,
+            },
+            crate::usage::ProcSample {
+                pid: 20,
+                ppid: 1,
+                name: "node".into(),
+                footprint: 200,
+                cpu_ns: 2,
+            },
+            crate::usage::ProcSample {
+                pid: 30,
+                ppid: 1,
+                name: "agy".into(),
+                footprint: 300,
+                cpu_ns: 3,
+            },
+            crate::usage::ProcSample {
+                pid: 31,
+                ppid: 30,
+                name: "hal".into(),
+                footprint: 10,
+                cpu_ns: 0,
+            },
+        ];
+        let sessions = std::collections::HashMap::from([
+            (10, ("t-claude".into(), "Claude Code".into())),
+            (20, ("t-codex".into(), "Codex".into())),
+            (30, ("t-agy".into(), "Antigravity".into())),
+        ]);
+        let owners =
+            std::collections::HashMap::from([(31, ("hal.antigravity".into(), "mcp-1".into()))]);
+        let got = process_usages(&sampled, &sessions, owners);
+        assert_eq!(got[0].name, "Claude Code");
+        assert_eq!(got[0].thread.as_deref(), Some("t-claude"));
+        assert_eq!(got[1].name, "Codex");
+        assert_eq!(got[1].thread.as_deref(), Some("t-codex"));
+        assert_eq!(got[2].name, "Antigravity");
+        assert_eq!(got[2].thread.as_deref(), Some("t-agy"));
+        assert_eq!(got[3].name, "hal");
+        assert_eq!(got[3].thread, None);
+        assert_eq!(got[3].plugin_process, Some(("hal.antigravity".into(), "mcp-1".into())));
     }
 }

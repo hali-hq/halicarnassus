@@ -827,9 +827,14 @@ struct DeferredItems {
 }
 
 impl Thread {
-    /// The process id of its live Claude session, if it has one.
+    /// The process id of its live agent session, if it has one.
     pub fn session_pid(&self) -> Option<i32> {
         self.session.as_ref().and_then(AgentSession::pid)
+    }
+
+    /// The provider plugin running its live agent session, if it has one.
+    pub fn session_provider(&self) -> Option<&str> {
+        self.session.as_ref().map(AgentSession::provider)
     }
 
     #[cfg(test)]

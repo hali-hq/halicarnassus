@@ -154,6 +154,14 @@ impl AgentSession {
         }
     }
 
+    /// The provider plugin running this session (`hal.claude`, `hal.codex`, …).
+    pub fn provider(&self) -> &str {
+        match &self.inner {
+            Inner::Claude(_) => CLAUDE,
+            Inner::Plugin(session) => session.provider(),
+        }
+    }
+
     /// Session handle known to the current provider plugin.
     pub fn plugin_id_for_request(&self) -> Option<&str> {
         match &self.inner {
