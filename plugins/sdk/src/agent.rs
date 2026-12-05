@@ -100,6 +100,12 @@ pub struct ProviderInfo {
     /// you're off: onboarding offers to turn on the ones that are. Answer
     /// `provider.detect` by finding out and saying so again.
     pub installed: Option<bool>,
+    /// Why your sessions can't resume in another folder, if they can't, in
+    /// a sentence for the user. `None`: a thread on you can move (`hal
+    /// thread move`); its next session starts with the new folder as its
+    /// `cwd` and resumes the conversation by its session id. With a reason,
+    /// a thread that has started is refused with it.
+    pub cant_move: Option<String>,
 }
 persist!(ProviderInfo {
     name,
@@ -112,7 +118,8 @@ persist!(ProviderInfo {
     utility,
     echoes,
     off,
-    installed
+    installed,
+    cant_move
 });
 
 /// A model you offer.

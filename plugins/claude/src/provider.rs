@@ -144,6 +144,7 @@ impl Claude {
             name: "Claude Code".into(),
             available,
             installed: self.discovery.installed,
+            cant_move: None,
             off: !self.enabled,
             echoes: true,
             fast_model,

@@ -61,6 +61,11 @@ const SOURCE: &str = "antigravity";
 /// Timer: Settings opened; read the allowance if it's old (outside `render`).
 const QUOTA_CHECK: &str = "quota-check";
 const NAME: &str = "Antigravity";
+/// Why a started Antigravity thread can't move to another folder
+/// ([`ProviderInfo::cant_move`]).
+const CANT_MOVE: &str = "Antigravity threads can't move once they've started: Antigravity keeps \
+a conversation in the folder it began in, so resumed elsewhere its commands would still run in \
+the old folder.";
 const SESSIONS: &str = "sessions";
 /// Session storage key for cached import offers and in-flight load recovery.
 const IMPORT_STATE: &str = "import";
@@ -1451,6 +1456,10 @@ impl Antigravity {
             echoes: true,
             off: !self.enabled,
             installed: self.installed,
+            // `session/resume` takes a `cwd`, but agy keeps the session's
+            // workspace: the new folder only joins it, and commands still run
+            // in the old one.
+            cant_move: Some(CANT_MOVE.into()),
         };
         if let Err(err) = agent::provide(&info) {
             host::log(&format!("[antigravity] {err}"));

@@ -516,6 +516,11 @@ pub struct Thread {
     /// `cwd` ([`Thread::move_to_folder`]). The transcript still ends there
     /// until the session runs again, so there it means `cwd`.
     moved_from: Option<PathBuf>,
+    /// The folder its session began in, once the thread has moved away from
+    /// it (the first move after the session started; later ones keep it).
+    /// Its agent is told so whenever a session starts (see [`move_note`]):
+    /// paths earlier in the conversation may point there.
+    began_in: Option<PathBuf>,
     /// The git checkout `work_dir()` is in (see [`Thread::refresh_location`]).
     pub checkout: Option<git::Checkout>,
     /// The session's transcript file, once found.
@@ -873,6 +878,7 @@ impl Thread {
             cwd,
             work_dir: None,
             moved_from: None,
+            began_in: None,
             transcript: None,
             worktree_pending: None,
             worktree_naming: None,
@@ -1253,6 +1259,7 @@ impl Thread {
             thread.checkout = git::checkout(thread.work_dir());
         }
         thread.moved_from = snapshot.moved_from;
+        thread.began_in = snapshot.began_in;
         thread.worktree = snapshot.worktree;
         if let Some(name) = &thread.worktree
             && thread.session_id.is_none()
@@ -1382,6 +1389,7 @@ impl Thread {
             claude_config_dir: self.claude_config_dir.as_deref(),
             work_dir: self.work_dir.as_deref(),
             moved_from: self.moved_from.as_deref(),
+            began_in: self.began_in.as_deref(),
             outbox: &self.outbox,
             cache: self.cache,
             fork_pending: self.fork_pending,
@@ -1536,18 +1544,35 @@ impl Thread {
             && self.is_idle(now)
     }
 
-    /// Nothing is running in the session or waiting on it or the user: no
-    /// turn, background task, message on its way, permission card or
-    /// question, nor anything scheduled to run later.
+    /// Nothing is running in the session or waiting on it or the user (see
+    /// [`Thread::busy`]).
     fn is_idle(&self, now: u64) -> bool {
-        !self.is_running()
-            && self.tasks.running_in_background() == 0
-            && self.outbox.is_empty()
-            && self.written.is_empty()
-            && self.worktree_pending.is_none()
-            && self.worktree_naming.is_none()
-            && !self.scheduled.pending(now)
-            && !self.has_pending_permission()
+        self.busy(now).is_none()
+    }
+
+    /// What keeps the session from being idle at `now`, if anything: a
+    /// turn, a background task, a message on its way, a permission card or
+    /// question, or something scheduled to run later. Messages written to
+    /// the agent and not echoed yet (`written`) don't count on their own:
+    /// one that started a turn is behind it once the turn ends (a turn
+    /// counts while it runs), and a steered one is in the outbox until it's
+    /// read. Ending the process forgets them either way.
+    fn busy(&self, now: u64) -> Option<Busy> {
+        if self.has_pending_permission() {
+            Some(Busy::Waiting)
+        } else if self.is_running() {
+            Some(Busy::Turn)
+        } else if let n @ 1.. = self.tasks.running_in_background() {
+            Some(Busy::Tasks(n))
+        } else if !self.outbox.is_empty() {
+            Some(Busy::Outbox)
+        } else if self.worktree_pending.is_some() || self.worktree_naming.is_some() {
+            Some(Busy::Worktree)
+        } else if self.scheduled.pending(now) {
+            Some(Busy::Scheduled)
+        } else {
+            None
+        }
     }
 
     /// Encode metadata and the changed suffix. A final save may have to supersede an in-flight write.
@@ -2426,21 +2451,27 @@ impl Thread {
         if to == self.cwd {
             return Err(format!("It's in {} already.", self.cwd.display()));
         }
-        if self.provider.as_deref() != Some(agent::CLAUDE) && self.has_started() {
-            return Err("Only Claude Code threads can move once they've started.".to_owned());
+        if self.has_started()
+            && let Some(why) = self.provider.as_deref().and_then(agent::plugins::cant_move)
+        {
+            return Err(why);
         }
-        if !self.is_idle(store::now_unix()) {
-            return Err("It's busy (a turn, a background task, a message on its way or a question for you); \
-                        move it once that's done."
-                .to_owned());
+        if let Some(busy) = self.busy(store::now_unix()) {
+            return Err(busy.move_refusal());
         }
         Ok(())
     }
 
     /// Have the thread work in the folder `to` from now on: its project is
     /// that folder's. The process ends; the next message resumes the session
-    /// there, and Claude Code finds its transcript by id wherever it was
-    /// written, carries on writing to it and tells Claude where it is now.
+    /// there: the provider finds its conversation by session id, not by
+    /// folder (Claude Code's transcript is copied into the current config
+    /// folder first, see [`Thread::prepare_resume`]; the Local provider's is
+    /// the thread's own), and starts in the new folder. Every session started
+    /// from then on is told the folder it began in (see [`move_note`]).
+    /// Providers that can't resume elsewhere say so, and
+    /// [`Thread::can_move_to`] refuses them, as it does a provider that
+    /// isn't loaded.
     /// A worktree it was to start in goes with it, if `to` is in a git
     /// repository too. Only after [`Thread::can_move_to`] says it can (see
     /// `AppState::move_thread_to_folder`, which moves its subthreads too).
@@ -2454,6 +2485,7 @@ impl Thread {
             // hasn't run since.
             let last = self.work_dir.take().unwrap_or_else(|| from.clone());
             self.moved_from = Some(self.moved_from.take().unwrap_or(last));
+            self.began_in.get_or_insert_with(|| from.clone());
         }
         self.work_dir = None;
         self.transcript = None;
@@ -3128,6 +3160,7 @@ impl Thread {
                             .map(|id| crate::plugins::manager::plugin_thread_prompt(id, &self.cwd)),
                     )
                     .chain(self.instructions.clone().filter(|i| !i.trim().is_empty()))
+                    .chain(self.began_in.as_deref().map(|from| move_note(from, &self.cwd)))
                     .collect::<Vec<_>>()
                     .join("\n\n"),
             ),
@@ -4405,6 +4438,66 @@ fn message_content(text: &str, attachments: &[Attachment]) -> Result<Vec<Value>,
     Ok(content)
 }
 
+/// What keeps a thread from being idle (see [`Thread::busy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Busy {
+    /// A permission card or question waits for the user.
+    Waiting,
+    /// A turn is running.
+    Turn,
+    /// This many background tasks are still running.
+    Tasks(usize),
+    /// A message is queued, or steered and not read yet.
+    Outbox,
+    /// Git is still making (or naming) the worktree it moves into.
+    Worktree,
+    /// Its session has a cron job or wakeup still to run, which ending the
+    /// process would drop.
+    Scheduled,
+}
+
+impl Busy {
+    /// Why [`Thread::can_move_to`] refuses, for the user.
+    fn move_refusal(self) -> String {
+        let why = match self {
+            Busy::Waiting => "a permission request or question is waiting for you".to_owned(),
+            Busy::Turn => "a turn is running".to_owned(),
+            Busy::Tasks(1) => "a background task is still running".to_owned(),
+            Busy::Tasks(n) => format!("{n} background tasks are still running"),
+            Busy::Outbox => {
+                // Queued after a failed or stopped turn, it waits for the
+                // next message: there's nothing to wait for.
+                return "A message is queued or on its way to it: send or take back the queued \
+                        message first, or wait for it to be read."
+                    .to_owned();
+            }
+            Busy::Worktree => "git is still making its worktree".to_owned(),
+            Busy::Scheduled => {
+                return "Its session has a cron job or wakeup scheduled, which moving would \
+                        cancel: move it once that's run or been cancelled."
+                    .to_owned();
+            }
+        };
+        format!("It's busy: {why}. Move it once that's done.")
+    }
+}
+
+/// What a session that moved is told when it starts (see
+/// [`Thread::move_to_folder`]), in its appended system prompt: the folder it
+/// began in and the one it works in now. Claude Code and Local models take
+/// that on every start. The Codex plugin sends it on `thread/resume` too,
+/// but Codex (CLI 0.172.0) doesn't apply new developer instructions to a
+/// thread it resumes; it tells its model the new folder itself (its
+/// environment context), as Claude Code does.
+fn move_note(began_in: &Path, now: &Path) -> String {
+    format!(
+        "This conversation began in {} and has moved since: you work in {} now. Paths, \
+         commands and results earlier in it may refer to the folders it was in before.",
+        began_in.display(),
+        now.display()
+    )
+}
+
 /// Where a thread that moved (`moved_from`: see [`Thread::move_to_folder`])
 /// works, given `dir`, the folder its transcript ends in: still the old
 /// folder means `cwd`, since the session hasn't run since. Anything else is
@@ -4872,6 +4965,116 @@ mod tests {
         // Not while anything runs or waits, however long it's been.
         thread.status = ThreadStatus::Running;
         assert!(!thread.may_auto_archive(week, u64::MAX));
+    }
+
+    #[test]
+    fn a_message_the_agent_never_echoed_doesnt_keep_it_busy() {
+        // A turn's first message whose echo didn't match lingers in
+        // `written` after the turn ends: `hal thread list` shows the thread
+        // idle, and so does a move.
+        let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        push_written(&mut thread.written, None, Some("Go".into()));
+        assert_eq!(thread.busy(0), None);
+        assert!(thread.can_move_to(&std::env::temp_dir()).is_ok());
+    }
+
+    #[test]
+    fn a_move_refusal_says_what_stops_it() {
+        let to = std::env::temp_dir();
+        let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        thread.tasks.apply(crate::agent::TaskEvent::Started {
+            id: "b1".into(),
+            tool_use_id: None,
+            description: "Watch the build".into(),
+            kind: "local_bash".into(),
+            background: true,
+        });
+        assert_eq!(
+            thread.can_move_to(&to).unwrap_err(),
+            "It's busy: a background task is still running. Move it once that's done."
+        );
+        thread.tasks.session_ended();
+        let now = store::now_unix();
+        thread.scheduled.tool_done("ScheduleWakeup", &serde_json::json!({}), false, now);
+        assert_eq!(thread.busy(now), Some(Busy::Scheduled));
+        assert!(thread.can_move_to(&to).unwrap_err().contains("wakeup scheduled"));
+        thread.scheduled = Scheduled::default();
+        assert_eq!(
+            Busy::Tasks(2).move_refusal(),
+            "It's busy: 2 background tasks are still running. Move it once that's done."
+        );
+        assert!(thread.can_move_to(&to).is_ok());
+        assert_eq!(thread.can_move_to(Path::new("/repo")).unwrap_err(), "/repo isn't a folder.");
+    }
+
+    #[test]
+    fn started_threads_move_unless_their_provider_says_why_not() {
+        /// Takes the test's providers out of the app-wide list again, even
+        /// if an assertion fails.
+        struct Forget(&'static [&'static str]);
+        impl Drop for Forget {
+            fn drop(&mut self) {
+                self.0.iter().for_each(|id| agent::plugins::forget(id));
+            }
+        }
+        let to = std::env::temp_dir();
+        let (stays, moves) = ("test.stays-put", "test.moves");
+        let _forget = Forget(&["test.stays-put", "test.moves"]);
+        agent::plugins::provide(stays, r#"{"name":"Stays","cant_move":"It stays put."}"#).unwrap();
+        agent::plugins::provide(moves, r#"{"name":"Moves"}"#).unwrap();
+        let unknown = "test.unknown";
+        for (provider, started, refusal) in [
+            (stays, false, None),
+            (stays, true, Some("It stays put.")),
+            (moves, true, None),
+            (unknown, false, None),
+            // Not loaded: nothing says it can.
+            (unknown, true, Some("Its provider (test.unknown) isn't loaded")),
+        ] {
+            let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+            thread.provider = Some(provider.into());
+            thread.session_id = started.then(|| "s1".into());
+            let result = thread.can_move_to(&to);
+            match refusal {
+                None => assert!(result.is_ok(), "{provider} started: {started}: {result:?}"),
+                Some(why) => assert!(
+                    result.as_ref().is_err_and(|err| err.starts_with(why)),
+                    "{provider} started: {started}: {result:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn a_moved_session_is_told_where_from_from_then_on() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let to = std::env::temp_dir();
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                // Before it started, there's nothing to tell.
+                t.move_to_folder("/elsewhere".into(), cx);
+                assert_eq!(t.began_in, None);
+                t.session_id = Some("s1".into());
+                t.move_to_folder("/third".into(), cx);
+                assert_eq!(t.began_in.as_deref(), Some(Path::new("/elsewhere")));
+                // Later moves keep the folder it began in.
+                t.move_to_folder(to.clone(), cx);
+                assert_eq!(t.began_in.as_deref(), Some(Path::new("/elsewhere")));
+                let bytes = store::encode_thread(&t.snapshot().unwrap()).unwrap();
+                let back = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
+                assert_eq!(back.began_in, t.began_in);
+            });
+        });
+        let note = move_note(Path::new("/old"), Path::new("/new"));
+        assert!(note.starts_with(
+            "This conversation began in /old and has moved since: you work in /new now."
+        ));
+        // Not saved for a thread that never moved.
+        let plain = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        let json =
+            String::from_utf8(store::encode_thread(&plain.snapshot().unwrap()).unwrap()).unwrap();
+        assert!(!json.contains("began_in"));
     }
 
     #[test]

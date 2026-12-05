@@ -137,6 +137,11 @@ pub struct ThreadSnapshot {
     /// `cwd`, until the session runs there (see `Thread::move_to_folder`).
     #[serde(default)]
     pub moved_from: Option<PathBuf>,
+    /// The folder the thread's session began in, once it has moved away
+    /// from it, which its agent is told whenever its session starts (see
+    /// `Thread::move_to_folder`).
+    #[serde(default)]
+    pub began_in: Option<PathBuf>,
     /// Messages steered or queued and not yet in the transcript.
     #[serde(default)]
     pub outbox: Vec<Outgoing>,
@@ -223,6 +228,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub work_dir: Option<&'a Path>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moved_from: Option<&'a Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub began_in: Option<&'a Path>,
     pub outbox: &'a [Outgoing],
     pub cache: Option<CacheState>,
     pub fork_pending: bool,

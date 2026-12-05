@@ -415,6 +415,27 @@ fn loaded(plugin: &str, cx: &App) -> bool {
         .is_some_and(|i| i.try_borrow().map_or(true, |i| i.poisoned().is_none()))
 }
 
+/// Why provider `plugin`'s sessions can't resume in another folder, if it
+/// said they can't ([`ProviderInfo::cant_move`]), or if it hasn't said what
+/// it offers since the app started (not loaded yet, turned off as a plugin,
+/// or failed to load): until it does, nothing says they can.
+pub fn cant_move(plugin: &str) -> Option<String> {
+    match lock(&PROVIDERS).get(plugin) {
+        Some(info) => info.cant_move.clone(),
+        None => Some(format!(
+            "Its provider ({plugin}) isn't loaded, so there's no telling whether its \
+             conversation can resume in another folder. Move it once the provider is running."
+        )),
+    }
+}
+
+/// Forget what provider `plugin` said, as tests that [`provide`] one do
+/// when they end.
+#[cfg(test)]
+pub fn forget(plugin: &str) {
+    lock(&PROVIDERS).remove(plugin);
+}
+
 /// The provider plugins that told the host about
 /// themselves and are loaded now:
 /// (plugin id, what it said).

@@ -469,6 +469,7 @@ fn provide(
         echoes: false,
         off,
         installed,
+        cant_move: None,
     };
     if let Err(err) = agent::provide(&info) {
         host::log(&format!("[codex] {err}"));
@@ -592,7 +593,10 @@ impl Codex {
         }
         // Sent on resume and fork too: what the host appends can change
         // between sessions (a thread moved out of the background loses its
-        // worker note), and a fork is a thread of its own.
+        // worker note, a moved one is told so), and a fork is a thread of
+        // its own. Codex (CLI 0.172.0) doesn't apply it on `thread/resume`,
+        // though: the rollout keeps the developer instructions the thread
+        // began with, and no new ones appear.
         if let Some(prompt) = &config.append_system_prompt {
             params.insert("developerInstructions".into(), string(prompt));
         }

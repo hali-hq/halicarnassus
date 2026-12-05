@@ -22041,11 +22041,14 @@ pub mod hal {
             /// puts it in that folder's project (a worktree's is its repository's),
             /// added if need be, at the top; within its own project it keeps its
             /// place. The subthreads it started in its folder go with it. Its next
-            /// message resumes its conversation there. Needs "threads". Errors,
-            /// moving nothing, if the folder isn't one, or it (or one of those
-            /// subthreads) is busy: a turn, a background task, a message on its way
-            /// or a question for the user. Only Claude Code threads can move once
-            /// started. Applied right after your call returns.
+            /// message resumes its conversation there, and its agent is told where
+            /// it moved from. Needs "threads". Errors, moving nothing, if the folder
+            /// isn't one, or it (or one of those subthreads) is busy (a turn, a
+            /// background task, a message on its way, a question for the user, or a
+            /// cron job or wakeup its session has scheduled; the error says which),
+            /// or is a started thread on a provider whose sessions can't resume in
+            /// another folder (Antigravity's; the error says why) or that isn't
+            /// loaded. Applied right after your call returns.
             #[allow(async_fn_in_trait)]
             pub fn move_thread_to_folder(
                 id: &str,

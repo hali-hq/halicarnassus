@@ -481,6 +481,9 @@ pub struct ProviderInfo {
     /// Whether its CLI (or server) is there, when it knows, even while it's
     /// off: onboarding offers to turn on the ones that are. `None`: not known.
     pub installed: Option<bool>,
+    /// Why its sessions can't resume in another folder, if they can't: a
+    /// started thread on it can't move (see `Thread::can_move_to`).
+    pub cant_move: Option<String>,
 }
 
 /// How a provider plugin is asked to start a thread's agent (`agent.start`).

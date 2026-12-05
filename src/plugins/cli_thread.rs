@@ -69,8 +69,11 @@ pub const HELP: &str = "\
                                     its next request, without restarting it or stopping a turn
   hal thread move <id> <folder>     have it work in another folder from now on, which puts it
                                     in that folder's project (a worktree's is its repository's).
-                                    It must be idle; its next message resumes the conversation
-                                    there. Subthreads it started in its folder go with it
+                                    It must be idle (no turn, background task, queued message,
+                                    question or scheduled wakeup). Its next message resumes the
+                                    conversation there, and its agent is told it moved. Subthreads
+                                    it started in its folder go with it. Started Antigravity
+                                    threads can't move: Antigravity keeps the folder a session began in
   hal thread show <id> [--last N]   status, context window used and compactions, and the last N
                                     transcript entries (default 10)
   hal thread wait <id> [--timeout S]  until its turn ends or it needs the user; prints its reply.

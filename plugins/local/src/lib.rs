@@ -567,6 +567,7 @@ impl Local {
             echoes: true,
             off,
             installed,
+            cant_move: None,
         };
         if let Err(err) = agent::provide(&info) {
             host::log(&format!("[local] {err}"));
