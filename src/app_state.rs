@@ -1147,7 +1147,8 @@ impl AppState {
             if p.is_running() {
                 return Err("It's still working; fork it once the turn ends.".into());
             }
-            if p.session_id.is_none() {
+            // Just handed over: the fork's first message carries the recap.
+            if p.session_id.is_none() && !p.handover_pending() {
                 return Err("This thread needs a conversation before it can be forked.".into());
             }
             let bytes = store::encode_thread(&p.snapshot()?).map_err(|err| format!("{err:#}"))?;
@@ -2530,11 +2531,26 @@ fn cut_at(snapshot: &mut store::ThreadSnapshot, item: u64) -> Result<(), String>
             snapshot.fork_pending = false;
             snapshot.resume_at = None;
             snapshot.checkpoint = None;
+            // Before the first message to a provider handed the thread: what
+            // came before goes to it as a recap.
+            snapshot.handover_pending =
+                snapshot.items.iter().any(|i| matches!(i.kind, ItemKind::User { .. }));
         }
         ResumePoint::At { ref session, ref at } => {
             snapshot.session_id = Some(session.clone());
             snapshot.resume_at = Some(at.clone());
             snapshot.checkpoint = Some(point.clone());
+            // From before a handover: the provider that ran that session
+            // runs the fork.
+            if let Some(ix) = snapshot.past_sessions.iter().position(|p| p.session == *session) {
+                let past = snapshot.past_sessions.drain(ix..).next();
+                if let Some(past) = past {
+                    snapshot.provider = Some(past.provider);
+                    snapshot.model = past.model;
+                    snapshot.effort = past.effort;
+                }
+                snapshot.handover_pending = false;
+            }
         }
     }
     snapshot.context = None;
@@ -2661,6 +2677,99 @@ mod tests {
         // It loads as a fork, which starts its session there.
         let loaded = Thread::from_snapshot(through);
         assert_eq!(loaded.resume_at.as_deref(), Some("a1"));
+    }
+
+    #[test]
+    fn a_fork_from_before_a_handover_runs_on_the_provider_that_made_it() {
+        use crate::thread::{Item, PastSession};
+        let at = |session: &str, at: &str| {
+            Some(ResumePoint::At { session: session.into(), at: at.into() })
+        };
+        let end = || ItemKind::TurnEnd { result: Default::default(), turn_cost: None };
+        let mut original = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        original.provider = Some("hal.codex".into());
+        original.model = Some("hal.codex:gpt-5.5".into());
+        original.session_id = Some("c1".into());
+        original.effort = Some("ultra".into());
+        original.past_sessions = vec![PastSession {
+            provider: "hal.claude".into(),
+            model: Some("hal.claude:opus".into()),
+            effort: Some("high".into()),
+            session: "s1".into(),
+        }];
+        let bytes = store::encode_thread(&original.snapshot().unwrap()).unwrap();
+        let mut original: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+        for (id, fork_from) in (0..).zip([at("s1", "a1"), at("c1", "b1")]) {
+            original.items.push(Item {
+                id,
+                kind: end(),
+                at: None,
+                fork_from,
+                message: None,
+                git: None,
+                turn_id: None,
+            });
+        }
+        let fork = |item: u64| {
+            let bytes = serde_json::to_vec(&original).unwrap();
+            let mut fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+            as_fork(&mut fork, "T", 20);
+            cut_at(&mut fork, item).map(|()| fork).unwrap()
+        };
+        // Claude's part goes back to Claude, with no handover in its past.
+        let before = fork(0);
+        assert_eq!(before.provider.as_deref(), Some("hal.claude"));
+        assert_eq!(before.model.as_deref(), Some("hal.claude:opus"));
+        assert_eq!(before.effort.as_deref(), Some("high"));
+        assert_eq!(before.session_id.as_deref(), Some("s1"));
+        assert!(before.past_sessions.is_empty());
+        // Codex's stays on Codex.
+        let after = fork(1);
+        assert_eq!(after.provider.as_deref(), Some("hal.codex"));
+        assert_eq!(after.session_id.as_deref(), Some("c1"));
+        assert_eq!(after.past_sessions.len(), 1);
+    }
+
+    #[test]
+    fn a_fork_from_the_first_message_after_a_handover_gets_the_recap() {
+        use crate::thread::Item;
+        let user = |text: &str| ItemKind::User {
+            text: text.into(),
+            attachments: Vec::new(),
+            sender: None,
+            meta: Default::default(),
+        };
+        let original = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        let bytes = store::encode_thread(&original.snapshot().unwrap()).unwrap();
+        let mut original: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+        let points = [
+            Some(ResumePoint::Start),
+            Some(ResumePoint::At { session: "s1".into(), at: "a1".into() }),
+            // The first message to the new provider: no session yet.
+            Some(ResumePoint::Start),
+        ];
+        for (id, fork_from) in (0..).zip(points) {
+            original.items.push(Item {
+                id,
+                kind: user("m"),
+                at: None,
+                fork_from,
+                message: None,
+                git: None,
+                turn_id: None,
+            });
+        }
+        let fork = |item: u64| {
+            let bytes = serde_json::to_vec(&original).unwrap();
+            let mut fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+            as_fork(&mut fork, "T", 20);
+            cut_at(&mut fork, item).map(|()| fork).unwrap()
+        };
+        let after = fork(2);
+        assert_eq!((after.items.len(), after.session_id), (2, None));
+        assert!(after.handover_pending);
+        // From the very start there's nothing to recap.
+        assert!(!fork(0).handover_pending);
     }
 
     #[test]

@@ -23,7 +23,7 @@ use crate::{
     agent::{ContextUsage, PermissionMode},
     background::Tasks,
     import::ImportOrigin,
-    thread::{CacheState, Item, Outgoing, PermissionRules, ResumePoint, ThreadParent},
+    thread::{CacheState, Item, Outgoing, PastSession, PermissionRules, ResumePoint, ThreadParent},
     tokens::{TokenLog, TurnRecord},
 };
 
@@ -199,6 +199,12 @@ pub struct ThreadSnapshot {
     /// items at or below this id belong to the original thread's usage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from_item: Option<u64>,
+    /// Sessions it ran before being handed over to another provider.
+    #[serde(default)]
+    pub past_sessions: Vec<PastSession>,
+    /// Handed over, and the new provider hasn't had the recap yet.
+    #[serde(default)]
+    pub handover_pending: bool,
     pub items: Vec<Item>,
 }
 
@@ -264,6 +270,10 @@ pub struct ThreadSnapshotRef<'a> {
     pub turns: &'a [TurnRecord],
     #[serde(skip_serializing_if = "Option::is_none")]
     pub forked_from_item: Option<u64>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub past_sessions: &'a [PastSession],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub handover_pending: bool,
     pub items: &'a [Item],
 }
 

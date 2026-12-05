@@ -122,6 +122,9 @@ struct Composer {
     project_menu: FilterMenu,
     /// Open model menu filter state (see `model_menu`).
     model_menu: FilterMenu,
+    /// The model menu is asking whether to hand a thread over to another
+    /// provider's model: the thread and the model (see `model_menu`).
+    handover: Option<(String, String)>,
     /// The id of the next `import-attachments` call (see [`Imports`]).
     next_import: u64,
     /// Setup threads start in the background and may first be opened on a later launch.
@@ -1025,6 +1028,7 @@ impl Composer {
     /// Close any open toolbar or greeting menu and reset filter states.
     pub(crate) fn close_menus(&mut self) {
         self.menu = None;
+        self.handover = None;
         self.model_menu.close();
         self.project_menu.close();
         self.worktree.menu.close();
@@ -1390,6 +1394,12 @@ impl Composer {
                     && !arg.is_empty()
                 {
                     self.pick_model(&thread, &info, arg);
+                }
+            }
+            // Back from the handover question to the models.
+            "handover-cancel" => {
+                if let Some((thread, _)) = self.menu.clone() {
+                    self.cancel_handover(&thread);
                 }
             }
             // The menu stays open: the model may be picked next.
@@ -4179,23 +4189,6 @@ fn models_section(provider: &str, highlighted: bool) -> El {
             .text_color("text-muted"),
         )
         .child(div().flex_col().gap(2.).children(rows))
-}
-
-/// The models a thread can switch to: once it has started, only its own
-/// provider's (a thread can't change provider).
-fn offered_models(info: &ThreadInfo, models: &[ModelInfo]) -> Vec<ModelInfo> {
-    if info.session_id.is_none() {
-        return models.to_vec();
-    }
-    let provider = host::thread_provider(&info.id);
-    PROVIDERS.with(|known| {
-        let known = known.borrow();
-        models
-            .iter()
-            .filter(|m| known.provider_id(&m.value) == provider.as_deref())
-            .cloned()
-            .collect()
-    })
 }
 
 /// A newly created thread can have a qualified model before its provider is set.

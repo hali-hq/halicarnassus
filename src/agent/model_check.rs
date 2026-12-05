@@ -1,10 +1,11 @@
 //! Checking a new thread's model before the thread exists.
 //!
-//! A thread can't change provider once it's made, so a model no provider
-//! has must be refused when it's asked for (`hal thread new --model`, a
-//! plugin's `start-thread-with`, a phone's new thread), not on the first
-//! turn. [`check`] decides from what the providers have said (see
-//! [`super::plugins::model_providers`]); it does no I/O and never waits.
+//! A thread runs on the provider its model names (moving it to another one
+//! later is a handover), so a model no provider has must be refused when
+//! it's asked for (`hal thread new --model`, a plugin's `start-thread-with`,
+//! a phone's new thread), not on the first turn. [`check`] decides from what
+//! the providers have said (see [`super::plugins::model_providers`]); it
+//! does no I/O and never waits.
 //!
 //! The rules, for a model the caller names:
 //!

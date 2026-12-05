@@ -5,7 +5,7 @@
 //! - **Off until the user turns it on** in Settings › Providers › Antigravity
 //!   (this plugin's `settings` panel, kept in `host::kv`). While off,
 //!   Antigravity isn't run and the picker leaves its models out; threads
-//!   already on it keep working, as a thread can't change provider.
+//!   already on it keep working until they're handed over to another provider.
 //! - **Models:** when on, at startup a short-lived `agy acp` opens a session
 //!   and lists the models it offers (with their thinking levels as effort
 //!   levels); until it answers, or if `agy` can't run or isn't logged in,

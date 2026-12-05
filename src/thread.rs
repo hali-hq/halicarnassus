@@ -33,6 +33,10 @@ use crate::{
     tokens::{TokenLog, TurnRecord, TurnStatus},
 };
 
+mod handover;
+
+pub use handover::PastSession;
+
 pub fn model_label(value: Option<&str>) -> SharedString {
     let Some(value) = value else {
         return SharedString::new_static("Default model");
@@ -574,8 +578,22 @@ pub struct Thread {
     /// at session startup. New worktrees are created by the host.
     worktree: Option<String>,
     /// Its provider. A fresh thread can await selection while plugins load.
-    /// Fixed once it has a session.
+    /// Once it has started, another provider's model hands it over (see
+    /// [`Thread::hand_over`]).
     pub provider: Option<String>,
+    /// The sessions it ran before being handed over to another provider,
+    /// oldest first: forks from their part of the conversation go back to
+    /// them.
+    pub past_sessions: Vec<PastSession>,
+    /// Handed over, and the new provider hasn't had the recap yet: the next
+    /// message that starts a turn carries it (see [`handover::recap`]).
+    handover_pending: bool,
+    /// The recap went out with the running turn's message: it's had once
+    /// the new agent answers anything (a reply, thinking or a tool call; see
+    /// [`Thread::push`]), however the turn ends. If the turn ends or the
+    /// process exits before that (not logged in, a process that dies at
+    /// start), `handover_pending` stays, so the next message carries it again.
+    recap_in_flight: bool,
     /// Selected model alias; `None` means the CLI default.
     pub model: Option<String>,
     /// Selected effort level; `None` means the CLI default.
@@ -808,6 +826,9 @@ pub struct ThreadHandoff {
     /// See `Thread::active_turn`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     active_turn: Option<String>,
+    /// See `Thread::recap_in_flight`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recap_in_flight: bool,
 }
 
 /// The main agent's latest message (see `Thread::open_message`).
@@ -919,6 +940,9 @@ impl Thread {
             session_skills: None,
             worktree: None,
             provider,
+            past_sessions: Vec::new(),
+            handover_pending: false,
+            recap_in_flight: false,
             model,
             effort,
             mode,
@@ -1317,6 +1341,8 @@ impl Thread {
         thread.tokens = snapshot.tokens;
         thread.turns = snapshot.turns;
         thread.forked_from_item = snapshot.forked_from_item;
+        thread.past_sessions = snapshot.past_sessions;
+        thread.handover_pending = snapshot.handover_pending;
         if let Some(path) = moved_to {
             let waiting =
                 if thread.outbox.is_empty() { "" } else { " Your message is still queued." };
@@ -1440,6 +1466,8 @@ impl Thread {
             tokens: &self.tokens,
             turns: &self.turns,
             forked_from_item: self.forked_from_item,
+            past_sessions: &self.past_sessions,
+            handover_pending: self.handover_pending,
             items,
         }
     }
@@ -1778,6 +1806,17 @@ impl Thread {
             ItemKind::Notice { .. } => None,
             _ => self.active_turn.clone(),
         };
+        // The new agent answered: it read the recap.
+        if self.recap_in_flight
+            && matches!(
+                kind,
+                ItemKind::Assistant { .. } | ItemKind::Thinking { .. } | ItemKind::Tool(_)
+            )
+        {
+            self.recap_in_flight = false;
+            self.handover_pending = false;
+            self.persist_dirty = true;
+        }
         self.items.push(Item {
             id: self.next_item_id,
             kind,
@@ -2166,6 +2205,18 @@ impl Thread {
             self.set_background(false, cx);
         }
         let submitted_at_ms = first.submitted_at_ms;
+        // Just handed over: the new agent reads what came before first. Not
+        // with a lone slash command, which wouldn't run with it: the next
+        // message carries it then. (Only reached while idle, so never into
+        // a running turn.)
+        let recap = (self.handover_pending && !sent.iter().all(|(_, wire)| is_lone_command(wire)))
+            .then(|| self.recap());
+        let content = match recap.as_ref() {
+            Some(Some(recap)) => {
+                std::iter::once(protocol::text_block(recap)).chain(content).collect()
+            }
+            _ => content,
+        };
         let mut wires = Vec::with_capacity(sent.len());
         let mut user_ixs = Vec::with_capacity(sent.len());
         for (m, wire) in sent {
@@ -2192,6 +2243,14 @@ impl Thread {
             self.session.as_ref().map(|s| s.send(AgentCommand::Send { content })).unwrap_or(Ok(()));
         match result {
             Ok(()) => {
+                if let Some(recap) = &recap {
+                    // Nothing to recap: nothing to wait for.
+                    self.recap_in_flight = recap.is_some();
+                    if recap.is_none() {
+                        self.handover_pending = false;
+                        self.persist_dirty = true;
+                    }
+                }
                 let turn_id = self.begin_turn(
                     submitted_at_ms,
                     Some(store::now_unix_ms()),
@@ -3043,6 +3102,10 @@ impl Thread {
         }
     }
 
+    /// Run `model` from now on (`None`: the provider's default). Another
+    /// provider's model hands a thread that has started over to that
+    /// provider (see [`Thread::hand_over`]) without asking: callers that
+    /// act for the user ask first (the composer's model menu does).
     pub fn set_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
         let model = model
             .map(agent::plugins::qualify_model)
@@ -3050,22 +3113,19 @@ impl Thread {
         if self.model == model {
             return;
         }
-        // The model says which provider runs the thread, until it starts.
+        // The model says which provider runs the thread: until it starts,
+        // just that; after, it's handed over.
         let provider = model.as_deref().and_then(agent::plugins::provider_of);
         if provider != self.provider {
             if self.has_started() {
-                self.notice(
-                    format!(
-                        "This thread runs on {}. Start a new thread to use {}.",
-                        agent::plugins::name(self.provider.as_deref()),
-                        agent::plugins::name(provider.as_deref()),
-                    ),
-                    true,
-                );
-                cx.notify();
-                return;
+                if let Err(err) = self.hand_over(provider, model.as_deref()) {
+                    self.notice(err, true);
+                    cx.notify();
+                    return;
+                }
+            } else {
+                self.provider = provider;
             }
-            self.provider = provider;
         }
         self.model = model;
         self.resolved_model = None;
@@ -3260,7 +3320,95 @@ impl Thread {
 
     // ---- Session plumbing -------------------------------------------------
 
-    /// It has had an agent, so its provider is settled.
+    /// Hand the thread over to provider `to`, for its model `model` (see
+    /// [`handover`]): the session ends and is kept for forks from its part
+    /// of the conversation, and the next message starts a new one on `to`
+    /// with a recap of the transcript. Only while it's idle, as moving it
+    /// is. The caller sets the model.
+    fn hand_over(&mut self, to: Option<String>, model: Option<&str>) -> Result<(), String> {
+        let from = agent::plugins::name(self.provider.as_deref());
+        let Some(to) = to else {
+            return Err(format!(
+                "No provider offers {}, so this thread stays on {from}.",
+                model.unwrap_or("that model")
+            ));
+        };
+        let name = agent::plugins::name(Some(&to));
+        self.can_hand_over()?;
+        if self.session.is_some() {
+            self.end_process();
+        }
+        if let (Some(provider), Some(session)) = (self.provider.clone(), self.session_id.take()) {
+            self.past_sessions.push(PastSession {
+                provider,
+                model: self.model.clone(),
+                effort: self.effort.clone(),
+                session,
+            });
+        }
+        // The new session starts where the old one was working.
+        if let Some(dir) = self.work_dir.take() {
+            self.cwd = dir;
+        }
+        self.moved_from = None;
+        self.transcript = None;
+        self.resume_prepared = None;
+        // A worktree an older version asked Claude to make: made already.
+        self.worktree = None;
+        self.fork_pending = false;
+        self.resume_at = None;
+        self.checkpoint = None;
+        self.context = None;
+        self.cache = None;
+        self.context_poll = ContextPoll::default();
+        self.provider = Some(to);
+        self.handover_pending = true;
+        self.persist_dirty = true;
+        self.notice(
+            format!(
+                "Handed over from {from} to {name}. {name} gets a recap of this conversation \
+                 with your next message."
+            ),
+            false,
+        );
+        Ok(())
+    }
+
+    /// Whether it can be handed over to another provider now (see
+    /// [`Thread::hand_over`]), and why not: only while it's idle.
+    pub fn can_hand_over(&self) -> Result<(), String> {
+        if self.is_idle(store::now_unix()) {
+            return Ok(());
+        }
+        Err("It's busy (a turn, a background task, a message on its way or a question \
+             for you); hand it over once that's done."
+            .to_owned())
+    }
+
+    /// Handed over, and the new provider hasn't had the recap yet.
+    pub fn handover_pending(&self) -> bool {
+        self.handover_pending
+    }
+
+    /// The recap the new provider reads after a handover (see
+    /// [`handover::recap`]), each reply named by the provider whose turn
+    /// it was. `None` when there's nothing to recap.
+    fn recap(&self) -> Option<String> {
+        let providers: HashMap<&str, &str> = self
+            .turns
+            .iter()
+            .filter_map(|t| Some((t.id.as_str(), t.provider.as_deref()?)))
+            .collect();
+        let agent = |item: &Item| {
+            let provider = providers.get(item.turn_id.as_deref()?)?;
+            Some(agent::plugins::name(Some(provider)))
+        };
+        let budget = handover::budget(self.provider.as_deref().unwrap_or_default());
+        handover::recap(&self.items, budget, agent)
+    }
+
+    /// It has had an agent, so its provider is settled until it's handed
+    /// over (see [`Thread::hand_over`]).
     pub fn has_started(&self) -> bool {
         self.session.is_some() || self.session_id.is_some()
     }
@@ -3448,6 +3596,7 @@ impl Thread {
             open_message: self.open_message.clone(),
             turn_usage: self.turn_usage.clone(),
             active_turn: self.active_turn.clone(),
+            recap_in_flight: self.recap_in_flight,
         };
         Some(handoff)
     }
@@ -3476,6 +3625,7 @@ impl Thread {
         self.pending_title = handoff.pending_title;
         self.turn_usage = handoff.turn_usage;
         self.active_turn = handoff.active_turn;
+        self.recap_in_flight = handoff.recap_in_flight;
         self.block_items = handoff.block_items.into_iter().collect();
         self.streamed = handoff.streamed.into_iter().collect();
         drop_missing_items(self.items.len(), &mut self.block_items, &mut self.streamed);
@@ -3817,6 +3967,9 @@ impl Thread {
                 self.turn_usage = Some(models);
             }
             AgentEvent::Result(result) => {
+                // The turn that carried the recap ended with nothing from
+                // the agent (see `recap_in_flight`): it goes again.
+                self.recap_in_flight = false;
                 if let Some(PendingTitle { model, excerpt, placeholder }) =
                     self.pending_title.take()
                     && self.title.as_deref() == placeholder.as_deref()
@@ -3928,6 +4081,7 @@ impl Thread {
             AgentEvent::ProcessStarted { .. } => {}
             AgentEvent::Exited { code } => {
                 self.session = None;
+                self.recap_in_flight = false;
                 self.session_skills = None;
                 self.turn_took_input = false;
                 self.turn_usage = None;
@@ -4737,6 +4891,110 @@ fn drop_missing_items(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn started_on_claude() -> Thread {
+        let mut t = Thread::with_provider(
+            "/repo".into(),
+            Some("hal.claude:opus".into()),
+            None,
+            PermissionMode::Auto,
+            Some("hal.claude".into()),
+        );
+        t.session_id = Some("s1".into());
+        t.push(ItemKind::User {
+            text: "hi".into(),
+            attachments: Vec::new(),
+            sender: None,
+            meta: Default::default(),
+        });
+        t
+    }
+
+    #[test]
+    fn another_providers_model_hands_a_started_thread_over() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| started_on_claude());
+            thread.update(cx, |t, cx| {
+                t.work_dir = Some("/repo/.hal/worktrees/w".into());
+                t.set_model(Some("hal.codex:gpt-5.5".into()), cx);
+                assert_eq!(t.provider.as_deref(), Some("hal.codex"));
+                assert_eq!(t.model.as_deref(), Some("hal.codex:gpt-5.5"));
+                assert_eq!(t.session_id, None);
+                assert!(t.handover_pending && !t.has_started());
+                assert_eq!(t.cwd, PathBuf::from("/repo/.hal/worktrees/w"));
+                assert_eq!(
+                    t.past_sessions,
+                    [PastSession {
+                        provider: "hal.claude".into(),
+                        model: Some("hal.claude:opus".into()),
+                        effort: None,
+                        session: "s1".into(),
+                    }]
+                );
+                // It's saved, and loads still waiting to send the recap.
+                let bytes = store::encode_thread(&t.snapshot().unwrap()).unwrap();
+                let loaded = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
+                assert!(loaded.handover_pending);
+                assert_eq!(loaded.past_sessions, t.past_sessions);
+            });
+        });
+    }
+
+    #[test]
+    fn the_recap_counts_as_had_once_the_new_agent_answers() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| started_on_claude());
+            thread.update(cx, |t, cx| {
+                t.set_model(Some("hal.codex:gpt-5.5".into()), cx);
+                let failed = || TurnResult { is_error: true, ..Default::default() };
+                // The process exits before the agent answers: it goes again.
+                t.recap_in_flight = true;
+                t.handle_event(0, AgentEvent::Exited { code: Some(1) }, cx);
+                assert!(t.handover_pending && !t.recap_in_flight);
+                // The turn fails before the agent answers (not logged in,
+                // say): it goes again.
+                t.recap_in_flight = true;
+                t.handle_event(0, AgentEvent::Result(failed()), cx);
+                assert!(t.handover_pending && !t.recap_in_flight);
+                // The agent answers, then the user stops it: it had it.
+                t.recap_in_flight = true;
+                t.push(ItemKind::Assistant { text: "Looking".into(), streaming: false });
+                t.handle_event(0, AgentEvent::Result(failed()), cx);
+                assert!(!t.handover_pending && !t.recap_in_flight);
+            });
+        });
+    }
+
+    #[test]
+    fn the_recap_names_whose_reply_each_was() {
+        let mut t = started_on_claude();
+        t.turns.push(TurnRecord {
+            id: "turn-1".into(),
+            provider: Some("hal.codex".into()),
+            ..Default::default()
+        });
+        let ix = t.push(ItemKind::Assistant { text: "done".into(), streaming: false });
+        t.items[ix].turn_id = Some("turn-1".into());
+        let recap = t.recap().unwrap();
+        assert!(recap.contains("## Assistant (hal.codex)\ndone"), "{recap}");
+    }
+
+    #[test]
+    fn a_busy_thread_isnt_handed_over() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| started_on_claude());
+            thread.update(cx, |t, cx| {
+                t.status = ThreadStatus::Running;
+                t.set_model(Some("hal.codex:gpt-5.5".into()), cx);
+                assert_eq!(t.provider.as_deref(), Some("hal.claude"));
+                assert_eq!(t.session_id.as_deref(), Some("s1"));
+                assert!(t.past_sessions.is_empty() && !t.handover_pending);
+            });
+        });
+    }
 
     fn written(entries: &[(Option<u64>, Option<&str>)]) -> VecDeque<Written> {
         let mut queue = VecDeque::new();

@@ -391,7 +391,8 @@ impl HalClient {
     /// Switch a thread to another model (a [`ModelInfo::value`] from
     /// [`HalClient::models`] for its folder), and to `effort` with it (one
     /// of that model's levels; `None`: the Mac keeps or picks one). A
-    /// thread that has started can't move to another provider's model.
+    /// thread that has started is handed over to another provider only from
+    /// the computer, which asks first.
     pub async fn set_model(
         &self,
         thread: String,

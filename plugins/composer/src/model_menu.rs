@@ -2,6 +2,11 @@
 //! click on the model chip opens it with its filter focused; typing filters
 //! the models, ↑/↓ and Enter pick one, ←/→ change the effort (it stays open),
 //! Escape closes.
+//!
+//! Picking another provider's model for a thread that has started hands it
+//! over to that provider (the host ends the session and sends the new one a
+//! recap of the conversation), so the menu asks first: Enter hands over,
+//! Escape goes back to the models.
 
 use hal_sdk::ui::{self, FilterAction};
 
@@ -12,12 +17,11 @@ pub(crate) fn filter_id(thread: &str) -> String {
     format!("composer-model:{thread}")
 }
 
-/// The models the menu offers `info`'s thread: the newest of each family it
-/// can switch to, less the hidden ones, plus its own (see `shown_models`).
+/// The models the menu offers `info`'s thread: the newest of each family,
+/// less the hidden ones, plus its own (see `shown_models`).
 fn listed(info: &ThreadInfo, models: &[ModelInfo]) -> Vec<ModelInfo> {
     let (current, _) = model_name(info, models);
-    let offered = offered_models(info, models);
-    shown_models(latest_models(&offered, current.as_deref()), current.as_deref())
+    shown_models(latest_models(models, current.as_deref()), current.as_deref())
         .into_iter()
         .cloned()
         .collect()
@@ -146,6 +150,17 @@ impl Composer {
     /// effort, Escape closes.
     pub(crate) fn model_key(&mut self, state: &InputState, thread: &str, key: &str) {
         let Some(info) = host::thread(thread) else { return };
+        if let Some(model) = self.handover_for(thread).map(str::to_owned) {
+            // Two rows: hand over, cancel.
+            match self.model_menu.on_key(state, key, 2) {
+                FilterAction::Submit(0) => self.pick_model(thread, &info, &model),
+                FilterAction::Submit(_) | FilterAction::SubmitEmpty | FilterAction::Close => {
+                    self.cancel_handover(thread);
+                }
+                FilterAction::Moved(_) | FilterAction::Extra | FilterAction::Ignored => {}
+            }
+            return;
+        }
         let (_, listed, levels, current_effort, _) = menu_models(&info);
         let rows = matching_menu(&listed, self.model_menu.query());
         match self.model_menu.on_key(state, key, rows.len()) {
@@ -173,13 +188,34 @@ impl Composer {
         }
     }
 
+    /// Back from the handover question to the models.
+    pub(crate) fn cancel_handover(&mut self, thread: &str) {
+        self.handover = None;
+        self.model_menu.open(filter_id(thread), 0);
+    }
+
+    /// The model the menu is asking to hand `thread` over to, if it is.
+    fn handover_for(&self, thread: &str) -> Option<&str> {
+        self.handover.as_ref().filter(|(t, _)| t == thread).map(|(_, m)| m.as_str())
+    }
+
     /// Switch `thread` to model `id` (if it isn't on it) and close the menu.
+    /// Another provider's model for a thread that has started asks first
+    /// (see [`crosses_providers`]); picking it again, or Enter, hands over.
     pub(crate) fn pick_model(&mut self, thread: &str, info: &ThreadInfo, id: &str) {
         let current = if hal_sdk::is_remote(thread) {
             hal_sdk::remote::resolve_model(info, host::remote_models(thread).as_deref()).id
         } else {
             model_name(info, &all_models()).0
         };
+        if crosses_providers(info, current.as_deref(), id) && self.handover_for(thread) != Some(id)
+        {
+            self.handover = Some((thread.to_owned(), id.to_owned()));
+            // The question's rows, Hand over first, and nothing typed.
+            self.model_menu.open(filter_id(thread), 0);
+            return;
+        }
+        self.handover = None;
         if current.as_deref() != Some(id) {
             host::set_model(thread, Some(id));
             if !hal_sdk::is_remote(thread) {
@@ -196,6 +232,9 @@ impl Composer {
     /// (always in view), then the matching models, one compact line each.
     pub(crate) fn model_menu(&self, info: &ThreadInfo) -> El {
         let (current, listed, levels, effort, loading) = menu_models(info);
+        if let Some(model) = self.handover_for(&info.id) {
+            return self.handover_question(current.as_deref(), &listed, model);
+        }
         let rows = matching_menu(&listed, self.model_menu.query());
         // With more than one provider, each model says whose it is.
         let mixed = listed.iter().any(|m| {
@@ -237,6 +276,68 @@ impl Composer {
             .rows(items)
             .into_el()
     }
+}
+
+impl Composer {
+    /// The menu asking whether to hand the thread over to `model`, another
+    /// provider's: what happens, then Hand over (Enter) and Cancel.
+    fn handover_question(&self, current: Option<&str>, listed: &[MenuModel], model: &str) -> El {
+        let row = |id: &str| listed.iter().find(|m| m.id == id);
+        let to = row(model);
+        let to_provider = to.map_or_else(|| provider_of(model), |m| m.provider_name.clone());
+        let to_model = to.map_or_else(|| model.to_owned(), |m| m.display_name.clone());
+        let from = current
+            .and_then(row)
+            .map_or_else(|| "this provider".to_owned(), |m| m.provider_name.clone());
+        let note = format!(
+            "{from}'s session ends here. {to_provider} gets a recap of this conversation with \
+             your next message and carries on from there."
+        );
+        let picked = self.model_menu.picked();
+        let glyph = models::provider_icon(
+            &to.map_or_else(|| provider_of(model), |m| m.provider_id.clone()),
+        );
+        self.model_menu
+            .view_ref(OverlayAnchor::AboveLeft, "close-menu", "Hand over?")
+            .width(320.)
+            .max_height(280.)
+            .header(
+                div()
+                    .flex_col()
+                    .gap(4.)
+                    .px(6.)
+                    .pb(4.)
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color("text")
+                            .child(format!("Hand over to {to_provider}?")),
+                    )
+                    .child(div().text_xs().text_color("text-muted").child(note)),
+            )
+            .header(ui::menu_separator())
+            .row(
+                ui::menu_item(format!("Hand over to {to_model}"))
+                    .icon(glyph)
+                    .hint("↵")
+                    .highlighted(picked == 0)
+                    .on_click(action("model", model)),
+            )
+            .row(
+                ui::menu_item("Cancel")
+                    .hint("esc")
+                    .highlighted(picked == 1)
+                    .on_click(action("handover-cancel", "")),
+            )
+            .into_el()
+    }
+}
+
+/// Whether picking `id` for `info`'s thread, now on `current`, moves a
+/// thread that has started to another provider (a handover).
+fn crosses_providers(info: &ThreadInfo, current: Option<&str>, id: &str) -> bool {
+    let Some(current) = current else { return false };
+    info.session_id.is_some() && provider_of(current) != provider_of(id)
 }
 
 /// The effort levels the thread's model takes, as a row of small chips,

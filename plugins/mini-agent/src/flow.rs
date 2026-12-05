@@ -1,7 +1,8 @@
 //! A day's conversation across threads, one per provider (`hal.local`,
-//! Claude Code, Codex…), each started when first needed. A thread can't
-//! change provider, so a question asked of another provider's model, or a
-//! local model's escalation, goes to that provider's thread. The window
+//! Claude Code, Codex…), each started when first needed. Each provider
+//! keeps its own thread (handing one over would replay the day's
+//! conversation at every switch), so a question asked of another provider's
+//! model, or a local model's escalation, goes to that provider's thread. The window
 //! shows the day's questions in the order they were asked, from whichever
 //! thread has each.
 

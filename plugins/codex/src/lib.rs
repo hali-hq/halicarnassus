@@ -5,7 +5,7 @@
 //! - **Off until the user turns it on** in Settings › Providers › Codex (this
 //!   plugin's `settings` panel, kept in `host::kv`). While off, Codex isn't
 //!   run and the picker leaves its models out; threads already on Codex keep
-//!   working, as a thread can't change provider.
+//!   working until they're handed over to another provider.
 //! - **Models:** when on, at startup a short-lived app-server is asked for
 //!   them (`model/list`); until it answers, or if `codex` can't run, the
 //!   provider says it isn't available and the picker leaves its models out.

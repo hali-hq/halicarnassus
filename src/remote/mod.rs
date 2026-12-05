@@ -3698,7 +3698,8 @@ fn switchable(cx: &App) -> Vec<(String, crate::agent::ModelInfo)> {
 /// the effort it runs at after: `effort` if the model takes it, else the one
 /// it had if the model takes that, else the desktop's pick
 /// ([`convert::pinned_effort`]). `started`: the provider a thread that has
-/// started runs on, which it can't leave.
+/// started runs on, which the phone can't hand it over from (the computer's
+/// model menu asks first).
 fn model_switch(
     model: &str,
     effort: Option<&str>,
@@ -3717,7 +3718,7 @@ fn model_switch(
         && provider.as_deref() != Some(started)
     {
         return Err(format!(
-            "This thread runs on {}. Start a new thread to use {}.",
+            "This thread runs on {}. Hand it over to {} from the computer's model menu.",
             crate::agent::plugins::name(Some(started)),
             crate::agent::plugins::name(provider.as_deref()),
         ));
@@ -4519,10 +4520,11 @@ mod tests {
             switch("hal.claude:haiku", Some("high"), None, None).unwrap_err().contains("Haiku")
         );
         assert!(switch("hal.claude:claude-opus-4-1", None, None, None).is_err());
-        // A started thread stays on its provider.
+        // A started thread is handed over only from the computer, which
+        // asks first; the phone can't yet.
         assert!(switch("hal.claude:haiku", None, None, Some("hal.claude")).is_ok());
         let across = switch("hal.codex:gpt-5.5", None, None, Some("hal.claude")).unwrap_err();
-        assert!(across.contains("Start a new thread"), "{across}");
+        assert!(across.contains("Hand it over"), "{across}");
         // One that hasn't started may change provider.
         assert!(switch("hal.codex:gpt-5.5", None, None, None).is_ok());
     }
