@@ -27,7 +27,7 @@ use futures::{
     channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded},
     future::{Either, select},
 };
-use gpui::{App, AppContext as _, AsyncApp, BorrowAppContext as _};
+use gpui::{App, AppContext as _, AsyncApp, BackgroundExecutor, BorrowAppContext as _, Task};
 
 use super::{
     build_info,
@@ -477,9 +477,16 @@ fn sorted_dirs(root: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// Newest modification time of a crate's sources (and the SDK's, which every
-/// plugin builds against).
-fn newest_source_mtime(dir: &Path, sdk: Option<&Path>) -> Option<SystemTime> {
+fn combine_mtimes(a: Option<SystemTime>, b: Option<SystemTime>) -> Option<SystemTime> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(t), None) | (None, Some(t)) => Some(t),
+        (None, None) => None,
+    }
+}
+
+/// Newest modification time of any non-hidden file under `dir` (skipping `target`).
+fn walk_newest_mtime(dir: &Path) -> Option<SystemTime> {
     fn walk(dir: &Path, newest: &mut Option<SystemTime>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
@@ -497,10 +504,13 @@ fn newest_source_mtime(dir: &Path, sdk: Option<&Path>) -> Option<SystemTime> {
     }
     let mut newest = None;
     walk(dir, &mut newest);
-    if let Some(sdk) = sdk {
-        walk(sdk, &mut newest);
-    }
     newest
+}
+
+/// Newest modification time of a crate's sources (and the SDK's, which every
+/// plugin builds against).
+fn newest_source_mtime(dir: &Path, sdk: Option<&Path>) -> Option<SystemTime> {
+    combine_mtimes(walk_newest_mtime(dir), sdk.and_then(walk_newest_mtime))
 }
 
 fn mtime(path: &Path) -> Option<SystemTime> {
@@ -717,6 +727,9 @@ fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<BuildResult> {
 
 // ---- Loading -------------------------------------------------------------------------
 
+/// Identifies one plugin entry in [`PluginRegistry::entries`].
+type PluginKey = (String, Origin);
+
 /// Whether a stale startup plugin may build in the background after the app
 /// becomes interactive: only unrelated user plugins and project plugins.
 ///
@@ -724,18 +737,13 @@ fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<BuildResult> {
 /// manifest ID ownership (`id_holder`), customized-copy shadowing, held init
 /// effects, and legacy grant migration (`legacy_grantee`) stay strictly
 /// deterministic.
-fn can_defer_startup_build(entry: &PluginEntry, registry: &PluginRegistry) -> bool {
-    match entry.origin {
+fn can_defer_startup_build_key(key: &str, origin: Origin, keys: &[PluginKey]) -> bool {
+    match origin {
         Origin::Builtin => false,
-        Origin::User => {
-            !registry.entries.iter().any(|b| b.origin == Origin::Builtin && b.key == entry.key)
-        }
+        Origin::User => !keys.iter().any(|(k, o)| *o == Origin::Builtin && k == key),
         Origin::Project => true,
     }
 }
-
-/// Identifies one plugin entry in [`PluginRegistry::entries`].
-type PluginKey = (String, Origin);
 
 /// Partition initial startup load keys into:
 /// - `ready`: loaded before `r.ready = true` (all built-ins, all customized
@@ -747,32 +755,50 @@ type PluginKey = (String, Origin);
 /// project plugins and later user plugins) in `tail` preserves deterministic
 /// `id_holder` ownership and `load_kv` isolation: a stale user plugin never
 /// loses its manifest ID or storage to a plugin that sorts after it.
-fn split_startup_keys(
-    entries: &[PluginEntry],
+fn split_startup_keys_from_keys(
+    keys: &[PluginKey],
     deferred_builds: &BTreeSet<PluginKey>,
 ) -> (Vec<PluginKey>, Vec<PluginKey>) {
     let mut ready = Vec::new();
     let mut tail = Vec::new();
     let mut seen_deferred = false;
-    for entry in entries {
-        let key = (entry.key.clone(), entry.origin);
-        let is_builtin_or_copy = match entry.origin {
-            Origin::Builtin => true,
-            Origin::User => {
-                entries.iter().any(|b| b.origin == Origin::Builtin && b.key == entry.key)
-            }
-            Origin::Project => false,
-        };
+    for key in keys {
+        let is_builtin_or_copy = !can_defer_startup_build_key(&key.0, key.1, keys);
         if is_builtin_or_copy {
-            ready.push(key);
-        } else if seen_deferred || deferred_builds.contains(&key) {
+            ready.push(key.clone());
+        } else if seen_deferred || deferred_builds.contains(key) {
             seen_deferred = true;
-            tail.push(key);
+            tail.push(key.clone());
         } else {
-            ready.push(key);
+            ready.push(key.clone());
         }
     }
     (ready, tail)
+}
+
+struct StartupPlan {
+    blocking: Vec<(BuildJob, Option<SystemTime>)>,
+    deferred: Vec<(BuildJob, Option<SystemTime>)>,
+    ready_keys: Vec<PluginKey>,
+    tail_keys: Vec<PluginKey>,
+    precompile_keys: Vec<PluginKey>,
+}
+
+/// Pure startup planner: partition stale plugins into blocking vs. deferred,
+/// split `all_keys` into `ready_keys` and `tail_keys`, and select the subset of
+/// `ready_keys` that can precompile immediately before blocking builds run.
+fn plan_startup(all_keys: &[PluginKey], stale: Vec<(BuildJob, Option<SystemTime>)>) -> StartupPlan {
+    let (deferred, blocking): (Vec<_>, Vec<_>) = stale
+        .into_iter()
+        .partition(|(job, _)| can_defer_startup_build_key(&job.key, job.origin, all_keys));
+    let deferred_keys: BTreeSet<PluginKey> =
+        deferred.iter().map(|(j, _)| (j.key.clone(), j.origin)).collect();
+    let blocking_keys: BTreeSet<PluginKey> =
+        blocking.iter().map(|(j, _)| (j.key.clone(), j.origin)).collect();
+    let (ready_keys, tail_keys) = split_startup_keys_from_keys(all_keys, &deferred_keys);
+    let precompile_keys =
+        ready_keys.iter().filter(|k| !blocking_keys.contains(*k)).cloned().collect();
+    StartupPlan { blocking, deferred, ready_keys, tail_keys, precompile_keys }
 }
 
 fn prune_compile_cache(cx: &AsyncApp) {
@@ -796,8 +822,41 @@ fn set_startup_fatal(message: String, cx: &mut AsyncApp) {
     });
 }
 
+type CompileResult = (SystemTime, anyhow::Result<(wasmtime::component::Component, bool)>);
+
+/// Spawn a background task to compile `wasm` with deferred `.cwasm` cache
+/// persistence off the critical path.
+fn spawn_compile_deferred(
+    bg: &BackgroundExecutor,
+    wasm: PathBuf,
+    wasm_mtime: SystemTime,
+) -> Task<CompileResult> {
+    let write_bg = bg.clone();
+    bg.spawn(async move {
+        let compiled = runtime::runtime().and_then(|rt| rt.compile_deferred(&wasm)).map(
+            |(component, from_cache, pending)| {
+                if let Some(pending) = pending {
+                    write_bg.spawn(async move { pending.persist() }).detach();
+                }
+                (component, from_cache)
+            },
+        );
+        (wasm_mtime, compiled)
+    })
+}
+
+struct StartupPrepared {
+    found: Vec<Found>,
+    blocking_stale: Vec<(BuildJob, Option<SystemTime>)>,
+    deferred_stale: Vec<(BuildJob, Option<SystemTime>)>,
+    ready_keys: Vec<PluginKey>,
+    tail_keys: Vec<PluginKey>,
+    precompiled: HashMap<PluginKey, (SystemTime, Task<CompileResult>)>,
+}
+
 /// Discover plugins, build what's stale, load everything, then keep watching.
 pub fn start(cx: &mut App) {
+    let bg = cx.background_executor().clone();
     let (projects, unasked) = project_folders(cx);
     let (probe_tx, probe_rx) = unbounded();
     let (pass_tx, pass_rx) = unbounded();
@@ -807,70 +866,149 @@ pub fn start(cx: &mut App) {
     if !unasked.is_empty() {
         cx.spawn(async move |cx| ask_about_projects(unasked, cx).await).detach();
     }
-    cx.spawn(async move |cx| {
-        // Initialize the wasmtime runtime, refresh the standalone SDK copy, and
-        // discover plugin folders off the main thread so window opening isn't
-        // delayed by filesystem scans or engine setup.
-        let projects_for_discover = projects.clone();
-        let prepared = cx
-            .background_spawn(async move {
-                runtime::runtime().map_err(|err| format!("{err:#}"))?;
-                prepare_user_plugins();
-                Ok::<_, String>(find_plugins(&projects_for_discover))
+    // Kick off the startup pre-commit pipeline synchronously on `bg` BEFORE
+    // `cx.spawn`, because `cx.spawn` only enqueues on the main-thread executor
+    // and won't be polled until `cx.open_window()` returns.
+    let projects_for_discover = projects.clone();
+    let bg_for_prepare = bg.clone();
+    let prepare = bg.spawn(async move {
+        let rt_task =
+            bg_for_prepare.spawn(async { runtime::runtime().map_err(|err| format!("{err:#}")) });
+        prepare_user_plugins();
+        let found = find_plugins(&projects_for_discover);
+        if found.is_empty() {
+            // Preserve runtime init error precedence over "No plugins were found".
+            rt_task.await?;
+            return Err(
+                "No plugins were found (looked in the app's plugins folder and your plugin \
+                 folder)."
+                    .to_owned(),
+            );
+        }
+        let all_keys: Vec<PluginKey> =
+            found.iter().map(|(key, origin, _, _)| (key.clone(), *origin)).collect();
+
+        // At startup every entry has `building == false` and `built_mtime == None`.
+        let from_source = running_from_source();
+        let candidates: Vec<StaleCandidate> = found
+            .iter()
+            .filter(|(_, origin, _, _)| !(*origin == Origin::Builtin && !from_source))
+            .filter_map(|(key, origin, dir, wasm)| {
+                Some(StaleCandidate {
+                    key: key.clone(),
+                    origin: *origin,
+                    dir: dir.clone()?,
+                    wasm: wasm.clone(),
+                    built: None,
+                })
             })
-            .await;
-        let found = match prepared {
-            Ok(found) if !found.is_empty() => found,
-            Ok(_) => {
-                set_startup_fatal(
-                    "No plugins were found (looked in the app's plugins folder and your plugin \
-                     folder)."
-                        .into(),
-                    cx,
-                );
-                return;
-            }
+            .collect();
+        let stale = find_stale_candidates(candidates);
+        let StartupPlan {
+            blocking: blocking_stale,
+            deferred: deferred_stale,
+            ready_keys,
+            tail_keys,
+            precompile_keys,
+        } = plan_startup(&all_keys, stale);
+
+        rt_task.await?;
+
+        let wasm_by_key: HashMap<(&str, Origin), &Path> = found
+            .iter()
+            .map(|(key, origin, _, wasm)| ((key.as_str(), *origin), wasm.as_path()))
+            .collect();
+        let mut precompiled = HashMap::new();
+        for key in precompile_keys {
+            let Some(&wasm) = wasm_by_key.get(&(key.0.as_str(), key.1)) else {
+                continue;
+            };
+            let Some(wasm_mtime) = mtime(wasm) else {
+                continue;
+            };
+            let task = spawn_compile_deferred(&bg_for_prepare, wasm.to_path_buf(), wasm_mtime);
+            precompiled.insert(key, (wasm_mtime, task));
+        }
+
+        Ok::<_, String>(StartupPrepared {
+            found,
+            blocking_stale,
+            deferred_stale,
+            ready_keys,
+            tail_keys,
+            precompiled,
+        })
+    });
+
+    cx.spawn(async move |cx| {
+        let prepared = prepare.await;
+
+        let StartupPrepared {
+            found,
+            blocking_stale,
+            deferred_stale,
+            ready_keys,
+            tail_keys,
+            mut precompiled,
+        } = match prepared {
+            Ok(prepared) => prepared,
             Err(err) => {
                 set_startup_fatal(err, cx);
                 return;
             }
         };
-        let entries: Vec<PluginEntry> = found
+        crate::handoff::mark("plugins prepared");
+
+        let mut entries: Vec<PluginEntry> = found
             .into_iter()
             .map(|(key, origin, dir, wasm)| PluginEntry::new(key, origin, dir, wasm))
             .collect();
+
+        // Record `loaded_mtime` for precompiled entries and claim deferred builds
+        // before publishing `entries` to `PluginRegistry`, so `watch`/`publish`
+        // can never race against them.
+        for (key, (wasm_mtime, _)) in &precompiled {
+            if let Some(entry) = entries.iter_mut().find(|e| e.key == key.0 && e.origin == key.1) {
+                entry.loaded_mtime = Some(*wasm_mtime);
+            }
+        }
+        let mut deferred_jobs = Vec::with_capacity(deferred_stale.len());
+        for (job, newest) in deferred_stale {
+            if let Some(entry) =
+                entries.iter_mut().find(|e| e.key == job.key && e.origin == job.origin)
+                && !entry.building
+            {
+                entry.building = true;
+                if entry.quiet_builds == 0 {
+                    entry.quiet_error = None;
+                }
+                deferred_jobs.push((job, newest));
+            }
+        }
         cx.update(|cx| {
             cx.update_global::<PluginRegistry, _>(|r, _| r.entries = entries);
             registry::update_active_cwd(cx);
+            if !deferred_jobs.is_empty() {
+                registry::bump_epoch(cx);
+            }
         });
         cx.spawn(async move |cx| probe_sources(probe_rx, cx).await).detach();
 
-        let stale = find_stale(cx, Which::All).await;
-        let (deferred_stale, blocking_stale): (Vec<_>, Vec<_>) = cx.update(|cx| {
-            let registry = cx.global::<PluginRegistry>();
-            stale.into_iter().partition(|(job, _)| {
-                registry
-                    .entries
-                    .iter()
-                    .find(|e| e.key == job.key && e.origin == job.origin)
-                    .is_some_and(|e| can_defer_startup_build(e, registry))
-            })
-        });
-        // Claim deferred builds up front so `watch` and `hal build` wait for
-        // them instead of starting a duplicate cargo invocation.
-        let deferred_jobs = claim_builds(deferred_stale, cx);
-        let deferred_keys: BTreeSet<(String, Origin)> =
-            deferred_jobs.iter().map(|(j, _)| (j.key.clone(), j.origin)).collect();
-
         if !blocking_stale.is_empty() {
+            let blocking_keys: Vec<PluginKey> =
+                blocking_stale.iter().map(|(j, _)| (j.key.clone(), j.origin)).collect();
             run_stale_builds(blocking_stale, cx).await;
+            for (key, origin, wasm_mtime, task) in prepare_compile_tasks(blocking_keys, cx).await {
+                precompiled.insert((key, origin), (wasm_mtime, task));
+            }
         }
 
-        let (ready_keys, tail_keys) = cx.update(|cx| {
-            let registry = cx.global::<PluginRegistry>();
-            split_startup_keys(&registry.entries, &deferred_keys)
-        });
-        load_batch(ready_keys, cx).await;
+        for key in ready_keys {
+            if let Some((_, task)) = precompiled.remove(&key) {
+                let (wasm_mtime, compiled) = task.await;
+                commit_loaded(&key.0, key.1, wasm_mtime, compiled, cx);
+            }
+        }
 
         cx.update(|cx| {
             release_held_effects(cx);
@@ -930,8 +1068,46 @@ fn live(entry: &PluginEntry, registry: &PluginRegistry, config: &UiConfig) -> bo
 const MISSING_TOOLCHAIN_ERROR: &str = "There's no Rust toolchain to build this plugin's source \
     with. Open Plugins and click Install toolchain.";
 
+struct StaleCandidate {
+    key: String,
+    origin: Origin,
+    dir: PathBuf,
+    wasm: PathBuf,
+    built: Option<SystemTime>,
+}
+
+fn find_stale_candidates_with_sdk(
+    candidates: Vec<StaleCandidate>,
+    mut sdk_path_for: impl FnMut(Origin) -> Option<PathBuf>,
+) -> Vec<(BuildJob, Option<SystemTime>)> {
+    let mut sdk_mtimes: HashMap<Origin, Option<SystemTime>> = HashMap::new();
+    candidates
+        .into_iter()
+        .filter_map(|StaleCandidate { key, origin, dir, wasm, built }| {
+            let sdk_mtime = *sdk_mtimes
+                .entry(origin)
+                .or_insert_with(|| sdk_path_for(origin).as_deref().and_then(walk_newest_mtime));
+            let newest = combine_mtimes(walk_newest_mtime(&dir), sdk_mtime);
+            let wasm_time = mtime(&wasm);
+            // Never rebuild sources we already tried (a failed
+            // first build would otherwise retry on every tick).
+            let untried = built.is_none_or(|b| newest.is_some_and(|src| src > b));
+            let stale = match (newest, wasm_time) {
+                (_, None) => untried,
+                (Some(src), Some(bin)) => src > bin && untried,
+                (None, Some(_)) => false,
+            };
+            stale.then_some((BuildJob { key, origin, dir, wasm }, newest))
+        })
+        .collect()
+}
+
+fn find_stale_candidates(candidates: Vec<StaleCandidate>) -> Vec<(BuildJob, Option<SystemTime>)> {
+    find_stale_candidates_with_sdk(candidates, sdk_for)
+}
+
 async fn find_stale(cx: &mut AsyncApp, which: Which) -> Vec<(BuildJob, Option<SystemTime>)> {
-    let candidates: Vec<(String, Origin, PathBuf, PathBuf, Option<SystemTime>)> = cx.update(|cx| {
+    let candidates: Vec<StaleCandidate> = cx.update(|cx| {
         let registry = cx.global::<PluginRegistry>();
         let config = cx.global::<UiConfig>();
         registry
@@ -945,38 +1121,20 @@ async fn find_stale(cx: &mut AsyncApp, which: Which) -> Vec<(BuildJob, Option<Sy
                 Which::One(key, origin) => *key == e.key && *origin == e.origin,
             })
             .filter_map(|e| {
-                Some((
-                    e.key.clone(),
-                    e.origin,
-                    e.source_dir.clone()?,
-                    e.wasm_path.clone(),
-                    e.built_mtime,
-                ))
+                Some(StaleCandidate {
+                    key: e.key.clone(),
+                    origin: e.origin,
+                    dir: e.source_dir.clone()?,
+                    wasm: e.wasm_path.clone(),
+                    built: e.built_mtime,
+                })
             })
             .collect()
     });
     if candidates.is_empty() {
         return Vec::new();
     }
-    cx.background_spawn(async move {
-        candidates
-            .into_iter()
-            .filter_map(|(key, origin, dir, wasm, built)| {
-                let newest = newest_source_mtime(&dir, sdk_for(origin).as_deref());
-                let wasm_time = mtime(&wasm);
-                // Never rebuild sources we already tried (a failed
-                // first build would otherwise retry on every tick).
-                let untried = built.is_none_or(|b| newest.is_some_and(|src| src > b));
-                let stale = match (newest, wasm_time) {
-                    (_, None) => untried,
-                    (Some(src), Some(bin)) => src > bin && untried,
-                    (None, Some(_)) => false,
-                };
-                stale.then_some((BuildJob { key, origin, dir, wasm }, newest))
-            })
-            .collect()
-    })
-    .await
+    cx.background_spawn(async move { find_stale_candidates(candidates) }).await
 }
 
 /// Record the missing-toolchain error on each entry in `stale`.
@@ -1301,12 +1459,15 @@ fn commit_loaded(
     });
 }
 
-/// Pre-compile every plugin in `keys` in parallel across background threads,
-/// persisting new `.cwasm` cache entries asynchronously off the critical path,
-/// then instantiate and `swap_in` on the main thread in exact `keys` order.
-async fn load_batch(keys: Vec<(String, Origin)>, cx: &mut AsyncApp) {
+/// Resolve `.wasm` paths, read their mtimes off the main thread, record
+/// `loaded_mtime` on `PluginRegistry`, and spawn parallel `compile_deferred`
+/// tasks.
+async fn prepare_compile_tasks(
+    keys: Vec<PluginKey>,
+    cx: &mut AsyncApp,
+) -> Vec<(String, Origin, SystemTime, Task<CompileResult>)> {
     if keys.is_empty() {
-        return;
+        return Vec::new();
     }
     let targets: Vec<(String, Origin, PathBuf)> = cx.update(|cx| {
         let registry = cx.global::<PluginRegistry>();
@@ -1322,7 +1483,7 @@ async fn load_batch(keys: Vec<(String, Origin)>, cx: &mut AsyncApp) {
             .collect()
     });
     if targets.is_empty() {
-        return;
+        return Vec::new();
     }
     // Read mtimes off the main thread, then record `loaded_mtime` BEFORE
     // spawning compiles so concurrent `watch`/`publish` passes don't pick up
@@ -1339,7 +1500,7 @@ async fn load_batch(keys: Vec<(String, Origin)>, cx: &mut AsyncApp) {
         })
         .await;
     if timed.is_empty() {
-        return;
+        return Vec::new();
     }
     cx.update(|cx| {
         cx.update_global::<PluginRegistry, _>(|r, _| {
@@ -1352,25 +1513,20 @@ async fn load_batch(keys: Vec<(String, Origin)>, cx: &mut AsyncApp) {
         });
     });
     let bg = cx.background_executor().clone();
-    let tasks: Vec<_> = timed
+    timed
         .into_iter()
         .map(|(key, origin, wasm, wasm_mtime)| {
-            let write_bg = bg.clone();
-            let task = cx.background_spawn(async move {
-                let compiled = runtime::runtime().and_then(|rt| rt.compile_deferred(&wasm)).map(
-                    |(component, from_cache, pending)| {
-                        if let Some(pending) = pending {
-                            write_bg.spawn(async move { pending.persist() }).detach();
-                        }
-                        (component, from_cache)
-                    },
-                );
-                (wasm_mtime, compiled)
-            });
-            (key, origin, task)
+            let task = spawn_compile_deferred(&bg, wasm, wasm_mtime);
+            (key, origin, wasm_mtime, task)
         })
-        .collect();
-    for (key, origin, task) in tasks {
+        .collect()
+}
+
+/// Pre-compile every plugin in `keys` in parallel across background threads,
+/// persisting new `.cwasm` cache entries asynchronously off the critical path,
+/// then instantiate and `swap_in` on the main thread in exact `keys` order.
+async fn load_batch(keys: Vec<(String, Origin)>, cx: &mut AsyncApp) {
+    for (key, origin, _, task) in prepare_compile_tasks(keys, cx).await {
         let (wasm_mtime, compiled) = task.await;
         commit_loaded(&key, origin, wasm_mtime, compiled, cx);
     }
@@ -3083,36 +3239,27 @@ mod tests {
 
     #[test]
     fn only_non_copy_user_and_project_plugins_defer_startup_build() {
-        let mut registry = PluginRegistry::default();
-        let entry = |key: &str, origin: Origin| {
-            PluginEntry::new(
-                key.into(),
-                origin,
-                Some(PathBuf::from(format!("/src/{key}"))),
-                PathBuf::from(format!("/wasm/{key}.wasm")),
-            )
-        };
-        registry.entries = vec![
-            entry("sidebar", Origin::Builtin),
-            entry("sidebar", Origin::User),
-            entry("custom-tool", Origin::User),
-            entry("repo-helper", Origin::Project),
+        let keys: Vec<PluginKey> = vec![
+            ("sidebar".into(), Origin::Builtin),
+            ("sidebar".into(), Origin::User),
+            ("custom-tool".into(), Origin::User),
+            ("repo-helper".into(), Origin::Project),
         ];
 
         assert!(
-            !can_defer_startup_build(&registry.entries[0], &registry),
+            !can_defer_startup_build_key(&keys[0].0, keys[0].1, &keys),
             "built-ins must build before initial load"
         );
         assert!(
-            !can_defer_startup_build(&registry.entries[1], &registry),
+            !can_defer_startup_build_key(&keys[1].0, keys[1].1, &keys),
             "customized copies of built-ins must build before initial load"
         );
         assert!(
-            can_defer_startup_build(&registry.entries[2], &registry),
+            can_defer_startup_build_key(&keys[2].0, keys[2].1, &keys),
             "unrelated user plugins may defer startup builds"
         );
         assert!(
-            can_defer_startup_build(&registry.entries[3], &registry),
+            can_defer_startup_build_key(&keys[3].0, keys[3].1, &keys),
             "project plugins may defer startup builds"
         );
     }
@@ -3155,26 +3302,18 @@ mod tests {
 
     #[test]
     fn split_startup_keys_preserves_order_and_keeps_copies_in_first_batch() {
-        let entry = |key: &str, origin: Origin| {
-            PluginEntry::new(
-                key.into(),
-                origin,
-                Some(PathBuf::from(format!("/src/{key}"))),
-                PathBuf::from(format!("/wasm/{key}.wasm")),
-            )
-        };
-        let entries = vec![
-            entry("about", Origin::Builtin),
-            entry("sidebar", Origin::Builtin),
-            entry("alpha-user", Origin::User), // fresh user before deferred
-            entry("beta-user", Origin::User),  // deferred stale user
-            entry("sidebar", Origin::User),    // customized copy sorting after deferred
-            entry("zeta-user", Origin::User),  // fresh user sorting after deferred
-            entry("repo-tool", Origin::Project), // fresh project sorting after deferred
+        let keys: Vec<PluginKey> = vec![
+            ("about".into(), Origin::Builtin),
+            ("sidebar".into(), Origin::Builtin),
+            ("alpha-user".into(), Origin::User), // fresh user before deferred
+            ("beta-user".into(), Origin::User),  // deferred stale user
+            ("sidebar".into(), Origin::User),    // customized copy sorting after deferred
+            ("zeta-user".into(), Origin::User),  // fresh user sorting after deferred
+            ("repo-tool".into(), Origin::Project), // fresh project sorting after deferred
         ];
         let deferred = BTreeSet::from([("beta-user".into(), Origin::User)]);
 
-        let (ready, tail) = split_startup_keys(&entries, &deferred);
+        let (ready, tail) = split_startup_keys_from_keys(&keys, &deferred);
         assert_eq!(
             ready,
             vec![
@@ -3309,5 +3448,153 @@ mod tests {
         cx.update(|cx| {
             assert!(!cx.global::<PluginRegistry>().entries[1].building);
         });
+    }
+
+    #[test]
+    fn find_stale_candidates_caches_sdk_per_origin_and_classifies_cases() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                drop(std::fs::remove_dir_all(&self.0));
+            }
+        }
+
+        let root =
+            TempDir(std::env::temp_dir().join(format!("hal-stale-test-{}", uuid::Uuid::new_v4())));
+        let touch = |path: &Path, time: SystemTime| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(path).unwrap().set_modified(time).unwrap();
+        };
+
+        let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t_old = base;
+        let t_mid = base + Duration::from_secs(60);
+        let t_new = base + Duration::from_secs(120);
+        let t_newest = base + Duration::from_secs(180);
+
+        let builtin_sdk = root.0.join("sdk-builtin");
+        touch(&builtin_sdk.join("src/lib.rs"), t_old);
+        let user_sdk = root.0.join("sdk-user");
+        touch(&user_sdk.join("src/lib.rs"), t_new);
+
+        let make = |key: &str,
+                    origin: Origin,
+                    src_t: SystemTime,
+                    wasm_t: Option<SystemTime>,
+                    built: Option<SystemTime>| {
+            let dir = root.0.join(format!("{origin:?}-{key}"));
+            let wasm = root.0.join(format!("wasm/{origin:?}-{key}.wasm"));
+            touch(&dir.join("src/lib.rs"), src_t);
+            if let Some(t) = wasm_t {
+                touch(&wasm, t);
+            }
+            StaleCandidate { key: key.into(), origin, dir, wasm, built }
+        };
+
+        let candidates = vec![
+            make("fresh", Origin::Builtin, t_old, Some(t_mid), None),
+            make("stale-src", Origin::Builtin, t_new, Some(t_mid), None),
+            make("tried", Origin::Builtin, t_new, Some(t_mid), Some(t_new)),
+            make("missing", Origin::Builtin, t_old, None, None),
+            make("sdk-stale", Origin::User, t_old, Some(t_mid), None),
+            make("user-fresh", Origin::User, t_old, Some(t_newest), None),
+        ];
+
+        let mut sdk_lookups: HashMap<Origin, usize> = HashMap::new();
+        let stale = find_stale_candidates_with_sdk(candidates, |origin| {
+            *sdk_lookups.entry(origin).or_default() += 1;
+            match origin {
+                Origin::Builtin => Some(builtin_sdk.clone()),
+                Origin::User => Some(user_sdk.clone()),
+                Origin::Project => None,
+            }
+        });
+
+        // SDK mtime must be looked up at most once per Origin present in candidates.
+        assert_eq!(sdk_lookups.get(&Origin::Builtin), Some(&1));
+        assert_eq!(sdk_lookups.get(&Origin::User), Some(&1));
+        assert_eq!(sdk_lookups.get(&Origin::Project), None);
+
+        let keys: Vec<(&str, Origin)> =
+            stale.iter().map(|(job, _)| (job.key.as_str(), job.origin)).collect();
+        assert_eq!(
+            keys,
+            vec![
+                ("stale-src", Origin::Builtin),
+                ("missing", Origin::Builtin),
+                ("sdk-stale", Origin::User),
+            ]
+        );
+        assert_eq!(stale[0].1, Some(t_new));
+        assert_eq!(stale[1].1, Some(t_old));
+        assert_eq!(stale[2].1, Some(t_new));
+    }
+
+    #[test]
+    fn startup_partition_and_split_when_blocking_and_deferred_stale_coexist() {
+        let all_keys: Vec<PluginKey> = vec![
+            ("about".into(), Origin::Builtin),     // fresh built-in
+            ("sidebar".into(), Origin::Builtin),   // blocking stale built-in
+            ("alpha-user".into(), Origin::User),   // fresh user before deferred
+            ("beta-user".into(), Origin::User),    // deferred stale user
+            ("sidebar".into(), Origin::User),      // blocking stale customized copy of built-in
+            ("gamma-user".into(), Origin::User),   // fresh user after deferred
+            ("repo-tool".into(), Origin::Project), // deferred stale project
+        ];
+        let job = |key: &str, origin: Origin| {
+            (
+                BuildJob {
+                    key: key.into(),
+                    origin,
+                    dir: PathBuf::from(format!("/src/{key}")),
+                    wasm: PathBuf::from(format!("/wasm/{key}.wasm")),
+                },
+                None,
+            )
+        };
+        let stale = vec![
+            job("sidebar", Origin::Builtin),
+            job("beta-user", Origin::User),
+            job("sidebar", Origin::User),
+            job("repo-tool", Origin::Project),
+        ];
+
+        let plan = plan_startup(&all_keys, stale);
+
+        let blocking_keys: Vec<PluginKey> =
+            plan.blocking.iter().map(|(j, _)| (j.key.clone(), j.origin)).collect();
+        let deferred_keys: Vec<PluginKey> =
+            plan.deferred.iter().map(|(j, _)| (j.key.clone(), j.origin)).collect();
+        assert_eq!(
+            blocking_keys,
+            vec![("sidebar".into(), Origin::Builtin), ("sidebar".into(), Origin::User)]
+        );
+        assert_eq!(
+            deferred_keys,
+            vec![("beta-user".into(), Origin::User), ("repo-tool".into(), Origin::Project)]
+        );
+        assert_eq!(
+            plan.ready_keys,
+            vec![
+                ("about".into(), Origin::Builtin),
+                ("sidebar".into(), Origin::Builtin),
+                ("alpha-user".into(), Origin::User),
+                ("sidebar".into(), Origin::User),
+            ]
+        );
+        assert_eq!(
+            plan.tail_keys,
+            vec![
+                ("beta-user".into(), Origin::User),
+                ("gamma-user".into(), Origin::User),
+                ("repo-tool".into(), Origin::Project),
+            ]
+        );
+        // Only non-blocking `ready_keys` are eligible for immediate precompilation
+        // before `run_stale_builds`.
+        assert_eq!(
+            plan.precompile_keys,
+            vec![("about".into(), Origin::Builtin), ("alpha-user".into(), Origin::User)]
+        );
     }
 }
