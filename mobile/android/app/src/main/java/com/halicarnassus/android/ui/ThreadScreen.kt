@@ -39,11 +39,12 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.ViewSidebar
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ViewSidebar
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -53,7 +54,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SmallFloatingActionButton
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -68,27 +68,27 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
-import kotlin.math.abs
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -102,6 +102,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.halicarnassus.android.HalApp
 import com.halicarnassus.android.R
+import com.halicarnassus.android.data.ArchiveAttempt
 import com.halicarnassus.android.data.Machine
 import com.halicarnassus.android.data.PendingSend
 import com.halicarnassus.android.data.ReturnedDraft
@@ -116,6 +117,7 @@ import com.halicarnassus.core.ModelInfo
 import com.halicarnassus.core.OutgoingMessage
 import com.halicarnassus.core.OutgoingState
 import com.halicarnassus.core.ThreadInfo
+import kotlin.math.abs
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -397,6 +399,8 @@ fun ThreadScreen(
     onOpenThread: ((String) -> Unit)? = null,
     /** Open the Panels pane on the Subthreads tab, when this thread has one. */
     onOpenSubthreads: (() -> Unit)? = null,
+    /** The thread went to the archive from its menu (or was dropped, being empty): leave it. */
+    onArchived: (() -> Unit)? = null,
 ) {
     val colors = HalTheme.colors
     // One Mac's thread ids say nothing about another's, and a Mac paired
@@ -414,7 +418,29 @@ fun ThreadScreen(
     val transcript = vm.transcript
     val items = transcript.items
     val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
     LaunchedEffect(vm) { vm.errors.collect { snackbar.showSnackbar(it) } }
+    // Said once as it opens ("Thread restored", from its archived preview).
+    LaunchedEffect(vm) { machine.takeThreadNote(threadId)?.let { snackbar.showSnackbar(it) } }
+    val supportsArchive by machine.supportsArchive.collectAsStateWithLifecycle()
+    var showActions by rememberSaveable { mutableStateOf(false) }
+    val archiver = rememberArchiveController(machine) { _, result ->
+        when (result) {
+            is ArchiveAttempt.Failed -> scope.launch { snackbar.showSnackbar(result.message) }
+            // The hub, under it, offers Undo.
+            else -> onArchived?.invoke()
+        }
+    }
+    if (showActions && supportsArchive && onArchived != null) {
+        LiveThreadActionsSheet(
+            title = thread?.title ?: stringResource(R.string.untitled_thread),
+            onArchive = {
+                showActions = false
+                archiver.archive(threadId)
+            },
+            onDismiss = { showActions = false },
+        )
+    }
     LaunchedEffect(machine, showNotices) {
         if (showNotices) machine.notices.collect { snackbar.showSnackbar(it) }
     }
@@ -423,7 +449,6 @@ fun ThreadScreen(
     val density = LocalDensity.current
     // The floating composer's height (with the keyboard or navigation bar under it).
     var composerHeight by remember { mutableStateOf(0.dp) }
-    val scope = rememberCoroutineScope()
     val view = LocalView.current
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -593,6 +618,21 @@ fun ThreadScreen(
                                     }
                                 }
                             }
+                            if (supportsArchive && onArchived != null && thread != null) {
+                                IconButton(
+                                    onClick = {
+                                        HalHaptics.click(view)
+                                        showActions = true
+                                    },
+                                    enabled = threadId !in archiver.working,
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.MoreVert,
+                                        contentDescription = stringResource(R.string.action_thread_menu),
+                                        tint = colors.textMuted,
+                                    )
+                                }
+                            }
                         },
                     )
                     HorizontalDivider(color = colors.border)
@@ -730,7 +770,7 @@ fun ThreadScreen(
                         vm.openContextSheet()
                     },
                 )
-                SnackbarHost(
+                HalSnackbarHost(
                     snackbar,
                     Modifier.align(Alignment.BottomCenter).padding(bottom = composerHeight),
                 )

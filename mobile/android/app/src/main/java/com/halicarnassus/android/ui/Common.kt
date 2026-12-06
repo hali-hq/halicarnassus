@@ -47,6 +47,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -765,3 +768,46 @@ fun PendingRow(
         }
     }
 }
+
+/**
+ * A [SnackbarHost] in Hali's colors: the menu surface with a border and the
+ * accent for its action, in place of Material's inverse surface.
+ */
+@Composable
+fun HalSnackbarHost(state: SnackbarHostState, modifier: Modifier = Modifier) {
+    val colors = HalTheme.colors
+    SnackbarHost(state, modifier) { data ->
+        // The content form, so the border hugs the snackbar inside its margin.
+        Snackbar(
+            modifier = Modifier.padding(12.dp).border(1.dp, colors.borderStrong, HalTheme.shapes.control),
+            action = data.visuals.actionLabel?.let { label ->
+                {
+                    TextButton(onClick = data::performAction) { Text(label, color = colors.accent) }
+                }
+            },
+            shape = HalTheme.shapes.control,
+            containerColor = colors.menuBg,
+            contentColor = colors.text,
+        ) { Text(data.visuals.message) }
+    }
+}
+
+/** When a thread was archived ([at], Unix seconds): "just now", "8m ago", or the date. */
+@Composable
+fun archivedWhen(at: Long): String {
+    val now = System.currentTimeMillis() / 1000
+    return when (val age = archivedAge(at, now)) {
+        null -> stringResource(R.string.archived_just_now)
+        else -> age.ago?.let { stringResource(R.string.archived_ago, it) }
+            ?: stringResource(R.string.archived_on, shortRelativeTime(at))
+    }
+}
+
+/** How long ago [at] was, for [archivedWhen]: `null` under a minute, else [ArchivedAge]. */
+internal fun archivedAge(at: Long, nowSeconds: Long): ArchivedAge? {
+    if (nowSeconds - at < 60) return null
+    return ArchivedAge(shortAge(at, nowSeconds))
+}
+
+/** A short age ("8m", "2h", "3d"), or `null` from a week on, when the date reads better. */
+internal data class ArchivedAge(val ago: String?)

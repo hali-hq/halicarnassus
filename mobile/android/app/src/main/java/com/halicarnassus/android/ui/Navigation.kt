@@ -122,6 +122,16 @@ sealed interface OpenForeground {
     data class Thread(override val hostId: String, val threadId: String) : OpenForeground
 
     data class NewThread(override val hostId: String, val project: String, val draftId: String) : OpenForeground
+
+    /** An archived thread, read only, at the archiving [archiveGen] it was listed with. */
+    data class Archived(
+        override val hostId: String,
+        val threadId: String,
+        val archiveGen: ULong,
+        val title: String?,
+        /** Unix seconds. */
+        val archivedAt: Long?,
+    ) : OpenForeground
 }
 
 private const val SEP = '\u001F'
@@ -131,6 +141,15 @@ internal fun encodeForeground(f: OpenForeground?): String? = when (f) {
     null -> null
     is OpenForeground.Thread -> listOf("t", f.hostId, f.threadId).joinToString(SEP.toString())
     is OpenForeground.NewThread -> listOf("n", f.hostId, f.project, f.draftId).joinToString(SEP.toString())
+    is OpenForeground.Archived -> listOf(
+        "a",
+        f.hostId,
+        f.threadId,
+        f.archiveGen.toString(),
+        f.archivedAt?.toString().orEmpty(),
+        // Last, and never with the separator in it: a title is the user's text.
+        f.title?.replace(SEP, ' ') ?: "\u0000",
+    ).joinToString(SEP.toString())
 }
 
 internal fun decodeForeground(s: String?): OpenForeground? {
@@ -138,6 +157,15 @@ internal fun decodeForeground(s: String?): OpenForeground? {
     return when {
         parts.size == 3 && parts[0] == "t" -> OpenForeground.Thread(parts[1], parts[2])
         parts.size == 4 && parts[0] == "n" -> OpenForeground.NewThread(parts[1], parts[2], parts[3])
+        parts.size == 6 && parts[0] == "a" -> parts[3].toULongOrNull()?.let { gen ->
+            OpenForeground.Archived(
+                hostId = parts[1],
+                threadId = parts[2],
+                archiveGen = gen,
+                title = parts[5].takeIf { it != "\u0000" },
+                archivedAt = parts[4].toLongOrNull(),
+            )
+        }
         else -> null
     }
 }
@@ -728,6 +756,17 @@ private fun HomePane(
                             onDiscardDraft = onDiscardDraft,
                             onRestoreDraft = { draftStore.setNewThreadDraft(it, revive = true) },
                             onThreadsTabShown = { hubOnThreads = it },
+                            onOpenArchived = { thread ->
+                                thread.archiveGen?.let { gen ->
+                                    onOpenForeground(
+                                        OpenForeground.Archived(machine.hostId, thread.id, gen, thread.title, thread.archivedAt),
+                                    )
+                                }
+                            },
+                            onThreadArchived = { id ->
+                                // The open conversation went to the archive: back to the hub.
+                                if (activeThreadId == id) onCloseForeground()
+                            },
                             carriedTab = hubTab,
                             onTabPicked = { hubTab = it },
                             showNotices = !showProjects && (!hasContent || pane.drawerOpen),
@@ -791,6 +830,7 @@ private fun HomePane(
                                     val project = resolveProjectForThread(fgMachine.threads.value[id], fgMachine.projects.value)
                                     onOpenThread(OpenThread(fgMachine.hostId, id), project)
                                 },
+                                onArchived = onCloseForeground,
                                 onOpenSubthreads = if (panelsHost != null && hasSubthreadsTab) {
                                     {
                                         panelsHost.selectedShow = SUBTHREADS_PANEL
@@ -801,6 +841,18 @@ private fun HomePane(
                                 },
                             )
                         }
+                        is OpenForeground.Archived -> ArchivedThreadScreen(
+                            fgMachine,
+                            threadId = foreground.threadId,
+                            archiveGen = foreground.archiveGen,
+                            title = foreground.title,
+                            archivedAt = foreground.archivedAt,
+                            onBack = { pane.animateDrawer(true) },
+                            // Live again: the same thread, now followed, with its composer.
+                            onRestored = { onStarted(fgMachine.hostId, foreground.threadId) },
+                            onDeleted = onCloseForeground,
+                            showNotices = !showProjects && !pane.drawerOpen,
+                        )
                         is OpenForeground.NewThread -> NewThreadScreen(
                             fgMachine,
                             foreground.project,

@@ -400,4 +400,36 @@
         <item quantity="one">%d Mac</item>
         <item quantity="other">%d Macs</item>
     </plurals>
+
+    <!-- Archived threads -->
+    <string name="hub_threads_active">Active</string>
+    <string name="hub_threads_archived">Archived</string>
+    <string name="hub_search_archived">Search archived threads…</string>
+    <string name="archived_empty">No archived threads</string>
+    <string name="archived_no_matches">No archived threads match</string>
+    <string name="archived_load_failed">Couldn\'t load archived threads</string>
+    <string name="archived_ago">Archived %1$s ago</string>
+    <string name="archived_on">Archived %1$s</string>
+    <string name="archived_just_now">Archived just now</string>
+    <string name="archived_actions_long_click">show actions for %1$s</string>
+    <string name="action_open_thread_actions">open thread actions</string>
+    <string name="archived_actions_cd">Actions for %1$s</string>
+    <string name="action_restore">Restore</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_archive_thread">Archive thread</string>
+    <string name="action_thread_menu">More thread actions</string>
+    <string name="action_go_back">Go back</string>
+    <string name="thread_archived">Thread archived</string>
+    <string name="thread_discarded">Empty thread discarded</string>
+    <string name="thread_restored">Thread restored</string>
+    <string name="thread_deleted">Thread deleted</string>
+    <string name="archive_busy_title">Stop and archive?</string>
+    <string name="archive_busy_body">This thread is still running or waiting for input. Stop it and archive it?</string>
+    <string name="action_stop_and_archive">Stop and archive</string>
+    <string name="delete_archived_title">Delete thread permanently?</string>
+    <string name="delete_archived_body">This can\'t be undone.</string>
+    <string name="archived_preview_label">Archived thread</string>
+    <string name="archived_preview_cant_open">Couldn\'t open this archived thread</string>
+    <string name="archived_preview_gone">It may have been restored or deleted on another device.</string>
+    <string name="question_unanswered">Not answered</string>
 </resources>

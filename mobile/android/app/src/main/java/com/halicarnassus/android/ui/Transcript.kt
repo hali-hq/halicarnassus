@@ -102,6 +102,12 @@ interface TranscriptActions {
 
     fun answerPermission(item: Long, allow: Boolean, remember: Boolean)
     fun answerQuestion(item: Long, answers: List<AnswerInfo>)
+
+    /**
+     * Nothing here can be answered (an archived thread's preview): prompts show
+     * as they were left, without their buttons.
+     */
+    val readOnly: Boolean get() = false
 }
 
 const val CONTENT_TYPE_GROUP_HEADER = 7
@@ -489,7 +495,9 @@ private fun ToolRow(
 ) {
     val colors = HalTheme.colors
     if (tool.questions.isNotEmpty()) {
-        if (tool.answers.isEmpty()) {
+        if (tool.answers.isEmpty() && actions.readOnly) {
+            AnsweredQuestions(tool, modifier, unanswered = true)
+        } else if (tool.answers.isEmpty()) {
             QuestionCard(id, tool, actions.failures, modifier) {
                 actions.answerQuestion(id, it)
             }
@@ -609,7 +617,7 @@ private fun ToolRow(
         }
     }
 
-    if (permission is PermissionState.Pending) {
+    if (permission is PermissionState.Pending && !actions.readOnly) {
         Surface(
             color = colors.warningCardBg,
             shape = HalTheme.shapes.menu,
@@ -1009,7 +1017,7 @@ private fun OptionRow(label: String, description: String, selected: Boolean, mul
 
 /** Answered questions collapse to a quiet Q → A summary matching desktop, with expandable details & images. */
 @Composable
-private fun AnsweredQuestions(tool: ToolView, modifier: Modifier) {
+private fun AnsweredQuestions(tool: ToolView, modifier: Modifier, unanswered: Boolean = false) {
     val colors = HalTheme.colors
     var openDetails by rememberSaveable { mutableStateOf(false) }
     val hasDetails = tool.input.isNotBlank() || tool.output != null
@@ -1039,7 +1047,7 @@ private fun AnsweredQuestions(tool: ToolView, modifier: Modifier) {
                 tint = colors.textFaint,
             )
             Text(
-                stringResource(R.string.question_answered),
+                stringResource(if (unanswered) R.string.question_unanswered else R.string.question_answered),
                 style = MaterialTheme.typography.labelLarge,
                 color = colors.textMuted,
                 modifier = Modifier.weight(1f),
@@ -1050,6 +1058,16 @@ private fun AnsweredQuestions(tool: ToolView, modifier: Modifier) {
                     contentDescription = null,
                     modifier = Modifier.size(16.dp),
                     tint = colors.textFaint,
+                )
+            }
+        }
+        if (unanswered) {
+            tool.questions.forEach { q ->
+                Text(
+                    q.question,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.textMuted,
+                    modifier = Modifier.padding(start = 22.dp),
                 )
             }
         }

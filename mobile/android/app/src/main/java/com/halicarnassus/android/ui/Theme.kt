@@ -294,6 +294,10 @@ private fun HalColors.toMaterialColorScheme(): ColorScheme {
             errorContainer = errorContainer,
             onErrorContainer = danger,
             scrim = Color(0x80000000),
+            // Snackbars and other inverse surfaces: never Material's baseline purple.
+            inverseSurface = text,
+            inverseOnSurface = appBg,
+            inversePrimary = DarkHalColors.accent,
         )
     } else {
         darkColorScheme(
@@ -327,6 +331,9 @@ private fun HalColors.toMaterialColorScheme(): ColorScheme {
             errorContainer = errorContainer,
             onErrorContainer = danger,
             scrim = Color(0x80000000),
+            inverseSurface = Color(0xFFEDE6D6),
+            inverseOnSurface = Color(0xFF18181B),
+            inversePrimary = Color(0xFF765A32),
         )
     }
 }

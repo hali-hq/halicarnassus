@@ -15,6 +15,9 @@ import com.halicarnassus.android.R
 import com.halicarnassus.android.ui.SceneData
 import com.halicarnassus.android.ui.toSceneData
 import com.halicarnassus.core.AnswerInfo
+import com.halicarnassus.core.ArchiveOutcome
+import com.halicarnassus.core.ArchivedPage
+import com.halicarnassus.core.ArchivedTranscript
 import com.halicarnassus.core.CapabilityNotice
 import com.halicarnassus.core.Changes
 import com.halicarnassus.core.ClientException
@@ -51,14 +54,17 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -120,7 +126,7 @@ class Machine internal constructor(
     /** The phone's Tailscale state, shared by every Mac. */
     val tailscaleOn: StateFlow<Boolean>,
     saved: Pairing?,
-) : Platform {
+) : Platform, ArchiveApi {
     private val timerToken = Any()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val wakes = Channel<Unit>(Channel.CONFLATED)
@@ -175,6 +181,26 @@ class Machine internal constructor(
 
     private val _threads = MutableStateFlow<Map<String, ThreadInfo>>(emptyMap())
     val threads: StateFlow<Map<String, ThreadInfo>> = _threads.asStateFlow()
+
+    /**
+     * The Mac takes the archive's calls (list pages, preview, restore, delete,
+     * archive), as it said when last connected. False until then, and with an
+     * older Mac.
+     */
+    private val _supportsArchive = MutableStateFlow(false)
+    val supportsArchive: StateFlow<Boolean> = _supportsArchive.asStateFlow()
+
+    /**
+     * Goes up each time the Mac's archive changed (a thread archived, restored
+     * or deleted, here or anywhere) and on each reconnect: archived lists read
+     * again when it moves. Archived threads never enter [threads].
+     */
+    private val _archiveRevision = MutableStateFlow(0L)
+    val archiveRevision: StateFlow<Long> = _archiveRevision.asStateFlow()
+
+    /** Threads this phone archived (or discarded), for the Project Hub to offer Undo. */
+    private val _archived = Channel<ArchivedNotice>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    val archived: Flow<ArchivedNotice> = _archived.receiveAsFlow()
 
     /**
      * Each project's opted-in phone panels, for the projects something has
@@ -275,7 +301,11 @@ class Machine internal constructor(
         changes.connection?.let { nextConn ->
             val wasConnected = _connection.value is ConnectionState.Connected
             _connection.value = nextConn
+            // Kept through a dropped connection, so the archive's controls don't come and go.
+            if (nextConn is ConnectionState.Connected) _supportsArchive.value = orNull { client.supportsArchive() } == true
             if (!wasConnected && nextConn is ConnectionState.Connected) {
+                // Whatever changed in the archive while away: read it again.
+                _archiveRevision.value++
                 loadingIcons.clear()
                 // Older Macs send no Catalog event: treat Connected as catalog known (empty)
                 // until a Catalog event arrives with panels.
@@ -283,6 +313,7 @@ class Machine internal constructor(
             }
         }
         changes.projects?.let { _projects.value = it }
+        if (changes.archiveChanged) _archiveRevision.value++
         changes.held?.let { _heldOps.value = applyHeldOps(_heldOps.value, it) }
         changes.catalog?.let {
             refreshPanels()
@@ -476,12 +507,14 @@ class Machine internal constructor(
         panelsByProject.values.forEach { it.flow.value = emptyList() }
         _appPanels.value = emptyList()
         _catalogLoaded.value = false
+        _supportsArchive.value = false
         client.forget()
         disposed = true
         main.removeCallbacksAndMessages(timerToken)
         scope.cancel()
         transport.closeAll()
         returnedDrafts.clear()
+        threadNotes.clear()
         _pending.value = emptyList()
         _heldOps.value = emptyMap()
         client.close()
@@ -711,6 +744,34 @@ class Machine internal constructor(
 
     fun loadEarlier(thread: String) = quietly { client.loadEarlier(thread) }
 
+    // -----------------------------------------------------------------------
+    // The archive: read on demand, never followed like a live thread.
+
+    override suspend fun archivedThreads(project: String?, query: String?, limit: UInt, offset: UInt): ArchivedPage =
+        live { client.archivedThreads(project, query, limit, offset) }
+
+    override suspend fun openArchived(thread: String, archiveGen: ULong, last: UInt): ArchivedTranscript =
+        live { client.openArchived(thread, archiveGen, last) }
+
+    override suspend fun earlierArchived(thread: String, archiveGen: ULong, before: Long, count: UInt): ArchivedTranscript =
+        live { client.earlierArchived(thread, archiveGen, before, count) }
+
+    /**
+     * Archive [thread] ([force]: stop it first if it's busy). One archived
+     * (or dropped, when empty) is announced on [archived], for the hub's Undo.
+     */
+    override suspend fun archiveThread(thread: String, force: Boolean): ArchiveOutcome {
+        val outcome = live { client.archiveThread(thread, force) }
+        _archived.trySend(ArchivedNotice(thread, outcome.takeIf { it.archived }?.archiveGen, SystemClock.elapsedRealtime()))
+        return outcome
+    }
+
+    override suspend fun unarchiveThread(thread: String, archiveGen: ULong) =
+        live { client.unarchiveThread(thread, archiveGen) }
+
+    override suspend fun deleteArchivedThread(thread: String, archiveGen: ULong) =
+        live { client.deleteArchivedThread(thread, archiveGen) }
+
     /** The models a new thread in `cwd` can use; its project's default is marked. */
     suspend fun models(cwd: String?): List<ModelInfo> = live { client.models(cwd) }
 
@@ -786,6 +847,41 @@ class Machine internal constructor(
             _notices.tryEmit(e.message.orEmpty())
         }
     }
+
+    /**
+     * Undo archiving: restore it here, not on the screen that offered it, so
+     * leaving that screen mid-call doesn't drop it. A refusal is a notice.
+     */
+    fun undoArchive(thread: String, archiveGen: ULong) {
+        scope.launch {
+            try {
+                unarchiveThread(thread, archiveGen)
+            } catch (e: ClientException) {
+                _notices.tryEmit(e.message.orEmpty())
+            }
+        }
+    }
+
+    /**
+     * Tell the user [text] on the Project Hub once it shows again (after a
+     * screen over it closes): kept until it's read, unlike [notices].
+     */
+    fun noticeForHub(text: String) {
+        _hubNotices.trySend(text)
+    }
+
+    private val _hubNotices = Channel<String>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    val hubNotices: Flow<String> = _hubNotices.receiveAsFlow()
+
+    /** Something to say on [thread]'s conversation when it next opens ("Thread restored"). */
+    private val threadNotes = HashMap<String, String>()
+
+    fun noteForThread(thread: String, text: String) {
+        threadNotes[thread] = text
+    }
+
+    /** [noteForThread]'s text for [thread], once. */
+    fun takeThreadNote(thread: String): String? = threadNotes.remove(thread)
 
     /** The text of a failed or cancelled send for this draft, once. */
     fun takeDraft(key: String): ReturnedDraft? = returnedDrafts.remove(key)
