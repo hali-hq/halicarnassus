@@ -71,7 +71,12 @@ impl HandedOverStates {
     /// the copy's, not its own.
     fn take(&mut self, source: &str, id: &str, hidden: bool) -> Option<String> {
         match &mut self.by_source {
-            Some(by_source) => by_source.remove(source),
+            Some(by_source) => {
+                if !hidden {
+                    self.by_id.remove(id);
+                }
+                by_source.remove(source)
+            }
             None if hidden => None,
             None => self.by_id.remove(id),
         }
@@ -82,6 +87,11 @@ static HANDED_OVER_STATE: LazyLock<Mutex<HandedOverStates>> = LazyLock::new(Defa
 
 pub fn set_handed_over_state(states: HandedOverStates) {
     *HANDED_OVER_STATE.lock().unwrap_or_else(PoisonError::into_inner) = states;
+}
+
+/// Discard any handed-over state that no plugin claimed during startup.
+fn clear_handed_over_state() {
+    *HANDED_OVER_STATE.lock().unwrap_or_else(PoisonError::into_inner) = HandedOverStates::default();
 }
 
 /// Names a plugin by where it comes from, for handing its state over
@@ -123,6 +133,19 @@ pub fn collect_states(cx: &mut App) -> HandedOverStates {
                 by_id.insert(id, state.clone());
             }
             by_source.insert(source, state);
+        }
+    }
+    // Carry forward any handed-over state that a still-building startup plugin
+    // hasn't consumed yet, so a second restart in place doesn't drop it.
+    {
+        let unconsumed = HANDED_OVER_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(pending_by_source) = &unconsumed.by_source {
+            for (source, state) in pending_by_source {
+                by_source.entry(source.clone()).or_insert_with(|| state.clone());
+            }
+        }
+        for (id, state) in &unconsumed.by_id {
+            by_id.entry(id.clone()).or_insert_with(|| state.clone());
         }
     }
     HandedOverStates { by_source: Some(by_source), by_id }
@@ -202,13 +225,6 @@ fn crate_name(manifest: &Path) -> Option<String> {
 
 /// (key, origin, source dir, wasm path) of every plugin on disk.
 type Found = (String, Origin, Option<PathBuf>, PathBuf);
-
-fn discover(projects: &[PathBuf]) -> Vec<PluginEntry> {
-    find_plugins(projects)
-        .into_iter()
-        .map(|(key, origin, dir, wasm)| PluginEntry::new(key, origin, dir, wasm))
-        .collect()
-}
 
 /// Every plugin there is: built-ins, the user's, and those of `projects`
 /// (trusted projects only; see [`project_plugins`]).
@@ -562,10 +578,12 @@ async fn probe_sources(mut wake: UnboundedReceiver<()>, cx: &mut AsyncApp) {
 
 // ---- Building ----------------------------------------------------------------------
 
+#[derive(Clone)]
 struct BuildJob {
     key: String,
     origin: Origin,
     dir: PathBuf,
+    wasm: PathBuf,
 }
 
 /// Run cargo for one crate (or several built-ins at once). Blocking.
@@ -642,8 +660,23 @@ fn summarize_errors(stderr: &str) -> String {
     lines[start..].iter().take(80).copied().collect::<Vec<_>>().join("\n")
 }
 
-/// A build job's crate and where it's from, and how building it went.
-type BuildResult = (String, Origin, Result<(), String>);
+/// A build job's crate and where it's from, how building it went, and the built
+/// `.wasm`'s modification time on success (read off the main thread).
+type BuildResult = (String, Origin, Result<Option<SystemTime>, String>);
+
+fn build_non_builtin(toolchain: &Toolchain, job: &BuildJob) -> Result<Option<SystemTime>, String> {
+    let built = match (job.origin, job.dir.ancestors().nth(3), job.dir.file_name()) {
+        // `<root>/.halicarnassus/plugins/<crate>`, built from this
+        // instance's tree for the project, made now (`project_build_tree`).
+        (Origin::Project, Some(root), Some(name)) => {
+            project_build_tree(root).map(|plugins| (plugins.join(name), project_target_dir(root)))
+        }
+        _ => Ok((job.dir.clone(), user_target_dir())),
+    };
+    built
+        .and_then(|(dir, target)| run_cargo(toolchain, &dir.join("Cargo.toml"), &target, &[]))
+        .map(|()| mtime(&job.wasm))
+}
 
 /// Build jobs; returns each crate's result. Built-ins go in one cargo run
 /// (falling back to one per crate to pin failures on the right plugin).
@@ -655,29 +688,28 @@ fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<BuildResult> {
         let target = root.join("target");
         let packages: Vec<String> = builtins.iter().map(|j| j.key.clone()).collect();
         match run_cargo(toolchain, &manifest, &target, &packages) {
-            Ok(()) => results.extend(packages.into_iter().map(|p| (p, Origin::Builtin, Ok(())))),
-            Err(err) if packages.len() == 1 => {
-                results.push((packages[0].clone(), Origin::Builtin, Err(err)));
+            Ok(()) => {
+                results.extend(
+                    builtins
+                        .into_iter()
+                        .map(|j| (j.key.clone(), Origin::Builtin, Ok(mtime(&j.wasm)))),
+                );
+            }
+            Err(err) if builtins.len() == 1 => {
+                results.push((builtins[0].key.clone(), Origin::Builtin, Err(err)));
             }
             Err(_) => {
-                for package in packages {
+                for job in builtins {
                     let result =
-                        run_cargo(toolchain, &manifest, &target, std::slice::from_ref(&package));
-                    results.push((package, Origin::Builtin, result));
+                        run_cargo(toolchain, &manifest, &target, std::slice::from_ref(&job.key))
+                            .map(|()| mtime(&job.wasm));
+                    results.push((job.key.clone(), Origin::Builtin, result));
                 }
             }
         }
     }
     for job in jobs.iter().filter(|j| j.origin != Origin::Builtin) {
-        let built = match (job.origin, job.dir.ancestors().nth(3), job.dir.file_name()) {
-            // `<root>/.halicarnassus/plugins/<crate>`, built from this
-            // instance's tree for the project, made now (`project_build_tree`).
-            (Origin::Project, Some(root), Some(name)) => project_build_tree(root)
-                .map(|plugins| (plugins.join(name), project_target_dir(root))),
-            _ => Ok((job.dir.clone(), user_target_dir())),
-        };
-        let result = built
-            .and_then(|(dir, target)| run_cargo(toolchain, &dir.join("Cargo.toml"), &target, &[]));
+        let result = build_non_builtin(toolchain, job);
         results.push((job.key.clone(), job.origin, result));
     }
     results
@@ -685,62 +717,193 @@ fn build_all(toolchain: &Toolchain, jobs: &[BuildJob]) -> Vec<BuildResult> {
 
 // ---- Loading -------------------------------------------------------------------------
 
+/// Whether a stale startup plugin may build in the background after the app
+/// becomes interactive: only unrelated user plugins and project plugins.
+///
+/// Built-ins and customized copies of built-ins build before initial load so
+/// manifest ID ownership (`id_holder`), customized-copy shadowing, held init
+/// effects, and legacy grant migration (`legacy_grantee`) stay strictly
+/// deterministic.
+fn can_defer_startup_build(entry: &PluginEntry, registry: &PluginRegistry) -> bool {
+    match entry.origin {
+        Origin::Builtin => false,
+        Origin::User => {
+            !registry.entries.iter().any(|b| b.origin == Origin::Builtin && b.key == entry.key)
+        }
+        Origin::Project => true,
+    }
+}
+
+/// Identifies one plugin entry in [`PluginRegistry::entries`].
+type PluginKey = (String, Origin);
+
+/// Partition initial startup load keys into:
+/// - `ready`: loaded before `r.ready = true` (all built-ins, all customized
+///   copies of built-ins, and any leading non-stale user/project plugins that
+///   precede the first deferred build),
+/// - `tail`: loaded in exact `entries` order once deferred builds complete.
+///
+/// Keeping every non-copy entry after the first deferred plugin (including all
+/// project plugins and later user plugins) in `tail` preserves deterministic
+/// `id_holder` ownership and `load_kv` isolation: a stale user plugin never
+/// loses its manifest ID or storage to a plugin that sorts after it.
+fn split_startup_keys(
+    entries: &[PluginEntry],
+    deferred_builds: &BTreeSet<PluginKey>,
+) -> (Vec<PluginKey>, Vec<PluginKey>) {
+    let mut ready = Vec::new();
+    let mut tail = Vec::new();
+    let mut seen_deferred = false;
+    for entry in entries {
+        let key = (entry.key.clone(), entry.origin);
+        let is_builtin_or_copy = match entry.origin {
+            Origin::Builtin => true,
+            Origin::User => {
+                entries.iter().any(|b| b.origin == Origin::Builtin && b.key == entry.key)
+            }
+            Origin::Project => false,
+        };
+        if is_builtin_or_copy {
+            ready.push(key);
+        } else if seen_deferred || deferred_builds.contains(&key) {
+            seen_deferred = true;
+            tail.push(key);
+        } else {
+            ready.push(key);
+        }
+    }
+    (ready, tail)
+}
+
+fn prune_compile_cache(cx: &AsyncApp) {
+    // Every plugin has claimed its build's cache entry by now.
+    cx.background_spawn(async {
+        let (files, bytes) = super::compile_cache::prune(&super::compile_cache::dir());
+        if files > 0 {
+            log!("[plugins] pruned {files} unused compiled builds ({} MB)", bytes >> 20);
+        }
+    })
+    .detach();
+}
+
+fn set_startup_fatal(message: String, cx: &mut AsyncApp) {
+    cx.update(|cx| {
+        cx.update_global::<PluginRegistry, _>(|r, _| {
+            r.fatal = Some(message);
+            r.ready = true;
+        });
+        registry::plugins_changed(cx);
+    });
+}
+
 /// Discover plugins, build what's stale, load everything, then keep watching.
 pub fn start(cx: &mut App) {
-    if let Err(err) = runtime::runtime() {
-        cx.update_global::<PluginRegistry, _>(|r, _| {
-            r.fatal = Some(format!("{err:#}"));
-            r.ready = true;
-        });
-        return;
-    }
-    prepare_user_plugins();
     let (projects, unasked) = project_folders(cx);
-    let entries = discover(&projects);
-    let projects_seen = projects;
-    if entries.is_empty() {
-        cx.update_global::<PluginRegistry, _>(|r, _| {
-            r.fatal = Some("No plugins were found (looked in the app's plugins folder and your plugin folder).".into());
-            r.ready = true;
-        });
-        return;
-    }
-    cx.update_global::<PluginRegistry, _>(|r, _| r.entries = entries);
-    registry::update_active_cwd(cx);
     let (probe_tx, probe_rx) = unbounded();
     let (pass_tx, pass_rx) = unbounded();
     observe_inputs(&pass_tx, cx);
-    cx.spawn(async move |cx| probe_sources(probe_rx, cx).await).detach();
+    // Scan untrusted project folders independently — newly trusted projects are
+    // picked up by `watch` once the user approves them.
+    if !unasked.is_empty() {
+        cx.spawn(async move |cx| ask_about_projects(unasked, cx).await).detach();
+    }
     cx.spawn(async move |cx| {
-        ask_about_projects(unasked, cx).await;
-        let keys: Vec<(String, Origin)> = cx.update(|cx| {
-            cx.global::<PluginRegistry>()
-                .entries
-                .iter()
-                .map(|e| (e.key.clone(), e.origin))
-                .collect()
+        // Initialize the wasmtime runtime, refresh the standalone SDK copy, and
+        // discover plugin folders off the main thread so window opening isn't
+        // delayed by filesystem scans or engine setup.
+        let projects_for_discover = projects.clone();
+        let prepared = cx
+            .background_spawn(async move {
+                runtime::runtime().map_err(|err| format!("{err:#}"))?;
+                prepare_user_plugins();
+                Ok::<_, String>(find_plugins(&projects_for_discover))
+            })
+            .await;
+        let found = match prepared {
+            Ok(found) if !found.is_empty() => found,
+            Ok(_) => {
+                set_startup_fatal(
+                    "No plugins were found (looked in the app's plugins folder and your plugin \
+                     folder)."
+                        .into(),
+                    cx,
+                );
+                return;
+            }
+            Err(err) => {
+                set_startup_fatal(err, cx);
+                return;
+            }
+        };
+        let entries: Vec<PluginEntry> = found
+            .into_iter()
+            .map(|(key, origin, dir, wasm)| PluginEntry::new(key, origin, dir, wasm))
+            .collect();
+        cx.update(|cx| {
+            cx.update_global::<PluginRegistry, _>(|r, _| r.entries = entries);
+            registry::update_active_cwd(cx);
         });
-        rebuild_stale(cx, Which::All).await;
-        for (key, origin) in keys {
-            load(&key, origin, cx).await;
+        cx.spawn(async move |cx| probe_sources(probe_rx, cx).await).detach();
+
+        let stale = find_stale(cx, Which::All).await;
+        let (deferred_stale, blocking_stale): (Vec<_>, Vec<_>) = cx.update(|cx| {
+            let registry = cx.global::<PluginRegistry>();
+            stale.into_iter().partition(|(job, _)| {
+                registry
+                    .entries
+                    .iter()
+                    .find(|e| e.key == job.key && e.origin == job.origin)
+                    .is_some_and(|e| can_defer_startup_build(e, registry))
+            })
+        });
+        // Claim deferred builds up front so `watch` and `hal build` wait for
+        // them instead of starting a duplicate cargo invocation.
+        let deferred_jobs = claim_builds(deferred_stale, cx);
+        let deferred_keys: BTreeSet<(String, Origin)> =
+            deferred_jobs.iter().map(|(j, _)| (j.key.clone(), j.origin)).collect();
+
+        if !blocking_stale.is_empty() {
+            run_stale_builds(blocking_stale, cx).await;
         }
+
+        let (ready_keys, tail_keys) = cx.update(|cx| {
+            let registry = cx.global::<PluginRegistry>();
+            split_startup_keys(&registry.entries, &deferred_keys)
+        });
+        load_batch(ready_keys, cx).await;
+
         cx.update(|cx| {
             release_held_effects(cx);
-            cx.update_global::<PluginRegistry, _>(|r, _| r.ready = true);
-            crate::processes::grants::drop_legacy(cx);
+            cx.update_global::<PluginRegistry, _>(|r, _| {
+                r.startup_pending = tail_keys.iter().cloned().collect();
+                r.ready = true;
+            });
+            if tail_keys.is_empty() {
+                crate::processes::grants::drop_legacy(cx);
+                clear_handed_over_state();
+            }
             registry::plugins_changed(cx);
         });
-        // Every plugin has claimed its build's cache entry by now.
-        cx.background_spawn(async {
-            let (files, bytes) = super::compile_cache::prune(&super::compile_cache::dir());
-            if files > 0 {
-                log!("[plugins] pruned {files} unused compiled builds ({} MB)", bytes >> 20);
-            }
-        })
-        .detach();
+
+        if tail_keys.is_empty() {
+            prune_compile_cache(cx);
+        } else {
+            cx.spawn(async move |cx| {
+                run_deferred_startup_builds(deferred_jobs, tail_keys, cx).await;
+                cx.update(|cx| {
+                    cx.update_global::<PluginRegistry, _>(|r, _| r.startup_pending.clear());
+                    crate::processes::grants::drop_legacy(cx);
+                    clear_handed_over_state();
+                    registry::plugins_changed(cx);
+                });
+                prune_compile_cache(cx);
+            })
+            .detach();
+        }
+
         check_updates(cx).await;
         let wakes = Wakes { pass: pass_tx, probe: probe_tx };
-        watch(projects_seen, pass_rx, wakes, cx).await;
+        watch(projects, pass_rx, wakes, cx).await;
     })
     .detach();
 }
@@ -764,9 +927,10 @@ fn live(entry: &PluginEntry, registry: &PluginRegistry, config: &UiConfig) -> bo
         .is_some_and(|id| config.live_reload.contains(id))
 }
 
-/// Build the plugins `which` names whose sources are newer than their last
-/// build. Marks them building meanwhile.
-async fn rebuild_stale(cx: &mut AsyncApp, which: Which) -> Vec<(String, Origin)> {
+const MISSING_TOOLCHAIN_ERROR: &str = "There's no Rust toolchain to build this plugin's source \
+    with. Open Plugins and click Install toolchain.";
+
+async fn find_stale(cx: &mut AsyncApp, which: Which) -> Vec<(BuildJob, Option<SystemTime>)> {
     let candidates: Vec<(String, Origin, PathBuf, PathBuf, Option<SystemTime>)> = cx.update(|cx| {
         let registry = cx.global::<PluginRegistry>();
         let config = cx.global::<UiConfig>();
@@ -791,54 +955,105 @@ async fn rebuild_stale(cx: &mut AsyncApp, which: Which) -> Vec<(String, Origin)>
             })
             .collect()
     });
-    let stale: Vec<(BuildJob, Option<SystemTime>)> = cx
-        .background_spawn(async move {
-            candidates
-                .into_iter()
-                .filter_map(|(key, origin, dir, wasm, built)| {
-                    let newest = newest_source_mtime(&dir, sdk_for(origin).as_deref());
-                    let wasm_time = mtime(&wasm);
-                    // Never rebuild sources we already tried (a failed
-                    // first build would otherwise retry on every tick).
-                    let untried = built.is_none_or(|b| newest.is_some_and(|src| src > b));
-                    let stale = match (newest, wasm_time) {
-                        (_, None) => untried,
-                        (Some(src), Some(bin)) => src > bin && untried,
-                        (None, Some(_)) => false,
-                    };
-                    stale.then_some((BuildJob { key, origin, dir }, newest))
-                })
-                .collect()
-        })
-        .await;
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    cx.background_spawn(async move {
+        candidates
+            .into_iter()
+            .filter_map(|(key, origin, dir, wasm, built)| {
+                let newest = newest_source_mtime(&dir, sdk_for(origin).as_deref());
+                let wasm_time = mtime(&wasm);
+                // Never rebuild sources we already tried (a failed
+                // first build would otherwise retry on every tick).
+                let untried = built.is_none_or(|b| newest.is_some_and(|src| src > b));
+                let stale = match (newest, wasm_time) {
+                    (_, None) => untried,
+                    (Some(src), Some(bin)) => src > bin && untried,
+                    (None, Some(_)) => false,
+                };
+                stale.then_some((BuildJob { key, origin, dir, wasm }, newest))
+            })
+            .collect()
+    })
+    .await
+}
+
+/// Record the missing-toolchain error on each entry in `stale`.
+///
+/// When `owned_building` is `false` (jobs were not claimed yet), entries that
+/// another pass has already claimed (`entry.building`) are left untouched.
+/// When `owned_building` is `true` (caller holds `entry.building`), `building`
+/// stays set until the caller finishes any fallback load and clears it.
+fn mark_missing_toolchain(
+    stale: &[(BuildJob, Option<SystemTime>)],
+    owned_building: bool,
+    cx: &mut AsyncApp,
+) {
+    cx.update(|cx| {
+        let changed = cx.update_global::<PluginRegistry, _>(|registry, _| {
+            let mut changed = false;
+            for (job, _) in stale {
+                let Some(entry) = registry
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.key == job.key && e.origin == job.origin)
+                else {
+                    continue;
+                };
+                if !owned_building && entry.building {
+                    continue;
+                }
+                if entry.error.as_deref() != Some(MISSING_TOOLCHAIN_ERROR)
+                    || !entry.last_build_failed
+                {
+                    entry.error = Some(MISSING_TOOLCHAIN_ERROR.into());
+                    entry.last_build_failed = true;
+                    changed = true;
+                }
+            }
+            changed
+        });
+        if changed {
+            registry::bump_epoch(cx);
+        }
+    });
+}
+
+fn clear_building_flags(keys: &[(String, Origin)], cx: &mut AsyncApp) {
+    if keys.is_empty() {
+        return;
+    }
+    cx.update(|cx| {
+        let changed = cx.update_global::<PluginRegistry, _>(|registry, _| {
+            let mut changed = false;
+            for (key, origin) in keys {
+                if let Some(entry) =
+                    registry.entries.iter_mut().find(|e| e.key == *key && e.origin == *origin)
+                    && entry.building
+                {
+                    entry.building = false;
+                    changed = true;
+                }
+            }
+            changed
+        });
+        if changed {
+            registry::bump_epoch(cx);
+        }
+    });
+}
+
+/// Claim build jobs in one step: another pass (the watcher, `hal build`) may
+/// have started building one of them while we were checking.
+fn claim_builds(
+    stale: Vec<(BuildJob, Option<SystemTime>)>,
+    cx: &mut AsyncApp,
+) -> Vec<(BuildJob, Option<SystemTime>)> {
     if stale.is_empty() {
         return Vec::new();
     }
-    let Some(toolchain) = cx.update(|cx| toolchain::current(cx)) else {
-        // Nothing to build with: keep running what's there, and say why
-        // changes aren't showing up.
-        cx.update(|cx| {
-            cx.update_global::<PluginRegistry, _>(|registry, _| {
-                for (job, _) in &stale {
-                    if let Some(entry) = registry
-                        .entries
-                        .iter_mut()
-                        .find(|e| e.key == job.key && e.origin == job.origin)
-                    {
-                        entry.error = Some(
-                            "There's no Rust toolchain to build this plugin's source with. Open \
-                             Plugins and click Install toolchain."
-                                .into(),
-                        );
-                    }
-                }
-            });
-        });
-        return Vec::new();
-    };
-    // Claim the jobs in one step: another pass (the watcher, `hal build`) may
-    // have started building one of them while we were checking.
-    let stale: Vec<(BuildJob, Option<SystemTime>)> = cx.update(|cx| {
+    cx.update(|cx| {
         let claimed = cx.update_global::<PluginRegistry, _>(|registry, _| {
             stale
                 .into_iter()
@@ -864,21 +1079,66 @@ async fn rebuild_stale(cx: &mut AsyncApp, which: Which) -> Vec<(String, Origin)>
         });
         registry::bump_epoch(cx);
         claimed
-    });
+    })
+}
+
+fn apply_build_result(
+    registry: &mut PluginRegistry,
+    job: &BuildJob,
+    newest: Option<SystemTime>,
+    result: Option<Result<Option<SystemTime>, String>>,
+    clear_building: bool,
+) -> bool {
+    let Some(entry) =
+        registry.entries.iter_mut().find(|e| e.key == job.key && e.origin == job.origin)
+    else {
+        return false;
+    };
+    if clear_building {
+        entry.building = false;
+    }
+    entry.built_mtime = newest;
+    match result {
+        Some(Ok(fresh_mtime)) => {
+            entry.error = None;
+            entry.last_build_failed = false;
+            entry.fresh_mtime = fresh_mtime;
+            true
+        }
+        Some(Err(err)) => {
+            entry.error = Some(format!("Build failed:\n{err}"));
+            entry.last_build_failed = true;
+            false
+        }
+        None => false,
+    }
+}
+
+async fn run_stale_builds(
+    stale: Vec<(BuildJob, Option<SystemTime>)>,
+    cx: &mut AsyncApp,
+) -> Vec<(String, Origin)> {
     if stale.is_empty() {
         return Vec::new();
     }
-    let jobs: Vec<BuildJob> = stale
-        .iter()
-        .map(|(j, _)| BuildJob { key: j.key.clone(), origin: j.origin, dir: j.dir.clone() })
-        .collect();
+    let Some(toolchain) = toolchain::wait(cx).await else {
+        // Nothing to build with: keep running what's there, and say why
+        // changes aren't showing up.
+        mark_missing_toolchain(&stale, false, cx);
+        return Vec::new();
+    };
+    let stale = claim_builds(stale, cx);
+    if stale.is_empty() {
+        return Vec::new();
+    }
+    let jobs: Vec<BuildJob> = stale.iter().map(|(j, _)| j.clone()).collect();
     let names: Vec<&str> = jobs.iter().map(|j| j.key.as_str()).collect();
     log!("[plugins] building {}", names.join(", "));
     let started = std::time::Instant::now();
     let results = cx.background_spawn(async move { build_all(&toolchain, &jobs) }).await;
     for (key, _, result) in &results {
         match result {
-            Ok(()) => {
+            Ok(_) => {
                 plugin_log!(key, "[plugins] built {key} in {:.1}s", started.elapsed().as_secs_f32())
             }
             Err(err) => plugin_log!(key, "[plugins] {key} failed to build:\n{err}"),
@@ -893,27 +1153,8 @@ async fn rebuild_stale(cx: &mut AsyncApp, which: Which) -> Vec<(String, Origin)>
                     .iter()
                     .find(|(k, o, _)| *k == job.key && *o == job.origin)
                     .map(|(.., r)| r.clone());
-                let Some(entry) = registry
-                    .entries
-                    .iter_mut()
-                    .find(|e| e.key == job.key && e.origin == job.origin)
-                else {
-                    continue;
-                };
-                entry.building = false;
-                entry.built_mtime = *newest;
-                match result {
-                    Some(Ok(())) => {
-                        entry.error = None;
-                        entry.last_build_failed = false;
-                        entry.fresh_mtime = mtime(&entry.wasm_path);
-                        built.push((job.key.clone(), job.origin));
-                    }
-                    Some(Err(err)) => {
-                        entry.error = Some(format!("Build failed:\n{err}"));
-                        entry.last_build_failed = true;
-                    }
-                    None => {}
+                if apply_build_result(registry, job, *newest, result, true) {
+                    built.push((job.key.clone(), job.origin));
                 }
             }
         });
@@ -922,30 +1163,124 @@ async fn rebuild_stale(cx: &mut AsyncApp, which: Which) -> Vec<(String, Origin)>
     built
 }
 
-/// Compile (off the main thread) and swap in the current build of a plugin,
-/// carrying its state over from the running instance.
-async fn load(key: &str, origin: Origin, cx: &mut AsyncApp) {
-    let wasm = cx.update(|cx| {
-        cx.global::<PluginRegistry>()
-            .entries
-            .iter()
-            .find(|e| e.key == key && e.origin == origin)
-            .map(|e| e.wasm_path.clone())
-    });
-    let Some(wasm) = wasm else { return };
-    let Some(wasm_mtime) = mtime(&wasm) else { return };
-    let key_owned = key.to_owned();
-    cx.update(|cx| {
-        cx.update_global::<PluginRegistry, _>(|r, _| {
-            if let Some(e) = r.entries.iter_mut().find(|e| e.key == key_owned && e.origin == origin)
-            {
-                e.loaded_mtime = Some(wasm_mtime);
+struct DeferredBuildOutcome {
+    job: BuildJob,
+    newest: Option<SystemTime>,
+    result: Result<Option<SystemTime>, String>,
+    elapsed: Duration,
+}
+
+/// Build already-claimed non-copy user/project startup plugins in the
+/// background, loading `tail_keys` in exact `entries` order so manifest ID
+/// ownership stays deterministic. Keeps `building = true` on each claimed
+/// plugin until its `load` completes so concurrent `publish`/`watch` passes
+/// cannot double-load it.
+async fn run_deferred_startup_builds(
+    claimed: Vec<(BuildJob, Option<SystemTime>)>,
+    tail_keys: Vec<PluginKey>,
+    cx: &mut AsyncApp,
+) {
+    let claimed_keys: Vec<PluginKey> =
+        claimed.iter().map(|(j, _)| (j.key.clone(), j.origin)).collect();
+    let Some(toolchain) = toolchain::wait(cx).await else {
+        mark_missing_toolchain(&claimed, true, cx);
+        load_batch(tail_keys, cx).await;
+        clear_building_flags(&claimed_keys, cx);
+        return;
+    };
+    let names: Vec<&str> = claimed.iter().map(|(j, _)| j.key.as_str()).collect();
+    log!("[plugins] building {} in background", names.join(", "));
+    let deferred_set: BTreeSet<PluginKey> = claimed_keys.iter().cloned().collect();
+    let (tx, mut rx) = unbounded();
+    cx.background_spawn(async move {
+        for (job, newest) in claimed {
+            let started = std::time::Instant::now();
+            let result = build_non_builtin(&toolchain, &job);
+            let elapsed = started.elapsed();
+            if tx.unbounded_send(DeferredBuildOutcome { job, newest, result, elapsed }).is_err() {
+                break;
             }
-        })
-    });
-    let compiled = cx
-        .background_spawn(async move { runtime::runtime().and_then(|rt| rt.compile(&wasm)) })
-        .await;
+        }
+    })
+    .detach();
+    let mut ready_results: HashMap<PluginKey, DeferredBuildOutcome> = HashMap::new();
+    let mut pending_fresh: Vec<PluginKey> = Vec::new();
+    for key in tail_keys {
+        if !deferred_set.contains(&key) {
+            pending_fresh.push(key);
+            continue;
+        }
+        if !pending_fresh.is_empty() {
+            let batch = std::mem::take(&mut pending_fresh);
+            load_batch(batch.clone(), cx).await;
+            cx.update(|cx| {
+                cx.update_global::<PluginRegistry, _>(|r, _| {
+                    for k in &batch {
+                        r.startup_pending.remove(k);
+                    }
+                });
+            });
+        }
+        while !ready_results.contains_key(&key) {
+            let Some(item) = rx.next().await else { break };
+            let item_key = (item.job.key.clone(), item.job.origin);
+            ready_results.insert(item_key, item);
+        }
+        if let Some(DeferredBuildOutcome { job, newest, result, elapsed }) =
+            ready_results.remove(&key)
+        {
+            match &result {
+                Ok(_) => plugin_log!(
+                    job.key,
+                    "[plugins] built {} in {:.1}s",
+                    job.key,
+                    elapsed.as_secs_f32()
+                ),
+                Err(err) => plugin_log!(job.key, "[plugins] {} failed to build:\n{err}", job.key),
+            }
+            cx.update(|cx| {
+                cx.update_global::<PluginRegistry, _>(|registry, _| {
+                    // Keep `building = true` until `load` finishes so `publish`
+                    // and `watch` don't race to load the same build twice.
+                    apply_build_result(registry, &job, newest, Some(result), false);
+                });
+                registry::bump_epoch(cx);
+            });
+            load(&job.key, job.origin, cx).await;
+        }
+        cx.update(|cx| {
+            cx.update_global::<PluginRegistry, _>(|registry, _| {
+                if let Some(entry) =
+                    registry.entries.iter_mut().find(|e| e.key == key.0 && e.origin == key.1)
+                {
+                    entry.building = false;
+                }
+                registry.startup_pending.remove(&key);
+            });
+            registry::bump_epoch(cx);
+        });
+    }
+    if !pending_fresh.is_empty() {
+        load_batch(pending_fresh, cx).await;
+    }
+    // Defensive cleanup in case the background build task ended early.
+    clear_building_flags(&claimed_keys, cx);
+}
+
+/// Build the plugins `which` names whose sources are newer than their last
+/// build. Marks them building meanwhile.
+async fn rebuild_stale(cx: &mut AsyncApp, which: Which) -> Vec<(String, Origin)> {
+    let stale = find_stale(cx, which).await;
+    run_stale_builds(stale, cx).await
+}
+
+fn commit_loaded(
+    key: &str,
+    origin: Origin,
+    wasm_mtime: SystemTime,
+    compiled: anyhow::Result<(wasmtime::component::Component, bool)>,
+    cx: &mut AsyncApp,
+) {
     let key = key.to_owned();
     cx.update(|cx| {
         let (component, from_cache) = match compiled {
@@ -964,6 +1299,87 @@ async fn load(key: &str, origin: Origin, cx: &mut AsyncApp) {
         let build = LoadedBuild { wasm_mtime, fresh, from_cache };
         swap_in(&key, origin, &component, build, cx);
     });
+}
+
+/// Pre-compile every plugin in `keys` in parallel across background threads,
+/// persisting new `.cwasm` cache entries asynchronously off the critical path,
+/// then instantiate and `swap_in` on the main thread in exact `keys` order.
+async fn load_batch(keys: Vec<(String, Origin)>, cx: &mut AsyncApp) {
+    if keys.is_empty() {
+        return;
+    }
+    let targets: Vec<(String, Origin, PathBuf)> = cx.update(|cx| {
+        let registry = cx.global::<PluginRegistry>();
+        keys.into_iter()
+            .filter_map(|(key, origin)| {
+                let wasm = registry
+                    .entries
+                    .iter()
+                    .find(|e| e.key == key && e.origin == origin)
+                    .map(|e| e.wasm_path.clone())?;
+                Some((key, origin, wasm))
+            })
+            .collect()
+    });
+    if targets.is_empty() {
+        return;
+    }
+    // Read mtimes off the main thread, then record `loaded_mtime` BEFORE
+    // spawning compiles so concurrent `watch`/`publish` passes don't pick up
+    // the same build and run `init` twice.
+    let timed: Vec<(String, Origin, PathBuf, SystemTime)> = cx
+        .background_spawn(async move {
+            targets
+                .into_iter()
+                .filter_map(|(key, origin, wasm)| {
+                    let wasm_mtime = mtime(&wasm)?;
+                    Some((key, origin, wasm, wasm_mtime))
+                })
+                .collect()
+        })
+        .await;
+    if timed.is_empty() {
+        return;
+    }
+    cx.update(|cx| {
+        cx.update_global::<PluginRegistry, _>(|r, _| {
+            for (key, origin, _, wasm_mtime) in &timed {
+                if let Some(e) = r.entries.iter_mut().find(|e| e.key == *key && e.origin == *origin)
+                {
+                    e.loaded_mtime = Some(*wasm_mtime);
+                }
+            }
+        });
+    });
+    let bg = cx.background_executor().clone();
+    let tasks: Vec<_> = timed
+        .into_iter()
+        .map(|(key, origin, wasm, wasm_mtime)| {
+            let write_bg = bg.clone();
+            let task = cx.background_spawn(async move {
+                let compiled = runtime::runtime().and_then(|rt| rt.compile_deferred(&wasm)).map(
+                    |(component, from_cache, pending)| {
+                        if let Some(pending) = pending {
+                            write_bg.spawn(async move { pending.persist() }).detach();
+                        }
+                        (component, from_cache)
+                    },
+                );
+                (wasm_mtime, compiled)
+            });
+            (key, origin, task)
+        })
+        .collect();
+    for (key, origin, task) in tasks {
+        let (wasm_mtime, compiled) = task.await;
+        commit_loaded(&key, origin, wasm_mtime, compiled, cx);
+    }
+}
+
+/// Compile (off the main thread) and swap in the current build of a plugin,
+/// carrying its state over from the running instance.
+async fn load(key: &str, origin: Origin, cx: &mut AsyncApp) {
+    load_batch(vec![(key.to_owned(), origin)], cx).await;
 }
 
 fn swap_in(
@@ -1704,9 +2120,7 @@ pub fn reload_all(cx: &mut App) {
                 .collect()
         });
         rebuild_stale(cx, Which::All).await;
-        for (key, origin) in keys {
-            load(&key, origin, cx).await;
-        }
+        load_batch(keys, cx).await;
     })
     .detach();
 }
@@ -1937,7 +2351,7 @@ async fn check_updates(cx: &mut AsyncApp) {
     if pairs.is_empty() {
         return;
     }
-    let toolchain = cx.update(|cx| toolchain::current(cx));
+    let toolchain = toolchain::wait(cx).await;
     let outcomes: Vec<(String, Outcome)> = cx
         .background_spawn(async move {
             pairs
@@ -2665,5 +3079,235 @@ mod tests {
         for bad in ["", "a/b", "user notes", "user.notes\n"] {
             assert!(check_id(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn only_non_copy_user_and_project_plugins_defer_startup_build() {
+        let mut registry = PluginRegistry::default();
+        let entry = |key: &str, origin: Origin| {
+            PluginEntry::new(
+                key.into(),
+                origin,
+                Some(PathBuf::from(format!("/src/{key}"))),
+                PathBuf::from(format!("/wasm/{key}.wasm")),
+            )
+        };
+        registry.entries = vec![
+            entry("sidebar", Origin::Builtin),
+            entry("sidebar", Origin::User),
+            entry("custom-tool", Origin::User),
+            entry("repo-helper", Origin::Project),
+        ];
+
+        assert!(
+            !can_defer_startup_build(&registry.entries[0], &registry),
+            "built-ins must build before initial load"
+        );
+        assert!(
+            !can_defer_startup_build(&registry.entries[1], &registry),
+            "customized copies of built-ins must build before initial load"
+        );
+        assert!(
+            can_defer_startup_build(&registry.entries[2], &registry),
+            "unrelated user plugins may defer startup builds"
+        );
+        assert!(
+            can_defer_startup_build(&registry.entries[3], &registry),
+            "project plugins may defer startup builds"
+        );
+    }
+
+    #[test]
+    fn collect_states_preserves_unconsumed_handed_over_state() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(PluginRegistry::default());
+            cx.set_global(UiConfig::default());
+            set_handed_over_state(HandedOverStates {
+                by_source: Some(HashMap::from([(
+                    "user/custom-tool".into(),
+                    "pending-state".into(),
+                )])),
+                by_id: HashMap::from([("user.custom-tool".into(), "pending-state".into())]),
+            });
+
+            let collected = collect_states(cx);
+            assert_eq!(
+                collected
+                    .by_source
+                    .as_ref()
+                    .and_then(|m| m.get("user/custom-tool"))
+                    .map(String::as_str),
+                Some("pending-state"),
+                "unconsumed state for a still-building plugin survives a second restart"
+            );
+            assert_eq!(
+                collected.by_id.get("user.custom-tool").map(String::as_str),
+                Some("pending-state")
+            );
+
+            clear_handed_over_state();
+            let after_clear = collect_states(cx);
+            assert!(after_clear.by_id.is_empty());
+            assert!(after_clear.by_source.as_ref().is_none_or(HashMap::is_empty));
+        });
+    }
+
+    #[test]
+    fn split_startup_keys_preserves_order_and_keeps_copies_in_first_batch() {
+        let entry = |key: &str, origin: Origin| {
+            PluginEntry::new(
+                key.into(),
+                origin,
+                Some(PathBuf::from(format!("/src/{key}"))),
+                PathBuf::from(format!("/wasm/{key}.wasm")),
+            )
+        };
+        let entries = vec![
+            entry("about", Origin::Builtin),
+            entry("sidebar", Origin::Builtin),
+            entry("alpha-user", Origin::User), // fresh user before deferred
+            entry("beta-user", Origin::User),  // deferred stale user
+            entry("sidebar", Origin::User),    // customized copy sorting after deferred
+            entry("zeta-user", Origin::User),  // fresh user sorting after deferred
+            entry("repo-tool", Origin::Project), // fresh project sorting after deferred
+        ];
+        let deferred = BTreeSet::from([("beta-user".into(), Origin::User)]);
+
+        let (ready, tail) = split_startup_keys(&entries, &deferred);
+        assert_eq!(
+            ready,
+            vec![
+                ("about".into(), Origin::Builtin),
+                ("sidebar".into(), Origin::Builtin),
+                ("alpha-user".into(), Origin::User),
+                ("sidebar".into(), Origin::User),
+            ],
+            "built-ins, customized copies, and leading fresh user plugins load before ready"
+        );
+        assert_eq!(
+            tail,
+            vec![
+                ("beta-user".into(), Origin::User),
+                ("zeta-user".into(), Origin::User),
+                ("repo-tool".into(), Origin::Project),
+            ],
+            "everything after the first deferred user plugin waits in exact entry order"
+        );
+    }
+
+    #[test]
+    fn plugins_ready_waits_for_startup_pending_to_drain() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let registry = PluginRegistry {
+                ready: true,
+                startup_pending: BTreeSet::from([("custom-tool".into(), Origin::User)]),
+                ..Default::default()
+            };
+            cx.set_global(registry);
+
+            assert!(
+                !registry::plugins_ready(cx),
+                "plugins_ready stays false while deferred startup plugins are still pending"
+            );
+
+            cx.global_mut::<PluginRegistry>().startup_pending.clear();
+            assert!(registry::plugins_ready(cx));
+        });
+    }
+
+    #[test]
+    fn handed_over_state_take_clears_by_id_for_loaded_plugin() {
+        let mut states = HandedOverStates {
+            by_source: Some(HashMap::from([
+                ("builtin/sidebar".into(), "builtin-state".into()),
+                ("user/custom".into(), "custom-state".into()),
+            ])),
+            by_id: HashMap::from([
+                ("hal.sidebar".into(), "copy-state".into()),
+                ("user.custom".into(), "custom-state".into()),
+            ]),
+        };
+
+        // Hidden built-in keeps the copy's `by_id` entry untouched.
+        assert_eq!(
+            states.take("builtin/sidebar", "hal.sidebar", true).as_deref(),
+            Some("builtin-state")
+        );
+        assert!(states.by_id.contains_key("hal.sidebar"));
+
+        // Non-hidden plugin clears its own `by_id` entry too.
+        assert_eq!(
+            states.take("user/custom", "user.custom", false).as_deref(),
+            Some("custom-state")
+        );
+        assert!(!states.by_id.contains_key("user.custom"));
+    }
+
+    #[gpui::test]
+    async fn missing_toolchain_respects_building_ownership_and_marks_failed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let mut claimed_elsewhere = PluginEntry::new(
+                "other-tool".into(),
+                Origin::User,
+                Some(PathBuf::from("/src/other-tool")),
+                PathBuf::from("/wasm/other_tool.wasm"),
+            );
+            claimed_elsewhere.building = true;
+            let mut owned = PluginEntry::new(
+                "custom-tool".into(),
+                Origin::User,
+                Some(PathBuf::from("/src/custom-tool")),
+                PathBuf::from("/wasm/custom_tool.wasm"),
+            );
+            owned.building = true;
+            let mut registry = PluginRegistry::default();
+            registry.entries.push(claimed_elsewhere);
+            registry.entries.push(owned);
+            cx.set_global(registry);
+        });
+
+        let other_job = BuildJob {
+            key: "other-tool".into(),
+            origin: Origin::User,
+            dir: PathBuf::from("/src/other-tool"),
+            wasm: PathBuf::from("/wasm/other_tool.wasm"),
+        };
+        let owned_job = BuildJob {
+            key: "custom-tool".into(),
+            origin: Origin::User,
+            dir: PathBuf::from("/src/custom-tool"),
+            wasm: PathBuf::from("/wasm/custom_tool.wasm"),
+        };
+
+        // Unclaimed pass (`owned_building = false`) must not clobber another pass's `building`.
+        cx.spawn(async move |mut cx| mark_missing_toolchain(&[(other_job, None)], false, &mut cx))
+            .await;
+        // Owned pass (`owned_building = true`) records the error while keeping `building = true`
+        // until the caller clears it after any fallback load.
+        cx.spawn(async move |mut cx| mark_missing_toolchain(&[(owned_job, None)], true, &mut cx))
+            .await;
+
+        cx.update(|cx| {
+            let entries = &cx.global::<PluginRegistry>().entries;
+            assert!(entries[0].building, "unclaimed pass must leave another pass's building flag");
+            assert!(entries[0].error.is_none());
+
+            assert!(entries[1].building, "owned pass keeps building=true until fallback load ends");
+            assert!(entries[1].last_build_failed);
+            assert_eq!(entries[1].error.as_deref(), Some(MISSING_TOOLCHAIN_ERROR));
+        });
+
+        cx.spawn(async move |mut cx| {
+            clear_building_flags(&[("custom-tool".into(), Origin::User)], &mut cx);
+        })
+        .await;
+
+        cx.update(|cx| {
+            assert!(!cx.global::<PluginRegistry>().entries[1].building);
+        });
     }
 }

@@ -609,7 +609,7 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
         });
         let panel = match found {
             Ok(panel) => panel,
-            Err(_) if !cx.global::<registry::PluginRegistry>().ready => {
+            Err(_) if !registry::plugins_ready(cx) => {
                 return Err(Refused::NotOffered("The remote computer is still starting.".into()));
             }
             Err(why) => return Err(Refused::NotOffered(why)),
@@ -746,7 +746,7 @@ fn mount_slot(conn: u64, m: &mut Mount, slot: &proto::SlotOf, cx: &App) -> Resul
     // goes for the parent. Before the plugins have loaded (a restart in
     // place) it waits for them, drawing nothing yet.
     let checked = slot_panel(&panel, parent.form_factor, parent.project.as_deref(), cx);
-    let pending = checked.is_err() && !cx.global::<registry::PluginRegistry>().ready;
+    let pending = checked.is_err() && !registry::plugins_ready(cx);
     if !pending {
         checked.map_err(Refused::Error)?;
     }
@@ -1385,7 +1385,7 @@ fn encode(message: &ServerMessage) -> Result<String, String> {
 fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<String>, String> {
     let handle = key.1;
     if view.pending {
-        if !cx.global::<registry::PluginRegistry>().ready {
+        if !registry::plugins_ready(cx) {
             return Ok(Vec::new());
         }
         let panel = format!("{}/{}", view.plugin, view.surface);

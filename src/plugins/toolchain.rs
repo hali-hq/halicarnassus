@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-use gpui::{App, AppContext as _, Global};
+use gpui::{App, AppContext as _, BorrowAppContext as _, Global};
 
 use super::registry;
 use crate::store;
@@ -69,20 +69,54 @@ pub(super) fn shell_quote(s: &str) -> String {
 
 #[derive(Clone, Debug)]
 pub enum State {
+    /// Initial startup detection is still running off the main thread.
+    Detecting,
     Ready(Toolchain),
     Missing(String),
     Installing(String),
     Failed(String),
 }
 
-pub struct ToolchainStatus(pub State);
+pub struct ToolchainStatus {
+    pub state: State,
+    /// Waiters blocked on initial startup detection ([`wait`]).
+    waiters: Vec<futures::channel::oneshot::Sender<Option<Toolchain>>>,
+    /// Bumped whenever [`set`] changes state, so a late startup detection never
+    /// overwrites an `install` or `uninstall` started before it finished.
+    generation: u64,
+}
 
 impl Global for ToolchainStatus {}
 
 pub fn current(cx: &App) -> Option<Toolchain> {
-    match &cx.try_global::<ToolchainStatus>()?.0 {
+    match &cx.try_global::<ToolchainStatus>()?.state {
         State::Ready(t) => Some(t.clone()),
         _ => None,
+    }
+}
+
+/// Wait for initial startup detection to finish if it is still running, then
+/// return the current toolchain (if ready).
+pub async fn wait(cx: &mut gpui::AsyncApp) -> Option<Toolchain> {
+    let pending = cx.update(|cx| {
+        if !cx.has_global::<ToolchainStatus>() {
+            return Ok(None);
+        }
+        let status = cx.global_mut::<ToolchainStatus>();
+        if matches!(status.state, State::Detecting) {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            status.waiters.push(tx);
+            Err(rx)
+        } else {
+            Ok(match &status.state {
+                State::Ready(t) => Some(t.clone()),
+                _ => None,
+            })
+        }
+    });
+    match pending {
+        Ok(toolchain) => toolchain,
+        Err(rx) => rx.await.ok().flatten(),
     }
 }
 
@@ -173,24 +207,79 @@ pub fn detect() -> State {
 }
 
 pub fn init(cx: &mut App) {
-    let state = detect();
-    if let State::Ready(t) = &state {
-        log!("[toolchain] Rust {} ({})", t.version, if t.managed { "private" } else { "yours" });
+    cx.set_global(ToolchainStatus { state: State::Detecting, waiters: Vec::new(), generation: 0 });
+    cx.spawn(async move |cx| {
+        let state = cx
+            .background_spawn(async {
+                std::panic::catch_unwind(detect).unwrap_or_else(|_| {
+                    State::Failed("Checking for a Rust toolchain failed unexpectedly.".into())
+                })
+            })
+            .await;
+        cx.update(|cx| finish_detect(state, cx));
+    })
+    .detach();
+}
+
+fn notify_waiters(status: &mut ToolchainStatus) {
+    let current = match &status.state {
+        State::Ready(t) => Some(t.clone()),
+        _ => None,
+    };
+    for waiter in status.waiters.drain(..) {
+        // The waiter may have been cancelled; ignore a closed receiver.
+        drop(waiter.send(current.clone()));
     }
-    cx.set_global(ToolchainStatus(state));
+}
+
+fn finish_detect(state: State, cx: &mut App) {
+    let applied = cx.update_global::<ToolchainStatus, _>(|status, _| {
+        if status.generation != 0 {
+            notify_waiters(status);
+            return false;
+        }
+        if let State::Ready(t) = &state {
+            log!(
+                "[toolchain] Rust {} ({})",
+                t.version,
+                if t.managed { "private" } else { "yours" }
+            );
+        }
+        status.state = state;
+        status.generation += 1;
+        notify_waiters(status);
+        true
+    });
+    if applied {
+        if cx.has_global::<registry::PluginRegistry>() {
+            super::skill::write(cx);
+        }
+        registry::bump_epoch(cx);
+    }
 }
 
 fn set(state: State, cx: &mut App) {
-    cx.set_global(ToolchainStatus(state));
+    if cx.has_global::<ToolchainStatus>() {
+        let status = cx.global_mut::<ToolchainStatus>();
+        status.state = state;
+        status.generation += 1;
+        if !matches!(status.state, State::Detecting) {
+            notify_waiters(status);
+        }
+    } else {
+        cx.set_global(ToolchainStatus { state, waiters: Vec::new(), generation: 1 });
+    }
     // The skill quotes the build command, which depends on the toolchain.
-    super::skill::write(cx);
+    if cx.has_global::<registry::PluginRegistry>() {
+        super::skill::write(cx);
+    }
     registry::bump_epoch(cx);
 }
 
 /// Install the private toolchain: rustup-init with the minimal profile and
 /// the wasm target, into `<data dir>/toolchain`. Progress shows in the status.
 pub fn install(cx: &mut App) {
-    if matches!(cx.global::<ToolchainStatus>().0, State::Installing(_)) {
+    if matches!(cx.global::<ToolchainStatus>().state, State::Installing(_)) {
         return;
     }
     set(State::Installing("Downloading rustup…".into()), cx);
@@ -337,4 +426,58 @@ pub fn uninstall(cx: &mut App) {
         cx.update(|cx| set(state, cx));
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_toolchain(version: &str) -> Toolchain {
+        Toolchain {
+            cargo: PathBuf::from("/usr/bin/cargo"),
+            env: Vec::new(),
+            managed: false,
+            version: version.into(),
+        }
+    }
+
+    #[gpui::test]
+    async fn wait_resolves_after_startup_detect_finishes(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(ToolchainStatus {
+                state: State::Detecting,
+                waiters: Vec::new(),
+                generation: 0,
+            });
+        });
+
+        let waiter = cx.spawn(async |mut cx| wait(&mut cx).await);
+        cx.run_until_parked();
+
+        cx.update(|cx| {
+            finish_detect(State::Ready(fake_toolchain("1.99.0")), cx);
+        });
+
+        let found = waiter.await.expect("waiter should receive detected toolchain");
+        assert_eq!(found.version, "1.99.0");
+
+        let immediate = cx.spawn(async |mut cx| wait(&mut cx).await).await;
+        assert_eq!(immediate.expect("already ready").version, "1.99.0");
+    }
+
+    #[gpui::test]
+    async fn late_detect_does_not_overwrite_newer_state(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(ToolchainStatus {
+                state: State::Detecting,
+                waiters: Vec::new(),
+                generation: 0,
+            });
+            // User clicked Install before startup detection finished.
+            set(State::Installing("Downloading…".into()), cx);
+            // Late startup detection finishes afterward and must not clobber Installing.
+            finish_detect(State::Missing("No Rust".into()), cx);
+            assert!(matches!(cx.global::<ToolchainStatus>().state, State::Installing(_)));
+        });
+    }
 }

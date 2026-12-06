@@ -586,6 +586,24 @@ pub fn runtime() -> Result<&'static Runtime> {
         .map_err(|e| anyhow::anyhow!("plugin runtime failed to start: {e}"))
 }
 
+/// Precompiled native bytes ready to be written to the compile cache off the
+/// critical path ([`compile_cache::write`]). The cache path is already
+/// [`compile_cache::claim`]ed before this is returned, so concurrent pruning
+/// leaves it alone.
+pub(super) struct PendingCacheWrite {
+    wasm: PathBuf,
+    cached: PathBuf,
+    native: Vec<u8>,
+}
+
+impl PendingCacheWrite {
+    pub(super) fn persist(self) {
+        if let Err(err) = compile_cache::write(&self.cached, &self.native) {
+            log!("[plugins] couldn't cache the build of {}: {err}", self.wasm.display());
+        }
+    }
+}
+
 impl Runtime {
     fn new() -> Result<Self> {
         let mut config = Config::new();
@@ -613,12 +631,30 @@ impl Runtime {
 
     /// Compile a component, reusing a cached native build from the host-owned
     /// `plugin-cache` directory when the bytes haven't changed; the flag says
-    /// whether it did. Slow on a miss: call off the main thread.
-    pub(super) fn compile(&self, wasm: &Path) -> Result<(Component, bool)> {
-        self.compile_in(wasm, &compile_cache::dir())
+    /// whether it did. On a miss, returns a [`PendingCacheWrite`] so the caller
+    /// can persist the `.cwasm` entry (`F_FULLFSYNC`) asynchronously without
+    /// blocking plugin instantiation. Slow on a miss: call off the main thread.
+    pub(super) fn compile_deferred(
+        &self,
+        wasm: &Path,
+    ) -> Result<(Component, bool, Option<PendingCacheWrite>)> {
+        self.compile_in_deferred(wasm, &compile_cache::dir())
     }
 
+    #[cfg(test)]
     fn compile_in(&self, wasm: &Path, cache_dir: &Path) -> Result<(Component, bool)> {
+        let (component, cached, pending) = self.compile_in_deferred(wasm, cache_dir)?;
+        if let Some(pending) = pending {
+            pending.persist();
+        }
+        Ok((component, cached))
+    }
+
+    fn compile_in_deferred(
+        &self,
+        wasm: &Path,
+        cache_dir: &Path,
+    ) -> Result<(Component, bool, Option<PendingCacheWrite>)> {
         let bytes = std::fs::read(wasm).with_context(|| format!("reading {}", wasm.display()))?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         bytes.hash(&mut hasher);
@@ -631,29 +667,28 @@ impl Runtime {
             // Hardened Runtime, mmap-ing a cached file executable requires
             // `disable-library-validation`, whereas `deserialize` only needs
             // `allow-unsigned-executable-memory` (T-a0wk).
-            // SAFETY: `compile` always passes the host-owned `compile_cache::dir()`
-            // (`<data_dir>/plugin-cache`), which is mode 0700 and refused by
-            // `crate::remote::is_secret` across all plugin file APIs
-            // (`plugins::fs::absolute`, `host_api`, `textfiles`, `remote`);
-            // entries are written atomically via temp-file + `sync_all` + rename
-            // (`compile_cache::write` -> `plugins::fs::write_atomic`) solely from
+            // SAFETY: `compile_deferred` always passes the host-owned
+            // `compile_cache::dir()` (`<data_dir>/plugin-cache`), which is mode
+            // 0700 and refused by `crate::remote::is_secret` across all plugin
+            // file APIs (`plugins::fs::absolute`, `host_api`, `textfiles`,
+            // `remote`); entries are written atomically via temp-file +
+            // `sync_all` + rename (`compile_cache::write` ->
+            // `plugins::fs::write_atomic`) solely from
             // `Engine::precompile_component`; and the filename hashes both the
             // wasm bytes and `self.engine.precompile_compatibility_hash()`.
             if let Ok(component) = unsafe { Component::deserialize(&self.engine, &native) } {
-                return Ok((component, true));
+                return Ok((component, true, None));
             }
         }
         let native = self
             .engine
             .precompile_component(&bytes)
             .map_err(|e| anyhow::anyhow!("compiling {}: {e:#}", wasm.display()))?;
-        if let Err(err) = compile_cache::write(&cached, &native) {
-            log!("[plugins] couldn't cache the build of {}: {err}", wasm.display());
-        }
         // SAFETY: produced by this engine just now.
         let component = unsafe { Component::deserialize(&self.engine, &native) }
             .map_err(|e| anyhow::anyhow!("{e:#}"))?;
-        Ok((component, false))
+        let pending = PendingCacheWrite { wasm: wasm.to_path_buf(), cached, native };
+        Ok((component, false, Some(pending)))
     }
 
     pub fn instantiate(
@@ -945,5 +980,49 @@ mod tests {
             let answer = super::super::kv_writer::answer("test.runtime.turned-away", "saved");
             assert!(matches!(answer, Some(Err(_))), "{answer:?}");
         });
+    }
+
+    #[test]
+    fn deferred_cache_write_populates_cache_when_persisted() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+
+        let rt = Runtime::new().expect("the runtime starts");
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("hal-runtime-deferred-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(&dir.0).expect("temp dir");
+        let wasm_path = dir.0.join("compat_probe.wasm");
+        std::fs::write(&wasm_path, include_bytes!("fixtures/compat_probe.wasm"))
+            .expect("write fixture");
+        let cache_dir = dir.0.join("cache");
+
+        // Cold compile returns a runnable component and defers the disk write.
+        let (component, cached, pending) =
+            rt.compile_in_deferred(&wasm_path, &cache_dir).expect("cold deferred compile");
+        assert!(!cached);
+        let pending = pending.expect("cold compile should return pending cache write");
+        assert!(!cache_dir.exists(), "cache file is not written until persist() runs");
+
+        // Component is immediately instantiable before persist() runs.
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let (mut instance, manifest) =
+                rt.instantiate(&component, BTreeMap::new(), cx).expect("component links");
+            assert_eq!(manifest.id, "test.compat-probe");
+            instance.call_init(cx, None).expect("component init runs");
+        });
+
+        pending.persist();
+
+        // Next compile hits the persisted cache and returns no pending write.
+        let (_, cached, pending) =
+            rt.compile_in_deferred(&wasm_path, &cache_dir).expect("warm deferred compile");
+        assert!(cached);
+        assert!(pending.is_none());
     }
 }

@@ -648,6 +648,10 @@ pub struct PluginRegistry {
     pub entries: Vec<PluginEntry>,
     /// The first build/load pass finished (until then the window shows a splash).
     pub ready: bool,
+    /// Non-blocking startup plugins (and any trailing entries waiting behind
+    /// them for deterministic ID order) that haven't finished their initial
+    /// build/load yet. [`plugins_ready`] stays false until this is empty.
+    pub startup_pending: std::collections::BTreeSet<(String, Origin)>,
     /// Why plugins can't be built at all (no cargo, no wasm target, …).
     pub fatal: Option<String>,
     pub next_view_id: u64,
@@ -2716,7 +2720,7 @@ pub fn provider_plugins(cx: &App) -> Vec<(String, String)> {
 
 /// The plugins found at launch have all loaded (or failed to).
 pub fn plugins_ready(cx: &App) -> bool {
-    cx.try_global::<PluginRegistry>().is_some_and(|r| r.ready)
+    cx.try_global::<PluginRegistry>().is_some_and(|r| r.ready && r.startup_pending.is_empty())
 }
 
 /// Something about the set of loaded plugins changed.

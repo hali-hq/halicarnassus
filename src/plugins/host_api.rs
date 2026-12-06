@@ -1479,7 +1479,7 @@ impl Host for HostState {
         self.reads("toolchain", &[Topic::Settings], Read::List);
         use super::toolchain::{State, ToolchainStatus};
         let cx = self.app();
-        let state = cx.try_global::<ToolchainStatus>().map(|s| s.0.clone());
+        let state = cx.try_global::<ToolchainStatus>().map(|s| s.state.clone());
         match state {
             Some(State::Ready(tc)) => t::ToolchainInfo {
                 state: t::ToolchainState::Ready,
@@ -1504,6 +1504,12 @@ impl Host for HostState {
                 managed: false,
                 version: String::new(),
                 detail: reason,
+            },
+            Some(State::Detecting) => t::ToolchainInfo {
+                state: t::ToolchainState::Installing,
+                managed: false,
+                version: String::new(),
+                detail: "Looking for Rust…".into(),
             },
             None => t::ToolchainInfo {
                 state: t::ToolchainState::Missing,
