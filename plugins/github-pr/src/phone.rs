@@ -956,7 +956,7 @@ fn status_card(m: &PrModel<'_>, pr: &Pr) -> Option<El> {
             rows.push(status_row(
                 "alert",
                 "danger",
-                format!("Conflicts with {}: resolve them on your Mac", pr.base),
+                format!("Conflicts with {}: resolve them on the computer", pr.base),
             ));
         }
     }

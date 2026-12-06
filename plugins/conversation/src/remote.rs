@@ -280,6 +280,26 @@ pub fn draft_notice(
     }
 }
 
+/// A computer name that can truncate while its disambiguating suffix stays visible.
+pub fn computer_name_label(display: &str, raw: Option<&str>) -> El {
+    // The SDK appends the suffix to the trimmed name only for look-alikes.
+    // Using the raw name keeps a suffix the user typed as part of the label.
+    let suffix = raw
+        .filter(|raw| *raw != display)
+        .and_then(|raw| display.strip_prefix(raw.trim()))
+        .filter(|suffix| !suffix.is_empty());
+    let name = suffix.and_then(|suffix| display.strip_suffix(suffix)).unwrap_or(display);
+    div()
+        .min_w_0()
+        .flex_row()
+        .items_baseline()
+        .gap(4.)
+        .child(div().min_w_0().truncate().child(name.to_owned()))
+        .when_some(suffix, |d, suffix| {
+            d.child(div().flex_none().nowrap().child(suffix.trim_start().to_owned()))
+        })
+}
+
 /// Centered greeting for a new remote thread draft, showing which computer and
 /// project it will start on.
 pub fn draft_greeting(
@@ -294,6 +314,8 @@ pub fn draft_greeting(
     let state_tip = server.map_or("Offline", |s| hal_sdk::remote::state_label(s, unknown));
     let notice = draft_notice(&srv_name, server, unknown);
     div()
+        .w_full()
+        .min_w_0()
         .relative()
         .flex_col()
         .items_center()
@@ -303,6 +325,8 @@ pub fn draft_greeting(
         .child(div().text_xl().semibold().text_color("text").child("Let's build"))
         .child(
             div()
+                .w_full()
+                .min_w_0()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
@@ -313,6 +337,8 @@ pub fn draft_greeting(
                 .child("Working in")
                 .child(
                     div()
+                        .min_w_0()
+                        .truncate()
                         .medium()
                         .text_color("text")
                         .tooltip(draft.path.clone())
@@ -321,6 +347,7 @@ pub fn draft_greeting(
                 .child("on")
                 .child(
                     div()
+                        .min_w_0()
                         .flex_row()
                         .items_center()
                         .gap(5.)
@@ -334,14 +361,16 @@ pub fn draft_greeting(
                         .text_color("text")
                         .tooltip(format!("{srv_name} · {state_tip}"))
                         .child(icon("cpu").size(12.).flex_none().text_color("text-faint"))
-                        .child(srv_name.clone())
+                        .child(computer_name_label(&srv_name, server.map(|s| s.name.as_str())))
                         .child(div().flex_none().size(6.).rounded_full().bg(dot)),
                 ),
         )
         .when(!draft.path.is_empty(), |d| {
             d.child(
                 div()
+                    .w_full()
                     .max_w(460.)
+                    .text_center()
                     .truncate()
                     .mono()
                     .text_xs()
@@ -358,9 +387,10 @@ pub fn draft_greeting(
             d.child(
                 div()
                     .mt(4.)
+                    .w_full()
+                    .min_w_0()
                     .max_w(460.)
-                    .flex_row()
-                    .items_center()
+                    .flex_col()
                     .gap(8.)
                     .px(10.)
                     .py(6.)
@@ -369,12 +399,18 @@ pub fn draft_greeting(
                     .border_color(border)
                     .bg(bg)
                     .text_xs()
-                    .child(icon("alert").size(12.).flex_none().text_color(fg))
-                    .child(div().flex_1().min_w_0().text_color("text-muted").child(msg))
+                    .child(
+                        div()
+                            .flex_row()
+                            .items_center()
+                            .gap(8.)
+                            .child(icon("alert").size(12.).flex_none().text_color(fg))
+                            .child(div().flex_1().min_w_0().text_color("text-muted").child(msg)),
+                    )
                     .when(show_settings, |d| {
                         d.child(
                             div()
-                                .flex_none()
+                                .self_end()
                                 .px(6.)
                                 .py(2.)
                                 .rounded(5.)
@@ -632,6 +668,22 @@ pub fn anchor_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_generated_computer_suffix_gets_its_own_label() {
+        let labels = |display, raw| {
+            computer_name_label(display, Some(raw))
+                .into_nodes()
+                .into_iter()
+                .filter_map(|node| match node.kind {
+                    NodeKind::Text(text) => Some(text.content),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(labels("Build box (…123abc)", " Build box "), ["Build box", "(…123abc)"]);
+        assert_eq!(labels("Build box (…123abc)", "Build box (…123abc)"), ["Build box (…123abc)"]);
+    }
 
     fn srv(state: RemoteServerState, synced: bool) -> RemoteServer {
         RemoteServer {

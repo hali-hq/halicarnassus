@@ -261,10 +261,10 @@ misbehaving() {
 
 echo "== fake Macs"
 adb shell am start -n "$APP/.MainActivity" >/dev/null
-misbehaving huge "The Mac sent more than this app accepts"
-misbehaving deflate "The Mac offered compression.*"
-misbehaving redirect "The Mac answered with HTTP 302.*"
-misbehaving refusal "The Mac has no pairing code on offer.*"
+misbehaving huge "The computer sent more than this app accepts"
+misbehaving deflate "The computer offered compression.*"
+misbehaving redirect "The computer answered with HTTP 302.*"
+misbehaving refusal "The computer has no pairing code on offer.*"
 misbehaving pings "What answered keeps pinging.*"
 
 echo "== pair"
@@ -564,9 +564,9 @@ for _ in $(seq 1 20); do
   sleep 0.5
 done
 [ -n "$second" ] || fail "the second fake host printed no pairing text"
-tap "Switch Mac, .*"
-wait_for "Pair another Mac" 5
-tap "Pair another Mac"
+tap "Switch computer, .*"
+wait_for "Pair another computer" 5
+tap "Pair another computer"
 wait_for "Or paste the pairing code"
 tap "Or paste the pairing code"
 type_text "$second"
@@ -576,10 +576,10 @@ tap "Codes match"
 # Back in the drawer, on the new Mac; both are in the header switcher.
 wait_for "Studio Mac" 15
 wait_for "Pick an auth method" 15
-tap "Switch Mac, .*"
+tap "Switch computer, .*"
 wait_for "Fake Mac.*" 5
 wait_for "Studio Mac.*" 5
-tap "Switch Mac, .*"
+tap "Switch computer, .*"
 # A message on the second Mac goes to it, not the first.
 open_project halicarnassus
 tap "Fix the reconnect backoff"
@@ -597,7 +597,7 @@ wait_for "Search threads…" 5
 tap "Open drawer"
 wait_for "Settings" 5
 # Switching Macs in the header dropdown shows the first one's projects again.
-tap "Switch Mac, .*"
+tap "Switch computer, .*"
 wait_for "Fake Mac.*" 5
 tap "Fake Mac.*"
 wait_for "Fake Mac" 5
@@ -607,12 +607,12 @@ echo "== a used pairing code is refused"
 # The host spent the code when it answered the first pairing: unpair it (the
 # second Mac stays), and the same text must be turned away, asking for a new code.
 tap "Settings"
-wait_for "Paired Macs"
+wait_for "Paired computers"
 wait_for "Studio Mac"
 tap "Unpair this phone"                  # the first card: the first Mac
 wait_for "Unpair this phone\?"
 tap "Unpair"
-wait_for "Paired Mac" 10
+wait_for "Paired computer" 10
 views | grep -qE '^Fake Mac\|' && fail "the unpaired Mac still shows in Settings"
 wait_for "Studio Mac"
 # Exercise the Text size setting in Settings -> Appearance (visible below the single Mac card).
@@ -621,14 +621,14 @@ tap "Small"
 wait_for "Small · 88%" 5
 adb shell input keyevent KEYCODE_BACK   # Settings
 wait_for "Settings" 5
-tap "Switch Mac, .*"
-wait_for "Pair another Mac" 5
-tap "Pair another Mac"
+tap "Switch computer, .*"
+wait_for "Pair another computer" 5
+tap "Pair another computer"
 wait_for "Or paste the pairing code"
 tap "Or paste the pairing code"
 type_text "$pairing"
 adb shell input keyevent KEYCODE_ENTER
-wait_for "The Mac has no pairing code on offer.*" 20
+wait_for "The computer has no pairing code on offer.*" 20
 # Giving up goes back to the drawer, the second Mac still there.
 tap "Cancel|Scan a new code"
 wait_for "Close" 5

@@ -1923,7 +1923,9 @@ impl Host for HostState {
         #[cfg(target_os = "macos")]
         return crate::ui::webview::open(&self.plugin_id, &url, &on_change);
         #[cfg(not(target_os = "macos"))]
-        return Err(format!("Web pages need macOS (asked for {url}, {on_change})."));
+        return Err(format!(
+            "Web pages aren't available on this device (asked for {url}, {on_change})."
+        ));
     }
     fn webview_show(&mut self, id: String, handle: Option<u32>) {
         self.effects.push(Effect::WebviewShow(id, handle));
@@ -2656,10 +2658,7 @@ impl HostState {
         // this computer's user's calls (Settings, grants, who gets in), so
         // only made here, as `grants::gate` declines capabilities then.
         if registry::phone_origin().is_some() {
-            let err = format!(
-                "Only someone at this computer can {doing}, not a phone or another computer \
-                 using its panels."
-            );
+            let err = format!("Only someone at the computer running this plugin can {doing}.");
             plugin_log!(self.plugin_id, "[plugin {}] {err}", self.plugin_id);
             return Err(err);
         }
@@ -3144,7 +3143,7 @@ mod tests {
             let desktop =
                 RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: Some(mount) };
             let err = as_remote(Some(desktop), || host.builtin_only("pair phones")).unwrap_err();
-            assert!(err.contains("another computer"), "{err}");
+            assert_eq!(err, "Only someone at the computer running this plugin can pair phones.");
             let phone = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 3 }, mount: None };
             let revoked = as_remote(Some(phone), || {
                 Host::remote(&mut host, h::RemoteAction::Revoke("d".into()))

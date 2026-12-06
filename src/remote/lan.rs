@@ -429,7 +429,7 @@ mod bonjour {
             }
             let Some(delay) = super::retry_delay(tries) else {
                 notify(Some(
-                    "Bonjour isn't answering, so phones can't find this Mac by name. Turn \
+                    "Bonjour isn't answering, so other devices can't find this device by name. Turn \
                      the local network off and on to try again."
                         .into(),
                 ));

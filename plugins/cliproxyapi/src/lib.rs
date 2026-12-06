@@ -59,7 +59,7 @@ const ORIGIN: &str = "cliproxyapi";
 const PROVIDER: &str = "claude";
 /// The source published while there's nothing to read yet (no key).
 const SETUP_SOURCE: &str = "cliproxyapi:setup";
-const SETUP_MESSAGE: &str = "Set up CLIProxyAPI in Settings › Providers on your Mac";
+const SETUP_MESSAGE: &str = "Set up CLIProxyAPI in Settings › Providers";
 /// Reads in flight at most (the host allows 8 requests; a reset needs room).
 const MAX_READS: usize = 4;
 /// A view opening refreshes a reading older than this.
@@ -1451,7 +1451,7 @@ impl Cpa {
             )
             .when_some(self.error.clone(), |d, err| d.child(error_banner(err)))
             .child(note(
-                "Log in asks for the management key in a macOS password dialog. It's kept in your \
+                "Log in asks for the management key in a system password dialog. It's kept in your \
                  Keychain, not in Halicarnassus's files.",
             ))
     }

@@ -157,6 +157,20 @@ fn a_disconnect_between_upload_and_send_uploads_again_without_sending_twice() {
 }
 
 #[test]
+fn a_lost_upload_that_cannot_retry_shows_the_desktop_message() {
+    let mut sends = Sends::default();
+    let op = sends.add(S, "t1", "look".into(), 0, false, NOW).unwrap();
+    let (_, attempt, _) = call(&pump(&mut sends, true));
+    let lost = Error::Host { reason: proto::UPLOAD_LOST.into() };
+
+    sends.answered(&op, attempt, Err(lost));
+
+    let send = sends.get(&op).unwrap();
+    assert_eq!(send.state, State::Failed);
+    assert_eq!(send.error, Some(for_computer(proto::UPLOAD_LOST_MESSAGE)));
+}
+
+#[test]
 fn a_disconnect_between_send_and_answer_keeps_the_op() {
     let mut sends = Sends::default();
     let op = sends.add(S, "t1", "look".into(), 1, false, NOW).unwrap();

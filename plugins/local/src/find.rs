@@ -28,9 +28,9 @@ thinking on), and leaving memory for everything else the user runs.
 
 The model server is at {url} (OpenAI-compatible).{context}
 
-1. **Look at the machine.** Its OS, chip or GPU and memory (on macOS `sysctl -n \
-machdep.cpu.brand_string hw.memsize`; on Linux `lscpu`, `free -h`, `nvidia-smi`), how much memory \
-is in use now (`memory_pressure` or `vm_stat` on macOS), free disk space, which server \
+1. **Look at the machine.** Check its OS, chip or GPU, total and used memory, and free disk space. \
+Use the system tools available to you, such as `sysctl`, `memory_pressure`, `vm_stat`, `lscpu`, \
+`free -h` or `nvidia-smi`. Check which server \
 runs at that URL and what it has (`curl -s {url}/models`; for Ollama also `ollama list` and \
 `ollama ps`). `hal call local status` says what the provider sees. Set a memory budget for the \
 model while loaded, and say what it is and why.

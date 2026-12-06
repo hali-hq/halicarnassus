@@ -1548,7 +1548,7 @@ mod tests {
             },
             SettingsItem {
                 id: "computers".into(),
-                title: "Computers this Mac connects to".into(),
+                title: "Computers this device connects to".into(),
                 keywords: "remote computer computers server linux headless tailscale paired device mobile phone"
                     .into(),
             },

@@ -342,19 +342,29 @@ impl Plugin for Conversation {
                         server.as_ref().is_some_and(|s| hal_sdk::remote::is_unknown(&s.id));
                     let project = hal_sdk::remote::project_name(&draft.path);
                     return div()
+                        .id("remote-draft-scroll")
                         .size_full()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(20.)
-                        .pb(48.)
-                        .child(div().px(24.).child(remote::draft_greeting(
-                            &draft,
-                            server.as_ref(),
-                            unknown,
-                            project,
-                        )))
-                        .child(div().w_full().max_w(760.).child(composer));
+                        .overflow_hidden()
+                        .scroll_y()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .with(Style::MinH(Length::Fraction(1.)))
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(20.)
+                                .pt(8.)
+                                .pb(48.)
+                                .child(div().w_full().px(24.).child(remote::draft_greeting(
+                                    &draft,
+                                    server.as_ref(),
+                                    unknown,
+                                    project,
+                                )))
+                                .child(div().w_full().max_w(760.).child(composer)),
+                        );
                 }
                 let body = match &thread {
                     Some(thread) => self.transcript(thread),
@@ -3638,7 +3648,10 @@ fn place_line(thread: &str, width: f32) -> El {
     let side = if width > 0. && width < 400. { 12. } else { 24. };
     if hal_sdk::is_remote(thread) {
         let Some(rt) = host::remote_thread_info(thread) else { return div() };
-        let server_name = remote::server_name(thread);
+        let id = hal_sdk::remote::server_id(thread).unwrap_or_default();
+        let computers = hal_sdk::remote::Computers::from_parts(host::remote_servers(), Vec::new());
+        let server_name = computers.name(id).unwrap_or("another computer");
+        let raw_name = computers.server(id).map(|(server, _)| server.name.as_str());
         let project = project_name(&rt.path);
         let tip = if rt.path.is_empty() {
             format!("On {server_name}\n{project}")
@@ -3664,7 +3677,7 @@ fn place_line(thread: &str, width: f32) -> El {
                         .text_color("text-faint")
                         .tooltip(tip)
                         .child(icon("cpu").size(11.).flex_none())
-                        .child(div().flex_none().child(server_name))
+                        .child(remote::computer_name_label(server_name, raw_name))
                         .child(div().flex_none().child("·"))
                         .child(div().min_w_0().truncate().child(project))
                         .when_some(rt.branch, |d, branch| {

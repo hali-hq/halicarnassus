@@ -630,7 +630,7 @@ fn app_and_thread_panels_mount_by_their_scope() {
         mount("panel:hal.usage/usage", None, None, cx).unwrap();
         // A thread panel: only with a thread the Mac sent.
         let err = hard(mount("panel:hal.changes/changes", Some("/site"), Some("t-9"), cx));
-        assert!(err.contains("isn't on this computer any more"), "{err}");
+        assert!(err.contains("isn't on the remote computer any more"), "{err}");
         let err = hard(mount("panel:hal.changes/changes", Some("/site"), None, cx));
         assert!(err.contains("shown for a conversation"), "{err}");
         let err = hard(mount("panel:hal.changes/changes", Some("/other"), Some("t-1"), cx));
@@ -1372,7 +1372,7 @@ fn only_a_computers_connection_mounts_desktop_views() {
             .unwrap();
         let m = desktop("panel:hal.background/drawer", Some("/site"), Some("gone"));
         let e = err(super::mount(4, 8, m, cx));
-        assert!(e.contains("isn't on this computer any more"), "{e}");
+        assert!(e.contains("isn't on the remote computer any more"), "{e}");
     });
 }
 

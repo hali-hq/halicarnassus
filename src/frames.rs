@@ -79,7 +79,7 @@ impl Global for Watching {}
 /// visible.
 pub fn start(window: AnyWindowHandle, cx: &mut App) {
     LazyLock::force(&STARTED);
-    cx.on_system_wake(move |cx| watch(window, "the Mac woke", cx)).detach();
+    cx.on_system_wake(move |cx| watch(window, "this device woke", cx)).detach();
     cx.observe_displays(move |_, cx| watch(window, "the displays changed", cx)).detach();
     let observed = window.update(cx, |_, w, _| {
         w.observe_window_visibility(move |visibility, _, cx| {

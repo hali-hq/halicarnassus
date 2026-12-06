@@ -641,10 +641,10 @@ pub fn run_cargo(
         || stderr.contains("xcode-select")
     {
         return Err(format!(
-            "A dependency of this plugin has a build script or a derive macro, which must be \
-             compiled for the Mac and needs Apple's command-line tools. Remove that dependency \
-             (the SDK's json/persist! replace serde), or install the tools with \
-             `xcode-select --install`.\n\n{}",
+            "A dependency of this plugin has a build script or derive macro that needs the system \
+             linker. Remove that dependency (the SDK's json/persist! replace serde), or install \
+             your system's command-line build tools. If the compiler reports an `xcode-select` \
+             error, run `xcode-select --install`.\n\n{}",
             summarize_errors(&stderr)
         ));
     }

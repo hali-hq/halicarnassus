@@ -197,7 +197,7 @@ fn blurb(id: &str) -> &'static str {
     match id {
         CLAUDE => "Anthropic's coding agent.",
         "hal.codex" => "OpenAI's coding agent.",
-        "hal.local" => "Small models served on this Mac (Ollama, LM Studio…).",
+        "hal.local" => "Small models served on this device (Ollama, LM Studio…).",
         _ => "",
     }
 }

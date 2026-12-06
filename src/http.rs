@@ -545,7 +545,7 @@ fn classify(host: &str) -> HostKind {
 impl LocalOnly {
     fn refuse(&self, host: &str) -> ureq::Error {
         *lock(&self.refused) = Some(format!(
-            "{host} isn't on this Mac or the local network. Plugins can only reach local servers."
+            "{host} isn't on this device or the local network. Plugins can only reach local servers."
         ));
         ureq::Error::HostNotFound
     }
@@ -838,7 +838,7 @@ mod tests {
 
     fn refusal(host: &str) -> String {
         format!(
-            "{host} isn't on this Mac or the local network. Plugins can only reach local servers."
+            "{host} isn't on this device or the local network. Plugins can only reach local servers."
         )
     }
 
@@ -1048,14 +1048,14 @@ mod tests {
         assert_eq!(
             info.error.as_deref(),
             Some(
-                "1.1.1.1 isn't on this Mac or the local network. Plugins can only reach local \
+                "1.1.1.1 isn't on this device or the local network. Plugins can only reach local \
                  servers."
             )
         );
         let v6 = spec("GET", "https://[2606:4700::1111]/");
         let handle = reg.start(PLUGIN, v6, "x".into()).unwrap();
         let info = wait_for(&reg, handle, |i| i.done);
-        assert!(info.error.unwrap().contains("isn't on this Mac"));
+        assert!(info.error.unwrap().contains("isn't on this device"));
     }
 
     #[test]

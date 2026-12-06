@@ -10,11 +10,11 @@ enum PluginStrings {
     static let panelsEmptyBody = String(localized: "Plugins that support the phone appear here.")
     static let panelsLoading = String(localized: "Loading panels…")
     static let offline = String(localized: "Offline")
-    static let offlineBody = String(localized: "Connect to your Mac to load panels.")
+    static let offlineBody = String(localized: "Connect to the computer to load panels.")
     static let offlineCached = String(localized: "Offline — showing last view")
     static let retry = String(localized: "Retry")
     static let dismiss = String(localized: "Dismiss")
-    static let refusedHint = String(localized: "Allow it on the Mac first.")
+    static let refusedHint = String(localized: "Allow it on the computer first.")
     static let terminalEmpty = String(localized: "Nothing on the screen yet")
     static let terminalFailed = String(localized: "Couldn't load the terminal")
     static let fileLoading = String(localized: "Loading the file…")
@@ -45,7 +45,7 @@ enum PluginStrings {
     }
     static func panelsEmpty(_ project: String) -> String { String(localized: "No panels for \(project)") }
     static func loadingOne(_ title: String) -> String { String(localized: "Loading \(title)…") }
-    static func offlineOne(_ title: String) -> String { String(localized: "Connect to your Mac to view \(title).") }
+    static func offlineOne(_ title: String) -> String { String(localized: "Connect to the computer to view \(title).") }
     static func unavailable(_ title: String) -> String { String(localized: "\(title) isn't available") }
     static func moveUp(_ title: String) -> String { String(localized: "Move \(title) up") }
     static func moveDown(_ title: String) -> String { String(localized: "Move \(title) down") }

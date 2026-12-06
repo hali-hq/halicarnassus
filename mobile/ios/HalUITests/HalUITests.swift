@@ -67,7 +67,7 @@ final class HalUITests: XCTestCase {
         app.buttons["drawer.switcher"].tap()
         app.buttons["drawer.addMac"].tap()
         pair(second, codesShot: nil)
-        expect(status, contains: "2 Macs")
+        expect(status, contains: "2 computers")
         XCTAssertTrue(app.buttons["drawer.switcher"].label.contains("Studio Mac"), "the new Mac isn't chosen")
         // Its long project list scrolls, and the drawer stays open.
         let last = project("extra project 14")
@@ -140,12 +140,12 @@ final class HalUITests: XCTestCase {
         XCTAssertTrue(thread("Test the dark theme").waitForExistence(timeout: timeout), "the fold wasn't kept")
         app.buttons["hub.drawer"].tap()
         expect(status, contains: "Connected")
-        expect(status, contains: "2 Macs")
+        expect(status, contains: "2 computers")
 
         // Unpairing one Mac leaves the other; unpairing that too goes back to pairing.
         unpair("Studio Mac")
         expect(status, contains: "Connected")
-        XCTAssertFalse((status.value as? String ?? "").contains("2 Macs"))
+        XCTAssertFalse((status.value as? String ?? "").contains("2 computers"))
         XCTAssertTrue(app.buttons["drawer.switcher"].label.contains("Fake Mac"))
         unpair("Fake Mac")
         XCTAssertTrue(field.waitForExistence(timeout: timeout), "no pairing screen after unpairing")

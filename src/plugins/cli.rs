@@ -1632,7 +1632,7 @@ fn browser_list() -> String {
 
 #[cfg(not(target_os = "macos"))]
 async fn browser(_args: &[String], _cwd: &Path, _cx: &mut AsyncApp) -> Reply {
-    fail("Web pages need macOS.")
+    fail("Web pages aren't available on this device.")
 }
 
 async fn screenshot(path: &Path, cx: &mut AsyncApp) -> Reply {
@@ -1669,7 +1669,7 @@ async fn screencapture(path: &Path, cx: &mut AsyncApp) -> Reply {
             ok(format!("Saved {}", path.display()))
         }
         Ok((out, _)) => fail(format!(
-            "screencapture failed: {}. If macOS denied Screen Recording, allow Halicarnassus in System \
+            "screencapture failed: {}. If the system denied Screen Recording, allow Halicarnassus in System \
              Settings → Privacy & Security → Screen Recording.",
             String::from_utf8_lossy(&out.stderr).trim()
         )),

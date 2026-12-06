@@ -969,7 +969,7 @@ fn lost_connections_back_off_then_reset_after_a_welcome() {
     s.on_timer(s.timer);
     assert!(s.take_effects().contains(&Effect::Close { conn }));
     let Some(Connection::Waiting { error, .. }) = s.take_changes().connection else { panic!() };
-    assert_eq!(error, "The Mac didn't answer");
+    assert_eq!(error, "The computer didn't answer");
 
     // The network came back: try now, and a welcome resets the backoff.
     s.retry_now();

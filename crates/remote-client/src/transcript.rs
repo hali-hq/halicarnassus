@@ -158,7 +158,7 @@ impl Transcript {
         let runs_on = items.windows(2).all(|w| w[0].ix + 1 == w[1].ix)
             && items.last().is_some_and(|last| last.ix + 1 == self.earlier);
         if !runs_on {
-            self.error = Some("The Mac sent earlier items with a gap".to_owned());
+            self.error = Some("The computer sent earlier items with a gap".to_owned());
             return;
         }
         self.earlier = items[0].ix;

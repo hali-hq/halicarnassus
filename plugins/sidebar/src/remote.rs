@@ -105,7 +105,9 @@ pub(crate) fn server_status(
             label,
             greyed: true,
             needs_settings: true,
-            settings_note: Some("This computer isn't recognised. Pair again in Settings."),
+            settings_note: Some(
+                "That computer no longer recognises this device. Pair again in Settings.",
+            ),
             empty_note: "",
         },
         RemoteServerState::Offline => ServerStatus {
@@ -121,7 +123,7 @@ pub(crate) fn server_status(
             label,
             greyed: true,
             needs_settings: true,
-            settings_note: Some("This computer needs pairing again."),
+            settings_note: Some("That computer needs pairing again."),
             empty_note: "",
         },
     }
@@ -436,7 +438,7 @@ pub(crate) fn server_header(
 /// Inline callout shown under an unrecognised or unpaired server, pointing to
 /// Settings → Remote.
 pub(crate) fn settings_callout(server_id: &str, status: &ServerStatus) -> El {
-    let note = status.settings_note.unwrap_or("Check this computer in Settings.");
+    let note = status.settings_note.unwrap_or("Check that computer in Settings.");
     let (border, bg) = if status.dot == "danger" {
         (faded("danger", 0.35), "danger-soft")
     } else {

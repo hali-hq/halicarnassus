@@ -111,7 +111,7 @@ pub(crate) fn phone_allowance_body(
             ui::empty_state("No allowance sources")
                 .icon("sliders")
                 .description(
-                    "Enable a provider plugin or proxy plugin on your Mac to see rate-limit \
+                    "Enable a provider plugin or proxy plugin on the computer to see rate-limit \
                      windows here.",
                 )
                 .into_el(),
@@ -252,7 +252,7 @@ fn render_summary_tile(pill: &SummaryPill, selected: bool, interactive: bool) ->
     let badge = if pill.has_unknown_attempt {
         Some(ui::badge("Check reset").color("warning").bg("warning-soft").into_el())
     } else if pill.urgent && pill.has_usable_reset {
-        Some(ui::badge("Reset on your Mac").color("warning").bg("warning-soft").into_el())
+        Some(ui::badge("Reset on the computer").color("warning").bg("warning-soft").into_el())
     } else {
         None
     };
@@ -686,7 +686,9 @@ fn render_needs_setup_banner(msg: &str) -> El {
                 .flex_col()
                 .gap(4.)
                 .child(text(body.to_owned()).text_size(13.).line_height(1.4).text_color("text"))
-                .child(text("Set up on your Mac").text_size(13.).semibold().text_color("warning")),
+                .child(
+                    text("Set up on the computer").text_size(13.).semibold().text_color("warning"),
+                ),
         )
 }
 
@@ -932,9 +934,9 @@ fn render_readonly_offer(group: &GroupedOffer<'_>, now: u64) -> El {
         None => base_name.to_owned(),
     };
     let mac_note = match offer.kind {
-        OfferKind::External => "Open on your Mac",
-        OfferKind::Free => "Clear on your Mac",
-        OfferKind::Spend => "Reset on your Mac",
+        OfferKind::External => "Open on the computer",
+        OfferKind::Free => "Clear on the computer",
+        OfferKind::Spend => "Reset on the computer",
     };
 
     let mut sub_parts = Vec::new();
@@ -1077,10 +1079,12 @@ fn render_unknown_attempt(emitted: &Emitted, attempt: &Attempt, when: Option<Str
         action("allow-refresh-source", encode_args(&[&emitted.plugin, &emitted.source.id]));
     let detail = match &attempt.message {
         Some(m) if !m.is_empty() => {
-            format!("{m} Refresh here, or use Check again on your Mac to retry with the same id.")
+            format!(
+                "{m} Refresh here, or use Check again on the computer to retry with the same id."
+            )
         }
         _ => "Don't start a new reset—it could spend another credit. Refresh here, or use Check \
-              again on your Mac."
+              again on the computer."
             .to_owned(),
     };
     div()
@@ -1457,9 +1461,9 @@ mod tests {
 
         let texts = collect_texts(&body);
         assert!(texts.iter().any(|t| t == "Full reset · 3 left"));
-        assert!(texts.iter().any(|t| t == "Reset on your Mac"));
+        assert!(texts.iter().any(|t| t == "Reset on the computer"));
         assert!(texts.iter().any(|t| t == "Reset outcome unclear"));
-        assert!(texts.iter().any(|t| t == "Set up on your Mac"));
+        assert!(texts.iter().any(|t| t == "Set up on the computer"));
         // Cached bar remains visible beneath Error banner.
         assert!(texts.iter().any(|t| t == "Token expired"));
         assert!(texts.iter().any(|t| t == "62% left"));

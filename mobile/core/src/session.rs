@@ -104,6 +104,9 @@ impl From<client::Error> for crate::ClientError {
         match error {
             client::Error::NotConnected => E::NotConnected,
             client::Error::Disconnected => E::Disconnected,
+            client::Error::Host { reason } if reason == proto::UPLOAD_LOST => {
+                E::Host { reason: proto::UPLOAD_LOST_MESSAGE.into() }
+            }
             client::Error::Host { reason } => E::Host { reason },
             client::Error::Unexpected => E::Unexpected,
             client::Error::Cancelled => E::Cancelled,

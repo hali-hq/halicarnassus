@@ -346,9 +346,16 @@ fn pairs_then_answers_requests() {
     let stop = start(client.stop("t".into()));
     client.on_closed(1, None);
     let error = futures_executor::block_on(stop).unwrap_err();
-    assert_eq!(error.to_string(), "The connection to the Mac was lost");
+    assert_eq!(error.to_string(), "The connection to the computer was lost");
     let error = futures_executor::block_on(client.stop("t".into())).unwrap_err();
-    assert_eq!(error.to_string(), "Not connected to the Mac");
+    assert_eq!(error.to_string(), "Not connected to the computer");
+}
+
+#[test]
+fn a_lost_upload_uses_the_phone_display_message() {
+    let error =
+        ClientError::from(hal_remote_client::Error::Host { reason: proto::UPLOAD_LOST.into() });
+    assert_eq!(error.to_string(), proto::UPLOAD_LOST_MESSAGE);
 }
 
 /// A platform that calls back in from an effect gets its effects carried

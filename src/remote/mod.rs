@@ -128,7 +128,7 @@ fn load_mac_id() -> String {
     }
     let id = devices::random_hex(8);
     if let Err(err) = crate::store::write_atomic(&path, id.as_bytes()) {
-        log!("[remote] couldn't keep this Mac's id: {err:#}");
+        log!("[remote] couldn't save this device's id: {err:#}");
     }
     id
 }
@@ -1568,7 +1568,7 @@ fn tailnet_verdict(
         return Err("Tailscale isn't connected.".into());
     }
     if status.tagged {
-        return Err("This Mac is a tagged Tailscale device.".into());
+        return Err("This device is tagged in Tailscale.".into());
     }
     match serve {
         Some(ServeAt::Ours { .. }) => {}
@@ -1581,7 +1581,10 @@ fn tailnet_verdict(
             return Err(format!("tailscale serve doesn't pass port {port} on to remote access."));
         }
     }
-    status.login.clone().ok_or_else(|| "Tailscale doesn't say who this Mac belongs to.".into())
+    status
+        .login
+        .clone()
+        .ok_or_else(|| "Tailscale didn't report a signed-in user for this device.".into())
 }
 
 /// Look at Tailscale now, on a connection's thread ([`server::Recheck`]):
@@ -1638,7 +1641,7 @@ fn probe_tailnet(cx: &mut App) {
                     remote.probed = Some(generation);
                     remote.tcp_fallback = true;
                     log!(
-                        "[remote] `tailscale serve` can't open the socket (Tailscale's Mac app \
+                        "[remote] `tailscale serve` can't open the socket (the Tailscale app \
                          is sandboxed): listening on a localhost port behind a secret instead"
                     );
                     stop_listening(None, cx);
@@ -1985,7 +1988,7 @@ pub fn info(cx: &App) -> Info {
             if s.backend.is_empty() { "stopped" } else { s.backend.as_str() }
         )),
         Some(Ok(s)) if s.tagged => Some(
-            "This Mac is a tagged Tailscale device. Remote access needs it signed in as your \
+            "This device is tagged in Tailscale. Remote access needs it signed in as your \
              own user, so only your devices can reach it."
                 .into(),
         ),
@@ -2022,7 +2025,7 @@ pub fn info(cx: &App) -> Info {
             // Once it was looked for, not while the first look runs.
             (remote.lan.is_some() && remote.lan_checked.is_some() && remote.lan_addr.is_none())
                 .then(|| {
-                "This Mac has no address on a private network (Wi-Fi or Ethernet) to give a phone."
+                "This device has no local network address (Wi-Fi or Ethernet) to share with another device."
                     .to_owned()
             })
         });

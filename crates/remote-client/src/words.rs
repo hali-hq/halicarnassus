@@ -1,5 +1,5 @@
 //! The session's texts as a desktop client shows them. The session words
-//! them for the phone ("your Mac", "this phone", "scan"); a desktop pairs
+//! them for the phone ("this phone", "scan"); a desktop pairs
 //! with any computer, Linux servers included, by pasting a link.
 //! [`for_computer`] rewords them, whole sentences first, then the nouns
 //! left, so the session keeps one set of texts and the phone's don't change.
@@ -7,34 +7,36 @@
 /// Whole texts (or the start of one) whose wording differs past the nouns.
 const SENTENCES: &[(&str, &str)] = &[
     (
-        "The Mac said it doesn't know this phone. If you removed it in the Mac's Settings → \
-         Remote, pair it again.",
-        "That computer said it doesn't know this one. If it was removed there (Settings → \
-         Remote, or `hal remote forget`), pair it again.",
+        "The computer no longer recognises this phone. Pair it again in Settings → Remote \
+         on the computer.",
+        "That computer no longer recognises this device. Pair it again in Settings → \
+         Remote or with `hal remote pair` on that computer.",
     ),
     (
-        "Show a new code on your Mac and scan again.",
+        "Show a new code on the computer and scan again.",
         "Make a new pairing link on that computer and add it again.",
     ),
     (
-        "What answered isn't your Mac's remote access",
+        "What answered isn't the computer's remote access",
         "What answered isn't that computer's remote access",
     ),
-    ("Something other than your Mac answered.", "Something other than that computer answered."),
-    ("Your Mac isn't reachable:", "That computer isn't reachable:"),
-    ("The Mac and this app speak", "That computer and this one speak"),
-    ("this app speaks", "this one speaks"),
+    ("Something other than the computer answered.", "Something other than that computer answered."),
+    ("The computer isn't reachable:", "That computer isn't reachable:"),
+    ("The computer and this app speak", "That computer and this device speak"),
+    ("this app speaks", "this device speaks"),
 ];
 
 /// The nouns left, in the order they're tried.
 const NOUNS: &[(&str, &str)] = &[
+    ("The computer", "That computer"),
+    ("the computer", "that computer"),
     ("The Mac's", "That computer's"),
     ("the Mac's", "that computer's"),
     ("your Mac", "that computer"),
     ("The Mac", "That computer"),
     ("the Mac", "that computer"),
-    ("this app", "this computer"),
-    ("this phone", "this computer"),
+    ("this app", "this device"),
+    ("this phone", "this device"),
 ];
 
 /// `text` (a [`crate::Connection`] error, refusal or reason, or an
@@ -71,10 +73,10 @@ mod tests {
         texts.extend(refusal_texts().iter().map(|t| (*t).to_owned()));
         texts.extend(crate::session::other_texts().iter().map(|t| (*t).to_owned()));
         texts.extend(crate::wire::texts().iter().map(|t| (*t).to_owned()));
-        texts.push("The connection to the Mac broke (reset by peer)".into());
-        texts.push("The Mac answered with HTTP 404 instead of opening a connection".into());
+        texts.push("The connection to the computer broke (reset by peer)".into());
+        texts.push("The computer answered with HTTP 404 instead of opening a connection".into());
         texts.push(
-            "The Mac speaks version 3 of the protocol and this app speaks 2: update the older one"
+            "The computer speaks version 3 of the protocol and this app speaks 2: update the older one"
                 .into(),
         );
         for text in texts {

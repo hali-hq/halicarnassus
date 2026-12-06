@@ -3,13 +3,13 @@
     <string name="app_name">Halicarnassus</string>
 
     <!-- Connection -->
-    <string name="error_unknown_host">Can\'t find your Mac from this network</string>
-    <string name="error_not_answering">Your Mac isn\'t answering: is it awake, with remote access on?</string>
-    <string name="error_timed_out">Your Mac took too long to answer</string>
-    <string name="error_not_reading">Your Mac stopped taking what this phone sends</string>
+    <string name="error_unknown_host">Can\'t find the computer from this network</string>
+    <string name="error_not_answering">The computer isn\'t answering: is it awake, with remote access on?</string>
+    <string name="error_timed_out">The computer took too long to answer</string>
+    <string name="error_not_reading">The computer stopped receiving data from this phone</string>
     <string name="status_connected">Connected</string>
     <string name="status_connecting">Connecting…</string>
-    <string name="status_pairing">Waiting for the Mac</string>
+    <string name="status_pairing">Waiting for the computer</string>
     <string name="status_waiting">Offline, retrying</string>
     <string name="status_paused">Paused</string>
     <string name="status_refused">Not allowed</string>
@@ -17,16 +17,16 @@
     <string name="status_not_paired">Not paired</string>
     <string name="banner_cant_reach">Can\'t reach %1$s</string>
     <string name="error_pairing_not_saved">Paired, but this phone couldn\'t save it (%1$s): you\'ll need to pair again after the app restarts.</string>
-    <string name="error_mac_forgotten">This Mac is no longer paired with this phone.</string>
+    <string name="error_mac_forgotten">That computer is no longer paired with this phone.</string>
     <string name="key_problem_title">Couldn\'t read this phone\'s key</string>
     <string name="key_problem_forget_title">Pair again?</string>
-    <string name="key_problem_forget_body">This phone forgets the Mac it was paired with. Scan a new code from the Mac to use it again.</string>
+    <string name="key_problem_forget_body">Forget the pairing on this phone. Scan a new code from the computer to pair again.</string>
     <string name="key_problem_body">The pairing is still here, but Android\'s key store didn\'t answer (%1$s).</string>
 
     <!-- Settings & Appearance -->
     <string name="action_settings">Settings</string>
     <string name="settings_title">Settings</string>
-    <string name="settings_mac_heading">Paired Mac</string>
+    <string name="settings_mac_heading">Paired computer</string>
     <string name="settings_notifications_heading">Notifications</string>
     <string name="settings_notifications_title">Background notifications</string>
     <string name="settings_notifications_desc">Alert when a thread finishes, fails, or needs input — stays connected in the background</string>
@@ -42,7 +42,7 @@
 
     <!-- Notifications -->
     <string name="notif_channel_service">Background connection</string>
-    <string name="notif_channel_service_desc">Quiet notification shown while staying connected to your Mac for thread alerts</string>
+    <string name="notif_channel_service_desc">Quiet notification shown while staying connected to the computer for thread alerts</string>
     <string name="notif_channel_needs_input">Needs your input</string>
     <string name="notif_channel_needs_input_desc">A thread is waiting on a permission prompt or question</string>
     <string name="notif_channel_failed">Errors</string>
@@ -56,12 +56,12 @@
     <string name="notif_service_listening">Listening for thread updates</string>
     <string name="notif_service_connected_one">Connected to %1$s</string>
     <plurals name="notif_service_connected_all">
-        <item quantity="one">Connected to %d Mac</item>
-        <item quantity="other">Connected to %d Macs</item>
+        <item quantity="one">Connected to %d computer</item>
+        <item quantity="other">Connected to %d computers</item>
     </plurals>
     <plurals name="notif_service_connected_some">
-        <item quantity="one">Connected to %1$d of %2$d Mac</item>
-        <item quantity="other">Connected to %1$d of %2$d Macs</item>
+        <item quantity="one">Connected to %1$d of %2$d computer</item>
+        <item quantity="other">Connected to %1$d of %2$d computers</item>
     </plurals>
     <string name="notif_service_connecting_one">Connecting to %1$s…</string>
     <string name="notif_service_connecting">Connecting…</string>
@@ -173,27 +173,27 @@
     <string name="cd_tool_succeeded">Done</string>
 
     <!-- Pairing -->
-    <string name="pair_title">Pair with your Mac</string>
-    <string name="pair_body">On your Mac, open Settings → Mobile, turn on Let phones connect, click Pair a phone and scan the code here. Your phone needs to be on the same Wi-Fi as the Mac, or on its Tailscale network.</string>
+    <string name="pair_title">Pair with a computer</string>
+    <string name="pair_body">On the computer, open Settings → Remote, turn on Let devices connect, click Pair a device and scan the code here. Connect this phone to the same Wi-Fi network or use Tailscale.</string>
     <string name="pair_scan">Scan QR code</string>
     <string name="pair_scan_failed">That QR code isn\'t a Halicarnassus pairing code</string>
     <string name="pair_paste_label">Or paste the pairing code</string>
-    <string name="pair_not_a_link">Not a pairing code from your Mac</string>
+    <string name="pair_not_a_link">Not a Halicarnassus pairing code</string>
     <string name="pair_confirm_title">Compare the codes</string>
-    <string name="pair_confirm_body">Check that your Mac shows the same code, then tap Codes match here and Allow on the Mac.</string>
-    <string name="pair_confirm_waiting">Now click Allow on your Mac.</string>
+    <string name="pair_confirm_body">Check that the computer shows the same code, then tap Codes match here and Allow on the computer.</string>
+    <string name="pair_confirm_waiting">Click Allow on the computer.</string>
     <string name="pair_codes_match">Codes match</string>
     <string name="pair_codes_differ">They don\'t match</string>
     <string name="pair_action">Pair</string>
     <string name="pair_pairing">Pairing with %1$s…</string>
     <string name="pair_refused">%1$s didn\'t pair</string>
-    <string name="pair_new_code">Show a new code on your Mac (Settings → Mobile → Pair a phone) and scan it here.</string>
+    <string name="pair_new_code">Show a new code on the computer (Settings → Remote → Pair a device) and scan it here.</string>
     <string name="pair_scan_new">Scan a new code</string>
 
     <!-- Projects and threads -->
-    <string name="projects_empty">No projects on your Mac yet</string>
+    <string name="projects_empty">No projects on the computer yet</string>
     <string name="unpair_title">Unpair this phone?</string>
-    <string name="unpair_body">It forgets %1$s. To use it again, scan a new pairing code. You can also remove this phone on the Mac, in Settings → Mobile.</string>
+    <string name="unpair_body">It forgets %1$s. To use it again, scan a new pairing code. You can also remove this phone on the computer, in Settings → Remote.</string>
     <string name="threads_empty">No threads here yet</string>
     <string name="untitled_thread">New thread</string>
     <string name="thread_running">Working</string>
@@ -224,7 +224,7 @@
     <string name="tool_command">Command</string>
     <string name="tool_output">Output</string>
     <string name="tool_error">Error</string>
-    <string name="tool_truncated">Cut short: the rest is on the Mac</string>
+    <string name="tool_truncated">Cut short: the rest is on the computer</string>
     <plurals name="tool_group_calls">
         <item quantity="one">%d call</item>
         <item quantity="other">%d calls</item>
@@ -256,7 +256,7 @@
     <string name="model_sheet_title">Model</string>
     <string name="model_sheet_effort">Effort</string>
     <string name="model_sheet_no_effort">%1$s takes no effort setting.</string>
-    <string name="model_sheet_loading">Reading the Mac\'s models…</string>
+    <string name="model_sheet_loading">Reading the computer\'s models…</string>
     <string name="model_sheet_failed">Couldn\'t read the models: %1$s</string>
     <string name="model_sheet_retry">Try again</string>
     <string name="handover_title">Hand over to %1$s?</string>
@@ -317,23 +317,23 @@
     <string name="panels_empty">No panels for %1$s</string>
     <string name="panels_empty_body">Plugins that support the phone appear here.</string>
     <string name="panels_offline_title">Offline</string>
-    <string name="panels_offline_body">Connect to your Mac to load panels.</string>
-    <string name="panels_offline_one">Connect to your Mac to view %1$s.</string>
+    <string name="panels_offline_body">Connect to the computer to load panels.</string>
+    <string name="panels_offline_one">Connect to the computer to view %1$s.</string>
     <string name="panels_offline_cached">Offline — showing last view</string>
     <string name="panels_unavailable">%1$s isn\'t available</string>
     <string name="action_panel_commands">Panel actions</string>
     <string name="action_dismiss">Dismiss</string>
-    <string name="capability_refused_fallback">%1$s isn\'t allowed for %2$s. Allow it on the Mac first.</string>
+    <string name="capability_refused_fallback">%1$s isn\'t allowed for %2$s. Allow it on the computer first.</string>
     <string name="capability_refused_title">%1$s isn\'t allowed for %2$s</string>
-    <string name="capability_refused_hint">Allow it on the Mac first.</string>
+    <string name="capability_refused_hint">Allow it on the computer first.</string>
     <string name="terminal_empty">No output yet</string>
     <string name="terminal_failed">Couldn\'t load terminal output</string>
     <string name="file_view_empty">Empty file</string>
     <string name="file_view_failed">Couldn\'t load file</string>
     <string name="file_view_loading">Loading…</string>
-    <string name="action_add_mac">Pair another Mac</string>
-    <string name="add_mac_title">Pair another Mac</string>
-    <string name="add_mac_body">On the other Mac, open Settings → Mobile, click Pair a phone and scan the code here. The Macs paired already stay connected.</string>
+    <string name="action_add_mac">Pair another computer</string>
+    <string name="add_mac_title">Pair another computer</string>
+    <string name="add_mac_body">On the other computer, open Settings → Remote, click Pair a device and scan the code here. Your existing pairings stay connected.</string>
     <string name="drawer_projects">Projects</string>
     <string name="drawer_needs_input">Needs input</string>
     <string name="project_no_threads">No threads yet</string>
@@ -346,7 +346,7 @@
         <item quantity="other">%1$s · %2$d running</item>
     </plurals>
     <string name="hub_no_project">Pick a project</string>
-    <string name="hub_no_project_body">Open the drawer to choose a project on any of your Macs.</string>
+    <string name="hub_no_project_body">Open the drawer to choose a project on any of your computers.</string>
     <string name="hub_tab_threads">Threads</string>
     <string name="hub_tab_more">More</string>
     <string name="hub_tabs">Project tabs</string>
@@ -392,13 +392,13 @@
     <string name="hub_no_matches">No matching threads</string>
     <string name="hub_threads_needs_input">Threads, some need your input</string>
     <string name="hub_threads_unseen">Threads, some have finished</string>
-    <string name="settings_macs_heading">Paired Macs</string>
+    <string name="settings_macs_heading">Paired computers</string>
     <string name="cd_mac_needs_input">%1$s needs your input</string>
     <string name="cd_mac_unseen">%1$s has finished threads</string>
-    <string name="cd_switch_mac">Switch Mac, currently %1$s</string>
+    <string name="cd_switch_mac">Switch computer, currently %1$s</string>
     <plurals name="drawer_mac_count">
-        <item quantity="one">%d Mac</item>
-        <item quantity="other">%d Macs</item>
+        <item quantity="one">%d computer</item>
+        <item quantity="other">%d computers</item>
     </plurals>
 
     <!-- Archived threads -->

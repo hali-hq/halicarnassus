@@ -1291,8 +1291,8 @@ fn check_request(
     let Some(login) = login else {
         return Err(refuse(
             StatusCode::FORBIDDEN,
-            "This Mac takes connections only from devices signed in to Tailscale as its own \
-             user, not tagged or shared ones.",
+            "The remote computer accepts connections only from devices signed in to its \
+             Tailscale account. Tagged and shared devices can't connect.",
         ));
     };
     match current_login(&gate.shared, recheck, tx) {
@@ -1993,7 +1993,7 @@ pub(super) fn host_name() -> String {
                         .ok()
                         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
                 })
-                .unwrap_or_else(|| "Mac".to_owned())
+                .unwrap_or_else(|| "Computer".to_owned())
         })
         .clone()
 }

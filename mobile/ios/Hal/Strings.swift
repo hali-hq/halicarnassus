@@ -2,39 +2,39 @@ import Foundation
 
 /// The app's own text (Android's `strings.xml`).
 enum Strings {
-    static let unknownHost = String(localized: "Can't find your Mac from this network")
+    static let unknownHost = String(localized: "Can't find the computer from this network")
     static let notAnswering = String(
-        localized: "Your Mac isn't answering: is it awake, with remote access on?")
-    static let timedOut = String(localized: "Your Mac took too long to answer")
-    static let notReading = String(localized: "Your Mac stopped taking what this phone sends")
+        localized: "The computer isn't answering: is it awake, with remote access on?")
+    static let timedOut = String(localized: "The computer took too long to answer")
+    static let notReading = String(localized: "The computer stopped receiving data from this phone")
     static let localNetworkDenied = String(
         localized: "Allow Local Network access for Halicarnassus in Settings")
 
     static let storeUnreadable = String(
-        localized: "Your paired Macs can't be read until this device is unlocked. Unlock it and try again.")
+        localized: "Your paired computers can't be read until this device is unlocked. Unlock it and try again.")
     static let storeFailed = String(
-        localized: "Your paired Macs can't be read right now. Try again in a moment.")
+        localized: "Your paired computers can't be read right now. Try again in a moment.")
     static let tryAgain = String(localized: "Try again")
     static let forgetAndPair = String(localized: "Forget them and pair again")
 
-    static let pairTitle = String(localized: "Pair with your Mac")
+    static let pairTitle = String(localized: "Pair with a computer")
     static let pairBody = String(
         localized:
-            "On your Mac, open Settings → Mobile, turn on Let phones connect, click Pair a phone and paste its code here. Your phone needs to be on the same Wi-Fi as the Mac, or on its Tailscale network."
+            "On the computer, open Settings → Remote, turn on Let devices connect, click Pair a device and paste its code here. Connect this phone to the same Wi-Fi network or use Tailscale."
     )
     static let pasteLabel = String(localized: "Paste the pairing code")
-    static let notALink = String(localized: "Not a pairing code from your Mac")
+    static let notALink = String(localized: "Not a Halicarnassus pairing code")
     static let pairAction = String(localized: "Pair")
     static let confirmTitle = String(localized: "Compare the codes")
     static let confirmBody = String(
         localized:
-            "Check that your Mac shows the same code, then tap Codes match here and Allow on the Mac."
+            "Check that the computer shows the same code, then tap Codes match here and Allow on the computer."
     )
-    static let confirmWaiting = String(localized: "Now click Allow on your Mac.")
+    static let confirmWaiting = String(localized: "Click Allow on the computer.")
     static let codesMatch = String(localized: "Codes match")
     static let codesDiffer = String(localized: "They don't match")
     static let newCode = String(
-        localized: "Show a new code on your Mac (Settings → Mobile → Pair a phone) and paste it here.")
+        localized: "Show a new code on the computer (Settings → Remote → Pair a device) and paste it here.")
     static let pasteNew = String(localized: "Paste a new code")
     static let cancel = String(localized: "Cancel")
     static let unpair = String(localized: "Unpair")
@@ -42,7 +42,7 @@ enum Strings {
 
     static let statusConnected = String(localized: "Connected")
     static let statusConnecting = String(localized: "Connecting…")
-    static let statusPairing = String(localized: "Waiting for the Mac")
+    static let statusPairing = String(localized: "Waiting for the computer")
     static let statusWaiting = String(localized: "Offline, retrying")
     static let statusPaused = String(localized: "Paused")
     static let statusRefused = String(localized: "Not allowed")
@@ -52,18 +52,18 @@ enum Strings {
     static let unpairTitle = String(localized: "Unpair this phone?")
     static let settings = String(localized: "Settings")
     static let done = String(localized: "Done")
-    static let addMac = String(localized: "Pair another Mac")
-    static let macs = String(localized: "Macs")
+    static let addMac = String(localized: "Pair another computer")
+    static let macs = String(localized: "Computers")
     static let openDrawer = String(localized: "Open drawer")
     static let closeDrawer = String(localized: "Close drawer")
     static let switchProject = String(localized: "Switch project")
     static let drawerProjects = String(localized: "Projects")
     static let drawerNeedsInput = String(localized: "Needs input")
     static let drawerPanels = String(localized: "Panels")
-    static let projectsEmpty = String(localized: "No projects on your Mac yet")
+    static let projectsEmpty = String(localized: "No projects on the computer yet")
     static let projectNoThreads = String(localized: "No threads yet")
     static let noProject = String(localized: "Pick a project")
-    static let noProjectBody = String(localized: "Open the drawer to choose a project on any of your Macs.")
+    static let noProjectBody = String(localized: "Open the drawer to choose a project on any of your computers.")
     static let threadsEmpty = String(localized: "No threads here yet")
     static let noMatches = String(localized: "No matching threads")
     static let untitledThread = String(localized: "New thread")
@@ -97,11 +97,11 @@ enum Strings {
     static func unpairBody(_ host: String) -> String {
         String(
             localized:
-                "It forgets \(host). To use it again, pair with a new code. You can also remove this phone on the Mac, in Settings → Mobile."
+                "It forgets \(host). To use it again, pair with a new code. You can also remove this phone on the computer, in Settings → Remote."
         )
     }
     static func macCount(_ count: Int) -> String {
-        count == 1 ? String(localized: "1 Mac") : String(localized: "\(count) Macs")
+        count == 1 ? String(localized: "1 computer") : String(localized: "\(count) computers")
     }
     static func threadsRunning(_ threads: Int, _ running: Int) -> String {
         String(localized: "\(Strings.threads(threads)) · \(running) running")
@@ -120,7 +120,7 @@ enum Strings {
             ? String(localized: "Expand 1 hidden subthread")
             : String(localized: "Expand \(count) hidden subthreads")
     }
-    static func switchMac(_ name: String) -> String { String(localized: "\(name). Switch Mac") }
+    static func switchMac(_ name: String) -> String { String(localized: "\(name). Switch computer") }
     static func macNeedsInput(_ name: String) -> String { String(localized: "\(name) has threads waiting for you") }
     static func macUnseen(_ name: String) -> String { String(localized: "\(name) has finished threads") }
     static func bgAgents(_ count: Int) -> String {

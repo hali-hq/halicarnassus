@@ -30,16 +30,16 @@ pub const HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
 pub const PAIRING_CANCELLED: &str = "Pairing cancelled";
 /// Why pairing stopped when nobody confirmed it in time.
 pub const PAIRING_TIMED_OUT: &str =
-    "Pairing wasn't confirmed in time. Show a new code on your Mac and scan again.";
+    "Pairing wasn't confirmed in time. Show a new code on the computer and scan again.";
 /// How long pairing waits for the user to click Allow on the Mac.
 pub const PAIRING_TIMEOUT_MS: u64 = 5 * 60_000;
 /// Why pairing stopped once its code was used up.
 pub const PAIRING_INTERRUPTED: &str =
-    "Pairing was interrupted. Show a new code on your Mac and scan again.";
+    "Pairing was interrupted. Show a new code on the computer and scan again.";
 /// What to tell the user when whatever answered isn't their Mac.
-const IMPOSTOR: &str = "Something other than your Mac answered. Still looking for it.";
+const IMPOSTOR: &str = "Something other than the computer answered. Still looking for it.";
 /// What to tell the user when a text frame isn't a refusal.
-const NOT_UNDERSTOOD: &str = "The Mac sent something this app doesn't understand";
+const NOT_UNDERSTOOD: &str = "The computer sent something this app doesn't understand";
 /// The most a whole message is kept while pairing, until the Mac's welcome
 /// counts (the user said the codes match): a peer that only knows the
 /// pairing code can't make the app put together much. Bigger ones (a Mac
@@ -54,20 +54,20 @@ pub const PAIRING_MAX_MESSAGE: usize = 256 * 1024;
 fn refusal_text(reason: secure::RefusalReason) -> &'static str {
     match reason {
         secure::RefusalReason::UnknownDevice => {
-            "The Mac said it doesn't know this phone. If you removed it in the Mac's \
-             Settings → Remote, pair it again."
+            "The computer no longer recognises this phone. Pair it again in Settings → Remote \
+             on the computer."
         }
         secure::RefusalReason::NoPairing => {
-            "The Mac has no pairing code on offer (it was used, taken back or expired). \
-             Show a new code on your Mac and scan again."
+            "The computer has no pairing code on offer (it was used, taken back or expired). \
+             Show a new code on the computer and scan again."
         }
         secure::RefusalReason::Protocol => {
-            "The Mac and this app speak different versions of the protocol: update the older one."
+            "The computer and this app speak different versions of the protocol: update the older one."
         }
         secure::RefusalReason::Unavailable => {
-            "The Mac isn't taking connections right now (too many, or its remote access is off)."
+            "The computer isn't taking connections right now (too many, or its remote access is off)."
         }
-        secure::RefusalReason::Other => "The Mac turned the connection down.",
+        secure::RefusalReason::Other => "The computer turned the connection down.",
     }
 }
 /// Every refusal's text, for checking how they're worded.
@@ -91,13 +91,13 @@ pub(crate) fn other_texts() -> Vec<&'static str> {
     vec![
         IMPOSTOR,
         NOT_UNDERSTOOD,
-        "The Mac closed the connection",
-        "The Mac didn't answer",
-        "The Mac answered the hello with something else",
-        "The Mac sent something unexpected",
-        "The Mac didn't send a token for this device",
-        "The Mac sent earlier items with a gap",
-        "The Mac sent a detail that doesn't fit",
+        "The computer closed the connection",
+        "The computer didn't answer",
+        "The computer sent an unexpected connection response",
+        "The computer sent something unexpected",
+        "The computer didn't finish pairing this device",
+        "The computer sent earlier items with a gap",
+        "The computer sent an invalid item detail",
     ]
 }
 
@@ -237,7 +237,7 @@ enum Path {
 const HOLD_CHECK_MS: u64 = 30_000;
 
 /// What to tell the user when no path can work from this network.
-const UNREACHABLE: &str = "Your Mac isn't reachable: join its network, or turn on Tailscale.";
+const UNREACHABLE: &str = "The computer isn't reachable: join its network, or turn on Tailscale.";
 
 #[derive(Debug)]
 struct Server {
@@ -908,7 +908,7 @@ impl<E: Extension> Session<E> {
         self.conn = 0;
         self.handshake = None;
         self.channel = None;
-        let error = error.unwrap_or_else(|| "The Mac closed the connection".to_owned());
+        let error = error.unwrap_or_else(|| "The computer closed the connection".to_owned());
         if self.ready() {
             self.lost(error);
         } else {
@@ -929,7 +929,7 @@ impl<E: Extension> Session<E> {
             Phase::Greeting { pairing: Some(_) } => self.refuse(PAIRING_TIMED_OUT.to_owned()),
             Phase::Opening | Phase::Handshaking | Phase::Greeting { .. } => {
                 self.close_socket();
-                self.attempt_failed("The Mac didn't answer".to_owned(), false);
+                self.attempt_failed("The computer didn't answer".to_owned(), false);
             }
             // No reconnect timer runs here: keep checking the hold's limit,
             // as long as anything is held.
@@ -969,7 +969,7 @@ impl<E: Extension> Session<E> {
             Ok(None) => {}
             Err(error) => {
                 self.close_socket();
-                self.lost(format!("The connection to the Mac broke ({error})"));
+                self.lost(format!("The connection to the computer broke ({error})"));
             }
         }
     }
@@ -1421,7 +1421,7 @@ impl<E: Extension> Session<E> {
             Err(error) => {
                 self.hold(pending);
                 self.close_socket();
-                self.lost(format!("Couldn't send to the Mac ({error})"));
+                self.lost(format!("Couldn't send to the computer ({error})"));
             }
         }
     }
@@ -1647,13 +1647,15 @@ impl<E: Extension> Session<E> {
             // the device was revoked): stop until the user acts.
             (Pending::Hello, ReplyResult::Error(error)) => self.refuse(error),
             (Pending::Hello, ReplyResult::Ok(_)) => {
-                self.refuse("The Mac answered the hello with something else".to_owned());
+                self.refuse("The computer sent an unexpected connection response".to_owned());
             }
             (Pending::Open { thread }, result) => {
                 let Some(t) = self.open.get_mut(&thread) else { return };
                 match result {
                     ReplyResult::Ok(Response::Transcript(transcript)) => t.replace(transcript),
-                    ReplyResult::Ok(_) => t.fail("The Mac sent something unexpected".to_owned()),
+                    ReplyResult::Ok(_) => {
+                        t.fail("The computer sent something unexpected".to_owned())
+                    }
                     ReplyResult::Error(error) => t.fail(error),
                 }
                 self.wake();
@@ -1662,7 +1664,9 @@ impl<E: Extension> Session<E> {
                 let Some(t) = self.open.get_mut(&thread) else { return };
                 match result {
                     ReplyResult::Ok(Response::Transcript(transcript)) => t.prepend(transcript),
-                    ReplyResult::Ok(_) => t.fail("The Mac sent something unexpected".to_owned()),
+                    ReplyResult::Ok(_) => {
+                        t.fail("The computer sent something unexpected".to_owned())
+                    }
                     ReplyResult::Error(error) => t.fail(error),
                 }
                 self.wake();
@@ -1678,7 +1682,11 @@ impl<E: Extension> Session<E> {
                         self.details.chunk(&key, load, chunk)
                     }
                     ReplyResult::Ok(_) => {
-                        self.details.fail(&key, load, "The Mac sent something unexpected".into());
+                        self.details.fail(
+                            &key,
+                            load,
+                            "The computer sent something unexpected".into(),
+                        );
                         None
                     }
                     ReplyResult::Error(error) => {
@@ -1714,7 +1722,7 @@ impl<E: Extension> Session<E> {
     fn welcome(&mut self, welcome: proto::Welcome) {
         if welcome.protocol != proto::PROTOCOL {
             let message = format!(
-                "The Mac speaks version {} of the protocol and this app speaks {}: update the older one",
+                "The computer speaks version {} of the protocol and this app speaks {}: update the older one",
                 welcome.protocol,
                 proto::PROTOCOL
             );
@@ -1753,7 +1761,7 @@ impl<E: Extension> Session<E> {
         server.paths = paths.clone();
         if let Credentials::PairingCode { .. } = server.credentials {
             let Some(token) = welcome.token else {
-                return self.refuse("The Mac didn't send a token for this device".to_owned());
+                return self.refuse("The computer didn't finish pairing this device".to_owned());
             };
             let device_id = welcome.device_id.clone();
             let token = Secret::new(token);

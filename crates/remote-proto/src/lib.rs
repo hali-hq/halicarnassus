@@ -235,6 +235,9 @@ pub const PROTOCOL: u32 = 2;
 /// again and send with a new op. Matched exactly: don't reword it.
 pub const UPLOAD_LOST: &str = "An image didn't make it to the Mac: attach it again.";
 
+/// Display text for [`UPLOAD_LOST`], whose wire value older clients match exactly.
+pub const UPLOAD_LOST_MESSAGE: &str = "An image didn't reach the computer. Attach it again.";
+
 /// The most views one connection may mount at once.
 pub const MAX_VIEWS: usize = 64;
 

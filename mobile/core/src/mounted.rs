@@ -13,7 +13,7 @@ use hal_remote_proto::{self as proto, Request};
 use crate::ui_tree::{self, Theme, TreeContext, UiRow, UiRows, UiScene, ViewUpdate};
 
 /// Why a view went when the app was unpaired or moved to another Mac.
-const FORGOTTEN: &str = "Disconnected from the Mac";
+const FORGOTTEN: &str = "Disconnected from the computer";
 
 /// A code block language a plugin on the Mac draws
 /// ([`crate::Changes::catalog`]).

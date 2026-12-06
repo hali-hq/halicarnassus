@@ -468,7 +468,7 @@ pub(crate) fn claim_text(
             })
         }
         None if issue.has_label(IN_PROGRESS) => {
-            Some("In progress (not claimed on this Mac)".into())
+            Some("In progress (not claimed on this device)".into())
         }
         None => None,
     }

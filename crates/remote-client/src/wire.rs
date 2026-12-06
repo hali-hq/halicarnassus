@@ -40,22 +40,22 @@ use tungstenite::handshake::{HandshakeError, MidHandshake};
 use tungstenite::protocol::{Message, WebSocket, WebSocketConfig};
 
 /// What to tell the user when the Mac sent more than the limit allows.
-const TOO_BIG: &str = "The Mac sent more than this app accepts";
+const TOO_BIG: &str = "The computer sent more than this app accepts";
 /// When what answered doesn't speak WebSocket as the Mac does.
-const NOT_WEBSOCKET: &str = "What answered isn't your Mac's remote access";
+const NOT_WEBSOCKET: &str = "What answered isn't the computer's remote access";
 /// When the Mac (or whatever answered) offered an extension.
-const EXTENSION: &str = "The Mac offered compression, which this app never accepts";
+const EXTENSION: &str = "The computer offered compression, which this app never accepts";
 /// When the Mac didn't answer the last ping.
-const SILENT: &str = "The Mac stopped answering";
+const SILENT: &str = "The computer stopped answering";
 /// When something sent ping after ping before proving itself.
 const TOO_MANY_PINGS: &str = "What answered keeps pinging instead of answering";
 /// The most pings and pongs taken before the Mac proved itself. It sends
 /// none then (it pings only an open channel), so this is slack.
 const MAX_CONTROL_BEFORE_AUTH: u32 = 8;
 /// Sending on a socket that isn't open.
-const NOT_OPEN: &str = "The connection to the Mac isn't open";
+const NOT_OPEN: &str = "The connection to the computer isn't open";
 /// When more waits to be sent than [`MAX_QUEUED`].
-const TOO_MUCH_WAITING: &str = "Too much is waiting to go to the Mac";
+const TOO_MUCH_WAITING: &str = "Too much is waiting to go to the computer";
 /// The most bytes handed to the platform and not yet written. A write may
 /// take it past this by one message (a sealed frame is at most 64 KiB).
 pub const WRITE_WINDOW: usize = 1024 * 1024;
@@ -230,13 +230,13 @@ fn describe(error: &WsError) -> String {
         WsError::Protocol(ProtocolError::NonZeroReservedBits) => EXTENSION.to_owned(),
         WsError::Http(response) => {
             format!(
-                "The Mac answered with HTTP {} instead of opening a connection",
+                "The computer answered with HTTP {} instead of opening a connection",
                 response.status().as_u16()
             )
         }
         WsError::Io(error) => format!("The connection broke ({})", error.kind()),
         WsError::ConnectionClosed | WsError::AlreadyClosed => {
-            "The Mac closed the connection".to_owned()
+            "The computer closed the connection".to_owned()
         }
         _ => NOT_WEBSOCKET.to_owned(),
     }

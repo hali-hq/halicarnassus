@@ -31,7 +31,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use hal_remote_client::{Error, HOLD_MS, HeldOp};
+use hal_remote_client::{Error, HOLD_MS, HeldOp, for_computer};
 use hal_remote_proto::{self as proto, Request, Response};
 
 use super::ids::qualify;
@@ -755,7 +755,12 @@ impl Sends {
             Error::Host { reason } => {
                 send.spent = true;
                 send.reached = false;
-                fail(send, State::Failed, reason);
+                let message = if reason == proto::UPLOAD_LOST {
+                    for_computer(proto::UPLOAD_LOST_MESSAGE)
+                } else {
+                    reason
+                };
+                fail(send, State::Failed, message);
             }
             // Refused on this side, not answered: the op isn't spent.
             Error::ProjectGone => stop_gone(send, PROJECT_GONE),

@@ -343,7 +343,9 @@ pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> R
                     "The plugin needs to be allowed to {doing}: allow it on that computer first."
                 )
             } else {
-                format!("The plugin needs to be allowed to {doing}: allow it on the Mac first.")
+                format!(
+                    "The plugin needs to be allowed to {doing}: allow it on the computer first."
+                )
             };
             crate::remote::views::capability_refused(
                 origin,
@@ -357,12 +359,12 @@ pub fn gate(host: &mut HostState, capability: &str, doing: &str, ask: bool) -> R
         return Err(if computer {
             format!(
                 "The user declined to let this plugin {doing} from another computer: it must \
-                 be allowed on this computer first (`hal grant {name} {capability}`)."
+                 be allowed on the computer running the plugin first (`hal grant {name} {capability}`)."
             )
         } else {
             format!(
                 "The user declined to let this plugin {doing} from the phone: it must be allowed \
-                 on the Mac first (`hal grant {name} {capability}`)."
+                 on the computer first (`hal grant {name} {capability}`)."
             )
         });
     }

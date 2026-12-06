@@ -897,7 +897,7 @@ fn form(p: &Schedules, d: &Draft) -> El {
                         .gap(8.)
                         .child(toggle("Each run in a new git worktree", d.worktree, "worktree"))
                         .child(toggle(
-                            "Skip runs missed by more than a day (the app closed, the Mac asleep)",
+                            "Skip runs missed by more than a day (the app was closed or this device was asleep)",
                             d.skip_late,
                             "skip-late",
                         ))

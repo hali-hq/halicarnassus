@@ -3,8 +3,8 @@ import Foundation
 /// Settings', Appearance's, notifications' and scanning's own text
 /// (Android's `strings.xml`).
 extension Strings {
-    static let settingsMac = String(localized: "Paired Mac")
-    static let settingsMacs = String(localized: "Paired Macs")
+    static let settingsMac = String(localized: "Paired computer")
+    static let settingsMacs = String(localized: "Paired computers")
     static let pathLan = String(localized: "Local network")
     static let pathTailscale = String(localized: "Tailscale")
     static let unpairRow = String(localized: "Unpair this phone")
@@ -83,15 +83,15 @@ extension Strings {
 
     static let pairBodyScan = String(
         localized:
-            "On your Mac, open Settings → Mobile, turn on Let phones connect, click Pair a phone and scan the code here, or paste its text. Your phone needs to be on the same Wi-Fi as the Mac, or on its Tailscale network."
+            "On the computer, open Settings → Remote, turn on Let devices connect, click Pair a device and scan the code here, or paste its text. Connect this phone to the same Wi-Fi network or use Tailscale."
     )
     static let addMacBody = String(
         localized:
-            "On the other Mac, open Settings → Mobile, click Pair a phone and paste its code here. The Macs paired already stay connected."
+            "On the other computer, open Settings → Remote, click Pair a device and paste its code here. Your existing pairings stay connected."
     )
     static let addMacBodyScan = String(
         localized:
-            "On the other Mac, open Settings → Mobile, click Pair a phone and scan the code here, or paste its text. The Macs paired already stay connected."
+            "On the other computer, open Settings → Remote, click Pair a device and scan the code here, or paste its text. Your existing pairings stay connected."
     )
     static let scanCode = String(localized: "Scan QR code")
     static let scanFailed = String(localized: "That QR code isn't a Halicarnassus pairing code")
@@ -99,6 +99,6 @@ extension Strings {
     static let cameraDenied = String(
         localized: "Allow camera access for Halicarnassus in Settings to scan, or paste the code's text.")
     static let cameraUnavailable = String(localized: "The camera can't scan right now. Paste the code's text instead.")
-    static let scanHint = String(localized: "Point the camera at the QR code on your Mac.")
+    static let scanHint = String(localized: "Point the camera at the QR code on the computer.")
     static let orPaste = String(localized: "Or paste its text")
 }

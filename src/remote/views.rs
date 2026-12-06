@@ -580,7 +580,7 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
     if let Some(thread) = &m.thread {
         let Some(summary) = cx.global::<Remote>().sent_threads.get(thread) else {
             return Err(Refused::Error(
-                "That conversation isn't on this computer any more.".into(),
+                "That conversation isn't on the remote computer any more.".into(),
             ));
         };
         // The plugin is told the thread and its project, whatever the phone said.

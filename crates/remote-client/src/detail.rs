@@ -143,7 +143,7 @@ impl Details {
             // Nothing more to come, yet not done: it would never end.
             && (chunk.done() || !chunk.text.is_empty());
         if !fits {
-            self.fail(key, load, "The Mac sent a detail that doesn't fit".to_owned());
+            self.fail(key, load, "The computer sent an invalid item detail".to_owned());
             return None;
         }
         held.text.push_str(&chunk.text);

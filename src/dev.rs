@@ -429,7 +429,9 @@ fn run_step(step: Step, window: Option<WindowHandle<Root>>, cx: &mut AsyncApp) {
         }
         // The watchdog is AppKit's: there's nothing to test elsewhere.
         #[cfg(not(target_os = "macos"))]
-        Step::FramesTest => log!("[dev] HAL_FRAMES_TEST_AT: the frame watchdog is macOS only"),
+        Step::FramesTest => {
+            log!("[dev] HAL_FRAMES_TEST_AT: the frame watchdog is unavailable on this device")
+        }
     }
 }
 

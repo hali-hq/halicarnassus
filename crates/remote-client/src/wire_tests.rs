@@ -232,7 +232,7 @@ fn redirects_and_other_answers_are_never_followed() {
         let code = &status[..3];
         assert_eq!(
             error,
-            format!("The Mac answered with HTTP {code} instead of opening a connection")
+            format!("The computer answered with HTTP {code} instead of opening a connection")
         );
         assert!(!error.contains("203.0.113.9") && !error.contains("Found"));
         // Nothing dialled anywhere else.

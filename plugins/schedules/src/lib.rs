@@ -322,12 +322,12 @@ impl Schedules {
             if now - due > LATE_SECS {
                 let mut note = if times == 1 {
                     format!(
-                        "Due {}, while the app was closed or the Mac asleep",
+                        "Due {}, while the app was closed or this device was asleep",
                         cron::label(due, now, offset)
                     )
                 } else {
                     format!(
-                        "{times} runs came due while the app was closed or the Mac asleep, from {}",
+                        "{times} runs came due while the app was closed or this device was asleep, from {}",
                         cron::label(due, now, offset)
                     )
                 };
@@ -905,7 +905,7 @@ fn check(s: &mut Schedule, now: u64, offset: i32) -> Result<(), String> {
         return Err("Say which folder it runs in.".into());
     }
     if hal_sdk::is_remote(&s.cwd) {
-        return Err("Schedules run in this computer's folders, not another computer's.".into());
+        return Err("Choose a folder on the computer that runs the schedule.".into());
     }
     let when = cron::parse_when(&s.when, now, offset)?;
     s.when = when.canonical(&s.when);

@@ -201,7 +201,7 @@ fn lan_lines(info: &RemoteInfo) -> Vec<(String, &'static str)> {
     }
     lines.push((
         "Anyone on this network can reach the pairing handshake, but can't get in without \
-         pairing. The first time, macOS may ask whether to accept incoming connections."
+         pairing. If a system prompt asks about incoming connections, allow them."
             .into(),
         "text-faint",
     ));
@@ -441,7 +441,7 @@ impl Access {
     pub(crate) fn render_remote_access(&self, info: &RemoteInfo, highlighted: Option<&str>) -> El {
         let intro = text(
             "Let the Halicarnassus app on your phone, or another computer running Halicarnassus, \
-             reach this Mac's projects and threads over Tailscale or this local network.",
+             reach this device's projects and threads over Tailscale or this local network.",
         )
         .text_sm()
         .text_color("text-muted");
@@ -552,8 +552,8 @@ impl Access {
 fn render_asking_card(request: &host::RemotePairRequest, asking_computer: bool) -> El {
     let warning = asking_computer.then(|| {
         text(
-            "This computer will be able to use this Mac's threads and panels, as if you \
-             were sitting at it. Forget it here to take that back.",
+            "That computer will be able to use threads and panels on this device. \
+             To revoke access, forget the computer here.",
         )
         .text_sm()
         .text_color("warning")

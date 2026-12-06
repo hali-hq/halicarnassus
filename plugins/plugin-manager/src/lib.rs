@@ -837,7 +837,7 @@ fn toolchain_card(full: bool) -> El {
                     text(
                         "Halicarnassus can install a private copy (minimal Rust with the WebAssembly \
                          target, about 425 MB on disk, once). It lives in the app's data folder: no \
-                         Xcode, no admin password, nothing else on your Mac changes.",
+                         Xcode or admin password required.",
                     )
                     .text_xs()
                     .text_color("text-muted"),

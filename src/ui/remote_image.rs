@@ -198,8 +198,8 @@ pub fn for_phone(
     }
     let fetched = match outcome(url) {
         Some(Ok(fetched)) => fetched,
-        Some(Err(err)) => return Err(format!("The Mac couldn't fetch it: {err}")),
-        None => return Err("The Mac couldn't fetch it.".into()),
+        Some(Err(err)) => return Err(format!("The computer couldn't fetch the image: {err}")),
+        None => return Err("The computer couldn't fetch the image.".into()),
     };
     let too_big = || Err("That image is too big to send.".to_owned());
     let len =
@@ -222,7 +222,7 @@ pub fn for_phone(
         Some(image::ImageFormat::Gif) => "image/gif",
         Some(image::ImageFormat::WebP) => "image/webp",
         Some(other) => {
-            return Err(format!("The Mac can't send a {} picture.", other.to_mime_type()));
+            return Err(format!("The computer can't send a {} picture.", other.to_mime_type()));
         }
         None => {
             let (png, scale) = phone_png(&read(&fetched.path)?, &fetched)?;

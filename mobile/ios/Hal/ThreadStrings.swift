@@ -3,7 +3,7 @@ import Foundation
 /// The conversation's text (stage 3): Android's `strings.xml`, kept apart
 /// from `Strings.swift` so parallel work on other screens merges cleanly.
 extension Strings {
-    static let macForgotten = String(localized: "This Mac is no longer paired with this phone.")
+    static let macForgotten = String(localized: "That computer is no longer paired with this phone.")
     static let photoUnreadable = String(localized: "Couldn't read that photo.")
     static let retry = String(localized: "Retry")
     static let close = String(localized: "Close")
@@ -52,7 +52,7 @@ extension Strings {
     static let toolCommand = String(localized: "Command")
     static let toolOutput = String(localized: "Output")
     static let toolError = String(localized: "Error")
-    static let toolTruncated = String(localized: "Cut short: the rest is on the Mac")
+    static let toolTruncated = String(localized: "Cut short: the rest is on the computer")
     static let needsApproval = String(localized: "Needs approval")
     static let permissionAllow = String(localized: "Allow")
     static let permissionAlways = String(localized: "Always allow")
@@ -73,7 +73,7 @@ extension Strings {
     static let composerSteer = String(localized: "Steer the agent")
     static let modelTitle = String(localized: "Model")
     static let effortTitle = String(localized: "Effort")
-    static let modelsLoading = String(localized: "Reading the Mac's models…")
+    static let modelsLoading = String(localized: "Reading the computer's models…")
     static let modelsRetry = String(localized: "Try again")
     static let modelDefault = String(localized: "Default")
     static let handingOver = String(localized: "Handing over")

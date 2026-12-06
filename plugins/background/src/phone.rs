@@ -863,9 +863,9 @@ fn output_section(pane: &RemotePane, running: bool, output: OutputView<'_>) -> E
         OutputView::PermissionNeeded { waiting } => {
             div().flex_col().gap(6.).child(output_header("", false, false)).child(notice_card(
                 if waiting {
-                    "Waiting for file access on your Mac to show task output."
+                    "Waiting for file access on the computer to show task output."
                 } else {
-                    "Background needs file access on your Mac to show task output."
+                    "Background needs file access on the computer to show task output."
                 },
                 None,
             ))

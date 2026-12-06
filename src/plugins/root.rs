@@ -768,14 +768,14 @@ fn capability_words(capability: &str) -> (String, &'static str) {
     let (what, detail) = match capability {
         crate::processes::CAPABILITY => (
             "run programs",
-            "Start processes and terminals on this Mac, as you. They can read and change your \
+            "Start processes and terminals on this device, as you. They can read and change your \
              files like anything you run in a terminal.",
         ),
         crate::textfiles::CAPABILITY => {
-            ("read files", "Read files on this Mac that you can read, to show them.")
+            ("read files", "Read files on this device that you can read, to show them.")
         }
         super::fs::WRITE => {
-            ("write files", "Create, change and delete files on this Mac that you can change.")
+            ("write files", "Create, change and delete files on this device that you can change.")
         }
         crate::processes::grants::THREADS => (
             "drive Claude threads",
@@ -787,7 +787,7 @@ fn capability_words(capability: &str) -> (String, &'static str) {
         }
         crate::processes::grants::LOCAL_NETWORK => (
             "reach local servers",
-            "Talk to servers on this Mac and your local network (Ollama, a dev server). \
+            "Talk to servers on this device and your local network (Ollama, a dev server). \
              Those servers may reach further.",
         ),
         other => return (format!("use “{other}”"), "A capability this app doesn't know."),

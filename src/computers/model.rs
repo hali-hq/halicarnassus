@@ -680,7 +680,7 @@ impl Computers {
             Ok(Some(key)) => key,
             Ok(None) => {
                 self.entries[i].state = State::Unpaired {
-                    note: "This computer's key is missing: pair it again.".into(),
+                    note: "The key for that computer is missing. Pair it again.".into(),
                 };
                 return;
             }

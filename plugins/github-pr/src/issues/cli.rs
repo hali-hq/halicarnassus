@@ -123,7 +123,7 @@ oldest. Take the first.
    it's closed from the main checkout with `issue-close <n> --op <new id>` (the recorded comment
    is posted then).
 
-Claims are kept on this Mac, per thread; the `in progress` label shows them on GitHub.
+Claims are kept on this device, per thread; the `in progress` label shows them on GitHub.
 "#;
 
 /// How a read's issues are put for the caller.
@@ -756,7 +756,7 @@ fn show(issue: &Issue, repo: &Repo, claims: &Claims) -> String {
     match claims.get(&repo.issue_key(issue.number)) {
         Some(c) => out.push_str(&format!("Claim: {}\n", claim_words(c))),
         None if issue.has_label(model::IN_PROGRESS) => {
-            out.push_str("Claim: in progress, but not by a thread on this Mac\n");
+            out.push_str("Claim: in progress, but not by a thread on this device\n");
         }
         None => {}
     }

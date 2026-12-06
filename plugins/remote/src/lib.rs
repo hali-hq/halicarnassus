@@ -287,7 +287,7 @@ impl Plugin for Remote {
         manifest("hal.remote", "Remote")
             .description(
                 "Settings → Remote: remote access over Tailscale or LAN, paired phones and \
-                 computers, and computers this Mac connects to",
+                 computers, and computers this device connects to",
             )
             .settings(SETTINGS, "Remote", "globe")
             .setting(
@@ -302,7 +302,7 @@ impl Plugin for Remote {
             )
             .setting(
                 "computers",
-                "Computers this Mac connects to",
+                "Computers this device connects to",
                 "remote computer computers server linux headless tailscale paired device mobile phone",
             )
             .setting(

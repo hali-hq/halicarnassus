@@ -123,13 +123,13 @@ uniffi::setup_scaffolding!();
 #[derive(Debug, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 #[uniffi(flat_error)]
 pub enum ClientError {
-    #[error("Not connected to the Mac")]
+    #[error("Not connected to the computer")]
     NotConnected,
-    #[error("The connection to the Mac was lost")]
+    #[error("The connection to the computer was lost")]
     Disconnected,
     #[error("{reason}")]
     Host { reason: String },
-    #[error("The Mac sent something this app doesn't understand")]
+    #[error("The computer sent something this app doesn't understand")]
     Unexpected,
     /// A held message or new thread the user cancelled.
     #[error("Cancelled")]
@@ -138,7 +138,7 @@ pub enum ClientError {
     #[error("Already sent")]
     AlreadySent,
     /// Held so long the Mac might no longer recognise it as sent before.
-    #[error("Not sent: the Mac was unreachable for too long")]
+    #[error("Not sent: the computer was unreachable for too long")]
     Expired,
     #[error("Too many messages are waiting to send")]
     TooManyWaiting,

@@ -364,7 +364,7 @@ impl Ops {
                     (false, _) => "",
                     (true, false) => "\nWritten: yes.",
                     (true, true) => {
-                        "\nWritten: nothing was sent to GitHub; it's recorded on this Mac."
+                        "\nWritten: nothing was sent to GitHub; it's recorded on this device."
                     }
                 };
                 format!("{head}{written}\n\n{}", op.text)

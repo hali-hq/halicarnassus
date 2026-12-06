@@ -1,6 +1,6 @@
 [package]
 name = "remote"
-description = "Settings → Remote: remote access over Tailscale/LAN, paired devices, and computers this Mac connects to"
+description = "Settings → Remote: remote access over Tailscale/LAN, paired devices, and computers this device connects to"
 edition.workspace = true
 version.workspace = true
 publish.workspace = true

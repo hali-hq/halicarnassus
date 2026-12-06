@@ -1494,7 +1494,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(texts.iter().any(|t| t.contains("Set up on your Mac")));
+        assert!(texts.iter().any(|t| t.contains("Set up on the computer")));
         assert!(texts.iter().any(|t| t.contains("Reset outcome unclear")));
     }
 
@@ -1620,7 +1620,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(phone_texts.iter().any(|t| t.contains("Open on your Mac")));
+        assert!(phone_texts.iter().any(|t| t.contains("Open on the computer")));
     }
 
     #[test]
@@ -1726,6 +1726,6 @@ mod tests {
             .collect();
         assert!(texts.iter().any(|t| t == "Full reset · 3 left"));
         assert!(texts.iter().any(|t| t == "Model reset · 2 left"));
-        assert!(texts.iter().any(|t| t == "Reset on your Mac"));
+        assert!(texts.iter().any(|t| t == "Reset on the computer"));
     }
 }

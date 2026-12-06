@@ -146,7 +146,7 @@ class CredentialStore(private val prefs: KeyValues, private val sealer: TokenSea
      */
     fun save(pairing: Pairing) {
         val macId = pairing.paths.macId
-        require(validId(macId)) { "not a Mac id" }
+        require(validId(macId)) { "not a computer id" }
         val sealed = sealer.seal(pairing.token.toByteArray(Charsets.UTF_8), aad(macId, pairing.deviceId))
         val ids = hostIds()
         val changes = paths(pairing.paths) + mapOf(

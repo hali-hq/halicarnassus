@@ -1110,7 +1110,7 @@ impl PluginRegistry {
                 .is_some_and(|m| m.settings.iter().any(|s| s.panel == name))
         });
         if settings {
-            return Err(format!("“{panel}” is a part of this computer's Settings."));
+            return Err(format!("“{panel}” is part of the remote computer's Settings."));
         }
         Ok(())
     }
@@ -1611,7 +1611,7 @@ fn mac_panel(id: &str, found: Option<(bool, &t::SurfaceInfo)>) -> Result<String,
     match found {
         None => Err(format!("No panel “{id}”.")),
         Some((is_layout, s)) if !on_mac(is_layout, s) => {
-            Err(format!("“{id}” is for the phone only: the Mac doesn't show it."))
+            Err(format!("“{id}” is available on phones only."))
         }
         Some(_) => Ok(id.to_owned()),
     }
@@ -4614,7 +4614,7 @@ pub(crate) mod tests {
         assert_eq!(open("hal.usage/mac"), Ok("hal.usage/mac".into()));
         assert_eq!(
             open("hal.usage/allowance"),
-            Err("“hal.usage/allowance” is for the phone only: the Mac doesn't show it.".into())
+            Err("“hal.usage/allowance” is available on phones only.".into())
         );
         assert_eq!(open("hal.usage/none"), Err("No panel “hal.usage/none”.".into()));
         let phone: Vec<String> =

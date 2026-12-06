@@ -342,8 +342,7 @@ impl Computers {
         now: u64,
     ) -> El {
         let intro = text(
-            "Connect to Halicarnassus running on another computer — such as a headless Linux \
-             server or another Mac — over Tailscale or your local network.",
+            "Connect to Halicarnassus on another computer over Tailscale or your local network.",
         )
         .text_sm()
         .text_color("text-muted");
@@ -353,7 +352,9 @@ impl Computers {
             div().flex_row().child(button("Add a computer").on_click("c-add").tooltip("A"))
         });
 
-        let add_card = self.adding.as_ref().map(|mode| self.render_add_card(mode, paired));
+        let names =
+            hal_sdk::remote::disambiguated(paired.iter().map(|c| (c.id.as_str(), c.name.as_str())));
+        let add_card = self.adding.as_ref().map(|mode| self.render_add_card(mode, paired, &names));
 
         let pairing_cards = (!pairings.is_empty())
             .then(|| div().flex_col().gap(8.).children(pairings.iter().map(render_pairing_card)));
@@ -363,8 +364,8 @@ impl Computers {
         } else if paired.is_empty() {
             None
         } else {
-            Some(div().flex_col().gap(8.).children(paired.iter().map(|c| {
-                self.render_computer_card(c, picked_computer == Some(c.id.as_str()), now)
+            Some(div().flex_col().gap(8.).children(paired.iter().zip(&names).map(|(c, name)| {
+                self.render_computer_card(c, name, picked_computer == Some(c.id.as_str()), now)
             })))
         };
 
@@ -377,7 +378,7 @@ impl Computers {
             .flex_col()
             .gap(10.)
             .child(settings_heading(
-                "Computers this Mac connects to",
+                "Computers this device connects to",
                 highlighted == Some("computers") || highlighted == Some("add-computer"),
             ))
             .child(intro)
@@ -391,11 +392,11 @@ impl Computers {
             .when_some(list, El::child)
     }
 
-    fn render_add_card(&self, mode: &Adding, paired: &[RemoteComputer]) -> El {
+    fn render_add_card(&self, mode: &Adding, paired: &[RemoteComputer], names: &[String]) -> El {
         let heading = match mode {
             Adding::New => "Add a computer".to_owned(),
-            Adding::Repair(id) => match paired.iter().find(|c| c.id == *id) {
-                Some(c) => format!("Pair “{}” again", c.name),
+            Adding::Repair(id) => match paired.iter().zip(names).find(|(c, _)| c.id == *id) {
+                Some((_, name)) => format!("Pair “{name}” again"),
                 None => "Add a computer".to_owned(),
             },
         };
@@ -433,7 +434,13 @@ impl Computers {
             )
     }
 
-    fn render_computer_card(&self, computer: &RemoteComputer, picked: bool, now: u64) -> El {
+    fn render_computer_card(
+        &self,
+        computer: &RemoteComputer,
+        name: &str,
+        picked: bool,
+        now: u64,
+    ) -> El {
         let (dot_color, status_label) = status_display(computer);
         let border_color: Color = if picked {
             "accent".into()
@@ -457,7 +464,7 @@ impl Computers {
                     .flex_1()
                     .min_w(140.)
                     .child(status_dot(dot_color))
-                    .child(text(computer.name.clone()).text_sm().semibold().truncate()),
+                    .child(div().min_w_0().tooltip(name).child(text(name).text_sm().semibold())),
             )
             .child(
                 text(status_label)
@@ -476,7 +483,7 @@ impl Computers {
             .filter(|n| !n.is_empty())
             .map(|n| text(n.to_owned()).text_xs().text_color(note_color(computer)));
 
-        let footer = self.render_computer_footer(computer);
+        let footer = self.render_computer_footer(computer, name);
 
         div()
             .id(card_id(&computer.id))
@@ -493,7 +500,7 @@ impl Computers {
             .child(footer)
     }
 
-    fn render_computer_footer(&self, computer: &RemoteComputer) -> El {
+    fn render_computer_footer(&self, computer: &RemoteComputer, name: &str) -> El {
         let is_renaming = self.renaming.as_ref().is_some_and(|r| r.id == computer.id);
         let is_confirming_forget = self.confirm_forget.as_deref() == Some(computer.id.as_str());
 
@@ -551,21 +558,17 @@ impl Computers {
         }
 
         if is_confirming_forget {
+            let prompt = format!(
+                "Forget “{name}”? This disconnects it and deletes its key from this device. \
+                 To remove this device from {name}, forget it there too."
+            );
             return div()
                 .flex_col()
                 .gap(8.)
                 .pt(6.)
                 .border_t(1.)
                 .border_color("border")
-                .child(
-                    text(format!(
-                        "Forget “{}”? This disconnects it and deletes its key from this Mac. \
-                         Remove this Mac on {} separately if you no longer want it listed there.",
-                        computer.name, computer.name
-                    ))
-                    .text_xs()
-                    .text_color("text-muted"),
-                )
+                .child(text(prompt).text_xs().text_color("text-muted"))
                 .child(
                     div()
                         .flex_row()
@@ -1099,6 +1102,34 @@ mod tests {
     }
 
     #[test]
+    fn look_alike_computers_show_distinct_names_without_renaming_them() {
+        let mut first = computer("0123456789ab064e", RemoteComputerState::Connected);
+        let mut second = computer("fedcba98765409ab", RemoteComputerState::Unpaired);
+        first.name = "Build box".into();
+        second.name.clone_from(&first.name);
+        let mut ui = Computers { confirm_forget: Some(first.id.clone()), ..Computers::default() };
+        let section = ui.render_section(&[], &[first.clone(), second.clone()], None, None, 1000);
+        let nodes = section.into_nodes();
+        let has_text = |label: &str| {
+            nodes
+                .iter()
+                .any(|node| matches!(&node.kind, NodeKind::Text(t) if t.content.contains(label)))
+        };
+        assert!(has_text("Build box (…064e)"));
+        assert!(has_text("Build box (…09ab)"));
+        assert!(has_text("Forget “Build box (…064e)”?"));
+        assert!(nodes.iter().any(|node| node.tooltip.as_deref() == Some("Build box (…064e)")));
+
+        ui.start_rename(&first);
+        assert_eq!(ui.rename_draft, first.name);
+        ui.adding = Some(Adding::Repair(second.id.clone()));
+        let section = ui.render_section(&[], &[first, second], None, None, 1000);
+        assert!(section.into_nodes().iter().any(
+            |node| matches!(&node.kind, NodeKind::Text(t) if t.content == "Pair “Build box (…09ab)” again")
+        ));
+    }
+
+    #[test]
     fn rename_validation_appears_once_inside_the_computer_card() {
         let computer = computer("build-box", RemoteComputerState::Connected);
         let mut ui = Computers::default();
@@ -1110,7 +1141,7 @@ mod tests {
         let section = ui.render_section(&[], std::slice::from_ref(&computer), None, None, 1000);
         assert_eq!(section.into_nodes().iter().filter(|node| is_error(node)).count(), 1);
 
-        let card = ui.render_computer_card(&computer, false, 1000).into_nodes();
+        let card = ui.render_computer_card(&computer, &computer.name, false, 1000).into_nodes();
         let message = card.iter().position(is_error).expect("inline validation");
         let save = card
             .iter()

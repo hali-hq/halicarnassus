@@ -319,7 +319,7 @@ fn install_inner(
     let release = state.newer.clone().ok_or("There's no newer release to install.")?;
     if release.asset.is_none() {
         return Err(format!(
-            "Release {} has no build for this Mac ({}).",
+            "Release {} has no build for this device ({}).",
             release.version,
             asset_name()
         ));

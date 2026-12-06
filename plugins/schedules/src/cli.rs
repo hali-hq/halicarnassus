@@ -67,7 +67,7 @@ next open, unless `--skip-late` says to skip it when it's more than a day late.
 - `--worktree` / `--no-worktree`: each run in a new git worktree of the folder's repository,
   so runs that change code don't touch the checkout.
 - `--skip-late` / `--no-skip-late`: skip, rather than catch up, a run missed by more than a
-  day while the app was closed or the Mac asleep (logged as missed either way).
+  day while the app was closed or this device was asleep (logged as missed either way).
 - `--keep <n>`: run threads kept in the sidebar (default 10); older ones are archived.
 - `--count <n>`: stop after this many scheduled runs. `--until <YYYY-MM-DD>`: stop after that
   day. `--no-count`, `--no-until` clear them.
