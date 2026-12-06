@@ -172,6 +172,22 @@ impl Views {
         Ok(self.insert(conn, view, show, props, width, project, thread, None))
     }
 
+    /// A paired computer's `MountView` of one of `--desktop-panels`' panes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_desktop(
+        &mut self,
+        conn: u64,
+        view: u64,
+        show: String,
+        props: String,
+        width: f32,
+        project: Option<String>,
+        thread: Option<String>,
+    ) -> Vec<String> {
+        eprintln!("conn {conn}: mounted desktop view {view} ({show}, {project:?}, {thread:?})");
+        self.insert(conn, view, show, props, width, project, thread, None)
+    }
+
     /// A `MountView` into a slot of another view, as the Mac answers it:
     /// only what that view's last tree shows there, not inside itself, not
     /// too deep; with its parent's project and thread.
@@ -471,6 +487,10 @@ impl Views {
                 ("fake".to_owned(), nodes, Vec::new())
             }
             tracker::CONSOLE => ("fake".to_owned(), tracker::console(), Vec::new()),
+            show if super::desktop::offers(show) => {
+                let (plugin, tree) = super::desktop::tree(show, project);
+                (plugin.to_owned(), tree.nodes, Vec::new())
+            }
             _ => {
                 let (nodes, scenes) = fence(&v.props, v.copied);
                 (DIAGRAMS.to_owned(), nodes, scenes)

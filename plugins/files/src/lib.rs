@@ -275,7 +275,13 @@ impl Plugin for Files {
         if std::mem::take(&mut pane.focus_filter) | std::mem::take(focus_filter) {
             host::focus_input(&pane.filter_id());
         }
-        let el = pane.tree_column(sh, host::focused_view() == Some(view.id));
+        // In a workspace tagged with another computer's project, that
+        // computer's Files takes this pane's place.
+        let handing = pane
+            .follows_remote(sh)
+            .then(|| hal_sdk::remote::hand_over(view, &view.reference))
+            .flatten();
+        let el = pane.tree_column(sh, host::focused_view() == Some(view.id), handing.as_deref());
         if pane.has_root() && pane.indexing() {
             self.arm_timer();
         }

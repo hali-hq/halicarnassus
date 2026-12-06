@@ -5209,7 +5209,7 @@ mod tests {
                 panels::apply(
                     server,
                     panels::Drained {
-                        access: panels::Access::Granted,
+                        access: Some(panels::Access::Granted),
                         trees: vec![panels::Tree {
                             view: mount,
                             generation,

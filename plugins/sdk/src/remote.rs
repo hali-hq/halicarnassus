@@ -13,7 +13,9 @@
 use crate::host::{self, RemoteModel, RemoteServer, RemoteServerState, ThreadInfo};
 use crate::models;
 
+mod hand_over;
 mod initials;
+pub use hand_over::{Equivalent, HAND_OVER, destination as hand_over_destination, hand_over};
 pub use initials::name_initials;
 
 /// What qualified ids and folders start with.
@@ -86,6 +88,62 @@ pub fn computer_reference(reference: &str) -> Option<(&str, &str)> {
     // starts it.
     let inner = inner.rsplit_once("#ctx=").map_or(inner, |(base, _)| base);
     (inner.contains(':') && !inner.starts_with('/')).then_some((server, inner))
+}
+
+/// Whether `reference` is a launcher (`<kind>:new`: "New terminal", a
+/// Changes pane that opens on the workspace), this device's or another
+/// computer's (`remote:<server>:<kind>:new`).
+pub fn is_launcher(reference: &str) -> bool {
+    let inner = computer_reference(reference).map_or(reference, |(_, i)| i);
+    crate::Ref::parse(inner).is_some_and(|r| r.id == "new")
+}
+
+/// What a pane picker or ⌘K lists in a workspace about another computer's
+/// project or thread: `catalog` (this device's) with that computer's
+/// `panels` (`host::computer_panels(place, "")`) in place of this device's
+/// own panels.
+pub fn with_computer_panels(
+    catalog: &mut Vec<crate::CatalogItem>,
+    panels: Vec<crate::ExtensionRef>,
+) {
+    catalog.retain(|i| !(i.plugin == "hal" && i.entry.reference.starts_with("panel:")));
+    catalog.extend(panels.into_iter().map(|p| crate::CatalogItem {
+        plugin: "hal".into(),
+        entry: crate::CatalogEntry {
+            reference: p.panel,
+            title: p.title,
+            icon: Some(p.icon),
+            // Its computer is the row's mark.
+            detail: None,
+            busy: false,
+            status: None,
+            keywords: vec![p.plugin],
+            resolves_in_place: false,
+        },
+    }));
+}
+
+/// What another computer's plugins published for its pane picker
+/// (`entries`, `host::computer_entries(place)`), beside this device's
+/// `catalog`. This device's launchers of the same kinds go, since they'd
+/// open this device's for a workspace on that computer (a Changes
+/// launcher); what's open here (a local terminal, a local repository's
+/// history) stays, with this device's mark.
+pub fn with_computer_entries(
+    catalog: &mut Vec<crate::CatalogItem>,
+    entries: Vec<crate::CatalogItem>,
+) {
+    let kind = |reference: &str| reference.split_once(':').map(|(k, _)| k.to_owned());
+    let theirs: Vec<String> = (entries.iter())
+        .filter_map(|e| computer_reference(&e.entry.reference))
+        .filter_map(|(_, inner)| kind(inner))
+        .collect();
+    catalog.retain(|i| {
+        i.plugin == "hal"
+            || !is_launcher(&i.entry.reference)
+            || kind(&i.entry.reference).is_none_or(|k| !theirs.contains(&k))
+    });
+    catalog.extend(entries);
 }
 
 /// Minimum width and height of a paired computer's initials mark.

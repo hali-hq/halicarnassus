@@ -41,6 +41,7 @@ mod events;
 mod focus;
 mod focus_mode;
 mod ghost;
+mod hand_over;
 mod open;
 mod persist;
 mod picker;

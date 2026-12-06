@@ -3362,7 +3362,8 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::CallPlugin(target, method, args) => {
                 let resolved = resolve_id(&target, cx).unwrap_or_else(|_| target.clone());
                 if remote_origin().is_some()
-                    && crate::remote::views::remote_lifecycle_call(&resolved, &method)
+                    && (crate::remote::views::remote_lifecycle_call(&resolved, &method)
+                        || crate::remote::views::layout_target(&resolved, cx))
                 {
                     log!(
                         "[plugins] {plugin_id}: {resolved}'s {method} isn't called for a remote view"

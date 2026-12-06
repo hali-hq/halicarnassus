@@ -253,7 +253,9 @@ impl Inner {
         let mut changes = self.client.run(Session::take_changes);
         let panels = self.client.run(|s| {
             let server = s.server_id().unwrap_or_default().to_owned();
-            let granted = s.granted(hal_remote_proto::Feature::DesktopViews);
+            // Before this connection's Welcome, nothing's known of what it
+            // grants: an offline computer isn't an older one.
+            let granted = s.ready().then(|| s.granted(hal_remote_proto::Feature::DesktopViews));
             let events = s.granted(hal_remote_proto::Feature::DesktopEvents);
             let terminals = super::panels::TermAccess {
                 input: s.granted(hal_remote_proto::Feature::TerminalInput),
@@ -261,7 +263,7 @@ impl Inner {
                 boot: s.ext().boot.clone(),
             };
             let panels = s.ext_mut().take(&server, granted, events, terminals);
-            if granted && changes.plugins.is_none() && panels.catalog.is_some() {
+            if granted == Some(true) && changes.plugins.is_none() && panels.catalog.is_some() {
                 changes.plugins = Some(s.plugins());
             }
             panels

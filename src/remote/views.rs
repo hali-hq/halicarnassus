@@ -2474,7 +2474,7 @@ pub fn phone_effects(
         // The window's layout arranges this Mac's window (a launcher asking
         // it to `show-instead`): nothing a remote view may move.
         if let Effect::CallPlugin(target, ..) = &effect
-            && *target == layout_plugin(cx)
+            && layout_target(target, cx)
         {
             continue;
         }
@@ -2644,8 +2644,18 @@ enum OnPhone<'e> {
     ReplaceInput(&'e str, u32, u32, &'e str),
 }
 
-/// Where an effect of a phone's tap goes. No `_` arm: a new effect must be
-/// placed by hand.
+/// Whether `target`, however a plugin spelled it (`layouts` for
+/// `hal.layouts`), is the window's layout, or the built-in one: it arranges
+/// this computer's window (`show-instead`, `hand-over`), which nothing a
+/// remote view led to may do.
+pub(crate) fn layout_target(target: &str, cx: &App) -> bool {
+    let resolved = cx
+        .try_global::<registry::PluginRegistry>()
+        .and_then(|_| registry::resolve_id(target, cx).ok())
+        .unwrap_or_else(|| target.to_owned());
+    resolved == "hal.layouts" || resolved == layout_plugin(cx)
+}
+
 /// The plugin drawing this Mac's window's layout (`hal.layouts` unless the
 /// user picked another's).
 fn layout_plugin(cx: &App) -> String {
@@ -2657,6 +2667,8 @@ fn layout_plugin(cx: &App) -> String {
         .map_or_else(|| "hal.layouts".to_owned(), |(plugin, _)| plugin.to_owned())
 }
 
+/// Where an effect of a phone's tap goes. No `_` arm: a new effect must be
+/// placed by hand.
 fn on_phone(effect: &Effect) -> OnPhone<'_> {
     use OnPhone::{Drop, Keep};
     fn thread(reference: &str) -> Option<&str> {

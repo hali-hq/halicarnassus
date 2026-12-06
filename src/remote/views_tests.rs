@@ -311,6 +311,32 @@ fn a_phones_copy_reaches_the_phone_and_nothing_lands_on_the_macs_screen() {
 }
 
 #[test]
+fn the_layout_is_out_of_a_remote_views_reach_however_it_is_spelled() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        cx.global_mut::<registry::PluginRegistry>().entries.extend([
+            registry::tests::entry("layouts", registry::Origin::Builtin, "hal.layouts"),
+            registry::tests::entry("files", registry::Origin::Builtin, "hal.files"),
+        ]);
+        for spelling in ["hal.layouts", "layouts"] {
+            assert!(super::layout_target(spelling, cx), "{spelling}");
+        }
+        assert!(!super::layout_target("files", cx));
+        cx.global_mut::<RemoteViews>().views.insert((1, 5), view("p"));
+        let kept = phone_effects(
+            "p",
+            &RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 5 }, mount: None },
+            vec![
+                Effect::CallPlugin("layouts".into(), "hand-over".into(), vec!["1".into()]),
+                Effect::CallPlugin("layouts".into(), "show-instead".into(), Vec::new()),
+            ],
+            cx,
+        );
+        assert!(kept.is_empty(), "{kept:?}");
+    });
+}
+
+#[test]
 fn web_pages_a_phones_tap_opens_go_to_the_phone() {
     let (app, rx) = app();
     app.update(|cx| {

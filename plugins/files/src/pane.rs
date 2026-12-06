@@ -299,10 +299,14 @@ impl Pane {
     /// A new pane, on what the workspace is about (`here`): its thread, or
     /// pinned to its project.
     pub fn new(key: String, here: &Here, legacy: Option<Saved>) -> Pane {
-        let mut saved =
-            Saved { thread: here.thread().map(str::to_owned), ..legacy.unwrap_or_default() };
+        // Another computer's thread or project isn't a folder here: the
+        // pane follows the workspace instead, and hands over to that
+        // computer's Files where it can (`hal_sdk::remote::hand_over`).
+        let thread = here.thread().filter(|t| !hal_sdk::is_remote(t)).map(str::to_owned);
+        let mut saved = Saved { thread, ..legacy.unwrap_or_default() };
         if let Here::Project(project) = here
             && saved.pinned.is_none()
+            && !hal_sdk::is_remote(project)
         {
             saved.pinned = Some(project.clone());
         }
@@ -356,7 +360,8 @@ impl Pane {
     /// leaves the folder it last had.
     fn wanted_root(&mut self, sh: &mut Shared) -> Option<String> {
         if let Some(pinned) = &self.saved.pinned {
-            return Some(pinned.clone());
+            // Pinned by a build that took another computer's project for a folder.
+            return (!hal_sdk::is_remote(pinned)).then(|| pinned.clone());
         }
         if self.saved.follow {
             return sh.folder_now();
@@ -365,11 +370,13 @@ impl Pane {
         // thread you go to there, or the project it gets.
         if self.saved.thread.is_none() && self.saved.folder.is_none() {
             match sh.here() {
-                Here::Thread(thread) => self.saved.thread = Some(thread),
+                Here::Thread(thread) if !hal_sdk::is_remote(&thread) => {
+                    self.saved.thread = Some(thread)
+                }
                 Here::Project(project) if !hal_sdk::is_remote(&project) => {
                     self.saved.pinned = Some(project)
                 }
-                Here::Project(_) | Here::Nothing | Here::Unknown => {}
+                Here::Thread(_) | Here::Project(_) | Here::Nothing | Here::Unknown => {}
             }
             self.changed |= self.saved.thread.is_some() || self.saved.pinned.is_some();
             if let Some(pinned) = &self.saved.pinned {
@@ -1183,6 +1190,22 @@ impl Pane {
         div().w_full().flex_row().items_center().pl(indent).child(pill)
     }
 
+    /// It shows nothing because it follows a workspace about another
+    /// computer's thread or project (not a thread named for it): what its
+    /// pane hands over to that computer's Files
+    /// (`hal_sdk::remote::hand_over`).
+    pub fn follows_remote(&self, sh: &Shared) -> bool {
+        self.follows_remote_at(&sh.here())
+    }
+
+    /// [`Pane::follows_remote`] where the workspace is about `here`.
+    fn follows_remote_at(&self, here: &Here) -> bool {
+        self.root.is_none()
+            && (self.saved.follow || self.saved.thread.is_none())
+            && self.saved.pinned.as_deref().is_none_or(hal_sdk::is_remote)
+            && here.remote()
+    }
+
     /// It would show a thread or project on another computer.
     fn shows_remote(&self, sh: &Shared) -> bool {
         match (&self.saved.thread, self.saved.follow) {
@@ -1193,10 +1216,14 @@ impl Pane {
 
     /// The filter box, the tree (or filter matches) and the selection footer;
     /// a line of the tree's keys while it has the keyboard (`focused`).
-    pub fn tree_column(&self, sh: &Shared, focused: bool) -> El {
+    /// `handing`: why it's waiting while its pane is handed over to another
+    /// computer's Files, which it says instead of that it can't show them.
+    pub fn tree_column(&self, sh: &Shared, focused: bool, handing: Option<&str>) -> El {
         let filter_keys = filter_intercept_keys(sh);
         let body = match &self.root {
-            None if self.shows_remote(sh) => empty_state(hal_sdk::remote::NOT_HERE, true),
+            None if self.shows_remote(sh) => {
+                empty_state(handing.unwrap_or(hal_sdk::remote::NOT_HERE), handing.is_none())
+            }
             None => empty_state("Open a thread to see its project's files.", true),
             Some(_) if self.gone => gone_state(),
             Some(_) if self.files.is_empty() && !self.listed => {
@@ -1667,6 +1694,29 @@ mod tests {
         assert_eq!(pane.saved, Saved { pinned: Some("/p".into()), ..Saved::default() });
         let pane = Pane::new("k4".into(), &Here::Nothing, None);
         assert_eq!(pane.saved, Saved::default());
+        // Another computer's project or thread isn't a folder here: nothing
+        // pinned or kept, so the pane follows the workspace (and hands over).
+        for here in [Here::Project("remote:b1:/w/app".into()), Here::Thread("remote:b1:t1".into())]
+        {
+            let pane = Pane::new("k5".into(), &here, None);
+            assert_eq!(pane.saved, Saved::default(), "{here:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_pane_following_another_computers_workspace_hands_over() {
+        let on_b = Here::Project("remote:b1:/w/app".into());
+        let following = Pane::new("k1".into(), &on_b, None);
+        assert!(following.follows_remote_at(&on_b));
+        assert!(following.follows_remote_at(&Here::Thread("remote:b1:t1".into())));
+        // This device's workspace: it shows its folder.
+        assert!(!following.follows_remote_at(&Here::Project("/w/app".into())));
+        // Pinned to this device's folder, or bound to a thread by name:
+        // what it shows stays, whatever the workspace is about.
+        let pinned = Pane::new("k2".into(), &Here::Project("/w/app".into()), None);
+        assert!(!pinned.follows_remote_at(&on_b));
+        let bound = Pane::new("k3".into(), &Here::Thread("t1".into()), None);
+        assert!(!bound.follows_remote_at(&on_b));
     }
 
     #[test]

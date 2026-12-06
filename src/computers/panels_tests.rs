@@ -125,7 +125,7 @@ fn identical_ids_on_both_computers_stay_the_other_computers() {
     ];
     let mut out = ExtOut::default();
     desktop.event(Event::View { view: 1, rev: 1, plugin: "hal.terminal".into(), nodes }, &mut out);
-    let drained = desktop.take(S, true, false, TermAccess::default());
+    let drained = desktop.take(S, Some(true), false, TermAccess::default());
     let tree = &drained.trees[0];
     assert_eq!(tree.plugin, "hal.terminal");
     // Drawn by the remote view's adapters, by that view's mount.
@@ -204,14 +204,14 @@ fn rows_on_screen_stay_held_as_the_list_scrolls() {
     );
     // Rows far above, then the 31 on screen, all held.
     desktop.event(Event::ListRows { view: 1, list: "l".into(), rows: rows(0..200) }, &mut out);
-    desktop.take(S, true, false, TermAccess::default());
+    desktop.take(S, Some(true), false, TermAccess::default());
     let on_screen: Vec<String> = (100..131).map(|i| format!("k{i}")).collect();
     let keep: HashSet<&str> = on_screen.iter().map(String::as_str).collect();
     desktop.mounts.release_rows(1, "l", &keep, row_slack(keep.len()));
     // Those on screen stay; the rest go, here and (by `released`) on the
     // main side.
     assert!(desktop.mounts.list_rows(1, "l", 100, 31).is_empty(), "all 31 still held");
-    let drained = desktop.take(S, true, false, TermAccess::default());
+    let drained = desktop.take(S, Some(true), false, TermAccess::default());
     let released: usize = drained.released.iter().map(|(_, _, keys)| keys.len()).sum();
     assert_eq!(released, 200 - 31);
     assert!(
@@ -237,7 +237,7 @@ fn rows_whose_request_failed_are_asked_for_again() {
     assert_eq!(desktop.mounts.list_rows(1, "l", 0, 3).len(), 1, "asked again");
     // A mount's error still ends its view.
     desktop.reply(1, proto::ReplyResult::Error("gone".into()), &mut out);
-    assert_eq!(desktop.take(S, true, false, TermAccess::default()).gone.len(), 1);
+    assert_eq!(desktop.take(S, Some(true), false, TermAccess::default()).gone.len(), 1);
 }
 
 #[test]
@@ -278,7 +278,11 @@ fn a_remote_view_never_reaches_the_local_plugin_of_the_same_id(cx: &mut gpui::Te
             nodes: super::super::panel_nodes::tree(S, &[button], false),
             inputs: HashMap::new(),
         };
-        apply(S, Drained { trees: vec![tree], access: Access::Granted, ..Drained::default() }, cx);
+        apply(
+            S,
+            Drained { trees: vec![tree], access: Some(Access::Granted), ..Drained::default() },
+            cx,
+        );
         probe::take();
         view.update(cx, |view, cx| view.fire_action("go".into(), cx));
         crate::plugins::inputs::dispatch_for_test(&key, "q", cx);
@@ -319,11 +323,35 @@ fn effects_of_views_no_longer_mounted_are_dropped() {
         Event::OpenUrl { url: "https://a.b".into(), browser: false, view: Some(99) },
         &mut out,
     );
-    assert!(desktop.take(S, true, false, TermAccess::default()).effects.is_empty());
+    assert!(desktop.take(S, Some(true), false, TermAccess::default()).effects.is_empty());
     // From a mounted view, or one the host doesn't name, it lands.
     desktop.event(toast(Some(1)), &mut out);
     desktop.event(toast(None), &mut out);
-    assert_eq!(desktop.take(S, true, false, TermAccess::default()).effects.len(), 2);
+    assert_eq!(desktop.take(S, Some(true), false, TermAccess::default()).effects.len(), 2);
+}
+
+#[test]
+fn a_view_without_the_keyboard_here_cannot_take_it() {
+    // B's Changes mounts again on reconnect and asks for the keyboard while
+    // the user types in another pane here: refused.
+    let mut desktop = Desktop::default();
+    desktop
+        .mounts
+        .mount_as(1, MountSpec { show: "hal.changes.pane:new".into(), ..MountSpec::default() });
+    welcomed(&mut desktop, Vec::new());
+    let mut out = ExtOut::default();
+    desktop.event(Event::ViewFocus { view: 1, input: None }, &mut out);
+    desktop.event(Event::ViewFocus { view: 1, input: Some("filter".into()) }, &mut out);
+    assert!(desktop.take(S, Some(true), false, TermAccess::default()).effects.is_empty());
+    // Another of its views having the keyboard here doesn't count either.
+    desktop.mounts.mount_as(2, MountSpec { show: "panel:p/a".into(), ..MountSpec::default() });
+    desktop.focused = Some(2);
+    desktop.event(Event::ViewFocus { view: 1, input: None }, &mut out);
+    assert!(desktop.take(S, Some(true), false, TermAccess::default()).effects.is_empty());
+    // Once the user is in it, it moves the keyboard within itself.
+    desktop.focused = Some(1);
+    desktop.event(Event::ViewFocus { view: 1, input: Some("filter".into()) }, &mut out);
+    assert_eq!(desktop.take(S, Some(true), false, TermAccess::default()).effects.len(), 1);
 }
 
 /// A view of `server` held on the main side, with no view drawing it.
@@ -364,7 +392,7 @@ fn a_row_let_go_and_asked_again_before_the_drain_stays() {
     desktop.event(Event::ListRows { view: 1, list: "l".into(), rows: rows(0..200) }, &mut out);
     let mut panels = Panels::default();
     panels.held.insert(1, held(S));
-    let first = desktop.take(S, true, false, TermAccess::default());
+    let first = desktop.take(S, Some(true), false, TermAccess::default());
     let mut touched = HashSet::new();
     panels.keep_rows(S, first.released, first.trees, first.rows, &mut touched);
     // Rows 100..130 on screen: the rest let go, and nothing drains yet.
@@ -375,7 +403,7 @@ fn a_row_let_go_and_asked_again_before_the_drain_stays() {
     // their release.
     assert_eq!(desktop.mounts.list_rows(1, "l", 60, 30).len(), 1);
     desktop.event(Event::ListRows { view: 1, list: "l".into(), rows: rows(60..90) }, &mut out);
-    let second = desktop.take(S, true, false, TermAccess::default());
+    let second = desktop.take(S, Some(true), false, TermAccess::default());
     assert!(second.released.iter().any(|(_, _, keys)| keys.contains(&"k60".to_owned())));
     panels.keep_rows(S, second.released, second.trees, second.rows, &mut touched);
     let list = &panels.held[&1].rows["l"];
@@ -418,7 +446,7 @@ fn a_server_only_plugin_draws_from_its_mount_and_forgetting_clears_it(
             };
             apply(
                 S,
-                Drained { trees: vec![tree], access: Access::Granted, ..Drained::default() },
+                Drained { trees: vec![tree], access: Some(Access::Granted), ..Drained::default() },
                 cx,
             );
             let shown = shown(mount, 0, cx).expect("held");
@@ -516,7 +544,7 @@ fn bare_computer_place_lists_only_app_panels_and_keeps_last_list_offline(
         apply(
             S,
             Drained {
-                access: Access::Granted,
+                access: Some(Access::Granted),
                 catalog: Some(Arc::new(catalog(vec![
                     app_schedules,
                     app_usage,
@@ -557,9 +585,13 @@ fn bare_computer_place_lists_only_app_panels_and_keeps_last_list_offline(
         ]);
         let while_offline = computer_panels(&bare, "", cx).expect("kept offline");
         assert_eq!(while_offline.len(), 2);
+        // A drain before the next Welcome knows nothing of what it grants:
+        // what was known stays (it isn't taken for an older computer).
+        apply(S, Drained::default(), cx);
+        assert_eq!(computer_panels(&bare, "", cx).expect("still kept").len(), 2);
 
         // Older computer: returns an error (sidebar shows nothing).
-        apply(S, Drained { access: Access::Older, ..Drained::default() }, cx);
+        apply(S, Drained { access: Some(Access::Older), ..Drained::default() }, cx);
         assert!(computer_panels(&bare, "", cx).is_err());
 
         // Local place: still an error.
@@ -984,13 +1016,13 @@ fn behaviours_are_held_per_view_and_cleared_on_welcome() {
     desktop.event(Event::ViewBehaviours { view: 2, behaviours: behaviours("b") }, &mut out);
     desktop.event(Event::ViewBehaviours { view: 3, behaviours: behaviours("missing") }, &mut out);
     let drained: HashMap<_, _> =
-        desktop.take(S, true, true, TermAccess::default()).behaviours.into_iter().collect();
+        desktop.take(S, Some(true), true, TermAccess::default()).behaviours.into_iter().collect();
     assert_eq!(drained, HashMap::from([(1, behaviours("a")), (2, behaviours("b"))]));
     desktop.event(Event::ViewBehaviours { view: 1, behaviours: behaviours("was") }, &mut out);
     welcomed(&mut desktop, vec![offer("p", "a")]);
-    assert!(desktop.take(S, true, true, TermAccess::default()).behaviours.is_empty());
+    assert!(desktop.take(S, Some(true), true, TermAccess::default()).behaviours.is_empty());
     desktop.event(Event::ViewBehaviours { view: 1, behaviours: behaviours("invalid") }, &mut out);
-    assert!(desktop.take(S, true, false, TermAccess::default()).behaviours.is_empty());
+    assert!(desktop.take(S, Some(true), false, TermAccess::default()).behaviours.is_empty());
 }
 
 #[test]
@@ -1004,7 +1036,7 @@ fn a_replaced_link_clears_held_behaviours_and_pacing() {
         apply(
             S,
             Drained {
-                access: Access::Granted,
+                access: Some(Access::Granted),
                 behaviours: vec![(
                     1,
                     proto::Behaviours {

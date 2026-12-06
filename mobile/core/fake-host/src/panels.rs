@@ -267,7 +267,7 @@ pub fn git() -> Tree {
 }
 
 /// A titled card with a line of muted text.
-fn card(title: &str, body: &str) -> Tree {
+pub fn card(title: &str, body: &str) -> Tree {
     let mut t = Tree::default();
     let title = t.text(title, vec![Style::FontWeight(Weight::Semibold), Style::TextSize(17.0)]);
     let text = t.text(body, vec![Style::TextColor(token("text-muted"))]);

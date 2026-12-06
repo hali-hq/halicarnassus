@@ -112,13 +112,24 @@ thin: the layout decides the destination, never the plugin.
 
 1. It does nothing for a view mounted elsewhere (`mounted_elsewhere(view)`: a phone's or
    another computer's), or when no tag is known (below).
-2. It asks `hal.layouts` to `hand-over [slot, reference]`, a `call-plugin` method like
+2. It asks `hal.layouts` to `hand-over [slot, reference, view]`, a `call-plugin` method like
    `replace-in-pane`. **The layout derives B's reference itself**, from the tag of the
    workspace that owns `slot`, and finds the equivalent **exactly**:
    - for a panel, the same plugin and panel id in `host::computer_panels(tag, "")`;
    - for a launcher, the entry in `host::computer_entries(tag)` with the same owning plugin and
      the same inner reference (`hal.changes.pane:new`). Never just the first entry of that kind,
      which can be an item that's already open.
+   - for another of that plugin's references that follows the workspace (`hal.changes.pane:follow`,
+     from a restored layout), that computer's launcher of the same kind, `<kind>:new`, from the
+     same plugin (stage 2).
+
+   The owning plugin is the caller: `hand-over` comes only from `call-plugin`, and a plugin
+   can hand over only a pane it draws on this device right now (`host::views()`: the asking
+   view `view` is in that slot of the tiling layout's own view, not a slot of the same name
+   nested in another panel, and shows `reference`, drawn by the caller), and only a `panel:` of its own or a `<kind>:new` or
+   `<kind>:follow` reference. A pinned item (a checkout, a commit) stays this device's. Nothing
+   a remote view leads to can reach the layout, however its id is spelled: the host checks the
+   resolved plugin id.
 
    It applies only if the slot still shows `reference` (in front or in a hidden tab) and the
    workspace still has a remote tag. Then it replaces it **in place**: no focus change, no
@@ -128,16 +139,36 @@ thin: the layout decides the destination, never the plugin.
    itself: the error from `host::computer_panels` (B offline before its first catalog, B older,
    B forgotten), or its own `computers: false`. It shows that reason instead of `NOT_HERE`.
    Reading `computer_panels` subscribes to `catalog`, so the panel asks again once B's catalog
-   arrives, and the swap still doesn't take the focus.
+   arrives, and the swap still doesn't take the focus. The panel goes by the workspace on
+   screen and the layout by the pane's own, so they can disagree for a frame: the layout logs
+   why it refused, and a render that finds nothing to ask forgets the ask, so it's asked again
+   once it applies again. A mounted view can only take the keyboard on this device while its
+   mount already has it.
 
 **No tag known never means local.** Before the layout has published a context (at launch, or
 with a layout that has no workspaces), `host::current_workspace()` is none. The hand-over then
 waits, ⌘K and the picker show every computer's marks, and new threads go by the layout's own
 saved tag. Nothing falls back to a local folder or a local panel because the snapshot is missing.
 
+Which panels hand over (stage 2): Files (following the workspace), Changes (its launcher and
+`follow`) and Git history's launcher. Background and Agents are drawer sections bound to the
+thread named in their props, never panes about the workspace, so they never say `NOT_HERE` and
+have nothing to hand over; the conversation's drawer already shows B's sections for B's threads.
+Tasks is GitHub issues now, which aren't a panel. Git history showing a named repository, and
+Files or Changes showing a named thread, aren't context-following: they keep saying `NOT_HERE`.
+
 The hand-over lives in each plugin, not in the layout's `open`. Only the plugin knows whether
-it follows the context: `panel:hal.usage/card` doesn't, `panel:hal.files/pane` does. A pane
-restored from before the tag, or present when the tag is set, hands over the same way. The
+it follows the context: `panel:hal.usage/card` doesn't, `panel:hal.files/pane` does. A
+following or unresolved pane restored from before the tag, or present when the tag is set,
+hands over the same way.
+
+**Decided (stage 2 review): retagging leaves resolved panes alone.** A pane that already shows
+this device's project or thread (a Changes launcher that resolved to `hal.changes.pane:/path`
+or `…:thread:<id>`, a Files pane pinned to the project or bound to a thread) stays as it is
+when the workspace is tagged with B's project, marked "This device". Only new panels and
+unresolved ones (launchers and `follow`) hand over. Telling "pinned by the workspace" from
+"pinned by the user" would need the panels to remember which, and swapping what the user is
+looking at on a retag is the surprise this avoids. The
 `NOT_HERE` guard stays for everything else (untagged workspaces showing a remote thread through
 an older B, phones).
 
@@ -357,7 +388,7 @@ Normal workspaces don't change.
 - **SDK** (plugin-side): `remote::hand_over`, `remote::this_device_mark`,
   `workspace::tagged_computer`.
 - **`hal.layouts` methods** (`call-plugin`, no WIT, none returns anything):
-  - `hand-over [slot, reference]` derives B's reference itself (section 2);
+  - `hand-over [slot, reference, view]` derives B's reference itself (section 2);
   - `terminal-created`, host only, is the only way the `shell` record is set (section 4);
   - `toggle-workspace-shell [slot, tag]`, scoped to the workspace that holds `slot` (section 4).
 - **Remote protocol:** none. Everything A asks of B already has a request and a check:

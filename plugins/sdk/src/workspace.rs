@@ -70,17 +70,26 @@ pub fn here() -> Here {
 /// mark. None too before the layout has said what's on screen, and for a
 /// forgotten computer's tag.
 pub fn tagged_computer() -> Option<String> {
-    tagged_computer_with(host::current_workspace(), |id| {
+    tagged_project().and_then(|p| crate::remote::server_id(&p).map(str::to_owned))
+}
+
+/// The paired computer's project the workspace on screen is tagged with
+/// (`remote:<server>:<path>`), as [`tagged_computer`] goes by: none for
+/// an untagged workspace, one about this device's project or a forgotten
+/// computer's.
+pub fn tagged_project() -> Option<String> {
+    tagged_project_with(host::current_workspace(), |id| {
         host::remote_servers().iter().any(|s| s.id == id)
     })
 }
 
-fn tagged_computer_with(
+fn tagged_project_with(
     context: Option<host::WorkspaceContext>,
     paired: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let project = context?.project?;
-    crate::remote::tagged_server(Some(&project), paired).map(str::to_owned)
+    crate::remote::tagged_server(Some(&project), paired)?;
+    Some(project)
 }
 
 /// Filter `thread` by `is_alive`, then resolve `(project, thread)` via [`resolve`].
@@ -255,16 +264,16 @@ mod tests {
         };
         let on_b = format!("remote:{B}:/Users/me/app");
         // Tagged with B's project.
-        assert_eq!(tagged_computer_with(ctx(Some(&on_b), None), paired).as_deref(), Some(B));
+        assert_eq!(tagged_project_with(ctx(Some(&on_b), None), paired), Some(on_b.clone()));
         // Untagged, focused on a thread on B: no own computer, every mark stays.
         let thread = format!("remote:{B}:2b1c");
-        assert_eq!(tagged_computer_with(ctx(None, Some(&thread)), paired), None);
+        assert_eq!(tagged_project_with(ctx(None, Some(&thread)), paired), None);
         // No layout snapshot yet: none, never "local".
-        assert_eq!(tagged_computer_with(None, paired), None);
+        assert_eq!(tagged_project_with(None, paired), None);
         // A local tag, and a forgotten computer's tag.
-        assert_eq!(tagged_computer_with(ctx(Some("/Users/me/app"), None), paired), None);
+        assert_eq!(tagged_project_with(ctx(Some("/Users/me/app"), None), paired), None);
         let forgotten = "remote:fedcba9876543210:/Users/me/app";
-        assert_eq!(tagged_computer_with(ctx(Some(forgotten), None), paired), None);
+        assert_eq!(tagged_project_with(ctx(Some(forgotten), None), paired), None);
     }
 
     #[test]

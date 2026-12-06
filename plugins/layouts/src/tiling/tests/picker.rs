@@ -459,7 +459,7 @@ fn marks_follow_the_workspaces_tagged_computer() {
     const B: &str = "0123456789abcdef";
     const C: &str = "fedcba9876543210";
     let on_b = format!("thread:remote:{B}:2b1c");
-    let b_panel = format!("remote:{B}:panel:hal.files/pane");
+    let b_panel = format!("remote:{B}:panel:hal.files/files");
     let on_c = format!("remote:{C}:panel:hal.changes/pane");
     assert_eq!(mark_of(&on_b, Some(B)), Mark::None);
     assert_eq!(mark_of(&b_panel, Some(B)), Mark::None);

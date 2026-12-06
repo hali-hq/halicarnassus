@@ -35,7 +35,18 @@ pub struct Inputs {
     /// and focuses it in the same render, but inputs are created as the
     /// view's elements are built, after that), and when: it gets the focus
     /// once it's created, if that's within [`PENDING_FOCUS`].
-    pending_focus: Option<((String, String), Instant)>,
+    pending_focus: Option<PendingFocus>,
+}
+
+/// Whether a focus asked for earlier is still wanted when it can be given
+/// (a paired computer's view: only while its mount has the keyboard here).
+pub type StillWanted = std::rc::Rc<dyn Fn(&App) -> bool>;
+
+/// A focus waiting for its input to be created ([`focus_while`]).
+struct PendingFocus {
+    key: (String, String),
+    at: Instant,
+    still: Option<StillWanted>,
 }
 
 /// How long a focus asked for before its input exists is kept.
@@ -129,22 +140,32 @@ pub fn get_or_create(
     let subscription = cx.subscribe(&entity, move |entity, event: &TextInputEvent, cx| {
         on_input_event(&plugin, &input_id, &entity, event, cx)
     });
+    let focus_now = take_pending_focus(&key, cx);
     let inputs = cx.default_global::<Inputs>();
-    let focus_now = inputs
-        .pending_focus
-        .take_if(|(k, _)| *k == key)
-        .is_some_and(|(_, at)| at.elapsed() < PENDING_FOCUS);
     inputs.map.insert(
         plugin_id,
         spec.id.clone(),
         InputEntry { entity: entity.clone(), view: Some(view), _subscription: subscription },
     );
     // The window is being drawn: focus it once that's done.
-    if focus_now {
+    if let Some(still) = focus_now {
         let (plugin, id) = (plugin_id.to_owned(), spec.id.clone());
-        cx.defer(move |cx| focus(&plugin, &id, cx));
+        cx.defer(move |cx| {
+            if still(cx) {
+                focus(&plugin, &id, cx);
+            }
+        });
     }
     entity
+}
+
+/// The focus asked for `key` before it existed, if it's due now: asked
+/// within [`PENDING_FOCUS`] and still wanted. It carries the check to make
+/// again once the frame is drawn (always yes for this device's inputs).
+fn take_pending_focus(key: &(String, String), cx: &mut App) -> Option<StillWanted> {
+    let pending = cx.default_global::<Inputs>().pending_focus.take_if(|p| p.key == *key)?;
+    let still = pending.still.unwrap_or_else(|| std::rc::Rc::new(|_| true));
+    (pending.at.elapsed() < PENDING_FOCUS && still(cx)).then_some(still)
 }
 
 fn on_input_event(
@@ -442,10 +463,19 @@ pub fn with_window(cx: &mut App, f: impl FnOnce(&mut gpui::Window, &mut App)) {
 /// (focus moved to another view without taking the keyboard, e.g. a click on
 /// something that isn't focusable), there's no `Focused` event to do it.
 pub fn focus(plugin: &str, id: &str, cx: &mut App) {
+    focus_while(plugin, id, None, cx);
+}
+
+/// [`focus`], for an input that may not exist yet. If it doesn't, the
+/// focus waits for it to be created, and is given then only if `still`
+/// says it's wanted (a paired computer's view still has the keyboard):
+/// the user may have moved on meanwhile.
+pub fn focus_while(plugin: &str, id: &str, still: Option<StillWanted>, cx: &mut App) {
     let inputs = cx.default_global::<Inputs>();
     let Some(entry) = inputs.map.get(plugin, id) else {
         // Not created yet: it gets the focus when it is (`get_or_create`).
-        inputs.pending_focus = Some(((plugin.to_owned(), id.to_owned()), Instant::now()));
+        let key = (plugin.to_owned(), id.to_owned());
+        inputs.pending_focus = Some(PendingFocus { key, at: Instant::now(), still });
         return;
     };
     inputs.pending_focus = None;
@@ -535,6 +565,35 @@ pub fn set_chips(plugin: &str, id: &str, chips: Vec<t::InputChip>, cx: &mut App)
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn a_queued_focus_its_mount_lost_meanwhile_isnt_given(cx: &mut gpui::TestAppContext) {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        cx.update(|cx| {
+            let key = ("remote:b1:9".to_owned(), "search".to_owned());
+            // A paired computer's view asked before its input was drawn,
+            // while its mount had the keyboard here.
+            let has_keyboard = Rc::new(Cell::new(true));
+            let still = Rc::clone(&has_keyboard);
+            super::focus_while(&key.0, &key.1, Some(Rc::new(move |_| still.get())), cx);
+            // The user went to a pane of this device's before it drew.
+            has_keyboard.set(false);
+            assert!(super::take_pending_focus(&key, cx).is_none());
+            // Asked again while it has the keyboard: given, with the check
+            // to make again once drawn.
+            has_keyboard.set(true);
+            let still = Rc::clone(&has_keyboard);
+            super::focus_while(&key.0, &key.1, Some(Rc::new(move |_| still.get())), cx);
+            let check = super::take_pending_focus(&key, cx).expect("due");
+            has_keyboard.set(false);
+            assert!(!check(cx));
+            // This device's own inputs wait unconditionally, as before.
+            super::focus("hal.palette", "palette", cx);
+            let own = ("hal.palette".to_owned(), "palette".to_owned());
+            assert!(super::take_pending_focus(&own, cx).is_some_and(|check| check(cx)));
+        });
+    }
+
     use super::*;
 
     #[test]

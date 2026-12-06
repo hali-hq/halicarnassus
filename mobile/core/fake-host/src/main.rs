@@ -2,7 +2,7 @@
 //! without a real host: made-up projects and threads, replies that stream in
 //! word by word, permission prompts and questions to answer, images both ways.
 //!
-//! `cargo run -p fake-host -- [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60] [--hold-thread <id>] [--late-catalog <secs>] [--extra-projects <n>] [--project <path>[=<name>]]`
+//! `cargo run -p fake-host -- [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--chunk-ms 60] [--hold-thread <id>] [--late-catalog <secs>] [--desktop-panels] [--extra-projects <n>] [--project <path>[=<name>]]`
 //! prints the pairing text to paste into the app (and an `adb shell input text`
 //! command that types it), and pairs without asking ("Allow" after 2 s).
 //! State lives in memory (`--devices <file>` keeps paired devices): restart
@@ -24,6 +24,9 @@
 //! connection's Welcome has an empty catalog and mounts are refused as not
 //! offered (`ViewGone` with `not_offered`), until the full catalog follows
 //! that many seconds later and the app mounts its views again.
+//! `--desktop-panels` serves a paired computer too (`desktop.rs`): a computer
+//! catalog with Files, Changes and Git history under the app's own ids, and
+//! desktop mounts of those that draw a card.
 //! `--project <path>[=<name>]` (repeatable) adds an empty project there,
 //! named after its folder unless named.
 //! `--extra-projects <n>` adds that many empty projects after the seeded
@@ -62,6 +65,7 @@ use hal_remote_proto::{
 use tungstenite::{Message, WebSocket};
 
 mod archive;
+mod desktop;
 mod panels;
 mod tracker;
 mod usage;
@@ -151,13 +155,14 @@ fn main() {
             "--hold-thread" => {
                 hold_threads.insert(args.next().expect("--hold-thread <id>"));
             }
+            "--desktop-panels" => desktop::enable(),
             "--late-catalog" => {
                 let secs = args.next().and_then(|m| m.parse().ok()).expect("--late-catalog <secs>");
                 LATE_CATALOG.store(secs, Ordering::Relaxed);
             }
             _ => {
                 eprintln!(
-                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--outbox] [--chunk-ms 60] [--hold-thread <id>] [--late-catalog <secs>] [--extra-projects <n>] [--misbehave huge|deflate|redirect|refusal|pings]"
+                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--outbox] [--chunk-ms 60] [--hold-thread <id>] [--late-catalog <secs>] [--desktop-panels] [--extra-projects <n>] [--misbehave huge|deflate|redirect|refusal|pings]"
                 );
                 std::process::exit(2);
             }
@@ -1396,8 +1401,11 @@ fn hello(
         (String::new(), None)
     };
     let mut w = lock(world);
-    // The one feature this Mac knows.
-    let features = proto::Feature::granted(&features, &[proto::Feature::ThreadArchive]);
+    // What this Mac knows: archiving, and with `--desktop-panels` its
+    // desktop views.
+    let offered: Vec<_> =
+        [proto::Feature::ThreadArchive].iter().chain(desktop::offered()).copied().collect();
+    let features = proto::Feature::granted(&features, &offered);
     let archive = features.contains(&proto::Feature::ThreadArchive);
     w.conn_opened(conn, Conn { tx: tx.clone(), mode, open: HashSet::new(), archive });
     let late = LATE_CATALOG.load(Ordering::Relaxed);
@@ -1437,7 +1445,7 @@ fn hello(
         lan_port: w.paths.lan_port,
         plugins: plugin_names(),
         catalog: Some(w.views.catalog()),
-        computer_catalog: None,
+        computer_catalog: desktop::on().then(desktop::catalog),
         features,
     };
     (ReplyResult::Ok(Response::Welcome(welcome)), false)
@@ -1791,7 +1799,12 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             slot,
         } => {
             if form_factor == hal_remote_proto::FormFactor::Desktop {
-                return err("A phone can't mount a view as the Mac's.");
+                if !desktop::offers(&show) {
+                    return err("A phone can't mount a view as the Mac's.");
+                }
+                let frames = w.views.mount_desktop(conn, view, show, props, width, project, thread);
+                w.send_to_conn(conn, frames);
+                return ok(Response::Done);
             }
             if let Some(slot) = slot {
                 return match w.views.mount_slot(conn, view, slot, show, props, width) {

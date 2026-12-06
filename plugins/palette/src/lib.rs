@@ -14,6 +14,7 @@ use std::borrow::Cow;
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
+    remote::{self, Computers},
     scopes::{self, Tab},
     workspace, *,
 };
@@ -66,6 +67,17 @@ struct Palette {
     /// Where you were when the palette opened (what had focus, else the
     /// workspace's thread): listed first, with its status.
     current: Option<String>,
+    /// The project the workspace on screen is tagged with when it's a
+    /// paired computer's (snapshotted in `open_on`, checked again on every
+    /// render and before a row runs): ⌘K then lists what the pane picker
+    /// lists there, that computer's panels in place of this device's, marks
+    /// what's on this device, and its Files tab opens that computer's
+    /// Files.
+    tag: Option<String>,
+    /// The workspace's project as `open_on` saw it (any computer's): when
+    /// the workspace on screen changes behind the modal, the rows are
+    /// listed again before one runs.
+    workspace_project: Option<String>,
     /// The current workspace's local folder snapshotted in `open_with`, which
     /// the Files tab searches, so `render` doesn't re-query workspace
     /// context or need `Topic::Views`.
@@ -189,9 +201,19 @@ impl Target {
     }
 }
 
+/// Which computer a row's mark says it's on, in a workspace tagged with a
+/// paired computer's project (none for that computer's own rows).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Mark {
+    ThisDevice,
+    /// Another paired computer's (its server's id).
+    Computer(String),
+}
+
 /// What a row shows.
 struct Look {
     title: String,
+    mark: Option<Mark>,
     detail: String,
     keys: Option<String>,
     icon: Cow<'static, str>,
@@ -226,6 +248,7 @@ impl Entry {
         Entry {
             look: Look {
                 title,
+                mark: None,
                 detail,
                 keys: None,
                 icon: icon.into(),
@@ -358,7 +381,12 @@ impl Palette {
             all.extend(remote_thread_entries(&servers, &computers, &shares));
             all.extend(remote_project_entries(&servers, &computers, &shares));
         }
-        // Everything else a pane can show.
+        // Everything else a pane can show: in a workspace about a paired
+        // computer's project, as its pane picker lists it.
+        let mut others = others;
+        if let Some(tag) = &self.tag {
+            with_computer_lists(&mut others, tag);
+        }
         add_catalog_entries(&mut all, others, current, recent);
         // Panels that open as windows. One with a "<Title>…" command
         // already has its row.
@@ -381,6 +409,22 @@ impl Palette {
                 detail,
                 "layout",
             ));
+        }
+        // Which computer each pane and thread is on (commands, layouts and
+        // settings are this device's in every workspace), windows included.
+        if let Some(own) = self.tag.as_deref().and_then(remote::server_id) {
+            let on = format!("on {}", remote::display_name(own).unwrap_or_else(|| own.to_owned()));
+            for entry in &mut all {
+                entry.look.mark = mark_of(&entry.target, own);
+                // The workspace's computer's launcher reads apart from this
+                // device's command of the same name ("Changes").
+                if entry.look.detail.is_empty()
+                    && matches!(&entry.target, Target::Launch { reference, .. }
+                        if remote::pane_server(reference) == Some(own))
+                {
+                    entry.look.detail.clone_from(&on);
+                }
+            }
         }
         // Every Settings section and subsection, so any pane can be reached
         // straight from ⌘K (`Settings › Providers › Antigravity`).
@@ -459,6 +503,11 @@ impl Palette {
     /// The Files tab's list: `scopes::rank_files` over the files of `cwd`
     /// (the workspace's folder) and the open ones.
     fn file_entries(&self, cwd: Option<&str>, recent: &[String]) -> Vec<Entry> {
+        // A paired computer's files aren't searched from here: one row
+        // opens its Files.
+        if let Some(tag) = &self.tag {
+            return remote_files(tag).ok().into_iter().collect();
+        }
         let query = self.query.trim();
         let open_files: Vec<String> = host::catalog()
             .into_iter()
@@ -483,11 +532,10 @@ impl Palette {
         // Where you are: what has focus, or the current workspace's thread when
         // focus is in a panel such as the sidebar (falling back to the active
         // thread only when the layout has no workspaces). Also snapshot the
-        // workspace's local folder once while opening (the palette is modal so
-        // the workspace cannot change while it stays open).
-        let here = workspace::here().or_active_thread();
-        self.current = resolve_current(Self::focused_place(), &here);
-        self.cwd = resolve_active_cwd(&here, workspace::Here::folder);
+        // workspace's local folder and tag while opening; a command can still
+        // switch the workspace behind the modal, which `workspace_moved`
+        // catches on the next render or activation.
+        self.snapshot_workspace();
         scope.clone_into(&mut self.scope);
         self.typed.forget();
         self.query.clear();
@@ -497,6 +545,31 @@ impl Palette {
         host::set_input_text(INPUT, "");
         // The input exists once the modal has rendered.
         host::set_timer(30, "focus");
+    }
+
+    /// Where ⌘K was opened: what had focus, the workspace's folder and
+    /// whether it's about a paired computer's project.
+    fn snapshot_workspace(&mut self) {
+        let here = workspace::here().or_active_thread();
+        self.current = resolve_current(Self::focused_place(), &here);
+        self.cwd = resolve_active_cwd(&here, workspace::Here::folder);
+        self.workspace_project = host::current_workspace().and_then(|w| w.project);
+        self.tag = workspace::tagged_project();
+    }
+
+    /// Whether the workspace on screen changed since the rows were listed
+    /// (a command switched it behind the modal, or its computer was
+    /// forgotten). If so, it's snapshotted again and the rows go stale, so
+    /// nothing listed for the other workspace runs.
+    fn workspace_moved(&mut self) -> bool {
+        let project = host::current_workspace().and_then(|w| w.project);
+        if project == self.workspace_project && workspace::tagged_project() == self.tag {
+            return false;
+        }
+        self.snapshot_workspace();
+        self.selected = 0;
+        self.stale = true;
+        true
     }
 
     /// Show the tab of `scope`, keeping what's typed.
@@ -535,6 +608,12 @@ impl Palette {
     /// thread's new thread, in a new pane the user places with ⌘P's ghost;
     /// other commands and layouts run as usual.
     fn run(&mut self, ix: usize, choose: bool) {
+        // The rows drawn were another workspace's: show this one's instead
+        // of running what was picked there.
+        if self.workspace_moved() {
+            host::request_render();
+            return;
+        }
         if self.stale {
             let cwd = self.cwd.clone();
             self.fill(cwd.as_deref());
@@ -633,8 +712,11 @@ impl Plugin for Palette {
     }
 
     fn render(&mut self, _view: &ViewInfo) -> El {
+        self.workspace_moved();
         let cwd = self.cwd.clone();
         let looks = self.fill(cwd.as_deref());
+        // The paired computers, read once for the rows' marks.
+        let computers = self.tag.as_ref().map(|_| Computers::read());
         self.selected = self.selected.min(looks.len().saturating_sub(1));
         let files = self.scope == scopes::FILES;
         let label = (self.tabs.iter().find(|t| t.scope == self.scope))
@@ -652,10 +734,14 @@ impl Plugin for Palette {
                 in_recent = false;
             }
             let opens = self.shown.get(ix).is_some_and(Target::opens_in_pane);
-            rows.push(row(ix, look, ix == self.selected, opens));
+            rows.push(row(ix, look, ix == self.selected, opens, computers.as_ref()));
         }
         if rows.is_empty() {
+            // Why a paired computer's Files can't be opened (it's offline).
+            let remote_note =
+                (self.tag.as_deref()).filter(|_| files).and_then(|tag| remote_files(tag).err());
             let empty = match (files, cwd.is_some(), self.query.trim().is_empty()) {
+                _ if let Some(note) = &remote_note => note.as_str(),
                 (true, false, _) => "No project here to search",
                 (true, true, true) => "No files in this project",
                 (true, true, false) => "No matching files",
@@ -665,6 +751,10 @@ impl Plugin for Palette {
         }
         let placeholder = match self.scope.as_str() {
             scopes::ALL => "Run a command, open a thread, switch layout…".into(),
+            scopes::FILES if let Some(tag) = &self.tag => {
+                let name = remote::server_id(tag).and_then(remote::display_name);
+                format!("Files on {}", name.as_deref().unwrap_or("another computer"))
+            }
             scopes::FILES => match cwd.as_deref().and_then(folder_name) {
                 Some(name) => format!("Search files in {name}…"),
                 None => "Search files…".into(),
@@ -826,6 +916,16 @@ fn add_catalog_entries(
         let icon: Cow<'static, str> = icon.map_or(Cow::Borrowed("layout"), Cow::Owned);
         // A launcher (`<kind>:new`, "New web page"): listed as itself, or
         // as its plugin's command of the same title, which keeps its keys.
+        // Another computer's (`remote:<server>:<kind>:new`) is itself: this
+        // device's command would open this device's.
+        if remote::is_launcher(&reference) && remote::is_remote(&reference) {
+            let target = Target::Launch { command: None, reference };
+            let mut entry =
+                Entry::new(target, title, detail.unwrap_or_default(), icon).listed_by(&item.plugin);
+            entry.keywords = keywords;
+            all.push(entry);
+            continue;
+        }
         if r.id == "new" {
             let prefix = format!("{}/", item.plugin);
             let command = all.iter_mut().find(|e| {
@@ -952,6 +1052,63 @@ fn remote_project_entries(
         }
     }
     out
+}
+
+/// `catalog` as the pane picker lists it in a workspace about `tag`, a
+/// paired computer's project: that computer's panels in place of this
+/// device's, its entries beside this device's open items. Unchanged when it
+/// offers none (offline before its first list, older).
+fn with_computer_lists(catalog: &mut Vec<CatalogItem>, tag: &str) {
+    let Ok(panels) = host::computer_panels(tag, "") else { return };
+    remote::with_computer_panels(catalog, panels);
+    if let Ok(entries) = host::computer_entries(tag) {
+        remote::with_computer_entries(catalog, entries);
+    }
+}
+
+/// The mark of a row for `target` in a workspace tagged with paired
+/// computer `own`'s project: none for that computer's own threads and panes
+/// and for what isn't a pane (commands, layouts, settings), "this device"
+/// for this device's, and another computer's mark for its.
+fn mark_of(target: &Target, own: &str) -> Option<Mark> {
+    let server = match target {
+        Target::Thread(id) | Target::NewRemoteThread(id) => remote::server_id(id),
+        Target::Open(reference) | Target::Launch { reference, .. } => {
+            remote::pane_server(reference)
+        }
+        _ => return None,
+    };
+    match server {
+        None => Some(Mark::ThisDevice),
+        Some(server) if server == own => None,
+        Some(server) => Some(Mark::Computer(server.to_owned())),
+    }
+}
+
+/// The Files panel, which ⌘K's Files tab opens on a paired computer.
+const FILES_PLUGIN: &str = "hal.files";
+const FILES_PANEL: &str = "panel:hal.files/files";
+
+/// The Files tab's one row in a workspace tagged with `tag`, a paired
+/// computer's project: "Open Files on Ada's MacBook Pro", opening that
+/// computer's Files there. Else why it can't (offline, older, or Files
+/// isn't shared with this device).
+fn remote_files(tag: &str) -> Result<Entry, String> {
+    let server = remote::server_id(tag).ok_or_else(String::new)?;
+    let name = remote::display_name(server).unwrap_or_else(|| server.to_owned());
+    let panels = host::computer_panels(tag, "")?;
+    let reference = remote::hand_over_destination(FILES_PLUGIN, FILES_PANEL, &panels, &[])
+        .map(|e| e.reference)
+        .ok_or_else(|| format!("{name} doesn't share Files with this device."))?;
+    let path = tag.strip_prefix(&format!("{}{server}:", remote::PREFIX)).unwrap_or(tag);
+    let project = host::remote_threads(server).map_or_else(
+        || remote::project_name(path).to_owned(),
+        |share| remote::project_label(&share.projects, path),
+    );
+    let mut entry =
+        Entry::new(Target::Open(reference), format!("Open Files on {name}"), project, "folder");
+    entry.keywords = format!("files {name}");
+    Ok(entry)
 }
 
 /// Resolve `self.current` when opening ⌘K: keep `focused` (file, terminal,
@@ -1111,7 +1268,12 @@ fn row_child(recent: &[bool], ix: usize) -> u32 {
 
 /// Row `ix`. `opens` says it opens in a pane: selected, it shows the ⌘↵
 /// hint for choosing which, and ⌘-click does that too.
-fn row(ix: usize, entry: Look, selected: bool, opens: bool) -> El {
+fn row(ix: usize, entry: Look, selected: bool, opens: bool, computers: Option<&Computers>) -> El {
+    let mark = match (&entry.mark, computers) {
+        (Some(Mark::ThisDevice), _) => Some(remote::this_device_mark()),
+        (Some(Mark::Computer(server)), Some(computers)) => computers.mark(server),
+        _ => None,
+    };
     div()
         .flex_row()
         .items_center()
@@ -1124,12 +1286,15 @@ fn row(ix: usize, entry: Look, selected: bool, opens: bool) -> El {
         .hover(|s| s.bg("surface-hover"))
         .on_click(action("run", ix))
         .when(opens, |d| d.on_cmd_click(action("run-choosing", ix)))
-        .child(icon(&entry.icon).size(14.).text_color(if selected {
+        .child(icon(&entry.icon).size(14.).flex_none().text_color(if selected {
             "accent"
         } else {
             "text-faint"
         }))
-        .child(div().flex_none().text_color("text").child(entry.title))
+        // A long title truncates before the hint and key cap are pushed
+        // out, as in the pane picker; the mark stays beside it.
+        .child(div().min_w_0().truncate().text_color("text").child(entry.title))
+        .when_some(mark, |d, mark| d.child(div().flex_none().child(mark)))
         .when(entry.on, |d| d.child(icon("check").size(12.).flex_none().text_color("accent")))
         .child(
             div()
@@ -1159,6 +1324,7 @@ fn row(ix: usize, entry: Look, selected: bool, opens: bool) -> El {
         .when_some(entry.keys, |d, keys| {
             d.child(
                 div()
+                    .flex_none()
                     .px(6.)
                     .py(1.)
                     .rounded(4.)
@@ -1208,6 +1374,59 @@ mod tests {
                 order: 0,
             },
         )
+    }
+
+    #[test]
+    fn a_tagged_workspace_marks_this_device_and_third_computers_only() {
+        let own = "b1";
+        let mark = |target: Target| mark_of(&target, own);
+        // That computer's own threads and panes: unmarked.
+        assert_eq!(mark(Target::Thread("remote:b1:t1".into())), None);
+        assert_eq!(mark(Target::Open("remote:b1:panel:hal.files/files#ctx={}".into())), None);
+        // This device's: "this device".
+        assert_eq!(mark(Target::Thread("t1".into())), Some(Mark::ThisDevice));
+        assert_eq!(mark(Target::Open("terminal:term-1".into())), Some(Mark::ThisDevice));
+        assert_eq!(
+            mark(Target::Launch {
+                command: Some("hal.browser/new".into()),
+                reference: "web:new".into()
+            }),
+            Some(Mark::ThisDevice)
+        );
+        // Another computer's: its mark.
+        assert_eq!(mark(Target::Thread("remote:c2:t9".into())), Some(Mark::Computer("c2".into())));
+        // A new thread in its project, the workspace's computer's or another's.
+        let new_in = |project: &str| mark(Target::NewRemoteThread(project.into()));
+        assert_eq!(new_in("remote:c2:/w/site"), Some(Mark::Computer("c2".into())));
+        assert_eq!(new_in("remote:b1:/w/app"), None);
+        // Commands, layouts and settings are this device's everywhere: none.
+        assert_eq!(mark(Target::Command("hal.sidebar/new-thread".into())), None);
+        assert_eq!(mark(Target::Settings("hal.remote/settings".into())), None);
+        assert_eq!(mark(Target::Files), None);
+    }
+
+    #[test]
+    fn another_computers_launcher_is_never_this_devices_command() {
+        let mut all = vec![Entry::new(
+            Target::Command("hal.changes/open".into()),
+            "Changes".into(),
+            String::new(),
+            "command",
+        )];
+        let theirs = CatalogItem {
+            plugin: "hal.changes".into(),
+            entry: CatalogEntry {
+                reference: "remote:b1:hal.changes.pane:new#ctx={}".into(),
+                title: "Changes".into(),
+                ..Default::default()
+            },
+        };
+        add_catalog_entries(&mut all, vec![theirs], None, &[]);
+        assert!(matches!(&all[0].target, Target::Command(_)), "this device's command stays");
+        assert!(matches!(
+            &all[1].target,
+            Target::Launch { command: None, reference } if reference.starts_with("remote:b1:")
+        ));
     }
 
     #[test]

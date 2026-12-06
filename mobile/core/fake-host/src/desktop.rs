@@ -1,0 +1,91 @@
+//! `--desktop-panels`: the fake host as a paired computer's window sees it
+//! (`Feature::DesktopViews`), for checking workspaces about one of its
+//! projects (`docs/design/remote-workspaces.md`). Its computer catalog
+//! offers Files as a panel and the Changes and Git history launchers as
+//! pane picker entries, under the app's own ids, so a context-following
+//! panel's hand-over finds them; mounting one draws a card naming the
+//! project it's for.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use hal_remote_proto::{Catalog, EntryOffer, Feature, PanelOffer, PanelScope, ViewerOffer};
+
+use super::panels;
+use super::views::Tree;
+
+/// Whether `--desktop-panels` was given.
+static ON: AtomicBool = AtomicBool::new(false);
+
+pub const FILES: &str = "panel:hal.files/files";
+pub const CHANGES: &str = "hal.changes.pane:new";
+pub const HISTORY: &str = "hal.git-history:new";
+
+pub fn enable() {
+    ON.store(true, Ordering::Relaxed);
+}
+
+pub fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
+/// What this offers a computer's hello besides the host's own features:
+/// its desktop views, when `--desktop-panels` is on.
+pub fn offered() -> &'static [Feature] {
+    if on() { &[Feature::Computer, Feature::DesktopViews] } else { &[] }
+}
+
+/// The computer catalog (`Welcome::computer_catalog`).
+pub fn catalog() -> Catalog {
+    let entry = |plugin: &str, reference: &str, title: &str, icon: &str| EntryOffer {
+        plugin: plugin.into(),
+        reference: reference.into(),
+        title: title.into(),
+        icon: Some(icon.into()),
+        detail: None,
+        keywords: Vec::new(),
+        project: None,
+    };
+    let viewer = |kind: &str, panel: &str, title: &str| ViewerOffer {
+        kind: kind.into(),
+        panel: panel.into(),
+        title: title.into(),
+        project: None,
+    };
+    Catalog {
+        panels: vec![PanelOffer {
+            plugin: "hal.files".into(),
+            panel: "files".into(),
+            title: "Files".into(),
+            project: None,
+            scope: PanelScope::Project,
+            icon: Some("folder".into()),
+            extension_point: None,
+            summary: None,
+            order: None,
+        }],
+        entries: vec![
+            entry("hal.changes", CHANGES, "Changes", "git-branch"),
+            entry("hal.git-history", HISTORY, "Git history", "history"),
+        ],
+        viewers: vec![
+            viewer("hal.changes.pane", "hal.changes/pane", "Changes"),
+            viewer("hal.git-history", "hal.git-history/pane", "Git history"),
+        ],
+        ..Catalog::default()
+    }
+}
+
+/// Whether a computer may mount `show`.
+pub fn offers(show: &str) -> bool {
+    on() && [FILES, CHANGES, HISTORY].contains(&show)
+}
+
+/// The plugin that draws `show` and its card, for `project`.
+pub fn tree(show: &str, project: Option<&str>) -> (&'static str, Tree) {
+    let name = project.and_then(|p| p.rsplit('/').next()).unwrap_or("No project");
+    match show {
+        CHANGES => ("hal.changes", panels::card("Changes", &format!("2 files changed in {name}."))),
+        HISTORY => ("hal.git-history", panels::card("Git history", &format!("main in {name}."))),
+        _ => ("hal.files", panels::card("Files", &format!("The files in {name}, on this host."))),
+    }
+}

@@ -20,6 +20,8 @@
 //! with `host::set_offscreen`, so the host keeps it alive (empty threads over
 //! a restart, the views of their panes) and the sidebar can mark it.
 
+mod hand_over;
+pub use hand_over::shown_by;
 mod remote;
 mod thread_open;
 

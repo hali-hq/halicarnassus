@@ -74,6 +74,20 @@ impl Source {
         }
     }
 
+    /// Another computer's thread or folder.
+    fn is_remote(&self) -> bool {
+        matches!(self, Source::Thread(id) | Source::Folder(id) if hal_sdk::is_remote(id))
+    }
+
+    /// What a launcher in a workspace about `self` turns into: this
+    /// device's thread or folder. Another computer's isn't one: the
+    /// launcher stays, following the workspace, whether it's tagged with
+    /// that computer's project (it hands over) or only shows its thread
+    /// (it says so, and follows the next thread you go to).
+    fn launches(self) -> Option<Self> {
+        (!self.is_remote()).then_some(self)
+    }
+
     pub fn reference(&self) -> String {
         Ref::new(PANE_KIND, self.id()).as_string()
     }
@@ -191,19 +205,24 @@ impl Changes {
                 match &pane.launched {
                     Some(launched) => source = launched.clone(),
                     // Have the pane show what the workspace is about instead.
+                    // Not for another computer's thread or project: the
+                    // launcher stays, and hands its pane over to that
+                    // computer's Changes (below).
                     None => {
-                        if let Some(here) = Source::here() {
+                        if let Some(here) = Source::here().and_then(Source::launches) {
                             // Another device's view stays a launcher showing
-                            // it: this Mac's window isn't where it is.
-                            if !hal_sdk::remote::mounted_elsewhere(view) {
+                            // it, and doesn't take the keyboard: this
+                            // device's window isn't where it is.
+                            let here_too = !hal_sdk::remote::mounted_elsewhere(view);
+                            if here_too {
                                 host::call_plugin(
                                     LAYOUTS,
                                     "show-instead",
-                                    &[reference, here.reference()],
+                                    &[reference.clone(), here.reference()],
                                 );
                             }
                             pane.launched = Some(here.clone());
-                            focus = true;
+                            focus = here_too;
                             source = here;
                         }
                     }
@@ -228,7 +247,16 @@ impl Changes {
             self.focus_next = false;
             host::focus_view_itself(view.id);
         }
+        // Following a workspace tagged with another computer's project:
+        // that computer's Changes takes this pane's place.
+        let handing = match (&source, &folder) {
+            (Source::Follow | Source::Launcher, Err(why)) if *why == hal_sdk::remote::NOT_HERE => {
+                hal_sdk::remote::hand_over(view, &reference)
+            }
+            _ => None,
+        };
         let body = match &folder {
+            Err(_) if let Some(handing) = &handing => message(handing, None),
             Err(why) => message("Nothing to show.", Some(*why)),
             Ok(folder) => {
                 self.track(folder);
@@ -624,5 +652,14 @@ mod tests {
         assert_eq!(Source::parse("thread:"), Source::Follow);
         assert_eq!(Source::parse("relative/path"), Source::Follow);
         assert_eq!(Source::default(), Source::Follow);
+    }
+
+    #[test]
+    fn a_launcher_turns_into_this_devices_thread_or_folder_only() {
+        for here in [Source::Thread("abc-123".into()), Source::Folder("/r/a".into())] {
+            assert_eq!(here.clone().launches(), Some(here));
+        }
+        assert_eq!(Source::Thread("remote:b1:abc".into()).launches(), None);
+        assert_eq!(Source::Folder("remote:b1:/w/app".into()).launches(), None);
     }
 }

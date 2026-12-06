@@ -482,7 +482,12 @@ impl Plugin for History {
                 }
                 LaunchOutcome::Remote(detail) => {
                     self.waiting_launchers.insert(view.id);
-                    return remote_message(detail);
+                    // In a workspace tagged with another computer's
+                    // project, that computer's Git history takes its place.
+                    return match hal_sdk::remote::hand_over(view, &view.reference) {
+                        Some(handing) => message(&handing, None),
+                        None => remote_message(detail),
+                    };
                 }
                 LaunchOutcome::Empty => {
                     self.waiting_launchers.insert(view.id);
@@ -587,6 +592,11 @@ impl Plugin for History {
             }
             UiEvent::Command(command) if command == "open" => match active_repo() {
                 RepoContext::Local(dir) => self.open(&dir, None),
+                // A workspace tagged with a paired computer's project: the
+                // launcher, which hands its pane over to that computer's.
+                RepoContext::Remote(_) if workspace::tagged_computer().is_some() => {
+                    host::open(&Ref::new(ID, LAUNCHER).as_string(), Placement::Auto);
+                }
                 RepoContext::Remote(detail) => {
                     notify_info("Git history isn't available here", detail);
                 }

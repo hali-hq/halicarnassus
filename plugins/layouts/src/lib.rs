@@ -415,6 +415,52 @@ impl Layouts {
         Ok(String::new())
     }
 
+    /// `hand-over [slot, reference, view]`: the paired computer's equivalent of
+    /// `reference` in pane `slot`, if its workspace is tagged with that
+    /// computer's project (see [`workspaces::Workspaces::hand_over`]). Only
+    /// a plugin may ask, for its own references; the focus never moves.
+    fn hand_over_call(
+        &mut self,
+        slot: &str,
+        reference: &str,
+        view: &str,
+        caller: &Caller,
+    ) -> Result<String, String> {
+        let plugin = caller.plugin.as_deref().filter(|p| !p.is_empty()).ok_or_else(|| {
+            "hand-over is for the plugin whose pane it is (`hal_sdk::remote::hand_over`)."
+                .to_owned()
+        })?;
+        let pane = parse_pane_slot(slot)?;
+        let view: u64 = view.parse().map_err(|e| format!("“{view}” isn't a view id: {e}."))?;
+        // The caller must be what draws `reference` there now: another
+        // plugin can't turn a pane it doesn't own into the other computer's.
+        if !workspaces::shown_by(&host::views(), view, pane, reference, plugin) {
+            host::log(&format!(
+                "hand-over of {reference} in pane {pane}: {plugin} isn't the view showing it now"
+            ));
+            return Ok(String::new());
+        }
+        self.load();
+        let servers = host::remote_servers();
+        let paired = |id: &str| servers.iter().any(|s| s.id == id);
+        let offers = |tag: &str| {
+            let panels = host::computer_panels(tag, "");
+            let entries = if panels.is_ok() {
+                host::computer_entries(tag).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (panels, entries)
+        };
+        match self.ws.hand_over(pane, reference, plugin, paired, offers) {
+            Ok(()) => self.save(),
+            Err(refused) => {
+                host::log(&format!("hand-over of {reference} in pane {pane}: {}", refused.why()));
+            }
+        }
+        Ok(String::new())
+    }
+
     /// A workspace command; it also switches back to tiling.
     fn ws_command(&mut self, f: impl FnOnce(&mut workspaces::Workspaces)) {
         if !Self::showing() {
@@ -694,12 +740,7 @@ impl Plugin for Layouts {
     /// pane showing `old`, else beside. `open-at <reference> [options]`
     /// (`hal open --workspace/--pane`, see [`OpenAt`]) and `workspaces`
     /// (`hal views`).
-    fn call(
-        &mut self,
-        method: &str,
-        args: Vec<String>,
-        _caller: &Caller,
-    ) -> Result<String, String> {
+    fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
         match (method, args.as_slice()) {
             // The sidebar's project-specific New thread action.
             ("new-thread-pane", [project]) if Self::showing() => {
@@ -739,6 +780,11 @@ impl Plugin for Layouts {
                 if rest.len() <= 1 && Self::showing() =>
             {
                 self.replace_in_pane_call(slot, old, new, rest.first().map(String::as_str))
+            }
+            // A context-following panel in a workspace tagged with a paired
+            // computer's project: that computer's equivalent, in place.
+            (hal_sdk::remote::HAND_OVER, [slot, reference, view]) if Self::showing() => {
+                self.hand_over_call(slot, reference, view, caller)
             }
             // The Files panel: `new` in the tab showing `old` (in front or
             // hidden), else a new tab in `pane`.
@@ -784,6 +830,7 @@ impl Plugin for Layouts {
             ("open-choosing" | "open-in-tab" | "open-navigate", [_])
             | ("show-instead", [_, _])
             | ("replace-in-pane", [_, _, _] | [_, _, _, _])
+            | (hal_sdk::remote::HAND_OVER, [_, _, _])
             | ("preview-in-tab", [_, _] | [_, _, _])
             | ("open-at", [_, ..])
             | ("workspaces", []) => {
@@ -797,6 +844,7 @@ impl Plugin for Layouts {
             ("open-choosing" | "open-in-tab" | "open-navigate", _) => Err(format!("{method} takes one reference.")),
             ("show-instead", _) => Err("show-instead takes two references: the one shown, and the one to show instead.".into()),
             ("replace-in-pane", _) => Err("replace-in-pane takes a pane slot, the expected old reference, the new reference, and optionally “focus”.".into()),
+            (hal_sdk::remote::HAND_OVER, _) => Err("hand-over takes a pane slot, the reference it shows and the asking view's id.".into()),
             ("preview-in-tab", _) => Err("preview-in-tab takes a pane, the new reference, and optionally the previous one.".into()),
             _ => Err(format!("No method \"{method}\".")),
         }
@@ -1178,6 +1226,18 @@ mod tests {
             assert_eq!(keys_of(&format!("tab-{n}")), Some(format!("cmd-{key}")));
             assert_eq!(keys_of(&format!("workspace-{n}")), Some(format!("cmd-shift-{key}")));
             assert_eq!(keys_of(&format!("focus-pane-{n}")), Some(format!("ctrl-{key}")));
+        }
+    }
+
+    #[test]
+    fn hand_over_is_only_for_a_plugin() {
+        // `hal call` and the host have no plugin id: the pane's owner can't
+        // be told, so nothing is handed over (and nothing asks the host).
+        let mut layouts = Layouts::default();
+        for plugin in [None, Some(String::new())] {
+            let caller = Caller { plugin, thread: None, cwd: String::new() };
+            let refused = layouts.hand_over_call("pane-3", "panel:hal.files/files", "9", &caller);
+            assert!(refused.is_err_and(|e| e.contains("hand-over is for the plugin")));
         }
     }
 

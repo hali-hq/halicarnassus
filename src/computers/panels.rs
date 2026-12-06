@@ -388,8 +388,13 @@ impl Extension for Desktop {
                 self.mounts.spec(view).is_some()
                     && self.effect(Effect::Scroll { view, node, child })
             }
+            // A computer's view moves the keyboard only within itself: one
+            // that doesn't have it here can't claim it (say while the user
+            // types in another pane and it mounts again on reconnect).
             Event::ViewFocus { view, input } => {
-                self.mounts.spec(view).is_some() && self.effect(Effect::Focus { view, input })
+                self.focused == Some(view)
+                    && self.mounts.spec(view).is_some()
+                    && self.effect(Effect::Focus { view, input })
             }
             Event::CopyText { text, view } => {
                 self.is_mounted(view) && self.effect(Effect::Copy { text })
@@ -526,15 +531,17 @@ impl Desktop {
 
     /// What changed, its trees and scenes converted for this app's
     /// renderer, done here, off the main thread. `server`: the computer's
-    /// id, which its pictures' handles name.
+    /// id, which its pictures' handles name. `desktop_views`: whether this
+    /// connection was granted them, none before its Welcome.
     pub fn take(
         &mut self,
         server: &str,
-        desktop_views: bool,
+        desktop_views: Option<bool>,
         events: bool,
         terminals: TermAccess,
     ) -> Drained {
-        let access = if desktop_views { Access::Granted } else { Access::Older };
+        let access =
+            desktop_views.map(|granted| if granted { Access::Granted } else { Access::Older });
         let terms = self.terms.take_news();
         // Most drains are a thread's transcript: nothing of the views.
         if !self.mounts.is_dirty()
@@ -860,8 +867,10 @@ pub struct TermAccess {
 /// What a computer's views did since the app last took it.
 #[derive(Debug, Default)]
 pub struct Drained {
-    /// Whether the computer shares its panels (on this connection).
-    pub access: Access,
+    /// Whether the computer shares its panels (on this connection), once
+    /// it has welcomed one: none before, which leaves what was known (none
+    /// since launch says it's offline or connecting, never older).
+    pub access: Option<Access>,
     /// Whether its terminals take input, and it opens new ones.
     pub terminals: TermAccess,
     /// What happened to its attached terminals.
@@ -2227,9 +2236,11 @@ pub fn apply(server: &str, drained: Drained, cx: &mut App) {
         });
     }
     let panels = panels(cx);
-    panels.access.insert(server.to_owned(), drained.access);
-    let access_changed =
-        before != Some(drained.access) || term_before.as_ref() != Some(&drained.terminals);
+    if let Some(access) = drained.access {
+        panels.access.insert(server.to_owned(), access);
+    }
+    let access_changed = drained.access.is_some_and(|access| before != Some(access))
+        || term_before.as_ref() != Some(&drained.terminals);
     panels.term_access.insert(server.to_owned(), drained.terminals.clone());
     if drained.is_empty() && !access_changed {
         return;
@@ -2450,11 +2461,27 @@ fn carry_out(server: &str, effect: Effect, touched: &mut HashSet<u64>, cx: &mut 
             touched.insert(view);
         }
         Effect::Focus { view, input } => {
-            if held(view, cx).is_none() {
+            // Only while that view still has the keyboard here: the focus
+            // may have moved since the link let this through.
+            let has_focus = (cx.try_global::<Panels>())
+                .and_then(|p| p.focused.as_ref())
+                .is_some_and(|(s, v)| s == server && *v == view);
+            if held(view, cx).is_none() || !has_focus {
                 return;
             }
             match input {
-                Some(input) => crate::plugins::inputs::focus(&scope_key(server, view), &input, cx),
+                Some(input) => {
+                    // An input not drawn yet is focused when it is, if this
+                    // mount still has the keyboard then.
+                    let (server_id, view_id) = (server.to_owned(), view);
+                    let still: crate::plugins::inputs::StillWanted = std::rc::Rc::new(move |cx| {
+                        (cx.try_global::<Panels>())
+                            .and_then(|p| p.focused.as_ref())
+                            .is_some_and(|(s, v)| *s == server_id && *v == view_id)
+                    });
+                    let key = scope_key(server, view);
+                    crate::plugins::inputs::focus_while(&key, &input, Some(still), cx);
+                }
                 None => {
                     if let Some(owner) = cx
                         .try_global::<Panels>()

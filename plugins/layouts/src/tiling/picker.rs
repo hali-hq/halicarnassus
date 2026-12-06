@@ -695,9 +695,7 @@ pub(super) const SHOWN_CONVERSATIONS: usize = 30;
 /// terminal"). The plugin that shows its kind swaps a pane asked to show it
 /// for the new thing (`show-instead`), so it's never a place of its own.
 pub fn is_launcher(reference: &str) -> bool {
-    // Another computer's launcher (`remote:<server>:<kind>:new`) too.
-    let inner = hal_sdk::remote::computer_reference(reference).map_or(reference, |(_, i)| i);
-    Ref::parse(inner).is_some_and(|r| r.id == "new")
+    hal_sdk::remote::is_launcher(reference)
 }
 
 /// Whether a pane's history keeps `reference` for ⌘[ / ⌘]: an empty pane
@@ -946,45 +944,7 @@ pub(super) fn picker_items<'a>(
     scored.into_iter().take(30).map(|(_, row)| row).collect()
 }
 
-/// `catalog` with another computer's `panels` (`host.computer-panels`) in
-/// place of this Mac's own.
-pub(super) fn with_computer_panels(catalog: &mut Vec<CatalogItem>, panels: Vec<ExtensionRef>) {
-    catalog.retain(|i| !(i.plugin == "hal" && i.entry.reference.starts_with("panel:")));
-    catalog.extend(panels.into_iter().map(|p| CatalogItem {
-        plugin: "hal".into(),
-        entry: CatalogEntry {
-            reference: p.panel,
-            title: p.title,
-            icon: Some(p.icon),
-            // Its computer is the row's chip.
-            detail: None,
-            busy: false,
-            status: None,
-            keywords: vec![p.plugin],
-            resolves_in_place: false,
-        },
-    }));
-}
-
-/// What another computer's plugins published for its pane picker
-/// (`entries`, references on it), beside this device's. This device's
-/// launchers of the same kinds go, since they'd open this device's for a
-/// workspace on that computer (a Changes launcher); what's open here (a
-/// local terminal, a local repository's history) stays, with this device's
-/// mark.
-pub(super) fn with_computer_entries(catalog: &mut Vec<CatalogItem>, entries: Vec<CatalogItem>) {
-    let kind = |reference: &str| reference.split_once(':').map(|(k, _)| k.to_owned());
-    let theirs: Vec<String> = (entries.iter())
-        .filter_map(|e| hal_sdk::remote::computer_reference(&e.entry.reference))
-        .filter_map(|(_, inner)| kind(inner))
-        .collect();
-    catalog.retain(|i| {
-        i.plugin == "hal"
-            || !is_launcher(&i.entry.reference)
-            || kind(&i.entry.reference).is_none_or(|k| !theirs.contains(&k))
-    });
-    catalog.extend(entries);
-}
+pub(super) use hal_sdk::remote::{with_computer_entries, with_computer_panels};
 
 /// Whether `reference` is another computer's panel (`remote:<server>:panel:…`).
 fn is_computer_panel(reference: &str) -> bool {
