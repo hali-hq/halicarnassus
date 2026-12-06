@@ -311,7 +311,16 @@ fn commit_frame(window: &mut Window, cx: &mut App) {
     if frame.views == screen.views && !layout_said_changed {
         return;
     }
+    // Claude Settings shows its folder picker inline. Refresh its quick picks
+    // when the section appears, including a return to a cached Settings view.
+    let claude_settings =
+        |v: &ViewRecord| v.plugin == crate::agent::CLAUDE && v.surface == "settings";
+    let opened_folder_picker =
+        frame.views.iter().any(claude_settings) && !screen.views.iter().any(claude_settings);
     screen.views = frame.views;
+    if opened_folder_picker {
+        crate::claude::config_dir::refresh_found(cx);
+    }
     // Remote threads are followed while a view shows them.
     let shown = view_references(cx);
     crate::computers::views_shown(shown.iter().map(String::as_str), cx);

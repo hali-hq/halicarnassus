@@ -9,8 +9,9 @@
 //! back what the host wants as it is: the offers and conversations as JSON,
 //! which the plugin passes on without reading them.
 //!
-//! What a worker can't do stays with the plugin: finding the config folders
-//! (`claude-config` reads app state) and running T3 Code's `sqlite3`.
+//! The plugin supplies the chosen and default Claude config folders from
+//! app state and runs T3 Code's `sqlite3`. The worker discovers other
+//! Claude profiles in the home folder before reading sessions.
 //!
 //! Messages to the worker are a kind, a newline and the rest: `scan`
 //! (`1` if T3 Code's answer is coming, then the places, see
@@ -63,7 +64,7 @@ impl Worker for Background {
             "scan" => {
                 let (t3, places) = body.split_once('\n').unwrap_or((body, ""));
                 self.scanner.t3_running = t3 == "1";
-                self.scan(&Places::from_message(places));
+                self.scan(Places::from_message(places));
             }
             "t3" => {
                 self.scanner.t3_rows(body);
@@ -77,8 +78,8 @@ impl Worker for Background {
 }
 
 impl Background {
-    fn scan(&mut self, places: &Places) {
-        if let Err(err) = self.scanner.start(places) {
+    fn scan(&mut self, mut places: Places) {
+        if let Err(err) = self.scanner.start(&mut places) {
             worker::emit(&format!("blocked\n{err}"));
             return;
         }

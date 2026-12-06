@@ -16,7 +16,7 @@
 //!   running one (`turn/steer`). Approvals are permission cards. Permission
 //!   modes map onto Codex's approval policy, sandbox and approvals reviewer
 //!   (`rpc::policy`, `rpc::approvals_reviewer`).
-//! - **The `hal` tool** is given to Codex as an MCP server (`-c mcp_servers.hal…`),
+//! - **The `hal` tool** is given to Codex in the thread's MCP configuration,
 //!   whose calls Codex makes without asking (`default_tools_approval_mode`),
 //!   unless the thread's rules ask before `hal` commands: then each call is
 //!   a permission card ([`hal_approval`]).
@@ -557,39 +557,65 @@ fn provide(
     }
 }
 
-/// A TOML value for `-c key=value` (JSON's strings and arrays are TOML too).
-fn toml_table(map: &BTreeMap<String, String>) -> String {
-    let pairs: Vec<String> = map.iter().map(|(k, v)| format!("{k}={}", string(v))).collect();
-    format!("{{{}}}", pairs.join(","))
-}
-
-/// `codex app-server`, with the thread's environment, the `hal` tool and the
-/// auto-compact window (`None`: Codex's own).
-fn command(config: &StartRequest, compact_window: Option<u64>) -> Vec<String> {
-    let mut cmd = vec!["/usr/bin/env".to_owned()];
-    cmd.extend(config.env.iter().map(|(k, v)| format!("{k}={v}")));
-    cmd.extend(["codex".to_owned(), "app-server".to_owned()]);
+/// `codex app-server`, with the thread's environment and auto-compact window
+/// (`None`: Codex's own). Hal's MCP server stays off until the thread has
+/// the host's routing configuration.
+fn session_spawn(config: &StartRequest, compact_window: Option<u64>) -> Spawn {
+    let mut cmd = vec!["codex".to_owned(), "app-server".to_owned()];
     if let Some(window) = compact_window {
         cmd.extend(["-c".to_owned(), format!("model_auto_compact_token_limit={window}")]);
     }
-    let mcp = &config.hal.mcp;
-    let key = format!("mcp_servers.{}", mcp.name);
-    let args: Vec<Value> = mcp.args.iter().map(|a| string(a)).collect();
-    for (field, value) in [
-        ("command", string(&mcp.command).to_string()),
-        ("args", Value::Array(args).to_string()),
-        ("env", toml_table(&mcp.env)),
-        // Its calls go through without asking, as in Claude threads: a
-        // worker reporting back with `hal thread send` shouldn't wait for
-        // the user. Unless the thread's rules ask before `hal` commands
-        // (the mini-agent's do): then every call is a permission card, as
-        // the `hal` ask rule makes it in Claude Code, for the thread's
-        // owner to answer.
-        ("default_tools_approval_mode", string(hal_approval(&config.hal.rules)).to_string()),
-    ] {
-        cmd.extend(["-c".to_owned(), format!("{key}.{field}={value}")]);
+    let key = format!("mcp_servers.{}", config.hal.mcp.name);
+    // Even disabled entries need a valid transport in Codex's base config.
+    cmd.extend([
+        "-c".to_owned(),
+        format!("{key}.command=\"/usr/bin/false\""),
+        "-c".to_owned(),
+        format!("{key}.enabled=false"),
+    ]);
+    let mut spawn = Spawn::new(cmd).cwd(&config.cwd);
+    for (name, value) in &config.env {
+        spawn = spawn.env(name, value);
     }
-    cmd
+    spawn
+}
+
+/// Put the routing values in the thread request on stdin. Codex merges the
+/// request's literal env entries over project and user config, then applies
+/// the merged literal env after inherited variables when launching MCP.
+/// An empty CLI env table would merge into the existing table and leave its
+/// literal entries in place.
+fn hal_mcp_config(hal: &agent::HalTools, cwd: &str) -> Value {
+    let mcp = &hal.mcp;
+    // An inherited or configured HAL_DATA_DIR would take precedence over
+    // HAL_SOCKET in the Hal CLI. Use only the socket chosen by the host.
+    let args = [string("-u"), string("HAL_DATA_DIR"), string("--")]
+        .into_iter()
+        .chain(std::iter::once(string(&mcp.command)))
+        .chain(mcp.args.iter().map(|arg| string(arg)))
+        .collect();
+    let server = object([
+        ("enabled", Value::Bool(true)),
+        // The socket is on this host. Don't send the process or its env to a
+        // configured executor, or let config choose the server's directory.
+        ("environment_id", string("local")),
+        ("cwd", string(cwd)),
+        ("command", string("/usr/bin/env")),
+        ("args", Value::Array(args)),
+        (
+            "env",
+            Value::Object(
+                mcp.env.iter().map(|(key, value)| (key.clone(), string(value))).collect(),
+            ),
+        ),
+        ("env_vars", Value::Array(vec![])),
+        ("required", Value::Bool(false)),
+        ("startup_readiness", string("connection")),
+        // Codex 0.172's default. Seconds takes precedence over its legacy ms field.
+        ("startup_timeout_sec", Value::Number(30.)),
+        ("default_tools_approval_mode", string(hal_approval(&hal.rules))),
+    ]);
+    object([("mcp_servers", Value::Object(BTreeMap::from([(mcp.name.clone(), server)])))])
 }
 
 /// Codex's approval mode for the `hal` MCP server: `prompt` (ask before
@@ -625,7 +651,7 @@ impl Codex {
     }
 
     fn start(&mut self, id: &str, config: &StartRequest) -> Result<(), String> {
-        Spawn::new(command(config, self.compact.0.value())).cwd(&config.cwd).start(id)?;
+        session_spawn(config, self.compact.0.value()).start(id)?;
         self.lines.remove(id);
         self.sessions.insert(
             id.to_owned(),
@@ -673,6 +699,7 @@ impl Codex {
         let (approval, sandbox) = rpc::policy(config.permission_mode);
         let mut params = BTreeMap::from([
             ("cwd".to_owned(), string(&config.cwd)),
+            ("config".to_owned(), hal_mcp_config(&config.hal, &config.cwd)),
             ("approvalPolicy".to_owned(), string(approval)),
             (
                 "approvalsReviewer".to_owned(),
@@ -2387,6 +2414,98 @@ export_plugin!(Codex, worker: recorded::Recorded);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_and_mcp_environment_values_stay_out_of_argv() {
+        let mut request = StartRequest {
+            cwd: "/example/project".into(),
+            env: BTreeMap::from([("OPENAI_API_KEY".into(), "dummy-key with spaces=1".into())]),
+            ..Default::default()
+        };
+        request.hal.mcp.name = "hal".into();
+        request.hal.mcp.env.insert("HAL_SOCKET".into(), "/example/test socket".into());
+        request.hal.mcp.env.insert("HAL_THREAD".into(), "example-thread".into());
+        let spawn = session_spawn(&request, Some(100_000));
+        let opts = spawn.options();
+        assert_eq!(opts.cwd, request.cwd);
+        assert_eq!(opts.command[..2], ["codex", "app-server"]);
+        assert!(opts.command.contains(&r#"mcp_servers.hal.command="/usr/bin/false""#.into()));
+        assert!(opts.command.contains(&"mcp_servers.hal.enabled=false".into()));
+        for (name, value) in &request.env {
+            assert!(opts.env.contains(&(name.clone(), value.clone())));
+        }
+        for value in request.env.values().chain(request.hal.mcp.env.values()) {
+            assert!(opts.command.iter().all(|arg| !arg.contains(value)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_routing_wins_after_merging_config_and_environment() {
+        let hal = agent::HalTools {
+            mcp: agent::McpServer {
+                name: "hal".into(),
+                command: "/usr/bin/printenv".into(),
+                args: vec![],
+                env: BTreeMap::from([
+                    ("HAL_SOCKET".into(), "/example/test socket".into()),
+                    ("HAL_THREAD".into(), "example-thread".into()),
+                ]),
+            },
+            ..Default::default()
+        };
+        let request_config = hal_mcp_config(&hal, "/example/thread");
+        let server = request_config.get("mcp_servers").unwrap().get("hal").unwrap();
+        let mut launch = BTreeMap::from([
+            ("environment_id".to_owned(), string("example-remote")),
+            ("cwd".to_owned(), string("/example/other-project")),
+            ("required".to_owned(), Value::Bool(true)),
+            ("startup_readiness".to_owned(), string("catalog")),
+            ("startup_timeout_sec".to_owned(), Value::Number(0.)),
+        ]);
+        launch.extend(server.as_object().unwrap().clone());
+        assert_eq!(launch.get("enabled").and_then(Value::as_bool), Some(true));
+        assert_eq!(launch.get("environment_id").and_then(Value::as_str), Some("local"));
+        assert_eq!(launch.get("cwd").and_then(Value::as_str), Some("/example/thread"));
+        assert_eq!(launch.get("required").and_then(Value::as_bool), Some(false));
+        assert_eq!(launch.get("startup_readiness").and_then(Value::as_str), Some("connection"));
+        assert_eq!(launch.get("startup_timeout_sec").and_then(Value::as_f64), Some(30.));
+        // Model Codex's two merges: the thread config overrides individual
+        // literal env keys, then that merged table overrides inherited env.
+        let mut literals = BTreeMap::from([
+            ("HAL_SOCKET", "/example/stale socket"),
+            ("HAL_THREAD", "stale-thread"),
+            ("HAL_DATA_DIR", "/example/stale data dir"),
+            ("HAL_CODEX_MCP_0", "/example/stale alias"),
+            ("HAL_CODEX_MCP_1", "stale-alias"),
+        ]);
+        literals.extend(
+            server
+                .get("env")
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str().unwrap())),
+        );
+        let mut effective = BTreeMap::from([
+            ("HAL_SOCKET", "/example/inherited socket"),
+            ("HAL_THREAD", "inherited-thread"),
+        ]);
+        effective.extend(literals);
+        let args = server.get("args").unwrap().as_array().unwrap();
+        let child = std::process::Command::new(server.get("command").unwrap().as_str().unwrap())
+            .args(args.iter().map(|value| value.as_str().unwrap()))
+            .env_clear()
+            .envs(effective)
+            .output()
+            .unwrap();
+        assert!(child.status.success());
+        let env = std::str::from_utf8(&child.stdout).unwrap();
+        assert!(env.lines().any(|line| line == "HAL_SOCKET=/example/test socket"));
+        assert!(env.lines().any(|line| line == "HAL_THREAD=example-thread"));
+        assert!(!env.lines().any(|line| line.starts_with("HAL_DATA_DIR=")));
+    }
 
     #[test]
     fn a_reset_timeout_gives_up_only_on_its_own_attempt() {

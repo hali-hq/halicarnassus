@@ -128,6 +128,37 @@ impl Places {
         Places { home, config_dirs: lines.collect() }
     }
 
+    /// Find additional Claude profiles even if nobody has opened Claude
+    /// Settings to fill its cache.
+    fn discover_home(
+        &mut self,
+        read_folder: impl Fn(&str) -> Result<Vec<hal_sdk::FolderEntry>, String>,
+    ) {
+        if self.home.is_empty() {
+            return;
+        }
+        for entry in read_folder(&self.home).unwrap_or_default() {
+            if !entry.is_dir || !entry.name.starts_with(".claude") {
+                continue;
+            }
+            let path = format!("{}/{}", self.home, entry.name);
+            if self.config_dirs.contains(&path) {
+                continue;
+            }
+            let is_profile = read_folder(&path).is_ok_and(|entries| {
+                entries.iter().any(|entry| {
+                    matches!(
+                        entry.name.as_str(),
+                        "projects" | "settings.json" | ".claude.json" | "history.jsonl"
+                    )
+                })
+            });
+            if is_profile {
+                self.config_dirs.push(path);
+            }
+        }
+    }
+
     pub fn desktop_sessions(&self) -> String {
         format!("{}/Library/Application Support/Claude/claude-code-sessions", self.home)
     }
@@ -139,7 +170,15 @@ impl Places {
 
 /// `read-folder`, keeping only what's asked for: (path, entry).
 fn entries(dir: &str, dirs: bool) -> Result<Vec<(String, hal_sdk::FolderEntry)>, String> {
-    Ok(host::read_folder(dir)?
+    folder_entries(dir, dirs, &host::read_folder)
+}
+
+fn folder_entries(
+    dir: &str,
+    dirs: bool,
+    read_folder: &impl Fn(&str) -> Result<Vec<hal_sdk::FolderEntry>, String>,
+) -> Result<Vec<(String, hal_sdk::FolderEntry)>, String> {
+    Ok(read_folder(dir)?
         .into_iter()
         .filter(|e| e.is_dir == dirs)
         .map(|e| (format!("{dir}/{}", e.name), e))
@@ -149,21 +188,38 @@ fn entries(dir: &str, dirs: bool) -> Result<Vec<(String, hal_sdk::FolderEntry)>,
 impl Scanner {
     /// Start looking again. Lists the folders now; the files are read on
     /// [`Scanner::step`]s.
-    pub fn start(&mut self, places: &Places) -> Result<(), String> {
+    pub fn start(&mut self, places: &mut Places) -> Result<(), String> {
+        self.scan_transcripts(places, host::read_folder, || {
+            host::capability("read-files") == hal_sdk::CapabilityState::Allowed
+        })?;
+        self.desktop_pending = desktop_records(places);
+        self.running = true;
+        Ok(())
+    }
+
+    fn scan_transcripts(
+        &mut self,
+        places: &mut Places,
+        read_folder: impl Fn(&str) -> Result<Vec<hal_sdk::FolderEntry>, String>,
+        can_read: impl Fn() -> bool,
+    ) -> Result<(), String> {
         self.blocked = None;
         self.pending.clear();
+        // Both the worker and the inline fallback start with the same discovery.
+        places.discover_home(&read_folder);
         let mut seen = Vec::new();
         for config_dir in &places.config_dirs {
             let projects = format!("{config_dir}/projects");
-            let Ok(folders) = entries(&projects, true) else {
+            let folders = match folder_entries(&projects, true, &read_folder) {
+                Ok(folders) => folders,
                 // Not a folder Claude Code has used; but a refusal stops us.
-                if matches!(host::capability("read-files"), hal_sdk::CapabilityState::Allowed) {
-                    continue;
-                }
-                return Err(host::read_folder(&projects).err().unwrap_or_default());
+                Err(_) if can_read() => continue,
+                Err(err) => return Err(err),
             };
             for (folder, _) in folders {
-                for (path, entry) in entries(&folder, false).unwrap_or_default() {
+                for (path, entry) in
+                    folder_entries(&folder, false, &read_folder).unwrap_or_default()
+                {
                     if !entry.name.ends_with(".jsonl") || entry.size == 0 {
                         continue;
                     }
@@ -186,8 +242,6 @@ impl Scanner {
         self.sessions.retain(|path, _| seen.contains(path));
         // Popped newest first, so the top of the list fills in first.
         self.pending.sort_by_key(|f| f.modified);
-        self.desktop_pending = desktop_records(places);
-        self.running = true;
         Ok(())
     }
 
@@ -483,6 +537,45 @@ pub fn tidy(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_scan_finds_extra_profiles_without_a_worker_or_settings_cache() {
+        let mut places = Places::from_message("/example/home\n/example/home/.claude");
+        let entry = |name: &str, is_dir| hal_sdk::FolderEntry {
+            name: name.into(),
+            is_dir,
+            size: u64::from(!is_dir),
+            modified: 0,
+            ignored: false,
+        };
+        let read_folder = |path: &str| {
+            Ok(match path {
+                "/example/home" => vec![
+                    entry(".claude", true),
+                    entry(".claude-work", true),
+                    entry(".claude-bare", true),
+                    entry(".claude.json", false),
+                    entry("unrelated", true),
+                ],
+                "/example/home/.claude-work" => vec![entry("projects", true)],
+                "/example/home/.claude-bare" => vec![],
+                "/example/home/.claude/projects" => vec![],
+                "/example/home/.claude-work/projects" => vec![entry("project", true)],
+                "/example/home/.claude-work/projects/project" => {
+                    vec![entry("session.jsonl", false)]
+                }
+                _ => panic!("unexpected read of {path}"),
+            })
+        };
+        let mut scanner = Scanner::default();
+        scanner.scan_transcripts(&mut places, read_folder, || true).unwrap();
+        assert_eq!(places.config_dirs, ["/example/home/.claude", "/example/home/.claude-work"]);
+        assert_eq!(scanner.pending_len(), 1);
+        assert_eq!(
+            scanner.pending[0].path,
+            "/example/home/.claude-work/projects/project/session.jsonl"
+        );
+    }
 
     #[test]
     fn fields_without_parsing() {

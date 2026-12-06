@@ -14,6 +14,9 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
+use gpui::{App, Global};
+
+use crate::plugins::{interests, runtime::wit::hal::plugin::host::Topic};
 
 pub const ENV: &str = "CLAUDE_CONFIG_DIR";
 
@@ -104,17 +107,52 @@ pub fn tidy(path: &Path) -> String {
     }
 }
 
-/// Claude config folders in the home folder (`~/.claude`, `~/.claude-work`,
-/// …), for quick picks. A folder counts if Claude Code has used it.
-pub fn found() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(home())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(".claude"))
-        .map(|e| e.path())
-        .filter(|p| looks_like_config(p))
-        .collect();
+#[derive(Default)]
+struct FolderChoices {
+    found: Vec<String>,
+    scanning: bool,
+}
+
+impl Global for FolderChoices {}
+
+/// The last folder scan, available to Settings without touching the filesystem.
+pub fn cached_found(cx: &App) -> &[String] {
+    cx.try_global::<FolderChoices>().map_or(&[], |choices| choices.found.as_slice())
+}
+
+/// The inline picker opened in Claude Settings. Coalesce opens during a scan.
+pub fn refresh_found(cx: &mut App) {
+    refresh_found_in(home(), cx);
+}
+
+fn refresh_found_in(home: PathBuf, cx: &mut App) {
+    let choices = cx.default_global::<FolderChoices>();
+    if choices.scanning {
+        return;
+    }
+    choices.scanning = true;
+    let scan = cx.background_executor().spawn(async move {
+        let mut dirs: Vec<_> = scan_home(&home).iter().map(|dir| tidy(dir)).collect();
+        dirs.sort();
+        dirs
+    });
+    cx.spawn(async move |cx| {
+        let found = scan.await;
+        cx.update(|cx| {
+            let choices = cx.global_mut::<FolderChoices>();
+            choices.scanning = false;
+            if choices.found != found {
+                choices.found = found;
+                interests::bump(interests::Change::topic(Topic::Settings), cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Candidate roots for finding a transcript when resuming a thread.
+fn found() -> Vec<PathBuf> {
+    let mut dirs = scan_home(&home());
     for extra in [default_dir(), current()] {
         if !dirs.contains(&extra) && extra.is_dir() {
             dirs.push(extra);
@@ -122,6 +160,18 @@ pub fn found() -> Vec<PathBuf> {
     }
     dirs.sort();
     dirs
+}
+
+/// A home folder counts as a quick pick if Claude Code has used it.
+fn scan_home(home: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(home)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".claude"))
+        .map(|e| e.path())
+        .filter(|p| looks_like_config(p))
+        .collect()
 }
 
 fn looks_like_config(dir: &Path) -> bool {
@@ -250,6 +300,31 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn folder_choices_read_the_cache_and_refresh_only_when_changed(cx: &mut gpui::TestAppContext) {
+        use crate::plugins::registry::RenderEpoch;
+
+        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let dir = home.join(".claude-work");
+        write(&dir.join("settings.json"), "{}");
+        cx.update(|cx| {
+            assert!(cached_found(cx).is_empty(), "reading the choices does not scan");
+            refresh_found_in(home.clone(), cx);
+            assert!(cached_found(cx).is_empty(), "the scan is asynchronous");
+        });
+        cx.run_until_parked();
+        let before = cx.update(|cx| {
+            assert_eq!(cached_found(cx), &[tidy(&dir)]);
+            let epoch = cx.global::<RenderEpoch>().0;
+            assert!(epoch > 0);
+            refresh_found_in(home.clone(), cx);
+            epoch
+        });
+        cx.run_until_parked();
+        cx.update(|cx| assert_eq!(cx.global::<RenderEpoch>().0, before));
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn transcript_cwd_is_the_last_entrys() {

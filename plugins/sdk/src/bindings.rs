@@ -13991,7 +13991,9 @@ pub mod hal {
                 pub chosen: ::core::option::Option<_rt::String>,
                 /// Used when nothing is chosen: the app's `$CLAUDE_CONFIG_DIR`, else ~/.claude.
                 pub default_dir: _rt::String,
-                /// Config folders found in the home folder (~/.claude, ~/.claude-work, …).
+                /// Config folders from the last background scan of the home folder.
+                /// Empty until Claude Settings is first shown and the scan finishes.
+                /// Includes the current and default folders only if the scan found them.
                 pub found: _rt::Vec<_rt::String>,
             }
             impl ::core::fmt::Debug for ClaudeConfigInfo {

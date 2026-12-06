@@ -2342,6 +2342,19 @@ const SHELL_PENDING: &str = "shell-pending";
 /// workspace's shell.
 const HOST_ONLY_METHODS: [&str; 3] = ["computer-create", TERMINAL_CREATED, SHELL_PENDING];
 
+/// Provider lifecycle and control calls are delivered directly by the host.
+/// Detection, enablement and allowance calls also serve public callers.
+const HOST_ONLY_PROVIDER_METHODS: [&str; 8] = [
+    "agent.start",
+    "agent.command",
+    "agent.stop",
+    "agent.session-ids",
+    "agent.utility",
+    "provider.probe-project",
+    "provider.config-changed",
+    "provider.accounts-ack",
+];
+
 /// The host calling `plugin`'s `call` export itself (no thread, no plugin,
 /// no folder), for a method [`call_method`] refuses to anyone else.
 pub fn call_as_host(
@@ -2368,13 +2381,10 @@ pub fn call_method(
     if HOST_ONLY_METHODS.contains(&method) {
         return Err(format!("{method} is the host's own method."));
     }
-    let id = resolve_id(name, cx)?;
-    // Background requests use the provider and working directory resolved by the host.
-    if matches!(method, "agent.utility" | "provider.probe-project" | "provider.config-changed")
-        && crate::agent::plugins::ready(&id, cx)
-    {
+    if HOST_ONLY_PROVIDER_METHODS.contains(&method) {
         return Err(format!("{method} is an internal agent provider method."));
     }
+    let id = resolve_id(name, cx)?;
     if let Some(entry) =
         cx.global::<PluginRegistry>().entries.iter().find(|e| e.id() == Some(id.as_str()))
         && !entry.serves(Path::new(&caller.cwd))
@@ -3826,6 +3836,47 @@ pub(crate) mod tests {
                     for method in [TERMINAL_CREATED, SHELL_PENDING] {
                         let refused = call_method(layout, method, &args, &caller, cx);
                         assert!(refused.unwrap_err().contains("the host's own"), "{caller:?}");
+                    }
+                }
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn public_calls_cannot_reach_provider_lifecycle_methods(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.default_global::<PluginRegistry>();
+            let cli =
+                t::Caller { plugin: None, thread: Some("example".into()), cwd: String::new() };
+            let plugin = t::Caller {
+                plugin: Some("hal.onboarding".into()),
+                thread: None,
+                cwd: String::new(),
+            };
+            for caller in [cli, plugin] {
+                for provider in ["hal.claude", "codex", "hal.antigravity", "hal.local"] {
+                    for method in [
+                        "agent.start",
+                        "agent.command",
+                        "agent.stop",
+                        "agent.session-ids",
+                        "agent.utility",
+                        "provider.probe-project",
+                        "provider.config-changed",
+                        "provider.accounts-ack",
+                    ] {
+                        assert_eq!(
+                            call_method(provider, method, &[], &caller, cx).unwrap_err(),
+                            format!("{method} is an internal agent provider method."),
+                        );
+                    }
+                    // Public controls pass the guard and proceed to plugin resolution.
+                    for method in ["provider.detect", "provider.set-enabled", "allowance.get"] {
+                        assert!(
+                            call_method(provider, method, &[], &caller, cx)
+                                .unwrap_err()
+                                .contains("There's no plugin")
+                        );
                     }
                 }
             }

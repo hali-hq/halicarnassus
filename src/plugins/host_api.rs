@@ -1561,7 +1561,7 @@ impl Host for HostState {
             current: show(&config_dir::current()),
             chosen: config_dir::chosen().as_deref().map(show),
             default_dir: show(&config_dir::default_dir()),
-            found: config_dir::found().iter().map(|p| show(p)).collect(),
+            found: config_dir::cached_found(self.app()).to_vec(),
         }
     }
     fn legacy_claude_settings(&mut self) -> (bool, Option<String>) {

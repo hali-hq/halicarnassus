@@ -30,6 +30,7 @@ fn bump_turns_revision() {
 }
 pub const NAME: &str = "conversations.sqlite";
 const HANDBACK: &str = "[Subagent hand-back]";
+const REQUIRES_ACCOUNTS: &str = "requires:accounts";
 
 pub(super) const TURNS_SCHEMA: &str = "CREATE TABLE turns(
   thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
@@ -100,6 +101,36 @@ async fn writer(db: &Database) -> Result<Connection> {
     Ok(c)
 }
 
+/// Persist the downgrade guard before acknowledging account data that needs it.
+/// Call from a background task. The marker lives in SQLite with the data it
+/// protects, so reopening the store or restoring a database backup keeps it.
+#[expect(
+    dead_code,
+    reason = "the accounts stage will write this before acknowledging account data"
+)]
+pub fn require_accounts() -> Result<()> {
+    block_on(record_requirement(database()?, REQUIRES_ACCOUNTS))
+}
+
+async fn record_requirement(db: &Database, key: &str) -> Result<()> {
+    let conn = writer(db).await?;
+    conn.execute("INSERT INTO settings VALUES (?, '1') ON CONFLICT(key) DO NOTHING", [key]).await?;
+    Ok(())
+}
+
+async fn check_requirements(conn: &Connection) -> Result<()> {
+    // This stage does not yet support any required features, including accounts.
+    let mut rows = conn
+        .query("SELECT key FROM settings WHERE key GLOB 'requires:*' ORDER BY key LIMIT 1", ())
+        .await?;
+    if let Some(row) = rows.next().await? {
+        let key: String = row.get(0)?;
+        let feature = key.trim_start_matches("requires:");
+        bail!("This data needs a newer Halicarnassus (required feature: {feature}).");
+    }
+    Ok(())
+}
+
 async fn open(dir: &Path) -> Result<(Database, Index, bool)> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join(NAME);
@@ -108,6 +139,11 @@ async fn open(dir: &Path) -> Result<(Database, Index, bool)> {
     let mut rows = conn.query("PRAGMA user_version", ()).await?;
     let version: i64 = rows.next().await?.context("missing schema version")?.get(0)?;
     drop(rows);
+    // Both existing schemas have settings. Check before migration, backups
+    // or index repair can change a database this build cannot understand.
+    if matches!(version, 1 | 2) {
+        check_requirements(&conn).await?;
+    }
     let fresh = match version {
         2 => false,
         1 => {
@@ -1325,6 +1361,29 @@ mod tests {
             drop(db);
             fs::remove_dir_all(dir).unwrap();
         });
+    }
+
+    #[test]
+    fn required_feature_is_refused_after_reopening_the_store() {
+        for key in ["requires:future-feature", REQUIRES_ACCOUNTS] {
+            let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            block_on(async {
+                let (db, _, fresh) = open(&dir).await.unwrap();
+                assert!(fresh);
+                drop(db);
+
+                let (db, _, fresh) = open(&dir).await.unwrap();
+                assert!(!fresh, "an existing unmarked database still opens");
+                record_requirement(&db, key).await.unwrap();
+                record_requirement(&db, key).await.unwrap();
+                drop(db);
+
+                let err = open(&dir).await.err().expect("marked database opened");
+                assert!(err.to_string().contains("This data needs a newer Halicarnassus"));
+                assert!(err.to_string().contains(key.strip_prefix("requires:").unwrap()));
+            });
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

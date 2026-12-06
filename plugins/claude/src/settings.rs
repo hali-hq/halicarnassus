@@ -111,9 +111,14 @@ impl Settings {
     }
     pub(super) fn render(&self, hl: Option<&str>, claude_on: bool) -> El {
         let config = host::claude_config();
-        let mut choices = config.found.clone();
+        let mut choices = config.found;
         if !choices.contains(&config.default_dir) {
             choices.insert(0, config.default_dir.clone());
+        }
+        if let Some(chosen) = config.chosen
+            && !choices.contains(&chosen)
+        {
+            choices.push(chosen);
         }
         let options = choices.into_iter().map(|dir| {
             let is_default = dir == config.default_dir;

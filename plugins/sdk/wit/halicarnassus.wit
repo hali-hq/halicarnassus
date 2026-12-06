@@ -2159,7 +2159,9 @@ interface types {
         chosen: option<string>,
         /// Used when nothing is chosen: the app's `$CLAUDE_CONFIG_DIR`, else ~/.claude.
         default-dir: string,
-        /// Config folders found in the home folder (~/.claude, ~/.claude-work, …).
+        /// Config folders from the last background scan of the home folder.
+        /// Empty until Claude Settings is first shown and the scan finishes.
+        /// Includes the current and default folders only if the scan found them.
         found: list<string>,
     }
 

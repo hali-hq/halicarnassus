@@ -132,7 +132,7 @@ impl Import {
     }
 
     fn list(&mut self) -> Result<(), String> {
-        let places = Places::find();
+        let mut places = Places::find();
         if self.use_worker() {
             // One scan at a time: one asked for meanwhile runs once it's
             // done (unless it's lost: its worker was stopped, say).
@@ -151,7 +151,7 @@ impl Import {
                 return Ok(());
             }
         }
-        if let Err(err) = self.scanner.start(&places) {
+        if let Err(err) = self.scanner.start(&mut places) {
             self.retry_scan = true;
             return Err(err);
         }
