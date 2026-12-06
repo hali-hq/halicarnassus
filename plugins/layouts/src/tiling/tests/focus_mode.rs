@@ -66,6 +66,7 @@ fn empty_ctx() -> Ctx {
         active: OnceCell::new(),
         live: OnceCell::new(),
         threads: OnceCell::new(),
+        projects: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::new(),
         computer_titles: OnceCell::new(),

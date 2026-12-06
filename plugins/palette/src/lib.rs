@@ -358,8 +358,10 @@ impl Palette {
         let mut threads = host::threads();
         threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         let live = util::live_threads(&threads, host::now());
+        // Chats with no project work in a folder the app made: no name.
+        let projectless = host::projectless().threads;
         for thread in threads {
-            let project = thread.cwd.rsplit('/').next().unwrap_or_default().to_owned();
+            let project = thread_detail(&thread, &projectless);
             let status = statuses
                 .iter()
                 .position(|(id, _)| *id == thread.id)
@@ -665,6 +667,18 @@ impl Palette {
         }
     }
 }
+
+/// What a thread's row says under its title: its folder's name, or "No
+/// project" for a chat with none (its folder is one the app made).
+fn thread_detail(thread: &ThreadSummary, projectless: &[String]) -> String {
+    if projectless.contains(&thread.id) {
+        return NO_PROJECT.to_owned();
+    }
+    thread.cwd.rsplit('/').next().unwrap_or_default().to_owned()
+}
+
+/// How a chat with no project is shown, and found ("no project").
+const NO_PROJECT: &str = "No project";
 
 impl Plugin for Palette {
     fn manifest(&self) -> Manifest {
@@ -1350,6 +1364,28 @@ export_plugin!(Palette);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chat_with_no_project_says_so_not_its_folder() {
+        let thread = |id: &str, cwd: &str| ThreadSummary {
+            id: id.into(),
+            title: None,
+            cwd: cwd.into(),
+            status: ThreadStatus::Idle,
+            updated_at: 0,
+            needs_input: false,
+            pending_question: false,
+            plugin_source: None,
+            parent: None,
+            background: false,
+        };
+        let projectless = vec!["chat".to_owned()];
+        assert_eq!(
+            thread_detail(&thread("chat", "/data/scratch/0f3c-uuid"), &projectless),
+            "No project"
+        );
+        assert_eq!(thread_detail(&thread("t1", "/Users/me/app"), &projectless), "app");
+    }
 
     fn section(panel: &str, title: &str, icon: &str, plugin_name: &str) -> SettingsSection {
         SettingsSection {

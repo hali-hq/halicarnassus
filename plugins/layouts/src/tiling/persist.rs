@@ -214,6 +214,7 @@ impl Persist for Tiling {
             pick_typed: scopes::TypedTab::default(),
             picked: 0,
             awaiting_thread: None,
+            split_for_thread: None,
             ghost: None,
             ghost_shows: String::new(),
             incoming: None,

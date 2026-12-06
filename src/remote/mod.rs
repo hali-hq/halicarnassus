@@ -2613,7 +2613,32 @@ fn should_notify_phone(mac_input_age: Option<Duration>, from: convert::TurnFrom)
     }
 }
 
+/// Whether conversations with no project are offered to paired devices:
+/// not yet (#435, stage 1). The one switch for [`kept_here`] and
+/// [`entry_kept_here`].
+const PROJECTLESS_ON_DEVICES: bool = false;
+
+/// Whether thread `id`, live or archived, is kept off paired devices: a
+/// conversation with no project. Every lookup and event for a device asks
+/// this (or [`entry_kept_here`]), so a device can't reach one by its id.
+pub(super) fn kept_here(id: &str, cx: &App) -> bool {
+    !PROJECTLESS_ON_DEVICES
+        && cx
+            .try_global::<app_state::AppStateHandle>()
+            .is_some_and(|state| state.0.read(cx).is_projectless(id, cx))
+}
+
+/// [`kept_here`] for an archive entry.
+pub(super) fn entry_kept_here(entry: &crate::store::ArchivedEntry) -> bool {
+    !PROJECTLESS_ON_DEVICES && entry.projectless
+}
+
 fn broadcast_withdraw(thread_id: &str, cx: &App) {
+    // A device never heard of it. (A deleted one can't be told apart: its
+    // id says nothing about it.)
+    if kept_here(thread_id, cx) {
+        return;
+    }
     let message = ServerMessage::Event(proto::Event::WithdrawNotify { thread: thread_id.into() });
     for conn in cx.global::<Remote>().conns.values() {
         conn.out.send(&message);
@@ -3461,6 +3486,7 @@ fn find(id: &str, cx: &App) -> Result<gpui::Entity<crate::thread::Thread>, Strin
     app_state::get(cx)
         .read(cx)
         .thread(id, cx)
+        .filter(|_| !kept_here(id, cx))
         .ok_or_else(|| "There's no such thread (it may have been archived).".to_owned())
 }
 
@@ -3630,6 +3656,16 @@ async fn new_thread(
     }
 }
 
+/// Refuses a folder in the scratch root, once resolved: a device starts
+/// threads only in projects, never in (or beside) a chat with no project.
+/// Reads the disk: not on the main thread.
+fn outside_scratch(dir: &Path) -> Result<(), String> {
+    match crate::scratch::resolve_place(dir).1 {
+        crate::scratch::Place::Outside => Ok(()),
+        _ => Err(format!("{} isn't in one of the remote computer's projects.", dir.display())),
+    }
+}
+
 struct ThreadFolder {
     dir: PathBuf,
     named: Option<Result<crate::git::NewWorktree, String>>,
@@ -3643,12 +3679,19 @@ fn thread_folder(
     auto_worktree: bool,
 ) -> Result<ThreadFolder, String> {
     let dir = project_folder(cwd, projects)?;
-    // Reported once the device is known to be allowed.
-    let named = worktree.map(|name| crate::git::new_worktree(&dir, name));
+    // Reported once the device is known to be allowed. The main checkout a
+    // worktree comes from isn't `dir`: it's checked too.
+    let named = worktree.map(|name| {
+        crate::git::new_worktree(&dir, name).and_then(|w| {
+            outside_scratch(&w.main)?;
+            Ok(w)
+        })
+    });
     let auto_main = if named.is_none() && auto_worktree {
         let main = crate::git::checkout(&dir).and_then(|c| c.main).ok_or_else(|| {
             format!("{} isn't in a git repository with a main checkout.", dir.display())
         })?;
+        outside_scratch(&main)?;
         Some(main)
     } else {
         None
@@ -3716,6 +3759,11 @@ fn project_folder(cwd: &str, projects: &[PathBuf]) -> Result<PathBuf, String> {
         Ok(dir) if dir.is_dir() => dir,
         _ => return Err(format!("{cwd} isn't a folder on the remote computer.")),
     };
+    // The folders the app makes for conversations with no project aren't a
+    // project's, even below one that holds the data dir.
+    if crate::scratch::resolve_place(&dir).1 != crate::scratch::Place::Outside {
+        return Err(format!("{cwd} isn't in one of the remote computer's projects."));
+    }
     let roots: Vec<PathBuf> = projects.iter().filter_map(|p| p.canonicalize().ok()).collect();
     let inside = |dir: &Path| roots.iter().any(|root| dir.starts_with(root));
     let main = || {
@@ -4034,7 +4082,9 @@ mod tests {
             response.unwrap_err(),
             format!("{} isn't in one of the remote computer's projects.", project.display())
         );
-        assert!(threads.is_empty());
+        // The last project gone, the app is in a chat with no project: no
+        // thread started in the refused folder.
+        assert!(threads.iter().all(|t| crate::scratch::is_inside(t)), "{threads:?}");
 
         let (response, threads, project) = create_after_removal(true, request);
         assert!(matches!(response.unwrap(), Response::ThreadStarted { .. }));
@@ -4889,5 +4939,30 @@ mod tests {
                 "hal.antigravity:gemini-4-neon".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn a_device_never_starts_a_worktree_from_a_repository_in_a_chats_folder() {
+        let git = crate::git::tests::git;
+        // A repository in a chat's folder, with a worktree in a project.
+        let id = crate::scratch::new_id();
+        let repo = crate::scratch::ensure(&id).unwrap().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let project = TempProject::new();
+        let linked = project.0.join("linked");
+        git(&repo, &["worktree", "add", "-q", linked.to_str().unwrap()]);
+        let projects = [project.0.clone()];
+        let cwd = linked.to_str().unwrap();
+        // The worktree itself is in the project...
+        assert!(project_folder(cwd, &projects).is_ok());
+        // ...but nothing starts from its main checkout.
+        assert!(thread_folder(cwd, &projects, None, true).is_err());
+        let named = thread_folder(cwd, &projects, Some("other"), false).unwrap().named;
+        assert!(named.is_some_and(|n| n.is_err()));
+        // Without a worktree, it starts where it was asked.
+        assert!(thread_folder(cwd, &projects, None, false).is_ok());
+        drop(crate::scratch::remove(&id, crate::scratch::Removal::Whole));
     }
 }

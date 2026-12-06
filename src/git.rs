@@ -446,8 +446,17 @@ pub fn exclude_worktrees(main: &Path) {
 pub(crate) mod tests {
     use super::*;
 
-    fn git(dir: &Path, args: &[&str]) {
-        let ok = Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success();
+    /// Run git in `dir` as a test author, which must succeed.
+    pub(crate) fn git(dir: &Path, args: &[&str]) {
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success();
         assert!(ok, "git {args:?}");
     }
 

@@ -18,7 +18,9 @@ use gpui::{App, AsyncApp};
 use hal_remote_proto::{self as proto, Mode, Response, ServerMessage};
 
 use super::convert::{self, Images};
-use super::{MAX_ITEMS, Remote, allowed, find, granted, loaded, on_own_thread, rich};
+use super::{
+    MAX_ITEMS, Remote, allowed, entry_kept_here, find, granted, loaded, on_own_thread, rich,
+};
 use crate::app_state::{self, ARCHIVE_MOVED};
 use crate::thread::Thread;
 
@@ -37,7 +39,10 @@ fn archive_ok(conn: u64, device: &str, cx: &App) -> Result<(), String> {
 
 /// Archived thread `thread` is at `generation` now.
 fn still_archived(thread: &str, generation: u64, cx: &App) -> Result<(), String> {
-    let there = app_state::get(cx).read(cx).archived_entry(thread, generation).is_some();
+    let there = app_state::get(cx)
+        .read(cx)
+        .archived_entry(thread, generation)
+        .is_some_and(|entry| !entry_kept_here(entry));
     if there { Ok(()) } else { Err(ARCHIVE_MOVED.into()) }
 }
 
@@ -56,6 +61,7 @@ pub(super) fn list(
         .read(cx)
         .archived
         .iter()
+        .filter(|a| !entry_kept_here(a))
         .filter(|a| query.is_none_or(|q| convert::archived_matches(a, q)))
         .filter(|a| project.is_none_or(|p| a.project == Path::new(p)))
         .skip(offset.map_or(0, |o| o as usize));
@@ -209,6 +215,7 @@ pub(super) fn delete(
     cx: &mut App,
 ) -> Result<Response, String> {
     archive_ok(conn, device, cx)?;
+    still_archived(thread, generation, cx)?;
     app_state::get(cx).update(cx, |state, cx| state.delete_archived(thread, generation, cx))?;
     Ok(Response::Done)
 }

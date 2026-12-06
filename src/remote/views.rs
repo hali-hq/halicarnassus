@@ -2744,6 +2744,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         Effect::RequestCapability(..)
         | Effect::NewThread(_)
         | Effect::NewPaneThread(_)
+        | Effect::NewProjectlessThread(_)
         | Effect::OpenFolder
         | Effect::PickFiles(..)
         | Effect::PickFolder(..)

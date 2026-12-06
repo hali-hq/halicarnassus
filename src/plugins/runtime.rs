@@ -53,6 +53,8 @@ pub enum Effect {
     NewThread(Option<String>),
     /// A new thread for a pane of its own (never one already on screen).
     NewPaneThread(Option<String>),
+    /// A new conversation with no project; `true`: for a pane of its own.
+    NewProjectlessThread(bool),
     DeleteThread(String),
     ArchiveThread(String),
     UnarchiveThread(String),
@@ -326,7 +328,8 @@ pub enum Effect {
     /// asked, and its first message.
     StartThread {
         id: String,
-        cwd: PathBuf,
+        /// `None`: a new conversation with no project.
+        cwd: Option<PathBuf>,
         prompt: String,
         sender: Option<crate::thread::Sender>,
         setup: Box<crate::app_state::NewThread>,

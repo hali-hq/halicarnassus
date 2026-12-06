@@ -390,6 +390,13 @@ fn list_projects(cx: &mut App) -> String {
 }
 
 fn add_project(path: &Path, cx: &mut App) -> Reply {
+    if crate::scratch::is_inside(path) {
+        return fail(format!(
+            "{} is a folder the app made for a conversation with no project: it can't be a \
+             project.",
+            path.display()
+        ));
+    }
     let state = app_state::get(cx);
     let shown = path.display().to_string();
     let known = state.read(cx).projects.iter().any(|p| p.path == path);

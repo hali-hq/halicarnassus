@@ -560,6 +560,9 @@ pub struct Tiling {
     /// A pane ⌘⇧N made, waiting for its new thread: the next thread to
     /// become active goes there.
     awaiting_thread: Option<u32>,
+    /// The pane a new chat with no project opens beside once it arrives
+    /// (its folder is made first; if that fails, nothing's left behind).
+    split_for_thread: Option<u32>,
     /// Where ⌘P's ghost would go while the arrow keys move it about. The
     /// panes are drawn as Enter would leave them (see [`Tiling::chosen`]),
     /// but `root` doesn't change until Enter.
@@ -665,6 +668,7 @@ impl Tiling {
             pick_typed: scopes::TypedTab::default(),
             picked: 0,
             awaiting_thread: None,
+            split_for_thread: None,
             ghost: None,
             ghost_shows: String::new(),
             moving: None,

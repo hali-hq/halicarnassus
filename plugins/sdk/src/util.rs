@@ -361,9 +361,30 @@ pub fn parse_iso_secs(text: &str) -> Option<u64> {
     u64::try_from(local_secs - offset_secs).ok()
 }
 
+/// A `file://` URL for absolute `path`, for `open_url` (a folder opens in
+/// Finder): every byte but unreserved characters and `/` percent-encoded.
+pub fn file_url(path: &str) -> String {
+    use std::fmt::Write;
+    let mut url = String::from("file://");
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
+            url.push(char::from(byte));
+        } else {
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    url
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_urls_escape_what_a_path_can_hold() {
+        assert_eq!(file_url("/Users/me/a b/%x"), "file:///Users/me/a%20b/%25x");
+        assert_eq!(file_url("/tmp/a b/ü#1.mp4"), "file:///tmp/a%20b/%C3%BC%231.mp4");
+    }
 
     #[test]
     fn fuzzy_matches_letters_initials_and_one_typo() {

@@ -61,7 +61,35 @@ pub struct Project {
     probed: bool,
 }
 
+/// What the group of conversations with no project is called.
+pub const PROJECTLESS_NAME: &str = "No project";
+
+/// Where a thread is listed: in a project (its index in
+/// [`AppState::projects`]), or among the conversations with no project
+/// ([`AppState::projectless`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    Project(usize),
+    Projectless,
+}
+
 impl Project {
+    /// The "No project" group: a list, not a folder. Its `path` is empty
+    /// and never stands for one.
+    fn projectless(threads: Vec<Entity<Thread>>, unreadable: Vec<Unreadable>) -> Self {
+        Project {
+            name: PROJECTLESS_NAME.into(),
+            path: PathBuf::new(),
+            threads,
+            pinned: Vec::new(),
+            unreadable,
+            picked_icon: None,
+            found_icon: None,
+            is_git: Some(false),
+            probed: true,
+        }
+    }
+
     fn new(path: PathBuf, threads: Vec<Entity<Thread>>, unreadable: Vec<Unreadable>) -> Self {
         Project {
             name: display_project_name(&path),
@@ -225,6 +253,28 @@ struct Revs {
 
 pub struct AppState {
     pub projects: Vec<Project>,
+    /// Conversations with no project, each working in a folder the app made
+    /// for it (`crate::scratch`): the sidebar's "No project" group. Not one
+    /// of `projects`: it's no folder, so nothing that takes a project's
+    /// folder (paired devices, terminals, settings) ever sees it.
+    pub projectless: Project,
+    /// Scratch folders whose last thread was deleted for good, to remove
+    /// once that's saved ([`AppState::reclaim_scratch`]). Saved, so a
+    /// removal cut short is tried again at the next launch.
+    scratch_reclaim: Vec<String>,
+    /// Those of `scratch_reclaim` a save has written, with the deletions
+    /// that made them due: they may go now.
+    reclaim_due: HashSet<String>,
+    /// The `scratch_reclaim` each batch being written has, by its `seq`.
+    reclaim_batches: Vec<(u64, Vec<String>)>,
+    /// The scratch folders being removed now.
+    reclaiming: HashSet<String>,
+    /// A new conversation with no project is waiting for its folder: asking
+    /// for another meanwhile gets that one, not a second.
+    projectless_pending: bool,
+    /// The scratch folders of threads whose files couldn't be read (thread
+    /// id → scratch id), as the index recorded them: still theirs.
+    unreadable_scratch: BTreeMap<String, String>,
     /// The last local thread the user was in: what new threads start from,
     /// and what's restored after a restart.
     pub active: Option<Entity<Thread>>,
@@ -331,12 +381,19 @@ impl AppState {
     /// restart in place (`remote`): still the one they're in.
     fn new_with(
         explicit_project: Option<PathBuf>,
-        index: Index,
+        mut index: Index,
         remote: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut this = AppState {
             projects: Vec::new(),
+            projectless: Project::projectless(Vec::new(), Vec::new()),
+            scratch_reclaim: Vec::new(),
+            reclaim_due: HashSet::new(),
+            reclaim_batches: Vec::new(),
+            reclaiming: HashSet::new(),
+            projectless_pending: false,
+            unreadable_scratch: BTreeMap::new(),
             active: None,
             remote_active: None,
             archived: Vec::new(),
@@ -390,7 +447,8 @@ impl AppState {
         }
         this.restore(&index, cx);
         this.probe_projects(cx);
-        this.archived = index.archived;
+        this.archived = std::mem::take(&mut index.archived);
+        this.restore_scratch(&index, cx);
         let (next, numbered) = number_archived(&mut this.archived, index.next_archive_gen);
         this.next_archive_gen = next;
         if numbered {
@@ -406,13 +464,7 @@ impl AppState {
             (None, Some(thread)) => this.activate(thread, cx),
             // In a remote thread: no new local one to go to instead.
             (None, None) if remote.is_some() => {}
-            // No project: none until the user picks a folder (onboarding,
-            // or the empty state's "Add project…"), never the home folder.
-            (None, None) => {
-                if let Some(path) = this.projects.first().map(|p| p.path.clone()) {
-                    this.add_project(path, cx);
-                }
-            }
+            (None, None) => this.open_somewhere(cx),
         }
         // Still the one they're in (its computer reconnects soon). After
         // activating, which leaves a remote thread.
@@ -422,11 +474,32 @@ impl AppState {
         this
     }
 
+    /// At launch, with no thread to go back to: a new thread in the first
+    /// project, else a chat with no project (one already there reused),
+    /// never the home folder. Once, here, never from a view.
+    fn open_somewhere(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.projects.first().map(|p| p.path.clone()) {
+            self.add_project(path, cx);
+        } else if let Some(first) = self.projectless.threads.first().cloned() {
+            self.activate(first, cx);
+        } else {
+            self.new_projectless_thread(&[], cx);
+        }
+    }
+
     fn restore(&mut self, index: &Index, cx: &mut Context<Self>) {
         // Projects made for a worktree folder that's gone since (by mistake:
         // a worktree belongs to its repository's project), to fold into that.
         let mut folded = Vec::new();
+        // Projects in the scratch root (an index edited, or from before the
+        // check): never projects, so their threads have no project.
+        let mut stray = Vec::new();
         for entry in &index.projects {
+            if crate::scratch::is_inside(&entry.path) {
+                log!("[store] {} isn't a project: its threads have none", entry.path.display());
+                stray.push(entry);
+                continue;
+            }
             let fold_into = if entry.path.is_dir() {
                 None
             } else {
@@ -474,11 +547,147 @@ impl AppState {
                     .push(Project { pinned, ..Project::new(main, threads, unreadable) }),
             }
         }
+        // The group comes back even if the scratch root is gone: its
+        // folders are made again from their ids (`restore_scratch`).
+        let mut threads = Vec::new();
+        let mut kept: Vec<(&str, bool)> = Vec::new();
+        let ids = index.projectless.threads.iter().chain(stray.iter().flat_map(|p| &p.threads));
+        for id in ids {
+            let thread = match Self::restore_thread(id, cx) {
+                Ok(Some(thread)) => thread,
+                Ok(None) => continue,
+                Err(err) => {
+                    log!("[store] couldn't restore thread {id}: {err:#}");
+                    kept.push((id, true));
+                    continue;
+                }
+            };
+            kept.push((id, false));
+            thread.update(cx, |t, _| {
+                // One with no scratch id (it shouldn't happen) gets one of
+                // its own rather than working wherever it was recorded.
+                if t.scratch.is_none() {
+                    t.scratch = Some(crate::scratch::new_id());
+                }
+                t.rebase_scratch();
+            });
+            self.register_thread(&thread, cx);
+            threads.push(thread);
+        }
+        self.projectless = Project {
+            pinned: index
+                .projectless
+                .pinned
+                .iter()
+                .chain(stray.iter().flat_map(|p| &p.pinned))
+                .cloned()
+                .collect(),
+            ..Project::projectless(threads, unreadable_among(&kept))
+        };
         if !index.manual_order {
             for project in &mut self.projects {
                 project.threads.sort_by_key(|t| std::cmp::Reverse(t.read(cx).updated_at));
             }
         }
+    }
+
+    /// After a restore: what the index says about scratch folders. Those of
+    /// threads that couldn't be read stay theirs; removals cut short are
+    /// tried again; folders of untouched threads that weren't kept go if
+    /// they're empty; and the folders of the "No project" threads are made
+    /// again where they're gone (off the main thread). Nothing here is
+    /// inferred from what's in the scratch root.
+    fn restore_scratch(&mut self, index: &Index, cx: &mut Context<Self>) {
+        let unreadable: HashSet<&str> = self
+            .projects
+            .iter()
+            .chain(std::iter::once(&self.projectless))
+            .flat_map(|p| p.unreadable.iter().map(|u| u.id.as_str()))
+            .collect();
+        self.unreadable_scratch = index
+            .scratch_holders
+            .iter()
+            .filter(|(thread, scratch)| {
+                unreadable.contains(thread.as_str()) && crate::scratch::valid_id(scratch)
+            })
+            .map(|(thread, scratch)| (thread.clone(), scratch.clone()))
+            .collect();
+        self.scratch_reclaim = index
+            .scratch_reclaim
+            .iter()
+            .filter(|id| crate::scratch::valid_id(id))
+            .cloned()
+            .collect();
+        // Saved, with the deletions that made them due.
+        self.reclaim_due = self.scratch_reclaim.iter().cloned().collect();
+        let unused: Vec<String> = index
+            .scratch_unused
+            .iter()
+            .filter(|id| crate::scratch::valid_id(id) && !self.holds_scratch(id, cx))
+            .cloned()
+            .collect();
+        if !unused.is_empty() {
+            cx.background_spawn(async move {
+                for id in unused {
+                    if let Err(err) = crate::scratch::remove(&id, crate::scratch::Removal::IfEmpty)
+                    {
+                        log!("[scratch] couldn't remove the unused folder {id}: {err}");
+                    }
+                }
+            })
+            .detach();
+        }
+        let threads: Vec<Entity<Thread>> = self.projectless.threads.clone();
+        Self::make_scratch_folders(threads, cx);
+        self.reclaim_scratch(cx);
+    }
+
+    /// Make the scratch folders `threads` work in, off the main thread,
+    /// and mark them ready where that worked. One that couldn't be made is
+    /// tried again when a message is sent (`Thread::prepare_scratch`).
+    fn make_scratch_folders(threads: Vec<Entity<Thread>>, cx: &mut Context<Self>) {
+        let wanted: Vec<(Entity<Thread>, (String, PathBuf))> = threads
+            .into_iter()
+            .filter_map(|t| {
+                let r = t.read(cx);
+                let id = r.scratch.clone().filter(|_| r.scratch_folder().is_some())?;
+                let cwd = r.cwd.clone();
+                Some((t, (id, cwd)))
+            })
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let asked: Vec<(String, PathBuf)> = wanted.iter().map(|(_, at)| at.clone()).collect();
+        cx.spawn(async move |_, cx| {
+            let made = cx
+                .background_spawn(async move {
+                    asked
+                        .iter()
+                        .map(|(id, cwd)| {
+                            crate::scratch::ensure_cwd(id, cwd)
+                                .map_err(|err| {
+                                    log!("[scratch] couldn't make the folder {id}: {err}")
+                                })
+                                .ok()
+                        })
+                        .collect::<Vec<Option<PathBuf>>>()
+                })
+                .await;
+            cx.update(|cx| {
+                for ((thread, (_, asked)), made) in wanted.into_iter().zip(made) {
+                    if let Some(cwd) = made {
+                        thread.update(cx, |t, _| {
+                            // Moved meanwhile: it works where it went.
+                            if t.cwd == asked {
+                                t.scratch_found(cwd);
+                            }
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn restore_thread(id: &str, cx: &mut Context<Self>) -> anyhow::Result<Option<Entity<Thread>>> {
@@ -499,7 +708,44 @@ impl AppState {
     // ---- Queries -------------------------------------------------------------
 
     pub fn all_threads(&self) -> impl Iterator<Item = &Entity<Thread>> {
-        self.projects.iter().flat_map(|p| p.threads.iter())
+        self.groups().flat_map(|p| p.threads.iter())
+    }
+
+    /// The projects, then the "No project" group.
+    pub fn groups(&self) -> impl Iterator<Item = &Project> {
+        self.projects.iter().chain(std::iter::once(&self.projectless))
+    }
+
+    /// [`Self::groups`], each with which group it is.
+    fn groups_by_kind(&self) -> impl Iterator<Item = (Group, &Project)> {
+        let projects = self.projects.iter().enumerate().map(|(ix, p)| (Group::Project(ix), p));
+        projects.chain(std::iter::once((Group::Projectless, &self.projectless)))
+    }
+
+    fn groups_mut(&mut self) -> impl Iterator<Item = &mut Project> {
+        self.projects.iter_mut().chain(std::iter::once(&mut self.projectless))
+    }
+
+    fn group(&self, group: Group) -> &Project {
+        match group {
+            Group::Project(ix) => &self.projects[ix],
+            Group::Projectless => &self.projectless,
+        }
+    }
+
+    fn group_mut(&mut self, group: Group) -> &mut Project {
+        match group {
+            Group::Project(ix) => &mut self.projects[ix],
+            Group::Projectless => &mut self.projectless,
+        }
+    }
+
+    /// Where a live thread is listed.
+    fn group_of(&self, thread: &Entity<Thread>) -> Option<Group> {
+        if self.projectless.threads.contains(thread) {
+            return Some(Group::Projectless);
+        }
+        self.projects.iter().position(|p| p.threads.contains(thread)).map(Group::Project)
     }
 
     pub fn thread(&self, id: &str, cx: &App) -> Option<Entity<Thread>> {
@@ -889,19 +1135,132 @@ impl AppState {
     /// folder rather than the worktree the active thread may be in), reusing
     /// an untouched one rather than piling up empty threads.
     /// With no project yet, it asks for a folder instead.
+    /// With no project, or from a conversation with no project, it starts
+    /// a conversation with no project ([`AppState::new_projectless_thread`]).
     pub fn new_thread(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
         match cwd.or_else(|| self.default_folder()) {
             Some(path) => self.add_project(path, cx),
-            None => self.open_folder(cx),
+            None => self.new_projectless_thread(&[], cx),
         }
     }
 
     /// A new thread in `path` (or where to go instead if it's gone: see
-    /// [`AppState::live_folder`]), in its project, added if need be.
+    /// [`AppState::live_folder`]), in its project, added if need be. A
+    /// folder the app made for a conversation is no project: a new
+    /// conversation with no project starts instead.
     pub fn add_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if crate::scratch::is_inside(&path) {
+            self.new_projectless_thread(&[], cx);
+            return;
+        }
         let path = self.live_folder(path);
-        let ix = self.ensure_project(path.clone());
-        self.new_thread_in(ix, Some(path), &[], cx);
+        match self.ensure_project(path.clone()) {
+            Some(ix) => {
+                self.new_thread_in(ix, Some(path), &[], cx);
+            }
+            None => self.new_projectless_thread(&[], cx),
+        }
+    }
+
+    /// A new conversation with no project, in a folder of its own, made
+    /// before the thread shows (off the main thread), or an untouched one
+    /// there that isn't in `skip` (ids of threads a view shows), reused.
+    /// If the folder can't be made there's no thread, and the user is told.
+    pub fn new_projectless_thread(&mut self, skip: &[String], cx: &mut Context<Self>) {
+        if let Some(existing) = self
+            .projectless
+            .threads
+            .iter()
+            .find(|t| {
+                let t = t.read(cx);
+                is_disposable_empty(t) && t.scratch_folder().is_some() && !skip.contains(&t.id)
+            })
+            .cloned()
+        {
+            self.reuse(existing, cx);
+            return;
+        }
+        if std::mem::replace(&mut self.projectless_pending, true) {
+            return;
+        }
+        let scratch = crate::scratch::new_id();
+        let made = {
+            let scratch = scratch.clone();
+            cx.background_spawn(async move { crate::scratch::ensure(&scratch) })
+        };
+        // Where the user was: if they've gone elsewhere by the time the
+        // folder is there (picked a project in onboarding, say), the chat
+        // isn't wanted any more.
+        let was = (self.active.clone(), self.remote_active.clone());
+        cx.spawn(async move |this, cx| {
+            let made = made.await;
+            this.update(cx, |this, cx| match made {
+                Ok(_) if (&this.active, &this.remote_active) != (&was.0, &was.1) => {
+                    this.projectless_pending = false;
+                    cx.background_spawn(async move {
+                        let how = crate::scratch::Removal::IfEmpty;
+                        if let Err(err) = crate::scratch::remove(&scratch, how) {
+                            log!("[scratch] couldn't remove the unused folder {scratch}: {err}");
+                        }
+                    })
+                    .detach();
+                }
+                Ok(folder) => {
+                    this.projectless_pending = false;
+                    this.add_projectless(scratch, folder, cx);
+                }
+                Err(err) => {
+                    this.projectless_pending = false;
+                    log!("[scratch] couldn't make a folder for a new conversation: {err}");
+                    notify_error(
+                        "scratch.make-failed",
+                        "Couldn't start a conversation",
+                        format!("The app couldn't make its folder: {err}."),
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A new parentless thread in the "No project" group, in scratch folder
+    /// `scratch` (at `folder`, made already), shown.
+    fn add_projectless(
+        &mut self,
+        scratch: String,
+        folder: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Entity<Thread> {
+        let resolved = self.resolve_parentless(None, None, None, None, cx);
+        let thread = cx.new(|_| {
+            let mut t = Thread::with_provider(
+                folder,
+                resolved.model,
+                resolved.effort,
+                resolved.mode,
+                resolved.provider,
+            );
+            t.scratch = Some(scratch);
+            t.scratch_ready = true;
+            t
+        });
+        self.register_thread(&thread, cx);
+        self.projectless.threads.insert(0, thread.clone());
+        cx.emit(AppEvent::ThreadCreated(thread.read(cx).id.clone()));
+        self.activate(thread.clone(), cx);
+        thread
+    }
+
+    /// Go to untouched thread `existing` for a "new" one.
+    fn reuse(&mut self, existing: Entity<Thread>, cx: &mut Context<Self>) {
+        if self.active.as_ref() == Some(&existing) && self.remote_active.is_none() {
+            // Already showing it: still tell plugins a "new" thread is up
+            // (the composer focuses its input).
+            cx.emit(AppEvent::ActiveThreadChanged(Some(existing.read(cx).id.clone())));
+        }
+        self.activate(existing, cx);
     }
 
     /// Like `new_thread`, for a pane of its own: an untouched thread is only
@@ -913,22 +1272,29 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         match cwd.or_else(|| self.default_folder()) {
-            Some(path) => {
+            Some(path) if !crate::scratch::is_inside(&path) => {
                 let path = self.live_folder(path);
-                let ix = self.ensure_project(path.clone());
-                self.new_thread_in(ix, Some(path), on_screen, cx);
+                match self.ensure_project(path.clone()) {
+                    Some(ix) => {
+                        self.new_thread_in(ix, Some(path), on_screen, cx);
+                    }
+                    None => self.new_projectless_thread(on_screen, cx),
+                }
             }
-            None => self.open_folder(cx),
+            _ => self.new_projectless_thread(on_screen, cx),
         }
     }
 
     /// Where a new thread goes when nothing says: the active thread's
-    /// project, else the first one.
+    /// project, else the first one. `None`: no project (the active thread
+    /// has none, or there are none).
     fn default_folder(&self) -> Option<PathBuf> {
-        self.active
-            .as_ref()
-            .and_then(|t| self.project_of(t))
-            .or_else(|| self.projects.first().map(|p| p.path.clone()))
+        match self.active.as_ref() {
+            Some(active) if self.projectless.threads.contains(active) => None,
+            active => active
+                .and_then(|t| self.project_of(t))
+                .or_else(|| self.projects.first().map(|p| p.path.clone())),
+        }
     }
 
     /// [`live_folder`], falling back to the first project.
@@ -941,12 +1307,26 @@ impl AppState {
     /// worktree belongs to the project of its repository's main checkout
     /// (its threads keep the worktree as their cwd), which is added if it
     /// isn't known yet.
-    fn ensure_project(&mut self, path: PathBuf) -> usize {
+    ///
+    /// `None` for a path in the scratch root: that's never a project (the
+    /// one check every way into the project list goes through). Callers
+    /// send such a thread to the "No project" group instead. The check is
+    /// by spelling (case, `/private`, `..`), so paths from outside the
+    /// host are resolved off the main thread before they get here
+    /// (`scratch::resolve`): symlinks are seen there.
+    fn ensure_project(&mut self, path: PathBuf) -> Option<usize> {
+        if crate::scratch::is_inside(&path) {
+            return None;
+        }
         match find_project(path, self.projects.iter().map(|p| p.path.as_path())) {
-            Ok(ix) => ix,
+            Ok(ix) => Some(ix),
             Err(path) => {
+                // A linked worktree's main checkout, checked too.
+                if crate::scratch::is_inside(&path) {
+                    return None;
+                }
                 self.projects.insert(0, Project::new(path, Vec::new(), Vec::new()));
-                0
+                Some(0)
             }
         }
     }
@@ -977,16 +1357,11 @@ impl AppState {
             })
             .cloned()
         {
-            if self.active.as_ref() == Some(&existing) && self.remote_active.is_none() {
-                // Already showing it: still tell plugins a "new" thread is up
-                // (the composer focuses its input).
-                cx.emit(AppEvent::ActiveThreadChanged(Some(existing.read(cx).id.clone())));
-            }
-            self.activate(existing.clone(), cx);
+            self.reuse(existing.clone(), cx);
             return existing;
         }
         let resolved =
-            self.resolve_parentless(&self.projects[project_ix].path, None, None, None, cx);
+            self.resolve_parentless(Some(&self.projects[project_ix].path), None, None, None, cx);
         let thread = cx.new(|_| {
             Thread::with_provider(
                 path,
@@ -1010,15 +1385,16 @@ impl AppState {
     /// Resolve provider, model, effort and permission mode for a new parentless
     /// thread in `project_path`, honoring explicit launch options, project
     /// defaults, unavailable-provider fallback, and global Settings defaults.
+    /// With no project (`None`), only the global defaults apply.
     fn resolve_parentless(
         &self,
-        project_path: &Path,
+        project_path: Option<&Path>,
         explicit_model: Option<String>,
         explicit_effort: Option<String>,
         explicit_mode: Option<PermissionMode>,
         cx: &App,
     ) -> ResolvedDefaults {
-        let project = crate::settings::project_settings(project_path);
+        let project = project_path.map(crate::settings::project_settings).unwrap_or_default();
         let (active_model, active_effort) = self
             .active
             .as_ref()
@@ -1057,6 +1433,7 @@ impl AppState {
     /// [`project_folder_for`] finds it) would get with no model given
     /// (`hal models` marks it). Adds no project.
     pub fn new_thread_model(&self, project: &Path, cx: &App) -> Option<String> {
+        let project = Some(project).filter(|p| !crate::scratch::is_inside(p));
         self.resolve_parentless(project, None, None, None, cx).model
     }
 
@@ -1065,6 +1442,11 @@ impl AppState {
     /// never reused (the user may be about to type into it). `id` is chosen
     /// up front when given (a plugin's `start-thread` returns it before the
     /// thread exists). Set up with `setup` before anything is sent.
+    ///
+    /// In the folder the app made for a conversation with no project, it
+    /// joins that conversation's group and shares its folder (a subthread
+    /// working beside it); anywhere else in the scratch root (the root
+    /// itself, say) it's a new conversation with no project instead.
     pub fn start_thread_with(
         &mut self,
         cwd: PathBuf,
@@ -1072,9 +1454,38 @@ impl AppState {
         setup: NewThread,
         cx: &mut Context<Self>,
     ) -> Entity<Thread> {
+        match crate::scratch::place(&cwd) {
+            crate::scratch::Place::Outside => {}
+            crate::scratch::Place::Folder(scratch) if self.holds_scratch(&scratch, cx) => {
+                let thread = self.start_thread_at(Group::Projectless, cwd, id, setup, cx);
+                thread.update(cx, |t, _| t.scratch = Some(scratch));
+                Self::make_scratch_folders(vec![thread.clone()], cx);
+                return thread;
+            }
+            _ => return self.start_projectless_with(id, setup, cx),
+        }
         let cwd = self.live_folder(cwd);
-        let ix = self.ensure_project(cwd.clone());
-        self.start_thread_at(ix, cwd, id, setup, cx)
+        match self.ensure_project(cwd.clone()) {
+            Some(ix) => self.start_thread_at(Group::Project(ix), cwd, id, setup, cx),
+            None => self.start_projectless_with(id, setup, cx),
+        }
+    }
+
+    /// [`AppState::start_thread_with`] for a new conversation with no
+    /// project, in a scratch folder of its own. The thread is there at
+    /// once; its folder is made off the main thread, and messages sent to
+    /// it wait for that (`Thread::prepare_scratch`).
+    pub fn start_projectless_with(
+        &mut self,
+        id: Option<String>,
+        setup: NewThread,
+        cx: &mut Context<Self>,
+    ) -> Entity<Thread> {
+        let (scratch, folder) = crate::scratch::new_folder();
+        let thread = self.start_thread_at(Group::Projectless, folder, id, setup, cx);
+        thread.update(cx, |t, _| t.scratch = Some(scratch));
+        Self::make_scratch_folders(vec![thread.clone()], cx);
+        thread
     }
 
     /// Start a thread in the new git worktree `worktree` (see
@@ -1090,16 +1501,18 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Result<Entity<Thread>, String> {
         let main = worktree.main.clone();
-        let ix = self.ensure_project(main.clone());
-        let thread = self.start_thread_at(ix, main, id, setup, cx);
+        let ix = self
+            .ensure_project(main.clone())
+            .ok_or_else(|| format!("{} isn't a project.", main.display()))?;
+        let thread = self.start_thread_at(Group::Project(ix), main, id, setup, cx);
         thread.update(cx, |t, cx| t.move_to_new_worktree(worktree, cx))?;
         Ok(thread)
     }
 
-    /// [`AppState::start_thread_with`] in the project at `ix`.
+    /// [`AppState::start_thread_with`] in `group`.
     fn start_thread_at(
         &mut self,
-        ix: usize,
+        group: Group,
         cwd: PathBuf,
         id: Option<String>,
         setup: NewThread,
@@ -1122,13 +1535,12 @@ impl AppState {
             let mode = setup.mode.unwrap_or_else(|| self.default_mode());
             Thread::with_provider(cwd, model, effort, mode, provider)
         } else {
-            let resolved = self.resolve_parentless(
-                &self.projects[ix].path,
-                setup.model,
-                setup.effort,
-                setup.mode,
-                cx,
-            );
+            let project = match group {
+                Group::Project(ix) => Some(self.projects[ix].path.as_path()),
+                Group::Projectless => None,
+            };
+            let resolved =
+                self.resolve_parentless(project, setup.model, setup.effort, setup.mode, cx);
             Thread::with_provider(
                 cwd,
                 resolved.model,
@@ -1153,7 +1565,7 @@ impl AppState {
         new.mark_persist_dirty();
         let thread = cx.new(|_| new);
         self.register_thread(&thread, cx);
-        self.projects[ix].threads.insert(0, thread.clone());
+        self.group_mut(group).threads.insert(0, thread.clone());
         cx.emit(AppEvent::ThreadCreated(thread.read(cx).id.clone()));
         self.schedule_save(cx);
         self.list_changed(cx);
@@ -1232,8 +1644,7 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Result<Entity<Thread>, String> {
         let project = self
-            .projects
-            .iter_mut()
+            .groups_mut()
             .find(|p| p.threads.contains(parent))
             .ok_or("The thread isn't in any project.")?;
         let fork = cx.new(|_| {
@@ -1267,7 +1678,17 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> String {
         let ImportFolder { cwd, note } = folder;
-        let ix = self.ensure_project(cwd.clone());
+        // Never a project in the scratch root: a conversation with no
+        // project, in a new folder of its own (none of the app's folders
+        // is an imported conversation's to keep).
+        let project = cwd.and_then(|cwd| Some((self.ensure_project(cwd.clone())?, cwd)));
+        let (group, cwd, scratch) = match project {
+            Some((ix, cwd)) => (Group::Project(ix), cwd, None),
+            None => {
+                let (scratch, folder) = crate::scratch::new_folder();
+                (Group::Projectless, folder, Some(scratch))
+            }
+        };
         let mode = self.default_mode();
         let now = store::now_unix();
         let created_at = conversation.created.filter(|t| *t > 0).unwrap_or(now);
@@ -1290,13 +1711,17 @@ impl AppState {
                 cwd,
             })
         });
+        if scratch.is_some() {
+            thread.update(cx, |t, _| t.scratch = scratch);
+            Self::make_scratch_folders(vec![thread.clone()], cx);
+        }
         self.register_thread(&thread, cx);
-        let at = self.projects[ix]
-            .threads
+        let threads = &mut self.group_mut(group).threads;
+        let at = threads
             .iter()
             .position(|t| t.read(cx).updated_at <= updated_at)
-            .unwrap_or(self.projects[ix].threads.len());
-        self.projects[ix].threads.insert(at, thread.clone());
+            .unwrap_or(threads.len());
+        threads.insert(at, thread.clone());
         let id = thread.read(cx).id.clone();
         cx.emit(AppEvent::ThreadCreated(id.clone()));
         self.schedule_save(cx);
@@ -1310,8 +1735,10 @@ impl AppState {
             self.remove_archived(ix, cx);
             return;
         }
+        let scratch = self.thread(id, cx).and_then(|t| t.read(cx).scratch.clone());
         if self.detach_thread(id, cx).is_some() {
             self.deleted.push(id.to_owned());
+            self.release_scratch(scratch, crate::scratch::Removal::Whole, cx);
             self.schedule_save(cx);
             self.list_changed(cx);
         }
@@ -1329,17 +1756,25 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Result<Option<u64>, String> {
         let thread = self.thread(id, cx).ok_or_else(|| format!("No thread {id}."))?;
-        let entry = {
+        let projectless = self.group_of(&thread) == Some(Group::Projectless);
+        let (entry, dropped) = {
             let t = thread.read(cx);
             if is_disposable_empty(t) {
-                None
+                (None, t.scratch.clone())
             } else {
                 let snapshot = t.snapshot()?;
                 let bytes = store::encode_thread(&snapshot).map_err(|err| format!("{err:#}"))?;
-                Some((bytes, archived_entry(t, snapshot.items, self.project_of(&thread))))
+                let mut entry = archived_entry(t, snapshot.items, self.project_of(&thread));
+                if projectless {
+                    entry.project = PathBuf::new();
+                    entry.projectless = true;
+                }
+                (Some((bytes, entry)), None)
             }
         };
         self.detach_thread(id, cx);
+        // Never started: its folder goes if nothing was put there.
+        self.release_scratch(dropped, crate::scratch::Removal::IfEmpty, cx);
         let generation = entry.map(|(bytes, mut entry)| {
             // Newer than any copy a failed save left to try again.
             self.unsaved.retain(|w| w != id);
@@ -1360,6 +1795,13 @@ impl AppState {
     /// deleted from it.
     pub fn archive_rev(&self) -> u64 {
         self.archive_rev
+    }
+
+    /// Whether thread `id` is a conversation with no project, live or
+    /// archived.
+    pub fn is_projectless(&self, id: &str, cx: &App) -> bool {
+        self.projectless.threads.iter().any(|t| t.read(cx).id == id)
+            || self.archived.iter().any(|a| a.id == id && a.projectless)
     }
 
     /// Archived thread `id`'s entry, if `generation` is its archiving now.
@@ -1399,6 +1841,7 @@ impl AppState {
         let entry = self.archived.remove(ix);
         self.archived_writes.retain(|w| w.id != entry.id);
         self.deleted.push(entry.id);
+        self.release_scratch(entry.scratch, crate::scratch::Removal::Whole, cx);
         self.archive_rev += 1;
         self.schedule_save(cx);
         self.list_changed(cx);
@@ -1440,8 +1883,24 @@ impl AppState {
         self.archive_rev += 1;
         let thread = cx.new(|_| Thread::from_snapshot(snapshot));
         self.register_thread(&thread, cx);
-        let pix = self.ensure_project(entry.project);
-        self.projects[pix].threads.insert(0, thread.clone());
+        let project = (!entry.projectless).then(|| self.ensure_project(entry.project.clone()));
+        let group = if let Some(Some(ix)) = project {
+            Group::Project(ix)
+        } else {
+            thread.update(cx, |t, _| {
+                // Back in its folder in this data dir, made again if need be:
+                // the one its entry recorded, which held that folder while it
+                // was archived (so it can't be being removed now).
+                t.scratch = entry
+                    .scratch
+                    .or_else(|| t.scratch.take())
+                    .or_else(|| Some(crate::scratch::new_id()));
+                t.rebase_scratch();
+            });
+            Self::make_scratch_folders(vec![thread.clone()], cx);
+            Group::Projectless
+        };
+        self.group_mut(group).threads.insert(0, thread.clone());
         // The index lists it again, but its file has to be there for that:
         // rewrite it in case it was archived before the last save.
         thread.update(cx, |t, _| t.mark_persist_dirty());
@@ -1498,7 +1957,7 @@ impl AppState {
             self.list_changed(cx);
         }
         if was_active {
-            let next = self.projects.iter().find_map(|p| p.threads.first().cloned());
+            let next = self.groups().find_map(|p| p.threads.first().cloned());
             if self.remote_active.is_some() {
                 // The user is in a remote thread: it stays the active one.
                 self.active = next;
@@ -1507,6 +1966,9 @@ impl AppState {
             }
             match next {
                 Some(next) => self.activate(next, cx),
+                // The last project gone: a chat with no project, as at a
+                // fresh start.
+                None if self.projects.is_empty() => self.new_projectless_thread(&[], cx),
                 None => {
                     cx.emit(AppEvent::ActiveThreadChanged(None));
                     self.schedule_save(cx);
@@ -1524,7 +1986,7 @@ impl AppState {
         let Some(thread) = self.thread(id, cx) else {
             return;
         };
-        let Some(project) = self.projects.iter_mut().find(|p| p.threads.contains(&thread)) else {
+        let Some(project) = self.groups_mut().find(|p| p.threads.contains(&thread)) else {
             return;
         };
         let Some(from) = project.threads.iter().position(|t| t == &thread) else {
@@ -1542,7 +2004,7 @@ impl AppState {
         let Some(thread) = self.thread(id, cx) else {
             return;
         };
-        let Some(project) = self.projects.iter_mut().find(|p| p.threads.contains(&thread)) else {
+        let Some(project) = self.groups_mut().find(|p| p.threads.contains(&thread)) else {
             return;
         };
         // Pins of threads no longer here go. Those of threads this build
@@ -1571,7 +2033,7 @@ impl AppState {
     /// Take thread `id` out of its project's pinned threads.
     pub fn unpin_thread(&mut self, id: &str, cx: &mut Context<Self>) {
         let mut changed = false;
-        for project in &mut self.projects {
+        for project in self.groups_mut() {
             let len = project.pinned.len();
             project.pinned.retain(|p| p != id);
             changed |= project.pinned.len() != len;
@@ -1602,11 +2064,14 @@ impl AppState {
         for thread in &movers {
             thread.update(cx, |t, cx| t.move_to_folder(folder.clone(), cx));
         }
+        // None from the "No project" group: no project's defaults.
         let from_path = movers
             .first()
             .and_then(|first| self.projects.iter().find(|p| p.threads.contains(first)))
             .map(|p| p.path.clone());
-        let to = self.ensure_project(folder);
+        let to = self
+            .ensure_project(folder.clone())
+            .ok_or_else(|| format!("{} can't be a project.", folder.display()))?;
         let moved_project = from_path.as_ref() != Some(&self.projects[to].path);
         if moved_project {
             // Switching an untouched parentless thread to another project (e.g.
@@ -1681,7 +2146,7 @@ impl AppState {
                 }
             }
             let ids: Vec<String> = movers.iter().map(|t| t.read(cx).id.clone()).collect();
-            for project in &mut self.projects {
+            for project in self.groups_mut() {
                 project.threads.retain(|t| !movers.contains(t));
                 // A pin stays with the project it was made in.
                 project.pinned.retain(|p| !ids.contains(p));
@@ -1713,14 +2178,26 @@ impl AppState {
         let folder = folder.to_path_buf();
         let thread = self.thread(id, cx).ok_or_else(|| format!("No thread {id}."))?;
         let project = self
-            .projects
-            .iter()
+            .groups()
             .find(|p| p.threads.contains(&thread))
             .ok_or("The thread isn't in any project.")?;
         let here = &thread.read(cx).cwd;
         // `/tmp/x` is `/private/tmp/x`.
         if same_path(here, &folder) {
             return Err(format!("It's in {} already.", here.display()));
+        }
+        // Where `ensure_project` would refuse it, checked before anything
+        // moves (`move_folder` resolved it): the folder, or the main
+        // checkout it'd add as its project (a worktree of a repository in a
+        // chat's folder).
+        let refused = crate::scratch::is_inside(&folder)
+            || find_project(folder.clone(), self.projects.iter().map(|p| p.path.as_path()))
+                .is_err_and(|added| crate::scratch::is_inside(&added));
+        if refused {
+            return Err(format!(
+                "{} is where the app keeps conversations with no project: it can't be a project.",
+                folder.display()
+            ));
         }
         let listed: Vec<(&str, Option<&str>, &Path)> = project
             .threads
@@ -1757,13 +2234,13 @@ impl AppState {
         self.projects.iter().find(|p| p.threads.contains(thread)).map(|p| p.path.clone())
     }
 
-    /// Take a live thread out of its project and stop it, moving the active
-    /// thread on if it was this one. Returns the project's index.
-    fn detach_thread(&mut self, id: &str, cx: &mut Context<Self>) -> Option<usize> {
+    /// Take a live thread out of its group and stop it, moving the active
+    /// thread on if it was this one. Returns its group.
+    fn detach_thread(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Group> {
         let thread = self.thread(id, cx)?;
-        let pix = self.projects.iter().position(|p| p.threads.contains(&thread))?;
-        self.projects[pix].threads.retain(|t| t != &thread);
-        self.projects[pix].pinned.retain(|p| p != id);
+        let pix = self.group_of(&thread)?;
+        self.group_mut(pix).threads.retain(|t| t != &thread);
+        self.group_mut(pix).pinned.retain(|p| p != id);
         thread.update(cx, |t, cx| t.interrupt(cx)).ok();
         self.revs.remove(id);
         cx.emit(AppEvent::ThreadDeleted(id.to_owned()));
@@ -1772,18 +2249,124 @@ impl AppState {
             if self.remote_active.is_some() {
                 // The user is in a remote thread: it stays the active one,
                 // and no new local thread is made for them.
-                self.active = self.projects[pix].threads.first().cloned();
+                self.active = self.group(pix).threads.first().cloned();
                 self.schedule_save(cx);
                 return Some(pix);
             }
-            match self.projects[pix].threads.first().cloned() {
-                Some(next) => self.activate(next, cx),
-                None => {
-                    self.new_thread_in(pix, None, &[], cx);
+            match (self.group(pix).threads.first().cloned(), pix) {
+                (Some(next), _) => self.activate(next, cx),
+                (None, Group::Project(ix)) => {
+                    self.new_thread_in(ix, None, &[], cx);
                 }
+                // A new one with no project, once its folder is made.
+                (None, Group::Projectless) => self.new_projectless_thread(&[], cx),
             }
         }
         Some(pix)
+    }
+
+    // ---- Scratch folders ----------------------------------------------------
+
+    /// Whether any thread still holds scratch folder `scratch`: a live one,
+    /// an archived one, or one whose file couldn't be read.
+    fn holds_scratch(&self, scratch: &str, cx: &App) -> bool {
+        self.all_threads().any(|t| t.read(cx).scratch.as_deref() == Some(scratch))
+            || self.archived.iter().any(|a| a.scratch.as_deref() == Some(scratch))
+            || self.unreadable_scratch.values().any(|s| s == scratch)
+    }
+
+    /// A thread holding scratch folder `scratch` is gone for good: if it
+    /// was the last, the folder goes, `how` says how much of it. A whole
+    /// one waits for the save that deletes the thread (and is kept in the
+    /// index until it's gone, so a launch after a crash tries again); an
+    /// empty one never held anything, so it goes now.
+    fn release_scratch(
+        &mut self,
+        scratch: Option<String>,
+        how: crate::scratch::Removal,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(scratch) = scratch.filter(|s| crate::scratch::valid_id(s)) else { return };
+        if self.holds_scratch(&scratch, cx) {
+            return;
+        }
+        match how {
+            crate::scratch::Removal::Whole => {
+                if !self.scratch_reclaim.contains(&scratch) {
+                    self.scratch_reclaim.push(scratch);
+                }
+                self.schedule_save(cx);
+            }
+            crate::scratch::Removal::IfEmpty => {
+                cx.background_spawn(async move {
+                    if let Err(err) = crate::scratch::remove(&scratch, how) {
+                        log!("[scratch] couldn't remove the unused folder {scratch}: {err}");
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// Remove the scratch folders whose last thread's deletion is saved
+    /// (`reclaim_due`), off the main thread, unless a thread holds one
+    /// again. One that can't be removed stays listed, for the next launch.
+    fn reclaim_scratch(&mut self, cx: &mut Context<Self>) {
+        let due: Vec<String> = self
+            .scratch_reclaim
+            .iter()
+            .filter(|id| self.reclaim_due.contains(*id) && !self.reclaiming.contains(*id))
+            .cloned()
+            .collect();
+        let mut changed = false;
+        let mut go = Vec::new();
+        for id in due {
+            if self.holds_scratch(&id, cx) {
+                // Held again (it shouldn't be): it stays.
+                self.scratch_reclaim.retain(|r| r != &id);
+                self.reclaim_due.remove(&id);
+                changed = true;
+            } else {
+                self.reclaiming.insert(id.clone());
+                go.push(id);
+            }
+        }
+        if changed {
+            self.schedule_save(cx);
+        }
+        if go.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let removed = cx
+                .background_spawn(async move {
+                    go.into_iter()
+                        .map(|id| {
+                            let result =
+                                crate::scratch::remove(&id, crate::scratch::Removal::Whole);
+                            (id, result)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                for (id, result) in removed {
+                    this.reclaiming.remove(&id);
+                    this.reclaim_due.remove(&id);
+                    match result {
+                        Ok(_) => {
+                            this.scratch_reclaim.retain(|r| r != &id);
+                            crate::project::forget_under(&crate::scratch::root().join(&id), cx);
+                        }
+                        // Listed still: the next launch tries again.
+                        Err(err) => log!("[scratch] couldn't remove the folder {id}: {err}"),
+                    }
+                }
+                this.schedule_save(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Ask for a folder and start a thread there.
@@ -1813,7 +2396,10 @@ impl AppState {
         first_message: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let pix = self.ensure_project(dir.clone());
+        let Some(pix) = self.ensure_project(dir.clone()) else {
+            log!("[plugins] {plugin_id}: {} can't be a project", dir.display());
+            return;
+        };
         let existing = self.projects[pix]
             .threads
             .iter()
@@ -1888,8 +2474,13 @@ impl AppState {
         }
         let now = store::now_unix();
         let mut due = Vec::new();
-        for project in &self.projects {
-            let Some(after) = crate::settings::auto_archive_after(&project.path) else {
+        for (group, project) in self.groups_by_kind() {
+            let after = match group {
+                // No project settings: the global one.
+                Group::Projectless => crate::settings::global_auto_archive_after(),
+                Group::Project(_) => crate::settings::auto_archive_after(&project.path),
+            };
+            let Some(after) = after else {
                 continue;
             };
             for thread in &project.threads {
@@ -1964,8 +2555,18 @@ impl AppState {
     /// or back in `archived_writes`.
     fn batch_done(&mut self, seq: u64, written: Result<(), SaveError>, cx: &mut Context<Self>) {
         self.archiving.retain(|(batch, _)| *batch != seq);
+        let reclaim = self
+            .reclaim_batches
+            .iter()
+            .position(|(batch, _)| *batch == seq)
+            .map(|ix| self.reclaim_batches.remove(ix).1);
         match written {
-            Ok(()) => self.saved(cx),
+            Ok(()) => {
+                // Written with the deletions that made them due.
+                self.reclaim_due.extend(reclaim.into_iter().flatten());
+                self.saved(cx);
+                self.reclaim_scratch(cx);
+            }
             Err(err) => self.save_failed(err, cx),
         }
     }
@@ -2143,7 +2744,7 @@ impl AppState {
         );
         batch.threads.extend(archived);
         let mut index = Index::default();
-        for project in &self.projects {
+        for (group, project) in self.groups_by_kind() {
             let mut ids = Vec::new();
             let mut orphans = Vec::new();
             for thread in &project.threads {
@@ -2156,9 +2757,15 @@ impl AppState {
                         // Saved over a restart (see `save_now`): drop the file now.
                         orphan =
                             std::mem::take(&mut thread.persisted_empty).then(|| thread.id.clone());
+                        // Its folder goes at the next launch, if it's still
+                        // empty and nothing else holds it then.
+                        index.scratch_unused.extend(thread.scratch.clone());
                         return;
                     }
                     ids.push(thread.id.clone());
+                    if let Some(scratch) = &thread.scratch {
+                        index.scratch_holders.insert(thread.id.clone(), scratch.clone());
+                    }
                     if thread.take_persist_dirty() || all {
                         match thread.encode_changes(
                             all && (self.in_flight_writes.contains(&thread.id)
@@ -2180,6 +2787,10 @@ impl AppState {
             // Only pins of threads saved here (a safety net: leaving a
             // project already takes a thread's pin away).
             let pinned = project.pinned.iter().filter(|id| ids.contains(id)).cloned().collect();
+            if group == Group::Projectless {
+                index.projectless = store::ProjectlessEntry { threads: ids, pinned };
+                continue;
+            }
             index.projects.push(ProjectEntry {
                 path: project.path.clone(),
                 threads: ids,
@@ -2187,6 +2798,9 @@ impl AppState {
                 pinned,
             });
         }
+        index.scratch_holders.extend(self.unreadable_scratch.clone());
+        index.scratch_reclaim.clone_from(&self.scratch_reclaim);
+        self.reclaim_batches.push((seq, self.scratch_reclaim.clone()));
         index.active_thread = self.active.as_ref().map(|t| t.read(cx).id.clone());
         index.manual_order = true;
         index.last_mode = Some(self.last_mode);
@@ -2254,7 +2868,25 @@ fn archived_entry(
         parent: t.parent.clone(),
         updated_at: t.updated_at,
         archived_at: store::now_unix(),
+        scratch: t.scratch.clone(),
+        // Set by `AppState::archive_thread`.
+        projectless: false,
     }
+}
+
+/// Show the user an error toast.
+fn notify_error(key: &str, title: &str, body: String, cx: &mut App) {
+    let spec = t::NotificationSpec {
+        key: key.to_owned(),
+        kind: key.to_owned(),
+        level: t::NotificationLevel::Error,
+        title: title.to_owned(),
+        body: Some(body),
+        open: None,
+        actions: Vec::new(),
+        sticky: false,
+    };
+    notifications::notify(notifications::next_id(), notifications::HAL, "Halicarnassus", spec, cx);
 }
 
 /// How much of an archived thread's first message is kept for search.
@@ -2510,18 +3142,25 @@ pub fn move_folder(folder: &Path) -> Result<PathBuf, String> {
     if !folder.is_absolute() {
         return Err(format!("Use a full path ({} isn't one).", folder.display()));
     }
-    if folder.components().any(|c| c == std::path::Component::ParentDir) {
-        folder.canonicalize().map_err(|err| format!("{}: {err}", folder.display()))
+    let tidied = if folder.components().any(|c| c == std::path::Component::ParentDir) {
+        folder.canonicalize().map_err(|err| format!("{}: {err}", folder.display()))?
     } else {
-        Ok(folder.components().collect())
+        folder.components().collect()
+    };
+    // A way into the scratch root (a symlink, say) is where it leads, which
+    // `AppState::check_move` refuses.
+    match crate::scratch::resolve_place(&tidied) {
+        (_, crate::scratch::Place::Outside) => Ok(tidied),
+        (real, _) => Ok(real),
     }
 }
 
 /// Where an imported conversation carries on (see [`import_folder`]).
 #[derive(Debug, PartialEq, Eq)]
 pub struct ImportFolder {
-    /// The folder.
-    pub cwd: PathBuf,
+    /// The folder, or none: the conversation carries on with no project,
+    /// in a new folder of its own.
+    pub cwd: Option<PathBuf>,
     /// Why it isn't the one the conversation ran in, when it isn't.
     pub note: Option<String>,
 }
@@ -2535,12 +3174,23 @@ pub fn import_folder(
     project: Option<&Path>,
     fallback: Option<&Path>,
 ) -> Result<ImportFolder, String> {
-    if cwd.is_dir() {
-        return Ok(ImportFolder { cwd: cwd.to_path_buf(), note: None });
+    // A folder the app made for one of its own conversations is never an
+    // imported one's: it's not this conversation's to keep.
+    if cwd.is_dir() && may_be_project(cwd) {
+        return Ok(ImportFolder { cwd: Some(cwd.to_path_buf()), note: None });
     }
     let instead = project
         .filter(|p| p.is_dir())
         .map_or_else(|| live_folder(cwd.to_path_buf(), fallback), Path::to_path_buf);
+    if !may_be_project(&instead) {
+        // Only the app's own folders are left: no project, and a folder of
+        // its own (`AppState::import_thread`).
+        let note = format!(
+            "This conversation ran in {}, which isn't there for it, so it carries on with no project.",
+            cwd.display()
+        );
+        return Ok(ImportFolder { cwd: None, note: Some(note) });
+    }
     if !instead.is_dir() {
         return Err(format!("{} is gone, and there's no folder to carry on in.", cwd.display()));
     }
@@ -2549,7 +3199,15 @@ pub fn import_folder(
         cwd.display(),
         instead.display()
     );
-    Ok(ImportFolder { cwd: instead, note: Some(note) })
+    Ok(ImportFolder { cwd: Some(instead), note: Some(note) })
+}
+
+/// Whether `path` may be a project's folder: not the scratch root or in it,
+/// by its spelling or once resolved on disk. Reads the disk: not on the
+/// main thread.
+fn may_be_project(path: &Path) -> bool {
+    !crate::scratch::is_inside(path)
+        && crate::scratch::resolve_place(path).1 == crate::scratch::Place::Outside
 }
 
 /// The main checkout of the repository a gone folder was a worktree of:
@@ -2937,6 +3595,9 @@ mod tests {
             updated_at: 1,
             archived_at: 2,
             archive_gen,
+
+            scratch: None,
+            projectless: false,
         };
         // Numbered after every generation in use and the saved counter,
         // which may be past them all (their entries deleted since).
@@ -3186,13 +3847,13 @@ mod tests {
         // Still there: no note.
         assert_eq!(
             import_folder(&here, Some(&project), None),
-            Ok(ImportFolder { cwd: here.clone(), note: None })
+            Ok(ImportFolder { cwd: Some(here.clone()), note: None })
         );
         // Gone: its project, then the fallback, saying so.
         let moved = import_folder(&gone, Some(&project), Some(&here)).unwrap();
-        assert_eq!(moved.cwd, project);
+        assert_eq!(moved.cwd, Some(project));
         assert!(moved.note.is_some_and(|n| n.contains(&*gone.to_string_lossy())));
-        assert_eq!(import_folder(&gone, Some(&gone), Some(&here)).unwrap().cwd, here);
+        assert_eq!(import_folder(&gone, Some(&gone), Some(&here)).unwrap().cwd, Some(here));
         // Nothing left to carry on in.
         assert_eq!(
             import_folder(&gone, None, Some(&tmp.join("also-gone"))),
@@ -3756,5 +4417,589 @@ mod tests {
         });
 
         std::fs::remove_dir_all(&tmp).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::*;
+    use crate::scratch;
+
+    /// A state with nothing restored.
+    fn fresh(app: &gpui::TestAppContext) -> Entity<AppState> {
+        app.update(|cx| cx.new(|cx| AppState::new_with(None, Index::default(), None, cx)))
+    }
+
+    /// Pretend the next save went through: what it wrote is on disk.
+    fn saved(state: &Entity<AppState>, app: &gpui::TestAppContext) -> Index {
+        let index = app.update(|cx| {
+            state.update(cx, |s, cx| {
+                let batch = s.collect_save(false, &[], cx);
+                s.batch_done(batch.seq(), Ok(()), cx);
+                serde_json::from_slice::<Index>(&batch.index.unwrap()).unwrap()
+            })
+        });
+        app.run_until_parked();
+        index
+    }
+
+    /// A new conversation with no project, its folder made.
+    fn chat(state: &Entity<AppState>, app: &gpui::TestAppContext) -> Entity<Thread> {
+        let before = app.update(|cx| state.read(cx).projectless.threads.len());
+        app.update(|cx| state.update(cx, |s, cx| s.new_projectless_thread(&[], cx)));
+        app.run_until_parked();
+        app.update(|cx| {
+            let s = state.read(cx);
+            assert_eq!(s.projectless.threads.len(), before + 1);
+            s.projectless.threads[0].clone()
+        })
+    }
+
+    /// Give `thread` a conversation, so it's kept, archived and forkable.
+    fn touch(thread: &Entity<Thread>, app: &gpui::TestAppContext) {
+        app.update(|cx| {
+            thread.update(cx, |t, _| {
+                t.push_for_test(ItemKind::Notice { text: "hi".into(), error: false });
+                t.session_id = Some("sess".into());
+            });
+        });
+    }
+
+    #[test]
+    fn a_projectless_chat_works_in_its_own_folder_never_the_root() {
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        let thread = chat(&state, &app);
+        app.update(|cx| {
+            let t = thread.read(cx);
+            let id = t.scratch.clone().expect("a scratch id");
+            let folder = scratch::folder(&id).unwrap();
+            assert_eq!(t.cwd, folder);
+            assert!(folder.is_dir(), "made before the thread shows");
+            assert!(t.scratch_ready && t.may_start_here());
+            assert_eq!(state.read(cx).active.as_ref(), Some(&thread));
+            // No project, and the root is no project's folder.
+            assert!(state.read(cx).project_paths().is_empty());
+            assert_eq!(scratch::place(&t.cwd), scratch::Place::Folder(id));
+        });
+        // ⌘N again reuses the untouched one rather than making a folder.
+        app.update(|cx| state.update(cx, |s, cx| s.new_thread(None, cx)));
+        app.run_until_parked();
+        app.update(|cx| assert_eq!(state.read(cx).projectless.threads.len(), 1));
+
+        // Asked for the root (or anything else in it): a chat of its own.
+        let other = app.update(|cx| {
+            state.update(cx, |s, cx| {
+                s.start_thread_with(scratch::root(), None, NewThread::default(), cx)
+            })
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            let (o, t) = (other.read(cx), thread.read(cx));
+            assert_ne!(o.scratch, t.scratch);
+            assert_ne!(o.cwd, scratch::root());
+            assert!(o.scratch_folder().is_some() && o.may_start_here());
+            assert!(state.read(cx).projectless.threads.contains(&other));
+            assert!(state.read(cx).project_paths().is_empty(), "never a project");
+        });
+
+        // A subthread in a chat's folder shares it.
+        let (parent_id, folder) =
+            app.update(|cx| (thread.read(cx).id.clone(), thread.read(cx).cwd.clone()));
+        let child = app.update(|cx| {
+            state.update(cx, |s, cx| {
+                let setup = NewThread {
+                    parent: Some(ThreadParent::Thread(parent_id)),
+                    ..Default::default()
+                };
+                s.start_thread_with(folder.clone(), None, setup, cx)
+            })
+        });
+        app.update(|cx| {
+            assert_eq!(child.read(cx).scratch, thread.read(cx).scratch);
+            assert!(state.read(cx).projectless.threads.contains(&child));
+            assert!(state.read(cx).project_paths().is_empty());
+        });
+    }
+
+    #[test]
+    fn a_session_never_starts_in_the_root_or_an_unmade_folder() {
+        let id = scratch::new_id();
+        let mut t = Thread::new(scratch::root(), None, None, PermissionMode::Auto);
+        assert!(!t.may_start_here(), "the root");
+        t.cwd = scratch::folder(&id).unwrap();
+        assert!(!t.may_start_here(), "a folder it doesn't hold");
+        t.scratch = Some(id);
+        assert!(!t.may_start_here(), "not made yet");
+        t.scratch_ready = true;
+        assert!(t.may_start_here());
+        assert!(t.can_move_to(&scratch::root()).is_err(), "never moved into the root");
+    }
+
+    /// Create → a file → fork → archive the fork → move the parent → delete
+    /// the parent → restart → delete the fork: the folder and its file stay
+    /// until the last thread holding it is deleted and saved.
+    #[test]
+    fn the_folder_goes_only_with_its_last_holder() {
+        let app = gpui::TestAppContext::single();
+        let project = std::env::temp_dir().join(format!("hal-scratch-move-{}", scratch::new_id()));
+        std::fs::create_dir_all(&project).unwrap();
+        let state = fresh(&app);
+        let parent = chat(&state, &app);
+        touch(&parent, &app);
+        let (pid, sid, folder) = app.update(|cx| {
+            let p = parent.read(cx);
+            (p.id.clone(), p.scratch.clone().unwrap(), p.cwd.clone())
+        });
+        std::fs::write(folder.join("notes.md"), "kept").unwrap();
+
+        let fork = app.update(|cx| state.update(cx, |s, cx| s.fork_thread(&pid, false, cx)));
+        let fork = fork.unwrap();
+        let fid = app.update(|cx| fork.read(cx).id.clone());
+        app.update(|cx| {
+            assert_eq!(fork.read(cx).scratch.as_deref(), Some(sid.as_str()));
+            assert!(state.read(cx).projectless.threads.contains(&fork));
+        });
+        app.update(|cx| state.update(cx, |s, cx| s.archive_thread(&fid, cx))).unwrap();
+        app.update(|cx| {
+            let entry = state.read(cx).archived.iter().find(|a| a.id == fid).cloned().unwrap();
+            assert!(entry.projectless && entry.project.as_os_str().is_empty());
+            assert_eq!(entry.scratch.as_deref(), Some(sid.as_str()));
+        });
+
+        let to = move_folder(&project).unwrap();
+        app.update(|cx| state.update(cx, |s, cx| s.move_thread_to_folder(&pid, &to, cx))).unwrap();
+        app.update(|cx| {
+            let s = state.read(cx);
+            assert!(!s.projectless.threads.contains(&parent));
+            assert_eq!(parent.read(cx).scratch.as_deref(), Some(sid.as_str()), "kept on a move");
+            assert_eq!(parent.read(cx).scratch_folder(), None);
+        });
+
+        app.update(|cx| state.update(cx, |s, cx| s.delete_thread(&pid, cx)));
+        let index = saved(&state, &app);
+        assert!(index.scratch_reclaim.is_empty(), "the archived fork holds it");
+        assert_eq!(std::fs::read_to_string(folder.join("notes.md")).unwrap(), "kept");
+
+        // Restarted (on what was saved): the fork is still archived.
+        let state = app.update(|cx| cx.new(|cx| AppState::new_with(None, index, None, cx)));
+        app.run_until_parked();
+        assert!(folder.join("notes.md").exists());
+        app.update(|cx| state.update(cx, |s, cx| s.delete_thread(&fid, cx)));
+        // Not before the deletion is saved...
+        app.run_until_parked();
+        assert!(folder.exists());
+        let index = saved(&state, &app);
+        // ...and then it goes, and the index forgets it.
+        assert!(!folder.exists());
+        assert_eq!(index.scratch_reclaim, std::slice::from_ref(&sid));
+        let index = saved(&state, &app);
+        assert!(index.scratch_reclaim.is_empty());
+        std::fs::remove_dir_all(&project).ok();
+    }
+
+    /// A removal cut short (the app quit before it ran) runs at the next
+    /// launch, unless a thread holds the folder again.
+    #[test]
+    fn a_removal_cut_short_runs_at_the_next_launch() {
+        let app = gpui::TestAppContext::single();
+        let id = scratch::new_id();
+        let folder = scratch::ensure(&id).unwrap();
+        std::fs::write(folder.join("x"), "x").unwrap();
+        let index = Index { scratch_reclaim: vec![id], ..Index::default() };
+        let _state = app.update(|cx| cx.new(|cx| AppState::new_with(None, index, None, cx)));
+        app.run_until_parked();
+        assert!(!folder.exists());
+    }
+
+    /// A thread whose file can't be read still holds its folder, and the
+    /// group comes back with it in its place.
+    #[test]
+    fn an_unreadable_thread_still_holds_its_folder() {
+        let app = gpui::TestAppContext::single();
+        let (sid, unreadable) = (scratch::new_id(), format!("unreadable-{}", scratch::new_id()));
+        let folder = scratch::ensure(&sid).unwrap();
+        let index = Index {
+            projectless: store::ProjectlessEntry {
+                threads: vec![unreadable.clone()],
+                pinned: Vec::new(),
+            },
+            scratch_holders: BTreeMap::from([(unreadable.clone(), sid.clone())]),
+            // As if its last other holder were deleted.
+            scratch_reclaim: vec![sid.clone()],
+            ..Index::default()
+        };
+        let state = app.update(|cx| cx.new(|cx| AppState::new_with(None, index, None, cx)));
+        app.run_until_parked();
+        assert!(folder.is_dir(), "an unreadable file isn't proof it's gone");
+        let index = saved(&state, &app);
+        assert_eq!(index.projectless.threads, std::slice::from_ref(&unreadable));
+        assert_eq!(index.scratch_holders.get(&unreadable), Some(&sid));
+        assert!(index.scratch_reclaim.is_empty());
+        scratch::remove(&sid, scratch::Removal::Whole).unwrap();
+    }
+
+    /// A database copied into another data dir removes only this data
+    /// dir's folders, never the ones its paths were recorded under.
+    #[test]
+    fn a_copied_database_never_removes_the_originals_folders() {
+        let app = gpui::TestAppContext::single();
+        let sid = scratch::new_id();
+        let original = std::env::temp_dir()
+            .join(format!("hal-original-{}", scratch::new_id()))
+            .join("scratch")
+            .join(&sid);
+        std::fs::create_dir_all(&original).unwrap();
+        std::fs::write(original.join("precious"), "x").unwrap();
+        let tid = scratch::new_id();
+        let entry = ArchivedEntry {
+            id: tid.clone(),
+            title: None,
+            project: PathBuf::new(),
+            preview: String::new(),
+            parent: None,
+            updated_at: 1,
+            archived_at: 1,
+            archive_gen: 1,
+            scratch: Some(sid.clone()),
+            projectless: true,
+        };
+        let index = Index { archived: vec![entry], next_archive_gen: 2, ..Index::default() };
+        let state = app.update(|cx| cx.new(|cx| AppState::new_with(None, index, None, cx)));
+        // Brought back: it works in this data dir's folder for its id.
+        let snapshot = store::ThreadSnapshot {
+            cwd: original.clone(),
+            scratch: Some(sid.clone()),
+            ..serde_json::from_value(serde_json::json!({
+                "id": tid, "title": null, "cwd": "/", "model": null, "mode": "Auto",
+                "session_id": null, "total_cost": 0.0, "created_at": 1, "updated_at": 1,
+                "items": []
+            }))
+            .unwrap()
+        };
+        let thread = app
+            .update(|cx| state.update(cx, |s, cx| s.restore_archived(&tid, snapshot, false, cx)))
+            .unwrap();
+        app.run_until_parked();
+        let here = scratch::folder(&sid).unwrap();
+        app.update(|cx| {
+            assert_eq!(thread.read(cx).cwd, here);
+            assert!(thread.read(cx).may_start_here());
+            assert!(state.read(cx).projectless.threads.contains(&thread));
+        });
+        assert!(here.is_dir(), "made again here");
+        app.update(|cx| state.update(cx, |s, cx| s.delete_thread(&tid, cx)));
+        saved(&state, &app);
+        assert!(!here.exists());
+        assert!(original.join("precious").exists(), "the original's folder is untouched");
+        std::fs::remove_dir_all(original.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    /// An untouched chat that's dropped takes its folder with it if nothing
+    /// was put there, and one that wasn't saved is left for the next launch.
+    #[test]
+    fn an_untouched_chats_empty_folder_goes() {
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        let thread = chat(&state, &app);
+        let (tid, sid, folder) = app.update(|cx| {
+            let t = thread.read(cx);
+            (t.id.clone(), t.scratch.clone().unwrap(), t.cwd.clone())
+        });
+        let index = saved(&state, &app);
+        assert!(index.projectless.threads.is_empty(), "untouched: not kept");
+        assert_eq!(index.scratch_unused, std::slice::from_ref(&sid));
+        app.update(|cx| state.update(cx, |s, cx| s.archive_thread(&tid, cx))).unwrap();
+        app.run_until_parked();
+        assert!(!folder.exists());
+
+        // At a launch, an unused one that's empty goes; one with files stays.
+        let (empty, full) = (scratch::new_id(), scratch::new_id());
+        let empty_dir = scratch::ensure(&empty).unwrap();
+        let full_dir = scratch::ensure(&full).unwrap();
+        std::fs::write(full_dir.join("f"), "x").unwrap();
+        let index = Index { scratch_unused: vec![empty, full.clone()], ..Index::default() };
+        let _state = app.update(|cx| cx.new(|cx| AppState::new_with(None, index, None, cx)));
+        app.run_until_parked();
+        assert!(!empty_dir.exists());
+        assert!(full_dir.join("f").exists());
+        scratch::remove(&full, scratch::Removal::Whole).unwrap();
+    }
+
+    /// The scratch root, its last name in capitals: the same folder to APFS.
+    fn shouted_root() -> PathBuf {
+        let root = scratch::root();
+        root.with_file_name(root.file_name().unwrap().to_string_lossy().to_uppercase())
+    }
+
+    /// The scratch root spelled through `/private` (or without it): the
+    /// temp dir tests use is under `/var`.
+    fn private_root() -> PathBuf {
+        let root = scratch::root();
+        match root.strip_prefix("/private") {
+            Ok(rest) => Path::new("/").join(rest),
+            Err(_) => Path::new("/private").join(root.strip_prefix("/").unwrap()),
+        }
+    }
+
+    #[test]
+    fn the_root_is_never_a_project_however_its_spelled() {
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        std::fs::create_dir_all(scratch::root()).unwrap();
+        let spellings = [
+            scratch::root(),
+            shouted_root(),
+            private_root(),
+            scratch::root().join("x/.."),
+            scratch::root().join(scratch::new_id()).join(".."),
+        ];
+        for path in spellings {
+            app.update(|cx| state.update(cx, |s, cx| s.add_project(path.clone(), cx)));
+            app.run_until_parked();
+            app.update(|cx| {
+                let s = state.read(cx);
+                assert!(s.project_paths().is_empty(), "{} became a project", path.display());
+                let t = s.projectless.threads[0].read(cx);
+                assert!(matches!(scratch::place(&t.cwd), scratch::Place::Folder(_)));
+            });
+        }
+        // Nor is a chat's folder, nor somewhere a move leads into the root.
+        let thread = app.update(|cx| {
+            state.update(cx, |s, cx| s.add_project(std::env::temp_dir(), cx));
+            state.read(cx).projects[0].threads[0].clone()
+        });
+        let id = app.update(|cx| thread.read(cx).id.clone());
+        let into = move_folder(&shouted_root()).unwrap();
+        app.update(|cx| {
+            let s = state.read(cx);
+            assert!(s.check_move(&id, &into, cx).is_err());
+            assert!(s.check_move(&id, &private_root(), cx).is_err());
+        });
+    }
+
+    #[test]
+    fn a_path_in_a_chats_folder_is_that_chat_by_any_spelling() {
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        let thread = chat(&state, &app);
+        let (id, folder) = app.update(|cx| {
+            let t = thread.read(cx);
+            (t.scratch.clone().unwrap(), t.cwd.clone())
+        });
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        let shouted = shouted_root().join(id.to_uppercase()).join("sub");
+        assert_eq!(scratch::place(&shouted), scratch::Place::Folder(id.clone()));
+        assert_eq!(scratch::resolve_place(&shouted).1, scratch::Place::Folder(id.clone()));
+        let joined = app.update(|cx| {
+            state.update(cx, |s, cx| {
+                s.start_thread_with(scratch::resolve(&shouted), None, NewThread::default(), cx)
+            })
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            assert_eq!(joined.read(cx).scratch.as_deref(), Some(id.as_str()));
+            assert!(state.read(cx).projectless.threads.contains(&joined));
+            assert!(state.read(cx).project_paths().is_empty());
+        });
+    }
+
+    #[test]
+    fn nothing_moves_to_a_worktree_of_a_repository_in_a_chats_folder() {
+        let git = crate::git::tests::git;
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        let chat = chat(&state, &app);
+        let repo = app.update(|cx| chat.read(cx).cwd.join("repo"));
+        std::fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let elsewhere = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("hal-wt-{}", scratch::new_id()));
+        git(&repo, &["worktree", "add", "-q", elsewhere.to_str().unwrap()]);
+        let project = elsewhere.with_file_name(format!("hal-project-{}", scratch::new_id()));
+        std::fs::create_dir(&project).unwrap();
+        let thread = app.update(|cx| {
+            state.update(cx, |s, cx| s.add_project(project.clone(), cx));
+            state.read(cx).projects[0].threads[0].clone()
+        });
+        let id = app.update(|cx| thread.read(cx).id.clone());
+        let to = move_folder(&elsewhere).unwrap();
+        let moved =
+            app.update(|cx| state.update(cx, |s, cx| s.move_thread_to_folder(&id, &to, cx)));
+        assert!(moved.is_err(), "its main checkout is in a chat's folder");
+        app.update(|cx| {
+            assert_eq!(thread.read(cx).cwd, project);
+            assert_eq!(state.read(cx).project_paths(), std::slice::from_ref(&project));
+        });
+        drop(std::fs::remove_dir_all(&elsewhere));
+        drop(std::fs::remove_dir_all(&project));
+    }
+
+    #[test]
+    fn an_import_from_a_chats_folder_gets_a_folder_of_its_own() {
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        let thread = chat(&state, &app);
+        let theirs = app.update(|cx| thread.read(cx).cwd.clone());
+        // The folder found for it is never the chat's, nor a project.
+        let folder = import_folder(&theirs, Some(&theirs), None).unwrap();
+        assert!(folder.cwd.is_none() && folder.note.is_some());
+        let conversation: import::Conversation =
+            serde_json::from_value(serde_json::json!({ "cwd": theirs, "items": [] })).unwrap();
+        let origin = ImportOrigin { plugin: "hal.import".into(), id: "x".into(), session: None };
+        let id = app.update(|cx| {
+            state.update(cx, |s, cx| s.import_thread(origin, conversation, folder, cx))
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            let s = state.read(cx);
+            assert!(s.project_paths().is_empty());
+            let imported = s.thread(&id, cx).unwrap();
+            assert!(s.projectless.threads.contains(&imported));
+            let t = imported.read(cx);
+            assert_ne!(t.cwd, theirs);
+            assert!(t.scratch.is_some() && t.may_start_here());
+        });
+    }
+
+    #[test]
+    fn an_index_with_the_root_as_a_project_has_no_such_project() {
+        let app = gpui::TestAppContext::single();
+        std::fs::create_dir_all(scratch::root()).unwrap();
+        let index = Index {
+            projects: vec![store::ProjectEntry {
+                path: shouted_root(),
+                ..serde_json::from_value(serde_json::json!({ "path": "/", "threads": [] })).unwrap()
+            }],
+            ..Index::default()
+        };
+        let state = app.update(|cx| cx.new(|cx| AppState::new_with(None, index, None, cx)));
+        app.run_until_parked();
+        app.update(|cx| assert!(state.read(cx).project_paths().is_empty()));
+    }
+
+    #[test]
+    fn a_fresh_profile_opens_in_a_chat_with_no_project() {
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        app.run_until_parked();
+        app.update(|cx| {
+            let s = state.read(cx);
+            assert!(s.project_paths().is_empty());
+            assert_eq!(s.projectless.threads.len(), 1);
+            let active = s.active.clone().expect("a chat to write in");
+            assert_eq!(s.projectless.threads[0], active);
+            assert!(active.read(cx).may_start_here());
+        });
+    }
+
+    #[test]
+    fn a_chat_whose_folder_lands_after_the_user_moved_on_isnt_added() {
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        app.run_until_parked();
+        let first = app.update(|cx| state.read(cx).projectless.threads[0].clone());
+        app.update(|cx| {
+            first.update(cx, |t, _| {
+                t.push_for_test(ItemKind::Notice { text: "hi".into(), error: false })
+            })
+        });
+        // Asked for, then into a thread on another computer before the
+        // folder is there: the user stays where they went.
+        app.update(|cx| {
+            state.update(cx, |s, cx| {
+                s.new_projectless_thread(&[], cx);
+                s.remote_active = Some("remote:computer:thread".into());
+            })
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            let s = state.read(cx);
+            assert_eq!(s.projectless.threads, std::slice::from_ref(&first));
+            assert_eq!(s.remote_active.as_deref(), Some("remote:computer:thread"));
+        });
+    }
+
+    #[test]
+    fn removing_the_last_project_opens_a_chat_with_no_project() {
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        app.run_until_parked();
+        let project = std::env::temp_dir().canonicalize().unwrap();
+        app.update(|cx| state.update(cx, |s, cx| s.add_project(project.clone(), cx)));
+        let chat = app.update(|cx| state.read(cx).projectless.threads[0].clone());
+        app.update(|cx| {
+            assert_ne!(state.read(cx).active.as_ref(), Some(&chat), "in the project now");
+            state.update(cx, |s, cx| s.remove_project(&project, cx)).unwrap();
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            let s = state.read(cx);
+            assert!(s.project_paths().is_empty());
+            // The untouched chat there already, not another.
+            assert_eq!(s.projectless.threads, std::slice::from_ref(&chat));
+            assert_eq!(s.active.as_ref(), Some(&chat));
+        });
+    }
+
+    #[test]
+    fn a_restart_goes_back_to_the_untouched_chat_rather_than_making_another() {
+        let app = gpui::TestAppContext::single();
+        let state = fresh(&app);
+        app.run_until_parked();
+        let (chat, id) = app.update(|cx| {
+            let chat = state.read(cx).active.clone().unwrap();
+            let id = chat.read(cx).id.clone();
+            (chat, id)
+        });
+        // Restarting in place keeps the threads on screen, untouched ones too.
+        let index = app.update(|cx| {
+            state.update(cx, |s, cx| {
+                let batch = s.collect_save(true, std::slice::from_ref(&id), cx);
+                serde_json::from_slice::<Index>(&batch.index.unwrap()).unwrap()
+            })
+        });
+        assert_eq!(index.projectless.threads, std::slice::from_ref(&id));
+        assert_eq!(index.active_thread.as_deref(), Some(id.as_str()));
+        assert!(index.scratch_unused.is_empty(), "its folder stays");
+        // With it back and nothing active, launching goes to it.
+        app.update(|cx| {
+            state.update(cx, |s, cx| {
+                s.active = None;
+                s.open_somewhere(cx);
+            })
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            let s = state.read(cx);
+            assert_eq!(s.projectless.threads, std::slice::from_ref(&chat));
+            assert_eq!(s.active.as_ref(), Some(&chat));
+        });
+    }
+
+    /// Indexes and archive entries saved before projectless chats load as
+    /// they were.
+    #[test]
+    fn old_indexes_load_unchanged() {
+        let old = r#"{"projects":[{"path":"/p","threads":["a"]}],"active_thread":"a",
+            "archived":[{"id":"b","title":null,"project":"/p","updated_at":1,"archived_at":2}]}"#;
+        let index: Index = serde_json::from_str(old).unwrap();
+        assert!(index.projectless.threads.is_empty() && index.scratch_holders.is_empty());
+        assert!(index.scratch_reclaim.is_empty() && index.scratch_unused.is_empty());
+        assert!(index.archived[0].scratch.is_none() && !index.archived[0].projectless);
+        // Saved again with nothing new, it has none of the new fields.
+        let json = String::from_utf8(store::encode_index(&index).unwrap()).unwrap();
+        for field in ["projectless", "scratch"] {
+            assert!(!json.contains(field), "{json}");
+        }
+        let thread: store::ThreadSnapshot = serde_json::from_value(serde_json::json!({
+            "id": "a", "title": null, "cwd": "/p", "model": null, "mode": "Auto",
+            "session_id": null, "total_cost": 0.0, "created_at": 1, "updated_at": 1, "items": []
+        }))
+        .unwrap();
+        assert!(thread.scratch.is_none() && thread.scratch_pending.is_none());
     }
 }

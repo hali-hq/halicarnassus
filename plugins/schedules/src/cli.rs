@@ -51,7 +51,9 @@ next open, unless `--skip-late` says to skip it when it's more than a day late.
 
 ## Options
 
-- `--cwd <folder>`: where runs start. Defaults to your thread's folder.
+- `--cwd <folder>`: where runs start. Defaults to your thread's folder. From a chat with no
+  project, each run is a new chat with no project, in a new folder of its own (so no
+  `--worktree`); `--cwd` makes it run in that folder instead.
 - `--model <model>`, `--effort <level>`: e.g. `haiku` and `low` for a cheap frequent check.
   `<provider>:<model>` runs on another agent provider.
 - Runs always start in auto mode (there's no `--mode`). Your own thread's deny and ask rules
@@ -209,7 +211,7 @@ fn show(p: &Schedules, ix: usize) -> String {
     let mut out = format!("{} “{}”\n", s.id, s.name);
     let line = |out: &mut String, k: &str, v: &str| out.push_str(&format!("  {k}: {v}\n"));
     line(&mut out, "when", &s.when);
-    line(&mut out, "folder", &s.cwd);
+    line(&mut out, "folder", s.folder());
     line(
         &mut out,
         "state",
@@ -439,11 +441,14 @@ fn add(p: &mut Schedules, args: &[String], caller: &Caller) -> Result<String, St
         add_missing(&mut deny, vec![DEFAULT_DENY.to_owned()]);
     }
     let limits = Limits::of(caller);
+    // Made from a chat with no project: so is each run, in a new folder.
+    let projectless = o.cwd.is_none() && from_projectless(caller);
     let mut s = Schedule {
         name: o.name.ok_or("Give it a name (--name).")?,
         when: o.when.ok_or("Say when it runs (--when).")?,
         prompt: o.prompt.ok_or("Give it a prompt (--prompt).")?,
-        cwd: o.cwd.unwrap_or_else(|| caller.cwd.clone()),
+        cwd: if projectless { String::new() } else { o.cwd.unwrap_or_else(|| caller.cwd.clone()) },
+        projectless,
         model: o.model.filter(|m| !m.is_empty()),
         effort: o.effort.filter(|e| !e.is_empty()),
         worktree: o.worktree.unwrap_or(false),
@@ -481,8 +486,10 @@ fn edit(p: &mut Schedules, ix: usize, args: &[String], caller: &Caller) -> Resul
     if let Some(v) = o.prompt {
         s.prompt = v;
     }
+    // A folder makes it an ordinary schedule, running there.
     if let Some(v) = o.cwd {
         s.cwd = v;
+        s.projectless = false;
     }
     if let Some(v) = o.model {
         s.model = Some(v).filter(|m| !m.is_empty());
@@ -529,6 +536,40 @@ fn edit(p: &mut Schedules, ix: usize, args: &[String], caller: &Caller) -> Resul
     }
     p.put(s)?;
     Ok(format!("Updated “{}”.\n{}", p.list[ix].name, show(p, ix)))
+}
+
+/// Whether `caller` is a chat with no project (or, not from a thread, runs
+/// in one's folder): a schedule it makes runs as such chats.
+fn from_projectless(caller: &Caller) -> bool {
+    let chats = host::projectless().threads;
+    if chats.is_empty() {
+        return false;
+    }
+    let folders: Vec<String> = match caller.thread {
+        Some(_) => Vec::new(),
+        None => {
+            host::threads().into_iter().filter(|t| chats.contains(&t.id)).map(|t| t.cwd).collect()
+        }
+    };
+    is_projectless_caller(caller.thread.as_deref(), &caller.cwd, &chats, &folders)
+}
+
+/// [`from_projectless`]'s rule: the calling thread is one of `chats`, or,
+/// with no thread, `cwd` is in one of their `folders`.
+fn is_projectless_caller(
+    thread: Option<&str>,
+    cwd: &str,
+    chats: &[String],
+    folders: &[String],
+) -> bool {
+    match thread {
+        Some(t) => chats.iter().any(|c| c == t),
+        None => folders.iter().any(|f| {
+            let f = f.trim_end_matches('/');
+            !f.is_empty()
+                && cwd.strip_prefix(f).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -607,6 +648,20 @@ mod tests {
         let asking = Limits { ask: vec!["hal(thread new)".into()], ..Default::default() };
         let s = Schedule { ask: vec!["hal(thread new)".into()], ..Default::default() };
         assert!(asking.allow(&s).is_err());
+    }
+
+    #[test]
+    fn a_chat_with_no_project_is_told_by_its_thread_or_its_folder() {
+        let chats = vec!["chat".to_owned()];
+        let folders = vec!["/data/scratch/abc".to_owned()];
+        // From a thread: whether it's one of them.
+        assert!(is_projectless_caller(Some("chat"), "/anywhere", &chats, &[]));
+        assert!(!is_projectless_caller(Some("t1"), "/data/scratch/abc", &chats, &[]));
+        // Not from a thread: whether it runs in one's folder.
+        assert!(is_projectless_caller(None, "/data/scratch/abc", &chats, &folders));
+        assert!(is_projectless_caller(None, "/data/scratch/abc/sub", &chats, &folders));
+        assert!(!is_projectless_caller(None, "/data/scratch/abcd", &chats, &folders));
+        assert!(!is_projectless_caller(None, "/Users/me/app", &chats, &folders));
     }
 
     #[test]

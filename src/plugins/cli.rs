@@ -238,7 +238,8 @@ hal: drive the running Halicarnassus app.
 
   hal query [--format json|csv] <SQL>  run one read-only SELECT on saved conversation data (WITH is supported).
                                     JSON returns column names and positional rows. CSV includes a header.
-                                    thread_stats: id, title, provider, cwd, project, archived, created_at, updated_at.
+                                    thread_stats: id, title, provider, cwd, project, archived, created_at, updated_at
+                                    (project '' for a conversation with no project).
                                     turn_usage: per-turn reconciled usage & coverage (thread_id, thread_title, cwd,
                                     project, archived, turn_index, turn_id, user_item_id, end_item_id, provider,
                                     requested_model, resolved_model, models, effort, status, submitted_at_ms,

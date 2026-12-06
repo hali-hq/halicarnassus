@@ -27,6 +27,7 @@ mod preview;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use hal_sdk::util::file_url;
 use hal_sdk::{
     interests::{self, Interest, Topic},
     panes::Panes,
@@ -1156,22 +1157,6 @@ fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// `file://` URL for an absolute path, percent-encoding what URLs don't allow.
-fn file_url(path: &str) -> String {
-    let mut url = String::from("file://");
-    for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            url.push(byte as char);
-        } else {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            url.push('%');
-            url.push(char::from(HEX[usize::from(byte >> 4)]));
-            url.push(char::from(HEX[usize::from(byte & 0xf)]));
-        }
-    }
-    url
-}
-
 /// "1.4 MB", in powers of 1000 like Finder.
 fn format_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
@@ -1250,10 +1235,5 @@ mod tests {
         assert_eq!(format_bytes(512), "512 bytes");
         assert_eq!(format_bytes(1_929_090_000), "1.9 GB");
         assert_eq!(group(12345678), "12,345,678");
-    }
-
-    #[test]
-    fn encodes_file_urls() {
-        assert_eq!(file_url("/Users/me/My Docs/ü.txt"), "file:///Users/me/My%20Docs/%C3%BC.txt");
     }
 }

@@ -10,12 +10,16 @@ use turso_parser::{
 };
 
 // The project index includes archived threads and maps worktrees to their parent project.
-// A retained but unlisted thread has a NULL project.
+// A conversation with no project (live or archived) has the project '' and a retained but
+// unlisted thread a NULL one.
 pub(super) const THREAD_STATS_VIEW: &str = "CREATE TEMP VIEW thread_stats AS
     WITH membership AS (
       SELECT json_extract(p.value,'$.path') AS project, t.value AS id, 0 AS archived
       FROM settings s, json_each(s.value,'$.projects') p, json_each(p.value,'$.threads') t
       WHERE s.key='index'
+      UNION ALL
+      SELECT '', t.value, 0
+      FROM settings s, json_each(s.value,'$.projectless.threads') t WHERE s.key='index'
       UNION ALL
       SELECT json_extract(a.value,'$.project'), json_extract(a.value,'$.id'), 1
       FROM settings s, json_each(s.value,'$.archived') a WHERE s.key='index'
@@ -287,8 +291,8 @@ mod tests {
                 .await
                 .unwrap();
             writer.execute_batch(database::TURNS_SCHEMA).await.unwrap();
-            writer.execute_batch(r#"INSERT INTO settings VALUES ('index','{"projects":[{"path":"/p","threads":["a"]}],"archived":[{"id":"b","project":"/q"}]}');
-                INSERT INTO threads VALUES ('a','{"created_at":1609459200}'),('b','{"provider":"hal.codex"}'),('c','{}');"#).await.unwrap();
+            writer.execute_batch(r#"INSERT INTO settings VALUES ('index','{"projects":[{"path":"/p","threads":["a"]}],"projectless":{"threads":["d"]},"archived":[{"id":"b","project":"/q"}]}');
+                INSERT INTO threads VALUES ('a','{"created_at":1609459200}'),('b','{"provider":"hal.codex"}'),('c','{}'),('d','{}');"#).await.unwrap();
             drop(writer);
             let query = |sql| execute(&db, sql, "json");
             let stats = query("WITH all_threads AS (SELECT * FROM thread_stats) SELECT id,project,archived,provider FROM all_threads ORDER BY id").await.unwrap();
@@ -297,7 +301,8 @@ mod tests {
                 json!([
                     ["a", "/p", 0, "hal.claude"],
                     ["b", "/q", 1, "hal.codex"],
-                    ["c", null, 0, "hal.claude"]
+                    ["c", null, 0, "hal.claude"],
+                    ["d", "", 0, "hal.claude"]
                 ])
             );
             let grouped = query("SELECT date(created_at,'unixepoch','localtime') AS day, provider, count(*) FROM thread_stats GROUP BY day,provider").await.unwrap();
@@ -336,7 +341,7 @@ mod tests {
                     &query("SELECT count(*) FROM threads").await.unwrap()
                 )
                 .unwrap()["rows"],
-                json!([[3]])
+                json!([[4]])
             );
         });
     }

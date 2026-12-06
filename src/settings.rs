@@ -249,6 +249,12 @@ pub fn auto_archive_after(path: &Path) -> Option<u64> {
     archive_after(own, on, global)
 }
 
+/// [`auto_archive_after`] for threads with no project: the app-wide setting.
+pub fn global_auto_archive_after() -> Option<u64> {
+    let (on, global) = get(|s| (s.auto_archive, s.auto_archive_hours));
+    archive_after(None, on, global)
+}
+
 /// [`auto_archive_after`] from a project's own setting (`own`) and the
 /// app-wide one (`on`, `global` hours).
 fn archive_after(own: Option<u32>, on: bool, global: u32) -> Option<u64> {

@@ -32,6 +32,7 @@ mod processes;
 mod project;
 mod project_icon;
 mod remote;
+mod scratch;
 mod settings;
 mod skill_front;
 mod skills;
@@ -149,6 +150,8 @@ fn main() {
     }
     // After a restart in place, carry on where we were (not in a new thread).
     let explicit = if handoff::restarted() { None } else { explicit_project() };
+    // Where the scratch root really is, for `scratch::place` from now on.
+    scratch::learn_root();
 
     handoff::mark("main");
     let headless = headless();
@@ -327,7 +330,9 @@ fn quit_on_signals(cx: &mut App) {
 /// A project passed on the command line (`halicarnassus [--headless] [path]`).
 fn explicit_project() -> Option<PathBuf> {
     let arg = std::env::args_os().skip(1).find(|arg| arg != HEADLESS_ARG)?;
-    let path = PathBuf::from(arg).canonicalize().ok()?;
+    // Resolved as the scratch root is too, so the scratch root (or a
+    // chat's folder) under any spelling is seen as one: never a project.
+    let path = scratch::resolve(&PathBuf::from(arg).canonicalize().ok()?);
     path.is_dir().then_some(path)
 }
 

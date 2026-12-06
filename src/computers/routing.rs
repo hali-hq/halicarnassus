@@ -683,7 +683,7 @@ fn effect_paths(effect: &Effect) -> Vec<&str> {
         }
         Effect::NewThread(Some(cwd)) | Effect::NewPaneThread(Some(cwd)) => vec![cwd],
         Effect::ImportAttachments(_, paths, ..) => paths.iter().map(String::as_str).collect(),
-        Effect::StartThread { cwd, .. } => vec![path(cwd)],
+        Effect::StartThread { cwd, .. } => cwd.as_deref().map(path).into_iter().collect(),
         Effect::Send { attachments, .. } | Effect::QueueMessage { attachments, .. } => {
             attachments.iter().map(|a| a.path.as_str()).collect()
         }

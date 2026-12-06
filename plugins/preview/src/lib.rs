@@ -17,8 +17,7 @@
 //! The panel is also a viewer for `hal.preview:<path>` references, which
 //! keeps it out of pane pickers and lets a pane show one file.
 
-use std::fmt::Write as _;
-
+use hal_sdk::util::file_url;
 use hal_sdk::{
     interests::{self, Interest, Topic},
     *,
@@ -935,20 +934,6 @@ fn extension(path: &str) -> String {
     file_name(path).rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).unwrap_or_default()
 }
 
-/// A `file://` URL for an absolute path, with everything but unreserved
-/// characters and `/` percent-encoded.
-fn file_url(path: &str) -> String {
-    let mut url = String::from("file://");
-    for &byte in path.as_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            url.push(char::from(byte));
-        } else {
-            let _ = write!(url, "%{byte:02X}");
-        }
-    }
-    url
-}
-
 export_plugin!(Preview);
 
 #[cfg(test)]
@@ -963,11 +948,6 @@ mod tests {
         assert_eq!(Kind::of("/a/doc.pdf"), Kind::Document);
         assert_eq!(Kind::of("/a/notes"), Kind::Other);
         assert_eq!(Kind::of("/a.dir/notes"), Kind::Other);
-    }
-
-    #[test]
-    fn urls_are_encoded() {
-        assert_eq!(file_url("/tmp/a b/ü#1.mp4"), "file:///tmp/a%20b/%C3%BC%231.mp4");
     }
 
     #[test]

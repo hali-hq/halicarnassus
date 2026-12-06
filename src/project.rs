@@ -52,6 +52,8 @@ pub struct ProjectInfo {
     walked_at: Option<Instant>,
     /// A walk is put off (see `changed`) and a timer will start it.
     deferred: bool,
+    /// Its file watch, to end it when the folder goes ([`forget_under`]).
+    watch_id: Option<watcher::WatchId>,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -95,8 +97,13 @@ pub fn ensure(path: &Path, cx: &mut App) {
     if start_watch {
         let root = path.to_owned();
         let handler: watcher::Handler = Rc::new(move |change, cx| changed(&root, change, cx));
-        if let Err(err) = watcher::watch(path, Scope::Project, handler, cx) {
-            watch_failed(path, &err, cx);
+        match watcher::watch(path, Scope::Project, handler, cx) {
+            Ok(id) => {
+                if let Some(info) = cx.default_global::<Projects>().0.get_mut(path) {
+                    info.watch_id = Some(id);
+                }
+            }
+            Err(err) => watch_failed(path, &err, cx),
         }
     }
     let root = path.to_owned();
@@ -413,6 +420,28 @@ fn too_broad(path: &Path) -> bool {
     path.parent().is_none() || std::env::var_os("HOME").is_some_and(|home| path == home)
 }
 
+/// Drop the file index and watch of `folder` and every folder in it: the
+/// folder is gone (a conversation's scratch folder, removed).
+pub fn forget_under(folder: &Path, cx: &mut App) {
+    let Some(projects) = cx.try_global::<Projects>() else { return };
+    let gone: Vec<PathBuf> =
+        projects.0.keys().filter(|path| path.starts_with(folder)).cloned().collect();
+    if gone.is_empty() {
+        return;
+    }
+    let mut watches = Vec::new();
+    cx.update_global::<Projects, _>(|projects, _| {
+        for path in &gone {
+            if let Some(info) = projects.0.remove(path) {
+                watches.extend(info.watch_id);
+            }
+        }
+    });
+    for id in watches {
+        watcher::unwatch(id, cx);
+    }
+}
+
 fn watch_failed(root: &Path, err: &str, cx: &mut App) {
     log!("[project] can't watch {}; re-indexing it when asked: {err}", root.display());
     if let Some(info) = cx.default_global::<Projects>().0.get_mut(root) {
@@ -457,6 +486,11 @@ fn update(root: &Path, change: Change, cx: &mut App) {
 fn indexed(root: &Path, outcome: Outcome, cx: &mut App) {
     let mut pending = None;
     let mut announce = outcome.relevant;
+    let known = cx.try_global::<Projects>().is_some_and(|p| p.0.contains_key(root));
+    if !known {
+        // Forgotten meanwhile ([`forget_under`]): its folder is gone.
+        return;
+    }
     cx.update_global::<Projects, _>(|projects, _| {
         let info = projects.0.entry(root.to_owned()).or_default();
         if let Some(files) = outcome.files {

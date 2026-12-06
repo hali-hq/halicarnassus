@@ -1,8 +1,9 @@
 //! A new thread's project menu: which project (folder) it starts in, and a
 //! menu to move it to another one, or to any folder through the system's
-//! picker, before its first message (`move-thread-to-folder`). ⌥O or a click
-//! on the greeting's project name (`project-menu`) opens it; typing filters,
-//! ↑/↓ and Enter pick, Escape closes.
+//! picker, before its first message (`move-thread-to-folder`), or to start
+//! a chat with no project instead. ⌥O or a click on the greeting's project
+//! name (`project-menu`) opens it; typing filters, ↑/↓ and Enter pick,
+//! Escape closes.
 
 use hal_sdk::ui::{self, FilterAction};
 
@@ -20,12 +21,20 @@ pub(crate) fn filter_id(thread: &str) -> String {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Row<'a> {
     Project(&'a Project),
+    /// No project: a chat in a folder the app makes for it.
+    NoProject,
     /// Pick any folder with the system's picker.
     OpenFolder,
 }
 
+/// What [`Row::NoProject`] is called.
+const NO_PROJECT: &str = "No project";
+/// What typing finds [`Row::NoProject`] by.
+const NO_PROJECT_KEYWORDS: &str = "No project projectless scratch chat";
+
 /// What the menu lists: the projects matching `query` (best first; all of
-/// them in the sidebar's order when nothing's typed), then "Open folder…".
+/// them in the sidebar's order when nothing's typed), then "No project"
+/// (when it matches too), then "Open folder…".
 pub(crate) fn rows<'a>(projects: &'a [Project], query: &str) -> Vec<Row<'a>> {
     let query = query.trim();
     let mut out: Vec<Row> = if query.is_empty() {
@@ -44,6 +53,9 @@ pub(crate) fn rows<'a>(projects: &'a [Project], query: &str) -> Vec<Row<'a>> {
         scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
         scored.into_iter().map(|(_, p)| Row::Project(p)).collect()
     };
+    if query.is_empty() || util::fuzzy_score(query, NO_PROJECT_KEYWORDS).is_some() {
+        out.push(Row::NoProject);
+    }
     out.push(Row::OpenFolder);
     out
 }
@@ -51,6 +63,16 @@ pub(crate) fn rows<'a>(projects: &'a [Project], query: &str) -> Vec<Row<'a>> {
 /// The project thread `id` is in.
 pub(crate) fn current<'a>(projects: &'a [Project], id: &str) -> Option<&'a Project> {
     projects.iter().find(|p| p.threads.iter().any(|t| t == id))
+}
+
+/// Whether `row` is where a thread is now: its project (`here`), or "No
+/// project" for a chat with none (`projectless`).
+fn is_current(row: Row, here: Option<&Project>, projectless: bool) -> bool {
+    match row {
+        Row::Project(p) => here.is_some_and(|c| c.path == p.path),
+        Row::NoProject => projectless,
+        Row::OpenFolder => false,
+    }
 }
 
 impl Composer {
@@ -66,13 +88,10 @@ impl Composer {
             return;
         }
         let projects = host::projects();
-        let initial = current(&projects, thread)
-            .and_then(|c| {
-                rows(&projects, "")
-                    .iter()
-                    .position(|r| matches!(r, Row::Project(p) if p.path == c.path))
-            })
-            .unwrap_or(0);
+        let here = current(&projects, thread);
+        let projectless = is_projectless(thread);
+        let initial =
+            rows(&projects, "").iter().position(|r| is_current(*r, here, projectless)).unwrap_or(0);
         self.close_menus();
         self.project_menu.open(filter_id(thread), initial);
         self.menu = Some((thread.to_owned(), Menu::Project));
@@ -121,6 +140,13 @@ impl Composer {
                     move_to(thread, &p.path);
                 }
             }
+            // An untouched thread (all this menu is for) is disposable: a
+            // new chat takes its place, and it's left as it is.
+            Row::NoProject => {
+                if !is_projectless(thread) {
+                    host::new_projectless_thread(false);
+                }
+            }
             Row::OpenFolder => host::pick_folder(&format!("{PICKED}{thread}"), "Start Thread Here"),
         }
         self.close_project_menu(thread);
@@ -129,22 +155,20 @@ impl Composer {
     /// The menu itself, anchored above the composer card when open.
     pub(crate) fn project_menu(&self, thread: &str) -> El {
         let projects = host::projects();
-        let here = current(&projects, thread).map(|p| p.path.as_str());
+        let here = current(&projects, thread);
+        let projectless = is_projectless(thread);
         let picked = self.project_menu.picked();
         let items =
             rows(&projects, self.project_menu.query()).into_iter().enumerate().map(|(ix, row)| {
-                let (glyph, label, detail, selected) = match row {
-                    Row::Project(p) => {
-                        ("folder", p.name.clone(), tilde(&p.path), here == Some(p.path.as_str()))
-                    }
-                    Row::OpenFolder => {
-                        ("folder-open", "Open folder…".to_owned(), String::new(), false)
-                    }
+                let (glyph, label, detail) = match row {
+                    Row::Project(p) => ("folder", p.name.clone(), tilde(&p.path)),
+                    Row::NoProject => ("message", NO_PROJECT.to_owned(), String::new()),
+                    Row::OpenFolder => ("folder-open", "Open folder…".to_owned(), String::new()),
                 };
                 ui::menu_item(label)
                     .icon(glyph)
                     .detail(detail)
-                    .selected(selected)
+                    .selected(is_current(row, here, projectless))
                     .highlighted(ix == picked)
                     .on_click(format!("project:{ix}:{thread}"))
             });
@@ -177,6 +201,11 @@ pub(crate) fn move_to(thread: &str, folder: &str) {
     }
 }
 
+/// Whether `thread` is a chat with no project.
+pub(crate) fn is_projectless(thread: &str) -> bool {
+    host::projectless().threads.iter().any(|t| t == thread)
+}
+
 /// `path` with the home folder as `~`.
 pub(crate) fn tilde(path: &str) -> String {
     let home = host::home_dir();
@@ -207,6 +236,7 @@ mod tests {
         rows.iter()
             .map(|r| match r {
                 Row::Project(p) => p.name.clone(),
+                Row::NoProject => "none".to_owned(),
                 Row::OpenFolder => "…".to_owned(),
             })
             .collect()
@@ -215,8 +245,8 @@ mod tests {
     #[test]
     fn lists_every_project_then_open_folder() {
         let projects = [project("/a/alpha", "alpha", &["t1"]), project("/b/beta", "beta", &[])];
-        assert_eq!(names(&rows(&projects, "")), ["alpha", "beta", "…"]);
-        assert_eq!(names(&rows(&[], "")), ["…"]);
+        assert_eq!(names(&rows(&projects, "")), ["alpha", "beta", "none", "…"]);
+        assert_eq!(names(&rows(&[], "")), ["none", "…"]);
     }
 
     #[test]
@@ -230,6 +260,25 @@ mod tests {
         assert_eq!(names(&rows(&projects, "beta")), ["beta", "tools", "…"]);
         // Nothing matches: only Open folder… is left.
         assert_eq!(names(&rows(&projects, "zzz")), ["…"]);
+        // "No project" is found by what it's called.
+        for query in ["no project", "projectless", "scratch"] {
+            assert_eq!(names(&rows(&projects, query)), ["none", "…"]);
+        }
+    }
+
+    #[test]
+    fn a_chat_with_no_project_has_no_project_as_its_current_row() {
+        let projects = [project("/a", "alpha", &["t1"])];
+        let alpha = Row::Project(&projects[0]);
+        // In a project: that one.
+        let here = current(&projects, "t1");
+        assert!(is_current(alpha, here, false));
+        assert!(!is_current(Row::NoProject, here, false));
+        // A chat with no project: "No project".
+        let here = current(&projects, "chat");
+        assert!(!is_current(alpha, here, true));
+        assert!(is_current(Row::NoProject, here, true));
+        assert!(!is_current(Row::OpenFolder, here, true));
     }
 
     #[test]

@@ -58,6 +58,7 @@ impl Tiling {
         self.query = None;
         self.confirm_close = None;
         self.awaiting_thread = None;
+        self.split_for_thread = None;
         self.added = None;
         self.resize = None;
 

@@ -216,6 +216,27 @@ fn a_new_thread_fills_the_pane_waiting_for_it() {
 }
 
 #[test]
+fn a_new_chat_with_no_project_gets_its_pane_when_it_arrives() {
+    let mut t = Tiling::default();
+    let before = t.pane_ids().len();
+    t.split_for_thread = Some(3);
+    assert!(t.awaits_thread());
+    // Nothing split while its folder is made: a failure leaves no pane.
+    assert_eq!(t.pane_ids().len(), before);
+    assert!(t.thread_activated_with("chat", |_| true));
+    let pane = t.showing("thread:chat").expect("a pane for the chat");
+    assert_eq!(t.pane_ids().len(), before + 1);
+    assert_eq!((t.focused, t.split_for_thread), (pane, None));
+    // A chat already on screen (clicked in the sidebar after a folder that
+    // never came) isn't split beside it again, and isn't waited for after.
+    t.split_for_thread = Some(3);
+    t.awaiting_thread = Some(pane);
+    t.thread_activated_with("chat", |_| true);
+    assert_eq!(t.pane_ids().len(), before + 1);
+    assert_eq!(t.split_for_thread, None);
+}
+
+#[test]
 fn a_new_thread_replaces_the_focused_panel() {
     let mut t = Tiling::default();
     let tasks = "panel:me.tasks/tasks";
@@ -492,20 +513,20 @@ fn new_thread_target_precedence_honors_explicit_then_workspace_tag_then_pane_and
 
     // 1. Explicit project argument wins over workspace tag and pane thread.
     assert_eq!(
-        t.resolve_new_thread_target(Some("/repo-c"), 3, project_of, || unreachable!()),
+        t.resolve_new_thread_target(Some("/repo-c"), 3, project_of, |_| false, || unreachable!()),
         NewThreadTarget::Project("/repo-c".into())
     );
 
     // 2. T-erhi: workspace tag (/repo-a) wins even when the focused pane shows
     //    a foreign thread from /repo-b (for both new_thread_pane and new_thread_in).
     assert_eq!(
-        t.resolve_new_thread_target(None, 3, project_of, || unreachable!()),
+        t.resolve_new_thread_target(None, 3, project_of, |_| false, || unreachable!()),
         NewThreadTarget::Project("/repo-a".into())
     );
     // Also when ⌘N (`show_picker`) just replaced pane 3 with its empty picker.
     assert!(t.show_picker(3));
     assert_eq!(
-        t.resolve_new_thread_target(None, 3, project_of, || unreachable!()),
+        t.resolve_new_thread_target(None, 3, project_of, |_| false, || unreachable!()),
         NewThreadTarget::Project("/repo-a".into())
     );
 
@@ -513,7 +534,7 @@ fn new_thread_target_precedence_honors_explicit_then_workspace_tag_then_pane_and
     t.project = Some("remote:srv1:/srv/a".into());
     t.root.pane_mut(3).unwrap().show = "thread:remote:srv1:r2".into();
     assert_eq!(
-        t.resolve_new_thread_target(None, 3, project_of, || unreachable!()),
+        t.resolve_new_thread_target(None, 3, project_of, |_| false, || unreachable!()),
         NewThreadTarget::Project("remote:srv1:/srv/a".into())
     );
 
@@ -521,21 +542,21 @@ fn new_thread_target_precedence_honors_explicit_then_workspace_tag_then_pane_and
     t.project = None;
     t.root.pane_mut(3).unwrap().show = "thread:b1".into();
     assert_eq!(
-        t.resolve_new_thread_target(None, 3, project_of, || unreachable!()),
+        t.resolve_new_thread_target(None, 3, project_of, |_| false, || unreachable!()),
         NewThreadTarget::Project("/repo-b".into())
     );
     // ⌘N in an untagged single-thread workspace pushes the thread into `back`:
     // pressing Enter on "New thread" still targets that thread's project.
     assert!(t.show_picker(3));
     assert_eq!(
-        t.resolve_new_thread_target(None, 3, project_of, || unreachable!()),
+        t.resolve_new_thread_target(None, 3, project_of, |_| false, || unreachable!()),
         NewThreadTarget::Project("/repo-b".into())
     );
 
     // Untagged workspace with remote thread preserves qualified remote project id.
     t.root.pane_mut(3).unwrap().show = "thread:remote:srv1:r1".into();
     assert_eq!(
-        t.resolve_new_thread_target(None, 3, project_of, || unreachable!()),
+        t.resolve_new_thread_target(None, 3, project_of, |_| false, || unreachable!()),
         NewThreadTarget::Project("remote:srv1:/srv/a".into())
     );
 
@@ -543,7 +564,7 @@ fn new_thread_target_precedence_honors_explicit_then_workspace_tag_then_pane_and
     //    to the workspace's most recently focused thread pane (pane 3).
     t.focus(10);
     assert_eq!(
-        t.resolve_new_thread_target(None, 10, project_of, || unreachable!()),
+        t.resolve_new_thread_target(None, 10, project_of, |_| false, || unreachable!()),
         NewThreadTarget::Project("remote:srv1:/srv/a".into())
     );
 
@@ -560,6 +581,7 @@ fn new_thread_target_precedence_honors_explicit_then_workspace_tag_then_pane_and
                 lookups.set(lookups.get() + 1);
                 project_of(thread)
             },
+            |_| false,
             || Some("/repo-a".into()),
         ),
         NewThreadTarget::None
@@ -567,38 +589,72 @@ fn new_thread_target_precedence_honors_explicit_then_workspace_tag_then_pane_and
     assert_eq!(lookups.get(), 1);
 
     // 5. Untagged empty workspace (Here::Nothing): uses sole open project if
-    //    unambiguous, otherwise opens the folder chooser instead of reaching
-    //    for another workspace's active thread.
+    //    unambiguous, otherwise starts a chat with no project instead of
+    //    reaching for another workspace's active thread.
     let mut empty = Tiling::default();
     empty.root.pane_mut(3).unwrap().show = String::new();
     assert_eq!(
-        empty.resolve_new_thread_target(None, 3, project_of, || Some("/only".into())),
+        empty.resolve_new_thread_target(None, 3, project_of, |_| false, || Some("/only".into())),
         NewThreadTarget::Project("/only".into())
     );
     assert_eq!(
-        empty.resolve_new_thread_target(None, 3, project_of, || None),
-        NewThreadTarget::OpenFolder
+        empty.resolve_new_thread_target(None, 3, project_of, |_| false, || None),
+        NewThreadTarget::Projectless
     );
 }
 
 #[test]
-fn new_thread_in_sets_awaiting_thread_for_project_and_open_folder_not_none() {
+fn new_thread_beside_a_chat_with_no_project_is_one_too() {
+    use crate::tiling::open::NewThreadTarget;
+
+    let project_of = |thread: &str| (thread == "a1").then(|| "/repo-a".to_owned());
+    let projectless = |thread: &str| thread == "chat1";
+    let mut t = Tiling::default();
+    t.root.pane_mut(3).unwrap().show = "thread:chat1".into();
+    t.focus(3);
+    // Untagged: the chat's own "project" is none, not the sole project.
+    assert_eq!(
+        t.resolve_new_thread_target(None, 3, project_of, projectless, || Some("/only".into())),
+        NewThreadTarget::Projectless
+    );
+    // ⌘N's picker in its place still knows what it showed.
+    assert!(t.show_picker(3));
+    assert_eq!(
+        t.resolve_new_thread_target(None, 3, project_of, projectless, || unreachable!()),
+        NewThreadTarget::Projectless
+    );
+    // A tagged workspace keeps its project; an explicit one wins too.
+    t.project = Some("/repo-a".into());
+    assert_eq!(
+        t.resolve_new_thread_target(None, 3, project_of, projectless, || unreachable!()),
+        NewThreadTarget::Project("/repo-a".into())
+    );
+    assert_eq!(
+        t.resolve_new_thread_target(Some("/repo-c"), 3, project_of, projectless, || {
+            unreachable!()
+        }),
+        NewThreadTarget::Project("/repo-c".into())
+    );
+}
+
+#[test]
+fn new_thread_in_sets_awaiting_thread_for_project_and_projectless_not_none() {
     use crate::tiling::open::NewThreadTarget;
 
     let mut t = Tiling::default();
     t.root.pane_mut(3).unwrap().show = String::new();
 
-    // OpenFolder: keeps awaiting_thread = Some(3) so the thread created from
-    // the folder chooser lands in pane 3.
-    let mut opened_folder = false;
+    // Projectless: keeps awaiting_thread = Some(3) so the chat lands in
+    // pane 3 once its folder is made.
+    let mut started_chat = false;
     t.apply_new_thread_in(
         3,
-        NewThreadTarget::OpenFolder,
+        NewThreadTarget::Projectless,
         |_| unreachable!(),
-        || opened_folder = true,
+        || started_chat = true,
         || unreachable!(),
     );
-    assert!(opened_folder);
+    assert!(started_chat);
     assert_eq!(t.awaiting_thread, Some(3));
     assert_eq!(t.focused, 3);
 

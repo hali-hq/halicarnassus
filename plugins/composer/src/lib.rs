@@ -3372,10 +3372,12 @@ fn is_starting(thread: &str, info: &ThreadInfo) -> bool {
 
 /// The thread can open the worktree selector: it hasn't started and it's in
 /// a local git repository (main checkout or an existing linked worktree).
+/// Never a chat with no project, even if its folder became a repository.
 fn can_pick_worktree(info: &ThreadInfo) -> bool {
     is_fresh(info)
         && hal_sdk::remote::supports(&info.id, "files")
         && host::thread_location(&info.id).is_some_and(|l| l.checkout.is_some())
+        && !project::is_projectless(&info.id)
 }
 
 /// The thread should create a new worktree on send: it hasn't started and it's
@@ -3383,6 +3385,7 @@ fn can_pick_worktree(info: &ThreadInfo) -> bool {
 fn can_start_new_worktree(info: &ThreadInfo) -> bool {
     is_fresh(info)
         && host::thread_location(&info.id).is_some_and(|l| l.checkout.is_some() && !l.worktree)
+        && !project::is_projectless(&info.id)
 }
 
 /// Store the pinned effort on the thread, so the CLI never picks its own.

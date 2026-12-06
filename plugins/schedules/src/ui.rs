@@ -70,6 +70,8 @@ struct Draft {
     name: String,
     when: String,
     cwd: String,
+    /// It runs as chats with no project while `cwd` is left empty.
+    projectless: bool,
     prompt: String,
     model: String,
     effort: String,
@@ -94,6 +96,7 @@ impl Draft {
             name: s.name.clone(),
             when: s.when.clone(),
             cwd: s.cwd.clone(),
+            projectless: s.projectless,
             prompt: s.prompt.clone(),
             model: s.model.clone().unwrap_or_default(),
             effort: s.effort.clone().unwrap_or_default(),
@@ -112,20 +115,26 @@ impl Draft {
 
     fn new_here() -> Draft {
         let here = workspace::here().or_active_thread();
-        Self::new_from_here(&here, workspace::Here::folder)
+        let chats = if here.thread().is_some() { host::projectless().threads } else { Vec::new() };
+        Self::new_from_here(&here, workspace::Here::folder, &chats)
     }
 
+    /// A new schedule's draft, in `here`'s folder; from a chat with no
+    /// project (one of `chats`), runs that are such chats too.
     fn new_from_here(
         here: &workspace::Here,
         folder: impl FnOnce(&workspace::Here) -> Option<String>,
+        chats: &[String],
     ) -> Draft {
-        let cwd = if here.remote() {
+        let projectless = here.thread().is_some_and(|t| chats.iter().any(|c| c == t));
+        let cwd = if here.remote() || projectless {
             String::new()
         } else {
             folder(here).filter(|p| !hal_sdk::is_remote(p)).unwrap_or_default()
         };
         Draft {
             cwd,
+            projectless,
             when: "weekdays 9:00".into(),
             deny: cli::DEFAULT_DENY.into(),
             keep: store::DEFAULT_KEEP.to_string(),
@@ -199,6 +208,8 @@ impl Draft {
         self.name.trim().clone_into(&mut s.name);
         self.when.trim().clone_into(&mut s.when);
         self.cwd.trim().clone_into(&mut s.cwd);
+        // A folder typed in makes it run there.
+        s.projectless = self.projectless && s.cwd.is_empty();
         self.prompt.trim().clone_into(&mut s.prompt);
         s.model = Some(self.model.trim().to_owned()).filter(|m| !m.is_empty());
         s.effort = Some(self.effort.trim().to_owned()).filter(|e| !e.is_empty());
@@ -649,7 +660,7 @@ fn details(p: &Schedules, s: &Schedule, now: u64, offset: i32) -> El {
         .px(23.)
         .pb(10.)
         .child(text(util::truncate_lines(&s.prompt, 4)).text_xs().text_color("text-muted"))
-        .child(text(s.cwd.clone()).text_xs().mono().text_color("text-faint").truncate())
+        .child(text(s.folder().to_owned()).text_xs().mono().text_color("text-faint").truncate())
         .child(text(facts.join(" · ")).text_xs().text_color("text-faint"))
         .when(!s.deny.is_empty(), |d| {
             d.child(
@@ -843,7 +854,7 @@ fn form(p: &Schedules, d: &Draft) -> El {
                         )
                         .child(timing),
                 ))
-                .child(section("Folder", field(CWD, "/path/to/project", 1, &keys)))
+                .child(section("Folder", field(CWD, if d.projectless { store::NO_PROJECT } else { "/path/to/project" }, 1, &keys)))
                 .child(section(
                     "Model",
                     div()
@@ -910,32 +921,58 @@ mod tests {
     #[test]
     fn new_draft_uses_local_workspace_folder_and_leaves_remote_or_empty_blank() {
         // Local thread in a linked worktree gets its checkout folder.
-        let wt = Draft::new_from_here(&workspace::Here::Thread("t-wt".into()), |_| {
-            Some("/repo/.hal/worktrees/feat".into())
-        });
+        let wt = Draft::new_from_here(
+            &workspace::Here::Thread("t-wt".into()),
+            |_| Some("/repo/.hal/worktrees/feat".into()),
+            &[],
+        );
         assert_eq!(wt.cwd, "/repo/.hal/worktrees/feat");
 
         // Local project-tagged workspace gets the project folder.
-        let proj = Draft::new_from_here(&workspace::Here::Project("/repo".into()), |_| {
-            Some("/repo".into())
-        });
+        let proj = Draft::new_from_here(
+            &workspace::Here::Project("/repo".into()),
+            |_| Some("/repo".into()),
+            &[],
+        );
         assert_eq!(proj.cwd, "/repo");
 
         // Remote thread and remote project leave cwd blank without calling folder lookup.
-        let remote_t =
-            Draft::new_from_here(&workspace::Here::Thread("remote:srv1:r1".into()), |_| {
-                unreachable!("remote workspace must not look up local folder")
-            });
+        let remote_t = Draft::new_from_here(
+            &workspace::Here::Thread("remote:srv1:r1".into()),
+            |_| unreachable!("remote workspace must not look up local folder"),
+            &[],
+        );
         assert_eq!(remote_t.cwd, "");
 
-        let remote_p =
-            Draft::new_from_here(&workspace::Here::Project("remote:srv1:/srv/p".into()), |_| {
-                unreachable!("remote workspace must not look up local folder")
-            });
+        let remote_p = Draft::new_from_here(
+            &workspace::Here::Project("remote:srv1:/srv/p".into()),
+            |_| unreachable!("remote workspace must not look up local folder"),
+            &[],
+        );
         assert_eq!(remote_p.cwd, "");
 
         // Empty workspace leaves cwd blank.
-        let nothing = Draft::new_from_here(&workspace::Here::Nothing, |_| None);
+        let nothing = Draft::new_from_here(&workspace::Here::Nothing, |_| None, &[]);
         assert_eq!(nothing.cwd, "");
+        assert!(!nothing.projectless);
+    }
+
+    #[test]
+    fn a_draft_from_a_chat_with_no_project_runs_as_such_chats() {
+        let chats = vec!["chat".to_owned()];
+        let d = Draft::new_from_here(
+            &workspace::Here::Thread("chat".into()),
+            |_| unreachable!("a chat's own folder is never offered"),
+            &chats,
+        );
+        assert!(d.projectless);
+        assert_eq!(d.cwd, "");
+        let s = Draft { name: "n".into(), prompt: "p".into(), ..d.clone() }.build(None).unwrap();
+        assert!(s.projectless);
+        assert_eq!(s.cwd, "");
+        // A folder typed in makes it an ordinary schedule.
+        let s = Draft { cwd: " /repo ".into(), ..d }.build(None).unwrap();
+        assert!(!s.projectless);
+        assert_eq!(s.cwd, "/repo");
     }
 }

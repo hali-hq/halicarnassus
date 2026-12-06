@@ -265,26 +265,34 @@ impl Tiling {
     /// `project` argument (e.g. clicking `+` on a project in the sidebar),
     /// then this workspace's tagged project, then `beside`'s (or the
     /// workspace's) thread owning project (local or remote), then the sole
-    /// open project — else ask for a folder rather than reaching for another
-    /// workspace's active thread. When falling through to `host::open_folder()`,
-    /// no empty pane is split upfront so cancelling the dialog never leaves a
-    /// stray empty pane or dangling `awaiting_thread`. The thread arrives
-    /// through `thread_activated`.
+    /// open project — else a chat with no project (beside a chat with no
+    /// project, too) rather than reaching for another workspace's active
+    /// thread. The thread arrives through `thread_activated`.
     pub fn new_thread_pane(&mut self, project: Option<String>) {
         let beside = self.command_pane();
-        match self.new_thread_target(project.as_deref(), beside) {
-            NewThreadTarget::Project(cwd) => {
-                let pane = Pane::new(self.next_id, "");
-                self.next_id += 1;
-                let id = pane.id;
-                if self.add_beside(beside, pane, self.longer_side(beside), false) {
-                    self.focus(id);
-                    self.awaiting_thread = Some(id);
-                    host::new_pane_thread(Some(&cwd));
-                }
-            }
-            NewThreadTarget::OpenFolder => host::open_folder(),
-            NewThreadTarget::None => notify_remote_project_unknown(),
+        let target = self.new_thread_target(project.as_deref(), beside);
+        if target == NewThreadTarget::None {
+            return notify_remote_project_unknown();
+        }
+        if target == NewThreadTarget::Projectless {
+            // Its pane comes with it (`thread_activated`): asked for twice
+            // before it's there, the host makes one chat, so one pane.
+            self.awaiting_thread = None;
+            self.split_for_thread = Some(beside);
+            return host::new_projectless_thread(true);
+        }
+        // A chat asked for earlier that never came isn't waited for now.
+        self.split_for_thread = None;
+        let pane = Pane::new(self.next_id, "");
+        self.next_id += 1;
+        let id = pane.id;
+        if !self.add_beside(beside, pane, self.longer_side(beside), false) {
+            return;
+        }
+        self.focus(id);
+        self.awaiting_thread = Some(id);
+        if let NewThreadTarget::Project(cwd) = target {
+            host::new_pane_thread(Some(&cwd));
         }
     }
 
@@ -296,6 +304,21 @@ impl Tiling {
         preferred_pane: u32,
     ) -> NewThreadTarget {
         let projects = OnceCell::new();
+        self.new_thread_target_in(explicit, preferred_pane, || {
+            projects.get_or_init(host::projects).as_slice()
+        })
+    }
+
+    /// [`Tiling::new_thread_target`] with the projects from `projects`
+    /// (asked for only when needed).
+    pub(super) fn new_thread_target_in<'p>(
+        &self,
+        explicit: Option<&str>,
+        preferred_pane: u32,
+        projects: impl Fn() -> &'p [Project],
+    ) -> NewThreadTarget {
+        // The chats with no project, asked for once if a thread is shown.
+        let chats = OnceCell::new();
         self.resolve_new_thread_target(
             explicit,
             preferred_pane,
@@ -303,20 +326,29 @@ impl Tiling {
                 if hal_sdk::is_remote(t) {
                     host::remote_thread_info(t).map(|rt| rt.project)
                 } else {
-                    project_holding(projects.get_or_init(host::projects), t)
+                    project_holding(projects(), t)
                 }
             },
-            || sole_project_in(projects.get_or_init(host::projects), &usable_remote_projects()),
+            |t| {
+                !hal_sdk::is_remote(t)
+                    && chats
+                        .get_or_init(|| host::projectless().threads)
+                        .iter()
+                        .any(|c: &String| c == t)
+            },
+            || sole_project_in(projects(), &usable_remote_projects()),
         )
     }
 
     /// Pure core of [`Tiling::new_thread_target`], parameterized on thread →
-    /// owning project lookup and sole-open-project lookup for tests.
+    /// owning project lookup, whether a thread has no project, and
+    /// sole-open-project lookup for tests.
     pub(super) fn resolve_new_thread_target(
         &self,
         explicit: Option<&str>,
         preferred_pane: u32,
         project_of: impl Fn(&str) -> Option<String>,
+        projectless: impl Fn(&str) -> bool,
         sole_project: impl FnOnce() -> Option<String>,
     ) -> NewThreadTarget {
         if let Some(project) = explicit.filter(|p| !p.is_empty()) {
@@ -341,6 +373,9 @@ impl Tiling {
             if let Some(project) = project_of(thread) {
                 return NewThreadTarget::Project(project);
             }
+            if projectless(thread) {
+                return NewThreadTarget::Projectless;
+            }
             saw_remote |= hal_sdk::is_remote(thread);
         }
         if let Some(thread) = self.workspace_thread_with(&project_of)
@@ -349,19 +384,47 @@ impl Tiling {
             if let Some(project) = project_of(&thread) {
                 return NewThreadTarget::Project(project);
             }
+            if projectless(&thread) {
+                return NewThreadTarget::Projectless;
+            }
             saw_remote |= hal_sdk::is_remote(&thread);
         }
         if saw_remote {
             return NewThreadTarget::None;
         }
-        sole_project().map_or(NewThreadTarget::OpenFolder, NewThreadTarget::Project)
+        sole_project().map_or(NewThreadTarget::Projectless, NewThreadTarget::Project)
     }
 
     /// A thread became active: it fills the pane ⌘⇧N made for it, else the
     /// focused panel (see `fill_focused_panel`), else it's revealed or opened
     /// like any `open`. Returns whether the tree changed.
     pub fn thread_activated(&mut self, thread: &str) -> bool {
+        self.thread_activated_with(thread, |t| host::projectless().threads.iter().any(|c| c == t))
+    }
+
+    /// [`Tiling::thread_activated`], with whether a thread has no project
+    /// (for tests).
+    pub(super) fn thread_activated_with(
+        &mut self,
+        thread: &str,
+        projectless: impl FnOnce(&str) -> bool,
+    ) -> bool {
         let reference = Ref::thread(thread).as_string();
+        // Only for a chat with no project shown nowhere yet: if its folder
+        // couldn't be made, the next thread activated (any other) opens as
+        // it would have.
+        if let Some(beside) = self.split_for_thread.take()
+            && self.showing(&reference).is_none()
+            && projectless(thread)
+        {
+            let pane = Pane::new(self.next_id, &reference);
+            self.next_id += 1;
+            let id = pane.id;
+            if self.add_beside(beside, pane, self.longer_side(beside), false) {
+                self.focus(id);
+                return true;
+            }
+        }
         if let Some(pane) = self.awaiting_thread.take()
             && let Some(p) = self.root.pane_mut(pane)
         {
@@ -831,7 +894,7 @@ impl Tiling {
     /// A pane is waiting for the next thread to become active (⌘⇧N, a
     /// picker's New thread).
     pub fn awaits_thread(&self) -> bool {
-        self.awaiting_thread.is_some()
+        self.awaiting_thread.is_some() || self.split_for_thread.is_some()
     }
 }
 
@@ -850,10 +913,11 @@ pub(super) enum NewThreadTarget {
     /// Start a new thread in this project (local folder path or qualified
     /// `remote:` project id).
     Project(String),
-    /// The workspace is untagged, shows no thread, and zero or multiple
-    /// projects exist: ask for a folder rather than reaching for another
-    /// workspace's active thread.
-    OpenFolder,
+    /// A new chat with no project (`host::new_projectless_thread`): the
+    /// workspace is untagged and shows a chat with no project, or shows no
+    /// thread and zero or multiple projects exist (rather than reaching for
+    /// another workspace's active thread).
+    Projectless,
     /// The workspace shows a remote thread whose owning project isn't cached
     /// yet: notify the user rather than opening an unrelated local project.
     None,

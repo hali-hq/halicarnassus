@@ -593,6 +593,18 @@ pub struct Thread {
     /// ([`Thread::prepare_skills`]): the outbox id of the message that will
     /// start it. Others wait behind it.
     skills_pending: Option<u64>,
+    /// The scratch folder this thread holds, if the app made one for it (a
+    /// conversation started with no project; see `crate::scratch`). Shared
+    /// by its forks and subthreads there, and kept when it moves into a
+    /// project: the folder goes once the last thread holding it is deleted.
+    pub scratch: Option<String>,
+    /// Its scratch folder is known to be there (made, or found, since the
+    /// app started). Until then a session doesn't start in it.
+    pub scratch_ready: bool,
+    /// Its scratch folder is being made ([`Thread::prepare_scratch`]): the
+    /// outbox id of the message that will start the session. Others wait
+    /// behind it.
+    scratch_pending: Option<u64>,
     /// A message waiting for its provider plugin to load/probe (or for an
     /// adopted session to reconcile buffered events) before dispatch.
     provider_pending: Option<ProviderPending>,
@@ -971,6 +983,9 @@ impl Thread {
             resume_pending: None,
             resume_prepared: None,
             skills_pending: None,
+            scratch: None,
+            scratch_ready: false,
+            scratch_pending: None,
             provider_pending: None,
             provider_wait_expired: false,
             session_reconciling: false,
@@ -1164,7 +1179,8 @@ impl Thread {
             && !handed_over
             && snapshot.worktree_pending.is_none()
             && snapshot.resume_pending.is_none()
-            && snapshot.skills_pending.is_none();
+            && snapshot.skills_pending.is_none()
+            && snapshot.scratch_pending.is_none();
         if !deferred && count != 0 {
             snapshot.items = reader.items()?;
             anyhow::ensure!(
@@ -1356,6 +1372,7 @@ impl Thread {
         }
         thread.moved_from = snapshot.moved_from;
         thread.began_in = snapshot.began_in;
+        thread.scratch = snapshot.scratch.filter(|id| crate::scratch::valid_id(id));
         thread.worktree = snapshot.worktree;
         if let Some(name) = &thread.worktree
             && thread.session_id.is_none()
@@ -1395,7 +1412,8 @@ impl Thread {
         }
         // Saved while a message waited for the session to be brought over:
         // it's still in the outbox, queued, for the user to send again.
-        if let Some(id) = snapshot.resume_pending.or(snapshot.skills_pending)
+        if let Some(id) =
+            snapshot.resume_pending.or(snapshot.skills_pending).or(snapshot.scratch_pending)
             && thread.outbox.iter().any(|o| o.id == id)
         {
             thread.notice(
@@ -1500,6 +1518,8 @@ impl Thread {
             worktree_pending: self.worktree_pending.as_deref(),
             resume_pending: self.resume_pending,
             skills_pending: self.skills_pending,
+            scratch: self.scratch.as_deref(),
+            scratch_pending: self.scratch_pending,
             worktree: self.worktree.as_deref(),
             tasks: &self.tasks,
             finished_unseen: self.finished_unseen,
@@ -1520,9 +1540,14 @@ impl Thread {
         self.session_skills.as_deref()
     }
 
-    /// Where the session is working now: `cwd` unless Claude moved.
+    /// Where the session is working now: `cwd` unless Claude moved. Never
+    /// the scratch root, which no one works in: a session that says it moved
+    /// there is shown in its own folder.
     pub fn work_dir(&self) -> &Path {
-        self.work_dir.as_deref().unwrap_or(&self.cwd)
+        match self.work_dir.as_deref() {
+            Some(dir) if crate::scratch::place(dir) != crate::scratch::Place::Root => dir,
+            _ => &self.cwd,
+        }
     }
 
     /// Catch up with where the session is working (the end of its
@@ -2361,6 +2386,7 @@ impl Thread {
         let resume = if self.worktree_pending.is_some()
             || self.resume_pending.is_some()
             || self.skills_pending.is_some()
+            || self.scratch_pending.is_some()
             || self.provider_pending.is_some()
         {
             None
@@ -2407,6 +2433,27 @@ impl Thread {
                                 foreground,
                                 cx,
                             );
+                        }
+                        return None;
+                    } else if self.session.is_none() && self.scratch_unready() {
+                        // The process this starts waits for the folder the
+                        // app makes.
+                        let ids: Vec<u64> = messages
+                            .into_iter()
+                            .map(|m| {
+                                self.hold(
+                                    m.text,
+                                    m.attachments,
+                                    m.envelope,
+                                    m.submitted_at_ms,
+                                    foreground,
+                                    cx,
+                                )
+                            })
+                            .collect();
+                        self.held_first(&ids, place);
+                        if let Some(&first) = ids.first() {
+                            self.prepare_scratch(first, cx);
                         }
                         return None;
                     } else if self.session.is_none()
@@ -2905,12 +2952,13 @@ impl Thread {
     }
 
     /// Whether a message is waiting on any async prerequisite before dispatch
-    /// (worktree creation, resume preparation, skills lookup, or provider
-    /// readiness).
+    /// (worktree creation, resume preparation, skills lookup, a scratch
+    /// folder being made, or provider readiness).
     pub fn has_pending_dispatch(&self) -> bool {
         self.worktree_pending.is_some()
             || self.resume_pending.is_some()
             || self.skills_pending.is_some()
+            || self.scratch_pending.is_some()
             || self.provider_pending.is_some()
     }
 
@@ -3006,9 +3054,112 @@ impl Thread {
         true
     }
 
+    /// The folder the app made for this thread (see `crate::scratch`), if
+    /// it works in it: a conversation with no project.
+    pub fn scratch_folder(&self) -> Option<PathBuf> {
+        let folder = crate::scratch::folder(self.scratch.as_deref()?)?;
+        self.cwd.starts_with(&folder).then_some(folder)
+    }
+
+    /// Whether a session may start in its folder: never in the scratch
+    /// root, nor in a scratch folder before it's made, nor in one it
+    /// doesn't hold.
+    pub fn may_start_here(&self) -> bool {
+        match crate::scratch::place(&self.cwd) {
+            crate::scratch::Place::Outside => true,
+            crate::scratch::Place::Root => false,
+            crate::scratch::Place::Folder(_) => {
+                self.scratch_folder().is_some() && self.scratch_ready
+            }
+        }
+    }
+
+    /// It works in its scratch folder, and that isn't known to be there.
+    fn scratch_unready(&self) -> bool {
+        !self.scratch_ready && self.scratch_folder().is_some()
+    }
+
+    /// Have it work in its scratch folder in this data dir: where it was
+    /// recorded may be another data dir's (a copied database). Its folder
+    /// is made before a session starts there.
+    pub fn rebase_scratch(&mut self) {
+        let Some(id) = self.scratch.clone() else { return };
+        let Some(cwd) = crate::scratch::rebase(&self.cwd, &id) else { return };
+        if cwd != self.cwd {
+            self.cwd = cwd;
+            self.checkout = None;
+            self.persist_dirty = true;
+        }
+        if let Some(work) = self.work_dir.as_deref()
+            && let Some(rebased) = crate::scratch::below(work, &id)
+            && rebased != work
+        {
+            self.work_dir = Some(rebased);
+            self.persist_dirty = true;
+        }
+        self.scratch_ready = false;
+    }
+
+    /// Make the scratch folder (off the main thread), then send message
+    /// `id`, which waits in the outbox meanwhile, as do messages sent after
+    /// it. If it can't be made, they stay queued and nothing starts.
+    fn prepare_scratch(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(scratch) = self.scratch.clone() else { return };
+        self.scratch_pending = Some(id);
+        self.persist_dirty = true;
+        let cwd = self.cwd.clone();
+        let made = cx.background_spawn(async move { crate::scratch::ensure_cwd(&scratch, &cwd) });
+        cx.spawn(async move |this, cx| {
+            let made = made.await;
+            // The thread may be gone.
+            let _ = this.update(cx, |thread, cx| thread.scratch_made(made, cx));
+        })
+        .detach();
+    }
+
+    /// Its scratch folder is there, and it works at `cwd` in it (its own
+    /// `cwd`, or the folder if that wasn't there: see
+    /// `crate::scratch::ensure_cwd`).
+    pub fn scratch_found(&mut self, cwd: PathBuf) {
+        if cwd != self.cwd {
+            self.cwd = cwd;
+            self.persist_dirty = true;
+        }
+        self.scratch_ready = true;
+    }
+
+    /// [`Thread::prepare_scratch`] is done.
+    fn scratch_made(&mut self, made: std::io::Result<PathBuf>, cx: &mut Context<Self>) {
+        let Some(id) = self.scratch_pending.take() else { return };
+        self.persist_dirty = true;
+        match made {
+            Ok(cwd) => {
+                self.scratch_found(cwd);
+                self.send_held(id, cx);
+            }
+            Err(err) => {
+                log!("[thread {}] couldn't make its folder: {err}", self.id);
+                self.notice(
+                    format!(
+                        "Couldn't make this conversation's folder: {err}. Your message is still \
+                         queued: send it again to try once more."
+                    ),
+                    true,
+                );
+                cx.emit(ThreadEvent::MetadataChanged);
+                cx.notify();
+            }
+        }
+    }
+
     /// Whether the thread can move to the folder `to` now (see
     /// [`Thread::move_to_folder`]), and why not.
     pub fn can_move_to(&self, to: &Path) -> Result<(), String> {
+        if crate::scratch::is_inside(to) {
+            return Err("That's a folder the app made for a conversation without a project. \
+                        Pick a project's folder."
+                .to_owned());
+        }
         if !to.is_dir() {
             return Err(format!("{} isn't a folder.", to.display()));
         }
@@ -3795,10 +3946,10 @@ impl Thread {
                 session,
             });
         }
-        // The new session starts where the old one was working.
-        if let Some(dir) = self.work_dir.take() {
-            self.cwd = dir;
-        }
+        // The new session starts where the old one was working (never the
+        // scratch root a session may have reported: `work_dir` says where).
+        self.cwd = self.work_dir().to_path_buf();
+        self.work_dir = None;
         self.moved_from = None;
         self.transcript = None;
         self.resume_prepared = None;
@@ -3876,6 +4027,10 @@ impl Thread {
             "The {} provider is unavailable or disabled.",
             agent::plugins::name(Some(&provider))
         );
+        anyhow::ensure!(
+            self.may_start_here(),
+            "This conversation's folder isn't ready yet: send your message again."
+        );
         if !self.has_started() {
             self.provider = Some(provider.clone());
             // Named for Claude Code, which makes it, before a model change.
@@ -3918,6 +4073,7 @@ impl Thread {
                     )
                     .chain(self.instructions.clone().filter(|i| !i.trim().is_empty()))
                     .chain(self.began_in.as_deref().map(|from| move_note(from, &self.cwd)))
+                    .chain(self.scratch_folder().map(|f| crate::scratch::agent_note(&f)))
                     .collect::<Vec<_>>()
                     .join("\n\n"),
             ),
@@ -5462,6 +5618,26 @@ mod tests {
                 let loaded = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
                 assert!(loaded.handover_pending);
                 assert_eq!(loaded.past_sessions, t.past_sessions);
+            });
+        });
+    }
+
+    #[test]
+    fn a_handover_never_moves_a_chat_into_the_scratch_root() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| started_on_claude());
+            thread.update(cx, |t, cx| {
+                let (id, folder) = crate::scratch::new_folder();
+                t.cwd = folder.clone();
+                t.scratch = Some(id);
+                // The session said it went to the root, which no one works in.
+                t.work_dir = Some(crate::scratch::root());
+                assert_eq!(t.work_dir(), folder);
+                t.set_model(Some("hal.codex:gpt-5.5".into()), cx).unwrap();
+                assert!(t.handover_pending);
+                assert_eq!(t.cwd, folder);
+                assert_eq!(t.work_dir, None);
             });
         });
     }

@@ -1315,6 +1315,17 @@ interface types {
         icon-picked: bool,
     }
 
+    /// The conversations with no project: the sidebar's "No project" group
+    /// (`projectless`). Each works in a folder the app made for it (its
+    /// `cwd`), which is no project's folder. It's a list, not a folder:
+    /// it has no path and isn't one of `projects`.
+    record projectless-group {
+        /// Newest first, as `project.threads`.
+        threads: list<string>,
+        /// The threads pinned to the top of its list, in the user's order.
+        pinned: list<string>,
+    }
+
     record thread-summary {
         id: string,
         title: option<string>,
@@ -1385,6 +1396,8 @@ interface types {
         id: string,
         title: option<string>,
         /// The project's folder, where `unarchive-thread` puts it back.
+        /// Empty for a conversation with no project, which goes back to
+        /// the "No project" group (`project-name` says so).
         project: string,
         project-name: string,
         /// The start of its first message.
@@ -2417,7 +2430,7 @@ interface types {
 
 interface host {
     use types.{
-        attachment, project, thread-summary, archived-thread, thread-info, item-key, item, model-info, provider-info,
+        attachment, project, projectless-group, thread-summary, archived-thread, thread-info, item-key, item, model-info, provider-info,
         thread-options,
         slash-command, permission-mode, plugin-status, plugin-update, plugin-build, plugin-source, source-git, surface-ref, command-ref, command-state,
         settings-section, settings-item, keybinding,
@@ -2434,6 +2447,8 @@ interface host {
 
     // ---- Reading app state (always current) ----------------------------------
     projects: func() -> list<project>;
+    /// The conversations with no project (not in `projects`).
+    projectless: func() -> projectless-group;
     threads: func() -> list<thread-summary>;
     active-thread: func() -> option<string>;
     thread: func(id: string) -> option<thread-info>;
@@ -2536,6 +2551,11 @@ interface host {
     /// thread that a view already shows. The thread becomes the active one
     /// (`host-event::active-thread-changed`).
     new-pane-thread: func(cwd: option<string>);
+    /// A new conversation with no project (`projectless`), in a folder the
+    /// app makes for it first; it shows once that's there. Reuses an
+    /// untouched one, unless `own-pane` and a view shows it (as
+    /// `new-pane-thread`). If the folder can't be made, the user is told.
+    new-projectless-thread: func(own-pane: bool);
     /// Delete a thread for good, live or archived (its transcript goes too).
     /// Needs the "threads" capability.
     delete-thread: func(id: string);
@@ -3622,8 +3642,15 @@ interface host {
     /// `start-thread`, set up with `options` before `prompt` is sent. A
     /// `cwd` inside a git worktree of a project the app knows joins that
     /// project. Errors if "threads" isn't allowed, `cwd` isn't a folder, or
-    /// `options.parent` isn't a thread.
+    /// `options.parent` isn't a thread. The thread exists shortly after
+    /// this returns (once its folder is resolved off the main thread;
+    /// `thread-created` says when), so other calls for the id made before
+    /// then, in the same batch included, may find no such thread yet.
     start-thread-with: func(cwd: string, prompt: string, options: thread-options) -> result<string, string>;
+    /// `start-thread-with` for a new conversation with no project
+    /// (`projectless`), in a folder of its own the app makes: `prompt`
+    /// waits for it. Same capability and errors.
+    start-projectless-thread: func(prompt: string, options: thread-options) -> result<string, string>;
 
     // ---- Web pages (needs "web") --------------------------------------------------
 

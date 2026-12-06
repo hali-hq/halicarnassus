@@ -16,6 +16,9 @@ pub(super) struct Ctx {
     /// Every thread (`host::threads`), for when each was last active; also
     /// fetched when a picker is drawn.
     pub(super) threads: OnceCell<Vec<ThreadSummary>>,
+    /// The projects (`host::projects`), when a picker asks where "New
+    /// thread" goes.
+    pub(super) projects: OnceCell<Vec<Project>>,
     /// Current time (`host::now`), also fetched when a picker is drawn.
     pub(super) now: OnceCell<u64>,
     /// The paired computers, read when a remote pane's chip is first drawn
@@ -92,6 +95,10 @@ impl Ctx {
 
     pub(super) fn threads(&self) -> &[ThreadSummary] {
         self.threads.get_or_init(host::threads)
+    }
+
+    pub(super) fn projects(&self) -> &[Project] {
+        self.projects.get_or_init(host::projects)
     }
 
     pub(super) fn title(&self, reference: &str) -> String {
@@ -301,6 +308,7 @@ impl Tiling {
             active: OnceCell::new(),
             live: OnceCell::new(),
             threads: OnceCell::new(),
+            projects: OnceCell::new(),
             now: OnceCell::new(),
             computers: OnceCell::new(),
             computer_titles: OnceCell::new(),
@@ -741,6 +749,7 @@ impl Tiling {
             active: OnceCell::new(),
             live: OnceCell::new(),
             threads: OnceCell::new(),
+            projects: OnceCell::new(),
             now: OnceCell::new(),
             computers: OnceCell::new(),
             computer_titles: OnceCell::new(),

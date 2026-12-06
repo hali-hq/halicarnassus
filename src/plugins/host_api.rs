@@ -106,6 +106,16 @@ impl Host for HostState {
             .collect()
     }
 
+    fn projectless(&mut self) -> t::ProjectlessGroup {
+        self.reads("projectless", &[Topic::Threads], Read::List);
+        let cx = self.app();
+        let state = app_state::get(cx);
+        let group = &state.read(cx).projectless;
+        let threads: Vec<String> = group.threads.iter().map(|t| t.read(cx).id.clone()).collect();
+        let pinned = group.pinned.iter().filter(|id| threads.contains(id)).cloned().collect();
+        t::ProjectlessGroup { threads, pinned }
+    }
+
     fn threads(&mut self) -> Vec<t::ThreadSummary> {
         self.reads("threads", &[Topic::Threads], Read::EveryThread);
         let cx = self.app();
@@ -656,6 +666,9 @@ impl Host for HostState {
     fn new_pane_thread(&mut self, cwd: Option<String>) {
         self.effects.push(Effect::NewPaneThread(cwd));
     }
+    fn new_projectless_thread(&mut self, own_pane: bool) {
+        self.effects.push(Effect::NewProjectlessThread(own_pane));
+    }
     fn delete_thread(&mut self, id: String) {
         if self.drive_threads("delete threads").is_err() {
             return;
@@ -690,9 +703,11 @@ impl Host for HostState {
     }
     fn move_thread_to_folder(&mut self, id: String, folder: String) -> Result<(), String> {
         self.drive_threads("move threads to another folder")?;
-        // The plugin waits for the answer, so a `..` in the path is resolved
-        // here, on the main thread; a full path without one doesn't touch
-        // the disk.
+        // The plugin waits for the answer, so the path is resolved here, on
+        // the main thread: a `..`, and whether it leads into the scratch
+        // root. One realpath per move; plugins (the composer's project
+        // menu, the sidebar's "Move to project…") call this for a move a
+        // person asked for.
         let folder = app_state::move_folder(Path::new(&folder))?;
         let cx = self.app();
         let (_, folder) = app_state::get(cx).read(cx).check_move(&id, &folder, cx)?;
@@ -711,7 +726,11 @@ impl Host for HostState {
                 id: a.id.clone(),
                 title: a.title.clone(),
                 project: a.project.display().to_string(),
-                project_name: app_state::display_project_name(&a.project).to_string(),
+                project_name: if a.projectless {
+                    app_state::PROJECTLESS_NAME.to_owned()
+                } else {
+                    app_state::display_project_name(&a.project).to_string()
+                },
                 preview: a.preview.clone(),
                 parent: a.parent.as_ref().map(to_wit_parent),
                 updated_at: a.updated_at,
@@ -2453,6 +2472,29 @@ impl Host for HostState {
         if !cwd.is_dir() {
             return Err(format!("{} isn't a folder.", cwd.display()));
         }
+        // Resolved through symlinks off the main thread, when the effect
+        // is applied (`Effect::StartThread`).
+        self.start_thread_in(Some(cwd), prompt, options)
+    }
+    fn start_projectless_thread(
+        &mut self,
+        prompt: String,
+        options: t::ThreadOptions,
+    ) -> Result<String, String> {
+        self.drive_threads("start threads")?;
+        self.start_thread_in(None, prompt, options)
+    }
+}
+
+impl HostState {
+    /// `start-thread-with` in `cwd`, or (`None`) a new conversation with no
+    /// project.
+    fn start_thread_in(
+        &mut self,
+        cwd: Option<PathBuf>,
+        prompt: String,
+        options: t::ThreadOptions,
+    ) -> Result<String, String> {
         let parent = match options.parent {
             Some(id) => {
                 let cx = self.app();
@@ -2493,9 +2535,7 @@ impl Host for HostState {
         });
         Ok(id)
     }
-}
 
-impl HostState {
     /// A read of app state in `topics` (of what `read` says):
     /// in a debug build, while the plugin renders, say once if it didn't
     /// declare them (`subscribe`), since its views would go stale.

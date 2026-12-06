@@ -5,6 +5,7 @@ mod scope;
 
 use std::collections::HashMap;
 
+use hal_sdk::util::file_url;
 use hal_sdk::{
     host::RemoteThread,
     interests::{self, Interest, Topic},
@@ -42,6 +43,14 @@ const LIST: &str = "sidebar-scroll";
 const SECTIONS: &str = "hal.sidebar/sections";
 /// `pick_files` token for a project's icon: this, then the project's path.
 const ICON_PICK: &str = "icon:";
+/// The "No project" group's key where a project's path would go (folded,
+/// "Show more", drop targets). Never an absolute path, so never a project's,
+/// and never passed to the host as a folder.
+const NO_PROJECT: &str = "no-project";
+/// What the "No project" group is called.
+const NO_PROJECT_NAME: &str = "No project";
+/// The vector scene drawing the "No project" group's dashed folder.
+const NO_PROJECT_ICON: &str = "no-project-folder";
 
 /// Keys the thread list takes while it has the keyboard itself (Sidebar:
 /// Focus the thread list, or a click in it): (name, title, defaults).
@@ -70,6 +79,8 @@ const KEYS: [(&str, &str, &[&str]); 12] = [
 enum Entry {
     /// A project's header (its path).
     Project(String),
+    /// The "No project" group's header.
+    NoProject,
     Thread(String),
     /// "Show N more" / "Show fewer" under a project (its path).
     More(String),
@@ -101,6 +112,7 @@ impl Entry {
     fn node_id(&self) -> String {
         match self {
             Entry::Project(p) => format!("project-{p}"),
+            Entry::NoProject => "no-project".to_owned(),
             Entry::Thread(id) | Entry::RemoteThread(id) => format!("thread-{id}"),
             Entry::More(p) => format!("more-{p}"),
             Entry::RemoteServer(s) => format!("remote-server-{s}"),
@@ -211,6 +223,11 @@ impl Plugin for Sidebar {
             .embedded("header")
             .command(scope::FOLLOW, "Sidebar: Follow workspace project", None)
             .command("new-thread", "New thread", None)
+            .command("new-projectless-thread", "New chat without a project", Some("cmd-alt-n"))
+            .command_keywords(
+                "new-projectless-thread",
+                &["no project", "projectless", "scratch", "chat", "conversation", "new", "thread"],
+            )
             .command("open-folder", "Open folder…", Some("cmd-o"))
             .command("archived", "Archived threads", None)
             .command("thread-up", "Thread: Pin, or move up among the pinned", Some("ctrl-alt-up"))
@@ -375,11 +392,18 @@ impl Plugin for Sidebar {
         }
         // The list's child each project's group is (sections come first).
         let mut group_ix = sections.len();
-        for project in &projects {
+        // The conversations with no project come first, as a group of their
+        // own: not a folder, so it has no place among the projects' order.
+        // A list narrowed to one project leaves it out.
+        let projectless = project_scope.is_none().then(host::projectless);
+        let groups =
+            projectless.iter().map(Group::NoProject).chain(projects.iter().map(Group::Project));
+        for project in groups {
+            let key = project.key();
             // Pinned ones first (drag them, or ⌃⌥↑/↓), then by activity.
-            let mut rows = project_rows(project, &threads);
+            let mut rows = group_rows(project.threads(), &threads);
             if searching {
-                let name = project.name.to_lowercase();
+                let name = project.name().to_lowercase();
                 rows.retain(|t| {
                     let title = t.title.as_deref().unwrap_or("New thread").to_lowercase();
                     words.iter().all(|w| title.contains(w.as_str()) || name.contains(w.as_str()))
@@ -387,64 +411,77 @@ impl Plugin for Sidebar {
                 if rows.is_empty() {
                     continue;
                 }
-            } else if !project_shown(project, &threads, &sections) {
+            } else if !match project {
+                // Only while it has some.
+                Group::NoProject(_) => !rows.is_empty(),
+                Group::Project(p) => project_shown(p, &threads, &sections),
+            } {
                 continue;
             }
             // A search shows every match: nothing folded, no limit.
-            let collapsed = !searching && self.collapsed.contains(&project.path);
-            let header = Entry::Project(project.path.clone());
+            let collapsed = !searching && self.collapsed.iter().any(|p| p == key);
+            let header = match project {
+                Group::NoProject(_) => Entry::NoProject,
+                Group::Project(p) => Entry::Project(p.path.clone()),
+            };
             let header_on = on(&header);
             let header_id = header.node_id();
             entries.push((header, group_ix));
-            // A project dropped on the group goes before or after it.
-            let mut group = div()
-                .flex_col()
-                .gap(1.)
-                .drop_target(action("drop-on-project", &project.path))
-                .child(
-                    div()
-                        .id(header_id)
-                        .flex_row()
-                        .items_center()
-                        .gap(6.)
-                        .px(8.)
-                        .py(4.)
-                        .rounded(6.)
-                        .text_xs()
-                        .medium()
-                        .text_color("text-faint")
-                        .hover(|s| s.text_color("text-muted"))
-                        .when(header_on, |d| d.bg("selection").text_color("text"))
-                        .on_click(action("toggle-project", &project.path))
-                        .on_right_click(action("project-menu", &project.path))
-                        .tooltip(project.path.clone())
-                        // Drag onto another project to reorder; a thread dropped
-                        // here is pinned first in its project.
-                        .draggable(action("project", &project.path))
-                        .reference_drop_target(action("thread-to-top", &project.path))
-                        .child({
-                            let custom_init = project_initials_of(&project_prefs, &project.path);
-                            project_icon_with_initials(
-                                &project.name,
-                                custom_init,
-                                project_icon_image(project, custom_init),
-                                16.,
+            let mut group = match project {
+                Group::NoProject(_) => {
+                    div().flex_col().gap(1.).child(no_project_header(header_id, header_on))
+                }
+                // A project dropped on the group goes before or after it.
+                Group::Project(project) => div()
+                    .flex_col()
+                    .gap(1.)
+                    .drop_target(action("drop-on-project", &project.path))
+                    .child(
+                        div()
+                            .id(header_id)
+                            .flex_row()
+                            .items_center()
+                            .gap(6.)
+                            .px(8.)
+                            .py(4.)
+                            .rounded(6.)
+                            .text_xs()
+                            .medium()
+                            .text_color("text-faint")
+                            .hover(|s| s.text_color("text-muted"))
+                            .when(header_on, |d| d.bg("selection").text_color("text"))
+                            .on_click(action("toggle-project", &project.path))
+                            .on_right_click(action("project-menu", &project.path))
+                            .tooltip(project.path.clone())
+                            // Drag onto another project to reorder; a thread dropped
+                            // here is pinned first in its project.
+                            .draggable(action("project", &project.path))
+                            .reference_drop_target(action("thread-to-top", &project.path))
+                            .child({
+                                let custom_init =
+                                    project_initials_of(&project_prefs, &project.path);
+                                project_icon_with_initials(
+                                    &project.name,
+                                    custom_init,
+                                    project_icon_image(project, custom_init),
+                                    16.,
+                                )
+                            })
+                            .child(div().flex_1().min_w_0().truncate().child(project.name.clone()))
+                            .child(
+                                icon_button("plus")
+                                    .size(18.)
+                                    .tooltip("New thread in this project")
+                                    .on_click(action("new-in", &project.path)),
                             )
-                        })
-                        .child(div().flex_1().min_w_0().truncate().child(project.name.clone()))
-                        .child(
-                            icon_button("plus")
-                                .size(18.)
-                                .tooltip("New thread in this project")
-                                .on_click(action("new-in", &project.path)),
-                        )
-                        .when_some(
-                            self.project_menu.as_ref().filter(|m| m.path == project.path),
-                            |d, m| d.child(project_menu(project, m.confirm, &threads)),
-                        ),
-                );
+                            .when_some(
+                                self.project_menu.as_ref().filter(|m| m.path == project.path),
+                                |d, m| d.child(project_menu(project, m.confirm, &threads)),
+                            ),
+                    ),
+            };
             if !collapsed {
-                let expanded = self.expanded.contains(&project.path);
+                let expanded = self.expanded.iter().any(|p| p == key);
                 // The active thread, and any that's working or waiting for
                 // you, stay in sight past the limit.
                 let keep = |t: &ThreadSummary| {
@@ -453,24 +490,28 @@ impl Plugin for Sidebar {
                         || t.status == ThreadStatus::Running
                 };
                 let limit = if expanded || searching { None } else { self.limit };
-                let (nested, pinned) = nest(&rows, &project.pinned);
+                let (nested, pinned) = nest(&rows, project.pinned());
                 // A search shows every match, folded or not.
                 let folded: &[String] = if searching { &[] } else { &self.folded };
                 let (nested, pinned) = fold(nested, pinned, folded, keep);
                 let (shown, hidden) = limit_rows(nested.clone(), pinned, limit, keep);
                 if pinned > 0 {
-                    group = group.child(section_label(&project.path, true));
+                    group = group.child(section_label(key, true));
                 }
                 for (ix, row) in shown.into_iter().enumerate() {
                     let thread = row.thread;
                     if ix == pinned && pinned > 0 {
-                        group = group.child(section_label(&project.path, false));
+                        group = group.child(section_label(key, false));
                     }
                     let active = highlighted_thread == Some(thread.id.as_str());
                     let location = host::thread_location(&thread.id);
                     let entry = Entry::Thread(thread.id.clone());
                     let shown = Shown::of(&thread.id, &open, &elsewhere);
-                    let place = Place { row, pinned: project.pinned.contains(&thread.id) };
+                    let place = Place {
+                        row,
+                        pinned: project.pinned().contains(&thread.id),
+                        projectless: matches!(project, Group::NoProject(_)),
+                    };
                     if row.subthreads > 0 {
                         thread_folds.push((thread.id.clone(), place.folded()));
                     }
@@ -488,9 +529,9 @@ impl Plugin for Sidebar {
                 // "Show fewer" only where the limit would hide some.
                 let fewer = expanded && limit_rows(nested, pinned, self.limit, keep).1 > 0;
                 if hidden > 0 || fewer {
-                    let entry = Entry::More(project.path.clone());
+                    let entry = Entry::More(key.to_owned());
                     let entry_id = entry.node_id();
-                    group = group.child(more_row(entry_id, &project.path, hidden, on(&entry)));
+                    group = group.child(more_row(entry_id, key, hidden, on(&entry)));
                     entries.push((entry, group_ix));
                 }
             }
@@ -666,8 +707,11 @@ impl Plugin for Sidebar {
                                         let shown = Shown::of(&thread.id, &open, &elsewhere);
                                         let entry = Entry::RemoteThread(thread.id.clone());
                                         let row_id = entry.node_id();
-                                        let place =
-                                            Place { row, pinned: pinned_ids.contains(&thread.id) };
+                                        let place = Place {
+                                            row,
+                                            pinned: pinned_ids.contains(&thread.id),
+                                            projectless: false,
+                                        };
                                         if row.subthreads > 0 {
                                             thread_folds.push((thread.id.clone(), place.folded()));
                                         }
@@ -870,10 +914,11 @@ impl Plugin for Sidebar {
                         }
                     } else if let Some(project) = drop.action.strip_prefix("thread-to-top:") {
                         // From another project: it moves to this one's folder.
-                        // From this one: pinned, first.
+                        // From this one: pinned, first. "No project" has no
+                        // folder to move to.
                         if in_project(project, dragged) {
                             host::pin_thread(dragged, Some(0));
-                        } else {
+                        } else if project != NO_PROJECT {
                             move_thread(dragged, project);
                         }
                     }
@@ -1014,6 +1059,7 @@ impl Plugin for Sidebar {
                 host::run_command("hal.layouts/new-thread-pane");
             }
             "sidebar-new-thread" | "new-thread" => start_new_thread(),
+            "new-projectless-thread" => host::new_projectless_thread(false),
             "open-folder" => host::open_folder(),
             "new-in" if host::current_layout() == "hal.layouts/tiling" => {
                 self.remote_project_menu = None;
@@ -1104,6 +1150,8 @@ impl Plugin for Sidebar {
                     host::projects().into_iter().find(|p| p.threads.contains(&id))
                 {
                     self.collapsed.retain(|p| *p != project.path);
+                } else if host::projectless().threads.contains(&id) {
+                    self.collapsed.retain(|p| p != NO_PROJECT);
                 }
                 if self.focus() {
                     let row = Entry::Thread(id.clone());
@@ -1128,6 +1176,13 @@ impl Plugin for Sidebar {
                 }
             }
             "close-move" => self.moving = None,
+            // A chat with no project: its folder, which the app made.
+            "reveal-folder" => {
+                self.menu = None;
+                if let Some(location) = host::thread_location(arg) {
+                    host::open_url(&file_url(&location.dir));
+                }
+            }
             "close-menu" => self.menu = None,
             "project-menu" => {
                 self.menu = None;
@@ -1468,10 +1523,12 @@ impl Sidebar {
             return self.scroll_to_cursor();
         };
         let entry = rows[at].clone();
+        // The local group it's in: a project's path, or `NO_PROJECT`.
         let project = (!entry.is_remote())
             .then(|| {
                 rows[..=at].iter().rev().find_map(|e| match e {
                     Entry::Project(path) => Some(path.clone()),
+                    Entry::NoProject => Some(NO_PROJECT.to_owned()),
                     _ => None,
                 })
             })
@@ -1515,6 +1572,7 @@ impl Sidebar {
             },
             ("open", Entry::RemotePanel(reference)) => action("open-remote-panel", reference),
             ("open", Entry::Project(path)) => action("toggle-project", path),
+            ("open", Entry::NoProject) => action("toggle-project", NO_PROJECT),
             ("open", Entry::More(path)) => action("show-more", path),
             ("open-choosing", Entry::Thread(id) | Entry::RemoteThread(id)) => {
                 action("open-choosing", id)
@@ -1523,6 +1581,9 @@ impl Sidebar {
                 action("open-remote-panel-choosing", reference)
             }
             ("fold", Entry::Project(path)) if !folded(path) => action("toggle-project", path),
+            ("fold", Entry::NoProject) if !folded(NO_PROJECT) => {
+                action("toggle-project", NO_PROJECT)
+            }
             ("fold", Entry::Thread(id) | Entry::RemoteThread(id))
                 if self.thread_fold(id) == Some(false) =>
             {
@@ -1560,8 +1621,15 @@ impl Sidebar {
                 });
                 return self.move_cursor(parent);
             }
-            ("fold", _) => return self.move_cursor(project.map(Entry::Project)),
+            ("fold", _) => {
+                let header = project
+                    .map(|p| if p == NO_PROJECT { Entry::NoProject } else { Entry::Project(p) });
+                return self.move_cursor(header);
+            }
             ("unfold", Entry::Project(path)) if folded(path) => action("toggle-project", path),
+            ("unfold", Entry::NoProject) if folded(NO_PROJECT) => {
+                action("toggle-project", NO_PROJECT)
+            }
             ("unfold", Entry::RemoteServer(id)) => {
                 let key = remote::server_collapse_key(id);
                 if remote_folded(&key) {
@@ -1580,6 +1648,7 @@ impl Sidebar {
                 action("unfold-thread", id)
             }
             ("new-in", _) => match project {
+                Some(path) if path == NO_PROJECT => "new-projectless-thread".to_owned(),
                 Some(path) => action("new-in", &path),
                 None => match remote_project.filter(|p| remote_can_new(p)) {
                     Some(id) => action("new-in", &id),
@@ -1714,9 +1783,11 @@ enum NewThreadTarget {
     /// Non-workspace layout with no active thread project: let the host pick
     /// its default.
     HostDefault,
-    /// Untagged empty workspace with zero or multiple projects: ask for a
-    /// folder rather than reaching for another workspace's active thread.
-    OpenFolder,
+    /// No project to go by: a chat with no project, rather than reaching
+    /// for another workspace's active thread. An untagged workspace showing
+    /// a local thread with no project (one in the "No project" group), or an
+    /// empty one with zero or several projects.
+    Projectless,
     /// Untagged workspace showing an offline remote thread whose owning
     /// project isn't cached yet: notify the user rather than opening a local
     /// folder.
@@ -1732,7 +1803,7 @@ fn start_new_thread() {
     ) {
         NewThreadTarget::Project(project) => host::new_thread(Some(&project)),
         NewThreadTarget::HostDefault => host::new_thread(None),
-        NewThreadTarget::OpenFolder => host::open_folder(),
+        NewThreadTarget::Projectless => host::new_projectless_thread(false),
         NewThreadTarget::None => notify_remote_project_unknown(),
     }
 }
@@ -1766,10 +1837,11 @@ fn resolve_new_thread_target(
             if hal_sdk::is_remote(&thread) {
                 return NewThreadTarget::None;
             }
-            sole_project().map_or(NewThreadTarget::OpenFolder, NewThreadTarget::Project)
+            // A chat with no project: the next one has none either.
+            NewThreadTarget::Projectless
         }
         workspace::Here::Nothing => {
-            sole_project().map_or(NewThreadTarget::OpenFolder, NewThreadTarget::Project)
+            sole_project().map_or(NewThreadTarget::Projectless, NewThreadTarget::Project)
         }
         workspace::Here::Unknown => active_thread()
             .and_then(|t| project_of(&t))
@@ -2166,13 +2238,17 @@ impl Sidebar {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .when_some(location, |d, loc| d.tooltip(format!("In {}", loc.dir)))
+                    // A chat with no project keeps its title: its folder
+                    // is the app's, nothing to show.
+                    .when_some(location.filter(|_| !place.projectless), |d, loc| {
+                        d.tooltip(format!("In {}", loc.dir))
+                    })
                     .child(title)
             })
             // In a linked worktree: its branch, quietly after the title, its
             // icon saying whether it's merged.
             .when_some(
-                location.filter(|l| l.worktree && !renaming).and_then(|l| {
+                location.filter(|l| l.worktree && !renaming && !place.projectless).and_then(|l| {
                     let branch = l.branch.clone().or_else(|| l.commit.clone())?;
                     Some((branch, l.worktree_status))
                 }),
@@ -2548,14 +2624,68 @@ fn project_shown(project: &Project, threads: &[ThreadSummary], sections: &[Exten
             .any(|id| threads.iter().any(|t| &t.id == id && !owned_by_section(t, sections)))
 }
 
-/// A project's threads.
-fn project_rows<'a>(project: &Project, threads: &'a [ThreadSummary]) -> Vec<&'a ThreadSummary> {
-    project.threads.iter().filter_map(|id| threads.iter().find(|t| &t.id == id)).collect()
+/// A group of threads in the list: a project, or the conversations with no
+/// project ([`NO_PROJECT`]).
+#[derive(Clone, Copy)]
+enum Group<'a> {
+    NoProject(&'a ProjectlessGroup),
+    Project(&'a Project),
 }
 
-/// Whether thread `id` is in the project at `path`.
-fn in_project(path: &str, id: &str) -> bool {
-    host::projects().iter().any(|p| p.path == path && p.threads.iter().any(|t| t == id))
+impl<'a> Group<'a> {
+    /// Its key in the folded and "Show more" lists, and in drop actions: a
+    /// project's path, or [`NO_PROJECT`].
+    fn key(&self) -> &'a str {
+        match self {
+            Group::NoProject(_) => NO_PROJECT,
+            Group::Project(p) => &p.path,
+        }
+    }
+
+    fn name(&self) -> &'a str {
+        match self {
+            Group::NoProject(_) => NO_PROJECT_NAME,
+            Group::Project(p) => &p.name,
+        }
+    }
+
+    fn threads(&self) -> &'a [String] {
+        match self {
+            Group::NoProject(g) => &g.threads,
+            Group::Project(p) => &p.threads,
+        }
+    }
+
+    fn pinned(&self) -> &'a [String] {
+        match self {
+            Group::NoProject(g) => &g.pinned,
+            Group::Project(p) => &p.pinned,
+        }
+    }
+}
+
+/// A group's threads (`ids`), as `threads` has them.
+fn group_rows<'a>(ids: &[String], threads: &'a [ThreadSummary]) -> Vec<&'a ThreadSummary> {
+    ids.iter().filter_map(|id| threads.iter().find(|t| &t.id == id)).collect()
+}
+
+/// Whether thread `id` is in the group `key` ([`Group::key`]).
+fn in_project(key: &str, id: &str) -> bool {
+    if key == NO_PROJECT {
+        return host::projectless().threads.iter().any(|t| t == id);
+    }
+    host::projects().iter().any(|p| p.path == key && p.threads.iter().any(|t| t == id))
+}
+
+/// The threads and the pinned ones of the group thread `id` is in: its
+/// project's, or the "No project" group's.
+fn group_of(id: &str) -> Option<(Vec<String>, Vec<String>)> {
+    if let Some(project) = host::projects().into_iter().find(|p| p.threads.iter().any(|t| t == id))
+    {
+        return Some((project.threads, project.pinned));
+    }
+    let group = host::projectless();
+    group.threads.iter().any(|t| t == id).then_some((group.threads, group.pinned))
 }
 
 /// Whether remote thread `id` belongs to remote project `project` (qualified).
@@ -2597,19 +2727,18 @@ fn drop_remote_thread(dragged: &str, target: &str, edge: DropEdge) {
 /// one under it) in its own project, `dragged` is pinned beside it; on one
 /// that isn't, `dragged` is unpinned, and goes back to its place by activity.
 fn drop_thread(dragged: &str, target: &str, edge: DropEdge) {
-    let projects = host::projects();
-    let Some(project) = projects.iter().find(|p| p.threads.iter().any(|t| t == dragged)) else {
+    let Some((ids, pinned)) = group_of(dragged) else {
         return;
     };
-    if dragged == target || !project.threads.iter().any(|t| t == target) {
+    if dragged == target || !ids.iter().any(|t| t == target) {
         return;
     }
     let threads = host::threads();
-    let rows = project_rows(project, &threads);
-    match pin_landing(&rows, &project.pinned, dragged, target, edge) {
+    let rows = group_rows(&ids, &threads);
+    match pin_landing(&rows, &pinned, dragged, target, edge) {
         Some(to) => host::pin_thread(dragged, Some(position(to))),
-        None if project.pinned.iter().any(|p| p == dragged)
-            && pinned_root(&rows, &project.pinned, target).is_none() =>
+        None if pinned.iter().any(|p| p == dragged)
+            && pinned_root(&rows, &pinned, target).is_none() =>
         {
             host::unpin_thread(dragged)
         }
@@ -2699,11 +2828,8 @@ fn step_thread(id: &str, down: bool) {
         let Some(rt) = host::remote_thread_info(id) else { return };
         host::remote_pinned(&rt.project)
     } else {
-        let projects = host::projects();
-        let Some(project) = projects.iter().find(|p| p.threads.iter().any(|t| t == id)) else {
-            return;
-        };
-        project.pinned.clone()
+        let Some((_, pinned)) = group_of(id) else { return };
+        pinned
     };
     match (pinned.iter().position(|p| p == id), down) {
         (None, false) => host::pin_thread(id, None),
@@ -2909,6 +3035,9 @@ struct Place<'a> {
     row: Row<'a>,
     /// It's one of the project's pinned threads (not just under one).
     pinned: bool,
+    /// It's in the "No project" group: it works in a folder the app made
+    /// for it, with no git or project of its own to show.
+    projectless: bool,
 }
 
 impl Place<'_> {
@@ -2989,6 +3118,10 @@ fn row_menu(thread: &ThreadSummary, place: Place) -> El {
             item("Move to background", "", action("background", id))
         })
         .child(item("Move to project…", "", action("move-menu", id)))
+        // Its folder is the app's, not one the user picked: this finds it.
+        .when(place.projectless, |d| {
+            d.child(item("Show folder in Finder", "", action("reveal-folder", id)))
+        })
         .child(item("Archive", "", action("archive", id)))
 }
 
@@ -3046,6 +3179,59 @@ fn project_menu(project: &Project, confirm: bool, threads: &[ThreadSummary]) -> 
     )
 }
 
+/// The "No project" group's header: no folder, so no git, settings, icon or
+/// menu, and it can't be dragged among the projects. Its "+" starts a chat
+/// with no project; a thread of its own dropped here is pinned first.
+fn no_project_header(node_id: String, cursor: bool) -> El {
+    div()
+        .id(node_id)
+        .flex_row()
+        .items_center()
+        .gap(6.)
+        .px(8.)
+        .py(4.)
+        .rounded(6.)
+        .text_xs()
+        .medium()
+        .text_color("text-faint")
+        .hover(|s| s.text_color("text-muted"))
+        .when(cursor, |d| d.bg("selection").text_color("text"))
+        .on_click(action("toggle-project", NO_PROJECT))
+        .tooltip("Chats with no project, each in a folder of its own")
+        .reference_drop_target(action("thread-to-top", NO_PROJECT))
+        .child(
+            div()
+                .flex_none()
+                .size(16.)
+                .child(vector(NO_PROJECT_ICON, &dashed_folder()).size_full()),
+        )
+        .child(div().flex_1().min_w_0().truncate().child(NO_PROJECT_NAME))
+        .child(
+            icon_button("plus")
+                .size(18.)
+                .tooltip("New chat without a project")
+                .on_click("new-projectless-thread"),
+        )
+}
+
+/// A folder's outline in dashes, 16 px square: a folder that isn't there.
+/// Where a project's icon tile goes.
+fn dashed_folder() -> VectorScene {
+    VectorScene::new(16., 16.).shape(
+        VectorPath::polyline([
+            (1.5, 13.5),
+            (1.5, 2.5),
+            (6., 2.5),
+            (7.5, 4.),
+            (14.5, 4.),
+            (14.5, 13.5),
+        ])
+        .close()
+        .stroke("text-muted", 1.2)
+        .dashed(2., 1.5),
+    )
+}
+
 /// Custom initials for `path` from `all_project_settings()`, if set.
 fn project_initials_of<'a>(prefs: &'a [(String, ProjectSettings)], path: &str) -> Option<&'a str> {
     prefs.iter().find(|(p, _)| p == path).and_then(|(_, s)| s.initials.as_deref())
@@ -3093,6 +3279,13 @@ fn move_thread(id: &str, folder: &str) {
             ..Default::default()
         });
     }
+}
+
+/// Where an archived thread goes back to, for its row's tooltip: its
+/// project's folder, or "No project" for a chat with none (its `project` is
+/// empty).
+fn archived_place(project: &str) -> &str {
+    if project.is_empty() { NO_PROJECT_NAME } else { project }
 }
 
 /// The chooser for moving a thread: the other projects, then a folder
@@ -3252,7 +3445,7 @@ impl Sidebar {
             .hover(|s| s.bg("surface-hover").text_color("text"))
             .on_hover(action("hover", &thread.id))
             .when(!confirming, |d| d.on_click(action("restore-open", &thread.id)))
-            .tooltip(thread.project.clone())
+            .tooltip(archived_place(&thread.project))
             .child(
                 div()
                     .flex_row()
@@ -3263,7 +3456,11 @@ impl Sidebar {
                         d.child(
                             icon_button("unarchive")
                                 .size(18.)
-                                .tooltip("Restore to its project")
+                                .tooltip(if thread.project.is_empty() {
+                                    "Restore"
+                                } else {
+                                    "Restore to its project"
+                                })
                                 .on_click(action("restore", &thread.id)),
                         )
                         .child(
@@ -3702,6 +3899,12 @@ mod tests {
     }
 
     #[test]
+    fn an_archived_chat_with_no_project_says_so() {
+        assert_eq!(archived_place(""), "No project");
+        assert_eq!(archived_place("/Users/me/app"), "/Users/me/app");
+    }
+
+    #[test]
     fn a_cycle_still_shows() {
         let all = [
             thread("x", Some(ThreadParent::Thread("y".into()))),
@@ -3771,8 +3974,19 @@ mod tests {
             ),
             NewThreadTarget::None
         );
+        // A local thread with no project (the "No project" group): the new
+        // one has none either, even with a sole project open.
+        assert_eq!(
+            resolve_new_thread_target(
+                workspace::Here::Thread("scratch1".into()),
+                || unreachable!(),
+                project_of,
+                || Some("/only".into()),
+            ),
+            NewThreadTarget::Projectless
+        );
         // Untagged empty workspace (Here::Nothing) never reaches for another workspace's
-        // active thread: uses sole open project if unambiguous, else opens folder chooser.
+        // active thread: uses sole open project if unambiguous, else a chat with no project.
         assert_eq!(
             resolve_new_thread_target(
                 workspace::Here::Nothing,
@@ -3789,7 +4003,7 @@ mod tests {
                 project_of,
                 || None,
             ),
-            NewThreadTarget::OpenFolder
+            NewThreadTarget::Projectless
         );
         // Non-workspace layout (Here::Unknown) falls back to active thread's project,
         // else host default.

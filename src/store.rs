@@ -57,6 +57,39 @@ pub struct Index {
     /// that had them are gone. 0 in an index saved before generations.
     #[serde(default)]
     pub next_archive_gen: u64,
+    /// The conversations with no project (the "No project" group), each in
+    /// a scratch folder the app made (see `crate::scratch`).
+    #[serde(default, skip_serializing_if = "ProjectlessEntry::is_empty")]
+    pub projectless: ProjectlessEntry,
+    /// Which scratch folder each live thread holds (thread id → scratch
+    /// id), so one whose file can't be read still holds its folder.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scratch_holders: BTreeMap<String, String>,
+    /// Scratch folders whose last thread is deleted, to remove (tried again
+    /// at launch until they're gone).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scratch_reclaim: Vec<String>,
+    /// Scratch folders of untouched threads that weren't kept: removed at
+    /// the next launch if they're empty and nothing holds them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scratch_unused: Vec<String>,
+}
+
+/// The "No project" group in the index.
+#[derive(Default, Serialize, Deserialize)]
+pub struct ProjectlessEntry {
+    /// Thread ids, in the user's order.
+    #[serde(default)]
+    pub threads: Vec<String>,
+    /// The threads pinned to the top of its list, in their order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<String>,
+}
+
+impl ProjectlessEntry {
+    fn is_empty(&self) -> bool {
+        self.threads.is_empty() && self.pinned.is_empty()
+    }
 }
 
 /// An archived thread: enough to list and search it without loading its file.
@@ -81,6 +114,12 @@ pub struct ArchivedEntry {
     /// 0 in an index saved before generations; given one at load.
     #[serde(default)]
     pub archive_gen: u64,
+    /// The scratch folder it holds (see `crate::scratch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<String>,
+    /// It goes back to the "No project" group, not to `project` (empty).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub projectless: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -186,6 +225,14 @@ pub struct ThreadSnapshot {
     /// `Thread::prepare_skills`).
     #[serde(default)]
     pub skills_pending: Option<u64>,
+    /// The scratch folder the thread holds (see `crate::scratch`).
+    #[serde(default)]
+    pub scratch: Option<String>,
+    /// The outbox id of the message that was waiting for the thread's
+    /// scratch folder to be made when this was saved (see
+    /// `Thread::prepare_scratch`).
+    #[serde(default)]
+    pub scratch_pending: Option<u64>,
     /// A pending Claude-managed worktree from an earlier version.
     #[serde(default)]
     pub worktree: Option<String>,
@@ -267,6 +314,10 @@ pub struct ThreadSnapshotRef<'a> {
     pub resume_pending: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skills_pending: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scratch_pending: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<&'a str>,
     #[serde(skip_serializing_if = "Tasks::is_empty")]

@@ -55,6 +55,7 @@ fn narrow_panes_are_cramped() {
         active: OnceCell::new(),
         live: OnceCell::new(),
         threads: OnceCell::new(),
+        projects: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::new(),
         computer_titles: OnceCell::new(),

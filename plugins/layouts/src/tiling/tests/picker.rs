@@ -15,6 +15,7 @@ fn refs<'a>(rows: &[PickRow<'a>]) -> Vec<&'a str> {
     rows.iter()
         .map(|r| match r.pick {
             Pick::NewThread => "new",
+            Pick::NewChat => "chat",
             Pick::Item(i) => i.entry.reference.as_str(),
         })
         .collect()
@@ -37,7 +38,7 @@ fn picker_lists_new_then_recent_then_panels_open_and_conversations() {
     let recent: Vec<String> = ["panel:hal.files/files", "thread:t5", "terminal:term-2", "gone:x"]
         .map(String::from)
         .into();
-    let rows = picker_items(&catalog, "", &visited(&recent, Some("thread:t3")), scopes::ALL);
+    let rows = picker_items(&catalog, "", &visited(&recent, Some("thread:t3")), scopes::ALL, false);
     let all = refs(&rows);
     assert_eq!(
         &all[..5],
@@ -51,18 +52,20 @@ fn picker_lists_new_then_recent_then_panels_open_and_conversations() {
     assert!(!all[6..].contains(&"thread:t3") && !all[6..].contains(&"thread:t5"));
     // Searching looks through everything; recent wins a close call.
     assert_eq!(
-        refs(&picker_items(&catalog, "thread 39", &visited(&recent, None), scopes::ALL))[0],
+        refs(&picker_items(&catalog, "thread 39", &visited(&recent, None), scopes::ALL, false))[0],
         "thread:t39"
     );
     assert_eq!(
-        refs(&picker_items(&catalog, "zsh", &visited(&recent, None), scopes::ALL))[..2],
+        refs(&picker_items(&catalog, "zsh", &visited(&recent, None), scopes::ALL, false))[..2],
         ["terminal:term-2", "terminal:term-1"]
     );
     assert_eq!(
-        refs(&picker_items(&catalog, "new thr", &visited(&recent, None), scopes::ALL))[0],
+        refs(&picker_items(&catalog, "new thr", &visited(&recent, None), scopes::ALL, false))[0],
         "new"
     );
-    assert!(picker_items(&catalog, "composer", &visited(&recent, None), scopes::ALL).is_empty());
+    assert!(
+        picker_items(&catalog, "composer", &visited(&recent, None), scopes::ALL, false).is_empty()
+    );
 }
 
 #[test]
@@ -79,7 +82,7 @@ fn picker_leaves_out_what_is_open_and_lists_live_threads_first() {
     let live: Vec<String> = ["thread:e", "thread:d"].map(String::from).into();
     let open: Vec<String> = ["thread:a", "thread:e"].map(String::from).into();
     let ranking = Ranking { recent: &recent, active: Some("thread:a"), live: &live, open: &open };
-    let rows = picker_items(&catalog, "", &ranking, scopes::ALL);
+    let rows = picker_items(&catalog, "", &ranking, scopes::ALL, false);
     // What's open is still listed with its kind, to go to.
     assert_eq!(
         refs(&rows),
@@ -101,7 +104,7 @@ fn picker_leaves_out_what_is_open_and_lists_live_threads_first() {
     // A live thread you were in lately is listed once, as live.
     let live: Vec<String> = vec!["thread:b".into()];
     let ranking = Ranking { recent: &recent, active: None, live: &live, open: &[] };
-    let rows = picker_items(&catalog, "", &ranking, scopes::ALL);
+    let rows = picker_items(&catalog, "", &ranking, scopes::ALL, false);
     assert_eq!(
         refs(&rows)[..5],
         ["new", "thread:b", "panel:hal.files/files", "thread:a", "thread:c"]
@@ -110,7 +113,10 @@ fn picker_leaves_out_what_is_open_and_lists_live_threads_first() {
     // Searching ranks a live thread like a recent one, open or not.
     let live: Vec<String> = vec!["thread:e".into()];
     let ranking = Ranking { recent: &[], active: None, live: &live, open: &open };
-    assert_eq!(refs(&picker_items(&catalog, "thread", &ranking, scopes::ALL))[0], "thread:e");
+    assert_eq!(
+        refs(&picker_items(&catalog, "thread", &ranking, scopes::ALL, false))[0],
+        "thread:e"
+    );
 }
 
 #[test]
@@ -142,11 +148,11 @@ fn launchers_follow_new_thread_and_are_never_places() {
     ];
     // Even if one was visited, it's listed as a launcher, not as recent.
     let recent: Vec<String> = ["about:new", "terminal:term-1"].map(String::from).into();
-    let rows = picker_items(&catalog, "", &visited(&recent, None), scopes::ALL);
+    let rows = picker_items(&catalog, "", &visited(&recent, None), scopes::ALL, false);
     assert_eq!(refs(&rows)[..4], ["new", "terminal:new", "about:new", "terminal:term-1"]);
     assert!(rows[..3].iter().all(|r| r.section == Section::Actions));
     assert_eq!(
-        refs(&picker_items(&catalog, "web page", &visited(&recent, None), scopes::ALL))[0],
+        refs(&picker_items(&catalog, "web page", &visited(&recent, None), scopes::ALL, false))[0],
         "about:new"
     );
     // A pane that showed one has no history of it.
@@ -165,7 +171,7 @@ fn picker_rows_count_the_section_headings() {
         item("terminal:t1", "zsh"),
     ];
     let recent = vec!["thread:b".to_owned()];
-    let rows = picker_items(&catalog, "", &visited(&recent, None), scopes::ALL);
+    let rows = picker_items(&catalog, "", &visited(&recent, None), scopes::ALL, false);
     assert_eq!(
         refs(&rows),
         ["new", "thread:b", "panel:hal.files/files", "terminal:t1", "thread:a"]
@@ -193,6 +199,7 @@ fn titles_never_show_bare_ids() {
         active: OnceCell::new(),
         live: OnceCell::new(),
         threads: OnceCell::new(),
+        projects: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::new(),
         computer_titles: OnceCell::new(),
@@ -340,19 +347,76 @@ fn all_hides_files_you_were_not_in_and_tabs_narrow_the_list() {
     let recent = vec!["file:/repo/build.rs".to_owned()];
     let ranking = visited(&recent, None);
     // All: the file you were in, not the other.
-    let all = refs(&picker_items(&catalog, "build", &ranking, scopes::ALL));
+    let all = refs(&picker_items(&catalog, "build", &ranking, scopes::ALL, false));
     assert!(all.contains(&"file:/repo/build.rs"));
     assert!(!all.contains(&"file:/repo/old.rs"));
     assert!(
-        !refs(&picker_items(&catalog, "", &ranking, scopes::ALL)).contains(&"file:/repo/old.rs")
+        !refs(&picker_items(&catalog, "", &ranking, scopes::ALL, false))
+            .contains(&"file:/repo/old.rs")
     );
     // A tab lists only its kind; New thread only in All and Threads.
-    assert_eq!(refs(&picker_items(&catalog, "", &ranking, scopes::TERMINALS)), ["terminal:term-1"]);
-    let threads = refs(&picker_items(&catalog, "", &ranking, scopes::THREADS));
+    assert_eq!(
+        refs(&picker_items(&catalog, "", &ranking, scopes::TERMINALS, false)),
+        ["terminal:term-1"]
+    );
+    let threads = refs(&picker_items(&catalog, "", &ranking, scopes::THREADS, false));
     assert_eq!(threads, ["new", "thread:t1"]);
     assert!(
-        !refs(&picker_items(&catalog, "new thr", &ranking, scopes::TERMINALS)).contains(&"new")
+        !refs(&picker_items(&catalog, "new thr", &ranking, scopes::TERMINALS, false))
+            .contains(&"new")
     );
+}
+
+#[test]
+fn a_chat_with_no_project_is_offered_beside_new_thread_when_asked() {
+    let catalog = vec![item("thread:t1", "Fix the build"), item("terminal:term-1", "zsh")];
+    let recent = Vec::new();
+    let ranking = visited(&recent, None);
+    // Below "New thread", in All and Threads only.
+    assert_eq!(
+        refs(&picker_items(&catalog, "", &ranking, scopes::ALL, true))[..2],
+        ["new", "chat"]
+    );
+    assert_eq!(
+        refs(&picker_items(&catalog, "", &ranking, scopes::THREADS, true)),
+        ["new", "chat", "thread:t1"]
+    );
+    assert!(
+        !refs(&picker_items(&catalog, "", &ranking, scopes::TERMINALS, true)).contains(&"chat")
+    );
+    // Not when "New thread" starts one itself.
+    assert!(!refs(&picker_items(&catalog, "", &ranking, scopes::ALL, false)).contains(&"chat"));
+    // Found by what it's called.
+    for query in ["no project", "projectless", "scratch", "new chat"] {
+        assert_eq!(refs(&picker_items(&catalog, query, &ranking, scopes::ALL, true))[0], "chat");
+    }
+    assert!(
+        !refs(&picker_items(&catalog, "scratch", &ranking, scopes::ALL, false)).contains(&"chat")
+    );
+    // "New thread" still wins its own name.
+    assert_eq!(refs(&picker_items(&catalog, "new thr", &ranking, scopes::ALL, true))[0], "new");
+}
+
+#[test]
+fn new_chat_is_offered_only_when_new_thread_goes_in_a_project_here() {
+    let project = Project {
+        path: "/repo-a".into(),
+        name: "repo-a".into(),
+        threads: Vec::new(),
+        pinned: Vec::new(),
+        icon: None,
+        icon_picked: false,
+    };
+    let mut t = Tiling::default();
+    t.root.pane_mut(3).unwrap().show = String::new();
+    // No project at all: "New thread" starts a chat with no project itself.
+    assert!(!t.offers_new_chat(3, &[]));
+    // Tagged with a project here: both.
+    t.project = Some("/repo-a".into());
+    assert!(t.offers_new_chat(3, std::slice::from_ref(&project)));
+    // Tagged with another computer's project: only "New thread".
+    t.project = Some("remote:srv1:/srv/a".into());
+    assert!(!t.offers_new_chat(3, std::slice::from_ref(&project)));
 }
 
 #[test]

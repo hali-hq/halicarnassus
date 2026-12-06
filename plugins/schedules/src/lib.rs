@@ -455,7 +455,7 @@ impl Schedules {
                     mode: Some(PermissionMode::Plan),
                     ..Default::default()
                 };
-                return match host::start_thread_with(&s.cwd, "", &options) {
+                return match start(s, "", &options) {
                     Ok(h) => {
                         self.list[ix].header = Some(h.clone());
                         self.pending.fresh_headers.push(h);
@@ -491,7 +491,7 @@ impl Schedules {
         // In a worktree, the thread has to exist before it moves there, and
         // the prompt goes after the move.
         let first = if s.worktree { "" } else { s.prompt.as_str() };
-        match host::start_thread_with(&s.cwd, first, &options) {
+        match start(s, first, &options) {
             Ok(thread) => {
                 if s.worktree {
                     let prompt = s.prompt.clone();
@@ -870,8 +870,19 @@ impl Schedules {
     }
 }
 
+/// Start a thread of `s` (a run, or its header) with `prompt` and
+/// `options`: in its folder, or in a new one of its own if it has no project.
+fn start(s: &Schedule, prompt: &str, options: &ThreadOptions) -> Result<String, String> {
+    if s.projectless {
+        host::start_projectless_thread(prompt, options)
+    } else {
+        host::start_thread_with(&s.cwd, prompt, options)
+    }
+}
+
 /// Whether a schedule can be saved: it has a name, a prompt, a folder that
-/// exists, and a time that parses.
+/// exists (or none, for one with no project, which has no worktree), and a
+/// time that parses.
 /// A one-off is kept with its year written in (see [`cron::When::canonical`])
 /// and, if it's on, must still be to come.
 fn check(s: &mut Schedule, now: u64, offset: i32) -> Result<(), String> {
@@ -881,7 +892,16 @@ fn check(s: &mut Schedule, now: u64, offset: i32) -> Result<(), String> {
     if s.prompt.trim().is_empty() {
         return Err("Give it a prompt.".into());
     }
-    if s.cwd.trim().is_empty() {
+    if s.projectless {
+        if !s.cwd.trim().is_empty() {
+            return Err("A schedule with no project has no folder.".into());
+        }
+        if s.worktree {
+            return Err("A schedule with no project has no git repository for worktrees: give it \
+                        a folder first."
+                .into());
+        }
+    } else if s.cwd.trim().is_empty() {
         return Err("Say which folder it runs in.".into());
     }
     if hal_sdk::is_remote(&s.cwd) {
@@ -1078,6 +1098,12 @@ mod tests {
         let now = 1_795_694_400;
         let check = |mut s: Schedule| check(&mut s, now, 0);
         assert!(check(ok.clone()).is_ok());
+        // No folder only with no project, and then no worktree.
+        assert!(check(Schedule { cwd: String::new(), ..ok.clone() }).is_err());
+        let chat = Schedule { cwd: String::new(), projectless: true, ..ok.clone() };
+        assert!(check(chat.clone()).is_ok());
+        assert!(check(Schedule { worktree: true, ..chat.clone() }).is_err());
+        assert!(check(Schedule { cwd: "/tmp".into(), ..chat }).is_err());
         assert!(check(Schedule { name: " ".into(), ..ok.clone() }).is_err());
         assert!(check(Schedule { when: "sometimes".into(), ..ok.clone() }).is_err());
         assert!(check(Schedule { prompt: String::new(), ..ok.clone() }).is_err());

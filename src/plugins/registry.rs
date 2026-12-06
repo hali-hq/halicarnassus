@@ -2959,6 +2959,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::SetProjectIcon(..)
         | Effect::MoveToWorktree { .. }
         | Effect::NewPaneThread(..)
+        | Effect::NewProjectlessThread(..)
         | Effect::NewThread(..)
         | Effect::Open(..)
         | Effect::OpenChoosing(..)
@@ -3089,6 +3090,11 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 // Never one another workspace shows either.
                 let on_screen = super::screen::shown_threads(cx);
                 state.update(cx, |s, cx| s.new_pane_thread(cwd.map(PathBuf::from), &on_screen, cx));
+            }
+            Effect::NewProjectlessThread(own_pane) => {
+                let on_screen =
+                    if own_pane { super::screen::shown_threads(cx) } else { Vec::new() };
+                state.update(cx, |s, cx| s.new_projectless_thread(&on_screen, cx));
             }
             Effect::DeleteThread(id) => state.update(cx, |s, cx| s.delete_thread(&id, cx)),
             Effect::ArchiveThread(id) => {
@@ -3682,12 +3688,36 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     plugin_log!(plugin_id, "[plugins] new-worktree-thread: {err}");
                 }
             }
-            Effect::StartThread { id, cwd, prompt, sender, setup } => {
+            Effect::StartThread { id, cwd: None, prompt, sender, setup } => {
                 let thread =
-                    state.update(cx, |s, cx| s.start_thread_with(cwd, Some(id), *setup, cx));
+                    state.update(cx, |s, cx| s.start_projectless_with(Some(id), *setup, cx));
                 if !prompt.trim().is_empty() {
                     thread.update(cx, |t, cx| t.send_initial(prompt, Vec::new(), sender, cx));
                 }
+            }
+            Effect::StartThread { id, cwd: Some(cwd), prompt, sender, setup } => {
+                // A way into the scratch root (a symlink, another spelling)
+                // is where it leads, found off the main thread: a chat's
+                // folder joins that chat, the root makes a new one.
+                let state = state.clone();
+                let resolved = cx.background_executor().spawn(async move {
+                    match crate::scratch::resolve_place(&cwd) {
+                        (_, crate::scratch::Place::Outside) => cwd,
+                        (real, _) => real,
+                    }
+                });
+                cx.spawn(async move |cx| {
+                    let cwd = resolved.await;
+                    cx.update(|cx| {
+                        let thread = state
+                            .update(cx, |s, cx| s.start_thread_with(cwd, Some(id), *setup, cx));
+                        if !prompt.trim().is_empty() {
+                            thread
+                                .update(cx, |t, cx| t.send_initial(prompt, Vec::new(), sender, cx));
+                        }
+                    });
+                })
+                .detach();
             }
             Effect::Visit(key) => super::recent::visit(&key, cx),
             Effect::Subscribe(list) => interests::declare(plugin_id, &list, cx),

@@ -46,6 +46,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use hal_sdk::util::file_url;
 use hal_sdk::{
     interests::{self, Interest, Topic},
     process::{self, Output},
@@ -864,19 +865,6 @@ fn fingerprint(files: &[String]) -> u64 {
     hash
 }
 
-/// `file://` URL for an absolute path, percent-encoding what URLs don't allow.
-fn file_url(path: &str) -> String {
-    let mut url = String::from("file://");
-    for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            url.push(byte as char);
-        } else {
-            url.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    url
-}
-
 // ---- Small pieces ---------------------------------------------------------------
 
 /// The theme color for a mark: green for new, amber for changed.
@@ -1041,11 +1029,6 @@ mod tests {
         );
         assert_eq!((back.mark, back.depth, back.path), (Mark::Added, 3, "a|b/c"));
         assert!(Row::parse("junk").is_none());
-    }
-
-    #[test]
-    fn encodes_file_urls() {
-        assert_eq!(file_url("/Users/me/My Docs/ü.txt"), "file:///Users/me/My%20Docs/%C3%BC.txt");
     }
 
     #[test]

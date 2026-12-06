@@ -137,11 +137,30 @@ impl Tiling {
                 .map(|i| scopes::scope_of(&i.entry.reference, &i.plugin)),
         );
         if self.scope_for(pane) != scopes::FILES {
-            return Offer { items: catalog, recent_files: None, tabs, folder: None };
+            // Whether it's offered is up to [`Tiling::offers_new_chat`].
+            return Offer {
+                items: catalog,
+                recent_files: None,
+                tabs,
+                folder: None,
+                no_project: true,
+            };
         }
         let folder = self.workspace_folder();
         let (items, recent) = file_items(&catalog, self.query_for(pane), folder.as_deref(), recent);
-        Offer { items, recent_files: Some(recent), tabs, folder }
+        Offer { items, recent_files: Some(recent), tabs, folder, no_project: false }
+    }
+
+    /// Whether pane `pane`'s picker offers "New chat without a project"
+    /// beside "New thread": when "New thread" goes in a project of this
+    /// computer's (else it starts such a chat itself, or the workspace is
+    /// another computer's). `projects`: this computer's projects.
+    pub(super) fn offers_new_chat(&self, pane: u32, projects: &[Project]) -> bool {
+        !projects.is_empty()
+            && matches!(
+                self.new_thread_target_in(None, pane, || projects),
+                open::NewThreadTarget::Project(p) if !hal_sdk::is_remote(&p)
+            )
     }
 
     /// Local folder for this workspace's picker file search: its eligible
@@ -265,15 +284,25 @@ impl Tiling {
     /// A new thread in `pane` (its picker's "New thread"), following the
     /// workspace's project precedence: tagged project first, then `pane`'s (or
     /// the workspace's) thread owning project (local or remote), then the sole
-    /// open project, else the folder chooser. It arrives as the active thread
-    /// (`thread_activated`).
+    /// open project, else a chat with no project. It arrives as the active
+    /// thread (`thread_activated`).
     pub(super) fn new_thread_in(&mut self, pane: u32) -> bool {
         let target = self.new_thread_target(None, pane);
+        self.start_new_thread_in(pane, target)
+    }
+
+    /// A new chat with no project in `pane` (its picker's "New chat without
+    /// a project"). It arrives as the active thread.
+    pub(super) fn new_chat_in(&mut self, pane: u32) -> bool {
+        self.start_new_thread_in(pane, open::NewThreadTarget::Projectless)
+    }
+
+    fn start_new_thread_in(&mut self, pane: u32, target: open::NewThreadTarget) -> bool {
         self.apply_new_thread_in(
             pane,
             target,
             |cwd| host::new_pane_thread(Some(cwd)),
-            host::open_folder,
+            || host::new_projectless_thread(true),
             open::notify_remote_project_unknown,
         )
     }
@@ -285,20 +314,21 @@ impl Tiling {
         pane: u32,
         target: open::NewThreadTarget,
         on_project: impl FnOnce(&str),
-        on_open_folder: impl FnOnce(),
+        on_projectless: impl FnOnce(),
         on_none: impl FnOnce(),
     ) -> bool {
         self.menu = None;
         self.query = None;
+        self.split_for_thread = None;
         self.focus(pane);
         match target {
             open::NewThreadTarget::Project(cwd) => {
                 self.awaiting_thread = Some(pane);
                 on_project(&cwd);
             }
-            open::NewThreadTarget::OpenFolder => {
+            open::NewThreadTarget::Projectless => {
                 self.awaiting_thread = Some(pane);
-                on_open_folder();
+                on_projectless();
             }
             open::NewThreadTarget::None => on_none(),
         }
@@ -311,7 +341,8 @@ impl Tiling {
         let query = self.query_for(pane).to_owned();
         let (recent, active, live, open) =
             (host::recent(), active_ref(), live_now(), self.open_references());
-        let offer = self.offer(pane, host::catalog(), &recent);
+        let mut offer = self.offer(pane, host::catalog(), &recent);
+        offer.no_project = offer.no_project && self.offers_new_chat(pane, &host::projects());
         let ranking =
             Ranking { recent: &recent, active: active.as_deref(), live: &live, open: &open };
         let rows = offer.rows(&query, &ranking, self.scope_for(pane));
@@ -345,6 +376,7 @@ impl Tiling {
             }
             "enter" => match rows.get(self.picked).map(|r| r.pick) {
                 Some(Pick::NewThread) => return self.new_thread_in(pane),
+                Some(Pick::NewChat) => return self.new_chat_in(pane),
                 Some(Pick::Item(item)) => {
                     let reference = item.entry.reference.clone();
                     return self.show_in(pane, &reference);
@@ -376,7 +408,8 @@ impl Tiling {
         let id = pane.id;
         let query = self.query_for(id);
         let scope = self.scope_for(id);
-        let offer = self.offer(id, cx.catalog.clone(), cx.recent());
+        let mut offer = self.offer(id, cx.catalog.clone(), cx.recent());
+        offer.no_project = offer.no_project && self.offers_new_chat(id, cx.projects());
         let rows = offer.rows(query, &cx.ranking(), scope);
         let searching = !query.trim().is_empty();
         let now = cx.now();
@@ -420,13 +453,13 @@ impl Tiling {
             let picked = self.query.as_ref().is_some_and(|(q, _)| *q == id) && ix == self.picked;
             let last_active = match row.pick {
                 Pick::Item(item) => last_active(cx.threads(), &item.entry.reference, now),
-                Pick::NewThread => None,
+                Pick::NewThread | Pick::NewChat => None,
             };
             let headed = row.section.heading().is_some();
             let chip = match row.pick {
                 Pick::Item(_) if headed && one_computer(row.section).is_some() => None,
                 Pick::Item(item) => cx.computer_mark(&item.entry.reference),
-                Pick::NewThread => None,
+                Pick::NewThread | Pick::NewChat => None,
             };
             let (icon_name, title, detail, status, current, click) = match row.pick {
                 Pick::NewThread => (
@@ -436,6 +469,14 @@ impl Tiling {
                     None,
                     false,
                     action("tile-new-thread", id),
+                ),
+                Pick::NewChat => (
+                    "message",
+                    NEW_CHAT.to_owned(),
+                    String::new(),
+                    None,
+                    false,
+                    action("tile-new-chat", id),
                 ),
                 Pick::Item(item) => (
                     item.entry.icon.as_deref().unwrap_or("layout"),
@@ -549,7 +590,7 @@ impl Tiling {
 fn of_one_computer<'a>(rows: &[PickRow<'a>], section: Section) -> Option<&'a str> {
     let mut panels = rows.iter().filter(|r| r.section == section).filter_map(|r| match r.pick {
         Pick::Item(item) => Some(item.entry.reference.as_str()),
-        Pick::NewThread => None,
+        Pick::NewThread | Pick::NewChat => None,
     });
     let first = panels.next()?;
     let server = hal_sdk::remote::pane_server(first)?;
@@ -609,11 +650,18 @@ pub(super) fn picker_input(input: &str) -> Option<u32> {
     input.strip_prefix("tile-filter-")?.parse().ok()
 }
 
+/// The picker's row for a chat with no project.
+const NEW_CHAT: &str = "New chat without a project";
+/// What typing finds [`NEW_CHAT`] by.
+const NEW_CHAT_KEYWORDS: &str = "New chat without a project no project projectless scratch";
+
 /// What a picker row does.
 #[derive(Clone, Copy)]
 pub(super) enum Pick<'a> {
     /// Start a new thread in the pane.
     NewThread,
+    /// Start a new chat with no project in the pane.
+    NewChat,
     /// Show this in the pane.
     Item(&'a CatalogItem),
 }
@@ -628,6 +676,9 @@ pub(super) struct Offer {
     pub(super) tabs: Vec<Tab>,
     /// In the Files tab, the folder searched, if there's one.
     pub(super) folder: Option<String>,
+    /// Whether to offer "New chat without a project" beside "New thread"
+    /// (which starts one itself when there's no project to start it in).
+    pub(super) no_project: bool,
 }
 
 impl Offer {
@@ -645,7 +696,7 @@ impl Offer {
                     section: if ix < recent { Section::Recent } else { Section::Files },
                 })
                 .collect(),
-            None => picker_items(&self.items, query, ranking, scope),
+            None => picker_items(&self.items, query, ranking, scope, self.no_project),
         }
     }
 }
@@ -846,7 +897,8 @@ fn usable(item: &CatalogItem) -> bool {
 }
 
 /// What a picker lists in the tab of `scope` (not Files), the way ⌘K does.
-/// With nothing typed: "New thread", then the threads being worked on
+/// With nothing typed: "New thread" (and, with `no_project`, "New chat
+/// without a project"), then the threads being worked on
 /// (Active) and the places you were in lately (Recent, the active thread
 /// first), neither of them already open in a pane, then panels, what
 /// plugins list and the other conversations (most recently updated first).
@@ -858,6 +910,7 @@ pub(super) fn picker_items<'a>(
     query: &str,
     ranking: &Ranking,
     scope: &str,
+    no_project: bool,
 ) -> Vec<PickRow<'a>> {
     let usable = catalog.iter().filter(|i| {
         let reference = &i.entry.reference;
@@ -872,6 +925,9 @@ pub(super) fn picker_items<'a>(
         let mut out = Vec::new();
         if new_thread {
             out.push(PickRow { pick: Pick::NewThread, section: Section::Actions });
+            if no_project {
+                out.push(PickRow { pick: Pick::NewChat, section: Section::Actions });
+            }
         }
         out.extend(
             usable
@@ -938,6 +994,11 @@ pub(super) fn picker_items<'a>(
         .collect();
     if let Some(score) = util::fuzzy_score(query, "New thread").filter(|_| new_thread) {
         scored.push((score, PickRow { pick: Pick::NewThread, section: Section::Actions }));
+    }
+    if let Some(score) =
+        util::fuzzy_score(query, NEW_CHAT_KEYWORDS).filter(|_| new_thread && no_project)
+    {
+        scored.push((score, PickRow { pick: Pick::NewChat, section: Section::Actions }));
     }
     // Stable: equal scores keep the catalog's order.
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));

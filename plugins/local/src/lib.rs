@@ -204,8 +204,8 @@ impl Local {
     /// Open a new thread (in the project you're in, as ⌘N does) to put
     /// [`find::prompt`] in its composer once it's active: the user reads it
     /// and sends it. Thread changes are listened to only meanwhile: until
-    /// the next thread is active, or [`FIND_WAIT_MS`] (no project, so no new
-    /// thread).
+    /// the next thread is active, or [`FIND_WAIT_MS`] if none comes
+    /// (with no project, a chat with none starts once its folder is made).
     fn find_best(&mut self) {
         let context = self.ollama.is_some().then(Self::context);
         self.finding = Some(find::prompt(&Self::url(), context));

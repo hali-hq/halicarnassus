@@ -878,7 +878,7 @@ fn newest_first<P: Copy, T>(
 pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
     let host = |entry| t::CatalogItem { plugin: "hal".into(), entry };
     let state = app_state::get(cx).read(cx);
-    let projects = state.projects.iter().map(|p| (&p.name, p.threads.iter().map(|t| t.read(cx))));
+    let projects = state.groups().map(|p| (&p.name, p.threads.iter().map(|t| t.read(cx))));
     let mut out: Vec<_> = newest_first(projects, |t| t.updated_at)
         .into_iter()
         .map(|(project, thread)| {

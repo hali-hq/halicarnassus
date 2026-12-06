@@ -6,6 +6,8 @@ use hal_sdk::{json::Persist, *};
 const SCHEDULES_KEY: &str = "schedules";
 const RUNS_KEY: &str = "runs";
 const PAUSED_KEY: &str = "paused";
+/// How a schedule whose runs are chats with no project shows its folder.
+pub const NO_PROJECT: &str = "No project (a new folder each run)";
 /// Runs remembered per schedule (the threads themselves are kept or archived
 /// by `keep`).
 pub const HISTORY: usize = 30;
@@ -20,7 +22,11 @@ pub struct Schedule {
     /// What the user typed: a short form or a cron expression (see
     /// [`crate::cron::parse_when`]).
     pub when: String,
+    /// Where its runs start; empty when it's `projectless`.
     pub cwd: String,
+    /// Each run a chat with no project, in a new folder the app makes for
+    /// it (made from such a chat). Saved schedules without it are false.
+    pub projectless: bool,
     pub prompt: String,
     /// A model alias or id; `<provider>:<model>` runs on another provider.
     pub model: Option<String>,
@@ -56,6 +62,7 @@ persist!(Schedule {
     name,
     when,
     cwd,
+    projectless,
     prompt,
     model,
     effort,
@@ -75,6 +82,11 @@ persist!(Schedule {
 });
 
 impl Schedule {
+    /// Where its runs start, as shown.
+    pub fn folder(&self) -> &str {
+        if self.projectless { NO_PROJECT } else { &self.cwd }
+    }
+
     pub fn rules(&self) -> PermissionRules {
         PermissionRules {
             allow: self.allow.clone(),
@@ -226,6 +238,19 @@ mod tests {
         };
         let back = Schedule::from_json(&json::Value::parse(&s.to_json().to_string()).unwrap());
         assert_eq!(back, Some(s));
+    }
+
+    #[test]
+    fn projectless_round_trips_and_old_saves_have_a_folder() {
+        let s = Schedule { id: "s1".into(), projectless: true, ..Default::default() };
+        let back = Schedule::from_json(&json::Value::parse(&s.to_json().to_string()).unwrap());
+        assert_eq!(back.as_ref(), Some(&s));
+        assert_eq!(s.folder(), NO_PROJECT);
+        // Saved before schedules could have no project: an ordinary folder.
+        let old = r#"{"id":"s1","name":"CI","cwd":"/Users/me/app","enabled":true}"#;
+        let s = Schedule::from_json(&json::Value::parse(old).unwrap()).unwrap();
+        assert!(!s.projectless);
+        assert_eq!(s.folder(), "/Users/me/app");
     }
 
     #[test]

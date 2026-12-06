@@ -326,6 +326,7 @@ impl Tiling {
                 false
             }
             ("tile-new-thread", Some(id)) => self.new_thread_in(id),
+            ("tile-new-chat", Some(id)) => self.new_chat_in(id),
             ("tab-go", Some(id)) => rest.parse().is_ok_and(|ix| self.show_tab(id, ix)),
             ("tab-close", Some(id)) => rest.parse().is_ok_and(|ix| self.close_tab(id, ix)),
             ("tab-new", Some(id)) => self.new_tab_in(id),

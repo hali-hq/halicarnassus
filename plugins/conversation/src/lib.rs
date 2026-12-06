@@ -352,13 +352,9 @@ impl Plugin for Conversation {
                             &draft,
                             server.as_ref(),
                             unknown,
-                            &project,
+                            project,
                         )))
                         .child(div().w_full().max_w(760.).child(composer));
-                }
-                // No project at all: nothing to write in, so no composer.
-                if thread.is_none() && host::projects().is_empty() {
-                    return no_project_state();
                 }
                 let body = match &thread {
                     Some(thread) => self.transcript(thread),
@@ -1163,8 +1159,6 @@ impl Conversation {
                 host::call_plugin("hal.composer", "worktree-menu", &[arg.to_owned()]);
                 return;
             }
-            // No project yet: the empty state's button.
-            "add-project" => return host::open_folder(),
             "open-computers" => {
                 open_settings(Some(hal_sdk::remote::REMOTE_SETTINGS));
                 return;
@@ -2966,52 +2960,6 @@ fn empty_state(thread: Option<&ThreadInfo>, worktree_new: bool) -> El {
         .child(greeting(thread, worktree_new))
 }
 
-/// The sidebar's "Open folder…", whose key the empty state shows.
-const OPEN_FOLDER: &str = "hal.sidebar/open-folder";
-
-/// No project yet (the user skipped onboarding's folder, or removed the
-/// last one): a button to add one, with the key that does it anywhere.
-fn no_project_state() -> El {
-    // Another plugin's command: `keys_for` knows only our own keys.
-    let keys: Vec<String> = host::keybindings()
-        .into_iter()
-        .find(|b| b.id == OPEN_FOLDER)
-        .map(|b| b.keys)
-        .unwrap_or_default();
-    div()
-        .size_full()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(16.)
-        .px(24.)
-        .child(
-            div()
-                .relative()
-                .flex_col()
-                .items_center()
-                .gap(8.)
-                .child(aura())
-                .child(icon("halicarnassus").size(88.))
-                .child(div().text_xl().semibold().text_color("text").child("No project yet"))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color("text-muted")
-                        .child("Pick the folder you want to work in."),
-                ),
-        )
-        .child(primary_button("Add project…").on_click("add-project"))
-        .when_some(keys.first(), |d, keys| {
-            d.child(
-                div()
-                    .text_xs()
-                    .text_color("text-faint")
-                    .child(format!("or press {} anywhere", util::pretty_keys(keys))),
-            )
-        })
-}
-
 /// The app icon, "Let's build", and where: a new thread's folder and git
 /// worktree, which clicks open in the composer's project / worktree menus.
 /// (The icon has a transparent margin, so it's drawn a little larger than it
@@ -3020,9 +2968,12 @@ fn greeting(thread: Option<&ThreadInfo>, worktree_new: bool) -> El {
     let subtitle = match thread {
         Some(t) => {
             let loc = host::thread_location(&t.id);
+            // A chat with no project has no git controls, even in a
+            // repository of its own.
+            let projectless = is_projectless(&t.id);
             let worktree = loc
                 .as_ref()
-                .filter(|l| l.checkout.is_some())
+                .filter(|l| l.checkout.is_some() && !projectless)
                 .map(|l| worktree_chip(&t.id, l, worktree_new));
             div()
                 .flex_row()
@@ -3030,7 +2981,7 @@ fn greeting(thread: Option<&ThreadInfo>, worktree_new: bool) -> El {
                 .items_center()
                 .justify_center()
                 .gap(2.)
-                .child("Working in")
+                .when(!projectless, |d| d.child("Working in"))
                 .child(
                     div()
                         .flex_row()
@@ -3041,7 +2992,11 @@ fn greeting(thread: Option<&ThreadInfo>, worktree_new: bool) -> El {
                         .rounded(6.)
                         .text_color("text")
                         .hover(|s| s.bg("surface-hover"))
-                        .tooltip("Start this thread in another project")
+                        .tooltip(if projectless {
+                            "Choose a project for this thread"
+                        } else {
+                            "Start this thread in another project"
+                        })
                         .on_click(format!("project-menu:{}", t.id))
                         .child(thread_project_name(&t.id, &t.cwd))
                         .child(icon("chevron-down").size(12.).text_color("text-faint")),
@@ -3723,7 +3678,9 @@ fn place_line(thread: &str, width: f32) -> El {
     let Some(info) = host::thread(thread) else { return div() };
     // The project it's in: a worktree's thread is in its main checkout's.
     let project = thread_project_name(&info.id, &info.cwd);
-    let loc = host::thread_location(&info.id);
+    // A chat with no project: no git, no path (its folder is the app's).
+    let projectless = is_projectless(&info.id);
+    let loc = host::thread_location(&info.id).filter(|_| !projectless);
     let branch = loc.as_ref().and_then(|l| l.branch.clone().or_else(|| l.commit.clone()));
     let worktree = loc.as_ref().is_some_and(|l| l.worktree);
     // A worktree's icon says how its branch stands; the main checkout's is
@@ -3732,10 +3689,14 @@ fn place_line(thread: &str, width: f32) -> El {
         .as_ref()
         .filter(|l| l.worktree)
         .map(|l| hal_sdk::worktree::branch_mark(l.worktree_status));
-    let mut tip = format!(
-        "{project}\nWorking in {}",
-        loc.as_ref().map_or(info.cwd.as_str(), |l| l.dir.as_str())
-    );
+    let mut tip = if projectless {
+        format!("{project}\nIn a folder made for this chat")
+    } else {
+        format!(
+            "{project}\nWorking in {}",
+            loc.as_ref().map_or(info.cwd.as_str(), |l| l.dir.as_str())
+        )
+    };
     if let Some(loc) = &loc {
         if loc.worktree {
             tip.push_str("\nA linked git worktree");
@@ -3780,11 +3741,22 @@ fn place_line(thread: &str, width: f32) -> El {
     )
 }
 
+/// The name of the project `thread_id` is in, "No project" for a chat with
+/// none (its folder is one the app made), else its folder's.
 fn thread_project_name(thread_id: &str, cwd: &str) -> String {
-    host::projects()
-        .into_iter()
-        .find(|p| p.threads.iter().any(|t| t == thread_id))
-        .map_or_else(|| project_name(cwd), |p| p.name)
+    if let Some(p) = host::projects().into_iter().find(|p| p.threads.iter().any(|t| t == thread_id))
+    {
+        return p.name;
+    }
+    if is_projectless(thread_id) {
+        return "No project".to_owned();
+    }
+    project_name(cwd)
+}
+
+/// Whether `thread` is a chat with no project.
+fn is_projectless(thread: &str) -> bool {
+    host::projectless().threads.iter().any(|t| t == thread)
 }
 
 fn project_name(cwd: &str) -> String {

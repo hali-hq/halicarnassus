@@ -282,6 +282,7 @@ fn while_something_is_dragged_the_panes_take_no_drops_of_their_own() {
         active: OnceCell::new(),
         live: OnceCell::new(),
         threads: OnceCell::new(),
+        projects: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::new(),
         computer_titles: OnceCell::new(),

@@ -1662,6 +1662,9 @@ mod tests {
             updated_at: 1,
             archived_at: 2,
             archive_gen: 3,
+
+            scratch: None,
+            projectless: false,
         };
         assert!(archived_matches(&entry, "build HALI"));
         assert!(archived_matches(&entry, ""));
