@@ -51,6 +51,13 @@ const ENV: &str = "HAL_HANDOFF";
 const VERSION: u32 = 1;
 /// The longest we wait for readers to pause and events to drain.
 const QUIET_TIMEOUT: Duration = Duration::from_secs(3);
+/// Upper bound on waiting for a CLI restart reply to flush before proceeding
+/// anyway, so a stalled client can't block a restart forever.
+const REPLY_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Guards against two overlapping `restart` calls racing on the curtain and
+/// handoff files.
+static RESTARTING: AtomicBool = AtomicBool::new(false);
 
 /// Startup test hooks that would repeat something already done (send a
 /// message, press keys, restart…); a restart drops them. Timed hooks that only
@@ -514,18 +521,63 @@ pub fn window() -> Option<RestoredWindow> {
 
 // ---- Restarting ----------------------------------------------------------------------
 
+/// RAII reservation of an in-flight restart. Dropping it releases the flag if
+/// the restart aborts or fails before `exec`.
+struct RestartGuard<'a>(&'a AtomicBool);
+
+impl Drop for RestartGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn reserve_restart(flag: &AtomicBool) -> Result<RestartGuard<'_>, String> {
+    if flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return Err("A restart is already in progress.".to_owned());
+    }
+    Ok(RestartGuard(flag))
+}
+
+async fn wait_for_reply(
+    ready: futures::channel::oneshot::Receiver<()>,
+    timeout: impl std::future::Future<Output = ()>,
+) {
+    let timeout = std::pin::pin!(timeout);
+    let _ = futures::future::select(ready, timeout).await;
+}
+
 /// Restart in place on whatever binary is at the app's path now (e.g. a new
 /// build). Returns once the restart is under way; `Err` if it can't start.
 /// If it fails later, the app carries on as before.
 pub fn restart(cx: &mut App) -> Result<(), String> {
+    restart_inner(None, cx)
+}
+
+/// Like [`restart`], but waits for `reply_flushed` (bounded by
+/// [`REPLY_FLUSH_TIMEOUT`]) before settling and `exec`ing, so a CLI reply
+/// reaches its socket without an unconditional sleep.
+pub fn restart_after(
+    reply_flushed: futures::channel::oneshot::Receiver<()>,
+    cx: &mut App,
+) -> Result<(), String> {
+    restart_inner(Some(reply_flushed), cx)
+}
+
+fn restart_inner(
+    reply_flushed: Option<futures::channel::oneshot::Receiver<()>>,
+    cx: &mut App,
+) -> Result<(), String> {
     let exe =
         std::env::current_exe().map_err(|err| format!("Can't find the app's binary: {err}"))?;
     if !exe.is_file() {
         return Err(format!("There's no binary at {} (is a build still running?).", exe.display()));
     }
+    let guard = reserve_restart(&RESTARTING)?;
     cx.spawn(async move |cx| {
-        // Let a `hal restart` reply go out first.
-        cx.background_executor().timer(Duration::from_millis(100)).await;
+        let _guard = guard;
+        if let Some(ready) = reply_flushed {
+            wait_for_reply(ready, cx.background_executor().timer(REPLY_FLUSH_TIMEOUT)).await;
+        }
         let deadline = Instant::now() + QUIET_TIMEOUT;
         loop {
             if cx.update(settled) {
@@ -834,5 +886,69 @@ mod tests {
             assert!(Instant::now() < deadline, "the group's member survived");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn overlapping_restart_is_rejected_until_released() {
+        let flag = AtomicBool::new(false);
+        let guard = reserve_restart(&flag).expect("first reservation succeeds");
+        assert!(flag.load(Ordering::Acquire));
+        assert!(reserve_restart(&flag).is_err(), "second overlapping reservation is rejected");
+        drop(guard);
+        assert!(!flag.load(Ordering::Acquire));
+        let _again = reserve_restart(&flag).expect("reservation succeeds after release");
+    }
+
+    fn sleep_future(duration: Duration) -> impl std::future::Future<Output = ()> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(duration);
+            tx.send(()).ok();
+        });
+        async move {
+            rx.await.ok();
+        }
+    }
+
+    #[test]
+    fn wait_for_reply_proceeds_immediately_when_signaled() {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            tx.send(()).ok();
+        });
+        let started = Instant::now();
+        futures::executor::block_on(wait_for_reply(rx, sleep_future(Duration::from_millis(500))));
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "should not wait for fallback timeout (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn wait_for_reply_proceeds_on_sender_drop() {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        drop(tx);
+        let started = Instant::now();
+        futures::executor::block_on(wait_for_reply(rx, sleep_future(Duration::from_millis(500))));
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "should wake immediately on disconnect (took {:?})",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn wait_for_reply_times_out_when_stalled() {
+        let (_tx, rx) = futures::channel::oneshot::channel();
+        let started = Instant::now();
+        futures::executor::block_on(wait_for_reply(rx, sleep_future(Duration::from_millis(25))));
+        assert!(started.elapsed() >= Duration::from_millis(20));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "should finish promptly after short timeout (took {:?})",
+            started.elapsed()
+        );
     }
 }

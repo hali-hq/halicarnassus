@@ -274,6 +274,23 @@ enum Offer {
 /// place of this copy and restart in place. Once it's in place, restart
 /// (again).
 pub fn install(cx: &mut App) -> Result<(), String> {
+    install_inner(None, cx)
+}
+
+/// Like [`install`], but when the update is already in place
+/// (`Phase::Installed`) waits for `reply_flushed` before restarting so a CLI
+/// reply flushes first.
+pub fn install_after(
+    reply_flushed: futures::channel::oneshot::Receiver<()>,
+    cx: &mut App,
+) -> Result<(), String> {
+    install_inner(Some(reply_flushed), cx)
+}
+
+fn install_inner(
+    reply_flushed: Option<futures::channel::oneshot::Receiver<()>>,
+    cx: &mut App,
+) -> Result<(), String> {
     if !supported() {
         return Err("This copy was built from source: it doesn't update itself \
                     (`scripts/install.sh` installs a new build)."
@@ -281,7 +298,12 @@ pub fn install(cx: &mut App) -> Result<(), String> {
     }
     let state = cx.default_global::<Updates>();
     match state.phase {
-        Phase::Installed => return crate::handoff::restart(cx),
+        Phase::Installed => {
+            return match reply_flushed {
+                Some(ready) => crate::handoff::restart_after(ready, cx),
+                None => crate::handoff::restart(cx),
+            };
+        }
         Phase::Ready => {
             apply(cx);
             return Ok(());

@@ -76,14 +76,23 @@ impl Progress {
 pub(super) struct Reply {
     pub ok: bool,
     pub output: String,
+    /// Signaled once the reply line has been written and flushed to the socket.
+    pub(super) flushed: Option<oneshot::Sender<()>>,
+}
+
+impl Reply {
+    fn with_flushed(mut self, tx: oneshot::Sender<()>) -> Self {
+        self.flushed = Some(tx);
+        self
+    }
 }
 
 pub(super) fn ok(output: impl Into<String>) -> Reply {
-    Reply { ok: true, output: output.into() }
+    Reply { ok: true, output: output.into(), flushed: None }
 }
 
 pub(super) fn fail(output: impl Into<String>) -> Reply {
-    Reply { ok: false, output: output.into() }
+    Reply { ok: false, output: output.into(), flushed: None }
 }
 
 /// Start listening, unless another instance of the app already is.
@@ -190,6 +199,9 @@ fn serve(stream: UnixStream, tx: mpsc::UnboundedSender<Request>) {
     let json = serde_json::json!({ "ok": reply.ok, "output": reply.output, "shutdown": shutdown });
     let _ = writeln!(stream, "{json}");
     let _ = stream.flush();
+    if let Some(flushed) = reply.flushed {
+        flushed.send(()).ok();
+    }
 }
 
 /// Wait for the reply, passing progress lines on to the client meanwhile.
@@ -491,10 +503,14 @@ async fn run(
             }
             reply
         }
-        (Some("restart"), _) => cx.update(|cx| match crate::handoff::restart(cx) {
-            Ok(()) => ok("Restarting in place. Conversations and terminals keep running."),
-            Err(err) => fail(err),
-        }),
+        (Some("restart"), _) => {
+            let (flushed_tx, flushed_rx) = oneshot::channel();
+            cx.update(|cx| match crate::handoff::restart_after(flushed_rx, cx) {
+                Ok(()) => ok("Restarting in place. Conversations and terminals keep running.")
+                    .with_flushed(flushed_tx),
+                Err(err) => fail(err),
+            })
+        }
         (Some("update"), None) => ok(cx.update(|cx| crate::updater::describe(cx))),
         (Some("update"), Some("check")) => {
             if !crate::updater::supported() {
@@ -503,10 +519,14 @@ async fn run(
             cx.update(crate::updater::check).await;
             ok(cx.update(|cx| crate::updater::describe(cx)))
         }
-        (Some("update"), Some("install")) => cx.update(|cx| match crate::updater::install(cx) {
-            Ok(()) => ok("Installing: the app restarts in place once the new build is in."),
-            Err(err) => fail(err),
-        }),
+        (Some("update"), Some("install")) => {
+            let (flushed_tx, flushed_rx) = oneshot::channel();
+            cx.update(|cx| match crate::updater::install_after(flushed_rx, cx) {
+                Ok(()) => ok("Installing: the app restarts in place once the new build is in.")
+                    .with_flushed(flushed_tx),
+                Err(err) => fail(err),
+            })
+        }
         (Some("update"), Some("channel")) => {
             let Some(name) = arg(2) else {
                 return fail("Usage: hal update channel <production|off>");
@@ -1846,5 +1866,29 @@ mod tests {
         for bad in ["--tab", "thread:a thread:b", "thread:a --tab --beside", "thread:a --pane"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn serve_signals_flushed_after_writing_reply() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let (tx, mut rx) = mpsc::unbounded();
+        let handle = std::thread::spawn(move || serve(server, tx));
+        writeln!(client, r#"{{"args":["restart"],"cwd":"/tmp"}}"#).unwrap();
+        client.flush().unwrap();
+
+        let request = futures::executor::block_on(rx.next()).expect("request received");
+        assert_eq!(request.args, ["restart"]);
+        let (flushed_tx, flushed_rx) = oneshot::channel();
+        request.reply.send(ok("Restarting").with_flushed(flushed_tx)).ok().unwrap();
+
+        assert!(futures::executor::block_on(flushed_rx).is_ok());
+        handle.join().unwrap();
+
+        let mut response = String::new();
+        BufReader::new(client).read_line(&mut response).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["output"], "Restarting");
+        assert_eq!(value["shutdown"], false);
     }
 }

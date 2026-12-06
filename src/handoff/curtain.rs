@@ -19,18 +19,21 @@
 
 use std::{
     cell::Cell,
-    io::{BufRead as _, BufReader, Write as _},
+    io::{BufRead as _, BufReader, Read, Write as _},
     os::fd::{AsRawFd as _, RawFd},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use gpui::{App, AsyncApp};
 use serde::{Deserialize, Serialize};
 
-use crate::processes::{readable, set_cloexec};
+use crate::processes::set_cloexec;
 
 /// The longest the helper gets to put the picture on screen.
 const SHOW_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -51,6 +54,8 @@ pub struct CurtainHandoff {
 
 /// The curtain this build was handed, until it's lifted.
 static UP: Mutex<Option<CurtainHandoff>> = Mutex::new(None);
+/// Per-attempt sequence number for unique curtain image filenames.
+static PICTURE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// The picture is being drawn: the window shows the "Restarting…" pill,
@@ -146,7 +151,14 @@ async fn show(
     let (width, height) = image.dimensions();
     let target = path.clone();
     cx.background_executor()
-        .spawn(async move { std::fs::write(&target, image.as_raw()) })
+        .spawn(async move {
+            cleanup_stale_pictures(&target);
+            if let Err(err) = std::fs::write(&target, image.as_raw()) {
+                drop(std::fs::remove_file(&target));
+                return Err(err);
+            }
+            Ok(())
+        })
         .await
         .map_err(|err| format!("can't write {}: {err}", path.display()))?;
     let result = match child.stdin.as_mut() {
@@ -159,7 +171,12 @@ async fn show(
         None => Err("the helper has no stdin".into()),
     };
     // Read by now (or never will be). It's big: don't leave it lying around.
-    let _ = std::fs::remove_file(&path);
+    let unlink = path.clone();
+    cx.background_executor()
+        .spawn(async move {
+            drop(std::fs::remove_file(&unlink));
+        })
+        .await;
     result
 }
 
@@ -181,19 +198,45 @@ fn draw_with_pill(
 /// Wait for the helper to say its window is on screen; its window number.
 async fn shown(child: &mut Child, cx: &mut AsyncApp) -> Result<isize, String> {
     let out = child.stdout.take().ok_or("the helper has no stdout")?;
-    let deadline = Instant::now() + SHOW_TIMEOUT;
-    while !readable(out.as_raw_fd(), 0).map_err(|err| err.to_string())? {
-        if Instant::now() > deadline {
-            return Err("the helper didn't show its window in time".into());
+    let reader = cx.background_executor().spawn(async move { read_shown(out) });
+    let timer = cx.background_executor().timer(SHOW_TIMEOUT);
+    wait_shown(reader, timer).await
+}
+
+async fn wait_shown(
+    reader: impl std::future::Future<Output = Result<isize, String>>,
+    timeout: impl std::future::Future<Output = ()>,
+) -> Result<isize, String> {
+    let reader = std::pin::pin!(reader);
+    let timeout = std::pin::pin!(timeout);
+    match futures::future::select(reader, timeout).await {
+        futures::future::Either::Left((result, _)) => result,
+        futures::future::Either::Right(((), _)) => {
+            Err("the helper didn't show its window in time".into())
         }
-        cx.background_executor().timer(Duration::from_millis(5)).await;
     }
+}
+
+/// Read the helper's `"shown <window_number>\n"` status line (blocking; runs
+/// off the main thread).
+fn read_shown(reader: impl Read) -> Result<isize, String> {
     let mut line = String::new();
-    BufReader::new(out).read_line(&mut line).map_err(|err| err.to_string())?;
+    let bytes = BufReader::new(reader)
+        .read_line(&mut line)
+        .map_err(|err| format!("failed to read helper stdout: {err}"))?;
+    if bytes == 0 {
+        return Err("the helper quit before showing its window".into());
+    }
+    if !line.ends_with('\n') {
+        return Err(format!(
+            "the helper quit before finishing its status line ({:?})",
+            line.trim()
+        ));
+    }
     line.trim()
         .strip_prefix("shown ")
         .and_then(|number| number.parse().ok())
-        .ok_or_else(|| "the helper quit before showing its window".into())
+        .ok_or_else(|| format!("unexpected helper response: {:?}", line.trim()))
 }
 
 /// `hal-curtain`: next to the binary (a build in `target/`), or in the
@@ -207,7 +250,28 @@ fn helper() -> Option<PathBuf> {
 }
 
 fn picture_path() -> PathBuf {
-    crate::store::data_dir().join("restart-curtain.rgba")
+    let pid = std::process::id();
+    let seq = PICTURE_SEQ.fetch_add(1, Ordering::Relaxed);
+    crate::store::data_dir().join(format!("restart-curtain-{pid}-{seq}.rgba"))
+}
+
+/// Remove any leftover curtain image files from prior attempts or crashes,
+/// leaving `keep` untouched. Runs off the main thread.
+fn cleanup_stale_pictures(keep: &Path) {
+    let Some(dir) = keep.parent() else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with("restart-curtain") && name.ends_with(".rgba") {
+            drop(std::fs::remove_file(&path));
+        }
+    }
 }
 
 /// Where the window is, in AppKit's screen points.
@@ -322,5 +386,71 @@ mod tests {
     fn a_handoff_without_the_window_number_still_reads() {
         let curtain: CurtainHandoff = serde_json::from_str(r#"{"pid":12,"fd":7}"#).unwrap();
         assert_eq!((curtain.pid, curtain.fd, curtain.window), (12, 7, 0));
+    }
+
+    #[test]
+    fn read_shown_parses_valid_line() {
+        let (read, mut write) = std::io::pipe().unwrap();
+        write.write_all(b"shown 42\n").unwrap();
+        drop(write);
+        assert_eq!(read_shown(read).unwrap(), 42);
+    }
+
+    #[test]
+    fn read_shown_rejects_partial_eof_and_malformed_lines() {
+        for input in [b"".as_slice(), b"shown 42", b"shown ", b"shown abc\n", b"oops\n"] {
+            let (read, mut write) = std::io::pipe().unwrap();
+            write.write_all(input).unwrap();
+            drop(write);
+            assert!(read_shown(read).is_err(), "expected Err for {input:?}");
+        }
+    }
+
+    #[test]
+    fn wait_shown_times_out_and_closing_writer_unblocks_reader() {
+        let (read, mut write) = std::io::pipe().unwrap();
+        // Partial line without newline: blocks `read_line` until EOF.
+        write.write_all(b"shown ").unwrap();
+        let (res_tx, res_rx) = futures::channel::oneshot::channel();
+        let handle = std::thread::spawn(move || {
+            let result = read_shown(read);
+            drop(res_tx.send(result));
+        });
+        let (t_tx, t_rx) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            t_tx.send(()).ok();
+        });
+        let err = futures::executor::block_on(wait_shown(
+            async move { res_rx.await.unwrap_or_else(|_| Err("canceled".into())) },
+            async move {
+                t_rx.await.ok();
+            },
+        ))
+        .unwrap_err();
+        assert!(err.contains("in time"), "unexpected error: {err}");
+        // Closing the write end (as `child.kill()` does) unblocks the reader.
+        drop(write);
+        handle.join().expect("reader thread exited cleanly");
+    }
+
+    #[test]
+    fn cleanup_stale_pictures_removes_old_files_only() {
+        let dir = std::env::temp_dir().join(format!("hal-curtain-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("restart-curtain.rgba");
+        let stale = dir.join("restart-curtain-1-0.rgba");
+        let keep = dir.join("restart-curtain-2-1.rgba");
+        let other = dir.join("other.txt");
+        for p in [&legacy, &stale, &keep, &other] {
+            std::fs::write(p, b"x").unwrap();
+        }
+        cleanup_stale_pictures(&keep);
+        assert!(!legacy.exists());
+        assert!(!stale.exists());
+        assert!(keep.exists());
+        assert!(other.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
