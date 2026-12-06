@@ -110,8 +110,54 @@ pub struct TextFile {
     reopens: AtomicU64,
     /// A line `file-find-next` moved the views' cursor to, until they've
     /// moved it (effects apply after the plugin call, so a second call in
-    /// the same frame would otherwise start from the old cursor).
+    /// the same frame would otherwise start from the old cursor). This
+    /// computer's views only: a remote one's is in `remote_cursors`.
     pub pending_cursor: Mutex<Option<u64>>,
+    /// Where the cursor of each remote view of the file is, by its exact
+    /// mount ([`MountKey`]): no view here draws it, so nothing here moves
+    /// it, and one device's go to line or find never moves another's.
+    remote_cursors: Mutex<HashMap<MountKey, u64>>,
+}
+
+/// One remote view, exactly: its connection, its handle there, and the
+/// view's id here (a view mounted again under the same handle is another).
+/// A phone's has no id here (0).
+pub type MountKey = (u64, u64, u64);
+
+/// The most remote views' cursors one file keeps. Past it, those of views
+/// that are gone make room; a live view's is never dropped for another's.
+const MAX_REMOTE_CURSORS: usize = 64;
+
+/// The key of the remote view `remote`.
+pub fn mount_key(remote: &crate::plugins::registry::RemoteOrigin) -> MountKey {
+    (remote.origin.conn, remote.origin.view, remote.mount.as_ref().map_or(0, |m| m.view_id))
+}
+
+impl TextFile {
+    /// Where remote view `key`'s cursor is.
+    pub fn remote_cursor(&self, key: MountKey) -> Option<u64> {
+        self.remote_cursors.lock().unwrap().get(&key).copied()
+    }
+
+    /// Put remote view `key`'s cursor on `line`. At the cap, the cursors
+    /// of views `live` says are gone go first; if every one is live, a new
+    /// view gets none (its finds start from the top). Whether it's kept.
+    pub fn set_remote_cursor(
+        &self,
+        key: MountKey,
+        line: u64,
+        live: impl Fn(MountKey) -> bool,
+    ) -> bool {
+        let mut cursors = self.remote_cursors.lock().unwrap();
+        if cursors.len() >= MAX_REMOTE_CURSORS && !cursors.contains_key(&key) {
+            cursors.retain(|key, _| live(*key));
+            if cursors.len() >= MAX_REMOTE_CURSORS {
+                return false;
+            }
+        }
+        cursors.insert(key, line);
+        true
+    }
 }
 
 /// A search of one file for one query.
@@ -223,6 +269,7 @@ impl TextFile {
             generation: AtomicU64::new(0),
             reopens: AtomicU64::new(0),
             pending_cursor: Mutex::new(None),
+            remote_cursors: Mutex::new(HashMap::new()),
         });
         let worker = text.clone();
         std::thread::Builder::new()
@@ -936,6 +983,12 @@ fn registry() -> &'static Registry {
     GLOBAL.get_or_init(Registry::default)
 }
 
+/// Open `file` as `plugin`'s `handle`, as `file-open` would.
+#[cfg(test)]
+pub fn open_as(plugin: &str, handle: u32, file: Arc<TextFile>) {
+    registry().files.lock().unwrap().insert((plugin.to_owned(), handle), file);
+}
+
 /// A plugin's open file, for the native view.
 pub fn get(plugin: &str, handle: u32) -> Option<Arc<TextFile>> {
     registry().files.lock().unwrap().get(&(plugin.to_owned(), handle)).cloned()
@@ -1148,13 +1201,29 @@ pub fn find_next(host: &mut HostState, handle: u32, forward: bool) -> Option<u64
     let file = get(&host.plugin_id, handle)?;
     let find = file.current_find()?;
     let line = find.next(cursor_of(host, handle, &file), forward)?;
-    *file.pending_cursor.lock().unwrap() = Some(line);
+    cursor_moves(&file, line, host.app());
     host.effects.push(Effect::FileViewReveal(handle, line));
     Some(line)
 }
 
-/// Where the cursor of the plugin's view of `file` is, or is about to be.
+/// The cursor of the plugin's view of `file` moves to `line`: a remote
+/// view's own (the call is on its behalf), else this computer's views'.
+fn cursor_moves(file: &TextFile, line: u64, cx: &gpui::App) {
+    match crate::plugins::registry::remote_origin() {
+        Some(remote) => {
+            let live = |key| crate::remote::views::mount_live(key, cx);
+            file.set_remote_cursor(mount_key(&remote), line, live);
+        }
+        None => *file.pending_cursor.lock().unwrap() = Some(line),
+    }
+}
+
+/// Where the cursor of the plugin's view of `file` is, or is about to be:
+/// for a remote view (the call is on its behalf), that view's own.
 fn cursor_of(host: &HostState, handle: u32, file: &TextFile) -> Option<u64> {
+    if let Some(remote) = crate::plugins::registry::remote_origin() {
+        return file.remote_cursor(mount_key(&remote));
+    }
     let pending = *file.pending_cursor.lock().unwrap();
     pending.or_else(|| crate::ui::file_view::state(&host.plugin_id, handle, host.app())?.cursor)
 }
@@ -1177,6 +1246,57 @@ mod tests {
         let path = dir.join(name);
         std::fs::File::create(&path).unwrap().write_all(contents).unwrap();
         path
+    }
+
+    #[test]
+    fn each_remote_view_finds_from_its_own_cursor() {
+        use crate::plugins::{
+            registry::{MountContext, PhoneOrigin, RemoteOrigin, as_remote},
+            runtime::HostState,
+        };
+        let file = indexed(&temp("cursors.txt", b"a\nb\nc\n"));
+        let view = |conn, view, id| RemoteOrigin {
+            origin: PhoneOrigin { conn, view },
+            mount: Some(MountContext { view_id: id, ..MountContext::default() }),
+        };
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let host = HostState::new(Default::default(), cx as *mut gpui::App, None);
+            let at =
+                |origin: Option<RemoteOrigin>| as_remote(origin, || cursor_of(&host, 1, &file));
+            // One computer's view goes to line 1,500.
+            as_remote(Some(view(2, 1, 77)), || cursor_moves(&file, 1_500, cx));
+            assert_eq!(at(Some(view(2, 1, 77))), Some(1_500));
+            // Not another computer's, the same view mounted again, a phone's
+            // or this computer's own.
+            assert_eq!(at(Some(view(3, 1, 77))), None);
+            assert_eq!(at(Some(view(2, 1, 78))), None);
+            assert_eq!(
+                at(Some(RemoteOrigin { origin: PhoneOrigin { conn: 2, view: 1 }, mount: None })),
+                None
+            );
+            assert_eq!(at(None), None);
+            // A move here stays here too.
+            cursor_moves(&file, 10, cx);
+            assert_eq!((at(None), at(Some(view(2, 1, 77)))), (Some(10), Some(1_500)));
+        });
+        // A file keeps a bounded few: at the cap, a live view's cursor is
+        // never dropped for a new one's.
+        file.remote_cursors.lock().unwrap().clear();
+        let cap = MAX_REMOTE_CURSORS as u64;
+        for id in 1..=cap {
+            assert!(file.set_remote_cursor((9, 9, id), id, |_| true));
+        }
+        assert!(!file.set_remote_cursor((9, 9, 1_000), 5, |_| true), "every one live");
+        assert_eq!(file.remote_cursor((9, 9, 1_000)), None);
+        assert!((1..=cap).all(|id| file.remote_cursor((9, 9, id)) == Some(id)));
+        // A live one still moves.
+        assert!(file.set_remote_cursor((9, 9, 1), 42, |_| true));
+        // Those of views gone make room; the live ones stay.
+        let live = |(_, _, id): MountKey| id % 2 == 0;
+        assert!(file.set_remote_cursor((9, 9, 1_000), 5, live));
+        assert_eq!(file.remote_cursor((9, 9, 1_000)), Some(5));
+        assert_eq!((file.remote_cursor((9, 9, 2)), file.remote_cursor((9, 9, 3))), (Some(2), None));
     }
 
     fn indexed(path: &Path) -> Arc<TextFile> {

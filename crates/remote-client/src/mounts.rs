@@ -302,6 +302,20 @@ impl Mounts {
         request
     }
 
+    /// Whether `view`'s tree shows file `file` (a
+    /// [`proto::view::NodeKind::FileText`]'s handle): None when it isn't
+    /// mounted or waits to be offered again, false before its first tree
+    /// since it was mounted (again).
+    pub fn shows_file(&self, view: u64, file: u32) -> Option<bool> {
+        let v = self.views.get(&view).filter(|v| !v.waiting)?;
+        let tree = v.tree.as_ref().filter(|_| !v.remounted);
+        Some(tree.is_some_and(|t| {
+            t.nodes.iter().any(|n| {
+                matches!(n.kind, proto::view::NodeKind::FileText { file: f, .. } if f == file)
+            })
+        }))
+    }
+
     /// What `view` was mounted with.
     pub fn spec(&self, view: u64) -> Option<&MountSpec> {
         self.views.get(&view).map(|v| &v.spec)

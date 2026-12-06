@@ -31,7 +31,8 @@
 //! that many seconds later and the app mounts its views again.
 //! `--desktop-panels` serves a paired computer too (`desktop.rs`): a computer
 //! catalog with Files, Changes and Git history under the app's own ids, and
-//! desktop mounts of those that draw a card.
+//! desktop mounts of those that draw a card, and a build log in the viewer
+//! whose go to line and find keys scroll the computer's view of it.
 //! `--project <path>[=<name>]` (repeatable) adds an empty project there,
 //! named after its folder unless named.
 //! `--extra-projects <n>` adds that many empty projects after the seeded
@@ -1959,6 +1960,17 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 Ok(response) => ok(response),
                 Err(e) => err(&e),
             }
+        }
+        Request::ViewKey { view, key } if desktop::on() => match w.views.view_key(conn, view, &key)
+        {
+            Ok(frames) => {
+                w.send_to_conn(conn, frames);
+                ok(Response::Done)
+            }
+            Err(e) => err(&e),
+        },
+        Request::FocusView { .. } | Request::ViewKeybindings { .. } if desktop::on() => {
+            ok(Response::Done)
         }
         Request::Hello { .. } => err("Already said hello"),
         Request::TerminalCreate { create, .. } if TERMINALS.load(Ordering::Relaxed) => {

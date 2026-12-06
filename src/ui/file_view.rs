@@ -364,6 +364,44 @@ fn verb_for(plugin: &str, keystroke: &str, cx: &App) -> Option<Verb> {
     }
 }
 
+/// How a file view's text is measured: what a remote file view
+/// (`PluginView::remote_text`) draws with to look like this one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Metrics {
+    pub font_size: f32,
+    pub char_w: f32,
+    pub line_h: f32,
+}
+
+impl Metrics {
+    /// At `font_size` (a plugin's, else the app's mono size, scaled as the
+    /// user set it), as `window` draws the mono font.
+    pub fn new(font_size: Option<f32>, window: &Window) -> Self {
+        let font_size = f32::from(fonts::scaled_mono(
+            font_size.filter(|s| *s >= 4.).unwrap_or(DEFAULT_FONT_SIZE),
+        ));
+        let text_system = window.text_system();
+        let font_id = text_system.resolve_font(&font());
+        let char_w = text_system
+            .advance(font_id, px(font_size), 'm')
+            .map(|s| f32::from(s.width))
+            .unwrap_or(font_size * 0.6);
+        Self { font_size, char_w, line_h: (font_size * LINE_HEIGHT).round() }
+    }
+
+    /// The line numbers' gutter for a file of `total` lines.
+    pub fn gutter_w(&self, total: u64) -> f32 {
+        gutter_w(total, self.char_w)
+    }
+}
+
+/// The gutter for a file of `total` lines, its numbers `char_w` wide.
+#[expect(clippy::cast_precision_loss, reason = "a digit count")]
+fn gutter_w(total: u64, char_w: f32) -> f32 {
+    let digits = total.max(1).to_string().len().max(3) as f32;
+    (digits + 2.5) * char_w
+}
+
 fn font() -> Font {
     Font {
         family: fonts::mono(),
@@ -975,8 +1013,7 @@ impl Render for FileView {
         self.seen = self.file.version();
         let total = self.file.line_count();
         let indexed = self.file.is_indexed();
-        let digits = total.max(1).to_string().len().max(3) as f32;
-        self.gutter_w = (digits + 2.5) * self.char_w;
+        self.gutter_w = gutter_w(total, self.char_w);
         if self.wrap {
             // What fits beside the gutter, its padding and the scrollbar.
             let gutter = if self.line_numbers { self.gutter_w } else { 0. };

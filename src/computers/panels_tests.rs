@@ -376,6 +376,8 @@ fn held(server: &str) -> Held {
         gone: None,
         terminals: HashMap::new(),
         files: HashMap::new(),
+        navs: HashMap::new(),
+        shows: Vec::new(),
     }
 }
 
@@ -1100,4 +1102,349 @@ fn an_unknown_computers_terminal_is_still_a_terminal(cx: &mut gpui::TestAppConte
 fn an_unknown_computer_starts_a_sentence_capitalised() {
     assert_eq!(super::sentence_start("another computer"), "Another computer");
     assert_eq!(super::sentence_start("pi-box"), "pi-box");
+}
+
+/// A tree of `view` showing files `files` (by handle), as the store hands it over.
+fn file_tree(view: u64, files: &[u32]) -> Tree {
+    let mut nodes = vec![node(NodeKind::Container, (1u32..).take(files.len()).collect())];
+    nodes.extend(
+        files.iter().map(|&file| node(NodeKind::FileText { file, line_numbers: true }, vec![])),
+    );
+    Tree {
+        view,
+        generation: 0,
+        events: false,
+        plugin: "p".into(),
+        nodes: super::super::panel_nodes::tree(S, &nodes, false),
+        inputs: HashMap::new(),
+    }
+}
+
+fn file_nodes(file: u32) -> Vec<proto::ViewNode> {
+    vec![node(NodeKind::FileText { file, line_numbers: true }, vec![])]
+}
+
+fn file_scrolls(desktop: &mut Desktop) -> Vec<(u64, u32, Go)> {
+    let effects = desktop.take(S, Some(true), false, TermAccess::default()).effects;
+    effects
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::FileScroll { view, file, go } => Some((view, file, go)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_file_line_reaches_only_a_live_view_whose_tree_shows_the_file() {
+    let mut desktop = Desktop::default();
+    desktop.mounts.mount_as(1, MountSpec { show: "file:/p/a.rs".into(), ..MountSpec::default() });
+    welcomed(&mut desktop, Vec::new());
+    let mut out = ExtOut::default();
+    let go = |view, file, line| Event::FileViewScroll { view, file, line, reveal: false };
+    let tree =
+        |rev, file| Event::View { view: 1, rev, plugin: "p".into(), nodes: file_nodes(file) };
+    let at = |line| Go { line, reveal: false };
+    // Not mounted: nothing.
+    desktop.event(go(99, 3, 40), &mut out);
+    assert!(file_scrolls(&mut desktop).is_empty());
+    // Before the tree showing it (the host sends effects first): it goes
+    // with that tree, in order.
+    desktop.event(go(1, 3, 40), &mut out);
+    assert!(file_scrolls(&mut desktop).is_empty());
+    desktop.event(tree(1, 3), &mut out);
+    assert_eq!(file_scrolls(&mut desktop), [(1, 3, at(40))]);
+    // Shown: at once.
+    desktop.event(go(1, 3, 41), &mut out);
+    assert_eq!(file_scrolls(&mut desktop), [(1, 3, at(41))]);
+    // A file the next tree doesn't show either: dropped, and a later tree
+    // that does doesn't bring it back.
+    desktop.event(go(1, 4, 7), &mut out);
+    desktop.event(tree(2, 3), &mut out);
+    desktop.event(tree(3, 4), &mut out);
+    assert!(file_scrolls(&mut desktop).is_empty());
+    // However many unshown files are named, one waits per view.
+    for file in 10..1_000 {
+        desktop.event(go(1, file, 1), &mut out);
+    }
+    assert_eq!(desktop.early.len(), 1);
+    assert!(file_scrolls(&mut desktop).is_empty());
+    // Waiting to be offered again: dropped, and what waited goes.
+    desktop
+        .event(Event::ViewGone { view: 1, reason: "not now".into(), not_offered: true }, &mut out);
+    assert!(desktop.early.is_empty());
+    desktop.event(go(1, 4, 9), &mut out);
+    assert!(desktop.early.is_empty() && file_scrolls(&mut desktop).is_empty());
+}
+
+#[test]
+fn a_line_outside_the_part_held_pages_it_in() {
+    let mut held = held(S);
+    held.shows = vec![3];
+    let size = u64::from(proto::MAX_FILE_LINES);
+    // In the first part: it stays, with the cursor on the line.
+    assert!(held.go(3, Go { line: 40, reveal: false }));
+    assert_eq!((held.navs[&3].want, held.navs[&3].cursor), (0, Some(40)));
+    // Far down: the part around it.
+    assert!(held.go(3, Go { line: 9_000, reveal: true }));
+    let nav = &held.navs[&3];
+    assert_eq!((nav.want, nav.cursor), (9_000 - size / 2, Some(9_000)));
+    assert_eq!(nav.go, Some(Go { line: 9_000, reveal: true }));
+    // Within that part again: no new request.
+    assert!(held.go(3, Go { line: 9_000 + size / 4, reveal: true }));
+    assert_eq!(held.navs[&3].want, 9_000 - size / 2);
+    // Past the lines last heard of: not clamped (the file may have grown).
+    held.files.insert(3, Text { total: 800, ..Text::default() });
+    assert!(held.go(3, Go { line: 1_557, reveal: true }));
+    assert_eq!(held.navs[&3].cursor, Some(1_557));
+    // A file its tree doesn't show, or a view that's gone: nothing kept.
+    assert!(!held.go(4, Go { line: 1, reveal: false }));
+    assert!(!held.navs.contains_key(&4));
+    held.gone = Some(("closed".into(), false));
+    assert!(!held.go(3, Go { line: 2, reveal: false }));
+}
+
+#[test]
+fn a_file_that_leaves_and_comes_back_or_a_gone_view_starts_afresh() {
+    let mut panels = Panels::default();
+    panels.held.insert(1, held(S));
+    let mut touched = HashSet::new();
+    panels.keep_views(S, vec![file_tree(1, &[3])], Vec::new(), &mut touched);
+    let held = panels.held.get_mut(&1).unwrap();
+    held.files.insert(3, Text { start: 5_750, total: 9_000, ..Text::default() });
+    assert!(held.go(3, Go { line: 6_000, reveal: false }));
+    // Gone from the tree: its part and place go with it.
+    panels.keep_views(S, vec![file_tree(1, &[4])], Vec::new(), &mut touched);
+    assert!(!panels.held[&1].files.contains_key(&3) && !panels.held[&1].navs.contains_key(&3));
+    // Back: asked for afresh, so a go to line pages in and scrolls again.
+    panels.keep_views(S, vec![file_tree(1, &[3])], Vec::new(), &mut touched);
+    assert!(panels.held.get_mut(&1).unwrap().go(3, Go { line: 10, reveal: false }));
+    assert!(!panels.held[&1].files.contains_key(&3), "fetched again when drawn");
+    // The view goes: so does everything about its files.
+    let gone = mounts::Gone { view: 1, reason: "closed".into(), waiting: false };
+    panels.keep_gone(S, vec![gone], &mut touched);
+    let held = &panels.held[&1];
+    assert!(held.shows.is_empty() && held.navs.is_empty() && held.files.is_empty());
+}
+
+#[gpui::test]
+fn a_line_for_another_computers_view_moves_nothing(cx: &mut gpui::TestAppContext) {
+    let app = crate::plugins::registry::tests::bare_app();
+    let _ = cx;
+    app.update(|cx| {
+        let mut other = held("fedcba9876543210");
+        other.shows = vec![3];
+        let mut store = Panels::default();
+        store.held.insert(2, other);
+        cx.set_global(store);
+        let effect = Effect::FileScroll { view: 2, file: 3, go: Go { line: 9, reveal: false } };
+        apply(S, Drained { effects: vec![effect], ..Drained::default() }, cx);
+        assert!(panels(cx).held[&2].navs.is_empty());
+    });
+}
+
+#[gpui::test]
+fn a_view_scrolls_to_a_line_once_its_part_is_here(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        let mut held = held(S);
+        held.shows = vec![3];
+        let lines = |start: u64, n: u64| Text {
+            lines: (start..start + n).map(|i| SharedString::from(format!("line {i}"))).collect(),
+            total: 9_000,
+            start,
+            ..Text::default()
+        };
+        held.files.insert(3, lines(0, 500));
+        held.navs.insert(3, FileNav { asked: Some(0), ..FileNav::default() });
+        let mut store = Panels::default();
+        store.held.insert(1, held);
+        cx.set_global(store);
+        // Far down: asked for, and the scroll waits for its lines.
+        panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 6_000, reveal: false });
+        let (text, nav) = file(1, 3, true, cx).unwrap();
+        assert_eq!((text.start, nav.asked), (0, Some(5_750)));
+        assert!(nav.go.is_some(), "not before its lines are here");
+        assert!(panels(cx).held[&1].files[&3].asking);
+        // They came: it scrolls, once.
+        panels(cx).held.get_mut(&1).unwrap().files.insert(3, lines(5_750, 500));
+        let (text, nav) = file(1, 3, true, cx).unwrap();
+        assert_eq!((text.start, nav.cursor, nav.go), (5_750, Some(6_000), None));
+        assert!(!panels(cx).held[&1].files[&3].asking, "nothing more asked");
+        // Offline, a part not here is asked for once it may ask.
+        panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 10, reveal: true });
+        let (_, nav) = file(1, 3, false, cx).unwrap();
+        assert_eq!((nav.asked, nav.go.is_some()), (Some(5_750), true));
+    });
+}
+
+/// One view (1) of `S` showing file 3, held as the app holds it.
+fn file_view_app(cx: &mut App) {
+    let mut held = held(S);
+    held.shows = vec![3];
+    let mut store = Panels::default();
+    store.held.insert(1, held);
+    cx.set_global(store);
+}
+
+/// The request file 3 of view 1 waits for, as [`file`] made it.
+fn asked_now(cx: &mut App) -> FileAsk {
+    let held = &panels(cx).held[&1];
+    let (text, nav) = (&held.files[&3], &held.navs[&3]);
+    assert!(text.asking, "a request is out");
+    FileAsk {
+        view: 1,
+        file: 3,
+        generation: held.generation,
+        token: text.fetch,
+        start: nav.asked.unwrap(),
+        count: proto::MAX_FILE_LINES,
+    }
+}
+
+fn part(start: u64, lines: std::ops::Range<u64>, total: u64) -> Fetched {
+    Fetched::Reply(Ok(Response::FileLines {
+        start,
+        lines: lines.map(|i| format!("line {i}")).collect(),
+        total,
+        done: true,
+        language: None,
+    }))
+}
+
+#[gpui::test]
+fn a_line_past_the_end_goes_to_the_last_one_once(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        file_view_app(cx);
+        panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 6_000, reveal: false });
+        file(1, 3, true, cx);
+        // The file has 5,750 lines: none from there. The part with its
+        // last line is asked for, and gone to.
+        let asked = asked_now(cx);
+        assert_eq!(asked.start, 5_750);
+        assert!(file_came(panels(cx), asked, part(5_750, 0..0, 5_750), None));
+        let (_, nav) = file(1, 3, true, cx).unwrap();
+        assert_eq!((nav.asked, nav.cursor), (Some(5_499), Some(5_749)));
+        assert_eq!(nav.go.map(|g| g.line), Some(5_749));
+        // It shrank meanwhile: empty again. It settles, asking nothing more.
+        let asked = asked_now(cx);
+        assert!(file_came(panels(cx), asked, part(5_499, 0..0, 100), None));
+        for _ in 0..3 {
+            file(1, 3, true, cx);
+        }
+        let held = &panels(cx).held[&1];
+        assert_eq!(held.navs[&3].asked, Some(5_499));
+        assert!(!held.files[&3].asking, "no more requests");
+        // A new line gone to may recover once again.
+        panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 6_000, reveal: false });
+        file(1, 3, true, cx);
+        let asked = asked_now(cx);
+        assert!(file_came(panels(cx), asked, part(5_750, 0..0, 5_750), None));
+        let (_, nav) = file(1, 3, true, cx).unwrap();
+        assert_eq!(nav.asked, Some(5_499));
+        let asked = asked_now(cx);
+        assert!(file_came(panels(cx), asked, part(5_499, 5_499..5_750, 5_750), None));
+        let (_, nav) = file(1, 3, true, cx).unwrap();
+        assert_eq!((nav.cursor, nav.go), (Some(5_749), None));
+    });
+}
+
+#[gpui::test]
+fn a_line_in_an_empty_file_settles_at_its_top(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        file_view_app(cx);
+        panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 6_000, reveal: false });
+        file(1, 3, true, cx);
+        let asked = asked_now(cx);
+        assert!(file_came(panels(cx), asked, part(5_750, 0..0, 0), None));
+        let (_, nav) = file(1, 3, true, cx).unwrap();
+        assert_eq!((nav.want, nav.cursor, nav.go), (0, None, None));
+        // Its top is asked for once, and then nothing more.
+        let asked = asked_now(cx);
+        assert_eq!(asked.start, 0);
+        assert!(file_came(panels(cx), asked, part(0, 0..0, 0), None));
+        let (text, _) = file(1, 3, true, cx).unwrap();
+        assert_eq!((text.start, text.lines.len()), (0, 0));
+        assert!(!panels(cx).held[&1].files[&3].asking);
+    });
+}
+
+#[gpui::test]
+fn only_the_part_asked_for_by_that_very_request_is_taken(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        file_view_app(cx);
+        panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 1_000, reveal: false });
+        file(1, 3, true, cx);
+        let asked = asked_now(cx);
+        assert_eq!(asked.start, 750);
+        // Another part: refused, kept nowhere.
+        assert!(file_came(panels(cx), asked, part(0, 0..500, 9_000), None));
+        let text = &panels(cx).held[&1].files[&3];
+        assert!(text.error.is_some() && text.lines.is_empty(), "something else");
+        // More lines than asked for, or numbers past a u64: refused too.
+        for (start, reply) in
+            [(750, part(750, 750..1_251, 9_000)), (u64::MAX - 2, part(u64::MAX - 2, 0..2, 9_000))]
+        {
+            let held = panels(cx).held.get_mut(&1).unwrap();
+            held.files.insert(3, Text { stale: true, ..Text::default() });
+            held.navs.get_mut(&3).unwrap().want = start;
+            file(1, 3, true, cx);
+            let asked = asked_now(cx);
+            assert!(file_came(panels(cx), asked, reply, None));
+            assert!(panels(cx).held[&1].files[&3].lines.is_empty());
+        }
+        // The file left the tree and came back while one was out: the reply
+        // to the old entry's request is not the new one's.
+        let held = panels(cx).held.get_mut(&1).unwrap();
+        held.files.insert(3, Text { stale: true, ..Text::default() });
+        held.navs.get_mut(&3).unwrap().want = 750;
+        file(1, 3, true, cx);
+        let old = asked_now(cx);
+        panels(cx).held.get_mut(&1).unwrap().files.remove(&3);
+        file(1, 3, true, cx);
+        let new = asked_now(cx);
+        assert_ne!(old.token, new.token);
+        assert!(!file_came(panels(cx), old, part(750, 750..1_250, 9_000), None));
+        assert!(panels(cx).held[&1].files[&3].asking, "still waits for its own");
+        // Its own: taken, from where it asked.
+        assert!(file_came(panels(cx), new, part(750, 750..1_250, 9_000), None));
+        let text = &panels(cx).held[&1].files[&3];
+        assert_eq!((text.start, text.lines.len(), text.asking), (750, 500, false));
+    });
+}
+
+#[test]
+fn only_the_part_asked_for_is_taken() {
+    let reply = |start, n: usize| Response::FileLines {
+        start,
+        lines: vec![String::new(); n],
+        total: 0,
+        done: true,
+        language: None,
+    };
+    assert!(part_asked(&reply(500, 500), 500, 500));
+    assert!(!part_asked(&reply(0, 10), 500, 500), "another part");
+    assert!(!part_asked(&reply(500, 501), 500, 500), "more than asked for");
+    assert!(!part_asked(&reply(u64::MAX - 2, 2), u64::MAX - 2, 500), "line numbers past a u64");
+    assert!(!part_asked(&Response::Done, 0, 500));
+}
+
+#[test]
+fn a_line_is_scrolled_to_as_this_devices_viewer_does() {
+    // A few rows of context above a line gone to.
+    assert_eq!(scroll_row(100, false, Some((90, 120)), Some(31)), Some(97));
+    assert_eq!(scroll_row(1, false, None, None), Some(0));
+    // A match in view stays put; one out of view lands a third down.
+    assert_eq!(scroll_row(100, true, Some((90, 120)), Some(31)), None);
+    assert_eq!(scroll_row(200, true, Some((90, 119)), Some(30)), Some(190));
+    // In a part just paged in: a third of a page down too.
+    assert_eq!(scroll_row(200, true, None, Some(36)), Some(188));
+    assert_eq!(scroll_row(200, true, None, None), Some(197), "nothing drawn yet");
+    // Rows of a part: past its end, its last row; above it, none.
+    assert_eq!(row_of(6_000, 5_750, 500), Some(250));
+    assert_eq!(row_of(9_999, 5_750, 500), Some(499));
+    assert_eq!(row_of(10, 5_750, 500), None);
+    assert_eq!(row_of(0, 0, 0), None);
+    assert_eq!(window(499, 0), 0);
+    assert_eq!(window(500, 0), 250);
+    assert_eq!(window(100, 5_000), 0);
 }

@@ -273,3 +273,25 @@ fn an_intercepted_key_carries_the_text_as_an_edit() {
         Some(Request::ViewInputKey { seq: 1, reset: 0, cursor: 2, text, .. }) if text == "ab"));
     assert!(matches!(press(&mut mounts, "q", "ab"), Some(Request::ViewInputKey { seq: 1, .. })));
 }
+
+#[test]
+fn a_file_is_shown_only_by_a_live_mounts_latest_tree() {
+    let mut m = Mounts::new(Policy::default());
+    let (a, _) = m.mount(panel("panel:p/log"));
+    let file = |file| vec![proto::ViewNode::new(NodeKind::FileText { file, line_numbers: true })];
+    assert_eq!(m.shows_file(a, 3), Some(false), "mounted, before its first tree");
+    m.tree(a, 1, "p".into(), file(3));
+    assert_eq!((m.shows_file(a, 3), m.shows_file(a, 4)), (Some(true), Some(false)));
+    m.tree(a, 2, "p".into(), file(4));
+    assert_eq!(m.shows_file(a, 3), Some(false), "its latest tree only");
+    // Waiting to be offered again, or gone: neither.
+    assert!(m.view_gone(a, "not now".into(), true));
+    assert_eq!(m.shows_file(a, 4), None);
+    let (b, _) = m.mount(panel("panel:p/log"));
+    m.tree(b, 1, "p".into(), file(3));
+    assert!(m.view_gone(b, "closed".into(), false));
+    assert_eq!(m.shows_file(b, 3), None);
+    // Mounted again: its old tree doesn't count until a new one comes.
+    assert!(m.remount_as(b, panel("panel:p/log")).is_some());
+    assert_eq!(m.shows_file(b, 3), Some(false));
+}

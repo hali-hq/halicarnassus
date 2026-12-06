@@ -2450,6 +2450,20 @@ pub fn phone_effects(
     let mut kept = Vec::new();
     for effect in effects {
         if let Some(mount) = &remote.mount {
+            // Gone to in that view, so its next match is found from there,
+            // as a reveal's is (`textfiles::find_next`); no other view's.
+            if let Effect::FileViewScroll(file, line) = effect
+                && live
+                && let Some(file) = crate::textfiles::get(plugin, file)
+            {
+                // Past the end of a file read through: its last line, as
+                // this computer's viewer clamps it (not while still being
+                // read: more lines may come).
+                let lines = file.line_count();
+                let line = if file.is_indexed() { line.min(lines.saturating_sub(1)) } else { line };
+                let live = |key| mount_live(key, cx);
+                file.set_remote_cursor(crate::textfiles::mount_key(remote), line, live);
+            }
             match on_desktop(&effect, origin.view, mount) {
                 OnDesktop::Phone => {}
                 OnDesktop::Drop => continue,
@@ -2497,6 +2511,15 @@ pub fn phone_effects(
         }
     }
     kept
+}
+
+/// Whether the remote view `key` (`textfiles::mount_key`) is still
+/// mounted: that very mount, not another under the same handle.
+pub fn mount_live(key: crate::textfiles::MountKey, cx: &App) -> bool {
+    let (conn, view, id) = key;
+    cx.try_global::<RemoteViews>()
+        .and_then(|v| v.views.get(&(conn, view)))
+        .is_some_and(|v| id == 0 || v.view_id == id)
 }
 
 /// Set the text of input `id` in the phone's view `origin` to what `text`
@@ -2551,8 +2574,9 @@ enum OnDesktop<'e> {
 /// Where an effect of a computer's desktop view goes (the design's
 /// dispositions): opening a panel or a file of this Mac's opens it there,
 /// as a view of this Mac (a thread or a web page as for a phone);
-/// scrolling and focus go to that view, by node; a copied picture and a
-/// notification go there; the rest as [`on_phone`] says.
+/// scrolling and focus go to that view, by node, and a file view's line
+/// by its file; a copied picture and a notification go there; the rest as
+/// [`on_phone`] says.
 fn on_desktop<'e>(effect: &'e Effect, view: u64, mount: &MountContext) -> OnDesktop<'e> {
     fn elsewhere(reference: &str) -> bool {
         let web = |p: &str| reference.get(..p.len()).is_some_and(|r| r.eq_ignore_ascii_case(p));
@@ -2590,6 +2614,16 @@ fn on_desktop<'e>(effect: &'e Effect, view: u64, mount: &MountContext) -> OnDesk
             node: node.clone(),
             child: Some(*child),
         })),
+        // The line of its own file view, in that view only (not this
+        // Mac's views of the file): the computer pages it in.
+        Effect::FileViewScroll(file, line) | Effect::FileViewReveal(file, line) => {
+            OnDesktop::Send(Box::new(proto::Event::FileViewScroll {
+                view,
+                file: *file,
+                line: *line,
+                reveal: matches!(effect, Effect::FileViewReveal(..)),
+            }))
+        }
         Effect::FocusInput(input) => {
             OnDesktop::Send(Box::new(proto::Event::ViewFocus { view, input: Some(input.clone()) }))
         }

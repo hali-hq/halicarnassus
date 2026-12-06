@@ -1195,6 +1195,20 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         child: Option<u32>,
     },
+    /// Only with [`Feature::DesktopViews`]: put the cursor of desktop view
+    /// `view`'s file `file` (a [`view::NodeKind::FileText`]'s) on line `line`
+    /// (0-based) and show it: near the top (`file-view-scroll`, go to line),
+    /// or with `reveal`, scrolling only as far as it takes (`file-find-next`).
+    /// The client asks for that part of the file ([`Request::FileLines`]) if
+    /// it hasn't it. Nothing when the view doesn't show that file. An older
+    /// client ignores it ([`Event::Unknown`]); an older host never sends it.
+    FileViewScroll {
+        view: u64,
+        file: u32,
+        line: u64,
+        #[serde(default, skip_serializing_if = "is_false")]
+        reveal: bool,
+    },
     /// Only with [`Feature::DesktopViews`]: give desktop view `view` the
     /// keyboard: its text input `input`, or the view itself when None.
     ViewFocus {

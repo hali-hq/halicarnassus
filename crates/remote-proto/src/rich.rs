@@ -39,7 +39,8 @@ pub enum Feature {
     /// [`crate::Event::ComputerCatalog`]), [`crate::FormFactor::Desktop`]
     /// mounts, [`crate::Request::ViewKey`], and the events for what a
     /// panel's effects open or show on the client ([`crate::Event::Open`],
-    /// [`crate::Event::ViewScroll`], [`crate::Event::ViewFocus`],
+    /// [`crate::Event::ViewScroll`], [`crate::Event::FileViewScroll`],
+    /// [`crate::Event::ViewFocus`],
     /// [`crate::Event::ViewKeys`], [`crate::Event::CopyImage`],
     /// [`crate::Event::Toast`]).
     ///

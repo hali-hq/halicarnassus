@@ -1397,7 +1397,7 @@ impl PluginView {
                 el = el.child(self.build_slot(spec, fit, slot_sized || sized, cx));
             }
             t::NodeKind::FileView(spec) if self.remote.is_some() => {
-                el = el.child(self.remote_text(None, Some(spec.file), cx));
+                el = el.child(self.remote_text(None, Some(spec.file), window, cx));
             }
             t::NodeKind::Terminal(spec) if self.remote.is_some() => {
                 // Interactive where the computer offers it, else its screen
@@ -1408,7 +1408,7 @@ impl PluginView {
                 if interactive {
                     el = el.child(self.remote_terminal(spec, window, cx));
                 } else {
-                    el = el.child(self.remote_text(Some(&spec.process), None, cx));
+                    el = el.child(self.remote_text(Some(&spec.process), None, window, cx));
                 }
             }
             t::NodeKind::FileView(spec) => {
@@ -2675,6 +2675,7 @@ impl PluginView {
         &mut self,
         process: Option<&str>,
         file: Option<u32>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(mount) = self.remote.as_ref().map(|r| r.mount) else {
@@ -2682,24 +2683,34 @@ impl PluginView {
         };
         // Offline or gone, it shows what it has and asks for nothing.
         let ask = !self.remote_inert(cx);
-        let text = match (process, file) {
-            (Some(process), _) => panels::terminal(mount, process, ask, cx),
-            (None, Some(file)) => panels::file(mount, file, ask, cx),
-            _ => None,
+        let (text, nav) = match (process, file) {
+            (Some(process), _) => (panels::terminal(mount, process, ask, cx), None),
+            (None, Some(file)) => match panels::file(mount, file, ask, cx) {
+                Some((text, nav)) => (Some(text), Some(nav)),
+                None => (None, None),
+            },
+            _ => (None, None),
         };
         let Some(text) = text else { return div().into_any_element() };
-        let more = (text.total > text.lines.len() as u64)
-            .then(|| format!("Showing the first {} of {} lines.", text.lines.len(), text.total));
+        let more = file.and_then(|_| part_shown(text.start, text.lines.len(), text.total));
         if let Some(error) = text.error {
             return unavailable(&error);
         }
-        // A file as this Mac's viewer draws one: on the code background,
-        // with a gutter of line numbers and the lines in the colours of the
-        // language its computer highlights it as. A terminal's screen, plain.
-        let gutter = file.is_some().then(|| text.lines.len().max(1).to_string().len());
+        // A file as this Mac's viewer draws one (`ui::file_view`, measured
+        // the same): on the code background, with a gutter of line numbers
+        // as wide for every part, the lines in the colours of the language
+        // its computer highlights it as, and its cursor's line marked edge
+        // to edge. A terminal's screen, plain.
+        let start = text.start;
+        let end = start.saturating_add(text.lines.len() as u64);
+        let metrics = file.map(|_| crate::ui::file_view::Metrics::new(None, window));
+        let gutter = metrics.map(|m| m.gutter_w(text.total.max(end)));
+        let cursor = nav.as_ref().and_then(|n| n.cursor);
         // Shared strings: drawing again copies no line.
         let lines: Vec<AnyElement> = (text.lines.iter().enumerate())
             .map(|(ix, line)| {
+                let number = start.saturating_add(ix as u64);
+                let on_cursor = cursor == Some(number);
                 let spans = text.colours.as_ref().and_then(|c| c.get(ix));
                 let content = match spans.filter(|s| !s.is_empty()) {
                     Some(spans) => gpui::StyledText::new(line.clone())
@@ -2709,39 +2720,69 @@ impl PluginView {
                         .into_any_element(),
                     None => line.clone().into_any_element(),
                 };
-                div()
-                    .flex()
-                    .flex_row()
-                    .whitespace_nowrap()
-                    .when_some(gutter, |d, digits| {
-                        d.child(
-                            div()
-                                .flex_none()
-                                .w(gpui::rems(digits as f32 * 0.6 + 1.2))
-                                .pr_3()
-                                .flex()
-                                .justify_end()
-                                .text_color(theme::text_faint())
-                                .child((ix + 1).to_string()),
-                        )
-                    })
-                    .child(content)
+                let row = div().flex().flex_row().whitespace_nowrap();
+                let Some((m, gutter_w)) = metrics.zip(gutter) else {
+                    return row.child(content).into_any_element();
+                };
+                // At least as wide as the view, and as its line: the mark
+                // covers what overflows.
+                row.flex_none()
+                    .min_w_full()
+                    .h(px(m.line_h))
+                    .when(on_cursor, |d| d.bg(theme::surface_hover()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(gutter_w))
+                            .pr(px(m.char_w * 1.5))
+                            .flex()
+                            .justify_end()
+                            .text_color(if on_cursor {
+                                theme::text_muted()
+                            } else {
+                                theme::text_faint()
+                            })
+                            .child(number.saturating_add(1).to_string()),
+                    )
+                    .child(div().flex_none().pl(px(m.char_w)).pr(px(m.char_w)).child(content))
                     .into_any_element()
             })
             .collect();
-        div()
+        let text = div()
             .id("remote-text")
             .size_full()
             .overflow_scroll()
-            .p_2()
-            .when(file.is_some(), |d| d.bg(theme::code_bg()).text_color(theme::text()))
             .font_family(fonts::mono())
-            .text_size(fonts::scaled_mono(fonts::DEFAULT_MONO_SIZE))
+            .map(|d| match metrics {
+                // Rows from the top edge to the bottom one, each from the
+                // left edge (the scroll handle's items are its rows).
+                Some(m) => d
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .bg(theme::code_bg())
+                    .text_color(theme::text())
+                    .text_size(px(m.font_size))
+                    .line_height(px(m.line_h)),
+                None => d.p_2().text_size(fonts::scaled_mono(fonts::DEFAULT_MONO_SIZE)),
+            })
             .children(lines)
             .when_some(more, |d, more| {
-                d.child(div().pt_2().text_color(theme::text_muted()).child(more))
-            })
-            .into_any_element()
+                d.child(div().px_3().py_2().text_color(theme::text_muted()).child(more))
+            });
+        match nav.and_then(|nav| nav.scroll) {
+            // A file scrolls within the box its node has, as this Mac's
+            // viewer does: laid out over it, so its lines don't make that
+            // box as tall as they are (and the line gone to can be
+            // scrolled to).
+            Some(scroll) => div()
+                .relative()
+                .size_full()
+                .min_h_0()
+                .child(text.absolute().inset_0().track_scroll(&scroll))
+                .into_any_element(),
+            None => text.into_any_element(),
+        }
     }
 
     // ---- Splits & drops ------------------------------------------------------------
@@ -4705,6 +4746,20 @@ fn terminal_font_size(cx: &App) -> FontSetting {
 }
 
 /// In place of a slot whose reference nothing can show.
+/// What a remote file view says under the part of the file it shows, when
+/// that isn't all of it.
+fn part_shown(start: u64, len: usize, total: u64) -> Option<String> {
+    if len == 0 {
+        return None;
+    }
+    let end = start.saturating_add(len as u64);
+    if start == 0 {
+        (total > end).then(|| format!("Showing the first {len} of {total} lines."))
+    } else {
+        Some(format!("Showing lines {}–{end} of {}.", start.saturating_add(1), total.max(end)))
+    }
+}
+
 fn unavailable(why: &str) -> AnyElement {
     div().p_3().text_xs().text_color(theme::text_faint()).child(why.to_owned()).into_any_element()
 }
@@ -4798,6 +4853,24 @@ fn layout_pane_slot<'a>(record: &ViewRecord, slot: &'a str) -> Option<&'a str> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_remote_file_says_which_part_it_shows() {
+        use super::part_shown;
+        assert_eq!(part_shown(0, 40, 40), None, "all of it");
+        assert_eq!(
+            part_shown(0, 500, 9000).as_deref(),
+            Some("Showing the first 500 of 9000 lines.")
+        );
+        assert_eq!(part_shown(750, 500, 9000).as_deref(), Some("Showing lines 751–1250 of 9000."));
+        assert_eq!(
+            part_shown(8750, 250, 9000).as_deref(),
+            Some("Showing lines 8751–9000 of 9000.")
+        );
+        // Numbers a computer sent at the edge of a u64 don't overflow.
+        assert!(part_shown(u64::MAX, 3, 0).is_some());
+        assert_eq!(part_shown(5_750, 0, 5_750), None, "no lines: nothing to say");
+    }
+
     /// A create pane names a layout pane only from the root layout's own
     /// slots: a nested panel's slot ids are its own, whatever they read.
     #[test]

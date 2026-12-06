@@ -1861,6 +1861,61 @@ fn a_desktop_views_effects_land_on_its_computer_by_the_dispositions() {
 }
 
 #[test]
+fn a_file_views_line_goes_to_the_view_it_came_from_only() {
+    let path = std::env::temp_dir().join(format!("hal-views-cursor-{}.txt", std::process::id()));
+    std::fs::write(&path, "a\nb\n").unwrap();
+    let file = crate::textfiles::TextFile::open(&path).unwrap();
+    for _ in 0..500 {
+        if file.is_indexed() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(file.is_indexed());
+    let last = file.line_count() - 1;
+    let (app, phone_rx) = app();
+    let desk_rx = app.update(|cx| {
+        let (rx, _) = computer(2, true, cx);
+        cx.global_mut::<RemoteViews>()
+            .views
+            .insert((2, 1), RemoteView { view_id: 77, ..desktop_view("file:/site/a.rs", None) });
+        let desktop = RemoteOrigin {
+            origin: PhoneOrigin { conn: 2, view: 1 },
+            mount: Some(MountContext { view_id: 77, ..MountContext::default() }),
+        };
+        crate::textfiles::open_as("hal.viewer", 3, file.clone());
+        let effects = || vec![Effect::FileViewScroll(3, 9_000), Effect::FileViewReveal(3, 41)];
+        // Neither applies here: no view of this Mac's moves.
+        assert!(phone_effects("hal.viewer", &desktop, effects(), cx).is_empty());
+        // Its next find starts from the line gone to (past the end of a file
+        // read through: its last line): that view's, only.
+        let key = crate::textfiles::mount_key(&desktop);
+        assert_eq!(file.remote_cursor(key), Some(last));
+        assert!(super::mount_live(key, cx));
+        assert!(!super::mount_live((key.0, key.1, key.2 + 1), cx), "another mount, same handle");
+        assert!(!super::mount_live((key.0, key.1 + 1, key.2), cx));
+        assert_eq!(file.remote_cursor((key.0, key.1, key.2 + 1)), None, "mounted again");
+        assert_eq!(*file.pending_cursor.lock().unwrap(), None, "this computer's views'");
+        // A phone draws no file view: dropped, as before.
+        test_mount(1, 4, false, cx);
+        let phone = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 4 }, mount: None };
+        assert!(phone_effects("hal.viewer", &phone, effects(), cx).is_empty());
+        rx
+    });
+    let to_desk = sent(&desk_rx);
+    let lines: Vec<_> = to_desk
+        .iter()
+        .map(|m| {
+            assert_eq!(m["event"], "file_view_scroll", "{m}");
+            assert_eq!((&m["view"], &m["file"]), (&1.into(), &3.into()), "its own view: {m}");
+            (m["line"].as_u64(), m["reveal"].as_bool())
+        })
+        .collect();
+    assert_eq!(lines, [(Some(9_000), None), (Some(41), Some(true))]);
+    assert!(sent(&phone_rx).is_empty());
+}
+
+#[test]
 fn an_effect_for_a_view_thats_gone_lands_nowhere() {
     let (app, phone_rx) = app();
     let desk_rx = app.update(|cx| {
@@ -1874,6 +1929,8 @@ fn an_effect_for_a_view_thats_gone_lands_nowhere() {
         let effects = || {
             vec![
                 Effect::Open("panel:p/x".into(), t::Placement::Auto),
+                Effect::FileViewScroll(3, 40),
+                Effect::FileViewReveal(3, 41),
                 Effect::Copy("x".into()),
                 Effect::RequestRender,
             ]

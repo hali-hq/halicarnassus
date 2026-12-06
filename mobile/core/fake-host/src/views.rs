@@ -88,6 +88,8 @@ struct View {
     slots: HashSet<(String, String, String)>,
     /// Taps on a card.
     taps: u32,
+    /// The build log's cursor line (`desktop::LOG`).
+    cursor: Option<u64>,
 }
 
 /// Every connection's mounted views.
@@ -185,7 +187,28 @@ impl Views {
         thread: Option<String>,
     ) -> Vec<String> {
         eprintln!("conn {conn}: mounted desktop view {view} ({show}, {project:?}, {thread:?})");
-        self.insert(conn, view, show, props, width, project, thread, None)
+        let log = show == super::desktop::LOG;
+        let mut frames = self.insert(conn, view, show, props, width, project, thread, None);
+        if log {
+            frames.push(event(Event::ViewKeys { view, keys: super::desktop::log_keys() }));
+        }
+        frames
+    }
+
+    /// `Request::ViewKey` of a desktop view: the build log's go to line and
+    /// find move the client's view of it, as the viewer's do.
+    pub fn view_key(&mut self, conn: u64, view: u64, key: &str) -> Result<Vec<String>, String> {
+        let v = self.views.get_mut(&(conn, view)).ok_or("No such view")?;
+        if v.show != super::desktop::LOG {
+            return Err("The view doesn't take that key".into());
+        }
+        eprintln!("conn {conn}: view {view} key {key}");
+        let Some((line, reveal)) = super::desktop::log_key(key, v.cursor) else {
+            return Ok(Vec::new());
+        };
+        v.cursor = Some(line);
+        let file = super::tracker::FILE;
+        Ok(vec![event(Event::FileViewScroll { view, file, line, reveal })])
     }
 
     /// A `MountView` into a slot of another view, as the Mac answers it:
@@ -269,6 +292,7 @@ impl Views {
             slot,
             slots: HashSet::new(),
             taps: 0,
+            cursor: None,
         };
         self.views.insert((conn, view), v);
         self.render(conn, view)
@@ -413,7 +437,8 @@ impl Views {
         count: u32,
     ) -> Result<Response, String> {
         let v = self.views.get(&(conn, view)).ok_or("No such view")?;
-        if v.show != tracker::CONSOLE || file != tracker::FILE {
+        let log = [tracker::CONSOLE, super::desktop::LOG].contains(&v.show.as_str());
+        if !log || file != tracker::FILE {
             return Err("That file isn't in the view".into());
         }
         let count = count.min(hal_remote_proto::MAX_FILE_LINES);

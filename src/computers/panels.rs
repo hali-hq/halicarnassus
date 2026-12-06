@@ -219,6 +219,10 @@ pub struct Desktop {
     /// The host announced two different runs on this connection: no
     /// creates until the next one.
     boot_conflict: bool,
+    /// A line of a file a view's tree doesn't show yet, by view: the host
+    /// sends a plugin's effects before the tree it drew with them, so it
+    /// waits for that view's next tree, and goes with it ([`Self::file_go`]).
+    early: HashMap<u64, (u32, Go)>,
 }
 
 /// Where the tags of `ListRows` requests start: mounts are tagged by their
@@ -252,6 +256,7 @@ impl Default for Desktop {
             terms: Default::default(),
             boot: None,
             boot_conflict: false,
+            early: HashMap::new(),
         }
     }
 }
@@ -279,6 +284,11 @@ pub enum Effect {
     Focus {
         view: u64,
         input: Option<String>,
+    },
+    FileScroll {
+        view: u64,
+        file: u32,
+        go: Go,
     },
     Copy {
         text: String,
@@ -317,6 +327,7 @@ impl Extension for Desktop {
         self.sent.clear();
         self.paced_asked.clear();
         self.rows_asked.clear();
+        self.early.clear();
         // A new connection: the last one's terminal handles are gone, and
         // its run waits to be said again.
         self.terms.reset();
@@ -341,6 +352,12 @@ impl Extension for Desktop {
                 for request in requests {
                     out.send(request, None);
                 }
+                // A line that came before it: now or never.
+                if let Some((file, go)) = self.early.remove(&view)
+                    && self.mounts.shows_file(view, file) == Some(true)
+                {
+                    self.effect(Effect::FileScroll { view, file, go });
+                }
                 changed
             }
             Event::ListRows { view, list, rows } => self.mounts.rows(view, list, rows),
@@ -363,6 +380,7 @@ impl Extension for Desktop {
                 self.mounts.scene(plugin, name, version, scene)
             }
             Event::ViewGone { view, reason, not_offered } => {
+                self.early.remove(&view);
                 self.mounts.view_gone(view, reason, not_offered)
             }
             Event::ComputerCatalog(catalog) => {
@@ -387,6 +405,9 @@ impl Extension for Desktop {
             Event::ViewScroll { view, node, child } => {
                 self.mounts.spec(view).is_some()
                     && self.effect(Effect::Scroll { view, node, child })
+            }
+            Event::FileViewScroll { view, file, line, reveal } => {
+                self.file_go(view, file, Go { line, reveal })
             }
             // A computer's view moves the keyboard only within itself: one
             // that doesn't have it here can't claim it (say while the user
@@ -519,6 +540,23 @@ impl Desktop {
     /// one from a view unmounted since is dropped.
     fn is_mounted(&self, view: Option<u64>) -> bool {
         view.is_none_or(|view| self.mounts.spec(view).is_some())
+    }
+
+    /// A line of file `file` of `view`, in the order the host sent it: for
+    /// a file its tree shows, now; for one it doesn't, only if its next
+    /// tree does (the latest line waits, one per view). Nothing for a view
+    /// that's gone or waits to be offered again.
+    fn file_go(&mut self, view: u64, file: u32, go: Go) -> bool {
+        match self.mounts.shows_file(view, file) {
+            Some(true) => self.effect(Effect::FileScroll { view, file, go }),
+            Some(false) => {
+                let mounts = &self.mounts;
+                self.early.retain(|v, _| mounts.spec(*v).is_some());
+                self.early.insert(view, (file, go));
+                false
+            }
+            None => false,
+        }
     }
 
     fn effect(&mut self, effect: Effect) -> bool {
@@ -1039,15 +1077,99 @@ struct Held {
     gone: Option<(String, bool)>,
     terminals: HashMap<String, Text>,
     files: HashMap<u32, Text>,
+    /// Where each of its files is to be ([`FileNav`]), by handle.
+    navs: HashMap<u32, FileNav>,
+    /// The files its latest tree shows, by handle.
+    shows: Vec<u32>,
 }
 
 impl Held {
+    /// Its computer put the cursor of its file `file` on a line
+    /// ([`Event::FileViewScroll`]): show it there, asking for that part of
+    /// the file first if it isn't here. Whether it did: nothing for a file
+    /// its tree doesn't show (the link held one that came before that tree
+    /// until it came: [`Desktop::file_go`]), or once it's gone.
+    fn go(&mut self, file: u32, go: Go) -> bool {
+        if self.gone.is_some() || self.shows.binary_search(&file).is_err() {
+            return false;
+        }
+        // Not clamped to the lines heard of: the file may have grown since,
+        // or still be indexed. A line past its end is settled once the part
+        // asked for comes back ([`file`]).
+        let nav = self.navs.entry(file).or_default();
+        nav.recovered = false;
+        nav.want = window(go.line, nav.want);
+        nav.cursor = Some(go.line);
+        nav.go = Some(go);
+        true
+    }
+
     fn clear_behaviours(&mut self) {
         self.events = false;
         self.sliders.clear();
         self.list_drops.clear();
         self.pacing = Pacing::default();
     }
+}
+
+/// Where a computer put the cursor of one of its file views
+/// ([`Event::FileViewScroll`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Go {
+    pub line: u64,
+    /// Scroll only as far as it takes to show it (a match found), rather
+    /// than bring it near the top (go to line).
+    pub reveal: bool,
+}
+
+/// A remote file view's place: the part of the file it shows, its cursor,
+/// and a line to show once its part of the file is here.
+#[derive(Clone, Debug, Default)]
+pub struct FileNav {
+    /// The first line of the part to show (as many lines as one request
+    /// takes from there): asked for, or here.
+    want: u64,
+    /// The cursor line (0-based), as its computer last put it.
+    pub cursor: Option<u64>,
+    go: Option<Go>,
+    /// The first line of the part last asked for.
+    asked: Option<u64>,
+    /// The line gone to was past the end and the part with the last line
+    /// was asked for instead: once per line gone to ([`past_the_end`]).
+    recovered: bool,
+    /// The first line of the part last drawn: the scroll handle's bounds
+    /// are that part's rows.
+    drawn: Option<u64>,
+    /// Made once the file is drawn.
+    pub scroll: Option<gpui::ScrollHandle>,
+}
+
+/// Lines kept above a line gone to, as this Mac's viewer keeps.
+const CONTEXT_ABOVE: usize = 3;
+
+/// The first line of the part of a file to have for `line`: `want`'s part
+/// if `line` is in it, else one with `line` in the middle.
+fn window(line: u64, want: u64) -> u64 {
+    let size = u64::from(proto::MAX_FILE_LINES);
+    if (want..want.saturating_add(size)).contains(&line) {
+        want
+    } else {
+        line.saturating_sub(size / 2)
+    }
+}
+
+/// The files a view's tree shows, by handle.
+fn file_views(nodes: &[t::Node]) -> Vec<u32> {
+    let mut files: Vec<u32> = nodes
+        .iter()
+        .filter_map(|n| match &n.kind {
+            t::NodeKind::FileView(spec) => Some(spec.file),
+            _ => None,
+        })
+        .collect();
+    files.sort_unstable();
+    files.dedup();
+    files
 }
 
 /// A terminal's screen or a file's lines, as last fetched.
@@ -1059,6 +1181,12 @@ pub struct Text {
     pub colours: Option<Arc<[crate::highlight::Spans]>>,
     /// For a file: the lines it has (so far).
     pub total: u64,
+    /// For a file: the line `lines` start at (0-based).
+    pub start: u64,
+    /// For a file: the request it waits for, or was filled by
+    /// ([`Panels::next_fetch`]): a reply for another (one asked before it
+    /// was dropped and made again) isn't its.
+    fetch: u64,
     /// Why it couldn't be had, as the computer said.
     pub error: Option<SharedString>,
     /// Asked for and not here yet, or out of date and to ask again.
@@ -1070,6 +1198,8 @@ pub struct Text {
 #[derive(Default)]
 pub struct Panels {
     held: HashMap<u64, Held>,
+    /// The last file request's token ([`Text::fetch`]).
+    next_fetch: u64,
     next: u64,
     /// Scenes by (server, plugin, name): a remote view's scene is never this
     /// app's, nor another computer's.
@@ -1147,6 +1277,8 @@ pub fn mount(
             gone: None,
             terminals: HashMap::new(),
             files: HashMap::new(),
+            navs: HashMap::new(),
+            shows: Vec::new(),
         },
     );
     let spec = MountSpec {
@@ -2058,46 +2190,219 @@ pub fn terminal(view: u64, process: &str, ask: bool, cx: &mut App) -> Option<Tex
     Some(shown)
 }
 
-/// The first lines of file `file` of `view` (as many as one request takes),
-/// fetched once (again if that was lost), unless `ask` is false.
-pub fn file(view: u64, file: u32, ask: bool, cx: &mut App) -> Option<Text> {
-    let held = panels(cx).held.get_mut(&view)?;
+/// The part of file `file` of `view` it shows (as many lines as one
+/// request takes: from the top, or around a line its computer went to),
+/// fetched once (again if that was lost, or for another part), unless `ask`
+/// is false, and where the view is in it. A line gone to is scrolled to
+/// once its part is here.
+pub fn file(view: u64, file: u32, ask: bool, cx: &mut App) -> Option<(Text, FileNav)> {
+    let Panels { held, next_fetch, .. } = panels(cx);
+    let held = held.get_mut(&view)?;
+    let nav = held.navs.entry(file).or_default();
     let text = held.files.entry(file).or_insert_with(|| Text { stale: true, ..Text::default() });
-    let ask = ask && text.stale && !text.asking;
+    past_the_end(text, nav);
+    // Another part than the one asked for: ask for it (not again after the
+    // computer couldn't send it).
+    let other = nav.asked.is_some_and(|asked| asked != nav.want) && text.error.is_none();
+    let ask = ask && (text.stale || other) && !text.asking;
     if ask {
+        *next_fetch += 1;
         text.asking = true;
         text.stale = false;
+        text.fetch = *next_fetch;
+        nav.asked = Some(nav.want);
     }
-    let shown = text.clone();
-    let (server, generation) = (held.server.clone(), held.generation);
+    // The part asked for is here: show the line gone to.
+    if !text.asking
+        && !text.stale
+        && nav.asked == Some(nav.want)
+        && let Some(go) = nav.go.take()
+    {
+        let scroll = nav.scroll.get_or_insert_with(gpui::ScrollHandle::new);
+        // In view as last drawn, if that was this part; else how many rows
+        // a page has (rows are as tall in every part).
+        let shown = (nav.drawn == Some(text.start)).then(|| rows_in_view(scroll)).flatten();
+        if let Some(ix) = row_of(go.line, text.start, text.lines.len()) {
+            // The line it's on: the last one, for a line past them.
+            nav.cursor = u64::try_from(ix).ok().and_then(|ix| text.start.checked_add(ix));
+            if let Some(top) = scroll_row(ix, go.reveal, shown, page_rows(scroll)) {
+                scroll.scroll_to_top_of_item(top);
+            }
+        }
+    }
+    if !text.lines.is_empty() {
+        nav.drawn = Some(text.start);
+    }
+    // Drawn from here on: it scrolls by its own handle.
+    nav.scroll.get_or_insert_with(gpui::ScrollHandle::new);
+    let shown = (text.clone(), nav.clone());
+    let (server, generation, start) = (held.server.clone(), held.generation, nav.want);
     if ask {
-        let request = Request::FileLines { view, file, start: 0, count: proto::MAX_FILE_LINES };
-        // The lines' colours, worked out off the main thread.
-        let colour = |response: &Response| match response {
-            Response::FileLines { lines, language: Some(language), .. } => {
+        let count = proto::MAX_FILE_LINES;
+        let asked = FileAsk { view, file, generation, token: text.fetch, start, count };
+        let request = Request::FileLines { view, file, start, count };
+        // The lines' colours, worked out off the main thread: only for the
+        // part asked for.
+        let colour = move |response: &Response| match response {
+            Response::FileLines { lines, language: Some(language), .. }
+                if part_asked(response, start, count) =>
+            {
                 crate::highlight::lines(language, lines).map(Arc::<[_]>::from)
             }
             _ => None,
         };
         fetch(&server, request, cx, colour, move |panels, reply, colours| {
-            let Some(text) = panels
-                .held
-                .get_mut(&view)
-                .filter(|h| h.generation == generation)
-                .and_then(|h| h.files.get_mut(&file))
-            else {
-                return false;
-            };
-            settle(text, reply, |text, response| match response {
-                Response::FileLines { lines, total, .. } => {
-                    *text = Text { lines: shared(lines), colours, total, ..Text::default() };
-                    true
-                }
-                _ => false,
-            })
+            file_came(panels, asked, reply, colours)
         });
     }
     Some(shown)
+}
+
+/// A file part asked for ([`file`]).
+#[derive(Clone, Copy, Debug)]
+struct FileAsk {
+    view: u64,
+    file: u32,
+    /// The connection it went on.
+    generation: u64,
+    /// Its [`Text::fetch`].
+    token: u64,
+    start: u64,
+    count: u32,
+}
+
+/// The reply to `asked` came: keep it in the very file entry that asked
+/// (not one made again since, nor one of a later connection), if it's the
+/// part asked for. Anything else (another part, too many lines, line
+/// numbers past what can be counted) is something else. Whether to redraw.
+fn file_came(
+    panels: &mut Panels,
+    asked: FileAsk,
+    reply: Fetched,
+    colours: Option<Arc<[crate::highlight::Spans]>>,
+) -> bool {
+    let Some(text) = panels
+        .held
+        .get_mut(&asked.view)
+        .filter(|h| h.generation == asked.generation)
+        .and_then(|h| h.files.get_mut(&asked.file))
+        .filter(|t| t.fetch == asked.token)
+    else {
+        return false;
+    };
+    settle(text, reply, |text, response| {
+        if !part_asked(&response, asked.start, asked.count) {
+            return false;
+        }
+        let Response::FileLines { lines, total, .. } = response else { return false };
+        *text = Text {
+            lines: shared(lines),
+            colours,
+            total,
+            start: asked.start,
+            fetch: asked.token,
+            ..Text::default()
+        };
+        true
+    })
+}
+
+/// Whether `response` is the part of a file asked for: lines from `start`,
+/// at most `count` of them, each numbered (from 1) within a `u64`.
+fn part_asked(response: &Response, start: u64, count: u32) -> bool {
+    let Response::FileLines { start: from, lines, .. } = response else { return false };
+    *from == start
+        && lines.len() <= count as usize
+        && u64::try_from(lines.len())
+            .ok()
+            .and_then(|n| start.checked_add(n))
+            .is_some_and(|end| end < u64::MAX)
+}
+
+/// Row `ix` of a part of a file from line `start` with `len` rows: where
+/// `line` is, or the last row for a line past them. None for a line above
+/// them, or no rows.
+fn row_of(line: u64, start: u64, len: usize) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    let ix = line.checked_sub(start)?;
+    Some(usize::try_from(ix).map_or(last, |ix| ix.min(last)))
+}
+
+/// The part asked for came back with no lines although the file has some:
+/// the line gone to is past its end (or the file shrank). Go to its last
+/// line instead, asking for the part around it, once per line gone to: if
+/// that comes back empty too, it stays as it is.
+fn past_the_end(text: &Text, nav: &mut FileNav) {
+    let here = !text.asking && !text.stale && text.error.is_none();
+    if nav.recovered
+        || !(here && nav.asked == Some(nav.want) && text.lines.is_empty() && text.start > 0)
+    {
+        return;
+    }
+    let Some(last) = text.total.checked_sub(1) else {
+        // An empty file: its top, with nothing to go to.
+        nav.recovered = true;
+        nav.want = 0;
+        nav.cursor = None;
+        nav.go = None;
+        return;
+    };
+    if last >= text.start {
+        return;
+    }
+    nav.recovered = true;
+    nav.want = window(last, nav.want);
+    nav.cursor = nav.cursor.map(|line| line.min(last));
+    if let Some(go) = &mut nav.go {
+        go.line = go.line.min(last);
+    }
+}
+
+/// The row to scroll to the top to show row `ix`, as this Mac's viewer
+/// does: a few rows above it for a line gone to; for a match revealed,
+/// nothing if it's in view (`shown`: the first and last rows wholly in view,
+/// when known), else a third of the way down (of `page` rows, when the rows
+/// in view aren't known: a part just drawn).
+fn scroll_row(
+    ix: usize,
+    reveal: bool,
+    shown: Option<(usize, usize)>,
+    page: Option<usize>,
+) -> Option<usize> {
+    if !reveal {
+        return Some(ix.saturating_sub(CONTEXT_ABOVE));
+    }
+    match (shown, page) {
+        (Some((top, bottom)), _) if (top..=bottom).contains(&ix) => None,
+        (Some((top, bottom)), _) => Some(ix.saturating_sub((bottom.saturating_sub(top) + 1) / 3)),
+        (None, Some(page)) => Some(ix.saturating_sub(page / 3)),
+        (None, None) => Some(ix.saturating_sub(CONTEXT_ABOVE)),
+    }
+}
+
+/// How many rows a page of a scrolled column of rows of one height has, as
+/// last drawn (whichever part it drew).
+fn page_rows(scroll: &gpui::ScrollHandle) -> Option<usize> {
+    let row = f32::from(scroll.bounds_for_item(0)?.size.height);
+    let page = f32::from(scroll.bounds().size.height);
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "rows, ≥ 1")]
+    (row > 0. && page >= row).then_some((page / row) as usize)
+}
+
+/// The first and last rows wholly in view of a scrolled column of rows of
+/// one height, as last drawn.
+fn rows_in_view(scroll: &gpui::ScrollHandle) -> Option<(usize, usize)> {
+    let first = scroll.bounds_for_item(0)?;
+    let (height, view) = (f32::from(first.size.height), scroll.bounds());
+    if height <= 0. || f32::from(view.size.height) < height {
+        return None;
+    }
+    // How far down the rows the view's top is.
+    let above = f32::from(view.top() - scroll.offset().y - first.top()).max(0.);
+    let top = (above / height).ceil();
+    let bottom = ((above + f32::from(view.size.height)) / height).floor() - 1.;
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "rows, ≥ 0")]
+    (bottom >= top).then_some((top as usize, bottom as usize))
 }
 
 /// What a terminal or file request came back with ([`fetch`]).
@@ -2228,6 +2533,8 @@ pub fn forget(server: &str, cx: &mut App) {
         held.sent_keybindings.clear();
         held.terminals.clear();
         held.files.clear();
+        held.navs.clear();
+        held.shows.clear();
         held.gone = Some((FORGOTTEN.to_owned(), false));
         held.version += 1;
     }
@@ -2340,12 +2647,19 @@ impl Panels {
                 held.rows.clear();
                 held.terminals.clear();
                 held.files.clear();
+                held.navs.clear();
                 held.sent_keybindings.clear();
                 held.clear_behaviours();
             }
             held.generation = tree.generation;
             held.events = tree.events;
             held.plugin = tree.plugin;
+            held.shows = file_views(&tree.nodes);
+            // A file it no longer shows is no longer held, nor gone to: shown
+            // again, it starts afresh.
+            let shows = &held.shows;
+            held.navs.retain(|file, _| shows.binary_search(file).is_ok());
+            held.files.retain(|file, _| shows.binary_search(file).is_ok());
             held.nodes = Some(tree.nodes);
             held.gone = None;
             held.version += 1;
@@ -2415,6 +2729,10 @@ impl Panels {
             held.keys.clear();
             held.clear_behaviours();
             held.sent_keybindings.clear();
+            // Its files aren't shown, and nowhere is gone to in them.
+            held.shows.clear();
+            held.navs.clear();
+            held.files.clear();
             held.gone = Some((gone.reason, gone.waiting));
             held.version += 1;
             touched.insert(gone.view);
@@ -2470,6 +2788,11 @@ fn carry_out(server: &str, effect: Effect, touched: &mut HashSet<u64>, cx: &mut 
                 None => crate::plugins::view::scroll_to_node(&key, node, cx),
             }
             touched.insert(view);
+        }
+        Effect::FileScroll { view, file, go } => {
+            if panels(cx).mine(server, view).is_some_and(|held| held.go(file, go)) {
+                touched.insert(view);
+            }
         }
         Effect::Focus { view, input } => {
             // Only while that view still has the keyboard here: the focus

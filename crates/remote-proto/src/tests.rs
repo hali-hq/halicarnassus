@@ -1719,6 +1719,8 @@ fn desktop_view_events_round_trip() {
         Event::Open { view: 2, reference: "file:/p/a.rs".into(), tab: false, props: String::new() },
         Event::ViewScroll { view: 2, node: "list".into(), child: Some(4) },
         Event::ViewScroll { view: 2, node: "row-1".into(), child: None },
+        Event::FileViewScroll { view: 2, file: 3, line: 9_000_000_000, reveal: false },
+        Event::FileViewScroll { view: 2, file: 3, line: 41, reveal: true },
         Event::ViewFocus { view: 2, input: Some("search".into()) },
         Event::ViewFocus { view: 2, input: None },
         Event::ViewKeys {
@@ -1777,6 +1779,37 @@ fn desktop_view_events_round_trip() {
         }),
         json!({"id": 13, "request": "view_keybindings", "view": 2})
     );
+}
+
+#[test]
+fn a_file_view_scroll_is_skipped_by_an_older_client() {
+    let event = ServerMessage::Event(Event::FileViewScroll { view: 2, file: 3, line: 41, reveal: true });
+    let wire = serde_json::to_value(&event).unwrap();
+    assert_eq!(
+        wire,
+        json!({"message": "event", "event": "file_view_scroll", "view": 2, "file": 3, "line": 41,
+            "reveal": true})
+    );
+    // A go to line leaves `reveal` out, and reads back without it.
+    let plain = Event::FileViewScroll { view: 2, file: 3, line: 41, reveal: false };
+    let wire_plain = serde_json::to_value(ServerMessage::Event(plain.clone())).unwrap();
+    assert!(wire_plain.get("reveal").is_none());
+    assert_eq!(
+        serde_json::from_value::<ServerMessage>(wire_plain).unwrap(),
+        ServerMessage::Event(plain)
+    );
+    // A client from before it: skipped, not refused.
+    #[derive(Debug, PartialEq, Deserialize)]
+    #[serde(tag = "event", rename_all = "snake_case")]
+    enum Older {
+        ViewScroll {
+            view: u64,
+            node: String,
+        },
+        #[serde(other)]
+        Unknown,
+    }
+    assert_eq!(serde_json::from_value::<Older>(wire).unwrap(), Older::Unknown);
 }
 
 #[test]
