@@ -6,12 +6,25 @@ import SwiftUI
 enum Foreground: Equatable {
     case thread(hostId: String, threadId: String)
     case newThread(hostId: String, project: String, draftId: UUID)
+    /// An archived thread, read only, at its archiving `archiveGen`.
+    case archived(OpenArchivedThread)
 
     var hostId: String {
         switch self {
         case .thread(let hostId, _), .newThread(let hostId, _, _): hostId
+        case .archived(let open): open.hostId
         }
     }
+}
+
+/// An archived thread opened from its project's hub.
+struct OpenArchivedThread: Equatable {
+    var hostId: String
+    var threadId: String
+    var archiveGen: UInt64
+    var title: String?
+    var archivedAt: Int64?
+    var project: String
 }
 
 /// A thread on one Mac.
@@ -245,10 +258,20 @@ struct PairedNav: View {
                         .accessibilityHidden(showProjects || (!pane.out && fgMachine != nil))
                     if let foreground, let fgMachine {
                         ForegroundLayer(
-                            machine: fgMachine, foreground: foreground, project: foregroundProject, pane: pane
-                        ) { threadId in
-                            self.foreground = .thread(hostId: fgMachine.hostId, threadId: threadId)
-                        }
+                            machine: fgMachine, foreground: foreground, project: foregroundProject, pane: pane,
+                            onStarted: { threadId in
+                                self.foreground = .thread(hostId: fgMachine.hostId, threadId: threadId)
+                            },
+                            onRestored: { threadId in
+                                // Restored after the user went back: nothing to turn live on screen.
+                                guard self.foreground == foreground else { return }
+                                if pane.out {
+                                    self.foreground = nil
+                                } else {
+                                    self.foreground = .thread(hostId: fgMachine.hostId, threadId: threadId)
+                                }
+                            },
+                            onGone: { closeForeground(foreground) })
                         // A Mac paired again, or another thread: a new screen.
                         .id("\(fgMachine.instanceId):\(String(describing: foreground))")
                         .modifier(
@@ -414,6 +437,22 @@ struct PairedNav: View {
                     guard !projectsPull.swallowsTap, let draftId = UUID(uuidString: id) else { return }
                     openForeground(
                         .newThread(hostId: machine.hostId, project: open.path, draftId: draftId), project: open.path)
+                },
+                onOpenArchived: { thread in
+                    guard !projectsPull.swallowsTap, let gen = thread.archiveGen else { return }
+                    openForeground(
+                        .archived(
+                            OpenArchivedThread(
+                                hostId: machine.hostId, threadId: thread.id, archiveGen: gen, title: thread.title,
+                                archivedAt: thread.archivedAt, project: open.path)),
+                        project: open.path)
+                },
+                onThreadArchived: { thread in
+                    // Archived from its row while its conversation is open: that goes too.
+                    if foreground == .thread(hostId: machine.hostId, threadId: thread) {
+                        foreground = nil
+                        pane.reset()
+                    }
                 }
             )
             // Another project or Mac (or the Mac paired again): a new hub.
@@ -524,6 +563,16 @@ struct PairedNav: View {
         openForeground(.thread(hostId: hostId, threadId: threadId), project: resolved)
     }
 
+    /// The foreground's thread went (archived, or deleted from the archive):
+    /// slide it away, then let go of it, unless another took its place.
+    private func closeForeground(_ gone: Foreground) {
+        pane.slideAway()
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(400))
+            if foreground == gone && pane.out { foreground = nil }
+        }
+    }
+
     private func openForeground(_ next: Foreground, project: String?) {
         showProjects = false
         appPanel = nil
@@ -547,10 +596,13 @@ private struct ForegroundLayer: View {
     let project: String?
     let pane: PaneState
     let onStarted: (String) -> Void
+    let onRestored: (String) -> Void
+    let onGone: () -> Void
 
     var body: some View {
         let screen = ForegroundScreen(
-            machine: machine, foreground: foreground, onBack: pane.slideAway, onStarted: onStarted)
+            machine: machine, foreground: foreground, onBack: pane.slideAway, onStarted: onStarted,
+            onRestored: onRestored, onGone: onGone)
         if case .thread(_, let threadId) = foreground, let project,
             case let panels = machine.threadPanels(project), !panels.isEmpty
         {
@@ -641,11 +693,21 @@ private struct ForegroundScreen: View {
     let foreground: Foreground
     let onBack: () -> Void
     let onStarted: (String) -> Void
+    /// An archived thread restored: the live conversation takes its place.
+    let onRestored: (String) -> Void
+    /// Its thread went (archived, or deleted from the archive).
+    let onGone: () -> Void
 
     var body: some View {
         switch foreground {
         case .thread(_, let threadId):
-            ThreadScreen(machine: machine, threadId: threadId, onBack: onBack)
+            ThreadScreen(machine: machine, threadId: threadId, onBack: onBack, onArchived: onGone)
+        case .archived(let open):
+            // Restored: the live conversation takes its place.
+            ArchivedThreadScreen(
+                machine: machine, threadId: open.threadId, archiveGen: open.archiveGen, title: open.title,
+                archivedAt: open.archivedAt, onBack: onBack, onRestored: { onRestored(open.threadId) },
+                onDeleted: onGone)
         case .newThread(_, let project, let draftId):
             NewThreadScreen(
                 machine: machine, project: project, draftId: draftId, onBack: onBack, onStarted: onStarted)

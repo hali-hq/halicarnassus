@@ -428,6 +428,8 @@ func transcriptTime(
 struct EmptyState: View {
     let title: String
     var message: String?
+    /// A Retry under it, when there's something to try again.
+    var onRetry: (() -> Void)?
 
     var body: some View {
         VStack(spacing: 8) {
@@ -439,6 +441,16 @@ struct EmptyState: View {
                     .font(.subheadline)
                     .foregroundStyle(HalColors.textFaint)
                     .multilineTextAlignment(.center)
+            }
+            if let onRetry {
+                Button(Strings.retry) {
+                    Haptics.click()
+                    onRetry()
+                }
+                .buttonStyle(HalSecondaryButtonStyle(tint: HalColors.accent))
+                .frame(maxWidth: 200)
+                .padding(.top, 8)
+                .accessibilityIdentifier("emptyState.retry")
             }
         }
         .padding(32)

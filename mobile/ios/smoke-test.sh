@@ -24,6 +24,9 @@
 #   themes on the hub and a thread, an alternate app icon, and a
 #   notification for a thread finishing while the app is in the background,
 #   tapped to open it.
+# - ArchiveUITests: the hub's Archived view, an archived thread read only
+#   and restored, a busy thread archived after asking (and Undo), one
+#   archived from its header, and one deleted from the archive.
 # - HalTests: the Swift side's unit tests.
 #
 # The full suite runs once, in light. With --shots, every step's screenshot
@@ -67,7 +70,7 @@ DEVICE_NAME=${HAL_IOS_DEVICE:-hal-ios-smoke}
 DERIVED=$HERE/build/DerivedData
 # The full suite's classes, longest first (DesignShotsUITests is the
 # screenshot pass, run with --shots).
-ALL_CLASSES="ThreadUITests SettingsUITests PluginViewsUITests HalUITests HalTests"
+ALL_CLASSES="ThreadUITests SettingsUITests PluginViewsUITests HalUITests ArchiveUITests HalTests"
 
 usage() {
   echo "usage: $0 [--only <Class>[,<Class>…]] [--shots <dir>] [--dark-full]" >&2
@@ -449,6 +452,7 @@ weight() {
     ThreadUITests) echo 150 ;;
     SettingsUITests) echo 100 ;;
     PluginViewsUITests | HalUITests) echo 60 ;;
+    ArchiveUITests) echo 40 ;;
     DesignShotsUITests) echo 40 ;;
     *) echo 5 ;;
   esac
@@ -482,7 +486,7 @@ run_pass() {
     xcrun simctl uninstall "$udid" com.halicarnassus.ios >/dev/null 2>&1 || true
   done
   # Pairing codes are used once: each class pairs with fake hosts of its own.
-  local first="" second="" third="" fourth="" fifth="" sixth=""
+  local first="" second="" third="" fourth="" fifth="" sixth="" seventh=""
   case " $classes " in *" HalUITests "*)
     start_host fake-host "Fake Mac"; first=$link
     # Enough projects for the drawer to scroll.
@@ -504,9 +508,13 @@ run_pass() {
     # t-backoff's replies hold, so the handover question's refusal (a busy thread) can be shot.
     start_host fake-host-6 "Design Mac" --hold-thread t-backoff; sixth=$link ;;
   esac
+  case " $classes " in *" ArchiveUITests "*)
+    start_host fake-host-7 "Archive Mac"; seventh=$link ;;
+  esac
   export TEST_RUNNER_HAL_PAIR_LINK="$first" TEST_RUNNER_HAL_PAIR_LINK_2="$second" \
     TEST_RUNNER_HAL_PAIR_LINK_3="$third" TEST_RUNNER_HAL_PAIR_LINK_4="$fourth" \
     TEST_RUNNER_HAL_PAIR_LINK_5="$fifth" TEST_RUNNER_HAL_PAIR_LINK_6="$sixth" \
+    TEST_RUNNER_HAL_PAIR_LINK_7="$seventh" \
     TEST_RUNNER_HAL_SHOT_DIR="$SHOTS" TEST_RUNNER_HAL_SHOT_TAG="$pass" \
     TEST_RUNNER_HAL_DESIGN_SHOTS="${SHOTS:+$SHOTS/screens}" TEST_RUNNER_HAL_DESIGN_TAG="$pass"
   [ -n "$SHOTS" ] && mkdir -p "$SHOTS/screens"
@@ -570,6 +578,7 @@ PY
   [ -n "$third" ] && reached fake-host-3 "the plugin views' fake host"
   [ -n "$fifth" ] && reached fake-host-5 "the Settings fake host"
   [ -n "$sixth" ] && reached fake-host-6 "the design shots' fake host"
+  [ -n "$seventh" ] && reached fake-host-7 "the archive's fake host"
   if [ -n "$fourth" ]; then
     reached fake-host-4 "the conversation's fake host"
     # Read further back once, not all the way to the start in a chain.

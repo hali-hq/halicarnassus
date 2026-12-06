@@ -9,6 +9,39 @@ protocol TranscriptActions: AnyObject {
     var stoppedTurnEnd: Int64? { get }
     func answerPermission(item: Int64, allow: Bool, remember: Bool)
     func answerQuestion(item: Int64, answers: [AnswerInfo])
+    /// An archived thread, read only: its approvals and questions can't be answered.
+    var readOnly: Bool { get }
+}
+
+extension TranscriptActions {
+    var readOnly: Bool { false }
+}
+
+/// What a transcript list reads and asks of its thread: a live one's
+/// `ThreadModel`, or an archived one's `ArchivedThreadModel`.
+@MainActor
+protocol TranscriptSource: TranscriptActions {
+    var transcript: TranscriptState { get }
+    var place: HeldPlace { get }
+    func loadEarlier()
+    func refreshStopped()
+}
+
+/// How a tool call's row draws: an archived thread's (`readOnly`) never
+/// offers answers, its unanswered questions and approvals shown settled.
+enum ToolRowKind: Equatable {
+    case questionForm
+    case questionsSettled
+    case permissionCard
+    case call
+}
+
+func toolRowKind(_ tool: ToolView, readOnly: Bool) -> ToolRowKind {
+    if !tool.questions.isEmpty {
+        return tool.answers.isEmpty && !readOnly ? .questionForm : .questionsSettled
+    }
+    if case .pending = tool.permission, !readOnly { return .permissionCard }
+    return .call
 }
 
 /// One transcript item. It reads its `ItemBox`, so a streaming reply
@@ -337,13 +370,12 @@ private struct ToolRow: View {
     @State private var open = false
 
     var body: some View {
-        if !tool.questions.isEmpty {
-            if tool.answers.isEmpty {
-                QuestionCard(id: id, tool: tool, actions: actions)
-            } else {
-                AnsweredQuestions(tool: tool)
-            }
-        } else if case .pending(let description, let canRemember) = tool.permission {
+        let kind = toolRowKind(tool, readOnly: actions.readOnly)
+        if kind == .questionForm {
+            QuestionCard(id: id, tool: tool, actions: actions)
+        } else if kind == .questionsSettled {
+            AnsweredQuestions(tool: tool)
+        } else if kind == .permissionCard, case .pending(let description, let canRemember) = tool.permission {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "checkmark.shield")
@@ -718,7 +750,8 @@ private struct AnsweredQuestions: View {
                 HStack(spacing: 8) {
                     Image(systemName: "questionmark.circle").font(.system(size: 12))
                         .foregroundStyle(HalColors.textFaint)
-                    Text(Strings.questionAnswered).font(.subheadline.weight(.medium))
+                    Text(tool.answers.isEmpty ? Strings.questionUnanswered : Strings.questionAnswered)
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(HalColors.textMuted)
                     Spacer(minLength: 0)
                     if hasDetails {
@@ -732,6 +765,15 @@ private struct AnsweredQuestions: View {
             }
             .buttonStyle(.plain)
             .disabled(!hasDetails)
+            // Never answered (an archived thread's): what it asked.
+            if tool.answers.isEmpty {
+                ForEach(Array(tool.questions.enumerated()), id: \.offset) { _, question in
+                    Text(question.question)
+                        .font(.callout)
+                        .foregroundStyle(HalColors.textMuted)
+                        .padding(.leading, 22)
+                }
+            }
             ForEach(Array(tool.answers.enumerated()), id: \.offset) { _, answer in
                 VStack(alignment: .leading, spacing: 1) {
                     Text(answer.question).font(.footnote).foregroundStyle(HalColors.textFaint)

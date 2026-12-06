@@ -85,14 +85,26 @@ struct HalSecondaryButtonStyle: ButtonStyle {
     var tint: Color = HalColors.text
 
     func makeBody(configuration: Configuration) -> some View {
+        SecondaryButton(configuration: configuration, tint: tint)
+    }
+}
+
+/// `HalSecondaryButtonStyle`'s button: faint on nothing while disabled.
+private struct SecondaryButton: View {
+    let configuration: ButtonStyleConfiguration
+    let tint: Color
+    @Environment(\.isEnabled) private var isEnabled
+
+    var body: some View {
         let shape = RoundedRectangle(cornerRadius: HalRadii.control, style: .continuous)
+        let fill = !isEnabled ? Color.clear : configuration.isPressed ? HalColors.surfaceHover : HalColors.surface
         configuration.label
             .font(.body.weight(.medium))
-            .foregroundStyle(tint)
+            .foregroundStyle(isEnabled ? tint : HalColors.textFaint)
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
             .frame(maxWidth: .infinity, minHeight: 48)
-            .background(configuration.isPressed ? HalColors.surfaceHover : HalColors.surface, in: shape)
+            .background(fill, in: shape)
             .overlay(shape.strokeBorder(HalColors.border, lineWidth: 1))
             .contentShape(shape)
     }

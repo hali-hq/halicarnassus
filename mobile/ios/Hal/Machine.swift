@@ -81,6 +81,14 @@ final class Machine: Identifiable {
     private(set) var catalogVersion = 0
     /// The Mac has sent its catalog (or connected without one, being older).
     private(set) var catalogLoaded = false
+    /// The Mac takes the archive's calls (`Machine+Archive.swift`): false
+    /// until first connected, and with an older Mac; kept while disconnected.
+    private(set) var supportsArchive = false
+    /// Goes up whenever the Mac's archive changed (or it connected again):
+    /// an archived list on screen loads again.
+    private(set) var archiveRevision: UInt64 = 0
+    /// The thread just archived, for the hub's Undo.
+    var archiveUndo: ArchiveUndo?
 
     /// Which Machine this is: a Mac paired again gets a new one with the same `hostId`.
     @ObservationIgnored let instanceId: Int
@@ -168,8 +176,17 @@ final class Machine: Identifiable {
             // Older Macs send no catalog: connected, what's known is all there is.
             if state.isConnected && !connection.isConnected { catalogChanged() }
             if state.isConnected { catalogLoaded = true }
+            let reconnected = state.isConnected && !connection.isConnected
             connection = state
+            // Kept while disconnected (the app in the background, a network
+            // change): the Archived view and menus stay; known again once connected.
+            if state.isConnected {
+                let archive = client.supportsArchive()
+                if supportsArchive != archive { supportsArchive = archive }
+            }
+            if reconnected { archiveRevision &+= 1 }
         }
+        if changes.archiveChanged { archiveRevision &+= 1 }
         applyHeldOps(changes.held)
         if let projects = changes.projects { self.projects = projects }
         if changes.catalog != nil {

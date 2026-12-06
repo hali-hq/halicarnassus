@@ -26,7 +26,7 @@ struct Toast: Equatable {
 /// while the screen is up, and keeps its draft, photos and sheets.
 @MainActor
 @Observable
-final class ThreadModel: TranscriptActions {
+final class ThreadModel: TranscriptSource {
     let machine: Machine
     let thread: String
     let transcript: TranscriptState
@@ -312,6 +312,8 @@ struct ThreadScreen: View {
     let machine: Machine
     let threadId: String
     let onBack: () -> Void
+    /// Archived from its header menu: the screen goes.
+    var onArchived: () -> Void = {}
 
     /// The model lives as long as this screen does (its identity, not its
     /// appearances: a full-screen picture over it makes it "disappear").
@@ -321,7 +323,7 @@ struct ThreadScreen: View {
     var body: some View {
         Group {
             if let model = holder.model {
-                ThreadContent(model: model, onBack: onBack)
+                ThreadContent(model: model, onBack: onBack, onArchived: onArchived)
             } else {
                 HalColors.appBg
             }
@@ -370,9 +372,11 @@ struct UncheckedSend<T>: @unchecked Sendable {
 private struct ThreadContent: View {
     let model: ThreadModel
     let onBack: () -> Void
+    let onArchived: () -> Void
 
     @State private var picked: [PhotosPickerItem] = []
     @State private var picking = false
+    @State private var archiveRequest: ArchiveRequest?
     /// The conversation's plugin panels, from the navigation (stage 4).
     @Environment(\.panelsToggle) private var panels
 
@@ -423,8 +427,28 @@ private struct ThreadContent: View {
                 if panels.available {
                     ToolbarItem(placement: .topBarTrailing) { PanelsButton(toggle: panels) }
                 }
+                if machine.supportsArchive {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Button {
+                                let info = machine.threads[model.thread]
+                                archiveRequest = ArchiveRequest(
+                                    thread: model.thread, title: info?.title, project: info?.project)
+                            } label: {
+                                Label(Strings.archive, systemImage: "archivebox")
+                            }
+                            .accessibilityIdentifier("thread.archive")
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .foregroundStyle(HalColors.textMuted)
+                        }
+                        .accessibilityLabel(Strings.threadMenu)
+                        .accessibilityIdentifier("thread.menu")
+                    }
+                }
             }
         }
+        .archiveAction(machine: machine, request: $archiveRequest) { _ in onArchived() }
         .environment(\.halMachine, machine)
         // An object, not a closure: it stays equal, so nothing reading it redraws for it.
         .environment(gallery)
@@ -498,9 +522,11 @@ private let earlierId = "earlier"
 /// comes while it's at the end (and the reader isn't scrolling), reads
 /// further back once it settles near its top, and keeps the reader's place
 /// when earlier items come in above.
-private struct TranscriptList: View {
-    let model: ThreadModel
+struct TranscriptList: View {
+    let model: any TranscriptSource
     let running: Bool
+    /// Offered when it couldn't be opened (an archived thread read again).
+    var onRetry: (() -> Void)?
 
     /// The end of the list is on screen.
     @State private var atBottom = true
@@ -515,7 +541,7 @@ private struct TranscriptList: View {
     var body: some View {
         let transcript = model.transcript
         if let error = transcript.error, transcript.boxes.isEmpty {
-            EmptyState(title: Strings.threadCantOpen, message: error)
+            EmptyState(title: Strings.threadCantOpen, message: error, onRetry: onRetry)
         } else if !transcript.loaded {
             PulsingDot(size: 10, color: HalColors.textFaint, label: Strings.loading)
                 .frame(width: 10, height: 10)

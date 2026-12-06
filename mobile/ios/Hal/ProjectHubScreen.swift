@@ -24,8 +24,14 @@ struct ProjectHubScreen: View {
     let onProjectGone: () -> Void
     /// Carry on writing a new-thread draft, by its id (`HubDrafts.swift`).
     var onOpenDraft: (String) -> Void = { _ in }
+    /// Read an archived thread (from the Archived view).
+    var onOpenArchived: (ThreadInfo) -> Void = { _ in }
+    /// A live thread left the list for the archive (from its row's menu).
+    var onThreadArchived: (String) -> Void = { _ in }
 
     @State private var pickedTab: String?
+    /// The Threads tab shows the project's archived threads.
+    @State private var showArchived = false
     @State private var showCustomize = false
     @State private var showCommands = false
 
@@ -54,7 +60,9 @@ struct ProjectHubScreen: View {
                         ThreadsTab(
                             machine: machine, project: info, tabPrefs: tabPrefs,
                             activeThreadId: activeThreadId, bottomRoom: barVisible ? 150 : 96,
-                            onOpenThread: onOpenThread, onOpenDraft: onOpenDraft)
+                            showArchived: $showArchived,
+                            onOpenThread: onOpenThread, onOpenDraft: onOpenDraft, onOpenArchived: onOpenArchived,
+                            onThreadArchived: onThreadArchived)
                     } else if projects.isEmpty && !machine.connection.isConnected {
                         PulsingDot(size: 10, color: HalColors.textFaint, label: Strings.loading)
                             .frame(width: 10, height: 10)
@@ -75,7 +83,8 @@ struct ProjectHubScreen: View {
                         .allowsHitTesting(false)
                     }
                     VStack(alignment: .trailing, spacing: 12) {
-                        if selectedPanel == nil && info != nil {
+                        ArchiveUndoBar(machine: machine, project: project)
+                        if selectedPanel == nil && info != nil && !(showArchived && machine.supportsArchive) {
                             NewThreadButton {
                                 Haptics.click()
                                 onNewThread()
@@ -99,6 +108,7 @@ struct ProjectHubScreen: View {
                         }
                     }
                     .padding(.bottom, 8)
+                    .animation(.easeOut(duration: 0.2), value: machine.archiveUndo)
                 }
                 .frame(maxHeight: .infinity)
             }
@@ -173,6 +183,8 @@ struct ProjectHubScreen: View {
             }
         }
         .onChange(of: commands.isEmpty) { _, empty in if empty { showCommands = false } }
+        // Another project's hub doesn't offer this one's Undo.
+        .onDisappear { if machine.archiveUndo?.project == project { machine.archiveUndo = nil } }
         .onChange(of: projects.map(\.path)) { _, paths in
             if !paths.isEmpty && !paths.contains(project) { onProjectGone() }
         }
@@ -188,13 +200,53 @@ private struct ThreadsTab: View {
     let activeThreadId: String?
     /// Room under the list for the floating controls.
     let bottomRoom: CGFloat
+    @Binding var showArchived: Bool
     let onOpenThread: (String) -> Void
     let onOpenDraft: (String) -> Void
+    let onOpenArchived: (ThreadInfo) -> Void
+    let onThreadArchived: (String) -> Void
 
     @State private var query = ""
     @State private var activeOnly = false
+    /// The Archived view's list, made the first time it shows.
+    @State private var archivedList: ArchivedListModel?
+    @State private var archiveRequest: ArchiveRequest?
 
     var body: some View {
+        let archiving = showArchived && machine.supportsArchive
+        ScrollView {
+            LazyVStack(spacing: 0) {
+                if machine.supportsArchive {
+                    ThreadsModePicker(archived: $showArchived)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                }
+                SearchField(query: $query, prompt: archiving ? Strings.searchArchived : Strings.searchThreads)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                if archiving, let archivedList {
+                    HalDivider().padding(.top, 12)
+                    ArchivedThreadRows(machine: machine, model: archivedList, typed: query, onOpen: onOpenArchived)
+                } else if !archiving {
+                    liveRows
+                }
+            }
+            .padding(.bottom, bottomRoom)
+        }
+        .scrollDismissesKeyboard(.immediately)
+        .archivedListAlerts(machine: machine, model: archivedList)
+        .archiveAction(machine: machine, request: $archiveRequest, onDone: onThreadArchived)
+        .onChange(of: archiving, initial: true) { _, now in
+            guard now else { return }
+            if archivedList == nil { archivedList = ArchivedListModel(service: machine, project: project.path) }
+            archivedList?.show(query: query)
+        }
+        .onChange(of: query) { _, text in if archiving { archivedList?.setQuery(text) } }
+        .onChange(of: machine.archiveRevision) { _, _ in if archiving { archivedList?.reload() } }
+        .onDisappear { archivedList?.close() }
+    }
+
+    @ViewBuilder private var liveRows: some View {
         let threads = machine.threads
         let all = threadRows(project, threads)
         let activeCount = all.count { isActiveThread($0.thread) }
@@ -202,80 +254,77 @@ private struct ThreadsTab: View {
         let rows = hubThreadRows(
             project, threads, query: query, sort: sort, activeOnly: activeOnly && activeCount > 0,
             expanded: tabPrefs.expandedThreads(hostId: machine.hostId))
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                SearchField(query: $query)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        Menu {
-                            Picker(Strings.sortTitle, selection: Binding(get: { sort }, set: tabPrefs.setSort)) {
-                                ForEach(ThreadSort.allCases) { Text(Strings.sortLabel($0)).tag($0) }
-                            }
-                        } label: {
-                            HubChip(
-                                label: Strings.sortLabel(sort), selected: true,
-                                leading: "arrow.up.arrow.down", trailing: "chevron.down")
-                        }
-                        .accessibilityIdentifier("hub.sort")
-                        if activeCount > 0 {
-                            Button {
-                                Haptics.click()
-                                activeOnly.toggle()
-                            } label: {
-                                HubChip(label: Strings.activeFilter(activeCount), selected: activeOnly)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityAddTraits(activeOnly ? .isSelected : [])
-                            .accessibilityIdentifier("hub.active")
-                        }
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                Menu {
+                    Picker(Strings.sortTitle, selection: Binding(get: { sort }, set: tabPrefs.setSort)) {
+                        ForEach(ThreadSort.allCases) { Text(Strings.sortLabel($0)).tag($0) }
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
+                } label: {
+                    HubChip(
+                        label: Strings.sortLabel(sort), selected: true,
+                        leading: "arrow.up.arrow.down", trailing: "chevron.down")
                 }
-                HalDivider()
-                HubDraftRows(
-                    machine: machine, project: project.path, query: query, activeOnly: activeOnly && activeCount > 0,
-                    onOpen: onOpenDraft)
-                ForEach(rows, id: \.thread.id) { row in
-                    HubThreadRow(
-                        row: row, selected: row.thread.id == activeThreadId,
-                        draft: DraftStore.shared.threadDraft(hostId: machine.hostId, threadId: row.thread.id),
-                        onToggleFold: {
-                            Haptics.click()
-                            tabPrefs.setThreadExpanded(
-                                hostId: machine.hostId, threadId: row.thread.id, expand: row.isFolded,
-                                threads: threads)
-                        },
-                        onOpen: {
-                            Haptics.click()
-                            onOpenThread(row.thread.id)
-                        })
-                    HalDivider()
-                }
-                if rows.isEmpty {
-                    Text(all.isEmpty ? Strings.threadsEmpty : Strings.noMatches)
-                        .font(.subheadline)
-                        .foregroundStyle(HalColors.textFaint)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 24)
+                .accessibilityIdentifier("hub.sort")
+                if activeCount > 0 {
+                    Button {
+                        Haptics.click()
+                        activeOnly.toggle()
+                    } label: {
+                        HubChip(label: Strings.activeFilter(activeCount), selected: activeOnly)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(activeOnly ? .isSelected : [])
+                    .accessibilityIdentifier("hub.active")
                 }
             }
-            .padding(.bottom, bottomRoom)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
         }
-        .scrollDismissesKeyboard(.immediately)
+        HalDivider()
+        HubDraftRows(
+            machine: machine, project: project.path, query: query, activeOnly: activeOnly && activeCount > 0,
+            onOpen: onOpenDraft)
+        ForEach(rows, id: \.thread.id) { row in
+            HubThreadRow(
+                row: row, selected: row.thread.id == activeThreadId,
+                draft: DraftStore.shared.threadDraft(hostId: machine.hostId, threadId: row.thread.id),
+                onToggleFold: {
+                    Haptics.click()
+                    tabPrefs.setThreadExpanded(
+                        hostId: machine.hostId, threadId: row.thread.id, expand: row.isFolded,
+                        threads: threads)
+                },
+                onOpen: {
+                    Haptics.click()
+                    onOpenThread(row.thread.id)
+                },
+                onArchive: machine.supportsArchive
+                    ? {
+                    archiveRequest = ArchiveRequest(
+                        thread: row.thread.id, title: row.thread.title, project: row.thread.project)
+                } : nil)
+            HalDivider()
+        }
+        if rows.isEmpty {
+            Text(all.isEmpty ? Strings.threadsEmpty : Strings.noMatches)
+                .font(.subheadline)
+                .foregroundStyle(HalColors.textFaint)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 24)
+        }
     }
 }
 
 private struct SearchField: View {
     @Binding var query: String
+    var prompt = Strings.searchThreads
 
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "magnifyingglass").foregroundStyle(HalColors.textFaint)
-            TextField(Strings.searchThreads, text: $query)
+            TextField(prompt, text: $query)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .submitLabel(.search)
@@ -339,6 +388,8 @@ private struct HubThreadRow: View {
     let draft: String?
     let onToggleFold: () -> Void
     let onOpen: () -> Void
+    /// Archive it (nil with an older Mac).
+    var onArchive: (() -> Void)?
 
     var body: some View {
         let thread = row.thread
@@ -400,6 +451,7 @@ private struct HubThreadRow: View {
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(selected ? .isSelected : [])
+        .modifier(ArchiveMenu(onArchive: onArchive))
         .accessibilityIdentifier("hub.thread")
         // Sibling button overlaid onto its exact reserved slot in row 2, so
         // tapping it toggles fold without nesting a Button inside a Button.
@@ -422,6 +474,24 @@ private struct HubThreadRow: View {
         .padding(.vertical, 12)
         .frame(minHeight: 64)
         .background(thread.needsInput ? HalColors.warningSoft : selected ? HalColors.selection : .clear)
+    }
+}
+
+/// A live row's long-press menu and VoiceOver action: Archive.
+private struct ArchiveMenu: ViewModifier {
+    let onArchive: (() -> Void)?
+
+    func body(content: Content) -> some View {
+        if let onArchive {
+            content
+                .contextMenu {
+                    Button(action: onArchive) { Label(Strings.archive, systemImage: "archivebox") }
+                        .accessibilityIdentifier("hub.archive")
+                }
+                .accessibilityAction(named: Strings.archive, onArchive)
+        } else {
+            content
+        }
     }
 }
 
