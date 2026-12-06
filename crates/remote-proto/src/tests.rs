@@ -504,6 +504,8 @@ fn plain_summary() -> ThreadSummary {
         effort_levels: vec![],
         provider: None,
         started: false,
+        binding: 0,
+        provider_id: None,
         mode: None,
         context: None,
         outbox: vec![],
@@ -643,6 +645,7 @@ fn model_effort_and_mode_changes_are_requests() {
             model: "hal.claude:claude-sonnet-5-5".into(),
             effort: Some("high".into()),
             handover: false,
+            transition: None,
         },
     };
     assert_eq!(
@@ -657,6 +660,7 @@ fn model_effort_and_mode_changes_are_requests() {
             model: "m".into(),
             effort: None,
             handover: false,
+            transition: None,
         },
     };
     assert_eq!(
@@ -670,6 +674,7 @@ fn model_effort_and_mode_changes_are_requests() {
             model: "hal.codex:gpt".into(),
             effort: None,
             handover: true,
+            transition: None,
         },
     };
     assert_eq!(
@@ -1391,6 +1396,7 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
             "terminal_create",
             "desktop_events",
             "thread_archive",
+            "transitions",
             "projectless"
         ])
     );
@@ -2389,6 +2395,57 @@ fn archive_requests_and_replies_on_the_wire() {
     // An older client reads the new event as one it doesn't know.
     let unknown: Event = serde_json::from_value(json!({"event": "archived_changed_v9"})).unwrap();
     assert_eq!(unknown, Event::Unknown);
+}
+
+#[test]
+fn a_confirmed_handover_names_its_ends() {
+    let confirmed = ClientMessage {
+        id: 5,
+        request: Request::SetModel {
+            thread: "t".into(),
+            model: "hal.codex:gpt".into(),
+            effort: None,
+            handover: true,
+            transition: Some(Transition {
+                from: Binding { provider: "hal.claude".into() },
+                to: Binding { provider: "hal.codex".into() },
+                generation: 3,
+            }),
+        },
+    };
+    assert_eq!(
+        round_trip(&confirmed),
+        json!({"id": 5, "request": "set_model", "thread": "t", "model": "hal.codex:gpt",
+               "handover": true,
+               "transition": {"from": {"provider": "hal.claude"}, "to": {"provider": "hal.codex"},
+                              "generation": 3}})
+    );
+    // A summary names its binding's generation once there is one.
+    let bound = ThreadSummary { started: true, binding: 3, ..plain_summary() };
+    assert_eq!(round_trip(&bound)["binding"], json!(3));
+    assert!(round_trip(&plain_summary()).get("binding").is_none());
+    // A request from an older client has no transition.
+    let old: ClientMessage = serde_json::from_value(json!({
+        "id": 6, "request": "set_model", "thread": "t", "model": "m", "handover": true
+    }))
+    .unwrap();
+    let Request::SetModel { handover, transition, .. } = old.request else { panic!() };
+    assert!(handover && transition.is_none());
+    // A binding from a newer peer (an account) still reads.
+    let newer: Binding =
+        serde_json::from_value(json!({"provider": "hal.claude", "account": "work"})).unwrap();
+    assert_eq!(newer.provider, "hal.claude");
+}
+
+#[test]
+fn transitions_are_a_feature_older_peers_skip() {
+    assert!(Feature::ALL.contains(&Feature::Transitions));
+    assert_eq!(serde_json::to_value(Feature::Transitions).unwrap(), json!("transitions"));
+    // A peer that doesn't know it reads it as unknown and never grants it.
+    assert_eq!(serde_json::from_value::<Feature>(json!("transitions_v2")).unwrap(), Feature::Unknown);
+    let granted = Feature::granted(&[Feature::Transitions], &Feature::ALL);
+    assert_eq!(granted, [Feature::Transitions]);
+    assert!(Feature::granted(&[Feature::Transitions], &[Feature::RichItems]).is_empty());
 }
 
 #[test]

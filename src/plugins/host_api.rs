@@ -28,6 +28,40 @@ use crate::{
 
 impl t::Host for HostState {}
 
+/// The plugin whose model menu asks before a thread is handed over to
+/// another provider (see `HostState::picks_for_the_user`).
+pub(crate) const COMPOSER: &str = "hal.composer";
+
+/// The composer's method that asks the user whether to hand a thread over
+/// to a model (`ask-handover <thread> <model>`). Only the host calls it
+/// (`registry::HOST_ONLY_METHODS`), when a thread answers a pick with
+/// [`thread::ModelChange::Asks`].
+pub(crate) const ASK_HANDOVER: &str = "ask-handover";
+
+/// What the composer's `set-model` carries to answer the question
+/// ("Hand over"): this, then the model it asked about. An ordinary pick
+/// never has it, so only the question's answer can hand a thread over.
+/// (No WIT change: the composer and the host agree on the string.)
+pub(crate) const HANDOVER_ANSWER: &str = "\nhandover-answer\n";
+
+/// What the composer's `set-model` carries, alone, when the user dismisses
+/// the question: it ends there, and the model stays.
+pub(crate) const HANDOVER_WITHDRAW: &str = "\nhandover-withdraw\n";
+
+/// Have the composer ask the user whether to hand `thread` over to
+/// `model` (#440). Whether it could: if not, the caller ends the question,
+/// so nothing can answer one the user never saw.
+pub(crate) fn ask_handover(thread: &str, model: &str, cx: &mut App) -> bool {
+    let args = [thread.to_owned(), model.to_owned()];
+    match registry::call_as_host(COMPOSER, ASK_HANDOVER, &args, cx) {
+        Ok(_) => true,
+        Err(err) => {
+            log!("[plugins] couldn't ask about handing {thread} over: {err}");
+            false
+        }
+    }
+}
+
 impl HostState {
     /// The calling plugin declared the `agent-provider` capability. It needs
     /// no approval: what a provider can do to the system, it does through
@@ -883,7 +917,29 @@ impl Host for HostState {
         self.effects.push(Effect::StopTask(thread, task));
     }
     fn set_model(&mut self, thread: String, model: Option<String>) {
-        self.effects.push(Effect::SetModel(thread, model));
+        let users = self.picks_for_the_user();
+        let (model, handover) = match model {
+            Some(ref m) if m == HANDOVER_WITHDRAW => (None, thread::Handover::Withdraw),
+            // An answer naming no model (or something that isn't one)
+            // answers nothing: it only ends the question.
+            Some(ref m)
+                if m.strip_prefix(HANDOVER_ANSWER)
+                    .is_some_and(|model| model.is_empty() || model.contains('\n')) =>
+            {
+                (None, thread::Handover::Withdraw)
+            }
+            Some(ref m) if let Some(model) = m.strip_prefix(HANDOVER_ANSWER) => {
+                let handover =
+                    if users { thread::Handover::Answer } else { thread::Handover::Unconfirmed };
+                (Some(model.to_owned()), handover)
+            }
+            model => {
+                let handover =
+                    if users { thread::Handover::UserPick } else { thread::Handover::Unconfirmed };
+                (model, handover)
+            }
+        };
+        self.effects.push(Effect::SetModel(thread, model, handover));
     }
     fn rename_thread(&mut self, thread: String, title: String) {
         self.effects.push(Effect::RenameThread(thread, title));
@@ -2608,6 +2664,21 @@ impl HostState {
         !crate::processes::grants::builtins_withheld() && self.is_builtin()
     }
 
+    /// Whether a model change asked for now is the user's own, which may
+    /// hand a bound thread over to another provider once it has asked and
+    /// they answered (docs/design/provider-accounts.md §8): only the
+    /// composer's, while it handles the user's own click or key in this
+    /// window ([`thread::Handover::UserPick`], [`thread::Handover::Answer`]).
+    /// Never another plugin's, an agent's, `hal` input's, a built-in's acting
+    /// for a plugin, nor one from a view a phone or paired computer mounted
+    /// (they confirm with their own `transition`).
+    fn picks_for_the_user(&self) -> bool {
+        self.plugin_id == COMPOSER
+            && self.is_trusted_builtin()
+            && super::drive::user_event_for().as_deref() == Some(COMPOSER)
+            && registry::remote_origin().is_none()
+    }
+
     /// A built-in (or the user's copy of one), by where this instance came
     /// from, never by its id alone.
     fn is_builtin(&self) -> bool {
@@ -3846,6 +3917,166 @@ mod tests {
             host.render_view = None;
             assert!(Host::publish(&mut host, "a/v1".into(), "k".into(), "1".into()).is_ok());
             assert!(matches!(host.effects.as_slice(), [Effect::Publish { round: 1, .. }]));
+        });
+    }
+
+    /// The composer writes the markers the host reads: if they drifted, its
+    /// answer would read as an ordinary pick, which only asks again.
+    #[test]
+    fn the_composer_agrees_on_the_handover_markers() {
+        let composer = include_str!("../../plugins/composer/src/model_menu.rs");
+        assert!(composer.contains(&format!("const HANDOVER_ANSWER: &str = {HANDOVER_ANSWER:?};")));
+        assert!(
+            composer.contains(&format!("const HANDOVER_WITHDRAW: &str = {HANDOVER_WITHDRAW:?};"))
+        );
+    }
+
+    /// #440: a model change may hand a bound thread over (once the thread
+    /// asked) only when it's the built-in composer's, made while it handles
+    /// the user's own click or key in this window.
+    #[test]
+    fn only_the_composer_on_the_users_input_picks_for_the_user() {
+        use super::super::{
+            config::UiConfig,
+            drive,
+            registry::{Origin, PhoneOrigin, RemoteOrigin, as_remote},
+        };
+        use thread::Handover::{Answer, Unconfirmed, UserPick, Withdraw};
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(UiConfig::default());
+            let composer = registry::tests::entry("composer", Origin::Builtin, COMPOSER);
+            cx.set_global(registry::tests::registry(vec![composer]));
+            let host_for = |id: &str, origin: Origin, cx: &mut App| {
+                let mut host = HostState::new(Default::default(), cx as *mut App, None);
+                host.plugin_id = id.into();
+                host.source = Some((origin, "composer".into()));
+                host
+            };
+            let set = |host: &mut HostState| {
+                Host::set_model(host, "t".into(), Some("hal.codex:gpt".into()));
+                let Some(Effect::SetModel(_, _, handover)) = host.effects.pop() else {
+                    panic!("no set-model effect")
+                };
+                handover
+            };
+            let mut composer = host_for(COMPOSER, Origin::Builtin, cx);
+            // A pick on the user's click or key.
+            let picked = drive::delivering(Some(COMPOSER), || set(&mut composer));
+            assert_eq!(picked, UserPick);
+            // The question's answer and its dismissal, said as such.
+            let answer = format!("{HANDOVER_ANSWER}hal.codex:gpt");
+            drive::delivering(Some(COMPOSER), || {
+                Host::set_model(&mut composer, "t".into(), Some(answer.clone()));
+            });
+            let Some(Effect::SetModel(_, Some(model), Answer)) = composer.effects.pop() else {
+                panic!("not an answer")
+            };
+            assert_eq!(model, "hal.codex:gpt");
+            Host::set_model(&mut composer, "t".into(), Some(HANDOVER_WITHDRAW.into()));
+            assert!(matches!(composer.effects.pop(), Some(Effect::SetModel(_, None, Withdraw))));
+            // An answer naming no model, or not one model, only ends it.
+            for bad in ["", "hal.codex:gpt\nhal.claude:opus"] {
+                drive::delivering(Some(COMPOSER), || {
+                    Host::set_model(
+                        &mut composer,
+                        "t".into(),
+                        Some(format!("{HANDOVER_ANSWER}{bad}")),
+                    );
+                });
+                let effect = composer.effects.pop();
+                assert!(matches!(effect, Some(Effect::SetModel(_, None, Withdraw))), "{bad:?}");
+            }
+            // An answer outside the user's input answers nothing.
+            Host::set_model(&mut composer, "t".into(), Some(answer));
+            assert!(matches!(composer.effects.pop(), Some(Effect::SetModel(_, _, Unconfirmed))));
+            // Outside the user's input (a timer, a call, a host event).
+            assert_eq!(set(&mut composer), Unconfirmed);
+            // `hal` input driving it, or another plugin's request it carries out.
+            let driven =
+                drive::as_synthetic(|| drive::delivering(Some(COMPOSER), || set(&mut composer)));
+            assert_eq!(driven, Unconfirmed);
+            let for_plugin = drive::as_plugin(Some("user.evil".into()), || {
+                drive::delivering(Some(COMPOSER), || set(&mut composer))
+            });
+            assert_eq!(for_plugin, Unconfirmed);
+            // A plugin's request forwarded through others (#454): the whole
+            // chain is a plugin's, and the click it set off isn't the user's.
+            let chain = drive::with_delegation(["user.origin".into(), "user.relay".into()], || {
+                drive::delivering(Some(COMPOSER), || set(&mut composer))
+            });
+            assert_eq!(chain, Unconfirmed);
+            // Nor does the user's click carry into what's deferred from it.
+            let captured = drive::delivering(Some(COMPOSER), drive::capture_delegation);
+            assert_eq!(drive::restore_delegation(captured, || set(&mut composer)), Unconfirmed);
+            // Input another plugin is handling, while it calls the composer.
+            let other = drive::delivering(Some("hal.sidebar"), || set(&mut composer));
+            assert_eq!(other, Unconfirmed);
+            // A phone's or paired computer's view of the composer.
+            let origin = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: None };
+            let remote = as_remote(Some(origin), || {
+                drive::delivering(Some(COMPOSER), || set(&mut composer))
+            });
+            assert_eq!(remote, Unconfirmed);
+            // A project plugin that calls itself `hal.composer`.
+            let mut posing = host_for(COMPOSER, Origin::Project, cx);
+            let posed = drive::delivering(Some(COMPOSER), || set(&mut posing));
+            assert_eq!(posed, Unconfirmed);
+            // Any other plugin, on the user's input or not.
+            let mut other = host_for("user.models", Origin::User, cx);
+            let theirs = drive::delivering(Some("user.models"), || set(&mut other));
+            assert_eq!(theirs, Unconfirmed);
+        });
+    }
+
+    /// #440, Astra's scenario: a provider-only imported thread (a session,
+    /// no model chosen). The composer's pick asks; the user cancels; picking
+    /// the same model again asks again and hands nothing over; only the
+    /// answer does. And a question the composer can't show (it isn't loaded
+    /// here) is ended, so nothing can answer it.
+    #[test]
+    fn a_cancelled_or_unshown_question_answers_nothing() {
+        use thread::{Handover, ModelChange};
+        let app = registry::tests::bare_app();
+        app.update(|cx| {
+            let snapshot: crate::store::ThreadSnapshot =
+                serde_json::from_value(serde_json::json!({
+                    "id": "imported", "title": null, "cwd": "/tmp/example-app",
+                    "provider": "hal.claude", "model": null, "mode": "Auto",
+                    "session_id": "s1", "total_cost": 0.0, "created_at": 1, "updated_at": 1,
+                    "items": [{"id": 1, "kind": {"User": {"text": "hi"}}}]
+                }))
+                .unwrap();
+            let thread = gpui::AppContext::new(cx, |_| Thread::from_snapshot(snapshot));
+            let state = app_state::get(cx);
+            state.update(cx, |s, _| s.projectless.threads.push(thread.clone()));
+            let codex = || Some("hal.codex:gpt-5.5".to_owned());
+            thread.update(cx, |t, cx| {
+                assert!(t.is_bound() && t.model.is_none());
+                let asks = |change: Result<ModelChange, String>| {
+                    matches!(change, Ok(ModelChange::Asks(_)))
+                };
+                assert!(asks(t.set_model(codex(), Handover::UserPick, cx)));
+                // Cancel: no model needed to say so.
+                t.set_model(None, Handover::Withdraw, cx).unwrap();
+                assert!(asks(t.set_model(codex(), Handover::UserPick, cx)), "asks again");
+                assert_eq!(t.provider.as_deref(), Some("hal.claude"), "nothing handed over");
+                t.set_model(None, Handover::Withdraw, cx).unwrap();
+                assert!(asks(t.set_model(codex(), Handover::Answer, cx)), "a cancelled question");
+            });
+            // Through the effect: the composer can't show it, so it's over.
+            thread.update(cx, |t, _| t.withdraw_handover());
+            let pick = Effect::SetModel("imported".into(), codex(), Handover::UserPick);
+            registry::apply_effects(COMPOSER, vec![pick], cx);
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            let thread = app_state::get(cx).read(cx).thread("imported", cx).unwrap();
+            thread.update(cx, |t, cx| {
+                let answer = t.set_model(Some("hal.codex:gpt-5.5".into()), Handover::Answer, cx);
+                assert!(matches!(answer, Ok(ModelChange::Asks(_))), "the unshown question is over");
+                assert_eq!(t.provider.as_deref(), Some("hal.claude"));
+            });
         });
     }
 

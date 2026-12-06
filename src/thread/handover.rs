@@ -18,6 +18,77 @@ use serde_json::Value;
 
 use super::{Item, ItemKind, ToolCall};
 
+/// The preferred provider a thread's first message waits for, while it
+/// starts: the thread runs on it once it's ready, and on another only if it
+/// turns out to be unavailable (`agent::plugins::awaited_binding`, #440).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwaitedBinding {
+    pub provider: String,
+    /// The preference's model, when it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Who asks for a model change, which decides whether it may hand a bound
+/// thread ([`Thread::is_bound`]) over to another provider. Only the user
+/// decides that (docs/design/provider-accounts.md §8).
+///
+/// [`Thread::is_bound`]: super::Thread::is_bound
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handover {
+    /// Nobody the user answered: another provider's model is refused for a
+    /// bound thread (a plugin's change, an agent's, `hal` input's).
+    Unconfirmed,
+    /// The composer's ordinary pick, on the user's own click or key.
+    /// Another provider's model for a bound thread isn't taken: the thread
+    /// asks ([`ModelChange::Asks`]), every time.
+    UserPick,
+    /// The composer's answer to that question ("Hand over"), on the user's
+    /// own click or key: it hands over only if it names the model asked
+    /// about, while the thread is on the same binding and soon after.
+    /// Otherwise it asks again.
+    Answer,
+    /// The question was dismissed (or couldn't be shown): it's over, and
+    /// the model stays as it is. Anyone may end a question.
+    Withdraw,
+    /// Confirmed and checked elsewhere: a paired client's `transition`,
+    /// or a phone's `handover`, as the remote server admits them.
+    Confirmed,
+}
+
+/// What [`Thread::set_model`](super::Thread::set_model) did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModelChange {
+    /// Done (or nothing to do).
+    Done,
+    /// It would hand the thread over: the user is to be asked about this
+    /// model, the composer's question ([`Handover::UserPick`]).
+    Asks(String),
+}
+
+/// How long a handover question stays answerable, in seconds.
+pub const QUESTION_LIFETIME: u64 = 120;
+
+/// A handover the thread asked the user about ([`ModelChange::Asks`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Asked {
+    /// The model, as the thread keeps it (qualified).
+    pub model: String,
+    /// [`Thread::binding_gen`](super::Thread::binding_gen) when it asked.
+    pub generation: u64,
+    /// Unix seconds.
+    pub at: u64,
+}
+
+impl Asked {
+    /// Whether picking `model` at `generation`, at `now`, answers it.
+    pub fn answered_by(&self, model: &str, generation: u64, now: u64) -> bool {
+        self.model == model
+            && self.generation == generation
+            && now.saturating_sub(self.at) <= QUESTION_LIFETIME
+    }
+}
+
 /// A session the thread ran before it was handed over to another provider.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PastSession {

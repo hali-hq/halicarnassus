@@ -23,7 +23,10 @@ use crate::{
     agent::{ContextUsage, PermissionMode},
     background::Tasks,
     import::ImportOrigin,
-    thread::{CacheState, Item, Outgoing, PastSession, PermissionRules, ResumePoint, ThreadParent},
+    thread::{
+        AwaitedBinding, CacheState, Item, Outgoing, PastSession, PermissionRules, ResumePoint,
+        ThreadParent,
+    },
     tokens::{TokenLog, TurnRecord},
 };
 
@@ -263,6 +266,19 @@ pub struct ThreadSnapshot {
     /// Handed over, and the new provider hasn't had the recap yet.
     #[serde(default)]
     pub handover_pending: bool,
+    /// Bound to its provider for good (`Thread::is_bound`): another
+    /// provider only by a handover the user confirms. `None`: saved before
+    /// this was kept, when any transcript counts (#440).
+    #[serde(default)]
+    pub bound: Option<bool>,
+    /// How many times its provider changed (`Thread::binding_gen`). 0 for
+    /// threads saved before this was counted.
+    #[serde(default)]
+    pub binding_gen: u64,
+    /// The preferred provider its held first message waits for
+    /// (`Thread::awaited`).
+    #[serde(default)]
+    pub awaited: Option<AwaitedBinding>,
     pub items: Vec<Item>,
 }
 
@@ -336,7 +352,21 @@ pub struct ThreadSnapshotRef<'a> {
     pub past_sessions: &'a [PastSession],
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub handover_pending: bool,
+    /// Always written, so an unbound thread isn't read as an older one.
+    pub bound: bool,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub binding_gen: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub awaited: Option<&'a AwaitedBinding>,
     pub items: &'a [Item],
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 static FIRST_RUN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

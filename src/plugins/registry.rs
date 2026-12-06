@@ -2353,7 +2353,10 @@ const SHELL_PENDING: &str = "shell-pending";
 /// authenticated connection, and noting and placing one this device's user
 /// confirmed on a paired computer, which the layout may keep as a
 /// workspace's shell.
-const HOST_ONLY_METHODS: [&str; 3] = ["computer-create", TERMINAL_CREATED, SHELL_PENDING];
+/// And asking the user whether to hand a thread over
+/// ([`super::host_api::ask_handover`]), which only the host may start.
+const HOST_ONLY_METHODS: [&str; 4] =
+    ["computer-create", TERMINAL_CREATED, SHELL_PENDING, super::host_api::ASK_HANDOVER];
 
 /// Provider lifecycle and control calls are delivered directly by the host.
 /// Detection, enablement and allowance calls also serve public callers.
@@ -2417,6 +2420,31 @@ pub fn call_method(
 
 /// Deliver a UI event, then re-render.
 pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, cx: &mut App) {
+    // A click, a key or a command: the user's own, unless `drive` says not.
+    let input = matches!(
+        event,
+        t::UiEvent::Action(_)
+            | t::UiEvent::InputSubmit(_)
+            | t::UiEvent::InputKey(_)
+            | t::UiEvent::Command(_)
+    );
+    dispatch_as(plugin_id, view, &event, input, cx);
+}
+
+/// Deliver an event the host raised itself (a web page's change, as an
+/// `action`), then re-render. Whatever its shape, it isn't the user's input
+/// ([`super::drive::user_event_for`]).
+pub fn dispatch_from_host(plugin_id: &str, event: &t::UiEvent, cx: &mut App) {
+    dispatch_as(plugin_id, None, event, false, cx);
+}
+
+fn dispatch_as(
+    plugin_id: &str,
+    view: Option<&t::ViewInfo>,
+    event: &t::UiEvent,
+    input: bool,
+    cx: &mut App,
+) {
     #[cfg(test)]
     {
         super::drive::probe::saw("dispatch");
@@ -2427,7 +2455,12 @@ pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, 
     if trace_epoch() {
         eprintln!("[epoch] event for {plugin_id}: {event:?}");
     }
-    if let Err(err) = call(plugin_id, cx, |p, s| p.call_handle(s, view, &event)) {
+    let handled = super::drive::delivering(input.then_some(plugin_id), || {
+        #[cfg(test)]
+        tests::DELIVERED_AS.with_borrow_mut(|seen| seen.push(super::drive::user_event_for()));
+        call(plugin_id, cx, |p, s| p.call_handle(s, view, event))
+    });
+    if let Err(err) = handled {
         plugin_log!(plugin_id, "[plugins] {plugin_id} failed handling an event: {err}");
     }
     // What it changed elsewhere comes with its effects.
@@ -3193,12 +3226,23 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     plugin_log!(plugin_id, "[plugins] fork-thread-at: {err}");
                 }
             }
-            Effect::SetModel(id, model) => with_thread(&id, cx, |t, cx| {
-                if let Err(err) = t.set_model(model, cx) {
-                    t.notice(err, true);
-                    cx.notify();
+            Effect::SetModel(id, model, handover) => {
+                let mut asks = None;
+                with_thread(&id, cx, |t, cx| match t.set_model(model, handover, cx) {
+                    Ok(crate::thread::ModelChange::Asks(model)) => asks = Some(model),
+                    Ok(crate::thread::ModelChange::Done) => {}
+                    Err(err) => {
+                        t.notice(err, true);
+                        cx.notify();
+                    }
+                });
+                // A question the user can't see can't be answered.
+                if let Some(model) = asks
+                    && !super::host_api::ask_handover(&id, &model, cx)
+                {
+                    with_thread(&id, cx, |t, _| t.withdraw_handover());
                 }
-            }),
+            }
             Effect::SetEffort(id, effort) => with_thread(&id, cx, |t, cx| {
                 if let Err(err) = t.set_effort(effort, cx) {
                     t.notice(err, true);
@@ -3973,6 +4017,24 @@ pub(crate) mod tests {
             const { std::cell::RefCell::new(Vec::new()) };
         pub(crate) static DISPATCHED_EVENTS: std::cell::RefCell<Vec<(String, t::UiEvent)>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        /// Whose input each delivery counted as (`drive::user_event_for`).
+        pub(crate) static DELIVERED_AS: std::cell::RefCell<Vec<Option<String>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A click is the user's input to its plugin; a web page's change, though
+    /// shaped as the same `action`, isn't anyone's.
+    #[test]
+    fn only_the_users_events_are_delivered_as_input() {
+        let app = bare_app();
+        DELIVERED_AS.take();
+        app.update(|cx| {
+            let action = || t::UiEvent::Action("downloads".into());
+            dispatch("hal.browser", None, action(), cx);
+            dispatch_from_host("hal.browser", &action(), cx);
+            dispatch("hal.browser", None, t::UiEvent::Timer("tick".into()), cx);
+        });
+        assert_eq!(DELIVERED_AS.take(), [Some("hal.browser".to_owned()), None, None]);
     }
 
     /// The app with no plugins loaded (so nothing answers), but what applying

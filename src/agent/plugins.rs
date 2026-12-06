@@ -471,8 +471,70 @@ pub fn single_provider_readiness(id: &str, cx: &App) -> Readiness {
 /// project/global preferred provider while it is still loading or probing instead
 /// of silently falling back to a different provider.
 pub fn readiness(provider: Option<&str>, cwd: &std::path::Path, cx: &App) -> Readiness {
-    let configured = crate::settings::get(|s| s.new_thread_model.clone()).map(qualify_model);
-    readiness_with(provider, cwd, configured.as_deref(), cx)
+    readiness_with(provider, cwd, configured_model().as_deref(), cx)
+}
+
+/// The model a thread in `cwd` with neither a provider nor a model of its own
+/// binds to: [`default_model_for`]'s, but only once [`readiness`] has
+/// decided. While a preferred provider is still starting, admission waits for
+/// it, and the ready fallback that `default_model_for` would name isn't
+/// where the thread's first message will go: `None` until then (#440).
+pub fn binding_for(cwd: &std::path::Path, cx: &App) -> Option<String> {
+    (readiness(None, cwd, cx) == Readiness::Ready).then(|| default_model_for(cwd, cx)).flatten()
+}
+
+/// The preference [`readiness`] is waiting for in `cwd`, for a thread with
+/// no provider of its own: a project's or the global "new threads use"
+/// provider that's still starting, and its model if it names one. `None`
+/// when admission isn't waiting on a preference (#440).
+pub fn awaited_binding(cwd: &std::path::Path, cx: &App) -> Option<(String, Option<String>)> {
+    let mut preferences = Vec::with_capacity(2);
+    if crate::settings::has_project_settings() {
+        let root = crate::app_state::project_root_in_memory(cwd, cx);
+        let project = crate::settings::project_settings(&root);
+        let model = project.model.map(qualify_model);
+        if let Some(provider) = model.as_deref().and_then(provider_of).or(project.provider) {
+            preferences.push((provider, model));
+        }
+    }
+    if let Some(model) = configured_model()
+        && let Some(provider) = provider_of(&model)
+    {
+        preferences.push((provider, Some(model)));
+    }
+    // As `readiness_with`: the first preference that isn't unavailable.
+    for (provider, model) in preferences {
+        match single_provider_readiness(&provider, cx) {
+            Readiness::Pending => return Some((provider, model)),
+            Readiness::Ready => return None,
+            Readiness::Unavailable(_) => {}
+        }
+    }
+    None
+}
+
+/// The global "new threads use" model, qualified.
+fn configured_model() -> Option<String> {
+    #[cfg(test)]
+    if let Some(model) = CONFIGURED_FOR_TEST.with_borrow(Clone::clone) {
+        return Some(model);
+    }
+    crate::settings::get(|s| s.new_thread_model.clone()).map(qualify_model)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A "new threads use" model for this test thread, in place of the
+    /// settings file's ([`configured_model`]).
+    static CONFIGURED_FOR_TEST: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Make `model` the "new threads use" model on this test thread (`None`
+/// puts the settings' back).
+#[cfg(test)]
+pub fn configure_for_test(model: Option<&str>) {
+    CONFIGURED_FOR_TEST.set(model.map(str::to_owned));
 }
 
 fn readiness_with(
@@ -636,8 +698,7 @@ pub fn available(id: &str, cx: &App) -> bool {
 
 /// Resolve a thread created while provider plugins were still loading.
 pub fn default_model(cx: &App) -> Option<String> {
-    let configured = crate::settings::get(|s| s.new_thread_model.clone()).map(qualify_model);
-    configured
+    configured_model()
         .filter(|value| provider_of(value).is_some_and(|id| available(&id, cx)))
         .or_else(|| first_model_on(cx))
 }
@@ -1090,6 +1151,9 @@ mod tests {
                 Readiness::Pending,
                 "must not fall back to provider B while preferred provider A is still probing"
             );
+            // Nor does a thread bind to B meanwhile (#440).
+            configure_for_test(Some(&configured));
+            assert_eq!(binding_for(std::path::Path::new("/repo"), cx), None);
 
             // Once preferred provider A becomes available, it is selected.
             provide(pref, r#"{"name":"PrefA","loading":false,"available":true}"#).unwrap();
@@ -1097,6 +1161,7 @@ mod tests {
                 readiness_with(None, std::path::Path::new("/repo"), Some(&configured), cx),
                 Readiness::Ready
             );
+            assert_eq!(binding_for(std::path::Path::new("/repo"), cx), Some(configured.clone()));
 
             // Only if preferred provider A is definitively unavailable do we fall back to B.
             provide(pref, r#"{"name":"PrefA","loading":false,"available":false}"#).unwrap();
@@ -1104,6 +1169,11 @@ mod tests {
                 readiness_with(None, std::path::Path::new("/repo"), Some(&configured), cx),
                 Readiness::Ready
             );
+            assert_eq!(
+                binding_for(std::path::Path::new("/repo"), cx).as_deref(),
+                Some("test.other-provider-b:b1")
+            );
+            configure_for_test(None);
 
             unload_for_test(pref);
             unload_for_test(other);

@@ -123,8 +123,8 @@ struct Composer {
     /// Open model menu filter state (see `model_menu`).
     model_menu: FilterMenu,
     /// The model menu is asking whether to hand a thread over to another
-    /// provider's model: the thread and the model (see `model_menu`).
-    handover: Option<(String, String)>,
+    /// provider's model (see `model_menu`).
+    handover: Option<model_menu::HandoverQuestion>,
     /// The id of the next `import-attachments` call (see [`Imports`]).
     next_import: u64,
     /// Setup threads start in the background and may first be opened on a later launch.
@@ -498,6 +498,15 @@ impl Plugin for Composer {
         if method == "show-model" || method == "hide-model" {
             let [id] = args.as_slice() else { return Err(format!("Usage: {method} <model id>")) };
             set_model_shown(id, method == "show-model");
+            return Ok(String::new());
+        }
+        // The host asks whether to hand a thread over (`ask-handover
+        // <thread> <model>`, which only the host may call).
+        if method == "ask-handover" {
+            let [thread, model] = args.as_slice() else {
+                return Err("Usage: ask-handover <thread> <model>".into());
+            };
+            self.ask_handover(thread, model);
             return Ok(String::new());
         }
         // The greeting's project name was clicked (`conversation`).
@@ -1028,7 +1037,9 @@ impl Composer {
     /// Close any open toolbar or greeting menu and reset filter states.
     pub(crate) fn close_menus(&mut self) {
         self.menu = None;
-        self.handover = None;
+        if let Some(question) = self.handover.take() {
+            model_menu::withdraw_handover(&question);
+        }
         self.model_menu.close();
         self.project_menu.close();
         self.worktree.menu.close();
@@ -1394,6 +1405,12 @@ impl Composer {
                     && !arg.is_empty()
                 {
                     self.pick_model(&thread, &info, arg);
+                }
+            }
+            // "Hand over": the question's answer.
+            "handover-answer" => {
+                if let Some((thread, _)) = self.menu.clone() {
+                    self.answer_handover(&thread);
                 }
             }
             // Back from the handover question to the models.

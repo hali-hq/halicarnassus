@@ -73,7 +73,7 @@ use self::{
 use crate::{
     app_state::{self, AppEvent},
     attachments::Attachment,
-    thread::{Envelope, ItemKind, PermissionState},
+    thread::{Envelope, Handover, ItemKind, PermissionState},
 };
 
 /// The HTTPS port `tailscale serve` takes for us on the Mac's tailnet name
@@ -3138,12 +3138,14 @@ async fn answer(
             // a new thread; a folder that's in none gets the global default.
             let projects = project_paths(cx);
             let composer_hidden = cx.update(|cx| {
-                crate::plugins::registry::instance(COMPOSER_PLUGIN, cx).and_then(|instance| {
-                    instance
-                        .try_borrow_mut()
-                        .ok()
-                        .map(|mut i| i.state().kv.get(HIDDEN_MODELS_KEY).cloned())
-                })
+                crate::plugins::registry::instance(crate::plugins::COMPOSER, cx).and_then(
+                    |instance| {
+                        instance
+                            .try_borrow_mut()
+                            .ok()
+                            .map(|mut i| i.state().kv.get(HIDDEN_MODELS_KEY).cloned())
+                    },
+                )
             });
             let (dir, raw_hidden) = match (cwd, composer_hidden) {
                 (None, Some(raw)) => (None, raw),
@@ -3153,7 +3155,7 @@ async fn answer(
                             let dir = cwd.and_then(|cwd| models_dir(&cwd, &projects));
                             let raw_hidden = match composer_hidden {
                                 Some(raw) => raw,
-                                None => crate::plugins::config::load_kv(COMPOSER_PLUGIN)
+                                None => crate::plugins::config::load_kv(crate::plugins::COMPOSER)
                                     .remove(HIDDEN_MODELS_KEY),
                             };
                             (dir, raw_hidden)
@@ -3259,21 +3261,36 @@ async fn answer(
             });
             Ok(Response::Done)
         }),
-        Request::SetModel { thread, model, effort, handover } => cx.update(|cx| {
+        Request::SetModel { thread, model, effort, handover, transition } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
             let entity = find(conn, &thread, cx)?;
             let t = entity.read(cx);
-            let started = t.has_started().then(|| t.effective_provider(cx)).flatten();
+            let provider = t.effective_provider(cx);
+            let confirm = Confirm {
+                handover,
+                transition: transition.as_ref(),
+                phone: SHARED.devices.peek().as_ref().is_some_and(|d| d.is_phone(&device)),
+            };
             let switch = model_switch(
                 &model,
                 effort.as_deref(),
                 t.effort.as_deref(),
-                started.as_deref(),
-                handover.then(|| t.can_hand_over()),
+                Bound {
+                    provider: provider.as_deref(),
+                    bound: t.is_bound(),
+                    generation: t.binding_gen(),
+                },
+                &confirm,
+                // Only a thread that has started is handed over (a
+                // session ends); one holding its first message just
+                // changes provider, as it does here.
+                if t.has_started() { t.can_hand_over() } else { Ok(()) },
                 &switchable(cx),
             )?;
+            let handover =
+                if switch.hands_over { Handover::Confirmed } else { Handover::Unconfirmed };
             entity.update(cx, |t, cx| {
-                t.set_model(Some(model), cx)?;
+                t.set_model(Some(model), handover, cx)?;
                 t.set_effort(switch.effort, cx)
             })?;
             Ok(Response::Done)
@@ -3658,7 +3675,6 @@ fn take_uploads(
         .collect())
 }
 
-const COMPOSER_PLUGIN: &str = "hal.composer";
 const HIDDEN_MODELS_KEY: &str = "hidden-models";
 
 /// Parse `hal.composer`'s `hidden-models` KV entry into qualified model ids,
@@ -3974,22 +3990,60 @@ fn switchable(cx: &App) -> Vec<(String, crate::agent::ModelInfo)> {
         .collect()
 }
 
+/// What runs a thread a [`Request::SetModel`] is for, as [`model_switch`]
+/// checks it against.
+#[derive(Clone, Copy)]
+struct Bound<'a> {
+    /// Its provider now, if it has one.
+    provider: Option<&'a str>,
+    /// Another provider's model hands it over ([`Thread::is_bound`]).
+    bound: bool,
+    /// [`Thread::binding_gen`].
+    generation: u64,
+}
+
+/// What a [`Request::SetModel`] says its device's user confirmed.
+struct Confirm<'a> {
+    /// The client says it asked (an older computer said so for every
+    /// change, its plugins' included).
+    handover: bool,
+    /// What the user confirmed handing it over from and to
+    /// ([`proto::Feature::Transitions`]).
+    transition: Option<&'a proto::Transition>,
+    /// The device positively paired as a phone ([`devices::Device::is_phone`]),
+    /// whose app asks before it sends `handover`.
+    phone: bool,
+}
+
 /// Whether a thread may switch to `model` (a [`proto::Model::value`], as
 /// [`models`] lists them, or a provider's own qualified value) and, if so,
 /// the effort it runs at after: `effort` if the model takes it, else the one
 /// it had if the model takes that, else the desktop's pick
-/// ([`convert::pinned_effort`]). `started`: the provider a thread that has
-/// started runs on. Another provider's model hands it over, which only a
-/// request that asked for it may do: `handover` is then whether the thread
-/// can be handed over now ([`Thread::can_hand_over`]). A busy one is an
-/// error here, so the caller replies with it rather than `set_model` only
-/// posting a notice.
+/// ([`convert::pinned_effort`]).
+///
+/// Another provider's model hands a bound thread over, which only a change
+/// the device's user confirmed may do (docs/design/provider-accounts.md
+/// §6): one with a `transition` whose ends match, or `handover` from a
+/// device that paired as a phone. `ready` is whether the thread can be
+/// handed over now ([`Thread::can_hand_over`]): a busy one is an error
+/// here, so the caller replies with it rather than `set_model` only posting
+/// a notice. A `transition` is checked whether or not it hands over, so a
+/// stale question is refused all the same.
+///
+/// What this trusts (decided for #440): a paired device is one the user
+/// approved, and it can already send prompts that run tools here, so it's
+/// trusted for intent. `transition` doesn't prove the user confirmed; it
+/// tells an honest client's confirmed handover from its ordinary model
+/// change (an older computer sent `handover` for both, its plugins'
+/// included). Its ends and generation are checked so a stale question
+/// can't hand the thread over.
 fn model_switch(
     model: &str,
     effort: Option<&str>,
     current: Option<&str>,
-    started: Option<&str>,
-    handover: Option<Result<(), String>>,
+    thread: Bound<'_>,
+    confirm: &Confirm<'_>,
+    ready: Result<(), String>,
     catalog: &[(String, crate::agent::ModelInfo)],
 ) -> Result<ModelSwitch, String> {
     let (raw, m) = catalog
@@ -3999,17 +4053,47 @@ fn model_switch(
         })
         .ok_or("That model isn't on the remote computer now (its provider may be off).")?;
     let provider = crate::agent::plugins::provider_of(raw);
-    let hands_over = started.is_some_and(|started| provider.as_deref() != Some(started));
-    if hands_over && let Some(ready) = handover {
+    let name = |id: Option<&str>| crate::agent::plugins::name(id);
+    if let Some(transition) = confirm.transition {
+        if Some(transition.from.provider.as_str()) != thread.provider
+            || transition.generation != thread.generation
+        {
+            return Err(format!(
+                "This thread's provider changed since you were asked (it runs on {} now): \
+                 pick the model again.",
+                name(thread.provider),
+            ));
+        }
+        if Some(&transition.to.provider) != provider.as_ref() {
+            return Err(format!(
+                "{} is {}'s, not {}'s.",
+                m.display_name,
+                name(provider.as_deref()),
+                name(Some(&transition.to.provider)),
+            ));
+        }
+    }
+    let hands_over = thread.bound && provider.as_deref() != thread.provider;
+    if hands_over {
+        let from = name(thread.provider);
+        let to = name(provider.as_deref());
+        if confirm.transition.is_none() && !confirm.handover {
+            return Err(format!(
+                "This thread runs on {from}. Hand it over to {to} from the computer's model menu."
+            ));
+        }
+        if confirm.transition.is_none() && !confirm.phone {
+            // An older paired computer (or a pairing of unknown kind, which
+            // may be one) sets `handover` for its plugins' changes too. A
+            // pairing's kind is fixed when it pairs, so an updated device of
+            // unknown kind gets one only by pairing again.
+            let here = computer_name_if_known().unwrap_or_else(|| "the remote computer".into());
+            return Err(format!(
+                "Handing this thread over from {from} to {to} needs your confirmation: confirm \
+                 this on {here}, or update Halicarnassus on this device and pair it again."
+            ));
+        }
         ready?;
-    } else if let Some(started) = started
-        && hands_over
-    {
-        return Err(format!(
-            "This thread runs on {}. Hand it over to {} from the computer's model menu.",
-            crate::agent::plugins::name(Some(started)),
-            crate::agent::plugins::name(provider.as_deref()),
-        ));
     }
     if let Some(effort) = effort
         && !m.effort_levels.iter().any(|l| l == effort)
@@ -4997,10 +5081,31 @@ mod tests {
         ]
     }
 
+    /// A thread on Claude: bound (it has had a session) or not.
+    fn on_claude(bound: bool) -> Bound<'static> {
+        Bound { provider: Some("hal.claude"), bound, generation: 2 }
+    }
+
+    /// What a request without `transition` confirms: `handover`, from a
+    /// device that paired as a phone or not.
+    fn asked(handover: bool, phone: bool) -> Confirm<'static> {
+        Confirm { handover, transition: None, phone }
+    }
+
+    fn transition(from: &str, to: &str) -> proto::Transition {
+        proto::Transition {
+            from: proto::Binding { provider: from.into() },
+            to: proto::Binding { provider: to.into() },
+            generation: 2,
+        }
+    }
+
     #[test]
     fn phones_switch_models_the_picker_lists() {
         let effort = |model: &str, effort: Option<&str>, current: Option<&str>| {
-            model_switch(model, effort, current, None, None, &models()).map(|s| s.effort)
+            let confirm = asked(false, true);
+            model_switch(model, effort, current, on_claude(false), &confirm, Ok(()), &models())
+                .map(|s| s.effort)
         };
         // By the id the phone's picker has, or the provider's own value.
         assert_eq!(effort("hal.claude:claude-opus-5-5", Some("low"), None), Ok(Some("low".into())));
@@ -5016,31 +5121,101 @@ mod tests {
 
     #[test]
     fn phones_hand_a_started_thread_over_only_when_confirmed() {
-        let switch = |model: &str, started: Option<&str>, handover: bool| {
-            let ready = handover.then_some(Ok(()));
-            model_switch(model, None, None, started, ready, &models()).map(|s| s.hands_over)
+        let switch = |model: &str, bound: bool, handover: bool| {
+            let confirm = asked(handover, true);
+            model_switch(model, None, None, on_claude(bound), &confirm, Ok(()), &models())
+                .map(|s| s.hands_over)
         };
         // The same provider: no handover, asked for or not.
-        assert_eq!(switch("hal.claude:haiku", Some("hal.claude"), false), Ok(false));
-        assert_eq!(switch("hal.claude:haiku", Some("hal.claude"), true), Ok(false));
+        assert_eq!(switch("hal.claude:haiku", true, false), Ok(false));
+        assert_eq!(switch("hal.claude:haiku", true, true), Ok(false));
         // Another provider: refused unless the user confirmed it (an older
         // app never does), then it's a handover.
-        let across = switch("hal.codex:gpt-5.5", Some("hal.claude"), false).unwrap_err();
+        let across = switch("hal.codex:gpt-5.5", true, false).unwrap_err();
         assert!(across.contains("Hand it over"), "{across}");
-        assert_eq!(switch("hal.codex:gpt-5.5", Some("hal.claude"), true), Ok(true));
-        // One that hasn't started just changes provider.
-        assert_eq!(switch("hal.codex:gpt-5.5", None, false), Ok(false));
-        assert_eq!(switch("hal.codex:gpt-5.5", None, true), Ok(false));
+        assert_eq!(switch("hal.codex:gpt-5.5", true, true), Ok(true));
+        // One that isn't bound yet just changes provider.
+        assert_eq!(switch("hal.codex:gpt-5.5", false, false), Ok(false));
+        assert_eq!(switch("hal.codex:gpt-5.5", false, true), Ok(false));
         // A model the Mac doesn't have is refused all the same.
-        assert!(switch("hal.codex:nope", Some("hal.claude"), true).is_err());
+        assert!(switch("hal.codex:nope", true, true).is_err());
         // A busy thread isn't handed over: the caller hears why.
-        let busy = |started: Option<&str>| {
-            let ready = Some(Err("It's busy".to_owned()));
-            model_switch("hal.codex:gpt-5.5", None, None, started, ready, &models())
+        let busy = |bound: bool| {
+            let ready = Err("It's busy".to_owned());
+            let confirm = asked(true, true);
+            model_switch(
+                "hal.codex:gpt-5.5",
+                None,
+                None,
+                on_claude(bound),
+                &confirm,
+                ready,
+                &models(),
+            )
         };
-        assert_eq!(busy(Some("hal.claude")), Err("It's busy".to_owned()));
+        assert_eq!(busy(true), Err("It's busy".to_owned()));
         // Busy doesn't matter when nothing is handed over.
-        assert!(busy(None).is_ok());
+        assert!(busy(false).is_ok());
+    }
+
+    /// #440: a paired computer's `handover` alone was set for its plugins'
+    /// model changes too, so only a positively identified phone's counts.
+    #[test]
+    fn only_a_phone_hands_over_without_a_transition() {
+        let switch = |confirm: &Confirm<'_>| {
+            model_switch(
+                "hal.codex:gpt-5.5",
+                None,
+                None,
+                on_claude(true),
+                confirm,
+                Ok(()),
+                &models(),
+            )
+            .map(|s| s.hands_over)
+        };
+        // An older paired computer, or a legacy pairing of unknown kind
+        // (which may be one): `handover` alone is refused, and says where
+        // to confirm.
+        let refused = switch(&asked(true, false)).unwrap_err();
+        assert!(refused.contains("confirm this on"), "{refused}");
+        // A known phone still hands over.
+        assert_eq!(switch(&asked(true, true)), Ok(true));
+        // A transition whose ends match hands over from any device.
+        let confirmed = transition("hal.claude", "hal.codex");
+        let with = |handover, phone| Confirm { handover, transition: Some(&confirmed), phone };
+        assert_eq!(switch(&with(true, false)), Ok(true));
+        assert_eq!(switch(&with(false, false)), Ok(true));
+        assert_eq!(switch(&with(true, true)), Ok(true));
+    }
+
+    #[test]
+    fn a_stale_or_mismatched_transition_is_refused() {
+        let switch = |model: &str, thread: Bound<'_>, from: &str, to: &str| {
+            let confirmed = transition(from, to);
+            let confirm = Confirm { handover: true, transition: Some(&confirmed), phone: true };
+            model_switch(model, None, None, thread, &confirm, Ok(()), &models())
+                .map(|s| s.hands_over)
+        };
+        // Asked about a thread on Codex, now on Claude: the question was stale.
+        let stale = switch("hal.codex:gpt-5.5", on_claude(true), "hal.codex", "hal.codex");
+        assert!(stale.unwrap_err().contains("pick the model again"));
+        // Asked on Claude, then Codex, back on Claude: the question is from
+        // before, though its ends match again.
+        let back = Bound { generation: 4, ..on_claude(true) };
+        let replayed = switch("hal.codex:gpt-5.5", back, "hal.claude", "hal.codex");
+        assert!(replayed.unwrap_err().contains("pick the model again"));
+        // Even when it wouldn't hand over (the same provider, or not bound).
+        assert!(switch("hal.claude:haiku", on_claude(true), "hal.codex", "hal.claude").is_err());
+        assert!(switch("hal.codex:gpt-5.5", on_claude(false), "hal.codex", "hal.codex").is_err());
+        // To one provider, with another's model.
+        let other = switch("hal.codex:gpt-5.5", on_claude(true), "hal.claude", "hal.local");
+        assert!(other.unwrap_err().contains("GPT-5.5"));
+        // Both ends right.
+        assert_eq!(
+            switch("hal.codex:gpt-5.5", on_claude(true), "hal.claude", "hal.codex"),
+            Ok(true)
+        );
     }
 
     #[test]

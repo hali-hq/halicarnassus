@@ -114,6 +114,8 @@ fn summary(id: &str, status: ThreadStatus) -> ThreadSummary {
         effort_levels: Vec::new(),
         provider: None,
         started: false,
+        binding: 0,
+        provider_id: None,
         mode: None,
         context: None,
         outbox: Vec::new(),

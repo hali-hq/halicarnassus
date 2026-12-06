@@ -235,7 +235,7 @@ pub fn install(window: Option<WindowHandle<Root>>, defer_reveal: bool, cx: &mut 
     }
     if let Ok(model) = std::env::var("HAL_MODEL") {
         with_active(cx, |t, cx| {
-            if let Err(err) = t.set_model(Some(model), cx) {
+            if let Err(err) = t.set_model(Some(model), crate::thread::Handover::Unconfirmed, cx) {
                 log!("[dev] HAL_MODEL: {err}");
             }
         });

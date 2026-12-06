@@ -1283,6 +1283,64 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// #440: a thread whose transcript isn't loaded yet (an idle one after
+    /// a restart) is as bound as once it is, so a plugin's model change
+    /// can't move it to another provider in between. Saved before `bound`
+    /// was kept, a transcript counts; saved after, the flag does.
+    #[test]
+    fn a_lazily_restored_thread_stays_bound() {
+        use crate::thread::{Handover, Thread};
+        use gpui::AppContext as _;
+
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let (db, _, _) = block_on(open(&dir)).unwrap();
+        // An import: a conversation, but no session to resume.
+        let legacy = json!({"id":"a","cwd":"/test","provider":"hal.claude","model":"hal.claude:opus",
+            "mode":"Ask","total_cost":0.0,"created_at":1,"updated_at":2,
+            "items":[{"id":1,"kind":{"User":{"text":"hello"}}}]});
+        // Saved since, unbound: a notice alone doesn't bind it.
+        let unbound = json!({"id":"b","cwd":"/test","provider":"hal.claude","model":"hal.claude:opus",
+            "mode":"Ask","total_cost":0.0,"created_at":1,"updated_at":2,"bound":false,
+            "items":[{"id":1,"kind":{"Notice":{"text":"hi","error":false}}}]});
+        let writes = [
+            ThreadWrite::new("a".into(), serde_json::to_vec(&legacy).unwrap()),
+            ThreadWrite::new("b".into(), serde_json::to_vec(&unbound).unwrap()),
+        ];
+        block_on(commit(&db, &[&writes[0], &writes[1]], &[], None)).unwrap();
+        let app = gpui::TestAppContext::single();
+        let reader = |id: &str| ThreadReader { id: id.into(), db: db.clone() };
+        let (thread, load) = app.update(|cx| {
+            let thread = cx.new(|_| Thread::restore(reader("a"), false).unwrap().unwrap());
+            let load = thread.update(cx, |t, cx| {
+                assert!(t.history_deferred(), "the transcript waits");
+                assert!(t.is_bound());
+                let moved = t.set_model(Some("hal.codex:gpt".into()), Handover::Unconfirmed, cx);
+                assert!(moved.is_err());
+                assert_eq!(t.provider.as_deref(), Some("hal.claude"));
+                t.load_history(cx).unwrap()
+            });
+            (thread, load)
+        });
+        app.run_until_parked();
+        block_on(load).unwrap();
+        app.update(|cx| {
+            thread.update(cx, |t, _| {
+                assert!(!t.history_deferred(), "loaded");
+                assert!(t.is_bound());
+                // Saved with the flag from now on.
+                t.mark_persist_dirty();
+                let write = t.encode_changes(true).unwrap();
+                block_on(commit(&db, &[&write], &[], None)).unwrap();
+            });
+            let c = db.connect().unwrap();
+            let saved = block_on(read_document(&c, "a")).unwrap().unwrap();
+            assert_eq!(saved["bound"], true);
+            let b = Thread::restore(reader("b"), false).unwrap().unwrap();
+            assert!(!b.is_bound(), "saved unbound, with a transcript of notices");
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn importing_retries_atomically_and_preserves_unlisted_documents() {
         block_on(async {

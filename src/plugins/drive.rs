@@ -64,6 +64,35 @@ thread_local! {
         callers: Vec::new(),
         nearest: None,
     }) };
+    /// The plugin a click, key or command is being delivered to, while it
+    /// is: see [`user_event_for`].
+    static USER_EVENT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// The plugin an input event (a click, a key, a command: not a timer, a
+/// file pick or a layout request) is being delivered to right now, if one
+/// is. Only that plugin's own handling counts: a plugin it calls meanwhile
+/// isn't handling it. Whether the user made the event is for
+/// [`synthetic`] and [`for_plugin`] to say (see
+/// `processes::grants::builtins_withheld`). A web page's changes, which
+/// reach its plugin as an `action`, aren't input
+/// (`registry::dispatch_from_host`).
+pub fn user_event_for() -> Option<String> {
+    USER_EVENT.with_borrow(Clone::clone)
+}
+
+/// Run `f` delivering an input event to `plugin` ([`user_event_for`]), or
+/// some other event (`None`), as it was again afterwards.
+pub fn delivering<R>(plugin: Option<&str>, f: impl FnOnce() -> R) -> R {
+    /// Puts it back even if `f` unwinds.
+    struct Reset(Option<String>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            USER_EVENT.set(self.0.take());
+        }
+    }
+    let _reset = Reset(USER_EVENT.replace(plugin.map(str::to_owned)));
+    f()
 }
 
 #[derive(Clone)]
@@ -771,6 +800,22 @@ mod tests {
         assert_eq!(for_plugin(), None);
         assert!(!crate::processes::grants::builtins_withheld());
         assert!(refusal("pair phones").starts_with("Input from `hal`"));
+    }
+
+    /// The plugin input is delivered to is known only while it handles
+    /// it: a timer or a call delivered within that is nobody's input.
+    #[test]
+    fn input_is_delivered_to_one_plugin_at_a_time() {
+        assert_eq!(user_event_for(), None);
+        delivering(Some("hal.composer"), || {
+            assert_eq!(user_event_for().as_deref(), Some("hal.composer"));
+            delivering(None, || assert_eq!(user_event_for(), None));
+            assert_eq!(user_event_for().as_deref(), Some("hal.composer"));
+        });
+        assert_eq!(user_event_for(), None);
+        let unwound = std::panic::catch_unwind(|| delivering(Some("x"), || panic!("boom")));
+        assert!(unwound.is_err());
+        assert_eq!(user_event_for(), None);
     }
 
     #[test]

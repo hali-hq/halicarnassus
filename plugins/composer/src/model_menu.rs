@@ -150,10 +150,10 @@ impl Composer {
     /// effort, Escape closes.
     pub(crate) fn model_key(&mut self, state: &InputState, thread: &str, key: &str) {
         let Some(info) = host::thread(thread) else { return };
-        if let Some(model) = self.handover_for(thread).map(str::to_owned) {
+        if self.handover_for(thread).is_some() {
             // Two rows: hand over, cancel.
             match self.model_menu.on_key(state, key, 2) {
-                FilterAction::Submit(0) => self.pick_model(thread, &info, &model),
+                FilterAction::Submit(0) => self.answer_handover(thread),
                 FilterAction::Submit(_) | FilterAction::SubmitEmpty | FilterAction::Close => {
                     self.cancel_handover(thread);
                 }
@@ -190,34 +190,57 @@ impl Composer {
 
     /// Back from the handover question to the models.
     pub(crate) fn cancel_handover(&mut self, thread: &str) {
-        self.handover = None;
+        if let Some(question) = self.handover.take() {
+            withdraw_handover(&question);
+        }
         self.model_menu.open(filter_id(thread), 0);
     }
 
     /// The model the menu is asking to hand `thread` over to, if it is.
     fn handover_for(&self, thread: &str) -> Option<&str> {
-        self.handover.as_ref().filter(|(t, _)| t == thread).map(|(_, m)| m.as_str())
+        self.handover.as_ref().filter(|q| q.thread == thread).map(|q| q.model.as_str())
     }
 
-    /// Switch `thread` to model `id` (if it isn't on it) and close the menu.
-    /// Another provider's model for a thread that has started asks first
-    /// (see [`crosses_providers`]); picking it again, or Enter, hands over.
-    pub(crate) fn pick_model(&mut self, thread: &str, info: &ThreadInfo, id: &str) {
-        let current = if hal_sdk::is_remote(thread) {
-            hal_sdk::remote::resolve_model(info, host::remote_models(thread).as_deref()).id
-        } else {
-            model_name(info, &all_models()).0
-        };
-        if crosses_providers(info, current.as_deref(), id) && self.handover_for(thread) != Some(id)
-        {
-            self.handover = Some((thread.to_owned(), id.to_owned()));
-            // The question's rows, Hand over first, and nothing typed.
-            self.model_menu.open(filter_id(thread), 0);
-            return;
+    /// The host asks whether to hand `thread` over to `model`: a pick of
+    /// ours would move it to another provider (`ask-handover`, which only
+    /// the host may call). Answering picks the same model again, which the
+    /// host takes as the user's confirmation only on the same binding and
+    /// soon after; anything else ends the question there (#440).
+    pub(crate) fn ask_handover(&mut self, thread: &str, model: &str) {
+        // Asked again about this thread: the host's question is the new
+        // one, so the one shown isn't withdrawn (that would end it).
+        if self.handover.as_ref().is_some_and(|q| q.thread == thread) {
+            self.handover = None;
         }
-        self.handover = None;
-        if current.as_deref() != Some(id) {
-            host::set_model(thread, Some(id));
+        self.close_menus();
+        self.handover =
+            Some(HandoverQuestion { thread: thread.to_owned(), model: model.to_owned() });
+        // The question's rows, Hand over first, and nothing typed.
+        self.model_menu.open(filter_id(thread), 0);
+        self.menu = Some((thread.to_owned(), Menu::Model));
+    }
+
+    /// Ask the host to switch `thread` to model `id`, and close the menu.
+    /// Whether that hands the thread over to another provider is the
+    /// host's to say: if so, it doesn't switch but asks
+    /// ([`Composer::ask_handover`]), and only the question's answer
+    /// ([`Composer::answer_handover`]) hands it over.
+    pub(crate) fn pick_model(&mut self, thread: &str, info: &ThreadInfo, id: &str) {
+        let current = current_model(thread, info);
+        if let Some(question) = self.handover.take() {
+            withdraw_handover(&question);
+        }
+        // Every pick goes to the host, which tells nothing from a change
+        // and a handover: what the menu shows for a thread with no model
+        // of its own is a guess (#440).
+        host::set_model(thread, Some(id));
+        // Saying what it switched to only where it surely did: a handover
+        // says so itself, and with no model of its own the thread's
+        // provider is the host's to know.
+        if info.model.is_some()
+            && current.as_deref() != Some(id)
+            && !crosses_providers(info, current.as_deref(), id)
+        {
             if !hal_sdk::is_remote(thread) {
                 pin_effort(thread);
             }
@@ -225,6 +248,17 @@ impl Composer {
                 notify_model(&info, Some(id));
             }
         }
+        self.close_model_menu(thread);
+    }
+
+    /// "Hand over", the question's answer: the one model change that may
+    /// hand `thread` over, and only to the model the host asked about, on
+    /// the same binding (it asks again otherwise).
+    pub(crate) fn answer_handover(&mut self, thread: &str) {
+        let Some(question) = self.handover.take().filter(|q| q.thread == thread) else {
+            return self.close_model_menu(thread);
+        };
+        host::set_model(thread, Some(&format!("{HANDOVER_ANSWER}{}", question.model)));
         self.close_model_menu(thread);
     }
 
@@ -307,7 +341,7 @@ impl Composer {
                     .icon(glyph)
                     .hint("↵")
                     .highlighted(picked == 0)
-                    .on_click(action("model", model)),
+                    .on_click(action("handover-answer", "")),
             )
             .row(
                 ui::menu_item("Cancel")
@@ -319,11 +353,48 @@ impl Composer {
     }
 }
 
-/// Whether picking `id` for `info`'s thread, now on `current`, moves a
-/// thread that has started to another provider (a handover).
+/// The menu asking whether to hand a thread over to another provider's
+/// model, as the host asked ([`Composer::ask_handover`]).
+pub(crate) struct HandoverQuestion {
+    thread: String,
+    /// The model it asks about: answering picks exactly this one.
+    model: String,
+}
+
+/// The user said no to `question` (or left it): end it at the host too,
+/// which needs no model and changes none.
+pub(crate) fn withdraw_handover(question: &HandoverQuestion) {
+    host::set_model(&question.thread, Some(HANDOVER_WITHDRAW));
+}
+
+/// What `set-model` carries for the question's answer: this, then the
+/// model. The host tells it from an ordinary pick by it (its
+/// `HANDOVER_ANSWER`; no WIT change).
+const HANDOVER_ANSWER: &str = "\nhandover-answer\n";
+
+/// What `set-model` carries, alone, when the question is dismissed (the
+/// host's `HANDOVER_WITHDRAW`).
+const HANDOVER_WITHDRAW: &str = "\nhandover-withdraw\n";
+
+/// The model `thread` (`info`) runs now, as its menu marks it.
+fn current_model(thread: &str, info: &ThreadInfo) -> Option<String> {
+    if hal_sdk::is_remote(thread) {
+        hal_sdk::remote::resolve_model(info, host::remote_models(thread).as_deref()).id
+    } else {
+        model_name(info, &all_models()).0
+    }
+}
+
+/// Whether picking `id` for `info`'s thread, now on `current`, may move a
+/// thread that holds conversation to another provider (a handover), as far
+/// as a plugin can see: a session, held messages, or anything in its
+/// transcript. Only for what the menu says; the host decides.
 fn crosses_providers(info: &ThreadInfo, current: Option<&str>, id: &str) -> bool {
     let Some(current) = current else { return false };
-    info.session_id.is_some() && provider_of(current) != provider_of(id)
+    let bound = info.session_id.is_some()
+        || !info.outbox.is_empty()
+        || (!hal_sdk::is_remote(&info.id) && !host::thread_items(&info.id).is_empty());
+    bound && provider_of(current) != provider_of(id)
 }
 
 /// The effort levels the thread's model takes, as a row of small chips,

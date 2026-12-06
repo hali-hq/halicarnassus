@@ -16,7 +16,7 @@ use crate::{
         registry,
         runtime::{HostState, wit::hal::plugin::host::Host as _},
     },
-    thread::{ItemKind, Thread},
+    thread::{Handover, ItemKind, Thread},
 };
 
 /// The same folder on this Mac and on server A, and a thread with the
@@ -566,7 +566,7 @@ fn a_new_remote_thread_is_a_draft_until_it_starts() {
         assert_eq!(host.remote_thread_info(draft.clone()).unwrap().path, SHARED_PATH);
         // Settings on a draft are what the thread will start with.
         let effects = vec![
-            Effect::SetModel(draft.clone(), Some("hal.claude:opus".into())),
+            Effect::SetModel(draft.clone(), Some("hal.claude:opus".into()), Handover::Unconfirmed),
             Effect::SetMode(draft.clone(), t::PermissionMode::Plan),
         ];
         registry::apply_effects("hal.composer", effects, cx);
@@ -714,4 +714,82 @@ fn self_sent_messages_omit_sender_while_other_devices_keep_theirs() {
         let peer = host.item_sender(remote_id(), 12).expect("peer thread keeps sender");
         assert_eq!(peer.reference, format!("thread:{}", qualify(A, "other-thread")));
     });
+}
+
+/// #440: a paired computer sends a `transition` only for the answer to the
+/// question its composer showed: a pick across providers asks (every
+/// time), the answer for the same model on the same binding, soon after,
+/// confirms, and a plugin's change goes with neither `handover` nor
+/// `transition`.
+#[test]
+fn only_an_answered_pick_carries_a_transition() {
+    use actions::Pick;
+    let mut on_claude = summary(SHARED_ID, SHARED_PATH);
+    on_claude.model = Some("hal.claude:opus".into());
+    on_claude.started = true;
+    on_claude.binding = 5;
+    let pick = |model: &str, handover, summary: Option<&proto::ThreadSummary>, asked| {
+        actions::model_pick(SHARED_ID.into(), model.into(), handover, summary, asked, 1000)
+    };
+    let plain = |model: &str| {
+        Pick::Send(proto::Request::SetModel {
+            thread: SHARED_ID.into(),
+            model: model.into(),
+            effort: None,
+            handover: false,
+            transition: None,
+        })
+    };
+    let asks = |p: Pick| matches!(p, Pick::Ask(_));
+    // A plugin's change, across providers or not: nothing confirmed.
+    let theirs = pick("hal.codex:gpt", Handover::Unconfirmed, Some(&on_claude), None);
+    assert_eq!(theirs, plain("hal.codex:gpt"));
+    // The user's pick across providers asks, and sends nothing.
+    let Pick::Ask(asked) = pick("hal.codex:gpt", Handover::UserPick, Some(&on_claude), None) else {
+        panic!("the first pick should ask")
+    };
+    assert_eq!((asked.model.as_str(), asked.generation), ("hal.codex:gpt", 5));
+    // Picking it again isn't an answer: it asks again.
+    assert!(asks(pick("hal.codex:gpt", Handover::UserPick, Some(&on_claude), Some(&asked))));
+    // The answer names both ends and the binding.
+    let confirmed = pick("hal.codex:gpt", Handover::Answer, Some(&on_claude), Some(&asked));
+    let Pick::Send(proto::Request::SetModel { handover: true, transition: Some(t), .. }) =
+        confirmed
+    else {
+        panic!("the answer should carry a transition: {confirmed:?}")
+    };
+    assert_eq!(
+        (t.from.provider.as_str(), t.to.provider.as_str(), t.generation),
+        ("hal.claude", "hal.codex", 5)
+    );
+    // An answer about another model, a moved binding, an old question or
+    // none at all asks again.
+    assert!(asks(pick("hal.local:q", Handover::Answer, Some(&on_claude), Some(&asked))));
+    let moved = proto::ThreadSummary { binding: 6, ..on_claude.clone() };
+    assert!(asks(pick("hal.codex:gpt", Handover::Answer, Some(&moved), Some(&asked))));
+    let old = crate::thread::Asked { at: 1000 - 600, ..asked.clone() };
+    assert!(asks(pick("hal.codex:gpt", Handover::Answer, Some(&on_claude), Some(&old))));
+    assert!(asks(pick("hal.codex:gpt", Handover::Answer, Some(&on_claude), None)));
+    // A thread there with a provider and no model: its provider's id says
+    // where it runs.
+    let provider_only = proto::ThreadSummary {
+        model: None,
+        model_id: None,
+        provider_id: Some("hal.claude".into()),
+        ..on_claude.clone()
+    };
+    assert!(asks(pick("hal.codex:gpt", Handover::UserPick, Some(&provider_only), None)));
+    let answered = pick("hal.codex:gpt", Handover::Answer, Some(&provider_only), Some(&asked));
+    assert!(matches!(answered, Pick::Send(proto::Request::SetModel { handover: true, .. })));
+    // Within a provider, or for a thread not bound as last heard, there's
+    // nothing to confirm here (its computer refuses it if it's bound there).
+    let same = pick("hal.claude:haiku", Handover::UserPick, Some(&on_claude), None);
+    assert_eq!(same, plain("hal.claude:haiku"));
+    let fresh = proto::ThreadSummary { started: false, ..on_claude };
+    assert_eq!(
+        pick("hal.codex:gpt", Handover::UserPick, Some(&fresh), None),
+        plain("hal.codex:gpt")
+    );
+    // Not knowing it, it doesn't guess.
+    assert_eq!(pick("hal.codex:gpt", Handover::UserPick, None, None), plain("hal.codex:gpt"));
 }

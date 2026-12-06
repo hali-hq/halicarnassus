@@ -35,7 +35,7 @@ use crate::{
 
 mod handover;
 
-pub use handover::PastSession;
+pub use handover::{Asked, AwaitedBinding, Handover, ModelChange, PastSession};
 
 pub fn model_label(value: Option<&str>) -> SharedString {
     let Some(value) = value else {
@@ -635,6 +635,23 @@ pub struct Thread {
     /// Handed over, and the new provider hasn't had the recap yet: the next
     /// message that starts a turn carries it (see [`handover::recap`]).
     handover_pending: bool,
+    /// It has been bound to its provider for good (see [`Thread::is_bound`]),
+    /// kept once true: unqueueing the message that bound it, or loading
+    /// its transcript lazily, doesn't unbind it.
+    bound: bool,
+    /// Moves on each time its provider changes: a handover question asked
+    /// before that doesn't answer for after it (A to B and back to A
+    /// included). Saved, so a restart doesn't bring an old one back.
+    binding_gen: u64,
+    /// With no provider or model of its own, the preferred provider its
+    /// first message waits for while it starts ([`Thread::bind_here`]): it
+    /// answers for the thread's provider until it's pinned. Saved with the
+    /// held message.
+    awaited: Option<AwaitedBinding>,
+    /// The handover the composer asked the user about
+    /// ([`ModelChange::Asks`]), until it's answered, another model change
+    /// comes or it expires.
+    handover_asked: Option<handover::Asked>,
     /// The recap went out with the running turn's message: it's had once
     /// the new agent answers anything (a reply, thinking or a tool call; see
     /// [`Thread::push`]), however the turn ends. If the turn ends or the
@@ -995,6 +1012,10 @@ impl Thread {
             provider,
             past_sessions: Vec::new(),
             handover_pending: false,
+            bound: false,
+            binding_gen: 0,
+            handover_asked: None,
+            awaited: None,
             recap_in_flight: false,
             model,
             effort,
@@ -1072,22 +1093,37 @@ impl Thread {
     /// (else the global new-thread default) until a model is selected or its
     /// first turn pins the provider.
     pub fn effective_model(&self, cx: &App) -> Option<String> {
-        match (&self.model, &self.provider) {
-            (None, None) => agent::plugins::default_model_for(&self.cwd, cx),
-            (model, _) => model.clone(),
+        match (&self.model, &self.provider, &self.awaited) {
+            (None, None, Some(awaited)) => awaited
+                .model
+                .clone()
+                .or_else(|| agent::plugins::first_model_for(&awaited.provider, cx)),
+            (None, None, None) => agent::plugins::default_model_for(&self.cwd, cx),
+            (model, ..) => model.clone(),
         }
     }
 
     pub fn effective_provider(&self, cx: &App) -> Option<String> {
         self.provider
             .clone()
+            .or_else(|| self.awaited_provider().map(str::to_owned))
             .or_else(|| self.effective_model(cx).as_deref().and_then(agent::plugins::provider_of))
+    }
+
+    /// The preferred provider its first message waits for, while the
+    /// thread has none of its own ([`Thread::bind_here`]).
+    pub fn awaited_provider(&self) -> Option<&str> {
+        if self.provider.is_some() || self.model.is_some() {
+            return None;
+        }
+        self.awaited.as_ref().map(|a| a.provider.as_str())
     }
 
     /// True before the thread has started, sent a message, or had anything queued,
     /// and when it was not spawned as a child of another thread or plugin.
     pub fn is_untouched(&self) -> bool {
         !self.has_started()
+            && !self.bound
             && self.item_count() == 0
             && self.outbox.is_empty()
             && self.parent.is_none()
@@ -1119,7 +1155,7 @@ impl Thread {
             let next_provider =
                 provider.or_else(|| next_model.as_deref().and_then(agent::plugins::provider_of));
             if self.provider != next_provider || self.model != next_model {
-                self.provider = next_provider;
+                self.set_provider(next_provider);
                 self.model = next_model;
                 changed = true;
             }
@@ -1175,6 +1211,8 @@ impl Thread {
     /// header until a pane, provider or other history consumer asks.
     pub fn restore(reader: ThreadReader, handed_over: bool) -> anyhow::Result<Option<Self>> {
         let Some((mut snapshot, count)) = reader.header()? else { return Ok(None) };
+        // Saved before `bound` was: a transcript (not loaded yet) counts.
+        let legacy_bound = snapshot.bound.is_none() && count != 0;
         let deferred = count != 0
             && !handed_over
             && snapshot.worktree_pending.is_none()
@@ -1190,6 +1228,7 @@ impl Thread {
             );
         }
         let mut thread = Self::restore_snapshot(snapshot, true);
+        thread.bound |= legacy_bound;
         if !handed_over {
             thread.settle_interrupted();
         }
@@ -1204,6 +1243,12 @@ impl Thread {
             });
         }
         Ok(Some(thread))
+    }
+
+    /// Its transcript waits to be loaded (see [`Thread::restore`]).
+    #[cfg(test)]
+    pub fn history_deferred(&self) -> bool {
+        self.deferred.is_some()
     }
 
     pub fn item_count(&self) -> usize {
@@ -1398,6 +1443,9 @@ impl Thread {
         thread.forked_from_item = snapshot.forked_from_item;
         thread.past_sessions = snapshot.past_sessions;
         thread.handover_pending = snapshot.handover_pending;
+        thread.binding_gen = snapshot.binding_gen;
+        thread.awaited = snapshot.awaited;
+        thread.bound = snapshot.bound == Some(true) || thread.bound_by_state();
         if let Some(path) = moved_to {
             let waiting =
                 if thread.outbox.is_empty() { "" } else { " Your message is still queued." };
@@ -1529,6 +1577,9 @@ impl Thread {
             forked_from_item: self.forked_from_item,
             past_sessions: &self.past_sessions,
             handover_pending: self.handover_pending,
+            bound: self.is_bound(),
+            binding_gen: self.binding_gen,
+            awaited: self.awaited.as_ref(),
             items,
         }
     }
@@ -1864,6 +1915,9 @@ impl Thread {
 
     fn push(&mut self, kind: ItemKind) -> usize {
         debug_assert!(self.deferred.is_none());
+        if matches!(kind, ItemKind::User { .. }) {
+            self.bind();
+        }
         let ix = self.items.len();
         let fork_from = match &kind {
             // Before it: where the conversation stands now. Before the first
@@ -2572,6 +2626,7 @@ impl Thread {
         }
         self.quiet_turn &= envelope.quiet;
         self.next_outgoing_id += 1;
+        self.bind_here(cx);
         self.outbox.push(Outgoing {
             id,
             text,
@@ -2658,6 +2713,7 @@ impl Thread {
         }
         let id = self.next_outgoing_id;
         self.next_outgoing_id += 1;
+        self.bind_here(cx);
         self.outbox.push(Outgoing {
             id,
             text,
@@ -2876,7 +2932,22 @@ impl Thread {
                 .provider
                 .clone()
                 .or_else(|| self.model.as_deref().and_then(agent::plugins::provider_of));
-            agent::plugins::readiness(explicit.as_deref(), &self.cwd, cx)
+            match (explicit, self.awaited_provider()) {
+                (Some(explicit), _) => agent::plugins::readiness(Some(&explicit), &self.cwd, cx),
+                // Waiting for a preference: only once it's unavailable
+                // does admission look further (`readiness`).
+                (None, Some(awaited)) => {
+                    match agent::plugins::single_provider_readiness(awaited, cx) {
+                        agent::plugins::Readiness::Unavailable(_) => {
+                            self.awaited = None;
+                            self.persist_dirty = true;
+                            agent::plugins::readiness(None, &self.cwd, cx)
+                        }
+                        readiness => readiness,
+                    }
+                }
+                (None, None) => agent::plugins::readiness(None, &self.cwd, cx),
+            }
         };
         if self.provider_wait_expired && matches!(readiness, agent::plugins::Readiness::Pending) {
             let provider = self.effective_provider(cx);
@@ -3637,23 +3708,56 @@ impl Thread {
     }
 
     /// Run `model` from now on (`None`: the provider's default). Another
-    /// provider's model hands a thread that has started over to that
-    /// provider (see [`Thread::hand_over`]) without asking: callers that
-    /// act for the user ask first (the composer's model menu does).
+    /// provider's model hands a bound thread ([`Thread::is_bound`]) over to
+    /// that provider (see [`Thread::hand_over`]), only as the user decides
+    /// ([`Handover`]): refused outright for anyone else, and for the
+    /// composer asked about first ([`ModelChange::Asks`]) and taken only
+    /// as the answer to that question, at the same [`Thread::binding_gen`].
     pub fn set_model(
         &mut self,
         model: Option<String>,
+        handover: Handover,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
+    ) -> Result<ModelChange, String> {
+        // Any model change ends the question; only its answer can use it.
+        let asked = self.handover_asked.take();
+        if handover == Handover::Withdraw {
+            return Ok(ModelChange::Done);
+        }
         let model = model
             .map(agent::plugins::qualify_model)
             .or_else(|| self.provider.as_ref().map(|id| format!("{id}:default")));
         if self.model == model {
-            return Ok(());
+            return Ok(ModelChange::Done);
         }
-        // The model says which provider runs the thread: until it starts,
-        // just that; after, it's handed over.
+        // The model says which provider runs the thread: until it's bound
+        // to one, just that; after, it's handed over. A thread bound before
+        // any provider could be named has none to hand over from.
         let provider = model.as_deref().and_then(agent::plugins::provider_of);
+        let current = self.effective_provider(cx);
+        if current.is_some() && provider != current && self.is_bound() {
+            let generation = self.binding_gen;
+            let value = model.clone().unwrap_or_default();
+            let now = store::now_unix();
+            match handover {
+                Handover::Unconfirmed => {
+                    return Err(format!(
+                        "This thread runs on {}. Only you can hand it over to {}: pick that \
+                         model in its model menu and confirm.",
+                        agent::plugins::name(current.as_deref()),
+                        agent::plugins::name(provider.as_deref()),
+                    ));
+                }
+                Handover::Answer
+                    if asked.as_ref().is_some_and(|a| a.answered_by(&value, generation, now)) => {}
+                Handover::UserPick | Handover::Answer => {
+                    self.handover_asked =
+                        Some(handover::Asked { model: value.clone(), generation, at: now });
+                    return Ok(ModelChange::Asks(value));
+                }
+                Handover::Confirmed | Handover::Withdraw => {}
+            }
+        }
         if provider == self.provider {
             match self.session_command_gate(cx) {
                 SessionCommandGate::Ready => {}
@@ -3669,10 +3773,10 @@ impl Thread {
                 if let Err(err) = self.hand_over(provider, model.as_deref()) {
                     self.notice(err, true);
                     cx.notify();
-                    return Ok(());
+                    return Ok(ModelChange::Done);
                 }
             } else {
-                self.provider = provider;
+                self.set_provider(provider);
             }
         }
         self.model = model;
@@ -3696,7 +3800,7 @@ impl Thread {
         }
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
-        Ok(())
+        Ok(ModelChange::Done)
     }
 
     /// Give the thread a title of the user's choosing. Blank is ignored. A
@@ -3961,8 +4065,9 @@ impl Thread {
         self.context = None;
         self.cache = None;
         self.context_poll = ContextPoll::default();
-        self.provider = Some(to);
+        self.set_provider(Some(to));
         self.handover_pending = true;
+        self.bind();
         self.persist_dirty = true;
         self.notice(
             format!(
@@ -4013,11 +4118,85 @@ impl Thread {
         self.session.is_some() || self.session_id.is_some()
     }
 
+    /// It holds conversation its provider has (or is about to get), so
+    /// moving it to another provider is a handover the user must confirm
+    /// ([`Handover`], docs/design/provider-accounts.md §2 "bound for
+    /// good"). Wider than [`Thread::has_started`]: after a handover, or in
+    /// a fork carrying a recap, there's no session id, yet the conversation
+    /// is there. Accounts (#438 stage 1) extend this rule; keep it the one
+    /// place that decides.
+    pub fn is_bound(&self) -> bool {
+        self.bound || self.bound_by_state()
+    }
+
+    /// What binds it now, in memory ([`Thread::is_bound`] also keeps what
+    /// bound it before).
+    fn bound_by_state(&self) -> bool {
+        self.has_started()
+            || self.handover_pending
+            || !self.past_sessions.is_empty()
+            || !self.outbox.is_empty()
+            || self.items.iter().any(|item| matches!(item.kind, ItemKind::User { .. }))
+    }
+
+    /// End the handover question it asked, if any (it couldn't be shown).
+    pub fn withdraw_handover(&mut self) {
+        self.handover_asked = None;
+    }
+
+    /// Keep it bound from now on, to the provider it would run on now
+    /// (#440): a thread made before providers loaded names none, and its
+    /// default could change while its first message waits. While admission
+    /// is still waiting for a preferred provider (or for any), it's named
+    /// when the message goes (`start_session`), to the one admission let
+    /// it go to ([`agent::plugins::binding_for`]).
+    fn bind_here(&mut self, cx: &App) {
+        // Only the first bind decides: a later message waits for the same
+        // preference, whatever the default has become meanwhile.
+        if self.provider.is_none() && self.model.is_none() && self.awaited.is_none() {
+            if let Some(model) = agent::plugins::binding_for(&self.cwd, cx) {
+                let provider = agent::plugins::provider_of(&model);
+                self.model = Some(model);
+                self.set_provider(provider);
+            } else if let Some((provider, model)) = agent::plugins::awaited_binding(&self.cwd, cx) {
+                self.awaited = Some(AwaitedBinding { provider, model });
+                self.persist_dirty = true;
+            }
+        }
+        self.bind();
+    }
+
+    /// Keep it bound from now on ([`Thread::is_bound`]).
+    fn bind(&mut self) {
+        if !self.bound {
+            self.bound = true;
+            self.persist_dirty = true;
+        }
+    }
+
+    /// Moves on each time its provider changes (see `binding_gen`).
+    pub fn binding_gen(&self) -> u64 {
+        self.binding_gen
+    }
+
+    /// Run on `provider` from now on, moving [`Thread::binding_gen`] on if
+    /// that's a change.
+    fn set_provider(&mut self, provider: Option<String>) {
+        if provider.is_some() && self.awaited.take().is_some() {
+            self.persist_dirty = true;
+        }
+        if self.provider != provider {
+            self.provider = provider;
+            self.binding_gen += 1;
+            self.persist_dirty = true;
+        }
+    }
+
     fn start_session(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
         self.turn_took_input = false;
         if self.provider.is_none() && self.model.is_none() {
             self.model = self.effective_model(cx);
-            self.provider = self.model.as_deref().and_then(agent::plugins::provider_of);
+            self.set_provider(self.model.as_deref().and_then(agent::plugins::provider_of));
         }
         let provider = self.effective_provider(cx).ok_or_else(|| {
             anyhow::anyhow!("Enable an available agent provider before sending a message.")
@@ -4032,7 +4211,7 @@ impl Thread {
             "This conversation's folder isn't ready yet: send your message again."
         );
         if !self.has_started() {
-            self.provider = Some(provider.clone());
+            self.set_provider(Some(provider.clone()));
             // Named for Claude Code, which makes it, before a model change.
             if self.provider.as_deref() != Some(agent::CLAUDE)
                 && let Some(name) = self.worktree.take()
@@ -4220,10 +4399,11 @@ impl Thread {
                 return;
             }
         };
-        self.provider = Some(match &handed {
+        self.set_provider(Some(match &handed {
             Handoff::Claude(_) => agent::CLAUDE.to_owned(),
             Handoff::Plugin(p) => p.plugin.clone(),
-        });
+        }));
+        self.bind();
         let is_plugin_handoff = matches!(handed, Handoff::Plugin(_));
         let (session, events) = AgentSession::adopt(handed);
         self.session_reconciling = is_plugin_handoff;
@@ -4409,6 +4589,7 @@ impl Thread {
                     self.set_work_dir(PathBuf::from(cwd), cx);
                 }
                 self.session_id = Some(session_id);
+                self.bind();
                 let mut meta_changed = false;
                 if self.resolved_model != model {
                     self.resolved_model.clone_from(&model);
@@ -5598,7 +5779,7 @@ mod tests {
             let thread = cx.new(|_| started_on_claude());
             thread.update(cx, |t, cx| {
                 t.work_dir = Some("/repo/.hal/worktrees/w".into());
-                t.set_model(Some("hal.codex:gpt-5.5".into()), cx).unwrap();
+                t.set_model(Some("hal.codex:gpt-5.5".into()), Handover::Confirmed, cx).unwrap();
                 assert_eq!(t.provider.as_deref(), Some("hal.codex"));
                 assert_eq!(t.model.as_deref(), Some("hal.codex:gpt-5.5"));
                 assert_eq!(t.session_id, None);
@@ -5634,7 +5815,7 @@ mod tests {
                 // The session said it went to the root, which no one works in.
                 t.work_dir = Some(crate::scratch::root());
                 assert_eq!(t.work_dir(), folder);
-                t.set_model(Some("hal.codex:gpt-5.5".into()), cx).unwrap();
+                t.set_model(Some("hal.codex:gpt-5.5".into()), Handover::Confirmed, cx).unwrap();
                 assert!(t.handover_pending);
                 assert_eq!(t.cwd, folder);
                 assert_eq!(t.work_dir, None);
@@ -5648,7 +5829,7 @@ mod tests {
         app.update(|cx| {
             let thread = cx.new(|_| started_on_claude());
             thread.update(cx, |t, cx| {
-                t.set_model(Some("hal.codex:gpt-5.5".into()), cx).unwrap();
+                t.set_model(Some("hal.codex:gpt-5.5".into()), Handover::Confirmed, cx).unwrap();
                 let failed = || TurnResult { is_error: true, ..Default::default() };
                 // The process exits before the agent answers: it goes again.
                 t.recap_in_flight = true;
@@ -5682,6 +5863,356 @@ mod tests {
         assert!(recap.contains("## Assistant (hal.codex)\ndone"), "{recap}");
     }
 
+    /// #440: only the user hands a thread over; another plugin's model
+    /// change keeps it on its provider.
+    #[test]
+    fn an_unconfirmed_model_change_doesnt_hand_over() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| started_on_claude());
+            thread.update(cx, |t, cx| {
+                let err = t.set_model(Some("hal.codex:gpt-5.5".into()), Handover::Unconfirmed, cx);
+                assert!(err.unwrap_err().contains("Only you can hand it over"));
+                assert_eq!(t.provider.as_deref(), Some("hal.claude"));
+                assert_eq!(t.model.as_deref(), Some("hal.claude:opus"));
+                assert_eq!(t.session_id.as_deref(), Some("s1"));
+                assert!(t.past_sessions.is_empty() && !t.handover_pending);
+                // The same provider's models stay open to anyone.
+                t.set_model(Some("hal.claude:haiku".into()), Handover::Unconfirmed, cx).unwrap();
+                assert_eq!(t.model.as_deref(), Some("hal.claude:haiku"));
+            });
+        });
+    }
+
+    /// #440: the composer's pick across providers never hands over by
+    /// itself, picked once or twice. The thread asks, and only the answer to
+    /// that question (the same model, on the same binding, soon after) does.
+    #[test]
+    fn the_users_pick_asks_before_it_hands_over() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| started_on_claude());
+            thread.update(cx, |t, cx| {
+                let codex = || Some("hal.codex:gpt-5.5".to_owned());
+                let asks = |change: ModelChange| matches!(change, ModelChange::Asks(_));
+                // The first pick asks and changes nothing.
+                let first = t.set_model(codex(), Handover::UserPick, cx).unwrap();
+                assert_eq!(first, ModelChange::Asks("hal.codex:gpt-5.5".into()));
+                assert_eq!(t.provider.as_deref(), Some("hal.claude"));
+                // Picking it again from the list isn't an answer: it asks again.
+                assert!(asks(t.set_model(codex(), Handover::UserPick, cx).unwrap()));
+                assert_eq!(t.provider.as_deref(), Some("hal.claude"));
+                // Dismissed (no model needed): the answer that follows asks again.
+                t.set_model(None, Handover::Withdraw, cx).unwrap();
+                assert!(t.handover_asked.is_none());
+                assert_eq!(
+                    t.model.as_deref(),
+                    Some("hal.claude:opus"),
+                    "withdrawing changes nothing"
+                );
+                assert!(asks(t.set_model(codex(), Handover::Answer, cx).unwrap()));
+                // Another model in between ends the question.
+                t.set_model(Some("hal.claude:haiku".into()), Handover::UserPick, cx).unwrap();
+                assert!(asks(t.set_model(codex(), Handover::Answer, cx).unwrap()));
+                // An answer about another model than the question's asks again.
+                assert!(asks(
+                    t.set_model(Some("hal.local:q".into()), Handover::Answer, cx).unwrap()
+                ));
+                assert!(asks(t.set_model(codex(), Handover::UserPick, cx).unwrap()));
+                // A question nobody answered in time is over.
+                t.handover_asked.as_mut().unwrap().at -= handover::QUESTION_LIFETIME + 1;
+                assert!(asks(t.set_model(codex(), Handover::Answer, cx).unwrap()));
+                assert_eq!(t.provider.as_deref(), Some("hal.claude"));
+                // Answered: handed over.
+                let answered = t.set_model(codex(), Handover::Answer, cx).unwrap();
+                assert_eq!(answered, ModelChange::Done);
+                assert_eq!(t.provider.as_deref(), Some("hal.codex"));
+                assert!(t.handover_pending);
+            });
+        });
+    }
+
+    /// A question asked on one binding doesn't answer for a later one, even
+    /// when the thread is back on the provider it was asked from.
+    #[test]
+    fn a_question_from_before_a_round_trip_is_stale() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| started_on_claude());
+            thread.update(cx, |t, cx| {
+                let codex = || Some("hal.codex:gpt-5.5".to_owned());
+                let generation = t.binding_gen();
+                assert!(matches!(
+                    t.set_model(codex(), Handover::UserPick, cx).unwrap(),
+                    ModelChange::Asks(_)
+                ));
+                let asked = t.handover_asked.clone().unwrap();
+                // Claude, then Local, then Claude again, confirmed elsewhere.
+                t.set_model(Some("hal.local:q".into()), Handover::Confirmed, cx).unwrap();
+                t.set_model(Some("hal.claude:opus".into()), Handover::Confirmed, cx).unwrap();
+                assert_eq!(t.provider.as_deref(), Some("hal.claude"));
+                assert!(t.binding_gen() >= generation + 2);
+                // The old question, as if still open, doesn't take an answer.
+                t.handover_asked = Some(asked);
+                assert!(matches!(
+                    t.set_model(codex(), Handover::Answer, cx).unwrap(),
+                    ModelChange::Asks(_)
+                ));
+                assert_eq!(t.provider.as_deref(), Some("hal.claude"));
+                // The generation is saved with the thread.
+                let bytes = store::encode_thread(&t.snapshot().unwrap()).unwrap();
+                let loaded = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
+                assert_eq!(loaded.binding_gen(), t.binding_gen());
+            });
+        });
+    }
+
+    /// A thread made before providers loaded names none. Bound by its
+    /// first message, it's bound to the provider it would run on then, so
+    /// a default changed while the message waits doesn't move it (#440).
+    #[test]
+    fn a_thread_without_a_provider_binds_to_the_default_of_the_time() {
+        let (a, b) = ("test.pin-default-a", "test.pin-default-b");
+        let info = r#"{"name": "T", "available": true, "models": [{"value": "m"}]}"#;
+        agent::plugins::provide(a, info).unwrap();
+        agent::plugins::load_for_test(a);
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/tmp/example-app".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    None,
+                )
+            });
+            thread.update(cx, |t, cx| {
+                let default = t.effective_provider(cx);
+                assert_eq!(default.as_deref(), Some(a), "A is the default now");
+                // Held (a folder being made, say): bound, and pinned to A.
+                t.hold("first".into(), Vec::new(), Envelope::default(), None, Foreground::Keep, cx);
+                assert_eq!(t.provider.as_deref(), Some(a));
+                assert_eq!(t.model.as_deref(), Some("test.pin-default-a:m"));
+            });
+            // The default moves to B while it waits.
+            agent::plugins::unload_for_test(a);
+            agent::plugins::provide(b, info).unwrap();
+            agent::plugins::load_for_test(b);
+            thread.update(cx, |t, cx| {
+                assert_eq!(t.effective_provider(cx).as_deref(), Some(a), "still A's");
+                assert_eq!(t.effective_model(cx).as_deref(), Some("test.pin-default-a:m"));
+            });
+        });
+        agent::plugins::unload_for_test(b);
+        agent::plugins::forget(a);
+        agent::plugins::forget(b);
+    }
+
+    /// Bound with no provider to name at all (none is ready), it has none
+    /// to hand over from: a model names it, as before (code review, #440).
+    #[test]
+    fn a_thread_bound_before_any_provider_takes_a_model() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/tmp/example-app".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    None,
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.hold("first".into(), Vec::new(), Envelope::default(), None, Foreground::Keep, cx);
+                assert!(t.is_bound());
+                assert_eq!(t.effective_provider(cx), None);
+                t.set_model(Some("hal.claude:opus".into()), Handover::Unconfirmed, cx).unwrap();
+                assert_eq!(t.provider.as_deref(), Some("hal.claude"));
+            });
+        });
+    }
+
+    /// A thread made before its preferred provider A finished starting
+    /// waits for A, even with B ready, and is A's meanwhile: a pick of B's
+    /// model asks, a default changed to B doesn't move it, and its first
+    /// message goes to A once A is ready. Only an unavailable A sends it to
+    /// B (security review, #440).
+    #[test]
+    fn a_held_first_message_waits_for_the_preferred_provider() {
+        let (a, b) = ("test.bind-pref-a", "test.bind-fallback-b");
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.default_global::<crate::plugins::config::UiConfig>();
+            cx.set_global(crate::plugins::registry::PluginRegistry {
+                ready: true,
+                ..Default::default()
+            });
+            agent::plugins::configure_for_test(Some(&format!("{a}:m1")));
+            agent::plugins::load_for_test(b);
+            agent::plugins::provide(
+                b,
+                r#"{"name":"B","available":true,"models":[{"value":"b1"}]}"#,
+            )
+            .unwrap();
+            agent::plugins::load_for_test(a);
+            agent::plugins::provide(a, r#"{"name":"A","loading":true,"available":false}"#).unwrap();
+            let thread = cx.new(|_| {
+                Thread::with_provider("/repo".into(), None, None, PermissionMode::Auto, None)
+            });
+            thread.update(cx, |t, cx| {
+                t.send("first".into(), Vec::new(), cx);
+                assert!(t.has_provider_pending(), "waits for A");
+                assert!(t.is_bound());
+                assert_eq!(t.provider, None, "B isn't pinned while A starts");
+                assert_eq!(t.model, None);
+                // It's A's all the same, for asking and for its summary.
+                assert_eq!(t.effective_provider(cx).as_deref(), Some(a));
+                assert_eq!(t.awaited_provider(), Some(a));
+                // (a) B's model is another provider's: refused, or asked.
+                let b1 = || Some("test.bind-fallback-b:b1".to_owned());
+                assert!(t.set_model(b1(), Handover::Unconfirmed, cx).is_err());
+                assert!(matches!(
+                    t.set_model(b1(), Handover::UserPick, cx).unwrap(),
+                    ModelChange::Asks(_)
+                ));
+                assert_eq!((t.provider.as_ref(), t.model.as_ref()), (None, None));
+                // Saved with the held message.
+                let bytes = store::encode_thread(&t.snapshot().unwrap()).unwrap();
+                let loaded = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
+                assert_eq!(loaded.awaited_provider(), Some(a));
+            });
+            // (b) The default moves to B while it waits.
+            agent::plugins::configure_for_test(Some("test.bind-fallback-b:b1"));
+            thread.update(cx, |t, cx| {
+                t.check_provider_ready(cx);
+                assert!(t.has_provider_pending(), "still waits for A");
+                assert_eq!(t.effective_provider(cx).as_deref(), Some(a));
+                // A second message now waits for A too: B, ready and the
+                // default, doesn't take the binding over.
+                t.send("second".into(), Vec::new(), cx);
+                assert_eq!((t.provider.as_ref(), t.model.as_ref()), (None, None));
+                assert_eq!(t.awaited_provider(), Some(a));
+                assert!(t.has_provider_pending());
+            });
+            agent::plugins::provide(
+                a,
+                r#"{"name":"A","loading":false,"available":true,"models":[{"value":"m1"}]}"#,
+            )
+            .unwrap();
+            thread.update(cx, |t, cx| {
+                t.check_provider_ready(cx);
+                assert!(!t.has_provider_pending());
+                assert_eq!(users(t), ["first"], "it went");
+                // The second waits its turn in A's session.
+                let queued: Vec<_> = t.outbox.iter().map(|o| (o.text.as_str(), o.state)).collect();
+                assert_eq!(queued, [("second", OutgoingState::Queued)]);
+                assert_eq!(t.provider.as_deref(), Some(a), "to A");
+                assert_eq!(t.model.as_deref(), Some("test.bind-pref-a:m1"));
+                assert_eq!(t.awaited_provider(), None);
+            });
+            // Only once A turns out to be unavailable does one go to B.
+            agent::plugins::configure_for_test(Some(&format!("{a}:m1")));
+            agent::plugins::provide(a, r#"{"name":"A","loading":true,"available":false}"#).unwrap();
+            let other = cx.new(|_| {
+                Thread::with_provider("/repo".into(), None, None, PermissionMode::Auto, None)
+            });
+            other.update(cx, |t, cx| {
+                t.send("second".into(), Vec::new(), cx);
+                assert_eq!(t.awaited_provider(), Some(a));
+            });
+            agent::plugins::provide(a, r#"{"name":"A","loading":false,"available":false}"#)
+                .unwrap();
+            other.update(cx, |t, cx| {
+                t.check_provider_ready(cx);
+                assert!(!t.has_provider_pending());
+                assert_eq!(users(t), ["second"]);
+                assert_eq!(t.provider.as_deref(), Some(b), "A is unavailable: B");
+            });
+            agent::plugins::configure_for_test(None);
+            for id in [a, b] {
+                agent::plugins::unload_for_test(id);
+                agent::plugins::forget(id);
+            }
+        });
+    }
+
+    /// A queued first message binds the thread for good: taking it back
+    /// doesn't let a model change move it, and nor does a restart.
+    #[test]
+    fn taking_back_the_first_message_keeps_it_bound() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some("hal.claude:opus".into()),
+                    None,
+                    PermissionMode::Auto,
+                    Some("hal.claude".into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                assert!(!t.is_bound());
+                // Held (a folder being made, a turn running): queued.
+                let id = t.hold(
+                    "first".into(),
+                    Vec::new(),
+                    Envelope::default(),
+                    None,
+                    Foreground::Keep,
+                    cx,
+                );
+                assert!(t.unqueue(id, cx).is_some());
+                assert!(t.outbox.is_empty() && t.items.is_empty());
+                assert!(t.is_bound() && !t.is_untouched());
+                let moved =
+                    t.set_model(Some("hal.codex:gpt-5.5".into()), Handover::Unconfirmed, cx);
+                assert!(moved.is_err());
+                assert_eq!(t.provider.as_deref(), Some("hal.claude"));
+                let bytes = store::encode_thread(&t.snapshot().unwrap()).unwrap();
+                let saved: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(saved["bound"], true);
+                let loaded = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
+                assert!(loaded.is_bound());
+            });
+        });
+    }
+
+    /// Bound is wider than started: a thread waiting to give its recap to
+    /// the provider it was handed to has no session id, yet moving it on is
+    /// still the user's call. A thread that has said nothing isn't bound.
+    #[test]
+    fn a_bound_thread_without_a_session_still_needs_the_user() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| started_on_claude());
+            thread.update(cx, |t, cx| {
+                t.set_model(Some("hal.codex:gpt-5.5".into()), Handover::Confirmed, cx).unwrap();
+                assert!(!t.has_started() && t.is_bound());
+                let back = t.set_model(Some("hal.claude:opus".into()), Handover::Unconfirmed, cx);
+                assert!(back.is_err());
+                assert_eq!(t.provider.as_deref(), Some("hal.codex"));
+            });
+            let fresh = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some("hal.claude:opus".into()),
+                    None,
+                    PermissionMode::Auto,
+                    Some("hal.claude".into()),
+                )
+            });
+            fresh.update(cx, |t, cx| {
+                assert!(!t.is_bound());
+                t.set_model(Some("hal.codex:gpt-5.5".into()), Handover::Unconfirmed, cx).unwrap();
+                assert_eq!(t.provider.as_deref(), Some("hal.codex"));
+                assert!(!t.handover_pending);
+            });
+        });
+    }
+
     #[test]
     fn a_busy_thread_isnt_handed_over() {
         let app = gpui::TestAppContext::single();
@@ -5689,7 +6220,7 @@ mod tests {
             let thread = cx.new(|_| started_on_claude());
             thread.update(cx, |t, cx| {
                 t.status = ThreadStatus::Running;
-                t.set_model(Some("hal.codex:gpt-5.5".into()), cx).unwrap();
+                t.set_model(Some("hal.codex:gpt-5.5".into()), Handover::Confirmed, cx).unwrap();
                 assert_eq!(t.provider.as_deref(), Some("hal.claude"));
                 assert_eq!(t.session_id.as_deref(), Some("s1"));
                 assert!(t.past_sessions.is_empty() && !t.handover_pending);
@@ -7864,7 +8395,7 @@ mod tests {
                 assert!(t.set_effort(Some("high".into()), cx).is_err());
                 assert_eq!(t.effort.as_deref(), Some("medium"));
 
-                assert!(t.set_model(Some(format!("{provider}:m2")), cx).is_err());
+                assert!(t.set_model(Some(format!("{provider}:m2")), Handover::Unconfirmed, cx).is_err());
                 assert_eq!(t.model.as_deref(), Some("test.unloaded-cmd:m1"));
             });
         });

@@ -386,8 +386,10 @@ pub fn info(thread: Remote, cx: &App) -> Option<t::ThreadInfo> {
         pending_question: s.pending_question,
         plugin_source: None,
         // Its session lives on that computer, which doesn't name it. An
-        // empty one says it has one: the composer then asks before handing
-        // it over to another provider.
+        // empty one says it's bound there (it holds conversation: a
+        // session, a recap waiting, past sessions, held messages or a
+        // message of the user's), so another provider's model is a
+        // handover.
         session_id: s.started.then(String::new),
         outbox: s
             .outbox
@@ -612,7 +614,7 @@ fn effect_thread(effect: &Effect) -> Option<&str> {
         | Effect::Unqueue(id, _)
         | Effect::SendQueued(id, _)
         | Effect::ForkThread(id)
-        | Effect::SetModel(id, _)
+        | Effect::SetModel(id, ..)
         | Effect::SetEffort(id, _)
         | Effect::RenameThread(id, _)
         | Effect::SetThreadBackground(id, _)
@@ -768,8 +770,8 @@ pub fn apply(plugin: &str, effect: &Effect, cx: &mut App) {
         }
         Effect::Interrupt(_) => actions::interrupt(remote, cx),
         Effect::Unqueue(_, message) => actions::unqueue(remote, *message, cx),
-        Effect::SetModel(_, model) => {
-            actions::set(plugin, remote, Setting::Model(model.clone()), cx)
+        Effect::SetModel(_, model, handover) => {
+            actions::set(plugin, remote, Setting::Model(model.clone(), *handover), cx);
         }
         Effect::SetEffort(_, effort) => {
             actions::set(plugin, remote, Setting::Effort(effort.clone()), cx);

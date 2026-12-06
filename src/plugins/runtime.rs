@@ -101,7 +101,9 @@ pub enum Effect {
         item: u64,
         fork: String,
     },
-    SetModel(String, Option<String>),
+    /// (thread, model, whether it may hand a bound thread over: see
+    /// `HostState::picks_for_the_user`).
+    SetModel(String, Option<String>, crate::thread::Handover),
     SetEffort(String, Option<String>),
     RenameThread(String, String),
     SetThreadBackground(String, bool),

@@ -51,6 +51,7 @@ use crate::{
             wit::hal::plugin::host::{self as h, Topic},
         },
     },
+    thread::{Asked, Handover},
 };
 
 /// Where the app's alerts and toasts about other computers come from.
@@ -711,18 +712,25 @@ fn from_mode(mode: proto::PermissionMode) -> Option<t::PermissionMode> {
 
 /// A setting for a remote thread or a draft.
 pub enum Setting {
-    Model(Option<String>),
+    /// The model, and whether this computer's user confirmed handing the
+    /// thread over to another provider for it (the composer's question).
+    Model(Option<String>, Handover),
     Effort(Option<String>),
     Mode(t::PermissionMode),
 }
 
 pub fn set(plugin: &str, thread: Remote, setting: Setting, cx: &mut App) {
     let qualified = thread.qualified();
+    // A dismissed handover question ends here: nothing to send.
+    if matches!(setting, Setting::Model(_, Handover::Withdraw)) {
+        ASKED.with_borrow_mut(|asked| asked.remove(&qualified));
+        return;
+    }
     if let Some(draft) = acting_of(cx).and_then(|a| a.sends.draft_mut(&qualified))
         && draft.thread.is_none()
     {
         match setting {
-            Setting::Model(model) => {
+            Setting::Model(model, _) => {
                 // A new model takes its own efforts.
                 draft.effort = None;
                 draft.model = model;
@@ -739,19 +747,30 @@ pub fn set(plugin: &str, thread: Remote, setting: Setting, cx: &mut App) {
     }
     let id = thread.id.to_owned();
     let (request, what) = match setting {
-        // The composer asks before a started thread goes to another
-        // provider, so a provider change here is a confirmed handover.
-        Setting::Model(Some(model)) => (
-            Request::SetModel { thread: id, model, effort: None, handover: true },
-            "change the model",
-        ),
+        Setting::Model(Some(model), handover) => {
+            let summary = super::mirror(cx).and_then(|m| m.summary(thread));
+            let asked = ASKED.with_borrow_mut(|asked| asked.remove(&qualified));
+            let now = crate::store::now_unix();
+            match model_pick(id, model, handover, summary, asked.as_ref(), now) {
+                Pick::Send(request) => (request, "change the model"),
+                Pick::Ask(question) => {
+                    let model = question.model.clone();
+                    ASKED.with_borrow_mut(|asked| asked.insert(qualified.clone(), question));
+                    // A question the user can't see can't be answered.
+                    if !crate::plugins::ask_handover(&qualified, &model, cx) {
+                        ASKED.with_borrow_mut(|asked| asked.remove(&qualified));
+                    }
+                    return;
+                }
+            }
+        }
         Setting::Effort(Some(effort)) => {
             (Request::SetEffort { thread: id, effort }, "change the effort")
         }
         Setting::Mode(mode) => {
             (Request::SetMode { thread: id, mode: to_mode(mode) }, "change the mode")
         }
-        Setting::Model(None) | Setting::Effort(None) => {
+        Setting::Model(None, _) | Setting::Effort(None) => {
             plugin_log!(
                 plugin,
                 "[remote] settings: going back to the default isn't available on another \
@@ -761,6 +780,80 @@ pub fn set(plugin: &str, thread: Remote, setting: Setting, cx: &mut App) {
         }
     };
     tell(thread.server, request, what, cx);
+}
+
+thread_local! {
+    /// The handovers the composer asked this computer's user about, by
+    /// qualified remote thread (see [`model_pick`]).
+    static ASKED: std::cell::RefCell<HashMap<String, Asked>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// What a model pick for a remote thread comes to.
+#[derive(Debug, PartialEq)]
+pub(super) enum Pick {
+    /// Ask the remote computer for it.
+    Send(Request),
+    /// Ask this computer's user first (the composer's question).
+    Ask(Asked),
+}
+
+/// A model pick for remote thread `thread`, as last heard (`summary`).
+/// Another provider's model for a thread bound there is a handover: the
+/// composer's pick on the user's input ([`Handover::UserPick`]) asks, every
+/// time, and only the question's answer ([`Handover::Answer`]) for the same
+/// model, while the thread is on the same binding and soon after (`asked`,
+/// at `now`), goes with a `transition`. Anything else, a plugin's change
+/// included, confirms nothing, so the remote computer refuses a provider
+/// change it sees rather than taking it on this computer's guess: also
+/// when it isn't known which provider the thread runs on, or the thread
+/// was bound there since it was last heard.
+pub(super) fn model_pick(
+    thread: String,
+    model: String,
+    handover: Handover,
+    summary: Option<&proto::ThreadSummary>,
+    asked: Option<&Asked>,
+    now: u64,
+) -> Pick {
+    let plain = |thread, model| Request::SetModel {
+        thread,
+        model,
+        effort: None,
+        handover: false,
+        transition: None,
+    };
+    let ends = summary.filter(|s| s.started).and_then(|s| {
+        // Its provider's id, else the one its model names (an older Mac).
+        let from = s.provider_id.clone().or_else(|| {
+            [s.model_id.as_deref(), s.model.as_deref()]
+                .into_iter()
+                .flatten()
+                .find_map(crate::agent::plugins::provider_of)
+        })?;
+        let to = crate::agent::plugins::provider_of(&model)?;
+        (from != to).then_some((from, to, s.binding))
+    });
+    let users = matches!(handover, Handover::UserPick | Handover::Answer);
+    let Some((from, to, generation)) = ends.filter(|_| users) else {
+        return Pick::Send(plain(thread, model));
+    };
+    let answered = handover == Handover::Answer
+        && asked.is_some_and(|a| a.answered_by(&model, generation, now));
+    if !answered {
+        return Pick::Ask(Asked { model, generation, at: now });
+    }
+    Pick::Send(Request::SetModel {
+        thread,
+        model,
+        effort: None,
+        handover: true,
+        transition: Some(proto::Transition {
+            from: proto::Binding { provider: from },
+            to: proto::Binding { provider: to },
+            generation,
+        }),
+    })
 }
 
 pub fn interrupt(thread: Remote, cx: &mut App) {
