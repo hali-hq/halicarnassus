@@ -21,17 +21,20 @@
 //! Transcripts go through the normal save. The new build reads the file at
 //! startup ([`take_from_env`]) and each part adopts its share.
 //!
-//! While the build changes, a picture of the window covers it (see [`curtain`]).
-
-mod curtain;
-
-pub use curtain::pill_shown as restart_pill_shown;
+//! On macOS, the restarted window opens hidden (`show: false`), pre-builds its
+//! first live scene once plugins are ready (or after a short safety timeout),
+//! and reveals once presented at its saved Z-order without stealing focus.
 
 use std::{
+    cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
     convert::Infallible,
-    os::{fd::RawFd, unix::process::CommandExt as _},
+    os::{
+        fd::{FromRawFd as _, OwnedFd, RawFd},
+        unix::process::CommandExt as _,
+    },
     path::PathBuf,
+    rc::Rc,
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -54,9 +57,15 @@ const QUIET_TIMEOUT: Duration = Duration::from_secs(3);
 /// Upper bound on waiting for a CLI restart reply to flush before proceeding
 /// anyway, so a stalled client can't block a restart forever.
 const REPLY_FLUSH_TIMEOUT: Duration = Duration::from_millis(200);
+/// Upper bound on keeping a restarted window hidden while waiting for plugins
+/// to become ready (e.g. if a stale built-in is compiling).
+const REVEAL_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Fallback bound for calling `miniaturize(None)` if an ordered-back window is
+/// occluded and AppKit withholds its next display-link tick.
+#[cfg(target_os = "macos")]
+const MINIMIZE_FALLBACK: Duration = Duration::from_millis(100);
 
-/// Guards against two overlapping `restart` calls racing on the curtain and
-/// handoff files.
+/// Guards against two overlapping `restart` calls racing on the handoff files.
 static RESTARTING: AtomicBool = AtomicBool::new(false);
 
 /// Startup test hooks that would repeat something already done (send a
@@ -112,10 +121,10 @@ pub struct Handoff {
     /// didn't hand them over.
     #[serde(default)]
     scrolls: Vec<plugins::scrolls::ScrollHandoff>,
-    /// The picture covering the window, to take away once the new one draws.
-    /// Older builds didn't put one up.
-    #[serde(default)]
-    curtain: Option<curtain::CurtainHandoff>,
+    /// Legacy `hal-curtain` helper from an older build, dismissed on reveal so
+    /// upgrading doesn't leave the curtain up for its timeout.
+    #[serde(default, skip_serializing)]
+    curtain: Option<LegacyCurtain>,
     /// The thread on another computer the user was in (it isn't saved, so
     /// it lasts only across a restart in place). Older builds didn't hand
     /// it over.
@@ -125,6 +134,66 @@ pub struct Handoff {
     /// builds didn't hand it over.
     #[serde(default)]
     boot: Option<String>,
+}
+
+/// Transition compatibility for an upgrade restart from an older build that
+/// still spawned `hal-curtain`: closing `fd` lets it exit, and we reap `pid`
+/// in the background so it doesn't linger as a zombie.
+#[derive(Clone, Copy, Debug, Deserialize)]
+struct LegacyCurtain {
+    pid: i32,
+    fd: RawFd,
+}
+
+struct AdoptedLegacyCurtain {
+    pid: i32,
+    fd: OwnedFd,
+}
+
+static LEGACY_CURTAIN: Mutex<Option<AdoptedLegacyCurtain>> = Mutex::new(None);
+
+fn adopt_legacy_curtain(curtain: Option<LegacyCurtain>) {
+    let Some(curtain) = curtain else {
+        return;
+    };
+    // SAFETY: `F_GETFD` is a read-only syscall that checks whether `curtain.fd`
+    // refers to an open file descriptor without taking ownership.
+    if curtain.fd <= 2 || unsafe { libc::fcntl(curtain.fd, libc::F_GETFD) } < 0 {
+        return;
+    }
+    crate::processes::set_cloexec(curtain.fd, true);
+    // SAFETY: the previous build cleared `FD_CLOEXEC` on this pipe write end so
+    // it survived `exec`, we just verified it is open, and `take_from_env` hands
+    // it to `LEGACY_CURTAIN` once so nothing else owns or closes it.
+    let fd = unsafe { OwnedFd::from_raw_fd(curtain.fd) };
+    *LEGACY_CURTAIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some(AdoptedLegacyCurtain { pid: curtain.pid, fd });
+}
+
+/// Dismiss a `hal-curtain` helper handed over by an older build, if any.
+pub fn dismiss_legacy_curtain() {
+    let Some(curtain) =
+        LEGACY_CURTAIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    else {
+        return;
+    };
+    drop(curtain.fd);
+    if curtain.pid > 1 {
+        let pid = curtain.pid;
+        if let Err(err) =
+            std::thread::Builder::new().name("legacy-curtain-wait".into()).spawn(move || {
+                let mut status = 0;
+                // SAFETY: plain syscall; `status` is a valid out-pointer and `pid`
+                // is our child from before the `exec`.
+                while unsafe { libc::waitpid(pid, &mut status, 0) } == -1
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                }
+            })
+        {
+            log!("[handoff] couldn't wait for legacy curtain: {err}");
+        }
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -141,39 +210,39 @@ struct SavedWindow {
     /// The app was frontmost; otherwise the new window shouldn't steal focus.
     #[serde(default = "yes")]
     active: bool,
+    /// The window was minimized to the Dock.
+    #[serde(default)]
+    minimized: bool,
+    /// The app was hidden (⌘H).
+    #[serde(default)]
+    hidden: bool,
+    /// The normal-layer window immediately above ours when restarting in the
+    /// background, so the new window can open right below it.
+    #[serde(default)]
+    above_window: Option<u32>,
+    /// Background Z-order lookup succeeded and found no normal-layer window
+    /// above ours (e.g. desktop or a menu-bar app was active).
+    #[serde(default)]
+    topmost: bool,
 }
 
 fn yes() -> bool {
     true
 }
 
-/// The window shows a "Restarting…" screen (see `crate::plugins::root`)
-/// just before the switch, and the new build shows the same screen until its
-/// plugins are ready, so a restart reads as one screen rather than a window
-/// closing and another opening.
-static LEAVING: AtomicBool = AtomicBool::new(false);
+/// Set when this process arrived from a restart in place; cleared once plugins
+/// are ready and the first live frame draws.
 static ARRIVING: AtomicBool = AtomicBool::new(false);
 
-/// The new window has opened. Without focus (the app wasn't in front), it
-/// goes under the picture covering the restart, where the old window was.
-pub fn window_opened(window: &gpui::Window, focused: bool) {
-    if !focused {
-        curtain::opened_behind(window);
-    }
-}
-
-/// The window has drawn a real frame (not the restart screen): take away the
-/// picture covering it, if the previous build put one up.
-pub fn drew_window(cx: &mut App) {
-    curtain::lift(cx);
+/// The window has drawn a real frame (not the restart screen): dismiss any
+/// legacy curtain from an older build.
+pub fn drew_window() {
+    dismiss_legacy_curtain();
 }
 
 /// Whether to show the restart screen. `ready`: plugins have loaded. Once the
 /// new build is ready the screen goes (and the gap is logged).
 pub fn restart_screen(ready: bool) -> bool {
-    if LEAVING.load(Ordering::Relaxed) {
-        return true;
-    }
     if !ARRIVING.load(Ordering::Relaxed) {
         return false;
     }
@@ -235,7 +304,7 @@ pub fn take_from_env() {
             // First, so what this build logs goes after what the last one did.
             crate::log::import(std::mem::take(&mut handoff.log));
             ARRIVING.store(true, Ordering::Relaxed);
-            curtain::adopt(handoff.curtain.take());
+            adopt_legacy_curtain(handoff.curtain.take());
             log!(
                 "[handoff] restarted in place: {} conversation(s), {} process(es)",
                 handoff.threads.len(),
@@ -497,17 +566,46 @@ pub fn restore_plugin_state() {
     }
 }
 
+/// How a restarted macOS window should be ordered when it reveals.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RestorePlacement {
+    Hidden { minimized: bool },
+    Minimized { active: bool },
+    Front,
+    Below(u32),
+    Topmost,
+    Back,
+}
+
 /// Where the window was, to open it there again.
+#[derive(Clone, Copy)]
 pub struct RestoredWindow {
     pub bounds: WindowBounds,
     pub display: Option<DisplayId>,
     /// Bring the app to the front (it was frontmost before).
     pub active: bool,
+    #[cfg(target_os = "macos")]
+    placement: RestorePlacement,
 }
 
 pub fn window() -> Option<RestoredWindow> {
     let w = take(|h| h.window).flatten()?;
     let bounds = Bounds::new(point(px(w.x), px(w.y)), size(px(w.w), px(w.h)));
+    #[cfg(target_os = "macos")]
+    let placement = if w.hidden {
+        RestorePlacement::Hidden { minimized: w.minimized }
+    } else if w.minimized {
+        RestorePlacement::Minimized { active: w.active }
+    } else if w.active {
+        RestorePlacement::Front
+    } else if let Some(above_id) = w.above_window {
+        RestorePlacement::Below(above_id)
+    } else if w.topmost {
+        RestorePlacement::Topmost
+    } else {
+        RestorePlacement::Back
+    };
     Some(RestoredWindow {
         bounds: match w.kind {
             WindowKind::Windowed => WindowBounds::Windowed(bounds),
@@ -516,7 +614,306 @@ pub fn window() -> Option<RestoredWindow> {
         },
         display: w.display.map(DisplayId::from),
         active: w.active,
+        #[cfg(target_os = "macos")]
+        placement,
     })
+}
+
+/// Keep a restarted window hidden until plugins are ready (or
+/// [`REVEAL_TIMEOUT`] elapses), then pre-build its first live scene and
+/// reveal once presented at its saved Z-order.
+pub fn arm_reveal(
+    window: gpui::WindowHandle<plugins::root::Root>,
+    restored: RestoredWindow,
+    cx: &mut App,
+) {
+    if cx.global::<plugins::registry::PluginRegistry>().ready {
+        cx.defer(move |cx| reveal_window(window, restored, cx));
+        return;
+    }
+
+    let revealed = Rc::new(Cell::new(false));
+    let subscription: Rc<RefCell<Option<gpui::Subscription>>> = Rc::new(RefCell::new(None));
+
+    let obs_revealed = Rc::clone(&revealed);
+    let obs_sub = Rc::clone(&subscription);
+    let sub = cx.observe_global::<plugins::registry::PluginRegistry>(move |cx| {
+        if cx.global::<plugins::registry::PluginRegistry>().ready && !obs_revealed.replace(true) {
+            let obs_sub = Rc::clone(&obs_sub);
+            cx.defer(move |cx| {
+                obs_sub.borrow_mut().take();
+                reveal_window(window, restored, cx);
+            });
+        }
+    });
+    *subscription.borrow_mut() = Some(sub);
+
+    let timeout_revealed = Rc::clone(&revealed);
+    let timeout_sub = Rc::clone(&subscription);
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(REVEAL_TIMEOUT).await;
+        cx.update(|cx| {
+            if !timeout_revealed.replace(true) {
+                timeout_sub.borrow_mut().take();
+                reveal_window(window, restored, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+fn reveal_window(
+    window: gpui::WindowHandle<plugins::root::Root>,
+    restored: RestoredWindow,
+    cx: &mut App,
+) {
+    plugins::root::catch_up(window.into(), cx);
+    if window.update(cx, |_, window, cx| window.draw(cx).clear(cx)).is_err() {
+        dismiss_legacy_curtain();
+        return;
+    }
+    order_restored_window(window, restored, cx);
+    dismiss_legacy_curtain();
+    mark("window shown");
+}
+
+#[cfg(target_os = "macos")]
+fn schedule_miniaturize(window: gpui::WindowHandle<plugins::root::Root>, cx: &mut App) {
+    let done = Rc::new(Cell::new(false));
+    let frame_done = Rc::clone(&done);
+    drop(window.update(cx, |_, window, _| {
+        window.on_next_frame(move |window, _| {
+            if !frame_done.replace(true)
+                && let Some(ns_window) =
+                    crate::ui::backdrop::container(window).and_then(|(_, view)| view.window())
+            {
+                ns_window.miniaturize(None);
+            }
+        });
+    }));
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(MINIMIZE_FALLBACK).await;
+        cx.update(|cx| {
+            if !done.replace(true) {
+                drop(window.update(cx, |_, window, _| {
+                    if let Some(ns_window) =
+                        crate::ui::backdrop::container(window).and_then(|(_, view)| view.window())
+                    {
+                        ns_window.miniaturize(None);
+                    }
+                }));
+            }
+        });
+    })
+    .detach();
+}
+
+#[cfg(target_os = "macos")]
+fn order_restored_window(
+    window: gpui::WindowHandle<plugins::root::Root>,
+    restored: RestoredWindow,
+    cx: &mut App,
+) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSWindowOrderingMode};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let ns_window = window
+        .update(cx, |_, window, _| {
+            crate::ui::backdrop::container(window).and_then(|(_, view)| view.window())
+        })
+        .ok()
+        .flatten();
+    let Some(ns_window) = ns_window else {
+        return;
+    };
+    match restored.placement {
+        RestorePlacement::Hidden { minimized } => {
+            // Order back at alpha 0 before hiding so the window never flashes
+            // and `orderBack` doesn't unhide the app afterward.
+            ns_window.setAlphaValue(0.0);
+            ns_window.orderBack(None);
+            if minimized {
+                ns_window.miniaturize(None);
+            }
+            NSApplication::sharedApplication(mtm).hide(None);
+            ns_window.setAlphaValue(1.0);
+        }
+        RestorePlacement::Minimized { active } => {
+            ns_window.orderBack(None);
+            if active {
+                cx.activate(true);
+            }
+            schedule_miniaturize(window, cx);
+        }
+        RestorePlacement::Front => {
+            ns_window.makeKeyAndOrderFront(None);
+            cx.activate(true);
+        }
+        RestorePlacement::Below(above_id) => {
+            if window_is_on_screen(above_id)
+                && let Ok(above_id) = isize::try_from(above_id)
+            {
+                ns_window.orderWindow_relativeTo(NSWindowOrderingMode::Below, above_id);
+            } else {
+                ns_window.orderBack(None);
+            }
+        }
+        RestorePlacement::Topmost => {
+            ns_window.orderFrontRegardless();
+        }
+        RestorePlacement::Back => {
+            ns_window.orderBack(None);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn order_restored_window(
+    _window: gpui::WindowHandle<plugins::root::Root>,
+    restored: RestoredWindow,
+    cx: &mut App,
+) {
+    if restored.active {
+        cx.activate(true);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowAbove {
+    /// Another app's normal-layer window sits immediately above ours.
+    Below(u32),
+    /// Lookup succeeded and no normal-layer window from another app sits above ours.
+    Topmost,
+}
+
+/// Classify our Z-order from `CGWindowListCopyWindowInfo` entries
+/// `(window_id, layer, owner_pid)` in front-to-back order.
+#[cfg(any(target_os = "macos", test))]
+fn pick_window_above(entries: &[(u32, i64, i32)], own_pid: i32) -> WindowAbove {
+    match entries
+        .iter()
+        .rev()
+        .find(|&&(_, layer, owner_pid)| layer == 0 && owner_pid != own_pid)
+        .map(|&(id, _, _)| id)
+    {
+        Some(id) => WindowAbove::Below(id),
+        None => WindowAbove::Topmost,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cf_dict_i64(
+    dict: &objc2_core_foundation::CFDictionary<
+        objc2_core_foundation::CFString,
+        objc2_core_foundation::CFType,
+    >,
+    key: &objc2_core_foundation::CFString,
+) -> Option<i64> {
+    use objc2_core_foundation::CFNumber;
+
+    dict.get(key)?.downcast::<CFNumber>().ok()?.as_i64()
+}
+
+#[cfg(target_os = "macos")]
+fn window_above(our_window_id: u32) -> Option<WindowAbove> {
+    use objc2_core_foundation::{CFDictionary, CFString, CFType};
+    use objc2_core_graphics::{
+        CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowLayer, kCGWindowNumber,
+        kCGWindowOwnerPID,
+    };
+
+    let options =
+        CGWindowListOption::OptionOnScreenAboveWindow | CGWindowListOption::ExcludeDesktopElements;
+    let list = CGWindowListCopyWindowInfo(options, our_window_id)?;
+    // SAFETY: `CGWindowListCopyWindowInfo` is documented by Apple to return a
+    // `CFArray` of `CFDictionary<CFString, CFType>` window-info entries.
+    let list = unsafe { list.cast_unchecked::<CFDictionary<CFString, CFType>>() };
+    let mut entries = Vec::with_capacity(list.len());
+    // SAFETY: CoreGraphics window-info key constants are immutable static
+    // `CFString`s valid for the lifetime of the process.
+    let (key_number, key_layer, key_owner_pid) =
+        unsafe { (kCGWindowNumber, kCGWindowLayer, kCGWindowOwnerPID) };
+    for dict in list {
+        let Some(id) = cf_dict_i64(&dict, key_number).and_then(|n| u32::try_from(n).ok()) else {
+            continue;
+        };
+        let Some(layer) = cf_dict_i64(&dict, key_layer) else {
+            continue;
+        };
+        let Some(owner_pid) = cf_dict_i64(&dict, key_owner_pid).and_then(|n| i32::try_from(n).ok())
+        else {
+            continue;
+        };
+        entries.push((id, layer, owner_pid));
+    }
+    let own_pid = i32::try_from(std::process::id()).unwrap_or(0);
+    Some(pick_window_above(&entries, own_pid))
+}
+
+#[cfg(target_os = "macos")]
+fn window_is_on_screen(window_id: u32) -> bool {
+    use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
+
+    let options =
+        CGWindowListOption::OptionIncludingWindow | CGWindowListOption::OptionOnScreenOnly;
+    CGWindowListCopyWindowInfo(options, window_id).is_some_and(|list| list.count() > 0)
+}
+
+fn capture_window(window: &gpui::Window, cx: &App) -> SavedWindow {
+    let display = window.display(cx).map(|d| u64::from(d.id()));
+    let (kind, b) = match window.window_bounds() {
+        WindowBounds::Windowed(b) => (WindowKind::Windowed, b),
+        WindowBounds::Maximized(b) => (WindowKind::Maximized, b),
+        WindowBounds::Fullscreen(b) => (WindowKind::Fullscreen, b),
+    };
+    #[cfg(target_os = "macos")]
+    let (active, minimized, hidden, above_window, topmost) = {
+        use objc2::MainThreadMarker;
+        use objc2_app_kit::NSApplication;
+
+        let app = MainThreadMarker::new().map(NSApplication::sharedApplication);
+        let active = app.as_ref().map_or_else(|| window.is_window_active(), |a| a.isActive());
+        let hidden = app.as_ref().is_some_and(|a| a.isHidden());
+        let ns_window = crate::ui::backdrop::container(window).and_then(|(_, view)| view.window());
+        let minimized = ns_window.as_ref().is_some_and(|w| w.isMiniaturized());
+        let fullscreen = matches!(kind, WindowKind::Fullscreen);
+        let (above_window, topmost) = if !active && !minimized && !hidden && !fullscreen {
+            match ns_window
+                .as_ref()
+                .and_then(|w| u32::try_from(w.windowNumber()).ok())
+                .filter(|&id| id > 0)
+                .and_then(window_above)
+            {
+                Some(WindowAbove::Below(id)) => (Some(id), false),
+                Some(WindowAbove::Topmost) => (None, true),
+                None => (None, false),
+            }
+        } else {
+            (None, false)
+        };
+        (active, minimized, hidden, above_window, topmost)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (active, minimized, hidden, above_window, topmost) =
+        (window.is_window_active(), false, false, None, false);
+
+    SavedWindow {
+        kind,
+        x: f32::from(b.origin.x),
+        y: f32::from(b.origin.y),
+        w: f32::from(b.size.width),
+        h: f32::from(b.size.height),
+        display,
+        active,
+        minimized,
+        hidden,
+        above_window,
+        topmost,
+    }
 }
 
 // ---- Restarting ----------------------------------------------------------------------
@@ -578,41 +975,8 @@ fn restart_inner(
         if let Some(ready) = reply_flushed {
             wait_for_reply(ready, cx.background_executor().timer(REPLY_FLUSH_TIMEOUT)).await;
         }
-        let deadline = Instant::now() + QUIET_TIMEOUT;
-        loop {
-            if cx.update(settled) {
-                break;
-            }
-            if Instant::now() > deadline {
-                log!("[handoff] output didn't settle in time; not restarting");
-                cx.update(resume_all);
-                return;
-            }
-            cx.background_executor().timer(Duration::from_millis(10)).await;
-        }
-        // Note where focus is before the restart screen takes it away.
-        let mut focus = cx.update(|cx| {
-            cx.windows()
-                .first()
-                .and_then(|w| {
-                    w.update(cx, |_, window, cx| plugins::screen::export_focus(window, cx)).ok()
-                })
-                .flatten()
-        });
-        // Cover the window with a picture of itself, so nothing on screen
-        // changes while the code is replaced. Failing that, put up the restart
-        // screen and let it paint first.
-        let raised = curtain::raise(cx).await;
-        if raised.is_none() {
-            cx.update(|cx| {
-                LEAVING.store(true, Ordering::Relaxed);
-                cx.refresh_windows();
-            });
-            cx.background_executor().timer(Duration::from_millis(60)).await;
-        }
-        // The app stayed live while that went up: a conversation may have
-        // started, or a command been queued for a plugin. Settle again; the
-        // last check and the `exec` are one step on the main thread, so
+        // Settle all readers and pending commands; the final `settled()` check
+        // and `hand_over_and_exec` run in the same main-thread `cx.update`, so
         // nothing can start in between.
         let deadline = Instant::now() + QUIET_TIMEOUT;
         let err = loop {
@@ -620,8 +984,14 @@ fn restart_inner(
                 if !settled(cx) {
                     return None;
                 }
-                let handed = raised.as_ref().and_then(curtain::Raised::hand_over);
-                let Err(err) = hand_over_and_exec(&exe, focus.take(), handed, cx);
+                let focus = cx
+                    .windows()
+                    .first()
+                    .and_then(|w| {
+                        w.update(cx, |_, window, cx| plugins::screen::export_focus(window, cx)).ok()
+                    })
+                    .flatten();
+                let Err(err) = hand_over_and_exec(&exe, focus, cx);
                 Some(format!("restart failed: {err}"))
             });
             if let Some(err) = attempt {
@@ -633,14 +1003,7 @@ fn restart_inner(
             cx.background_executor().timer(Duration::from_millis(10)).await;
         };
         log!("[handoff] {err}");
-        cx.update(|cx| {
-            if let Some(raised) = raised {
-                raised.lower();
-            }
-            LEAVING.store(false, Ordering::Relaxed);
-            cx.refresh_windows();
-            resume_all(cx);
-        });
+        cx.update(resume_all);
     })
     .detach();
     Ok(())
@@ -697,7 +1060,6 @@ impl Drop for Inheritable {
 fn hand_over_and_exec(
     exe: &std::path::Path,
     focus: Option<plugins::screen::FocusHandoff>,
-    curtain: Option<curtain::CurtainHandoff>,
     cx: &mut App,
 ) -> Result<Infallible, String> {
     let dir = dir();
@@ -729,27 +1091,10 @@ fn hand_over_and_exec(
     // save (or `save-state` just now) left unsaved, as quitting would.
     plugins::registry::save_all_kv(cx);
     crate::remote::flush_on_exit(cx);
-    let window = cx.windows().first().and_then(|w| {
-        w.update(cx, |_, window, cx| {
-            let display = window.display(cx).map(|d| u64::from(d.id()));
-            let active = window.is_window_active();
-            let (kind, b) = match window.window_bounds() {
-                WindowBounds::Windowed(b) => (WindowKind::Windowed, b),
-                WindowBounds::Maximized(b) => (WindowKind::Maximized, b),
-                WindowBounds::Fullscreen(b) => (WindowKind::Fullscreen, b),
-            };
-            SavedWindow {
-                kind,
-                x: f32::from(b.origin.x),
-                y: f32::from(b.origin.y),
-                w: f32::from(b.size.width),
-                h: f32::from(b.size.height),
-                display,
-                active,
-            }
-        })
-        .ok()
-    });
+    let window = cx
+        .windows()
+        .first()
+        .and_then(|w| w.update(cx, |_, window, cx| capture_window(window, cx)).ok());
     let handoff = Handoff {
         version: VERSION,
         threads,
@@ -763,7 +1108,7 @@ fn hand_over_and_exec(
         exec_at_ms: now_ms(),
         log: crate::log::export(),
         scrolls: plugins::scrolls::export(cx),
-        curtain,
+        curtain: None,
         remote_active: app_state::get(cx).read(cx).remote_active().map(str::to_owned),
         boot: Some(boot_id().to_owned()),
     };
@@ -950,5 +1295,80 @@ mod tests {
             "should finish promptly after short timeout (took {:?})",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn pick_window_above_distinguishes_topmost_from_below() {
+        let own = 1000;
+        // Empty list: lookup succeeded with nothing above us -> Topmost.
+        assert_eq!(pick_window_above(&[], own), WindowAbove::Topmost);
+        // Only own-PID windows -> Topmost.
+        assert_eq!(pick_window_above(&[(10, 0, own), (11, 0, own)], own), WindowAbove::Topmost);
+        // Only non-zero layers (floating, menu bar, desktop) -> Topmost.
+        assert_eq!(
+            pick_window_above(&[(10, 25, 200), (11, 3, 201), (12, -1, 202)], own),
+            WindowAbove::Topmost
+        );
+        // Front-to-back order: multiple normal-layer windows picks the *last*
+        // matching one (the window immediately above ours) -> Below(20).
+        let entries = [
+            (10, 0, 200), // frontmost app
+            (20, 0, 201), // immediately above us
+            (30, 3, 202), // floating overlay (skipped)
+            (40, 0, own), // our own secondary window (skipped)
+        ];
+        assert_eq!(pick_window_above(&entries, own), WindowAbove::Below(20));
+    }
+
+    #[test]
+    fn older_handoff_with_curtain_and_minimal_window_deserializes() {
+        let old = r#"{
+            "version": 1,
+            "threads": [],
+            "processes": [],
+            "plugin_states": {},
+            "session_store": {},
+            "window": {"kind": "Windowed", "x": 10.0, "y": 20.0, "w": 800.0, "h": 600.0},
+            "curtain": {"pid": 4321, "fd": 9, "window": 77}
+        }"#;
+        let handoff: Handoff = serde_json::from_str(old).unwrap();
+        let w = handoff.window.expect("window present");
+        assert!(w.active, "active defaults to true");
+        assert!(!w.minimized);
+        assert!(!w.hidden);
+        assert_eq!(w.above_window, None);
+        assert!(!w.topmost);
+        let curtain = handoff.curtain.expect("legacy curtain present");
+        assert_eq!((curtain.pid, curtain.fd), (4321, 9));
+        // `curtain` is skip_serializing so new handoffs never emit it.
+        let serialized = serde_json::to_string(&handoff).unwrap();
+        assert!(!serialized.contains("\"curtain\""));
+    }
+
+    #[test]
+    fn legacy_curtain_adopt_sets_cloexec_and_dismiss_closes_fd() {
+        use std::{io::Read as _, os::fd::IntoRawFd as _};
+
+        let (mut read, write) = std::io::pipe().unwrap();
+        let fd = write.into_raw_fd();
+        crate::processes::set_cloexec(fd, false);
+        assert!(!cloexec(fd));
+
+        adopt_legacy_curtain(Some(LegacyCurtain { pid: 0, fd }));
+        assert!(cloexec(fd), "adopt_legacy_curtain must set FD_CLOEXEC");
+
+        dismiss_legacy_curtain();
+        assert!(
+            crate::processes::readable(read.as_raw_fd(), 1000).unwrap(),
+            "closing the write end should wake the read end with EOF"
+        );
+        let mut buf = [0u8; 1];
+        assert_eq!(read.read(&mut buf).unwrap(), 0, "dismiss_legacy_curtain must close the fd");
+        // Adopting an invalid fd or stdio fd is ignored safely (never re-adopt
+        // a just-closed fd number that another parallel test might reuse).
+        adopt_legacy_curtain(Some(LegacyCurtain { pid: 0, fd: libc::c_int::MAX }));
+        adopt_legacy_curtain(Some(LegacyCurtain { pid: 0, fd: 2 }));
+        // Calling dismiss again is a safe no-op.
+        dismiss_legacy_curtain();
     }
 }

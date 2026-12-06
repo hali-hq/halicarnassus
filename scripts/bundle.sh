@@ -45,10 +45,6 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp target/release/halicarnassus "$app/Contents/MacOS/halicarnassus"
 # The `hal` CLI threads use to drive the app (the skill points at this copy).
 cp target/release/hal "$app/Contents/MacOS/hal"
-# Covers the window with a picture of itself while the app restarts in place.
-# In Helpers, not MacOS, so macOS doesn't take it for a second copy of the app.
-mkdir -p "$app/Contents/Helpers"
-cp target/release/hal-curtain "$app/Contents/Helpers/hal-curtain"
 cp "assets/$icon.icns" "$app/Contents/Resources/AppIcon.icns"
 # For the About card (`app-info`): plugins draw PNGs, not .icns.
 cp "assets/$png" "$app/Contents/Resources/icon.png"
@@ -180,11 +176,10 @@ sign_bin() {
   codesign "$@" --sign "$identity" "$target"
 }
 
-# Inner executables first (no entitlements needed for `hal` or `hal-curtain`),
+# Inner executables first (no entitlements needed for `hal`),
 # then the outer `.app` bundle (which signs `Contents/MacOS/halicarnassus` and
 # seals `Info.plist` and `Resources/`).
 sign_bin "$app/Contents/MacOS/hal"
-sign_bin "$app/Contents/Helpers/hal-curtain"
 if [ "$hardened" = 1 ]; then
   sign_bin "$app" "assets/entitlements.plist"
 else

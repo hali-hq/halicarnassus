@@ -16,11 +16,6 @@ path = "src/main.rs"
 name = "hal"
 path = "src/bin/hal/main.rs"
 
-# Shows a picture of the window while the app restarts in place (see src/handoff.rs).
-[[bin]]
-name = "hal-curtain"
-path = "src/bin/hal-curtain.rs"
-
 [dependencies]
 # GPUI tracks Zed's main branch; the crates.io release lags by a year.
 # Pinned to a specific commit for reproducible builds — bump deliberately.
@@ -122,13 +117,13 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSArray", "NSGeometry", "NSObject", "NSString", "NSURL", "NSURLRequest", "NSUUID", "NSError", "NSDictionary", "NSKeyValueObserving", "NSJSONSerialization", "NSValue", "NSBundle", "NSProgress", "NSURLResponse", "NSDate", "NSRunLoop"] }
 # Reading WebKit's snapshots straight from their CGImage (`src/ui/webview.rs`), and
 # how long since any input reached the Mac (`screen::mac_input_age`).
-objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage", "CGDataProvider", "CGColorSpace", "CGEventSource", "CGEventTypes"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGImage", "CGDataProvider", "CGColorSpace", "CGEventSource", "CGEventTypes", "CGWindow"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "CALayer", "objc2-core-graphics"] }
 objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView", "WKWebViewConfiguration", "WKNavigationDelegate", "WKNavigation", "WKNavigationAction", "WKUIDelegate", "WKWebsiteDataStore", "WKSnapshotConfiguration", "WKFrameInfo", "WKWindowFeatures", "WKPreferences", "WKFindConfiguration", "WKFindResult", "WKOpenPanelParameters", "WKSecurityOrigin", "WKDownload", "WKDownloadDelegate", "WKNavigationResponse", "objc2-app-kit", "objc2-core-foundation", "block2"] }
 block2 = "0.6"
 # The Keychain (`src/computers/secrets.rs`): already in the tree through gpui.
 objc2-security = { version = "0.3", default-features = false, features = ["std", "SecItem", "SecBase"] }
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFData", "CFDictionary", "CFString", "CFNumber", "CFBase"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFData", "CFDictionary", "CFString", "CFNumber", "CFBase"] }
 raw-window-handle = "0.6"
 # Splitting the app's memory up by VM region for the task manager (`src/usage.rs`).
 mach2 = "0.7"

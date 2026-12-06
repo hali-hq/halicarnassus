@@ -174,6 +174,7 @@ fn main() {
         agent::plugins::init(cx);
         plugins::init(cx);
         if headless {
+            handoff::dismiss_legacy_curtain();
             handoff::mark("plugins started");
             log!("[app] headless: no window; reach it with `hal` and remote clients");
             quit_on_signals(cx);
@@ -207,6 +208,14 @@ fn main() {
                 true,
             ),
         };
+        let defer_reveal = cfg!(target_os = "macos")
+            && restored.is_some()
+            && !matches!(bounds, WindowBounds::Fullscreen(_))
+            && !dev::background()
+            && !dev::float();
+        let hide_on_open = cfg!(target_os = "macos") && (dev::background() || dev::float());
+        let focus = if defer_reveal || hide_on_open { false } else { focus };
+        let show = !defer_reveal && !hide_on_open;
         let window = cx
             .open_window(
                 WindowOptions {
@@ -224,14 +233,16 @@ fn main() {
                     // grips, split dividers) can't be dragged.
                     app_owns_titlebar_drag: true,
                     focus,
+                    show,
                     ..Default::default()
                 },
                 |window, cx| cx.new(|cx| plugins::root::Root::new(window, cx)),
             )
             .expect("failed to open window");
         handoff::mark("window open");
-        let _ = window.update(cx, |_, window, _| handoff::window_opened(window, focus));
-        if focus {
+        if defer_reveal && let Some(restored) = restored {
+            handoff::arm_reveal(window, restored, cx);
+        } else if focus {
             cx.activate(true);
         }
         #[cfg(target_os = "macos")]

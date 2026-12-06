@@ -1087,7 +1087,7 @@ impl Render for Root {
         let ready = cx.global::<PluginRegistry>().ready;
         let restarting = crate::handoff::restart_screen(ready);
         if !restarting {
-            crate::handoff::drew_window(cx);
+            crate::handoff::drew_window();
         }
         let native = restarting || !ready || self.layout.is_none();
         let body = if restarting {
@@ -1176,7 +1176,6 @@ impl Render for Root {
                     .first()
                     .map(|q| deferred(render_approval(q, viewport)).priority(5)),
             )
-            .children(crate::handoff::restart_pill_shown().then(restart_pill))
     }
 }
 
@@ -1227,30 +1226,6 @@ fn quit_notice(text: String) -> AnyElement {
         ),
     )
     .priority(4)
-    .into_any_element()
-}
-
-/// "Restarting…": a pill at the bottom centre of the window, over everything
-/// (clear of the panes' key-hint rows). Drawn only into the picture that
-/// covers a restart in place (see `crate::handoff`), so it goes when that
-/// picture fades.
-fn restart_pill() -> AnyElement {
-    deferred(
-        div().absolute().inset_0().pb(px(48.)).flex().items_end().justify_center().child(
-            div()
-                .px_4()
-                .py_2()
-                .rounded_full()
-                .bg(theme::surface_raised())
-                .border_1()
-                .border_color(theme::border_strong())
-                .shadow_lg()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .child("Restarting…"),
-        ),
-    )
-    .priority(6)
     .into_any_element()
 }
 
