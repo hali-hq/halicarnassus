@@ -13,8 +13,8 @@ use futures::channel::mpsc::UnboundedReceiver;
 use super::{
     plugins::{PluginHandoff, PluginSession},
     protocol::{
-        AgentCommand, AgentEvent, HalTools, IMPORTED_SKILLS_VERSION, ImportedSkills,
-        PermissionMode, StartRequest,
+        AgentCommand, AgentEvent, DeliveryOrigin, HalTools, IMPORTED_SKILLS_VERSION,
+        ImportedSkills, PermissionMode, StartRequest,
     },
 };
 use crate::claude::{ClaudeSession, SessionHandoff};
@@ -169,6 +169,21 @@ impl AgentSession {
             Inner::Claude(session) => session.send(command),
             Inner::Plugin(session) => session.send(&command),
         }
+    }
+
+    /// Carry out a `Send` command correlated with its turn start or steer id, so
+    /// a host-side plugin transport failure reconciles only that exact intent.
+    pub fn send_correlated(&self, command: AgentCommand, origin: DeliveryOrigin) -> Result<()> {
+        match &self.inner {
+            Inner::Claude(session) => session.send(command),
+            Inner::Plugin(session) => session.send_correlated(&command, Some(origin)),
+        }
+    }
+
+    /// Whether this session is backed by a provider plugin (as opposed to the
+    /// legacy native `ClaudeSession`).
+    pub fn is_plugin(&self) -> bool {
+        matches!(self.inner, Inner::Plugin(_))
     }
 
     /// The agent's process id, when the app runs it itself.

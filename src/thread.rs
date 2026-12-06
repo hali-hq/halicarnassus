@@ -524,6 +524,31 @@ type SkillsKey = (PathBuf, String);
 /// How long looked-for skills stay good for the start they were for.
 const SKILLS_FRESH: Duration = Duration::from_secs(60);
 
+/// Upper bound on waiting for a provider plugin to finish loading or probing
+/// `detect()` before giving up on a held message.
+const PROVIDER_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// A held send waiting for its provider plugin to load/probe and (for adopted
+/// sessions) reconcile buffered events.
+struct ProviderPending {
+    id: u64,
+    /// Dropped once [`PROVIDER_READY_TIMEOUT`] fires, while `ProviderPending`
+    /// itself stays active so a later provider change still releases the send.
+    _timeout: Option<Task<()>>,
+}
+
+/// Gate result for non-send commands targeting a live plugin session.
+enum SessionCommandGate {
+    /// Ready to deliver to the session (or there is no plugin session).
+    Ready,
+    /// Provider is still starting up or reconciling buffered events: refuse
+    /// without mutating local state so the caller can retry.
+    Starting(String),
+    /// Provider is definitively unavailable (disabled, failed to load, or
+    /// poisoned): the adopted session cannot be reached again.
+    Dead(String),
+}
+
 impl EventEmitter<ThreadEvent> for Thread {}
 
 pub struct Thread {
@@ -568,6 +593,16 @@ pub struct Thread {
     /// ([`Thread::prepare_skills`]): the outbox id of the message that will
     /// start it. Others wait behind it.
     skills_pending: Option<u64>,
+    /// A message waiting for its provider plugin to load/probe (or for an
+    /// adopted session to reconcile buffered events) before dispatch.
+    provider_pending: Option<ProviderPending>,
+    /// Set briefly when [`Thread::provider_timed_out`] releases a hung
+    /// `detect()` probe so [`Thread::provider_admission`] doesn't re-hold the
+    /// message for another timeout window.
+    provider_wait_expired: bool,
+    /// True on an adopted plugin session until its provider plugin is loaded
+    /// and any buffered/orphaned/`init()`-emitted events have been drained.
+    session_reconciling: bool,
     /// The skills looked for since the last process started, for the next
     /// one.
     skills_prepared: Option<PreparedSkills>,
@@ -936,6 +971,9 @@ impl Thread {
             resume_pending: None,
             resume_prepared: None,
             skills_pending: None,
+            provider_pending: None,
+            provider_wait_expired: false,
+            session_reconciling: false,
             skills_prepared: None,
             session_skills: None,
             worktree: None,
@@ -1581,6 +1619,7 @@ impl Thread {
             self.persist_dirty = true;
         }
         self.session = None;
+        self.session_reconciling = false;
         self.session_skills = None;
         self._events = None;
         self.scheduled = Scheduled::default();
@@ -1638,9 +1677,12 @@ impl Thread {
             Some(Busy::Turn)
         } else if let n @ 1.. = self.tasks.running_in_background() {
             Some(Busy::Tasks(n))
-        } else if !self.outbox.is_empty() || self.skills_pending.is_some() {
-            // Looking for the folder's skills counts as the message waiting
-            // for them.
+        } else if !self.outbox.is_empty()
+            || self.skills_pending.is_some()
+            || self.provider_pending.is_some()
+        {
+            // Looking for the folder's skills or waiting for provider readiness
+            // counts as the message waiting for them.
             Some(Busy::Outbox)
         } else if self.worktree_pending.is_some() || self.worktree_naming.is_some() {
             Some(Busy::Worktree)
@@ -1841,7 +1883,21 @@ impl Thread {
         dispatched_at_ms: Option<u64>,
         user_item: Option<u64>,
     ) -> String {
-        let id = uuid::Uuid::new_v4().to_string();
+        self.begin_turn_with_id(
+            uuid::Uuid::new_v4().to_string(),
+            submitted_at_ms,
+            dispatched_at_ms,
+            user_item,
+        )
+    }
+
+    fn begin_turn_with_id(
+        &mut self,
+        id: String,
+        submitted_at_ms: Option<u64>,
+        dispatched_at_ms: Option<u64>,
+        user_item: Option<u64>,
+    ) -> String {
         self.turns.push(TurnRecord {
             id: id.clone(),
             user_item,
@@ -2004,7 +2060,7 @@ impl Thread {
         .detach();
     }
 
-    fn notice(&mut self, text: impl Into<String>, error: bool) {
+    pub(crate) fn notice(&mut self, text: impl Into<String>, error: bool) {
         if let Err(err) = self.prepare_history() {
             log!("[thread] {err}");
             return;
@@ -2242,8 +2298,16 @@ impl Thread {
             return;
         }
 
-        let result =
-            self.session.as_ref().map(|s| s.send(AgentCommand::Send { content })).unwrap_or(Ok(()));
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let origin = protocol::DeliveryOrigin::TurnStart {
+            turn_id: turn_id.clone(),
+            written_count: wires.len(),
+        };
+        let result = self
+            .session
+            .as_ref()
+            .map(|s| s.send_correlated(AgentCommand::Send { content }, origin))
+            .unwrap_or(Ok(()));
         match result {
             Ok(()) => {
                 if let Some(recap) = &recap {
@@ -2254,7 +2318,8 @@ impl Thread {
                         self.persist_dirty = true;
                     }
                 }
-                let turn_id = self.begin_turn(
+                let turn_id = self.begin_turn_with_id(
+                    turn_id,
                     submitted_at_ms,
                     Some(store::now_unix_ms()),
                     Some(user_item_id),
@@ -2274,6 +2339,7 @@ impl Thread {
             Err(err) => {
                 self.notice(format!("Failed to send message: {err:#}"), true);
                 self.session = None;
+                self.session_reconciling = false;
             }
         }
         cx.emit(ThreadEvent::MetadataChanged);
@@ -2282,7 +2348,7 @@ impl Thread {
 
     /// [`Thread::dispatch_all`]'s messages, unless they can't start a turn
     /// now: mid-turn they steer, one by one; waiting for a worktree, a
-    /// session's transcript or the folder's skills
+    /// session's transcript, provider readiness or the folder's skills
     /// ([`Thread::skills_needed`]), they're held at `place` (the first to go
     /// once it's there).
     fn not_yet(
@@ -2295,32 +2361,83 @@ impl Thread {
         let resume = if self.worktree_pending.is_some()
             || self.resume_pending.is_some()
             || self.skills_pending.is_some()
+            || self.provider_pending.is_some()
         {
             None
-        } else if self.is_running() {
-            for m in messages {
-                self.steer(m.text, m.attachments, m.envelope, m.submitted_at_ms, foreground, cx);
-            }
-            return None;
-        } else if self.session.is_none()
-            && let Some(session_id) = self.resume_to_prepare()
-        {
-            Some(session_id)
-        } else if let Some(key) = self.skills_needed(cx) {
-            // The process this starts waits for the folder's skills.
-            let ids: Vec<u64> = messages
-                .into_iter()
-                .map(|m| {
-                    self.hold(m.text, m.attachments, m.envelope, m.submitted_at_ms, foreground, cx)
-                })
-                .collect();
-            self.held_first(&ids, place);
-            if let Some(&first) = ids.first() {
-                self.prepare_skills(first, key, cx);
-            }
-            return None;
         } else {
-            return Some(messages);
+            match self.provider_admission(cx) {
+                agent::plugins::Readiness::Pending => {
+                    let ids: Vec<u64> = messages
+                        .into_iter()
+                        .map(|m| {
+                            self.hold(
+                                m.text,
+                                m.attachments,
+                                m.envelope,
+                                m.submitted_at_ms,
+                                foreground,
+                                cx,
+                            )
+                        })
+                        .collect();
+                    self.held_first(&ids, place);
+                    if let Some(&first) = ids.first() {
+                        self.prepare_provider(first, cx);
+                    }
+                    return None;
+                }
+                agent::plugins::Readiness::Unavailable(_) if self.session.is_some() => {
+                    self.retire_unavailable_session(cx);
+                    if self.session.is_none()
+                        && let Some(session_id) = self.resume_to_prepare()
+                    {
+                        Some(session_id)
+                    } else {
+                        return Some(messages);
+                    }
+                }
+                agent::plugins::Readiness::Ready | agent::plugins::Readiness::Unavailable(_) => {
+                    if self.is_running() {
+                        for m in messages {
+                            self.steer(
+                                m.text,
+                                m.attachments,
+                                m.envelope,
+                                m.submitted_at_ms,
+                                foreground,
+                                cx,
+                            );
+                        }
+                        return None;
+                    } else if self.session.is_none()
+                        && let Some(session_id) = self.resume_to_prepare()
+                    {
+                        Some(session_id)
+                    } else if let Some(key) = self.skills_needed(cx) {
+                        // The process this starts waits for the folder's skills.
+                        let ids: Vec<u64> = messages
+                            .into_iter()
+                            .map(|m| {
+                                self.hold(
+                                    m.text,
+                                    m.attachments,
+                                    m.envelope,
+                                    m.submitted_at_ms,
+                                    foreground,
+                                    cx,
+                                )
+                            })
+                            .collect();
+                        self.held_first(&ids, place);
+                        if let Some(&first) = ids.first() {
+                            self.prepare_skills(first, key, cx);
+                        }
+                        return None;
+                    } else {
+                        return Some(messages);
+                    }
+                }
+            }
         };
         let ids: Vec<u64> = messages
             .into_iter()
@@ -2390,9 +2507,13 @@ impl Thread {
                 cx,
             );
         };
+        let id = self.next_outgoing_id;
+        let origin = protocol::DeliveryOrigin::Steer { outgoing_id: id };
         let wire = wire_text(&text, &envelope);
         let written = message_content(&wire, &attachments).and_then(|content| {
-            session.send(AgentCommand::Send { content }).map_err(|err| format!("{err:#}"))
+            session
+                .send_correlated(AgentCommand::Send { content }, origin)
+                .map_err(|err| format!("{err:#}"))
         });
         if let Err(err) = written {
             self.notice(format!("Failed to send message: {err}"), true);
@@ -2403,7 +2524,6 @@ impl Thread {
             self.set_background(false, cx);
         }
         self.quiet_turn &= envelope.quiet;
-        let id = self.next_outgoing_id;
         self.next_outgoing_id += 1;
         self.outbox.push(Outgoing {
             id,
@@ -2625,6 +2745,232 @@ impl Thread {
         if !self.send_held(id, cx) {
             // Nothing waits for them any more: the next start looks again.
             self.skills_prepared = None;
+        }
+    }
+
+    /// Clear `session_reconciling` once an adopted plugin session's provider is
+    /// loaded and all buffered/orphaned/`init()`-emitted events have been
+    /// handled (or the session has already ended).
+    fn reconcile_adopted_if_ready(&mut self, cx: &App) {
+        if !self.session_reconciling {
+            return;
+        }
+        match &self.session {
+            Some(session) if session.is_plugin() => {
+                if agent::plugins::loaded(session.provider(), cx) && self.is_quiet() {
+                    self.session_reconciling = false;
+                }
+            }
+            _ => self.session_reconciling = false,
+        }
+    }
+
+    /// Retire a live/adopted plugin session locally when its provider plugin is
+    /// definitively unavailable (disabled, failed to load, or poisoned), matching
+    /// `AgentEvent::Exited` cleanup so the thread is never wedged in `Working…`.
+    fn retire_unavailable_session(&mut self, cx: &mut Context<Self>) {
+        self.session = None;
+        self.session_reconciling = false;
+        self.recap_in_flight = false;
+        self.session_skills = None;
+        self.turn_took_input = false;
+        self.turn_usage = None;
+        self._events = None;
+        self.scheduled = Scheduled::default();
+        self.generation += 1;
+        if let Some(turn) = self.active_turn_mut() {
+            turn.turn_usage_reported = false;
+        }
+        if self.active_turn.is_some() {
+            self.finish_active_turn(None, store::now_unix_ms(), TurnStatus::Interrupted);
+            self.tokens_touched();
+        }
+        if self.tasks.session_ended() {
+            self.persist_dirty = true;
+            cx.emit(ThreadEvent::MetadataChanged);
+        }
+        self.requeue_unread();
+        self.finish_streaming();
+        self.resolve_pending_permissions(false);
+        self.set_running(false, cx);
+    }
+
+    /// Shared provider admission check for both adopted and non-adopted
+    /// threads. Reconciles adopted-session buffered events before admitting new
+    /// input, and waits for a configured preferred provider rather than
+    /// silently falling back while it is still loading or probing.
+    fn provider_admission(&mut self, cx: &App) -> agent::plugins::Readiness {
+        self.reconcile_adopted_if_ready(cx);
+        let readiness = if let Some(session) = &self.session {
+            if !session.is_plugin() {
+                agent::plugins::Readiness::Ready
+            } else {
+                let provider = session.provider();
+                if self.session_reconciling {
+                    if agent::plugins::loaded(provider, cx) {
+                        // Provider loaded, still draining buffered/orphaned/`init()` events.
+                        agent::plugins::Readiness::Pending
+                    } else {
+                        match agent::plugins::single_provider_readiness(provider, cx) {
+                            agent::plugins::Readiness::Unavailable(err) => {
+                                agent::plugins::Readiness::Unavailable(err)
+                            }
+                            _ => agent::plugins::Readiness::Pending,
+                        }
+                    }
+                } else if agent::plugins::loaded(provider, cx) {
+                    agent::plugins::Readiness::Ready
+                } else {
+                    agent::plugins::single_provider_readiness(provider, cx)
+                }
+            }
+        } else {
+            let explicit = self
+                .provider
+                .clone()
+                .or_else(|| self.model.as_deref().and_then(agent::plugins::provider_of));
+            agent::plugins::readiness(explicit.as_deref(), &self.cwd, cx)
+        };
+        if self.provider_wait_expired && matches!(readiness, agent::plugins::Readiness::Pending) {
+            let provider = self.effective_provider(cx);
+            let label = agent::plugins::name(provider.as_deref());
+            return agent::plugins::Readiness::Unavailable(format!(
+                "{label} didn't finish starting up in time."
+            ));
+        }
+        readiness
+    }
+
+    /// True while plugin startup or a relevant provider build is still in
+    /// progress (bounded system phases that always signal `plugins_changed`
+    /// when done), as opposed to a loaded provider whose `detect()` probe is
+    /// still `loading: true`.
+    fn provider_still_loading_plugins(&self, cx: &App) -> bool {
+        if crate::plugins::registry::plugins_starting(cx) {
+            return true;
+        }
+        let target = self
+            .session
+            .as_ref()
+            .filter(|s| s.is_plugin())
+            .map(|s| s.provider().to_owned())
+            .or_else(|| self.provider.clone())
+            .or_else(|| self.model.as_deref().and_then(agent::plugins::provider_of));
+        match target {
+            Some(id) => crate::plugins::registry::provider_building(&id, cx),
+            None => crate::plugins::registry::any_provider_building(cx),
+        }
+    }
+
+    /// Classify whether the live plugin session (if any) is ready, still
+    /// starting up/reconciling, or backed by a definitively unavailable provider.
+    fn session_command_gate(&mut self, cx: &App) -> SessionCommandGate {
+        self.reconcile_adopted_if_ready(cx);
+        let Some(session) = &self.session else {
+            return SessionCommandGate::Ready;
+        };
+        if !session.is_plugin() {
+            return SessionCommandGate::Ready;
+        }
+        let provider = session.provider();
+        if !self.session_reconciling && agent::plugins::loaded(provider, cx) {
+            return SessionCommandGate::Ready;
+        }
+        let label = agent::plugins::name(Some(provider));
+        if agent::plugins::loaded(provider, cx)
+            || crate::plugins::registry::plugins_starting(cx)
+            || crate::plugins::registry::provider_building(provider, cx)
+        {
+            SessionCommandGate::Starting(format!(
+                "{label} is still starting up. Try again in a moment."
+            ))
+        } else {
+            SessionCommandGate::Dead(format!("The {label} provider isn't running."))
+        }
+    }
+
+    fn prepare_provider(&mut self, id: u64, cx: &mut Context<Self>) {
+        let timeout = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PROVIDER_READY_TIMEOUT).await;
+            this.update(cx, |thread, cx| thread.provider_timed_out(cx)).ok();
+        });
+        self.provider_pending = Some(ProviderPending { id, _timeout: Some(timeout) });
+        self.persist_dirty = true;
+    }
+
+    /// Whether a message is waiting for its provider plugin to load/probe or
+    /// reconcile adopted-session events.
+    pub fn has_provider_pending(&self) -> bool {
+        self.provider_pending.is_some()
+    }
+
+    /// Whether a message is waiting on any async prerequisite before dispatch
+    /// (worktree creation, resume preparation, skills lookup, or provider
+    /// readiness).
+    pub fn has_pending_dispatch(&self) -> bool {
+        self.worktree_pending.is_some()
+            || self.resume_pending.is_some()
+            || self.skills_pending.is_some()
+            || self.provider_pending.is_some()
+    }
+
+    /// Re-check provider readiness after plugins/providers change or after
+    /// adopted-session buffered events finish draining.
+    pub fn check_provider_ready(&mut self, cx: &mut Context<Self>) {
+        if self.provider_pending.is_none() {
+            self.reconcile_adopted_if_ready(cx);
+            return;
+        }
+        match self.provider_admission(cx) {
+            agent::plugins::Readiness::Pending => {}
+            agent::plugins::Readiness::Ready | agent::plugins::Readiness::Unavailable(_) => {
+                let Some(pending) = self.provider_pending.take() else { return };
+                self.persist_dirty = true;
+                self.send_held(pending.id, cx);
+            }
+        }
+    }
+
+    fn provider_timed_out(&mut self, cx: &mut Context<Self>) {
+        if self.provider_pending.is_none() {
+            return;
+        }
+        match self.provider_admission(cx) {
+            agent::plugins::Readiness::Ready | agent::plugins::Readiness::Unavailable(_) => {
+                let Some(pending) = self.provider_pending.take() else { return };
+                self.persist_dirty = true;
+                self.send_held(pending.id, cx);
+            }
+            agent::plugins::Readiness::Pending => {
+                if self.provider_still_loading_plugins(cx) {
+                    // Plugin startup or a provider build is still running and
+                    // will fire `plugins_changed`: keep `provider_pending`
+                    // (dropping only the timer) so the send still releases.
+                    if let Some(pending) = &mut self.provider_pending {
+                        pending._timeout = None;
+                    }
+                    self.persist_dirty = true;
+                    let provider = self.effective_provider(cx);
+                    let label = agent::plugins::name(provider.as_deref());
+                    self.notice(
+                        format!(
+                            "{label} is still starting up; your message is queued and will send once it's ready."
+                        ),
+                        true,
+                    );
+                    cx.emit(ThreadEvent::MetadataChanged);
+                    cx.notify();
+                } else {
+                    // Plugins are loaded and only a `detect()` probe is still
+                    // outstanding: stop waiting so a hung probe cannot stall
+                    // the thread or `hal thread send --wait` forever.
+                    let Some(pending) = self.provider_pending.take() else { return };
+                    self.persist_dirty = true;
+                    self.provider_wait_expired = true;
+                    self.send_held(pending.id, cx);
+                    self.provider_wait_expired = false;
+                }
+            }
         }
     }
 
@@ -2923,6 +3269,11 @@ impl Thread {
             return;
         };
         let outgoing = self.outbox.remove(ix);
+        if self.provider_pending.is_some()
+            && !self.outbox.iter().any(|o| o.state == OutgoingState::Queued)
+        {
+            self.provider_pending = None;
+        }
         self.persist_dirty = true;
         self.dispatch_with(
             outgoing.text,
@@ -2942,6 +3293,11 @@ impl Thread {
     ) -> Option<(String, Vec<Attachment>)> {
         let ix = self.outbox.iter().position(|o| o.id == id && o.state == OutgoingState::Queued)?;
         let outgoing = self.outbox.remove(ix);
+        if self.provider_pending.is_some()
+            && !self.outbox.iter().any(|o| o.state == OutgoingState::Queued)
+        {
+            self.provider_pending = None;
+        }
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
@@ -3074,9 +3430,20 @@ impl Thread {
         }
     }
 
-    pub fn interrupt(&mut self, cx: &mut Context<Self>) {
+    pub fn interrupt(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         if !self.is_running() {
-            return;
+            return Ok(());
+        }
+        match self.session_command_gate(cx) {
+            SessionCommandGate::Ready => {}
+            SessionCommandGate::Starting(msg) => return Err(msg),
+            SessionCommandGate::Dead(msg) => {
+                self.retire_unavailable_session(cx);
+                self.notice(msg, true);
+                cx.emit(ThreadEvent::MetadataChanged);
+                cx.notify();
+                return Ok(());
+            }
         }
         if let Some(turn) = self.active_turn_mut() {
             turn.interrupted = true;
@@ -3090,41 +3457,68 @@ impl Thread {
             self.notice(format!("Interrupt failed: {err:#}"), true);
         }
         cx.notify();
+        Ok(())
     }
 
     /// Stop one of the session's tasks (see [`crate::background`]).
-    pub fn stop_task(&mut self, task_id: &str, cx: &mut Context<Self>) {
+    pub fn stop_task(&mut self, task_id: &str, cx: &mut Context<Self>) -> Result<(), String> {
         let running = self.tasks.get(task_id).is_some_and(|t| t.is_running());
         if !running {
-            return;
+            return Ok(());
         }
-        let Some(session) = &self.session else { return };
+        match self.session_command_gate(cx) {
+            SessionCommandGate::Ready => {}
+            SessionCommandGate::Starting(msg) => return Err(msg),
+            SessionCommandGate::Dead(msg) => {
+                self.retire_unavailable_session(cx);
+                self.notice(msg, true);
+                cx.emit(ThreadEvent::MetadataChanged);
+                cx.notify();
+                return Ok(());
+            }
+        }
+        let Some(session) = &self.session else { return Ok(()) };
         if let Err(err) = session.send(AgentCommand::StopTask { task_id: task_id.to_owned() }) {
             self.notice(format!("Couldn't stop the task: {err:#}"), true);
             cx.notify();
         }
+        Ok(())
     }
 
     /// Run `model` from now on (`None`: the provider's default). Another
     /// provider's model hands a thread that has started over to that
     /// provider (see [`Thread::hand_over`]) without asking: callers that
     /// act for the user ask first (the composer's model menu does).
-    pub fn set_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
+    pub fn set_model(
+        &mut self,
+        model: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let model = model
             .map(agent::plugins::qualify_model)
             .or_else(|| self.provider.as_ref().map(|id| format!("{id}:default")));
         if self.model == model {
-            return;
+            return Ok(());
         }
         // The model says which provider runs the thread: until it starts,
         // just that; after, it's handed over.
         let provider = model.as_deref().and_then(agent::plugins::provider_of);
+        if provider == self.provider {
+            match self.session_command_gate(cx) {
+                SessionCommandGate::Ready => {}
+                SessionCommandGate::Starting(msg) => return Err(msg),
+                SessionCommandGate::Dead(msg) => {
+                    self.retire_unavailable_session(cx);
+                    self.notice(msg, true);
+                }
+            }
+        }
         if provider != self.provider {
             if self.has_started() {
                 if let Err(err) = self.hand_over(provider, model.as_deref()) {
                     self.notice(err, true);
                     cx.notify();
-                    return;
+                    return Ok(());
                 }
             } else {
                 self.provider = provider;
@@ -3145,11 +3539,13 @@ impl Thread {
         if let Some(effort) = &self.effort
             && let Some(levels) = effort_levels(self.model.as_deref())
             && !levels.contains(effort)
+            && let Err(err) = self.set_effort(None, cx)
         {
-            self.set_effort(None, cx);
+            log!("[thread {}] couldn't clear effort after model switch: {err}", self.id);
         }
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
+        Ok(())
     }
 
     /// Give the thread a title of the user's choosing. Blank is ignored. A
@@ -3165,9 +3561,21 @@ impl Thread {
         cx.notify();
     }
 
-    pub fn set_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
+    pub fn set_effort(
+        &mut self,
+        effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         if self.effort == effort {
-            return;
+            return Ok(());
+        }
+        match self.session_command_gate(cx) {
+            SessionCommandGate::Ready => {}
+            SessionCommandGate::Starting(msg) => return Err(msg),
+            SessionCommandGate::Dead(msg) => {
+                self.retire_unavailable_session(cx);
+                self.notice(msg, true);
+            }
         }
         self.effort = effort;
         self.persist_dirty = true;
@@ -3178,11 +3586,20 @@ impl Thread {
         }
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
+        Ok(())
     }
 
-    pub fn set_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
+    pub fn set_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) -> Result<(), String> {
         if self.mode == mode {
-            return;
+            return Ok(());
+        }
+        match self.session_command_gate(cx) {
+            SessionCommandGate::Ready => {}
+            SessionCommandGate::Starting(msg) => return Err(msg),
+            SessionCommandGate::Dead(msg) => {
+                self.retire_unavailable_session(cx);
+                self.notice(msg, true);
+            }
         }
         if mode == PermissionMode::Plan {
             self.mode_before_plan = Some(self.mode);
@@ -3197,6 +3614,7 @@ impl Thread {
         cx.emit(ThreadEvent::ModeChosen(mode));
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
+        Ok(())
     }
 
     /// Answer a pending permission prompt on the tool at `item_ix`.
@@ -3206,12 +3624,24 @@ impl Thread {
         allow: bool,
         remember: bool,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), String> {
+        let pending = matches!(
+            self.items.get(item_ix),
+            Some(Item { kind: ItemKind::Tool(tool), .. })
+                if matches!(tool.permission, Some(PermissionState::Pending(_)))
+        );
+        if !pending {
+            return Ok(());
+        }
+        match self.session_command_gate(cx) {
+            SessionCommandGate::Ready => {}
+            SessionCommandGate::Starting(msg) | SessionCommandGate::Dead(msg) => return Err(msg),
+        }
         let Some(Item { kind: ItemKind::Tool(tool), .. }) = self.items.get_mut(item_ix) else {
-            return;
+            return Ok(());
         };
         let Some(PermissionState::Pending(request)) = tool.permission.take() else {
-            return;
+            return Ok(());
         };
         let result = match &self.session {
             Some(session) if allow => session.send(AgentCommand::Allow {
@@ -3239,6 +3669,7 @@ impl Thread {
             self.notice(format!("Couldn't deliver permission answer: {err:#}"), true);
         }
         cx.notify();
+        Ok(())
     }
 
     /// Answer a pending AskUserQuestion with `(question, answer)` pairs.
@@ -3247,12 +3678,24 @@ impl Thread {
         item_ix: usize,
         answers: Vec<(String, String)>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Result<(), String> {
+        let pending = matches!(
+            self.items.get(item_ix),
+            Some(Item { kind: ItemKind::Tool(tool), .. })
+                if matches!(tool.permission, Some(PermissionState::Pending(_)))
+        );
+        if !pending {
+            return Ok(());
+        }
+        match self.session_command_gate(cx) {
+            SessionCommandGate::Ready => {}
+            SessionCommandGate::Starting(msg) | SessionCommandGate::Dead(msg) => return Err(msg),
+        }
         let Some(Item { kind: ItemKind::Tool(tool), .. }) = self.items.get_mut(item_ix) else {
-            return;
+            return Ok(());
         };
         let Some(PermissionState::Pending(request)) = tool.permission.take() else {
-            return;
+            return Ok(());
         };
         let mut input = request.input.clone();
         if let Some(obj) = input.as_object_mut() {
@@ -3277,6 +3720,7 @@ impl Thread {
         }
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
+        Ok(())
     }
 
     /// Dev hook: approve every pending permission prompt once.
@@ -3288,7 +3732,9 @@ impl Thread {
             })
             .collect();
         for ix in pending {
-            self.answer_permission(ix, true, false, cx);
+            if let Err(err) = self.answer_permission(ix, true, false, cx) {
+                log!("[dev] approve_all: {err}");
+            }
         }
     }
 
@@ -3525,9 +3971,12 @@ impl Thread {
                     for event in batch {
                         thread.handle_event(generation, event, cx);
                     }
+                    handled.fetch_add(count, std::sync::atomic::Ordering::AcqRel);
+                    if thread.session_reconciling || thread.provider_pending.is_some() {
+                        thread.check_provider_ready(cx);
+                    }
                     cx.notify();
                 });
-                handled.fetch_add(count, std::sync::atomic::Ordering::AcqRel);
                 if alive.is_err() {
                     break;
                 }
@@ -3619,7 +4068,9 @@ impl Thread {
             Handoff::Claude(_) => agent::CLAUDE.to_owned(),
             Handoff::Plugin(p) => p.plugin.clone(),
         });
+        let is_plugin_handoff = matches!(handed, Handoff::Plugin(_));
         let (session, events) = AgentSession::adopt(handed);
+        self.session_reconciling = is_plugin_handoff;
         self.process_cost = handoff.process_cost;
         self.process_resumed = handoff.process_resumed;
         self.stderr_tail = handoff.stderr_tail.into();
@@ -3945,6 +4396,76 @@ impl Thread {
                 let agent = agent::plugins::name(self.provider.as_deref());
                 self.notice(format!("{agent} rejected `{command}`: {error}"), true);
             }
+            AgentEvent::DeliveryFailed { command: _, error, origin } => {
+                let agent = agent::plugins::name(self.provider.as_deref());
+                match origin {
+                    protocol::DeliveryOrigin::TurnStart { turn_id, written_count } => {
+                        self.notice(
+                            format!("Couldn't deliver your message to {agent}: {error}"),
+                            true,
+                        );
+                        if self.active_turn.as_deref() == Some(turn_id.as_str()) {
+                            self.session = None;
+                            self.session_reconciling = false;
+                            self._events = None;
+                            self.recap_in_flight = false;
+                            self.batch_tail = None;
+                            let mut to_remove = written_count;
+                            for ix in (0..self.written.len()).rev() {
+                                if to_remove == 0 {
+                                    break;
+                                }
+                                if self.written[ix].id.is_none() {
+                                    self.written.remove(ix);
+                                    to_remove -= 1;
+                                }
+                            }
+                            self.finish_streaming();
+                            self.finish_active_turn(None, store::now_unix_ms(), TurnStatus::Error);
+                            self.tokens.turn_ended();
+                            self.tokens_touched();
+                            self.resolve_pending_permissions(false);
+                            self.set_running(false, cx);
+                            cx.emit(ThreadEvent::MetadataChanged);
+                        }
+                    }
+                    protocol::DeliveryOrigin::Steer { outgoing_id } => {
+                        if let Some(ix) =
+                            self.written.iter().position(|w| w.id == Some(outgoing_id))
+                        {
+                            self.written.remove(ix);
+                        }
+                        let mut requeued = false;
+                        if let Some(outgoing) = self
+                            .outbox
+                            .iter_mut()
+                            .find(|o| o.id == outgoing_id && o.state == OutgoingState::Steering)
+                        {
+                            outgoing.state = OutgoingState::Queued;
+                            self.persist_dirty = true;
+                            requeued = true;
+                            cx.emit(ThreadEvent::MetadataChanged);
+                        }
+                        if self.is_running() && requeued {
+                            self.notice(
+                                format!(
+                                    "Couldn't deliver your message to {agent} ({error}); it's queued for after this turn."
+                                ),
+                                true,
+                            );
+                        } else {
+                            self.notice(
+                                format!("Couldn't deliver your message to {agent}: {error}"),
+                                true,
+                            );
+                            if requeued && !self.is_running() {
+                                let batch = self.take_queued_batch();
+                                self.dispatch_all(batch, Place::First, Foreground::Keep, cx);
+                            }
+                        }
+                    }
+                }
+            }
             AgentEvent::ContextUsage(usage) => {
                 self.context_poll.in_flight = None;
                 self.context_poll.last_update = Some(Instant::now());
@@ -4084,6 +4605,7 @@ impl Thread {
             AgentEvent::ProcessStarted { .. } => {}
             AgentEvent::Exited { code } => {
                 self.session = None;
+                self.session_reconciling = false;
                 self.recap_in_flight = false;
                 self.session_skills = None;
                 self.turn_took_input = false;
@@ -4920,7 +5442,7 @@ mod tests {
             let thread = cx.new(|_| started_on_claude());
             thread.update(cx, |t, cx| {
                 t.work_dir = Some("/repo/.hal/worktrees/w".into());
-                t.set_model(Some("hal.codex:gpt-5.5".into()), cx);
+                t.set_model(Some("hal.codex:gpt-5.5".into()), cx).unwrap();
                 assert_eq!(t.provider.as_deref(), Some("hal.codex"));
                 assert_eq!(t.model.as_deref(), Some("hal.codex:gpt-5.5"));
                 assert_eq!(t.session_id, None);
@@ -4950,7 +5472,7 @@ mod tests {
         app.update(|cx| {
             let thread = cx.new(|_| started_on_claude());
             thread.update(cx, |t, cx| {
-                t.set_model(Some("hal.codex:gpt-5.5".into()), cx);
+                t.set_model(Some("hal.codex:gpt-5.5".into()), cx).unwrap();
                 let failed = || TurnResult { is_error: true, ..Default::default() };
                 // The process exits before the agent answers: it goes again.
                 t.recap_in_flight = true;
@@ -4991,7 +5513,7 @@ mod tests {
             let thread = cx.new(|_| started_on_claude());
             thread.update(cx, |t, cx| {
                 t.status = ThreadStatus::Running;
-                t.set_model(Some("hal.codex:gpt-5.5".into()), cx);
+                t.set_model(Some("hal.codex:gpt-5.5".into()), cx).unwrap();
                 assert_eq!(t.provider.as_deref(), Some("hal.claude"));
                 assert_eq!(t.session_id.as_deref(), Some("s1"));
                 assert!(t.past_sessions.is_empty() && !t.handover_pending);
@@ -6610,7 +7132,7 @@ mod tests {
                 assert!(users(t).is_empty());
 
                 // Answering doesn't end the turn: it still waits.
-                t.answer_permission(ask, true, false, cx);
+                t.answer_permission(ask, true, false, cx).unwrap();
                 assert!(!t.has_pending_permission());
                 assert_eq!(t.outbox.len(), 1);
 
@@ -6638,7 +7160,7 @@ mod tests {
                 t.set_running(true, cx);
                 t.push(pending_question("q1"));
                 t.queue_from("Later".into(), Vec::new(), None, cx);
-                t.interrupt(cx);
+                t.interrupt(cx).unwrap();
                 assert!(!t.has_pending_permission());
                 let stopped = TurnResult {
                     subtype: "error_during_execution".into(),
@@ -6922,6 +7444,596 @@ mod tests {
                     cx,
                 );
                 assert!(t.background, "failed send must not promote a background thread");
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn send_held_while_provider_starting_without_parking_in_plugin_outbox(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let provider = "test.held-startup";
+        cx.update(|cx| {
+            cx.default_global::<crate::plugins::config::UiConfig>();
+            cx.set_global(crate::plugins::registry::PluginRegistry::default());
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some(format!("{provider}:m1")),
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.send("hello after restart".into(), Vec::new(), cx);
+                assert!(t.has_provider_pending());
+                assert!(t.has_pending_dispatch());
+                assert_eq!(t.outbox.len(), 1);
+                assert_eq!(t.outbox[0].state, OutgoingState::Queued);
+                assert_eq!(t.item_count(), 0, "must not push User or error notice while pending");
+                assert!(
+                    !agent::plugins::commands_pending(),
+                    "must not park unready commands in agent::plugins::OUTBOX"
+                );
+            });
+
+            // Plugins finish loading, but provider detect() is still running.
+            cx.global_mut::<crate::plugins::registry::PluginRegistry>().ready = true;
+            agent::plugins::load_for_test(provider);
+            agent::plugins::provide(
+                provider,
+                r#"{"name":"TestHeld","loading":true,"available":false}"#,
+            )
+            .unwrap();
+            thread.update(cx, |t, cx| {
+                t.check_provider_ready(cx);
+                assert!(t.has_provider_pending(), "still waiting on detect() probe");
+                assert_eq!(t.outbox.len(), 1);
+                assert_eq!(t.item_count(), 0);
+            });
+
+            // Provider becomes definitively unavailable -> dispatches via start_session error path
+            // (consistent with an immediate send, never stranding the message in outbox).
+            agent::plugins::provide(
+                provider,
+                r#"{"name":"TestHeld","loading":false,"available":false}"#,
+            )
+            .unwrap();
+            thread.update(cx, |t, cx| {
+                t.check_provider_ready(cx);
+                assert!(!t.has_provider_pending());
+                assert!(!t.has_pending_dispatch());
+                assert!(
+                    t.outbox.is_empty(),
+                    "unavailable provider must not strand message in outbox"
+                );
+                assert_eq!(users(t), ["hello after restart"]);
+                assert!(matches!(
+                    t.items.last().map(|i| &i.kind),
+                    Some(ItemKind::Notice { error: true, .. })
+                ));
+            });
+
+            agent::plugins::unload_for_test(provider);
+            agent::plugins::forget(provider);
+        });
+    }
+
+    fn plugin_handoff(
+        thread_id: &str,
+        provider: &str,
+        session_id: &str,
+        held: Vec<AgentEvent>,
+        running_for_ms: Option<u64>,
+    ) -> ThreadHandoff {
+        ThreadHandoff {
+            id: thread_id.to_owned(),
+            pending_title: None,
+            session: None,
+            plugin: Some(agent::plugins::PluginHandoff {
+                plugin: provider.to_owned(),
+                id: session_id.to_owned(),
+                thread: thread_id.to_owned(),
+                cwd: "/repo".into(),
+                held,
+                pid: 0,
+                echoes: false,
+            }),
+            running_for_ms,
+            process_cost: 0.0,
+            process_resumed: false,
+            stderr_tail: Vec::new(),
+            current_message: String::new(),
+            block_items: Vec::new(),
+            streamed: Vec::new(),
+            partial_inputs: Vec::new(),
+            resolved_model: None,
+            restart_after_turn: false,
+            mode_before_plan: None,
+            written: Vec::new(),
+            written_text: Vec::new(),
+            request_started: None,
+            scheduled: Scheduled::default(),
+            open_message: OpenMessage::default(),
+            turn_usage: None,
+            active_turn: None,
+            recap_in_flight: false,
+        }
+    }
+
+    #[gpui::test]
+    fn adopted_session_reconciles_buffered_exited_before_admitting_send(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let provider = "test.adopted-reconcile";
+        let thread = cx.update(|cx| {
+            cx.default_global::<crate::plugins::config::UiConfig>();
+            cx.set_global(crate::plugins::registry::PluginRegistry::default());
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some(format!("{provider}:m1")),
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                let handoff = plugin_handoff(
+                    &t.id,
+                    provider,
+                    "sess-reconcile",
+                    vec![AgentEvent::Exited { code: Some(0) }],
+                    Some(200),
+                );
+                t.adopt(handoff, cx);
+                assert!(t.session.is_some());
+                assert!(t.session_reconciling);
+                assert!(t.is_running());
+
+                // Send arrives before plugin loads and before buffered Exited is drained.
+                t.send("follow up".into(), Vec::new(), cx);
+                assert!(t.has_provider_pending());
+                assert_eq!(t.outbox.len(), 1);
+                assert_eq!(t.outbox[0].state, OutgoingState::Queued);
+            });
+            // Provider loads and becomes available.
+            cx.global_mut::<crate::plugins::registry::PluginRegistry>().ready = true;
+            agent::plugins::load_for_test(provider);
+            agent::plugins::provide(
+                provider,
+                r#"{"name":"TestAdopt","loading":false,"available":true,"models":[{"value":"m1"}]}"#,
+            )
+            .unwrap();
+            thread
+        });
+        // Let Thread::_events drain the buffered Exited event and trigger reconciliation.
+        cx.run_until_parked();
+        cx.update(|cx| {
+            thread.read_with(cx, |t, _| {
+                assert!(!t.session_reconciling);
+                assert!(!t.has_provider_pending());
+                assert!(t.outbox.is_empty(), "held send must be dispatched after Exited");
+                assert_eq!(users(t), ["follow up"]);
+                assert!(t.session.is_none());
+            });
+            agent::plugins::unload_for_test(provider);
+            agent::plugins::forget(provider);
+        });
+    }
+
+    #[gpui::test]
+    fn non_send_commands_refuse_before_mutating_while_adopted_provider_unloaded(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let provider = "test.unloaded-cmd";
+        cx.update(|cx| {
+            cx.default_global::<crate::plugins::config::UiConfig>();
+            cx.set_global(crate::plugins::registry::PluginRegistry::default());
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some(format!("{provider}:m1")),
+                    Some("medium".into()),
+                    PermissionMode::Auto,
+                    Some(provider.into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                let handoff =
+                    plugin_handoff(&t.id, provider, "sess-unloaded", Vec::new(), Some(100));
+                t.adopt(handoff, cx);
+                t.begin_turn(None, None, None);
+                let perm_ix = t.push(ItemKind::Tool(Box::new(ToolCall {
+                    id: "t-perm".into(),
+                    name: "Bash".into(),
+                    input: serde_json::json!({"command":"ls"}),
+                    partial_input: String::new(),
+                    output: None,
+                    permission: Some(PermissionState::Pending(
+                        serde_json::from_value(serde_json::json!({
+                            "request_id": "r-perm",
+                            "tool_name": "Bash",
+                            "tool_use_id": "t-perm",
+                            "input": {},
+                        }))
+                        .unwrap(),
+                    )),
+                    answers: None,
+                    expanded: false,
+                    subagent: Vec::new(),
+                })));
+                let q_ix = t.push(pending_question("t-q"));
+
+                assert!(t.answer_permission(perm_ix, true, false, cx).is_err());
+                assert!(matches!(
+                    &t.items[perm_ix].kind,
+                    ItemKind::Tool(tool) if matches!(tool.permission, Some(PermissionState::Pending(_)))
+                ));
+
+                assert!(t.answer_question(q_ix, vec![("Q".into(), "A".into())], cx).is_err());
+                assert!(matches!(
+                    &t.items[q_ix].kind,
+                    ItemKind::Tool(tool) if matches!(tool.permission, Some(PermissionState::Pending(_))) && tool.answers.is_none()
+                ));
+
+                assert!(t.interrupt(cx).is_err());
+                assert!(!t.turns[0].interrupted);
+                assert!(t.has_pending_permission());
+
+                assert!(t.set_mode(PermissionMode::Plan, cx).is_err());
+                assert_eq!(t.mode, PermissionMode::Auto);
+
+                assert!(t.set_effort(Some("high".into()), cx).is_err());
+                assert_eq!(t.effort.as_deref(), Some("medium"));
+
+                assert!(t.set_model(Some(format!("{provider}:m2")), cx).is_err());
+                assert_eq!(t.model.as_deref(), Some("test.unloaded-cmd:m1"));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn adopted_running_session_with_unavailable_provider_retires_on_send_and_interrupt(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let provider = "test.dead-adopted";
+        cx.update(|cx| {
+            cx.default_global::<crate::plugins::config::UiConfig>();
+            cx.set_global(crate::plugins::registry::PluginRegistry {
+                ready: true,
+                ..Default::default()
+            });
+
+            // Case 1: interrupt retires the dead adopted session and clears Working….
+            let t1 = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some(format!("{provider}:m1")),
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.into()),
+                )
+            });
+            t1.update(cx, |t, cx| {
+                let handoff = plugin_handoff(&t.id, provider, "sess-dead-1", Vec::new(), Some(500));
+                t.adopt(handoff, cx);
+                t.begin_turn(None, None, None);
+                t.push(pending_question("q-dead"));
+                assert!(t.is_running());
+
+                t.interrupt(cx).expect("interrupt must retire dead session instead of refusing");
+                assert!(!t.is_running());
+                assert!(t.session.is_none());
+                assert!(t.active_turn.is_none());
+                assert!(!t.has_pending_permission());
+            });
+
+            // Case 2: sending to a dead adopted session retires it and preserves the message.
+            let t2 = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some(format!("{provider}:m1")),
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.into()),
+                )
+            });
+            t2.update(cx, |t, cx| {
+                let handoff = plugin_handoff(&t.id, provider, "sess-dead-2", Vec::new(), Some(500));
+                t.adopt(handoff, cx);
+                t.begin_turn(None, None, None);
+                assert!(t.is_running());
+
+                t.send("do not lose me".into(), Vec::new(), cx);
+                assert!(!t.is_running());
+                assert!(t.session.is_none());
+                assert_eq!(users(t), ["do not lose me"]);
+                assert!(matches!(
+                    t.items.last().map(|i| &i.kind),
+                    Some(ItemKind::Notice { error: true, .. })
+                ));
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn provider_timeout_keeps_pending_until_provider_becomes_ready(cx: &mut gpui::TestAppContext) {
+        let provider = "test.slow-startup";
+        cx.update(|cx| {
+            cx.default_global::<crate::plugins::config::UiConfig>();
+            cx.set_global(crate::plugins::registry::PluginRegistry::default());
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some(format!("{provider}:m1")),
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.send("patient message".into(), Vec::new(), cx);
+                assert!(t.has_provider_pending());
+
+                // Timeout fires while plugins are still starting: notice posted,
+                // but provider_pending remains active so the message is not stranded.
+                t.provider_timed_out(cx);
+                assert!(t.has_provider_pending());
+                assert!(t.has_pending_dispatch());
+                assert_eq!(t.outbox.len(), 1);
+                assert!(matches!(
+                    t.items.last().map(|i| &i.kind),
+                    Some(ItemKind::Notice { text, error: true }) if text.contains(provider)
+                ));
+            });
+
+            // Later, startup finishes and provider is unavailable -> send_held releases it.
+            cx.global_mut::<crate::plugins::registry::PluginRegistry>().ready = true;
+            thread.update(cx, |t, cx| {
+                t.check_provider_ready(cx);
+                assert!(!t.has_provider_pending());
+                assert!(t.outbox.is_empty());
+                assert_eq!(users(t), ["patient message"]);
+            });
+        });
+    }
+
+    #[gpui::test]
+    fn provider_timeout_releases_hung_detect_probe(cx: &mut gpui::TestAppContext) {
+        let provider = "test.hung-probe";
+        cx.update(|cx| {
+            cx.default_global::<crate::plugins::config::UiConfig>();
+            cx.set_global(crate::plugins::registry::PluginRegistry {
+                ready: true,
+                ..Default::default()
+            });
+            agent::plugins::load_for_test(provider);
+            agent::plugins::provide(
+                provider,
+                r#"{"name":"HungProbe","loading":true,"available":false}"#,
+            )
+            .unwrap();
+
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some(format!("{provider}:m1")),
+                    None,
+                    PermissionMode::Auto,
+                    Some(provider.into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.send("hung probe message".into(), Vec::new(), cx);
+                assert!(t.has_provider_pending());
+                assert!(t.has_pending_dispatch());
+
+                // Plugins are already loaded; only detect() is stuck loading.
+                // Timeout must release the wait instead of stalling forever.
+                t.provider_timed_out(cx);
+                assert!(!t.has_provider_pending());
+                assert!(!t.has_pending_dispatch());
+                assert!(t.outbox.is_empty());
+                assert_eq!(users(t), ["hung probe message"]);
+                assert!(matches!(
+                    t.items.last().map(|i| &i.kind),
+                    Some(ItemKind::Notice { error: true, .. })
+                ));
+            });
+
+            agent::plugins::unload_for_test(provider);
+            agent::plugins::forget(provider);
+        });
+    }
+
+    #[gpui::test]
+    fn plugins_changed_wakes_waiting_thread_via_app_state(cx: &mut gpui::TestAppContext) {
+        let provider = "test.wake-via-registry";
+        let thread = cx.update(|cx| {
+            cx.default_global::<crate::plugins::config::UiConfig>();
+            cx.set_global(crate::plugins::registry::PluginRegistry::default());
+            let state = cx.new(|cx| {
+                crate::app_state::AppState::new(None, crate::store::Index::default(), cx)
+            });
+            cx.set_global(crate::app_state::AppStateHandle(state.clone()));
+            let thread = state.update(cx, |s, cx| {
+                s.start_thread_with(
+                    PathBuf::from("/repo"),
+                    None,
+                    crate::app_state::NewThread {
+                        model: Some(format!("{provider}:m1")),
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.send("wake me".into(), Vec::new(), cx);
+                assert!(t.has_provider_pending());
+            });
+            cx.global_mut::<crate::plugins::registry::PluginRegistry>().ready = true;
+            cx.defer(crate::app_state::providers_changed);
+            thread
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            thread.read_with(cx, |t, _| {
+                assert!(!t.has_provider_pending(), "deferred providers_changed must wake thread");
+                assert!(t.outbox.is_empty());
+                assert_eq!(users(t), ["wake me"]);
+            });
+        });
+    }
+
+    #[test]
+    fn delivery_failed_turn_start_recovers_running_and_recap_without_double_closing() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some("hal.codex:gpt-5.5".into()),
+                    None,
+                    PermissionMode::Auto,
+                    Some("hal.codex".into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                let handoff =
+                    plugin_handoff(&t.id, "hal.codex", "sess-fail-turn", Vec::new(), None);
+                t.adopt(handoff, cx);
+                let generation = t.generation;
+                let turn_id = t.begin_turn(Some(100), Some(110), None);
+                t.handover_pending = true;
+                t.recap_in_flight = true;
+                push_written(&mut t.written, None, Some("hello".into()));
+                t.set_running(true, cx);
+
+                t.handle_event(
+                    generation,
+                    AgentEvent::DeliveryFailed {
+                        command: "send".into(),
+                        error: "There's no such session.".into(),
+                        origin: protocol::DeliveryOrigin::TurnStart {
+                            turn_id: turn_id.clone(),
+                            written_count: 1,
+                        },
+                    },
+                    cx,
+                );
+                assert!(!t.is_running());
+                assert!(t.session.is_none(), "dead session must be dropped on TurnStart failure");
+                assert!(t.active_turn.is_none());
+                assert!(!t.recap_in_flight);
+                assert!(t.handover_pending, "handover recap must remain pending for retry");
+                assert!(t.written.is_empty());
+                assert_eq!(t.turns.len(), 1);
+                assert_eq!(t.turns[0].status, TurnStatus::Error);
+
+                // Duplicate or stale DeliveryFailed for an already-closed turn does nothing extra.
+                t.handle_event(
+                    generation,
+                    AgentEvent::DeliveryFailed {
+                        command: "send".into(),
+                        error: "duplicate".into(),
+                        origin: protocol::DeliveryOrigin::TurnStart { turn_id, written_count: 1 },
+                    },
+                    cx,
+                );
+                assert_eq!(t.turns.len(), 1);
+                assert!(!t.is_running());
+            });
+        });
+    }
+
+    #[test]
+    fn delivery_failed_steer_requeues_only_that_steer_and_keeps_turn_running() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some("hal.claude:opus".into()),
+                    None,
+                    PermissionMode::Auto,
+                    Some("hal.claude".into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                let turn_id = t.begin_turn(Some(100), Some(110), None);
+                t.set_running(true, cx);
+                t.outbox.push(Outgoing {
+                    id: 7,
+                    text: "steer me".into(),
+                    attachments: Vec::new(),
+                    state: OutgoingState::Steering,
+                    submitted_at_ms: Some(120),
+                    envelope: Envelope::default(),
+                });
+                push_written(&mut t.written, Some(7), Some("steer me".into()));
+
+                t.handle_event(
+                    0,
+                    AgentEvent::DeliveryFailed {
+                        command: "send".into(),
+                        error: "write failed".into(),
+                        origin: protocol::DeliveryOrigin::Steer { outgoing_id: 7 },
+                    },
+                    cx,
+                );
+                assert!(t.is_running(), "active turn must stay running on failed steer");
+                assert_eq!(t.active_turn.as_deref(), Some(turn_id.as_str()));
+                assert_eq!(t.outbox.len(), 1);
+                assert_eq!(t.outbox[0].state, OutgoingState::Queued);
+                assert!(t.written.is_empty());
+            });
+        });
+    }
+
+    #[test]
+    fn generic_command_failed_plus_result_does_not_synthesize_second_turn() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some("hal.antigravity:gemini-4-neon".into()),
+                    None,
+                    PermissionMode::Auto,
+                    Some("hal.antigravity".into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                let turn_id = t.begin_turn(Some(100), Some(110), None);
+                t.set_running(true, cx);
+
+                t.handle_event(
+                    0,
+                    AgentEvent::CommandFailed {
+                        command: "send".into(),
+                        error: "rate limited".into(),
+                    },
+                    cx,
+                );
+                assert!(t.is_running(), "generic CommandFailed must not clear running prematurely");
+                assert_eq!(t.active_turn.as_deref(), Some(turn_id.as_str()));
+
+                t.handle_event(
+                    0,
+                    AgentEvent::Result(TurnResult {
+                        subtype: "error".into(),
+                        is_error: true,
+                        ..Default::default()
+                    }),
+                    cx,
+                );
+                assert!(!t.is_running());
+                assert!(t.active_turn.is_none());
+                assert_eq!(t.turns.len(), 1, "paired Result must close the original turn only");
+                assert_eq!(t.turns[0].id, turn_id);
+                assert_eq!(t.turns[0].status, TurnStatus::Error);
             });
         });
     }

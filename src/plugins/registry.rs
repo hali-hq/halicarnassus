@@ -2723,6 +2723,35 @@ pub fn plugins_ready(cx: &App) -> bool {
     cx.try_global::<PluginRegistry>().is_some_and(|r| r.ready && r.startup_pending.is_empty())
 }
 
+/// True while the plugin subsystem has been initialized and is still running
+/// its initial startup pass (or deferred startup builds). Returns `false` when
+/// `PluginRegistry` was never initialized (e.g. unit tests without the plugin
+/// manager).
+pub fn plugins_starting(cx: &App) -> bool {
+    cx.try_global::<PluginRegistry>().is_some_and(|r| !r.ready || !r.startup_pending.is_empty())
+}
+
+/// True while a plugin with manifest id `plugin_id` is actively building.
+pub fn provider_building(plugin_id: &str, cx: &App) -> bool {
+    cx.try_global::<PluginRegistry>()
+        .is_some_and(|r| r.entries.iter().any(|e| e.building && e.id() == Some(plugin_id)))
+}
+
+/// True while any agent-provider plugin (or an unloaded plugin whose manifest
+/// isn't known yet) is actively building. Non-provider plugins that already
+/// have a loaded manifest (themes, sidebars, panels) are excluded so they never
+/// stall message dispatch.
+pub fn any_provider_building(cx: &App) -> bool {
+    cx.try_global::<PluginRegistry>().is_some_and(|r| {
+        r.entries.iter().any(|e| {
+            e.building
+                && e.manifest.as_ref().is_none_or(|m| {
+                    m.capabilities.iter().any(|c| c == crate::agent::plugins::CAPABILITY)
+                })
+        })
+    })
+}
+
 /// Something about the set of loaded plugins changed.
 pub fn plugins_changed(cx: &mut App) {
     super::skill::write(cx);
@@ -2730,6 +2759,7 @@ pub fn plugins_changed(cx: &mut App) {
     rebind_keys(cx);
     apply_theme(cx);
     broadcast(t::HostEvent::PluginsChanged, cx);
+    cx.defer(crate::app_state::providers_changed);
     cx.refresh_windows();
 }
 
@@ -3100,8 +3130,18 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 let attachments = attachments.iter().map(from_wit_attachment).collect();
                 with_thread(&thread, cx, |t, cx| t.send_with(text, attachments, envelope, cx));
             }
-            Effect::Interrupt(id) => with_thread(&id, cx, |t, cx| t.interrupt(cx)),
-            Effect::StopTask(id, task) => with_thread(&id, cx, |t, cx| t.stop_task(&task, cx)),
+            Effect::Interrupt(id) => with_thread(&id, cx, |t, cx| {
+                if let Err(err) = t.interrupt(cx) {
+                    t.notice(err, true);
+                    cx.notify();
+                }
+            }),
+            Effect::StopTask(id, task) => with_thread(&id, cx, |t, cx| {
+                if let Err(err) = t.stop_task(&task, cx) {
+                    t.notice(err, true);
+                    cx.notify();
+                }
+            }),
             Effect::QueueMessage { thread, text, attachments, envelope } => {
                 let attachments = attachments.iter().map(from_wit_attachment).collect();
                 with_thread(&thread, cx, |t, cx| t.queue_with(text, attachments, envelope, cx));
@@ -3124,26 +3164,45 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     plugin_log!(plugin_id, "[plugins] fork-thread-at: {err}");
                 }
             }
-            Effect::SetModel(id, model) => with_thread(&id, cx, |t, cx| t.set_model(model, cx)),
-            Effect::SetEffort(id, effort) => with_thread(&id, cx, |t, cx| t.set_effort(effort, cx)),
+            Effect::SetModel(id, model) => with_thread(&id, cx, |t, cx| {
+                if let Err(err) = t.set_model(model, cx) {
+                    t.notice(err, true);
+                    cx.notify();
+                }
+            }),
+            Effect::SetEffort(id, effort) => with_thread(&id, cx, |t, cx| {
+                if let Err(err) = t.set_effort(effort, cx) {
+                    t.notice(err, true);
+                    cx.notify();
+                }
+            }),
             Effect::RenameThread(id, title) => with_thread(&id, cx, |t, cx| t.rename(&title, cx)),
             Effect::SetThreadBackground(id, background) => {
                 with_thread(&id, cx, |t, cx| t.set_background(background, cx))
             }
-            Effect::SetMode(id, mode) => {
-                with_thread(&id, cx, |t, cx| t.set_mode(from_wit_mode(mode), cx))
-            }
+            Effect::SetMode(id, mode) => with_thread(&id, cx, |t, cx| {
+                if let Err(err) = t.set_mode(from_wit_mode(mode), cx) {
+                    t.notice(err, true);
+                    cx.notify();
+                }
+            }),
             Effect::AnswerPermission { thread, tool, allow, always } => {
                 with_thread(&thread, cx, |t, cx| {
-                    if let Some(ix) = t.find_tool(&tool) {
-                        t.answer_permission(ix, allow, always, cx);
+                    if let Some(ix) = t.find_tool(&tool)
+                        && let Err(err) = t.answer_permission(ix, allow, always, cx)
+                    {
+                        t.notice(err, true);
+                        cx.notify();
                     }
                 })
             }
             Effect::AnswerQuestion { thread, tool, answers } => {
                 with_thread(&thread, cx, |t, cx| {
-                    if let Some(ix) = t.find_tool(&tool) {
-                        t.answer_question(ix, answers, cx);
+                    if let Some(ix) = t.find_tool(&tool)
+                        && let Err(err) = t.answer_question(ix, answers, cx)
+                    {
+                        t.notice(err, true);
+                        cx.notify();
                     }
                 })
             }
@@ -3464,6 +3523,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 }
                 // Phones name threads' models by the catalog.
                 crate::remote::providers_changed(cx);
+                cx.defer(crate::app_state::providers_changed);
             }
             Effect::ImportsChanged => bump_epoch(cx),
             Effect::ImportRefresh => crate::import::refresh(cx),

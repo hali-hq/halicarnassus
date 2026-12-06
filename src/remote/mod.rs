@@ -3117,7 +3117,7 @@ async fn answer(
         }
         Request::Stop { thread } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
-            find(&thread, cx)?.update(cx, |t, cx| t.interrupt(cx));
+            find(&thread, cx)?.update(cx, |t, cx| t.interrupt(cx))?;
             Ok(Response::Done)
         }),
         Request::Unqueue { thread, message } => cx.update(|cx| {
@@ -3141,9 +3141,9 @@ async fn answer(
                 &switchable(cx),
             )?;
             entity.update(cx, |t, cx| {
-                t.set_model(Some(model), cx);
-                t.set_effort(switch.effort, cx);
-            });
+                t.set_model(Some(model), cx)?;
+                t.set_effort(switch.effort, cx)
+            })?;
             Ok(Response::Done)
         }),
         Request::SetEffort { thread, effort } => cx.update(|cx| {
@@ -3155,13 +3155,13 @@ async fn answer(
             let view =
                 convert::thread_model(model.as_deref(), t.resolved_model.as_deref(), &catalog);
             effort_ok(&effort, view.as_ref())?;
-            entity.update(cx, |t, cx| t.set_effort(Some(effort), cx));
+            entity.update(cx, |t, cx| t.set_effort(Some(effort), cx))?;
             Ok(Response::Done)
         }),
         Request::SetMode { thread, mode } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
             let mode = permission_mode(mode).ok_or(UNKNOWN_MODE)?;
-            find(&thread, cx)?.update(cx, |t, cx| t.set_mode(mode, cx));
+            find(&thread, cx)?.update(cx, |t, cx| t.set_mode(mode, cx))?;
             Ok(Response::Done)
         }),
         Request::AnswerPermission { thread, item, allow, remember } => {
@@ -3171,7 +3171,7 @@ async fn answer(
                 entity.update(cx, |t, cx| {
                     let (ix, can_remember) = pending_tool(t, item, false)?;
                     // "Always allow" only where the agent offered a rule for it.
-                    t.answer_permission(ix, allow, remember && can_remember, cx);
+                    t.answer_permission(ix, allow, remember && can_remember, cx)?;
                     Ok(Response::Done)
                 })
             })
@@ -3183,7 +3183,7 @@ async fn answer(
                 entity.update(cx, |t, cx| {
                     let (ix, _) = pending_tool(t, item, true)?;
                     let answers = answers.into_iter().map(|a| (a.question, a.answer)).collect();
-                    t.answer_question(ix, answers, cx);
+                    t.answer_question(ix, answers, cx)?;
                     Ok(Response::Done)
                 })
             })

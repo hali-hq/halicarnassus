@@ -300,6 +300,22 @@ pub fn get(cx: &App) -> Entity<AppState> {
     cx.global::<AppStateHandle>().0.clone()
 }
 
+/// Notify threads waiting on provider readiness after plugins or providers change.
+pub fn providers_changed(cx: &mut App) {
+    let Some(state) = cx.try_global::<AppStateHandle>().map(|h| h.0.clone()) else {
+        return;
+    };
+    let waiting: Vec<Entity<Thread>> = state
+        .read(cx)
+        .all_threads()
+        .filter(|t| t.read(cx).has_provider_pending())
+        .cloned()
+        .collect();
+    for thread in waiting {
+        thread.update(cx, |t, cx| t.check_provider_ready(cx));
+    }
+}
+
 impl AppState {
     /// Restore saved projects/threads. `explicit_project` (from the command
     /// line) gets a fresh thread; otherwise we return to the last active thread,
@@ -1748,7 +1764,7 @@ impl AppState {
         let pix = self.projects.iter().position(|p| p.threads.contains(&thread))?;
         self.projects[pix].threads.retain(|t| t != &thread);
         self.projects[pix].pinned.retain(|p| p != id);
-        thread.update(cx, |t, cx| t.interrupt(cx));
+        thread.update(cx, |t, cx| t.interrupt(cx)).ok();
         self.revs.remove(id);
         cx.emit(AppEvent::ThreadDeleted(id.to_owned()));
         if self.active.as_ref() == Some(&thread) {

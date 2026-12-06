@@ -234,10 +234,18 @@ pub fn install(window: Option<WindowHandle<Root>>, defer_reveal: bool, cx: &mut 
         _ => {}
     }
     if let Ok(model) = std::env::var("HAL_MODEL") {
-        with_active(cx, |t, cx| t.set_model(Some(model), cx));
+        with_active(cx, |t, cx| {
+            if let Err(err) = t.set_model(Some(model), cx) {
+                log!("[dev] HAL_MODEL: {err}");
+            }
+        });
     }
     if let Ok(effort) = std::env::var("HAL_EFFORT") {
-        with_active(cx, |t, cx| t.set_effort(Some(effort), cx));
+        with_active(cx, |t, cx| {
+            if let Err(err) = t.set_effort(Some(effort), cx) {
+                log!("[dev] HAL_EFFORT: {err}");
+            }
+        });
     }
     if let Ok(mode) = std::env::var("HAL_MODE") {
         let mode = match mode.as_str() {
@@ -247,7 +255,11 @@ pub fn install(window: Option<WindowHandle<Root>>, defer_reveal: bool, cx: &mut 
             "full" => PermissionMode::FullAccess,
             _ => PermissionMode::Ask,
         };
-        with_active(cx, |t, cx| t.set_mode(mode, cx));
+        with_active(cx, |t, cx| {
+            if let Err(err) = t.set_mode(mode, cx) {
+                log!("[dev] HAL_MODE: {err}");
+            }
+        });
     }
     if let Ok(layout) = std::env::var("HAL_LAYOUT") {
         plugins::config::update(cx, |c| c.layout = Some(layout));
@@ -391,7 +403,13 @@ fn run_step(step: Step, window: Option<WindowHandle<Root>>, cx: &mut AsyncApp) {
             }
         }),
         Step::ExpandTools => cx.update(|cx| with_active(cx, |t, cx| t.dev_expand_tools(cx))),
-        Step::Interrupt => cx.update(|cx| with_active(cx, |t, cx| t.interrupt(cx))),
+        Step::Interrupt => cx.update(|cx| {
+            with_active(cx, |t, cx| {
+                if let Err(err) = t.interrupt(cx) {
+                    log!("[dev] interrupt: {err}");
+                }
+            })
+        }),
         Step::Restart => cx.update(|cx| {
             if let Err(err) = crate::handoff::restart(cx) {
                 log!("[dev] restart: {err}");

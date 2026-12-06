@@ -38,7 +38,9 @@ use gpui::App;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::protocol::{AgentCommand, AgentEvent, ModelInfo, ProviderInfo, StartRequest};
+use super::protocol::{
+    AgentCommand, AgentEvent, DeliveryOrigin, ModelInfo, ProviderInfo, StartRequest,
+};
 use crate::plugins::{registry, runtime::t};
 
 /// The capability that makes a plugin an agent provider.
@@ -128,6 +130,8 @@ struct Delivery {
     args: Vec<String>,
     /// What to call it in an error (`agent.command`'s command, say).
     what: String,
+    /// Host-internal correlation for `agent.command` send failures.
+    origin: Option<DeliveryOrigin>,
 }
 
 /// Start delivering commands, and keeping the providers' last model lists.
@@ -184,7 +188,7 @@ fn keep_known(path: std::path::PathBuf) {
 }
 
 fn deliver(delivery: Delivery, cx: &mut App) {
-    let Delivery { plugin, session, caller, method, args, what } = delivery;
+    let Delivery { plugin, session, caller, method, args, what, origin } = delivery;
     let result =
         registry::call(&plugin, cx, |p, s| p.call_call(s, method, &args, &caller)).and_then(|r| r);
     let Err(error) = result else { return };
@@ -196,7 +200,11 @@ fn deliver(delivery: Delivery, cx: &mut App) {
     let Some(route) = routes.get_mut(&session) else {
         return;
     };
-    route.deliver(AgentEvent::CommandFailed { command: what, error });
+    let event = match origin {
+        Some(origin) => AgentEvent::DeliveryFailed { command: what, error, origin },
+        None => AgentEvent::CommandFailed { command: what, error },
+    };
+    route.deliver(event);
     if method == "agent.start" {
         // No agent, so nothing will end it: say it ended.
         route.deliver(AgentEvent::Exited { code: None });
@@ -364,6 +372,7 @@ pub fn emit(plugin: &str, session: &str, events: &str) -> Result<(), String> {
     let values: Vec<Value> = serde_json::from_str(events)
         .map_err(|err| format!("Events must be a JSON array: {err}"))?;
     let events = values.into_iter().filter_map(|value| match serde_json::from_value(value) {
+        Ok(AgentEvent::DeliveryFailed { .. }) => None,
         Ok(event) => Some(event),
         Err(err) => {
             plugin_log!(plugin, "[agent] {plugin} sent an event the app doesn't know: {err}");
@@ -410,7 +419,104 @@ pub fn ready(plugin: &str, cx: &App) -> bool {
     lock(&PROVIDERS).contains_key(plugin) && loaded(plugin, cx)
 }
 
-fn loaded(plugin: &str, cx: &App) -> bool {
+/// Admission status of a provider (or the thread's default provider) before
+/// starting a session or dispatching a send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Readiness {
+    /// Provider is loaded, enabled, and ready.
+    Ready,
+    /// Plugins are still starting up, the provider is building, or its
+    /// initial `detect()` probe is still `loading: true`.
+    Pending,
+    /// Provider is definitively unavailable (disabled, missing CLI, failed
+    /// load, or no provider is enabled).
+    Unavailable(String),
+}
+
+fn any_provider_loading(cx: &App) -> bool {
+    lock(&PROVIDERS).iter().any(|(id, info)| !info.off && info.loading && loaded(id, cx))
+        || registry::any_provider_building(cx)
+}
+
+/// Readiness of one specific provider plugin `id`.
+pub fn single_provider_readiness(id: &str, cx: &App) -> Readiness {
+    let is_loaded = loaded(id, cx);
+    let info = lock(&PROVIDERS).get(id).cloned();
+    if is_loaded && let Some(info) = info {
+        if info.off {
+            return Readiness::Unavailable(format!(
+                "The {} provider is unavailable or disabled.",
+                info.name
+            ));
+        }
+        if info.available {
+            return Readiness::Ready;
+        }
+        if info.loading {
+            return Readiness::Pending;
+        }
+        return Readiness::Unavailable(format!(
+            "The {} provider is unavailable or disabled.",
+            info.name
+        ));
+    }
+    if registry::plugins_starting(cx) || registry::provider_building(id, cx) {
+        return Readiness::Pending;
+    }
+    Readiness::Unavailable(format!("The {} provider is unavailable or disabled.", name(Some(id))))
+}
+
+/// Shared provider admission query for both explicit-provider and default-provider
+/// threads. When no explicit provider is pinned yet, waits for a configured
+/// project/global preferred provider while it is still loading or probing instead
+/// of silently falling back to a different provider.
+pub fn readiness(provider: Option<&str>, cwd: &std::path::Path, cx: &App) -> Readiness {
+    let configured = crate::settings::get(|s| s.new_thread_model.clone()).map(qualify_model);
+    readiness_with(provider, cwd, configured.as_deref(), cx)
+}
+
+fn readiness_with(
+    provider: Option<&str>,
+    cwd: &std::path::Path,
+    configured_model: Option<&str>,
+    cx: &App,
+) -> Readiness {
+    if let Some(id) = provider {
+        return single_provider_readiness(id, cx);
+    }
+    if crate::settings::has_project_settings() {
+        let root = crate::app_state::project_root_in_memory(cwd, cx);
+        let project = crate::settings::project_settings(&root);
+        let proj_model = project.model.map(qualify_model);
+        let proj_provider = proj_model.as_deref().and_then(provider_of).or(project.provider);
+        if let Some(pref) = proj_provider {
+            match single_provider_readiness(&pref, cx) {
+                Readiness::Ready => return Readiness::Ready,
+                Readiness::Pending => return Readiness::Pending,
+                Readiness::Unavailable(_) => {}
+            }
+        }
+    }
+    if let Some(pref) = configured_model.and_then(provider_of) {
+        match single_provider_readiness(&pref, cx) {
+            Readiness::Ready => return Readiness::Ready,
+            Readiness::Pending => return Readiness::Pending,
+            Readiness::Unavailable(_) => {}
+        }
+    }
+    if registry::plugins_starting(cx) {
+        return Readiness::Pending;
+    }
+    if first_model_on(cx).is_some() {
+        return Readiness::Ready;
+    }
+    if any_provider_loading(cx) {
+        return Readiness::Pending;
+    }
+    Readiness::Unavailable("Enable an available agent provider before sending a message.".into())
+}
+
+pub(crate) fn loaded(plugin: &str, cx: &App) -> bool {
     #[cfg(test)]
     if LOADED_FOR_TEST.with(|ids| ids.borrow().contains(plugin)) {
         return true;
@@ -616,7 +722,12 @@ impl PluginSession {
         };
         let echoes = lock(&PROVIDERS).get(plugin).is_some_and(|p| p.echoes);
         let (session, events) = Self::open(plugin, id, caller, Vec::new(), 0, echoes);
-        session.queue("agent.start", serde_json::to_string(request)?, "agent.start".into())?;
+        session.queue(
+            "agent.start",
+            serde_json::to_string(request)?,
+            "agent.start".into(),
+            None,
+        )?;
         Ok((session, events))
     }
 
@@ -642,6 +753,7 @@ impl PluginSession {
             method: "agent.utility",
             args: vec![id, model.into(), instructions.into(), input, source.unwrap_or_default()],
             what: "utility completion".into(),
+            origin: None,
         })?;
         Ok((session, rx))
     }
@@ -692,7 +804,13 @@ impl PluginSession {
         (session, rx)
     }
 
-    fn queue(&self, method: &'static str, arg: String, what: String) -> anyhow::Result<()> {
+    fn queue(
+        &self,
+        method: &'static str,
+        arg: String,
+        what: String,
+        origin: Option<DeliveryOrigin>,
+    ) -> anyhow::Result<()> {
         let mut args = vec![self.id.clone()];
         if !arg.is_empty() {
             args.push(arg);
@@ -704,10 +822,19 @@ impl PluginSession {
             method,
             args,
             what,
+            origin,
         })
     }
 
     pub fn send(&self, command: &AgentCommand) -> anyhow::Result<()> {
+        self.send_correlated(command, None)
+    }
+
+    pub fn send_correlated(
+        &self,
+        command: &AgentCommand,
+        origin: Option<DeliveryOrigin>,
+    ) -> anyhow::Result<()> {
         let json = match command {
             AgentCommand::SetModel { model } => serde_json::to_value(AgentCommand::SetModel {
                 model: super::session::bare_model(&self.plugin, model).to_owned(),
@@ -715,7 +842,7 @@ impl PluginSession {
             command => serde_json::to_value(command)?,
         };
         let what = json.get("type").and_then(Value::as_str).unwrap_or("command").to_owned();
-        self.queue("agent.command", json.to_string(), what)
+        self.queue("agent.command", json.to_string(), what, origin)
     }
 
     /// The agent's process id, once the plugin has said.
@@ -782,7 +909,7 @@ impl Drop for PluginSession {
         if !self.id.starts_with("utility-") {
             lock(&ENDED).insert(self.id.clone());
         }
-        if let Err(err) = self.queue("agent.stop", String::new(), "agent.stop".into()) {
+        if let Err(err) = self.queue("agent.stop", String::new(), "agent.stop".into(), None) {
             log!("[agent] couldn't stop session {}: {err:#}", self.id);
         }
     }
@@ -800,6 +927,12 @@ thread_local! {
 #[cfg(test)]
 pub fn load_for_test(plugin: &str) {
     LOADED_FOR_TEST.with(|ids| ids.borrow_mut().insert(plugin.to_owned()));
+}
+
+/// Remove `plugin` from the test-loaded set.
+#[cfg(test)]
+pub fn unload_for_test(plugin: &str) {
+    LOADED_FOR_TEST.with(|ids| ids.borrow_mut().remove(plugin));
 }
 
 #[cfg(test)]
@@ -889,5 +1022,93 @@ mod tests {
         drop(session);
         assert!(!lock(&ROUTES).contains_key("s-early"));
         assert!(emit("p", "s-early", "[]").is_err(), "it has ended");
+    }
+
+    #[test]
+    fn emit_ignores_host_internal_delivery_failed() {
+        let caller = t::Caller { plugin: None, thread: None, cwd: String::new() };
+        let (session, mut events) =
+            PluginSession::open("p", "s-forged".into(), caller, Vec::new(), 0, false);
+        emit(
+            "p",
+            "s-forged",
+            r#"[{"type":"delivery_failed","command":"send","error":"forged","origin":{"TurnStart":{"turn_id":"t1","written_count":1}}},{"type":"stderr","line":"ok"}]"#,
+        )
+        .unwrap();
+        assert_eq!(events.try_recv().ok(), Some(AgentEvent::Stderr { line: "ok".into() }));
+        assert!(events.try_recv().is_err());
+        drop(session);
+    }
+
+    #[test]
+    fn readiness_waits_for_plugins_starting_and_detect_loading() {
+        let app = gpui::TestAppContext::single();
+        let id = "test.readiness-startup";
+        app.update(|cx| {
+            cx.default_global::<crate::plugins::config::UiConfig>();
+            cx.set_global(registry::PluginRegistry::default());
+            assert_eq!(single_provider_readiness(id, cx), Readiness::Pending);
+
+            // Startup done, provider loaded, detect() still running.
+            cx.global_mut::<registry::PluginRegistry>().ready = true;
+            load_for_test(id);
+            provide(id, r#"{"name":"TestProv","loading":true,"available":false}"#).unwrap();
+            assert_eq!(single_provider_readiness(id, cx), Readiness::Pending);
+
+            // detect() finishes ready.
+            provide(id, r#"{"name":"TestProv","loading":false,"available":true}"#).unwrap();
+            assert_eq!(single_provider_readiness(id, cx), Readiness::Ready);
+
+            // Provider turned off -> Unavailable.
+            provide(id, r#"{"name":"TestProv","off":true,"available":false}"#).unwrap();
+            assert!(matches!(single_provider_readiness(id, cx), Readiness::Unavailable(_)));
+
+            unload_for_test(id);
+            forget(id);
+        });
+    }
+
+    #[test]
+    fn readiness_waits_for_preferred_provider_before_falling_back() {
+        let app = gpui::TestAppContext::single();
+        let pref = "test.pref-provider-a";
+        let other = "test.other-provider-b";
+        let configured = format!("{pref}:m1");
+        app.update(|cx| {
+            cx.default_global::<crate::plugins::config::UiConfig>();
+            cx.set_global(registry::PluginRegistry { ready: true, ..Default::default() });
+
+            // Fallback provider B is already ready, while preferred provider A is still probing.
+            load_for_test(other);
+            provide(other, r#"{"name":"OtherB","available":true,"models":[{"value":"b1"}]}"#)
+                .unwrap();
+            load_for_test(pref);
+            provide(pref, r#"{"name":"PrefA","loading":true,"available":false}"#).unwrap();
+
+            assert_eq!(
+                readiness_with(None, std::path::Path::new("/repo"), Some(&configured), cx),
+                Readiness::Pending,
+                "must not fall back to provider B while preferred provider A is still probing"
+            );
+
+            // Once preferred provider A becomes available, it is selected.
+            provide(pref, r#"{"name":"PrefA","loading":false,"available":true}"#).unwrap();
+            assert_eq!(
+                readiness_with(None, std::path::Path::new("/repo"), Some(&configured), cx),
+                Readiness::Ready
+            );
+
+            // Only if preferred provider A is definitively unavailable do we fall back to B.
+            provide(pref, r#"{"name":"PrefA","loading":false,"available":false}"#).unwrap();
+            assert_eq!(
+                readiness_with(None, std::path::Path::new("/repo"), Some(&configured), cx),
+                Readiness::Ready
+            );
+
+            unload_for_test(pref);
+            unload_for_test(other);
+            forget(pref);
+            forget(other);
+        });
     }
 }

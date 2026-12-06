@@ -206,7 +206,9 @@ pub async fn run(
                     if !t.is_running() {
                         return ok(format!("{} isn't working: there's no turn to stop.", t.id));
                     }
-                    t.interrupt(cx);
+                    if let Err(err) = t.interrupt(cx) {
+                        return fail(err);
+                    }
                     ok(format!(
                         "Stopping {}'s turn. `hal thread wait {}` returns once it has ended.",
                         t.id, t.id
@@ -326,9 +328,9 @@ pub async fn run(
                         levels.join(", ")
                     ));
                 }
-                thread.update(cx, |t, cx| {
-                    t.set_effort(Some(level.clone()), cx);
-                    ok(format!("{} works at {level} effort now.", t.id))
+                thread.update(cx, |t, cx| match t.set_effort(Some(level.clone()), cx) {
+                    Ok(()) => ok(format!("{} works at {level} effort now.", t.id)),
+                    Err(err) => fail(err),
                 })
             })
         }
@@ -1019,10 +1021,12 @@ async fn wait(thread: &Entity<Thread>, timeout: Option<Duration>, cx: &mut Async
     loop {
         let (running, needs_you) = cx.update(|cx| {
             let t = thread.read(cx);
-            // A steered message Claude hasn't read yet starts a turn of its own.
+            // A steered message Claude hasn't read yet starts a turn of its own,
+            // and a held dispatch (worktree, resume, skills, or provider startup)
+            // hasn't started its turn yet.
             let steering =
                 t.outbox.iter().any(|o| o.state == crate::thread::OutgoingState::Steering);
-            (t.is_running() || steering, t.has_pending_permission())
+            (t.is_running() || steering || t.has_pending_dispatch(), t.has_pending_permission())
         });
         if needs_you {
             return cx.update(|cx| fail(format!("Needs the user:\n{}", show(thread, 3, cx))));

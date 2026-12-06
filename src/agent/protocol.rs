@@ -157,6 +157,16 @@ pub struct ContextUsage {
 }
 
 /// Everything an agent can tell its thread.
+/// Correlation tag for host-side `agent.command` transport failures
+/// ([`AgentEvent::DeliveryFailed`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeliveryOrigin {
+    /// Failed while dispatching the message that started `turn_id`.
+    TurnStart { turn_id: String, written_count: usize },
+    /// Failed while dispatching a mid-turn steer (`Thread::outbox` entry id).
+    Steer { outgoing_id: u64 },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
@@ -247,6 +257,15 @@ pub enum AgentEvent {
     CommandFailed {
         command: String,
         error: String,
+    },
+    /// Host-internal transport/dispatch failure for a correlated `Send` command
+    /// (never emitted by plugins): lets `Thread` reconcile only the exact turn
+    /// start or mid-turn steer that failed without racing a plugin's own
+    /// `CommandFailed` + `Result` pair.
+    DeliveryFailed {
+        command: String,
+        error: String,
+        origin: DeliveryOrigin,
     },
     ContextUsage(ContextUsage),
     /// Work the session runs on its own: background commands, monitors,
