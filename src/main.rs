@@ -178,7 +178,7 @@ fn main() {
             handoff::mark("plugins started");
             log!("[app] headless: no window; reach it with `hal` and remote clients");
             quit_on_signals(cx);
-            dev::install(None, cx);
+            dev::install(None, false, cx);
             pricing::start(cx);
             updater::start(cx);
             return;
@@ -211,7 +211,6 @@ fn main() {
         let defer_reveal = cfg!(target_os = "macos")
             && restored.is_some()
             && !matches!(bounds, WindowBounds::Fullscreen(_))
-            && !dev::background()
             && !dev::float();
         let hide_on_open = cfg!(target_os = "macos") && (dev::background() || dev::float());
         let focus = if defer_reveal || hide_on_open { false } else { focus };
@@ -241,13 +240,13 @@ fn main() {
             .expect("failed to open window");
         handoff::mark("window open");
         if defer_reveal && let Some(restored) = restored {
-            handoff::arm_reveal(window, restored, cx);
+            handoff::arm_reveal(window.into(), restored, cx);
         } else if focus {
             cx.activate(true);
         }
         #[cfg(target_os = "macos")]
         frames::start(window.into(), cx);
-        dev::install(Some(window), cx);
+        dev::install(Some(window), defer_reveal, cx);
         pricing::start(cx);
         updater::start(cx);
     });

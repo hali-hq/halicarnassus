@@ -592,12 +592,16 @@ pub struct RestoredWindow {
 pub fn window() -> Option<RestoredWindow> {
     let w = take(|h| h.window).flatten()?;
     let bounds = Bounds::new(point(px(w.x), px(w.y)), size(px(w.w), px(w.h)));
+    let background = crate::dev::background();
+    let active = if background { false } else { w.active };
     #[cfg(target_os = "macos")]
-    let placement = if w.hidden {
+    let placement = if background {
+        RestorePlacement::Back
+    } else if w.hidden {
         RestorePlacement::Hidden { minimized: w.minimized }
     } else if w.minimized {
-        RestorePlacement::Minimized { active: w.active }
-    } else if w.active {
+        RestorePlacement::Minimized { active }
+    } else if active {
         RestorePlacement::Front
     } else if let Some(above_id) = w.above_window {
         RestorePlacement::Below(above_id)
@@ -613,7 +617,7 @@ pub fn window() -> Option<RestoredWindow> {
             WindowKind::Fullscreen => WindowBounds::Fullscreen(bounds),
         },
         display: w.display.map(DisplayId::from),
-        active: w.active,
+        active,
         #[cfg(target_os = "macos")]
         placement,
     })
@@ -622,11 +626,7 @@ pub fn window() -> Option<RestoredWindow> {
 /// Keep a restarted window hidden until plugins are ready (or
 /// [`REVEAL_TIMEOUT`] elapses), then pre-build its first live scene and
 /// reveal once presented at its saved Z-order.
-pub fn arm_reveal(
-    window: gpui::WindowHandle<plugins::root::Root>,
-    restored: RestoredWindow,
-    cx: &mut App,
-) {
+pub fn arm_reveal(window: gpui::AnyWindowHandle, restored: RestoredWindow, cx: &mut App) {
     if cx.global::<plugins::registry::PluginRegistry>().ready {
         cx.defer(move |cx| reveal_window(window, restored, cx));
         return;
@@ -662,12 +662,8 @@ pub fn arm_reveal(
     .detach();
 }
 
-fn reveal_window(
-    window: gpui::WindowHandle<plugins::root::Root>,
-    restored: RestoredWindow,
-    cx: &mut App,
-) {
-    plugins::root::catch_up(window.into(), cx);
+fn reveal_window(window: gpui::AnyWindowHandle, restored: RestoredWindow, cx: &mut App) {
+    plugins::root::catch_up(window, cx);
     if window.update(cx, |_, window, cx| window.draw(cx).clear(cx)).is_err() {
         dismiss_legacy_curtain();
         return;
@@ -678,7 +674,7 @@ fn reveal_window(
 }
 
 #[cfg(target_os = "macos")]
-fn schedule_miniaturize(window: gpui::WindowHandle<plugins::root::Root>, cx: &mut App) {
+fn schedule_miniaturize(window: gpui::AnyWindowHandle, cx: &mut App) {
     let done = Rc::new(Cell::new(false));
     let frame_done = Rc::clone(&done);
     drop(window.update(cx, |_, window, _| {
@@ -709,11 +705,7 @@ fn schedule_miniaturize(window: gpui::WindowHandle<plugins::root::Root>, cx: &mu
 }
 
 #[cfg(target_os = "macos")]
-fn order_restored_window(
-    window: gpui::WindowHandle<plugins::root::Root>,
-    restored: RestoredWindow,
-    cx: &mut App,
-) {
+fn order_restored_window(window: gpui::AnyWindowHandle, restored: RestoredWindow, cx: &mut App) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSApplication, NSWindowOrderingMode};
 
@@ -771,11 +763,7 @@ fn order_restored_window(
 }
 
 #[cfg(not(target_os = "macos"))]
-fn order_restored_window(
-    _window: gpui::WindowHandle<plugins::root::Root>,
-    restored: RestoredWindow,
-    cx: &mut App,
-) {
+fn order_restored_window(_window: gpui::AnyWindowHandle, restored: RestoredWindow, cx: &mut App) {
     if restored.active {
         cx.activate(true);
     }
@@ -1370,5 +1358,38 @@ mod tests {
         adopt_legacy_curtain(Some(LegacyCurtain { pid: 0, fd: 2 }));
         // Calling dismiss again is a safe no-op.
         dismiss_legacy_curtain();
+    }
+
+    #[gpui::test]
+    fn arm_reveal_draws_root_without_double_leasing(cx: &mut gpui::TestAppContext) {
+        use gpui::{AppContext as _, BorrowAppContext as _};
+
+        let window = cx.update(|cx| {
+            cx.default_global::<plugins::config::UiConfig>();
+            cx.set_global(plugins::registry::RenderEpoch(0));
+            cx.set_global(plugins::registry::PluginRegistry::default());
+            cx.set_global(plugins::inputs::Inputs::default());
+            cx.open_window(gpui::WindowOptions::default(), |window, cx| {
+                cx.new(|cx| plugins::root::Root::new(window, cx))
+            })
+            .unwrap()
+        });
+        let restored = RestoredWindow {
+            bounds: WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(0.)),
+                size(px(800.), px(600.)),
+            )),
+            display: None,
+            active: false,
+            #[cfg(target_os = "macos")]
+            placement: RestorePlacement::Back,
+        };
+        cx.update(|cx| {
+            arm_reveal(window.into(), restored, cx);
+            cx.update_global::<plugins::registry::PluginRegistry, _>(|registry, _| {
+                registry.ready = true;
+            });
+        });
+        cx.run_until_parked();
     }
 }

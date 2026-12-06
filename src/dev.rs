@@ -224,11 +224,13 @@ fn with_active(
 }
 
 /// Act on the `HAL_*` test hooks. `window`: none when headless, where the
-/// hooks that need one say so in the log instead.
-pub fn install(window: Option<WindowHandle<Root>>, cx: &mut App) {
+/// hooks that need one say so in the log instead. When `defer_reveal` is true,
+/// `handoff::arm_reveal` owns ordering the restarted window in (including
+/// `orderBack` under `HAL_BACKGROUND`).
+pub fn install(window: Option<WindowHandle<Root>>, defer_reveal: bool, cx: &mut App) {
     match window {
         Some(window) if float() => float_window(window, cx),
-        Some(window) if background() => background_window(window, cx),
+        Some(window) if background() && !defer_reveal => background_window(window, cx),
         _ => {}
     }
     if let Ok(model) = std::env::var("HAL_MODEL") {
