@@ -33,6 +33,19 @@ Decided with the user after the first draft (they were open questions 1–5):
 - **Agents and plugins:** new threads and schedules may name any account. Moving a started
   thread needs the user (§8). Rejected: needing the user for both (breaks schedules and worker
   threads that name an account), and needing it for neither.
+- **The account is a separate field, not part of the model id** (decided after the design
+  review).
+  - Model ids stay exactly as today. An `account` field sits next to the model wherever one is
+    saved or sent, and `--account` next to `--model`.
+  - Saved items and old threads without an account stay on `main`.
+  - Rejected: an account inside the model id (`<provider>@<account>:<model>`). It needed its
+    own parser, `@` rules and provider-id collision checks.
+- **The WIT gets `account` fields on its existing records** (decided after the account-field
+  review, the user's standing preference).
+  - Plugins built against the old WIT are rebuilt, the built-ins ship with the host, and
+    `compat_probe` is rebuilt.
+  - Rejected: an additive-only contract (about nine parallel functions, plus account-preserving
+    rules for old setters), which existed only to keep old compiled plugins loading.
 - **Downgrade guard** (decided after the second review). Stage 0 adds a guard, and it ships
   before accounts do.
   - From stage 0 on, hosts refuse to open a data folder whose store is marked "requires
@@ -52,7 +65,7 @@ Codex. Each CLI already keeps everything per folder: the login, settings, skills
 Account { id: "work", name: "Work", initials: "W", dir: "/Users/me/.claude-work", env_auth: false }
 ```
 
-- **`id`.** A slug made from the first name (§2's grammar). It never changes and is **never
+- **`id`.** A slug made from the first name: `[a-z0-9][a-z0-9-]{0,31}`. It never changes and is **never
   reused**: the provider keeps the ids of removed accounts, so a new "Work" after removing the
   old one becomes `work-2`. A thread or schedule that names a removed id never lands on a
   different login.
@@ -64,7 +77,8 @@ Account { id: "work", name: "Work", initials: "W", dir: "/Users/me/.claude-work"
 - **`env_auth`.** Whether the account's processes keep auth variables from the app's
   environment (below).
 - **Each provider plugin owns its list**, in its own kv storage (`accounts`, plus the removed
-  ids). One account is the **default**, and a model id without an account means it.
+  ids). One account is the **default**. Which account a model without one resolves to is
+  §2's resolution rule: sometimes the default, sometimes `main`.
 
 **Migration.** The first time the new `hal.claude` loads, it turns today's setting into the
 first account:
@@ -105,53 +119,63 @@ differ at the next launch. The uniqueness check runs again then. If `main` now r
 another account's folder, `main` holds its starts, with a notice in Settings, until that's
 resolved.
 
-## 2. Identity in threads and model ids
+## 2. Identity in threads, and the account field
 
 **Accounts live inside the provider, not as provider instances.** Instances would duplicate
 `PROVIDERS` entries, settings sections, enable switches, detection and model probes for one
 CLI, and a switch between them would take the recap path. Accounts change only the folder and
 the auth policy. Ticked models, effort levels, prices and the fast model stay per provider.
 
-**Model id grammar** (one parser, `ModelRef`, in the host, with the same helper in the SDK as
-`hal_sdk::models::split`):
+**Model ids don't change** (decided). An account is **a separate field next to the model**,
+wherever a model is saved or sent on its own. There's no model-id grammar, no parser and no `@`
+rule. Only Claude and Codex have accounts. For other providers the account is always absent and
+ignored.
 
-```
-id       = provider [ "@" account ] ":" model  |  legacy-bare-model
-account  = [a-z0-9] [a-z0-9-]{0,31}
-```
+**One resolution rule for (model, account).** A new thread's model comes from the first source
+that names one, in the order `app_state` already uses: explicit (the request), then parent
+(a sub-thread, `src/app_state.rs:1522`), project default, global new-thread default, focused
+thread, and fallback (the provider's default model, `src/app_state.rs:3015`). The **account is
+taken from the same source as the model**, never defaulted afterwards on its own:
 
-1. Split at the first `:`. If the head is one of the existing raw Bedrock forms (`arn`,
-   `anthropic.*`, `*.anthropic.*`, as `provider_of` checks today), the whole string is a
-   legacy bare Claude id. A string with no `:` is a legacy bare id too, so bare Vertex values
-   like `claude-x@20250101` stay bare.
-2. Otherwise, check the head in order:
-   1. **An exact provider id wins.** If the whole head is a registered or previously saved
-      provider id, it is that provider with no account. Today's ids can contain `@`, so a
-      provider called `example@work` stays one provider.
-   2. **Otherwise split at the last `@`.** It is an account only if the part before it is a
-      registered or saved provider id and the token matches `account`.
-   3. **Anything else is refused** as an invalid account ("`Work!` isn't an account of
-      Claude Code"), never guessed.
-   4. **Collisions.** Adding an account whose qualified head (`<provider>@<id>`) equals a
-      provider id is refused, and the user picks another id. This checks the same set the
-      parser uses: registered ids and ids saved for providers that aren't loaded.
-3. Everything after the first `:` is the model value, untouched. `:` and `@` inside it stay
-   (Vertex revisions, Bedrock suffixes).
-4. Provider ids saved for plugins that aren't loaded keep parsing as today.
-5. New agent-provider plugins can't have `@` or `:` in their id (`manager::check_id`). No
-   built-in has either.
+| Winning source | Its account | If it has none |
+|---|---|---|
+| **Explicit** model and account | As given. It must be an account of that model's provider, else the request is refused. | The model provider's **current default**, because this is a live request. |
+| **Explicit** account, no model | The model comes from the next source, and the account must belong to its provider, else refused. In the CLI, `--account` without `--model` is refused. | — |
+| **Parent** thread | The parent's bound account, if the model's provider is the same. | The provider's current default. |
+| **Project** or **global** default (saved) | The saved account. | **`main`**: a saved omission. |
+| **Focused** thread | Its bound account. | `main`, for a row that was never bound. |
+| **Fallback** | The provider's current default. | — |
 
-**Output.** Ids the app prints or hands to plugins (`hal models`, `thread-summary.model`, the
-remote protocol, `hal thread show`) carry `@account` whenever the provider has more than one
-account. They also carry it when a thread's binding isn't the current default, which includes
-a removed account. Otherwise they stay unqualified, which is unambiguous because an unqualified
-id means the default.
+- If a provider is off or unavailable and the resolution moves on to another provider, the
+  account is resolved again for that provider. An account id is never carried across
+  providers, even when the same slug exists on both.
+- An account that was **named** but no longer exists holds the thread, or fails the request,
+  with the account list. It never falls back.
+- The resolved pair is bound atomically when the thread binds (below).
 
-- So a thread bound to a removed Work, with only Main left, prints `hal.claude@work:opus`. The
-  menu doesn't tick Main for it, and the header reads "Work (removed)".
-- Saved strings stay as the user or the composer wrote them.
-- Going from one account to two doesn't change any **bound** thread (below). Only unqualified
-  saved defaults and schedules follow the default account, as documented.
+**Bound threads.** A model change on a bound thread keeps its account. Only a move changes it
+(§3).
+
+**The utility-model setting.** For a helper working on a thread's content:
+
+- **An explicit utility pair wins**, account included. The user chose it.
+- If the setting names the thread's provider **without an account**, the thread's account is
+  used, so the content stays on its account.
+- If it names another provider without an account, that provider's `main` is used.
+
+**Schedules.**
+
+- **A saved schedule is a saved source.** Before each run, a schedule saved before accounts
+  existed is normalized, with nothing running on the current default.
+  - A schedule with a model and no account gets `main` of that model's provider.
+  - A schedule with no model of its own inherits **the model** from the winning source
+    (project, then global), and gets `main` of that model's provider. It never takes the
+    project's saved account. That is the legacy-omission rule.
+  - Migration into `schedules-v2` writes this down: every legacy schedule gets an explicit
+    `account: main`, resolved against whichever provider its model turns out to be.
+    Schedules created later carry whatever account they were given.
+- Projectless runs (`plugins/schedules/src/lib.rs:486,886`) follow the same rule.
+- An older copy of the schedules plugin is handled in §7.
 
 **Binding.** `ThreadSnapshot` gains these fields, persisted for every thread, even while only
 one account exists:
@@ -167,9 +191,13 @@ a fork from before a handover resumes on the account and folder that ran that pa
 
 **When a thread binds.**
 
-- **At creation** if the thread is created with a qualified model.
-- **Otherwise at its first send**, to the default account, read from the provider's live
-  handshake (§7), never from the display channel.
+- **To the pair the resolution rule gives**: the account supplied by the winning source. It
+  binds at creation if that pair is known then, otherwise at the first send.
+  - Example: an empty request in a project whose saved default is Claude · Work binds to Work,
+    even while Personal is the current default.
+- **The live default is consulted only where the table says so**: an explicit model without an
+  account, a parent without one, and the fallback. In those cases it's read from the
+  provider's live handshake (§7), never from the display channel.
   - The default is resolved, and resolved again if the revision moves, **only up to the
     moment of binding**.
   - Binding (the id plus the handshake's revision) happens in one step, before the input is
@@ -187,26 +215,30 @@ a fork from before a handover resumes on the account and folder that ran that pa
 rule is fixed at migration, when `main` is the only account, so it doesn't depend on when a row
 is first opened (archived rows included):
 
-- Every pre-upgrade row with conversation history binds to `main`.
+- Every pre-upgrade row with conversation history, held input, a past session or a pending
+  recap binds to `main`. A restart never turns its retained input into a fresh launch on the
+  default account.
 - A Claude row keeps its recorded folder as `session_dir`. If that differs from `main`'s
   folder, its next send copies from it, as today's folder change does.
 - Rows without history are unbound drafts.
 
-Nothing binds to "whatever is default now", so making another account the default later can't
-move a dormant thread. Drafts and schedules that never bound keep following the default.
-
-**Naming one:**
+**Naming an account.** An `account` is a provider's account id. It is checked against the live
+registry, and an unknown or removed id is refused, listing that provider's accounts. It never
+falls back to another account.
 
 | Surface | How |
 |---|---|
-| `hal models` | One block per account: `hal.claude@work: claude-opus-4-7, …` |
-| `hal thread new --model` | `hal.claude@work:opus`. `model_check` resolves the account and refuses an unknown or removed one, listing the provider's accounts. |
-| Schedules, `thread-options.model`, the new-thread default | The same string. A schedule that names a removed account fails with that message; it doesn't fall back. |
+| `hal thread new`, schedules, and every command that takes `--model` | `--account <id>` next to `--model`. It's checked against the provider of the **resolved** model, a bare model name included. `--account` without `--model`, or for a provider without accounts, is refused by the CLI. That's unlike a legacy schedule without a model, which inherits its model and runs on that provider's `main`. |
+| `hal models` | The model lines are unchanged. Each provider block that has accounts ends with one metadata line, set apart from the model lines (`# accounts: main (Main, default) · work (Work)`), so nothing reads it as a model. `--json` puts the list in an `accounts` field on the provider. Removed accounts aren't listed. |
+| `hal thread show` | A line `Claude Code · Work` (§6). |
+| The new-thread default, a project's default model, the utility-model setting | An account saved next to the model, through the `account` fields (§7). Absent: as in the resolution rule. Saving a project default reaches only untouched threads, under today's guard (`src/thread.rs:1124`), and the account follows it there: a thread that is bound, holds input or has history keeps its account and binding generation. |
+| A schedule naming a removed account | It fails with the refusal above; it doesn't fall back. |
 
 ## 3. Switching
 
 **Menu.** When a provider has more than one account, the composer's model menu groups its ticked
-models by account ("Claude · Work", "Claude · Personal"), with qualified ids.
+models by account ("Claude · Work", "Claude · Personal"). Each row is a (model, account) pair,
+and the composer sets both together (§7).
 
 **Every change of (provider, account) on a bound thread asks first.** That covers moving to
 another account and handing over to another provider, which is today's handover question.
@@ -214,9 +246,37 @@ another account and handing over to another provider, which is today's handover 
 - "Move to Claude · Personal? The conversation carries on there with its full history. Running
   background tasks stop."
 - A provider change keeps today's handover question, and goes on as today (a recap).
-- `crosses_providers` becomes "crosses (provider, account)".
-- Who may confirm, and how the host knows it was confirmed, is in §8. This closes #440's
-  unconfirmed path for both kinds of change.
+- The question is the host's own: the confirmation #440 put in `Thread::set_model`, extended
+  as below. Who may confirm is in §8.
+
+**One resolver and authorizer for both setters.** `set-model` and `set-model-account` both go
+through it:
+
+1. **Resolve the destination triple** (provider, model, account).
+   - `set-model-account` names it.
+   - Legacy `set-model` **keeps the account only for a same-provider change**.
+   - For a bound thread, a cross-provider `set-model` needs an unambiguous target account:
+     the target provider has never used several accounts (`accounts_used` unset), and so has
+     one. Otherwise it's refused: "Pick the account in the model menu."
+   - A reset to the default (`None`) resolves the same way and never moves an account by
+     itself.
+2. **Compare the whole triple with the binding before the no-op check.** Today's early return
+   on an equal model would otherwise drop a request for the same model on another account.
+3. **On a bound thread whose (provider, account) changes,** the host asks. Its stored
+   question (today's `handover::Asked`) holds the thread id, the source binding generation
+   and the exact target triple.
+4. **It takes only the matching answer**, checked again on arrival: the same thread and
+   generation, the exact triple, and the target account still live.
+   - An answer about one account never satisfies a question about another.
+   - The same slug on two providers is two different bindings.
+
+- `binding_gen` is bumped on account changes, as it is on provider changes.
+- The composer keeps (thread, model, account) for its open question, and the confirmed triple
+  travels through effects and paired routing unchanged.
+- A genuine composer event can raise the question. Only its matching answer authorizes the
+  move.
+- No plugin or agent gets move authority through the new function, through `None`, or through
+  a model reset.
 
 **The move** is a persisted state machine, `ThreadSnapshot.account_move`:
 
@@ -531,6 +591,8 @@ The account appears only when its provider has more than one.
 
 - **Composer footer and thread header:** "Opus 4.7 · Work", with the initials badge next to the
   provider icon. Names come from the account channel (§7).
+  - A thread bound to a removed account reads "Work (removed)", even when only one account is
+    left, and the menu ticks no other account for it.
 - **⌘K:** "Claude accounts" and "Codex accounts" open the Settings list. Their keywords are
   account, login, sign in, profile, CLAUDE_CONFIG_DIR and CODEX_HOME. Switching goes through
   the model menu.
@@ -539,24 +601,46 @@ The account appears only when its provider has more than one.
 - **Helpers on thread content follow the thread's account.**
   - Automatic titles, and any utility request whose input is the thread's text, carry the
     thread's account (`utility::Model` gains `account`).
-  - If the global utility-model setting names the same provider without an account, the
-    thread's account is used.
-  - If it names an account explicitly, or another provider, the user chose that, and it is
-    used as named.
+  - The rule is §2's utility rule: an explicit utility pair wins, and only a setting without
+    an account, for the same provider, inherits the thread's account.
 - **Phones and a paired computer** (the remote protocol):
   - Clients announce `Feature::Transitions` (from stage 0) and `Feature::Accounts` (from
     stage 1) in `Hello.features`.
-  - With the feature, `Model` and `ThreadSummary` carry `account` (the id) and `account_name`,
-    and ids are qualified.
-  - **A confirmed change is its own request.** `SetModel { …, transition: Some({ from:
+  - **With `Feature::Accounts` negotiated both ways** (the client asked, and the serving host's
+    `Welcome.features` granted it on **this** connection):
+    - `Model` entries come once per (model, account), with `account` and `account_name`.
+    - `ThreadSummary` carries `account` and `account_name`.
+    - `SetModel` and new-thread requests carry `account`.
+    - Model ids are as today.
+  - **A client sends account fields only after the serving host has granted `Accounts`.** It
+    checks again on every reconnect, and before retrying a saved new-thread request.
+    - If the new connection can't carry an explicit account choice (an older host), the
+      request is held with "<computer> needs an update to use the Work account". It is never
+      sent without the account.
+    - The owner reads `account` only on connections where it granted `Accounts`. An account
+      field on any other connection grants nothing.
+  - **Rows are keyed by (model, account)** on the phones and on the paired computer's picker:
+    row identity, the checked state, the remembered new-thread choice and retries.
+    - Today these key on the model value: `src/remote/convert.rs:1003` dedupes by value, iOS
+      `ComposerMeta.swift:50` compares value, and `NewThreadScreen.swift:98` remembers value.
+    - Pricing and visibility stay keyed by model.
+    - Clients without the feature still get one row per model.
+  - **A confirmed change is its own request.** `SetModel { …, account, transition: Some({ from:
     (provider, account), to: (provider, account) }) }` is sent only after the client's own
     confirm, for a move or a handover.
-  - The owner checks both ends. `from` must still be the thread's binding, which rejects stale
-    menus, and `to` must equal what the requested model resolves to.
-  - **Clients without the feature** (today's phones and paired computers) get a label that is
-    the same on both sides: `Model.provider` and `ThreadSummary.provider` both read "Claude ·
-    Work". It stays unique when names collide ("Claude · Work (work-2)"). So a same-account
-    change doesn't ask, and an account change shows their existing question.
+    - The owner checks both ends. `from` must still be the thread's binding, which rejects
+      stale menus. `to` must equal the requested model's provider and the requested
+      `account`.
+  - **Clients without `Feature::Accounts`** (today's phones and paired computers) see models once
+    per provider, as today, with no account fields.
+    - Their model change on a bound thread keeps its account (§2).
+    - Their new threads get the pair from §2's resolution rule. A request with no model takes
+      the winning saved pair, such as a project's Work. A request naming only a model takes
+      that provider's current default.
+    - They can't move a thread between accounts.
+  - **A client with `Transitions` but not `Accounts`** confirmed a provider, not an account.
+    The owner never fills in a destination default for it. Its handover to a provider that
+    has ever used several accounts is refused, exactly like the phone rule below.
   - **What the owner refuses, from stage 0 (#440):** a cross-provider `handover: true` without
     `transition`, unless the device is a **positively identified phone**
     (`Device.computer == Some(false)`).
@@ -565,28 +649,89 @@ The account appears only when its provider has more than one.
       phone (`src/remote/devices.rs:42`).
     - The message: "Confirm this on <computer>, or update and pair again". Today's computers
       set the flag for every model change.
-  - **From stage 1, also refused:** any cross-account `SetModel` without `transition`,
-    `handover: true` included ("Update Halicarnassus on this device to move threads between
+  - **From stage 1, also refused:** any `SetModel` that changes a bound thread's account
+    without `transition` ("Update Halicarnassus on this device to move threads between
     accounts").
   - **A known phone's `handover: true`** still hands over across providers, because its app asks
-    first. That holds only when the destination account is unambiguous:
-    - a qualified model id naming a live account; or
-    - an unqualified id for a target provider that has **never used several accounts**
-      (`accounts_used` unset).
-    - Any other unqualified id is refused, with "Confirm this on <computer>". The phone's menu may
-      be older than the account list. For example, it may still show Main after Work replaced
-      it as the only account.
-  - Clients of either kind can start new threads on any account.
+    first.
+    - **Without an account** (every phone without `Feature::Accounts`): accepted only if the
+      target provider has **never used several accounts** (`accounts_used` unset). The thread
+      then binds to that provider's one account.
+    - Otherwise the phone must name a live account, or the owner refuses with "Confirm this on
+      <computer>". The phone's menu may be older than the account list. For example, it may
+      still show Main after Work replaced it as the only account.
 - **A paired computer's own UI** works as on this device. Its composer confirms, its host checks
   the confirmation as in §8, and it sends `transition`. A plugin's ordinary `SetModel` effect is
   routed without one, so a cross-(provider, account) change from it is refused.
+  - **Its picker** reads the owner's (model, account) rows through `remote-models`, whose
+    `remote-model` gains `account` and `account-name` (§7), scoped to that remote thread and
+    server. It also reads the thread's bound account and the draft's choice.
+  - A remote model is **never joined** to this computer's own account channel. Two machines'
+    "Work" are unrelated.
 
 ## 7. Contract changes
 
-**No WIT change.** The reviewer's simpler contract is adopted. Shared UI reads accounts from a
-versioned, display-only channel. The host and providers exchange ids and folders through the
-private JSON they already use. Model ids carry accounts at the edges, and `provider-info` keeps
-its shape, so compiled readers of `providers()` are unaffected.
+**WIT: an `account` field on the existing records** (decided). Compiled compatibility isn't
+kept, but source compatibility is.
+
+| Change | Carries |
+|---|---|
+| `thread-info.account: option<account-ref>`, with a new `record account-ref { provider, id, name, removed: bool }` | A thread's binding, mirrored remote threads included (their owner's account, by name). The sidebar already reads `thread-info`, so this adds no extra call per row. |
+| `thread-options.account: option<string>` | The account for `start-thread-with` and `start-projectless-thread`, set in the same call, so it can't race the first prompt. |
+| `thread-defaults.account: option<string>` | The new-thread default's account, read and saved with the model. |
+| `project-settings.account: option<string>` | A project's default account, read and saved with its model. |
+| `remote-model.account` and `remote-model.account-name: option<string>` | The owner's (model, account) rows for the paired computer's picker (§6). |
+| New `set-model-account(thread, model: option<string>, account: option<string>)` | `set-model` has no record to extend (§3). |
+| New `mini-agent-model-account(provider) -> option<string>` and `set-mini-agent-model-account(choice, account)`, with the existing ownership check | The utility-model setting returns a tuple and takes a string, so it has no record either. |
+
+- **Plugins built against the old WIT must be rebuilt.** A changed record changes its component
+  type, so they no longer link. The built-ins ship together with the host, and
+  `compat_probe.wasm` (`src/plugins/runtime.rs:886`) is rebuilt against the new WIT.
+- **Source compatibility:** every new field is optional.
+  - Callers that use `..Default::default()` or a constructor keep compiling, and send `None`.
+  - Exhaustive struct literals need `account: None` added by hand. Today's schedules plugin
+    has one (`ThreadOptions` at `plugins/schedules/src/lib.rs:486`), and so will the
+    old-behaviour test fixture built from it.
+- A saved record with `account: None` means `main`, per §2's resolution rule. There are no
+  special rules for old setters.
+- The rest is as before: account names on a display-only channel, ids and folders in the
+  providers' private JSON, and `provider-info` unchanged.
+
+**Schedules storage moves to `schedules-v2`.** It's cheap, and it still protects against two
+things:
+
+- a user's copy of the schedules plugin rebuilt from old source (which compiles, and would save
+  the list without accounts, erasing Work);
+- a rollback to an older build before a second account exists, when the downgrade guard isn't
+  set yet.
+
+How it works:
+
+- The new plugin moves schedules to the new kv key, with accounts normalized as in §2. In the
+  same write it leaves the old key holding an empty list and a "moved" marker.
+- An old copy finds nothing to run or overwrite, so it fails closed.
+- **Launches from an old copy.** An old copy's own new schedules launch with a model and no
+  account (`plugins/schedules/src/lib.rs:486`). Under §2's rule an explicit live model would
+  take the current default, so the host fixes this at the boundary:
+  - Once any provider has `accounts_used`, a `start-thread-with` or
+    `start-projectless-thread` call from `hal.schedules` for a provider with accounts, with
+    `account: None`, is a **saved launch**. It binds to that provider's `main`, never to the
+    current default.
+  - The new plugin always sends an explicit account, so this only ever catches old copies.
+- **Runs waiting for their header** survive a plugin swap.
+  - The new plugin keeps its pending runs in kv (`schedules-v2-pending`), under its own field
+    names, not in the state an old copy would restore.
+  - So an old copy sees no waiting id it could drop after failing to find it in the empty v1
+    list (`plugins/schedules/src/lib.rs:130,599`).
+  - Putting the new build back recovers the pending runs from kv and keeps waiting.
+- Runs already started carry on.
+- **Tests** (Personal is the default throughout):
+  - Save a Work schedule, then replace the plugin with a build from today's source. Nothing
+    runs, and putting the new build back finds the Work schedule intact.
+  - That old build creates its own Claude schedule, project and projectless: it runs on
+    `main`, not Personal.
+  - A run waiting for its header when the plugin is swapped to the old build and back is
+    still recovered.
 
 | Change | Where | Why |
 |---|---|---|
@@ -596,13 +741,16 @@ its shape, so compiled readers of `providers()` are unaffected.
 | Private `provider.accounts-ack [challenge, revision]`, host → provider; a per-load challenge in `agent-provide` | SDK (private method, reserved and authenticated) | The provider offers account management, and account-aware starts, only after an authenticated ack in this loaded instance. |
 | `StartRequest`, utility requests and `provider.probe-project` gain `account` (an id) and `revision` | SDK (private JSON) | The provider resolves the folder and policy from its own list, and refuses an unknown or removed id. Folders and switches are never taken from the request. |
 | Private `agent.session-ids [session]` | SDK (private method, reserved) | Codex's reachable sub-agent ids; the host finds and copies the files (§3). |
-| `hal_sdk::models::split` | SDK | The one parser (§2). |
+| The `account` fields, `account-ref`, `set-model-account` and the utility-model account functions above | WIT (record fields and new functions; plugins rebuilt) | Above. |
+| Saved account next to the new-thread default, each project's default model and the utility-model setting | Persisted (app settings) | Absent means `main` (§2). |
+| Schedules in `schedules-v2`, with an account; the old key emptied with a "moved" marker | Persisted (plugin) | Above. |
+| `--account <id>` beside every `--model`; `hal models` lists accounts per provider | CLI | §2. |
 | `ThreadSnapshot.account`, `session_dir` (alias of `claude_config_dir`), `account_move` (with `op`, `kind`, `revision`) and the `op` counter; `PastSession.account` and `session_dir` | Persisted (`conversations.sqlite`) | Binding, moves, fencing and forks. |
 | A store-level "requires accounts" marker, durable before the first ack of a revision with a second account or a non-`main` binding | Persisted (`conversations.sqlite` meta) | The downgrade guard (decided). Hosts from stage 0 on refuse a marked store. |
 | Provider kv `accounts_used` (never cleared) | Persisted (plugin) | Gates a newer provider under an older host. |
 | Provider kv `accounts`, removed ids, revision, login generations; Codex child manifest; `config-dir` kept equal to `main` | Persisted (plugin) | The list's owner, fencing, child discovery, rollback. |
 | Allowance ids `claude:<account>` and `codex:<account>`, with readings and attempts keyed by account and identity | Channel values (same schema) and plugin kv | One source per account (§5). |
-| `Feature::Transitions` and `SetModel.transition {from, to}` (stage 0); `Feature::Accounts`, with `account` and `account_name` on `Model` and `ThreadSummary` (stage 1) | Remote protocol (additive) | Confirmed handovers and moves from phones and paired computers (§6). |
+| `Feature::Transitions` and `SetModel.transition {from, to}` (stage 0). `Feature::Accounts` (stage 1): `account` and `account_name` on `Model` and `ThreadSummary`, and `account` on `SetModel` and new-thread requests | Remote protocol (additive) | Confirmed handovers and moves from phones and paired computers (§6). |
 | `hal.terminal` allow-list: login and status shapes with one validated folder assignment | Plugin | Sign-in from Settings (§4). |
 | Project completions keyed by (cwd, provider, account) | Host (in memory) | §3. |
 | `set-claude-config-dir` refuses once accounts exist; `claude-config` stops scanning home | Behaviour only, same WIT | §4. |
@@ -633,7 +781,8 @@ revision is acked.
   the live one (§2, §3).
 - `provider-models.json` keeps only what menus need offline. It isn't consulted for folders or
   the default.
-- **With an older compiled provider:**
+- **With a provider built from older source** (rebuilt against the new WIT, but with no
+  `accounts` in its handshake):
   - A thread bound to `main` runs, since the old plugin's global `config-dir` is `main`'s folder.
     The launch-time folder-collision hold (§1) applies to these compatibility starts too.
   - A thread bound to any other account holds its outbox with "Update the Claude Code provider
@@ -675,19 +824,14 @@ scope. So is reading a CLI folder with a plugin granted `read-files`: that is al
 - **Accounts change only from Settings,** on a user event, as §4 defines.
 - **Changing a bound thread's (provider, account) needs the user**, whether it's a move or a
   handover. The host accepts such a change only from:
-  - `hal.composer`, inside its handling of the user's confirm event. That means a built-in
-    plugin, called while the host dispatches a user `UiEvent` to it, with `refuse_hal_input`
-    passing and `drive::for_plugin()` empty.
-    - The composer passes the exact model it asked about.
-    - It drops an open question if the thread's binding changes meanwhile, so a stale question
-      can't be confirmed.
-    - No new WIT: the existing `set-model` carries it, and the host checks the circumstances of
-      the call.
+  - the answer to the host's own question (§3). The composer raises it on a genuine user
+    event and answers it with the exact triple. The host matches the answer against the
+    stored question: thread, binding generation and (provider, model, account).
   - a paired client's `transition`, with both ends checked (§6);
   - the account prompt shown to a thread of a removed account (§4).
 
-  `set-model` from any other plugin, an agent, `hal` input, or a built-in acting for a plugin
-  is refused for such a change. Same-(provider, account) model changes stay open as today. New
+  A request from any other plugin, an agent, `hal` input, or a built-in acting for a plugin,
+  through `set-model` or `set-model-account`, is refused for such a change. Same-(provider, account) model changes stay open as today. New
   threads may name any account (decided).
 - **Helpers don't leak across accounts.** Titles and other helpers that read thread content use
   the thread's account (§6).
@@ -718,7 +862,9 @@ before stage 1.
 
 - **Built:**
   - the account list, the migration and the handshake (`accounts`, ack, revision);
-  - `StartRequest.account`, `ModelRef` and the binding rules;
+  - `StartRequest.account`, the WIT `account` fields and functions (§7), `schedules-v2`, saved accounts in
+    settings, `--account`, the (model, account) resolution rule and the binding rules;
+  - the single resolver and authorizer for `set-model` and `set-model-account`;
   - `AccountMove` with `op` fencing and the host copy, and the one launch function;
   - the account channel, completions keyed by account, composer groups and confirm, footer and
     header;
@@ -727,19 +873,56 @@ before stage 1.
   - the owner refusing unconfirmed cross-account `SetModel` from any remote client (§6).
 - **Gate:** "Add existing folder" turns on for a credential backend only after stage 2's
   two-identity isolation test has passed on it. It may run early for this.
-- **Tests on the grammar:**
-  - Bedrock ARNs; bare Vertex `@` values; `:` and `@` inside the model;
-  - empty, invalid and non-ASCII account tokens;
-  - unknown providers, and ids saved for unloaded plugins;
-  - `example@work` registered as its own provider alongside `example` with an account `work`
-    (the collision is refused);
-  - a removed binding with one surviving account.
+- **Tests on the account field:**
+  - model ids round-trip unchanged everywhere, including Bedrock ARNs and Vertex `@` values;
+  - **resolution**, one test per winning source:
+    - explicit model and account; explicit model without an account (the current default);
+    - parent (its account); focused thread;
+    - a project with a saved Claude/Work default and a request with no model binds to Work
+      while Personal is the default; the same from an old phone's new-thread request;
+    - a saved default without an account (`main`, even after Make default); the fallback;
+    - a provider that's off, so resolution moves to another provider and the account is
+      resolved again;
+    - the same slug on two providers is never carried across;
+    - a named account that's gone holds or fails;
+  - legacy schedules, with the project's saved default set to Claude · Work and Personal as
+    the default:
+    - one with a model and no account runs on `main`;
+    - one with no model inherits the project's **model** and runs on `main`, not Work and not
+      Personal;
+  - old rows with held input, a past session or a pending recap restart on `main`;
+  - saving a project default of Personal while a Work thread holds input, and creating a
+    Personal child of a Work thread: the Work binding and its generation stay intact;
+  - utility: a Work thread with Personal explicitly chosen in the same provider's utility
+    setting uses Personal. With the setting's account omitted, it uses Work;
+  - **present** account: each of those surfaces runs on the named account;
+  - an unknown or removed `--account`, `--account` without `--model`, and `--account` for a
+    provider without accounts are refused, never falling back;
+  - **the authorizer:**
+    - `set-model-account` for the same model on another account isn't treated as a no-op;
+    - a legacy cross-provider `set-model` on a bound thread is refused when the target
+      provider has used several accounts;
+    - an answer for Work doesn't satisfy a question about Personal;
+    - a stale binding generation (after an account change) is refused;
+    - a target account removed before the answer is refused;
+    - `None` and model resets never move an account;
+  - **compatibility:**
+    - `compat_probe.wasm`, rebuilt against the new WIT, links;
+    - plugins rebuilt from old source compile and send `account: None`;
+    - a saved record with `None` resolves to `main`;
+    - the schedules plugin replaced by a build from today's source, after saving a Work
+      schedule while Personal is the default, runs nothing;
+  - `hal models` puts the accounts metadata line inside its provider's block, and in `--json`
+    as a separate field; `--account` is checked against the resolved model's provider, a
+    bare model name included;
+  - a removed binding with one surviving account shows "Work (removed)", and Main isn't
+    ticked for it.
 - **Tests on binding:**
   - old rows, archived ones included, bind to `main` however late they're opened, before or
     after another account is added;
   - a later default change doesn't move them;
   - a removed id is never recycled and never falls back;
-  - an unqualified first send binds atomically while Make default runs, and a Make default
+  - a first send without an account binds atomically while Make default runs, and a Make default
     **after** binding doesn't move it;
   - a bound account removed between binding and start: the thread holds and asks;
   - Antigravity and Local rows get no account;
@@ -774,8 +957,8 @@ before stage 1.
 - **Tests on completions:** a Work and a Personal thread open in one project, each with its own
   list.
 - **Compatibility:**
-  - an old compiled Claude provider (a fixture built from today's `main`): `main` threads run,
-    other accounts hold;
+  - a Claude provider built from today's source against the new WIT, which ignores
+    `StartRequest.account` and sends no `accounts`: `main` threads run, other accounts hold;
   - a newer provider on an old-host fixture: no account management. Once `accounts_used` is
     set it refuses to start, even with only `main` left. A **public**
     `provider.accounts-ack` (a wrong challenge, or a plugin or thread caller) is refused;
@@ -841,18 +1024,29 @@ before stage 1.
   Android and iOS. The owner's refusals are already in from stage 1.
 - **Tests:**
   - a remote-proto round trip;
-  - an **old phone**: matching labels on both sides, no question for a same-account change,
-    its question for a move, the owner refusing that move, and its cross-provider handover
-    still working;
-  - duplicate and renamed account names;
-  - a stale menu (`from` mismatch), and a `to` that doesn't match the model;
+  - an **old phone**, without `Feature::Accounts`: no account fields; a model change keeps the
+    thread's account; a new thread follows §2's resolution rule (a project's saved Work wins
+    over the default when it names no model); a cross-provider handover to a provider
+    that never used several accounts still works;
+  - an updated client: models listed per (model, account), and duplicate and renamed account
+    names;
+  - **two accounts offering the same model**, end to end on iOS, Android and the paired
+    computer's picker: row identity, the checked state, the remembered new-thread choice and
+    a retry all keep the account;
+  - **negotiation:** a new client facing an older host holds an explicit account choice instead
+    of sending it; the check runs again on reconnect and on retrying a saved new-thread
+    request; an account field on a connection without `Accounts` grants nothing;
+  - a `Transitions`-only client's handover to a provider that has used several accounts is
+    refused;
+  - the paired computer's picker shows the owner's accounts, never its own;
+  - a stale menu (`from` mismatch), and a `to` that doesn't match the requested model and
+    account;
   - a **paired computer**: a plugin's model change is never sent as a transition, and a
     composer-confirmed one is;
   - an old paired computer, and an unknown-kind legacy pairing: `handover: true` refused;
-  - a known phone with an unqualified destination for a provider with several accounts:
-    refused;
+  - a known phone's handover with no account to a provider with `accounts_used` set: refused;
   - a known phone's menu showing Main, then Work replaces Main as the only account, then the
-    phone confirms an unqualified handover: refused.
+    phone confirms a handover with no account: refused.
 
 ## 10. Open questions
 
