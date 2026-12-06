@@ -826,6 +826,11 @@ impl Tiling {
         self.pane_of_tab(reference).is_some()
     }
 
+    /// The pane showing this reference in front (not in a tab behind).
+    pub fn pane_in_front(&self, reference: &str) -> Option<u32> {
+        self.showing(reference)
+    }
+
     /// The pane containing this reference, including a tab behind another.
     pub fn pane_of_tab(&self, reference: &str) -> Option<u32> {
         self.showing(reference).or_else(|| self.hidden_tab_showing(reference).map(|(id, _)| id))

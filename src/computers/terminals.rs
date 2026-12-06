@@ -269,6 +269,24 @@ pub struct Approval {
     pub slot: Option<String>,
     /// When the user clicked (ms): retries stop [`CREATE_RETRY_MS`] later.
     pub minted: u64,
+    /// The click minted its create id, so whatever terminal it opens is
+    /// this pane's own: it may become the workspace's shell. An id the
+    /// pane already carried (asked before this app restarted, or copied
+    /// from another pane) may name a terminal B opened for another pane
+    /// (B answers the same id with the same terminal): that one is only
+    /// placed, never recorded.
+    pub fresh: bool,
+    /// The layout plugin that took this create as pending in the workspace
+    /// holding `slot` ([`registry::shell_pending`]), right after the click
+    /// placed it: only that layout, still the one shown, may record what
+    /// opens, and only in that workspace, while it lasts. None: placed only.
+    ///
+    /// [`registry::shell_pending`]: crate::plugins::registry::shell_pending
+    pub layout: Option<String>,
+    /// The layout that drew the pane the user clicked in `slot`: with the
+    /// reference, that pane's exact mount, which alone may hand its focus
+    /// to the terminal. Whether or not it may be recorded.
+    pub origin: Option<String>,
 }
 
 impl Approval {
@@ -305,6 +323,20 @@ impl gpui::Global for Approvals {}
 
 fn approval(create: &str, cx: &App) -> Option<Approval> {
     cx.try_global::<Approvals>().and_then(|a| a.0.get(create).cloned())
+}
+
+/// The layout `layout` took create `create` as pending in its workspace.
+fn set_layout(create: &str, layout: String, cx: &mut App) {
+    if let Some(approval) = cx.default_global::<Approvals>().0.get_mut(create) {
+        approval.layout = Some(layout);
+    }
+}
+
+/// The click approving `create` was in a pane drawn by `layout`.
+fn set_origin(create: &str, layout: Option<String>, cx: &mut App) {
+    if let Some(approval) = cx.default_global::<Approvals>().0.get_mut(create) {
+        approval.origin = layout;
+    }
 }
 
 /// Done with: answered for good, expired or refused.
@@ -389,6 +421,9 @@ pub struct CreatePane {
     /// The layout's pane it's drawn in (`pane-3`): a confirm here records
     /// it, so the terminal replaces this one and no other.
     slot: Option<String>,
+    /// The layout that drew it (`<plugin>/<surface>`), with `slot`: a
+    /// click counts only while that layout is still the one shown.
+    layout: Option<String>,
     /// Keyboard focus: Enter or Space confirms while the user has put the
     /// focus here (a click, or moving to it). Never taken by the pane
     /// itself: one a thread or a layout opened mustn't catch keys meant
@@ -426,7 +461,7 @@ const UNDRAWN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 /// itself with that one, in its slot), and when: it lapses if no pane
 /// takes it soon.
 #[derive(Default)]
-struct HandOnFocus(Option<(String, Option<String>, std::time::Instant, gpui::FocusHandle)>);
+struct HandOnFocus(Option<(MountKey, std::time::Instant, gpui::FocusHandle)>);
 
 /// How long [`HandOnFocus`] waits for its pane.
 const HAND_ON: std::time::Duration = std::time::Duration::from_secs(5);
@@ -439,30 +474,105 @@ struct Creates(std::collections::HashMap<String, gpui::Entity<CreateOp>>);
 
 impl gpui::Global for Creates {}
 
-/// The panes showing them, by reference and slot.
+/// Where a create pane is drawn: its reference, the layout's pane slot,
+/// and the layout that drew it (`<plugin>/<surface>`).
+type MountKey = (String, Option<String>, Option<String>);
+
+/// The panes showing them, by reference, slot and layout.
 #[derive(Default)]
-struct Mounts(std::collections::HashMap<(String, Option<String>), gpui::Entity<CreatePane>>);
+struct Mounts(std::collections::HashMap<MountKey, gpui::Entity<CreatePane>>);
 
 impl gpui::Global for Mounts {}
 
-/// Tests: where a terminal replaced its launcher (slot, old, new),
-/// instead of asking the layout.
+/// Tests: where a terminal replaced its launcher (slot, old, new, and the
+/// layout method that would have: [`REPLACE_IN_PANE`] or
+/// [`TERMINAL_CREATED`]), instead of asking the layout.
 #[cfg(test)]
 #[derive(Default)]
-struct Placed(Vec<(String, String, String)>);
+struct Placed(Vec<(String, String, String, &'static str)>);
 
 #[cfg(test)]
 impl gpui::Global for Placed {}
 
+/// Tests: the built-in layout.
+#[cfg(test)]
+const TILING: &str = "hal.layouts/tiling";
+
+/// Tests: the layout shown, while [`Placed`] stands in for one
+/// (`hal.layouts/tiling` unless a test sets another).
+#[cfg(test)]
+struct LayoutNow(String);
+
+#[cfg(test)]
+impl gpui::Global for LayoutNow {}
+
+/// Tests: what [`pending`] told the layout (slot, create).
+#[cfg(test)]
+#[derive(Default)]
+struct Pending(Vec<(String, String)>);
+
+#[cfg(test)]
+impl gpui::Global for Pending {}
+
+/// The layout drawn now (`<plugin>/<surface>`).
+fn layout_now(cx: &App) -> Option<String> {
+    #[cfg(test)]
+    if cx.has_global::<Placed>() {
+        return Some(cx.try_global::<LayoutNow>().map_or(TILING, |l| l.0.as_str()).into());
+    }
+    crate::plugins::registry::current_layout(cx)
+}
+
+/// Tell the layout that create `create`, just placed in its pane `slot` by
+/// the user's click, waits for its terminal there. The layout that took it,
+/// if one did.
+fn pending(slot: &str, create: &str, cx: &mut App) -> Option<String> {
+    #[cfg(test)]
+    if cx.has_global::<Placed>() {
+        cx.default_global::<Pending>().0.push((slot.into(), create.into()));
+        return layout_now(cx);
+    }
+    crate::plugins::registry::shell_pending(slot, create, cx)
+}
+
+#[cfg(test)]
+const REPLACE_IN_PANE: &str = "replace-in-pane";
+#[cfg(test)]
+const TERMINAL_CREATED: &str = "terminal-created";
+
 /// Show `new` instead of `old` in the layout's pane `slot` only (nothing
-/// when that pane is gone or shows something else).
+/// when that pane is gone or shows something else): a launcher taking a
+/// new create id. Never records a workspace's shell.
 fn place(slot: &str, old: &str, new: &str, cx: &mut App) {
     #[cfg(test)]
     if cx.has_global::<Placed>() {
-        cx.global_mut::<Placed>().0.push((slot.into(), old.into(), new.into()));
+        cx.global_mut::<Placed>().0.push((slot.into(), old.into(), new.into(), REPLACE_IN_PANE));
         return;
     }
     crate::plugins::registry::replace_in_pane(slot, old, new, cx);
+}
+
+/// Terminal `new` that B opened for the create `old` (a launcher with its
+/// create id), approved by the user's click in the layout's pane `slot` and
+/// taken as pending by layout `layout`: placed there only, as [`place`]
+/// does, through the layout's host-only `terminal-created`, which may also
+/// record it as that workspace's shell. Only placed (`replace-in-pane`)
+/// when another layout is shown now, or for one without the method.
+fn place_created(slot: &str, old: &str, new: &str, layout: &str, cx: &mut App) {
+    if layout_now(cx).as_deref() != Some(layout) {
+        return place(slot, old, new, cx);
+    }
+    #[cfg(test)]
+    if cx.has_global::<Placed>() {
+        cx.global_mut::<Placed>().0.push((slot.into(), old.into(), new.into(), TERMINAL_CREATED));
+        return;
+    }
+    // A layout without the method (a user's own) still places it, as
+    // before, recording nothing; for one that has it, a pane that moved on
+    // isn't there either way.
+    if !crate::plugins::registry::terminal_created(slot, old, new, cx) {
+        crate::plugins::registry::replace_in_pane(slot, old, new, cx);
+    }
 }
 
 /// Create references that opened their terminal, newest last: a pane
@@ -500,6 +610,7 @@ fn opened(server: &str, cx: &App) -> CreateState {
 pub fn create_pane(
     remote: &panels::RemoteRef,
     slot: Option<&str>,
+    layout: Option<&str>,
     cx: &mut App,
 ) -> (gpui::AnyElement, gpui::FocusHandle) {
     use gpui::{AppContext as _, IntoElement as _};
@@ -527,7 +638,7 @@ pub fn create_pane(
             op
         }
     };
-    let key = (reference, slot.map(str::to_owned));
+    let key = (reference, slot.map(str::to_owned), layout.map(str::to_owned));
     let pane = match cx.default_global::<Mounts>().0.get(&key).cloned() {
         // Its create may have been dropped and made again meanwhile.
         Some(pane) if pane.read(cx).op != op => {
@@ -537,16 +648,17 @@ pub fn create_pane(
         Some(pane) => pane,
         None => {
             let handed = cx.default_global::<HandOnFocus>();
-            if handed.0.as_ref().is_some_and(|(_, _, at, _)| at.elapsed() > HAND_ON) {
+            if handed.0.as_ref().is_some_and(|(_, at, _)| at.elapsed() > HAND_ON) {
                 handed.0 = None;
             }
-            let inherit_focus =
-                if handed.0.as_ref().is_some_and(|(r, s, _, _)| (r, s) == (&key.0, &key.1)) {
-                    handed.0.take().map(|(_, _, _, from)| from)
-                } else {
-                    None
-                };
-            let pane = CreatePane::new(&op, key.1.clone(), inherit_focus, cx);
+            // Only the pane in that layout's slot: another layout's, with
+            // the same slot name, never gets it.
+            let inherit_focus = if handed.0.as_ref().is_some_and(|(mount, _, _)| *mount == key) {
+                handed.0.take().map(|(_, _, from)| from)
+            } else {
+                None
+            };
+            let pane = CreatePane::new(&op, key.1.clone(), key.2.clone(), inherit_focus, cx);
             // By its own drawing alone: a create still asking keeps its own
             // record.
             evict(|cx| &mut cx.default_global::<Mounts>().0, |p| p.drawn.elapsed() > UNDRAWN, cx);
@@ -581,9 +693,9 @@ pub fn create_refusal(reason: &str, name: &str) -> String {
     match reason {
         e::ENDED => format!("That terminal ended on {name}."),
         e::MISMATCH => format!("{name} opened that terminal for another folder."),
-        e::FULL => format!(
-            "{name} has too many terminals open from this computer: close some there first."
-        ),
+        e::FULL => {
+            format!("{name} has too many terminals open from this device: close some there first.")
+        }
         e::NOT_ALLOWED => format!(
             "Terminal isn't allowed to run programs on {name} yet. On {name}, allow it in \
              Settings → Plugins, or run: hal grant hal.terminal process"
@@ -695,17 +807,21 @@ impl CreateOp {
             Ok(Ok(hal_remote_proto::Response::TerminalCreated { reference })) => {
                 // The pane the user confirmed in: the terminal replaces that
                 // one, whichever other panes show this create.
-                let slot = approval(create, cx).and_then(|a| a.slot);
+                let approved = approval(create, cx);
+                // Only a click's own create, pending in a layout, may be
+                // recorded there: any other is placed only.
+                let layout = (approved.as_ref()).filter(|a| a.fresh).and_then(|a| a.layout.clone());
+                let origin = approved.as_ref().and_then(|a| a.origin.clone());
+                let slot = approved.and_then(|a| a.slot);
                 retire(create, cx);
-                // The terminal takes the focus only from that pane, and only
-                // if it still has it when the terminal shows: if the user
-                // moved on meanwhile, it stays where they are.
-                let key = (self.reference.clone(), slot.clone());
-                let from = cx
-                    .default_global::<Mounts>()
-                    .0
-                    .get(&key)
-                    .cloned()
+                // The terminal takes the focus only from that pane (in the
+                // layout that drew it: another's with the same slot name is
+                // another pane), and only if it still has it when the
+                // terminal shows: if the user moved on meanwhile, it stays
+                // where they are.
+                let mount = (self.reference.clone(), slot.clone(), origin);
+                let from = (cx.try_global::<Mounts>())
+                    .and_then(|m| m.0.get(&mount))
                     .and_then(|pane| pane.read(cx).last_focus.clone());
                 if let Some(process) = reference.strip_prefix("terminal:")
                     && let Some(from) = from
@@ -726,7 +842,10 @@ impl CreateOp {
                 // gets nothing: the shell stays on the computer, listed there.
                 cx.defer(move |cx| {
                     if let Some(slot) = slot {
-                        place(&slot, &old, &new, cx);
+                        match layout {
+                            Some(layout) => place_created(&slot, &old, &new, &layout, cx),
+                            None => place(&slot, &old, &new, cx),
+                        }
                     }
                 });
             }
@@ -758,6 +877,17 @@ impl CreateOp {
         cx.notify();
     }
 
+    /// How the project it opens in reads among its computer's (told apart
+    /// from look-alikes by their paths), if it names one.
+    fn project_label(&self, cx: &App) -> Option<String> {
+        let path = self.context.project.as_deref()?;
+        let projects = super::mirror(cx)
+            .and_then(|m| m.server(&self.server))
+            .map(|s| s.projects.as_slice())
+            .unwrap_or_default();
+        Some(super::mirror::project_label(projects, path))
+    }
+
     /// What the pane says, its button's label (none: no button) and whether
     /// it shows a spinner.
     /// `known`: the computer is connected and its run known (else a pane
@@ -771,8 +901,21 @@ impl CreateOp {
             state => state,
         };
         match state {
+            // Connected, but it doesn't take creates from this device: no
+            // button, and nothing to wait for.
+            CreateState::Confirm
+                if panels::usable(&self.server, cx)
+                    && !panels::terminal_access(&self.server, cx).create =>
+            {
+                (format!("{name} doesn't open terminals for this device."), "", false)
+            }
             CreateState::Confirm if !known => (format!("Waiting for {name}…"), "", true),
-            CreateState::Confirm => (format!("Open a terminal on {name}?"), "Open terminal", false),
+            CreateState::Confirm => match self.project_label(cx) {
+                Some(project) => {
+                    (format!("Open a terminal on {name}, in {project}?"), "Open terminal", false)
+                }
+                None => (format!("Open a terminal on {name}?"), "Open terminal", false),
+            },
             CreateState::Waiting if !panels::usable(&self.server, cx) => {
                 (format!("Waiting for {name} to open a terminal…"), "", true)
             }
@@ -798,14 +941,20 @@ impl CreateOp {
     /// while it waited) is approved as it is, the same id included, so B
     /// opens no second shell if it already answered the first ask. Any other
     /// pane gets a new id, in a new pane reference. Either way the approval
-    /// records `slot`: the terminal goes there only.
+    /// records `slot`: the terminal goes there only. `layout`: the one that
+    /// drew the pane in `slot`; another shown now (the configured layout
+    /// changed while the old button was still drawn) refuses the press.
     fn confirm(
         &mut self,
         slot: Option<String>,
+        layout: Option<String>,
         focus: Option<gpui::FocusHandle>,
         cx: &mut gpui::Context<Self>,
     ) {
         if crate::processes::refuse_driven_terminal(&self.server).is_err() {
+            return;
+        }
+        if slot.is_some() && (layout.is_none() || layout != layout_now(cx)) {
             return;
         }
         // Only a create that asks (not approved for it yet), or one that
@@ -828,9 +977,8 @@ impl CreateOp {
         let access = panels::terminal_access(&self.server, cx);
         let name = panels::server_name(&self.server, cx);
         if !access.create {
-            self.state = CreateState::Failed(format!(
-                "{name} doesn't open terminals for this computer now."
-            ));
+            self.state =
+                CreateState::Failed(format!("{name} doesn't open terminals for this device now."));
             cx.notify();
             return;
         }
@@ -849,7 +997,9 @@ impl CreateOp {
                 cx.notify();
                 return;
             }
+            let create = props.create.clone();
             self.grant(boot, props.create, self.reference.clone(), slot, cx);
+            set_origin(&create, layout, cx);
             // A fresh confirm: no earlier ask's reply counts.
             self.ask += 1;
             self.state = CreateState::Waiting;
@@ -860,17 +1010,29 @@ impl CreateOp {
         let mut context = self.context.clone();
         context.props = serde_json::to_string(&props).unwrap_or_default();
         let new = panels::RemoteRef::new(&self.server, "terminal:new", context).qualified();
-        self.grant(boot, props.create, new.clone(), slot.clone(), cx);
+        let create = props.create.clone();
+        self.grant_minted(boot, props.create, new.clone(), slot.clone(), cx);
+        set_origin(&create, layout.clone(), cx);
         let old = self.reference.clone();
         if let Some(from) = focus {
-            cx.default_global::<HandOnFocus>().0 =
-                Some((new.clone(), slot.clone(), std::time::Instant::now(), from));
+            let mount = (new.clone(), slot.clone(), layout.clone());
+            cx.default_global::<HandOnFocus>().0 = Some((mount, std::time::Instant::now(), from));
         }
         // In this pane, in place (the user's click here).
         cx.defer(move |cx| {
             cx.default_global::<Creates>().0.remove(&old);
-            if let Some(slot) = slot {
+            // Only in the layout that drew the pane, still shown.
+            if let Some(slot) = slot
+                && layout.is_some()
+                && layout == layout_now(cx)
+            {
                 place(&slot, &old, &new, cx);
+                // Its workspace waits for it: what opens may become that
+                // workspace's shell, there only.
+                if let Some(taken) = pending(&slot, &new, cx).filter(|l| Some(l) == layout.as_ref())
+                {
+                    set_layout(&create, taken, cx);
+                }
             }
         });
     }
@@ -879,13 +1041,39 @@ impl CreateOp {
 impl CreateOp {
     /// Record the user's click: `create` in this create's computer, project
     /// and thread, in B's run `boot`, for the pane reference `reference` in
-    /// the layout's pane `slot`, minted now.
+    /// the layout's pane `slot`, minted now. For an id the pane already
+    /// carried: what it opens is placed, never recorded as a shell.
     fn grant(
         &self,
         boot: String,
         create: String,
         reference: String,
         slot: Option<String>,
+        cx: &mut App,
+    ) {
+        self.approve_click(boot, create, reference, slot, false, cx);
+    }
+
+    /// [`CreateOp::grant`] for an id this click minted (see
+    /// [`Approval::fresh`]).
+    fn grant_minted(
+        &self,
+        boot: String,
+        create: String,
+        reference: String,
+        slot: Option<String>,
+        cx: &mut App,
+    ) {
+        self.approve_click(boot, create, reference, slot, true, cx);
+    }
+
+    fn approve_click(
+        &self,
+        boot: String,
+        create: String,
+        reference: String,
+        slot: Option<String>,
+        fresh: bool,
         cx: &mut App,
     ) {
         approve(
@@ -898,6 +1086,9 @@ impl CreateOp {
                 reference,
                 slot,
                 minted: now_ms(),
+                fresh,
+                layout: None,
+                origin: None,
             },
             cx,
         );
@@ -908,6 +1099,7 @@ impl CreatePane {
     fn new(
         op: &gpui::Entity<CreateOp>,
         slot: Option<String>,
+        layout: Option<String>,
         inherit_focus: Option<gpui::FocusHandle>,
         cx: &mut App,
     ) -> gpui::Entity<Self> {
@@ -918,6 +1110,7 @@ impl CreatePane {
             server,
             op: op.clone(),
             slot,
+            layout,
             focus: cx.focus_handle(),
             focused: false,
             inherit_focus,
@@ -952,7 +1145,8 @@ impl CreatePane {
             return;
         }
         let (slot, focus) = (self.slot.clone(), self.last_focus.clone());
-        self.op.update(cx, |op, cx| op.confirm(slot, focus, cx));
+        let layout = self.layout.clone();
+        self.op.update(cx, |op, cx| op.confirm(slot, layout, focus, cx));
     }
 }
 
@@ -1041,10 +1235,10 @@ impl gpui::Render for CreatePane {
         window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
     ) -> impl gpui::IntoElement {
-        use crate::ui::{fonts, theme};
+        use crate::ui::{fonts, icons::Icon, theme};
         use gpui::{
-            InteractiveElement as _, ParentElement as _, Styled as _, prelude::FluentBuilder as _,
-            px,
+            InteractiveElement as _, IntoElement as _, ParentElement as _, Styled as _,
+            prelude::FluentBuilder as _, px,
         };
         // The pane it replaced still has the keyboard (the user didn't
         // move on): it takes it over.
@@ -1138,18 +1332,38 @@ impl gpui::Render for CreatePane {
             .gap_3()
             .p_4()
             .bg(theme::code_bg())
+            // As a remote view says it has nothing to draw: an icon (the
+            // spinner, while it waits) over the centred words.
             .child(
                 gpui::div()
                     .flex()
-                    .flex_row()
+                    .flex_col()
                     .items_center()
                     .gap_2()
+                    // Never wider than the pane: a narrow one wraps the
+                    // computer's name and the folder rather than clipping.
+                    .w_full()
+                    .min_w_0()
                     .max_w(px(360.))
-                    .text_center()
-                    .text_size(fonts::scaled(13.))
-                    .text_color(theme::text_muted())
-                    .when(busy, |d| d.child(crate::ui::spinner()))
-                    .child(gpui::div().min_w_0().child(text)),
+                    .child(if busy {
+                        crate::ui::spinner().into_any_element()
+                    } else {
+                        Icon::Terminal
+                            .svg()
+                            .size_5()
+                            .text_color(theme::text_faint())
+                            .into_any_element()
+                    })
+                    .child(
+                        gpui::div()
+                            .w_full()
+                            .min_w_0()
+                            .text_center()
+                            .text_size(fonts::scaled(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme::text())
+                            .child(text),
+                    ),
             )
             .when(!button.is_empty(), |d| {
                 d.child(confirm_button(button, focused, &button_focus, cx))
@@ -1231,8 +1445,9 @@ mod tests {
         slot: Option<&str>,
         cx: &mut App,
     ) -> gpui::Entity<CreatePane> {
-        let pane = CreatePane::new(op, slot.map(str::to_owned), None, cx);
-        let key = (op.read(cx).reference.clone(), slot.map(str::to_owned));
+        let layout = slot.map(|_| TILING.to_owned());
+        let pane = CreatePane::new(op, slot.map(str::to_owned), layout.clone(), None, cx);
+        let key = (op.read(cx).reference.clone(), slot.map(str::to_owned), layout);
         cx.default_global::<Mounts>().0.insert(key, pane.clone());
         pane
     }
@@ -1374,7 +1589,7 @@ mod tests {
         let pane = pane_for(Some(planted.clone()), panels::RemoteProps::default(), cx);
         assert_eq!(state(&pane, cx), CreateState::Confirm);
         pane.update(cx, |pane, cx| {
-            crate::plugins::drive::as_synthetic(|| pane.confirm(None, None, cx));
+            crate::plugins::drive::as_synthetic(|| pane.confirm(None, None, None, cx));
         });
         cx.update(|cx| assert!(approval(&planted.create, cx).is_none()));
         assert_eq!(state(&pane, cx), CreateState::Confirm);
@@ -1550,7 +1765,7 @@ mod tests {
         let pane = pane_for(Some(props.clone()), panels::RemoteProps::default(), cx);
         let reference = pane.read_with(cx, |pane, _| pane.reference.clone());
         assert_eq!(state(&pane, cx), CreateState::Confirm);
-        press(cx, |cx| pane.update(cx, |pane, cx| pane.confirm(None, None, cx)));
+        press(cx, |cx| pane.update(cx, |pane, cx| pane.confirm(None, None, None, cx)));
         let made = cx.update(|cx| approval(&props.create, cx)).expect("approved");
         assert_eq!(made.create, props.create);
         assert_eq!(made.reference, reference);
@@ -1571,7 +1786,7 @@ mod tests {
         cx.update(|cx| retire(&props.create, cx));
         pane.update(cx, |pane, _| pane.state = CreateState::Confirm);
         connected("boot-2", cx);
-        press(cx, |cx| pane.update(cx, |pane, cx| pane.confirm(None, None, cx)));
+        press(cx, |cx| pane.update(cx, |pane, cx| pane.confirm(None, None, None, cx)));
         cx.update(|cx| assert!(approval(&props.create, cx).is_none()));
         assert!(matches!(state(&pane, cx), CreateState::Failed(why) if why.contains("restarted")));
     }
@@ -1589,7 +1804,7 @@ mod tests {
         });
         let props = CreateProps::fresh(Some("boot-1".into()));
         let pane = pane_for(Some(props.clone()), panels::RemoteProps::default(), cx);
-        press(cx, |cx| pane.update(cx, |pane, cx| pane.confirm(None, None, cx)));
+        press(cx, |cx| pane.update(cx, |pane, cx| pane.confirm(None, None, None, cx)));
         cx.update(|cx| assert!(approval(&props.create, cx).is_none()));
         assert_eq!(state(&pane, cx), CreateState::Confirm);
     }
@@ -1764,6 +1979,56 @@ mod tests {
         });
     }
 
+    /// Two layouts drew the same create in a slot of the same name: the
+    /// one the user didn't click in never lends its keyboard focus to the
+    /// terminal, whichever pane it is; the one they clicked in does.
+    #[gpui::test]
+    fn another_layouts_pane_in_the_same_slot_never_lends_its_focus(cx: &mut gpui::TestAppContext) {
+        const GRID: &str = "someone.grid/grid";
+        connected("boot-1", cx);
+        cx.update(no_layout);
+        let props = CreateProps::fresh(Some("boot-1".into()));
+        let op = pane_for(Some(props.clone()), panels::RemoteProps::default(), cx);
+        let clicked = cx.update(|cx| mount(&op, Some("pane-1"), cx));
+        let other = cx.update(|cx| {
+            let pane = CreatePane::new(&op, Some("pane-1".into()), Some(GRID.into()), None, cx);
+            let key = (op.read(cx).reference.clone(), Some("pane-1".into()), Some(GRID.into()));
+            cx.default_global::<Mounts>().0.insert(key, pane.clone());
+            pane
+        });
+        let (root, cx) = cx.add_window_view(|_, cx| Typing {
+            field: cx.focus_handle(),
+            typed: std::rc::Rc::default(),
+            pane: clicked.clone(),
+        });
+        let approve = |op: &gpui::Entity<CreateOp>, cx: &mut App| {
+            op.update(cx, |op, cx| {
+                let reference = op.reference.clone();
+                let create = props.create.clone();
+                op.grant("boot-1".into(), create, reference, Some("pane-1".into()), cx);
+                set_origin(&props.create, Some(TILING.into()), cx);
+            });
+        };
+        cx.update(|window, cx| {
+            let field = root.read(cx).field.clone();
+            window.focus(&field, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let field = root.read(cx).field.clone();
+            approve(&op, cx);
+            other.update(cx, |pane, _| pane.last_focus = Some(field.clone()));
+            clicked.update(cx, |pane, _| pane.last_focus = None);
+            created(&op, &props.create, "term-x-1", cx);
+            assert!(!remote::take_focus_request(SERVER, "term-x-1", window, cx));
+            // The pane clicked in, with the focus: it hands it on.
+            approve(&op, cx);
+            clicked.update(cx, |pane, _| pane.last_focus = Some(field));
+            created(&op, &props.create, "term-x-2", cx);
+            assert!(remote::take_focus_request(SERVER, "term-x-2", window, cx));
+        });
+    }
+
     /// A finished create hands the focus on from whichever of the pane's
     /// handles has it: the pane after a fresh id took over the replaced
     /// pane's focus, or the button the user moved to.
@@ -1840,8 +2105,8 @@ mod tests {
     ) -> [gpui::Entity<CreatePane>; 2] {
         cx.update(|cx| {
             slots.map(|slot| {
-                create_pane(remote, Some(slot), cx);
-                let key = (remote.qualified(), Some(slot.to_owned()));
+                create_pane(remote, Some(slot), Some(TILING), cx);
+                let key = (remote.qualified(), Some(slot.to_owned()), Some(TILING.to_owned()));
                 cx.default_global::<Mounts>().0[&key].clone()
             })
         })
@@ -1876,6 +2141,11 @@ mod tests {
             let placed = &cx.default_global::<Placed>().0;
             assert_eq!(placed.len(), 1, "{placed:?}");
             assert_eq!((placed[0].0.as_str(), &placed[0].1), ("pane-1", &old));
+            // Its id came with the pane (asked before a restart): placed
+            // only, never recorded as a workspace's shell, since B answers
+            // that id with whatever terminal it opened for it, maybe for
+            // another pane.
+            assert_eq!(placed[0].3, REPLACE_IN_PANE);
             // The other pane says where it went, and the create stays
             // answered: no second ask when it draws again.
             let op = op.read(cx);
@@ -1884,7 +2154,7 @@ mod tests {
             // Even once its record is dropped: shown again, it says so.
             cx.default_global::<Creates>().0.clear();
             cx.default_global::<Mounts>().0.clear();
-            create_pane(&remote, Some("pane-3"), cx);
+            create_pane(&remote, Some("pane-3"), Some(TILING), cx);
             let op = cx.default_global::<Creates>().0[&old].clone();
             assert!(
                 matches!(&op.read(cx).state, CreateState::Failed(why) if why.contains("listed in"))
@@ -1901,6 +2171,9 @@ mod tests {
             let placed = cx.default_global::<Placed>().0.clone();
             assert_eq!(placed.len(), 1, "{placed:?}");
             assert_eq!((placed[0].0.as_str(), &placed[0].1), ("pane-1", &remote.qualified()));
+            // A new id isn't a terminal: the generic replacement, which
+            // records nothing.
+            assert_eq!(placed[0].3, REPLACE_IN_PANE);
             let other = second.read(cx).op.read(cx);
             assert_eq!(other.state, CreateState::Confirm);
             assert_eq!(other.reference, remote.qualified());
@@ -2016,6 +2289,182 @@ mod tests {
             assert_eq!(approval.project.as_deref(), Some("/q"));
             assert_eq!(approval.slot.as_deref(), Some("pane-1"));
             assert_eq!(super::approval(&props.create, cx), Some(made), "theirs untouched");
+        });
+    }
+
+    /// The confirmation names the computer as plugins do (told apart from
+    /// a look-alike) and the project, with its path when another of that
+    /// computer's reads the same; connected without the grant, it says so
+    /// and offers nothing.
+    #[gpui::test]
+    fn the_confirmation_names_the_computer_and_project(cx: &mut gpui::TestAppContext) {
+        use super::super::mirror::{ServerInfo, ServerState};
+        connected("boot-1", cx);
+        let context = panels::RemoteProps {
+            project: Some("/w/app".into()),
+            ..panels::RemoteProps::default()
+        };
+        let op = pane_for(None, context, cx);
+        cx.update(|cx| {
+            let info = |id: &str| ServerInfo {
+                id: id.into(),
+                name: "Ada's MacBook Pro".into(),
+                initials: None,
+                state: ServerState::Connected,
+                device_id: None,
+            };
+            let mirror = &mut cx.default_global::<super::super::Remotes>().mirror;
+            mirror.set_servers(vec![info(SERVER), info("fedcba9876543210")]);
+            let project = |path: &str| hal_remote_proto::Project {
+                path: path.into(),
+                name: "app".into(),
+                icon: None,
+                threads: Vec::new(),
+                git: None,
+            };
+            let projects = vec![project("/w/app"), project("/old/app")];
+            mirror.apply(SERVER, super::super::mirror::tests::synced(projects, Vec::new()));
+            let name = panels::server_name(SERVER, cx);
+            assert_eq!(name, "Ada's MacBook Pro (…cdef)");
+            let (text, button, _) = op.read(cx).says(&name, true, cx);
+            assert_eq!(text, "Open a terminal on Ada's MacBook Pro (…cdef), in app (/w/app)?");
+            assert_eq!(button, "Open terminal");
+            panels::set_terminal_access(SERVER, panels::TermAccess::default(), cx);
+            let (text, button, busy) = op.read(cx).says(&name, false, cx);
+            assert_eq!(text, "Ada's MacBook Pro (…cdef) doesn't open terminals for this device.");
+            assert_eq!((button, busy), ("", false));
+        });
+    }
+
+    /// A click that mints its id records what opens (through the layout's
+    /// `terminal-created`); the same id confirmed again in another pane after
+    /// a restart (the app's memory of it gone, B answering with the
+    /// terminal it already opened) is only placed there, never recorded.
+    #[gpui::test]
+    fn only_a_minted_create_may_become_a_workspaces_shell(cx: &mut gpui::TestAppContext) {
+        connected("boot-1", cx);
+        cx.update(no_layout);
+        let mine = panels::RemoteProps {
+            project: Some("/w/app".into()),
+            ..panels::RemoteProps::default()
+        };
+        let plain = panels::RemoteRef::new(SERVER, "terminal:new", mine);
+        let [pane, _] = mounted(&plain, ["pane-1", "pane-2"], cx);
+        press(cx, |cx| pane.update(cx, |pane, cx| pane.confirm(cx)));
+        cx.run_until_parked();
+        let minted = cx.update(|cx| {
+            let placed = cx.default_global::<Placed>().0.clone();
+            assert_eq!(placed.len(), 1, "{placed:?}");
+            assert_eq!(placed[0].3, REPLACE_IN_PANE, "the new id's own swap");
+            panels::parse(&placed[0].2).unwrap()
+        });
+        let props = CreateProps::read(&minted.context.props).unwrap();
+        cx.update(|cx| {
+            // Its workspace was told it waits there, by the layout shown.
+            let pending = cx.default_global::<Pending>().0.clone();
+            assert_eq!(pending, [("pane-1".to_owned(), minted.qualified())]);
+            let layout = approval(&props.create, cx).and_then(|a| a.layout);
+            assert_eq!(layout.as_deref(), Some("hal.layouts/tiling"));
+        });
+        let [first, _] = mounted(&minted, ["pane-1", "pane-2"], cx);
+        let op = first.read_with(cx, |p, _| p.op.clone());
+        cx.update(|cx| created(&op, &props.create, "term-1", cx));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let placed = cx.default_global::<Placed>().0.clone();
+            assert_eq!(placed.len(), 2, "{placed:?}");
+            assert_eq!((placed[1].0.as_str(), placed[1].3), ("pane-1", TERMINAL_CREATED));
+            // The app restarts: what it knew of that create is gone.
+            cx.default_global::<Placed>().0.clear();
+            cx.default_global::<Approvals>().0.clear();
+            cx.default_global::<Completed>().0.clear();
+            cx.default_global::<Creates>().0.clear();
+            cx.default_global::<Mounts>().0.clear();
+        });
+        // The launcher with that id, shown in another workspace's pane,
+        // confirmed there: B answers with the terminal it opened before.
+        let [copy, _] = mounted(&minted, ["pane-1048577", "pane-1048578"], cx);
+        press(cx, |cx| copy.update(cx, |pane, cx| pane.confirm(cx)));
+        cx.run_until_parked();
+        let op = copy.read_with(cx, |p, _| p.op.clone());
+        cx.update(|cx| {
+            assert_eq!(approval(&props.create, cx).map(|a| a.fresh), Some(false));
+            created(&op, &props.create, "term-1", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let placed = cx.default_global::<Placed>().0.clone();
+            assert_eq!(placed.len(), 1, "{placed:?}");
+            assert_eq!((placed[0].0.as_str(), placed[0].3), ("pane-1048577", REPLACE_IN_PANE));
+            assert!(cx.default_global::<Pending>().0.len() == 1, "a carried id waits nowhere");
+        });
+    }
+
+    /// The configured layout changes while the old layout's confirm is
+    /// still drawn: a click on it approves, places and marks nothing, in
+    /// the layout shown now or any other. Nor does one whose layout changes
+    /// between the click and its swap.
+    #[gpui::test]
+    fn a_press_from_a_layout_no_longer_shown_does_nothing(cx: &mut gpui::TestAppContext) {
+        connected("boot-1", cx);
+        cx.update(no_layout);
+        let mine = panels::RemoteProps {
+            project: Some("/w/app".into()),
+            ..panels::RemoteProps::default()
+        };
+        let plain = panels::RemoteRef::new(SERVER, "terminal:new", mine);
+        let [pane, _] = mounted(&plain, ["pane-1", "pane-2"], cx);
+        cx.update(|cx| cx.set_global(LayoutNow("someone.grid/grid".into())));
+        press(cx, |cx| pane.update(cx, |pane, cx| pane.confirm(cx)));
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(cx.default_global::<Placed>().0.is_empty());
+            assert!(cx.default_global::<Pending>().0.is_empty());
+            assert!(cx.default_global::<Approvals>().0.is_empty(), "nothing approved");
+        });
+        // Back on tiling, the click counts; but the layout changes before
+        // its swap: placed and marked nowhere.
+        cx.update(|cx| cx.set_global(LayoutNow(TILING.into())));
+        press(cx, |cx| {
+            pane.update(cx, |pane, cx| {
+                pane.confirm(cx);
+                cx.set_global(LayoutNow("someone.grid/grid".into()));
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert!(cx.default_global::<Placed>().0.is_empty());
+            assert!(cx.default_global::<Pending>().0.is_empty());
+        });
+    }
+
+    /// Another layout is shown by the time B answers a create the user
+    /// confirmed under the first: the terminal is placed, never recorded.
+    #[gpui::test]
+    fn a_create_answered_under_another_layout_is_only_placed(cx: &mut gpui::TestAppContext) {
+        connected("boot-1", cx);
+        cx.update(no_layout);
+        let mine = panels::RemoteProps {
+            project: Some("/w/app".into()),
+            ..panels::RemoteProps::default()
+        };
+        let plain = panels::RemoteRef::new(SERVER, "terminal:new", mine);
+        let [pane, _] = mounted(&plain, ["pane-1", "pane-2"], cx);
+        press(cx, |cx| pane.update(cx, |pane, cx| pane.confirm(cx)));
+        cx.run_until_parked();
+        let minted = cx.update(|cx| panels::parse(&cx.default_global::<Placed>().0[0].2).unwrap());
+        let props = CreateProps::read(&minted.context.props).unwrap();
+        let [first, _] = mounted(&minted, ["pane-1", "pane-2"], cx);
+        let op = first.read_with(cx, |p, _| p.op.clone());
+        cx.update(|cx| {
+            cx.set_global(LayoutNow("someone.grid/grid".into()));
+            created(&op, &props.create, "term-1", cx);
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let placed = cx.default_global::<Placed>().0.clone();
+            assert_eq!(placed.len(), 2, "{placed:?}");
+            assert_eq!((placed[1].0.as_str(), placed[1].3), ("pane-1", REPLACE_IN_PANE));
         });
     }
 }

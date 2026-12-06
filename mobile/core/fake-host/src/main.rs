@@ -20,6 +20,11 @@
 //! a refused capability and "Start a thread", which opens the new thread on
 //! the phone) and `panel:fake/console` (a read-only terminal that ticks and
 //! a 2,000-line file).
+//! `--terminals` plays a computer that opens terminals for this one: it
+//! grants the desktop and terminal features (with its plugin catalog as the
+//! computer catalog), says its run after each Welcome, and answers each
+//! `TerminalCreate` with a terminal (`terminal:fake-<n>`, the same one for
+//! the same create id). Those terminals have no screen: attaching fails.
 //! `--late-catalog <secs>` plays a Mac just restarted in place: each
 //! connection's Welcome has an empty catalog and mounts are refused as not
 //! offered (`ViewGone` with `not_offered`), until the full catalog follows
@@ -155,6 +160,7 @@ fn main() {
             "--hold-thread" => {
                 hold_threads.insert(args.next().expect("--hold-thread <id>"));
             }
+            "--terminals" => TERMINALS.store(true, Ordering::Relaxed),
             "--desktop-panels" => desktop::enable(),
             "--late-catalog" => {
                 let secs = args.next().and_then(|m| m.parse().ok()).expect("--late-catalog <secs>");
@@ -162,7 +168,7 @@ fn main() {
             }
             _ => {
                 eprintln!(
-                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--outbox] [--chunk-ms 60] [--hold-thread <id>] [--late-catalog <secs>] [--desktop-panels] [--extra-projects <n>] [--misbehave huge|deflate|redirect|refusal|pings]"
+                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--outbox] [--chunk-ms 60] [--hold-thread <id>] [--late-catalog <secs>] [--terminals] [--desktop-panels] [--extra-projects <n>] [--misbehave huge|deflate|redirect|refusal|pings]"
                 );
                 std::process::exit(2);
             }
@@ -314,6 +320,8 @@ struct World {
     abandon_grace: Duration,
     /// Plugin views the apps mounted.
     views: views::Views,
+    /// `--terminals`: the terminal each create id opened.
+    created: HashMap<String, String>,
 }
 
 /// Grace period after the last client disconnects before releasing held
@@ -472,6 +480,7 @@ impl World {
             abandon_grace: ABANDON_GRACE,
             ops: HashSet::new(),
             views: views::Views::default(),
+            created: HashMap::new(),
         };
         world.seed();
         world
@@ -1448,6 +1457,30 @@ fn hello(
         computer_catalog: desktop::on().then(desktop::catalog),
         features,
     };
+    let welcome = if TERMINALS.load(Ordering::Relaxed) {
+        // Its run, once the Welcome is out (as the Mac says it right after).
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            let boot = Event::TerminalBoot { boot: FAKE_BOOT.into() };
+            let _ = tx.send(frame_text(&ServerMessage::Event(boot)));
+        });
+        // With `--desktop-panels` too: its catalog and features, and these.
+        let mut features = welcome.features.clone();
+        for feature in [
+            proto::Feature::DesktopViews,
+            proto::Feature::TerminalInput,
+            proto::Feature::TerminalCreate,
+        ] {
+            if !features.contains(&feature) {
+                features.push(feature);
+            }
+        }
+        let computer_catalog = welcome.computer_catalog.clone().or_else(|| Some(w.views.catalog()));
+        Welcome { computer_catalog, features, ..welcome }
+    } else {
+        welcome
+    };
     (ReplyResult::Ok(Response::Welcome(welcome)), false)
 }
 
@@ -1928,6 +1961,12 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             }
         }
         Request::Hello { .. } => err("Already said hello"),
+        Request::TerminalCreate { create, .. } if TERMINALS.load(Ordering::Relaxed) => {
+            let next = w.created.len() + 1;
+            let id = w.created.entry(create).or_insert_with(|| format!("fake-{next}")).clone();
+            eprintln!("conn {conn}: opened terminal {id}");
+            ok(Response::TerminalCreated { reference: format!("terminal:{id}") })
+        }
         // It grants no features (a Mac from before them), so nobody asks.
         Request::MarkSeen { .. }
         | Request::ItemDetail(_)
@@ -2044,6 +2083,10 @@ static CHUNK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 
 /// `--late-catalog`: seconds after each hello before the catalog arrives.
 static LATE_CATALOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `--terminals`: grant the desktop and terminal features, and open terminals.
+static TERMINALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The run `--terminals` says it's in.
+const FAKE_BOOT: &str = "fake-boot-1";
 
 fn stream_reply(world: Shared, thread: String, prompt: String) {
     let control = {

@@ -2066,6 +2066,41 @@ pub fn replace_in_pane(slot: &str, old: &str, new: &str, cx: &mut App) -> bool {
     done
 }
 
+/// Terminal `new`, which a paired computer opened for the create `old`
+/// that the user confirmed in the layout's pane `slot`: placed as
+/// [`replace_in_pane`] would, through the layout's `terminal-created`, which
+/// only the host may call ([`HOST_ONLY_METHODS`]). The layout may also
+/// record it as that workspace's own shell. Whether the layout took it.
+pub fn terminal_created(slot: &str, old: &str, new: &str, cx: &mut App) -> bool {
+    let Some((plugin, _)) = layout_surface(cx) else { return false };
+    let caller = host_caller();
+    let args = [slot.to_owned(), old.to_owned(), new.to_owned()];
+    let done = matches!(
+        call(&plugin, cx, |p, s| p.call_call(s, TERMINAL_CREATED, &args, &caller)),
+        Ok(Ok(_))
+    );
+    if done {
+        bump_epoch(cx);
+    }
+    done
+}
+
+/// The create `create` (a terminal launcher with its id) that the user
+/// confirmed in the layout's pane `slot`, just placed there, waits for its
+/// terminal: the layout's host-only `shell-pending`, which notes it in the
+/// workspace holding that pane, so only that workspace may record what
+/// opens ([`terminal_created`]). The layout that took it
+/// ([`current_layout`]'s `<plugin>/<surface>`).
+pub fn shell_pending(slot: &str, create: &str, cx: &mut App) -> Option<String> {
+    let layout = current_layout(cx)?;
+    let (plugin, _) = split_qualified(&layout)?;
+    let caller = host_caller();
+    let args = [slot.to_owned(), create.to_owned()];
+    let taken =
+        matches!(call(plugin, cx, |p, s| p.call_call(s, SHELL_PENDING, &args, &caller)), Ok(Ok(_)));
+    taken.then_some(layout)
+}
+
 /// Stop showing a reference: close the window if it's the one open, else
 /// ask the layout.
 pub fn close(reference: String, cx: &mut App) {
@@ -2287,10 +2322,21 @@ fn call_from_plugin(from: &str, target: &str, method: &str, args: &[String], cx:
     }
 }
 
-/// Methods only the host calls, never `hal call` or another plugin:
-/// opening a terminal for a paired computer, whose device id the host takes
-/// from its authenticated connection.
-const HOST_ONLY_METHODS: [&str; 1] = ["computer-create"];
+/// The layout's method placing a terminal a paired computer opened for a
+/// confirmed create ([`terminal_created`]).
+const TERMINAL_CREATED: &str = "terminal-created";
+
+/// The layout's method noting a create the user just confirmed in one of
+/// its panes, so only that workspace may record what opens
+/// ([`shell_pending`]).
+const SHELL_PENDING: &str = "shell-pending";
+
+/// Methods only the host calls, never `hal call` or another plugin: opening
+/// a terminal for a paired computer, whose device id the host takes from its
+/// authenticated connection, and noting and placing one this device's user
+/// confirmed on a paired computer, which the layout may keep as a
+/// workspace's shell.
+const HOST_ONLY_METHODS: [&str; 3] = ["computer-create", TERMINAL_CREATED, SHELL_PENDING];
 
 /// The host calling `plugin`'s `call` export itself (no thread, no plugin,
 /// no folder), for a method [`call_method`] refuses to anyone else.
@@ -3669,6 +3715,27 @@ pub(crate) mod tests {
         entry.source_info =
             Some(build_info::SourceInfo { modified: Some(at(modified)), git: None });
         entry
+    }
+
+    /// `terminal-created` records a workspace's shell: only the host's own
+    /// call reaches the layout, never `hal call` (no plugin) or another
+    /// plugin's `call-plugin`, whatever layout it names.
+    #[gpui::test]
+    fn only_the_host_may_place_a_created_terminal(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let args =
+                ["pane-3".into(), "remote:b:terminal:new".into(), "remote:b:terminal:t1".into()];
+            let hal_call = t::Caller { plugin: None, thread: None, cwd: String::new() };
+            let plugin = t::Caller { plugin: Some("hal.terminal".into()), ..hal_call.clone() };
+            for caller in [hal_call, plugin] {
+                for layout in ["hal.layouts", "layouts"] {
+                    for method in [TERMINAL_CREATED, SHELL_PENDING] {
+                        let refused = call_method(layout, method, &args, &caller, cx);
+                        assert!(refused.unwrap_err().contains("the host's own"), "{caller:?}");
+                    }
+                }
+            }
+        });
     }
 
     #[test]

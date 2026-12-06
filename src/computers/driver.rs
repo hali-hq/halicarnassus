@@ -114,6 +114,8 @@ struct Inner {
     out: Vec<Out>,
     /// A drain is on its way.
     draining: bool,
+    /// The computer's terminals, as its last Welcome granted them.
+    terminals: super::panels::TermAccess,
     shut: Arc<AtomicBool>,
     /// This, for what's started from here (socket threads, timers).
     me: Weak<Mutex<Inner>>,
@@ -157,6 +159,7 @@ impl Driver {
                 notify,
                 out: Vec::new(),
                 draining: false,
+                terminals: super::panels::TermAccess::default(),
                 shut: shut.clone(),
                 me: me.clone(),
             })
@@ -257,11 +260,14 @@ impl Inner {
             // grants: an offline computer isn't an older one.
             let granted = s.ready().then(|| s.granted(hal_remote_proto::Feature::DesktopViews));
             let events = s.granted(hal_remote_proto::Feature::DesktopEvents);
-            let terminals = super::panels::TermAccess {
-                input: s.granted(hal_remote_proto::Feature::TerminalInput),
-                create: s.granted(hal_remote_proto::Feature::TerminalCreate),
-                boot: s.ext().boot.clone(),
-            };
+            let terminals = known_terminals(
+                &mut self.terminals,
+                s.ready().then(|| super::panels::TermAccess {
+                    input: s.granted(hal_remote_proto::Feature::TerminalInput),
+                    create: s.granted(hal_remote_proto::Feature::TerminalCreate),
+                    boot: s.ext().boot.clone(),
+                }),
+            );
             let panels = s.ext_mut().take(&server, granted, events, terminals);
             if granted == Some(true) && changes.plugins.is_none() && panels.catalog.is_some() {
                 changes.plugins = Some(s.plugins());
@@ -447,6 +453,20 @@ impl Link for Driver {
     }
 }
 
+/// What a drain says of the computer's terminals: what this connection's
+/// Welcome granted (`now`), or before one, what was last known. An offline
+/// computer hasn't taken input or creating away, and saying so would tell
+/// every waiting pane its access changed.
+fn known_terminals(
+    last: &mut super::panels::TermAccess,
+    now: Option<super::panels::TermAccess>,
+) -> super::panels::TermAccess {
+    if let Some(now) = now {
+        *last = now;
+    }
+    last.clone()
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::TcpListener;
@@ -473,6 +493,21 @@ mod tests {
         fn spawn(&self, then: Box<dyn FnOnce() + Send>) {
             std::thread::spawn(then);
         }
+    }
+
+    #[test]
+    fn terminal_access_holds_until_the_next_welcome() {
+        use super::super::panels::TermAccess;
+        let mut last = TermAccess::default();
+        let granted = TermAccess { input: true, create: true, boot: Some("run-1".into()) };
+        assert_eq!(known_terminals(&mut last, Some(granted.clone())), granted);
+        // Offline or connecting again: nothing's known, so nothing changes.
+        assert_eq!(known_terminals(&mut last, None), granted);
+        assert_eq!(known_terminals(&mut last, None), granted);
+        // The next Welcome says what's granted now, even less.
+        let fewer = TermAccess { input: true, create: false, boot: Some("run-2".into()) };
+        assert_eq!(known_terminals(&mut last, Some(fewer.clone())), fewer);
+        assert_eq!(known_terminals(&mut last, None), fewer);
     }
 
     struct Cancel(Arc<AtomicBool>);

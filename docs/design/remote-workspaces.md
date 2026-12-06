@@ -281,7 +281,15 @@ thread's project isn't known yet.
     - the reply is an existing terminal's reference. `TerminalCreated.reference` is free text,
       so it must parse as `terminal:<id>` with a non-empty id other than `new`;
     - both references are on the tag's server;
-    - the create's context project is the workspace's tag.
+    - the create's context project is the workspace's tag;
+    - this workspace was waiting for that create. Right after the user's click mints a create id
+      and places it, the host calls another host-only method, `shell-pending [slot, create
+      reference]`, and the layout notes the create on the workspace holding that pane. The note is
+      never saved and goes with the workspace or a new tag. The host also remembers which layout
+      took it, and calls `terminal-created` only while that layout is still shown; otherwise the
+      terminal is only placed. So an id carried from elsewhere (recovered after a restart, or
+      copied from a sibling), a workspace that closed while it waited (its id and pane ids are
+      reused), or a layout change while B answers, places without recording.
 
     Then the layout records `shell = {project, reference}` on that workspace.
 
@@ -304,7 +312,11 @@ thread's project isn't known yet.
      shown, hide it if it's focused, or open it again, which re-attaches to the shell parked on
      B.
   2. Otherwise it opens the create launcher from `host::computer_entries(tag)` ("New terminal on
-     B", with the tag's context), focused, with the confirm. Enter confirms. Reuse never asks.
+     B", with the tag's context), focused, with the confirm. Tab then Enter confirms (the
+     existing arming check: focus alone, which a thread can move, never confirms). Reuse never
+     asks. While a create this workspace waits for (`shell-pending`) is still opening, that pane
+     is toggled instead, so no second launcher asks again. A launcher showing a create id from
+     elsewhere is never picked: confirming it again could bring back another workspace's shell.
 
   Hiding a remote terminal detaches it, and it stays parked on B (terminals stage 1). If the
   recorded shell has ended, its pane says so and offers "Open a new terminal", which goes
@@ -389,7 +401,8 @@ Normal workspaces don't change.
   `workspace::tagged_computer`.
 - **`hal.layouts` methods** (`call-plugin`, no WIT, none returns anything):
   - `hand-over [slot, reference, view]` derives B's reference itself (section 2);
-  - `terminal-created`, host only, is the only way the `shell` record is set (section 4);
+  - `terminal-created`, host only, is the only way the `shell` record is set, and only for a
+    create `shell-pending` (host only too) made that workspace wait for (section 4);
   - `toggle-workspace-shell [slot, tag]`, scoped to the workspace that holds `slot` (section 4).
 - **Remote protocol:** none. Everything A asks of B already has a request and a check:
   `NewThread`, `MountView` and its follow-ups, `TerminalCreate`, `TerminalAttach`.
@@ -543,8 +556,8 @@ These were the note's open questions. The sections above follow them.
 1. **Forgetting the computer** keeps the tag, marked "forgotten". Pairing the same computer
    again (same server id) brings it back (section 5). The tag isn't cleared.
 2. **ctrl-` always confirms a new terminal.** Reusing a shell doesn't ask. A new one opens the
-   create pane with its confirm, and Enter confirms (section 4). There's no host "user gesture"
-   flag.
+   create pane with its confirm, and Tab then Enter confirms, the existing arming check
+   (section 4). There's no host "user gesture" flag.
 3. **The picker keeps local items** of kinds B also offers (a local terminal, a local repo's
    history), with the local mark. Only A's launchers of those kinds are hidden (section 2). The
    mark says **"this device", never "this Mac"**: the interface never names a Mac, since

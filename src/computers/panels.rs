@@ -1897,14 +1897,25 @@ pub fn computer_title(reference: &str, cx: &App) -> Option<String> {
     let Some((panels, catalog)) = known else {
         // Its catalog not in yet (the computer offline since this app
         // started): a terminal is still a terminal, as a local one is called.
-        return remote.reference.starts_with("terminal:").then(|| "Terminal".to_owned());
+        return terminal_title(&remote.reference).map(str::to_owned);
     };
     let project = remote.context.project.as_deref().or_else(|| {
         let thread = remote.context.thread.as_deref()?;
         super::mirror(cx)?.server(&remote.server)?.threads.get(thread).map(|t| t.project.as_str())
     });
     let names = panels.plugin_names.get(&remote.server).map_or(&[][..], Arc::as_ref);
-    catalog_title(&remote, project, &catalog, names).map(str::to_owned)
+    catalog_title(&remote, project, &catalog, names)
+        .or_else(|| terminal_title(&remote.reference))
+        .map(str::to_owned)
+}
+
+/// A terminal's title when its computer's catalog doesn't name it, as a
+/// local one is called: the launcher, or a shell.
+fn terminal_title(reference: &str) -> Option<&'static str> {
+    match reference.strip_prefix("terminal:")? {
+        "new" => Some("New terminal"),
+        _ => Some("Terminal"),
+    }
 }
 
 fn catalog_title<'a>(

@@ -415,6 +415,122 @@ impl Layouts {
         Ok(String::new())
     }
 
+    /// A workspace's shell on a paired computer:
+    /// - `shell-pending [slot, create]`, the host's, right after the user
+    ///   confirmed `create` in pane `slot`;
+    /// - `terminal-created [slot, create, terminal]`, the host's, once the
+    ///   computer opened that terminal;
+    /// - `toggle-workspace-shell [slot, tag]`, ctrl-` in a workspace tagged
+    ///   with the computer's project: only hal.terminal's, since the slot
+    ///   vouches for where the key went.
+    fn shell_method(
+        &mut self,
+        method: &str,
+        args: &[String],
+        caller: &Caller,
+    ) -> Result<String, String> {
+        if !Self::showing() {
+            return Err("The tiling layout isn't shown.".into());
+        }
+        match (method, args) {
+            ("terminal-created", [slot, create, terminal]) => {
+                self.terminal_created_call(caller, slot, create, terminal)
+            }
+            ("shell-pending", [slot, create]) => {
+                self.load();
+                self.shell_pending(caller, slot, create).map(|()| String::new())
+            }
+            ("shell-pending", _) => {
+                Err("shell-pending takes a pane slot and the create's reference.".into())
+            }
+            ("toggle-workspace-shell", [slot, tag]) => {
+                if !from_terminal(caller) {
+                    return Err("toggle-workspace-shell is Terminal's own method.".into());
+                }
+                self.toggle_workspace_shell(slot, tag);
+                Ok(String::new())
+            }
+            ("terminal-created", _) => Err(
+                "terminal-created takes a pane slot, the create's reference and the terminal's."
+                    .into(),
+            ),
+            ("toggle-workspace-shell", _) => {
+                Err("toggle-workspace-shell takes a pane slot and the workspace's tag.".into())
+            }
+            _ => Err(format!("No method {method}.")),
+        }
+    }
+
+    /// `terminal-created [slot, create, terminal]`: only the host's own
+    /// call (no plugin, no thread) is taken; the registry refuses the method
+    /// to anyone else as well.
+    fn terminal_created_call(
+        &mut self,
+        caller: &Caller,
+        slot: &str,
+        create: &str,
+        terminal: &str,
+    ) -> Result<String, String> {
+        self.load();
+        self.place_created(caller, slot, create, terminal)?;
+        self.save();
+        Ok(String::new())
+    }
+
+    /// [`Layouts::terminal_created_call`] without loading or saving: the
+    /// host's own call only, and an error when nothing was placed (the
+    /// slot is gone or moved on), so the host's answer says whether it
+    /// was.
+    fn place_created(
+        &mut self,
+        caller: &Caller,
+        slot: &str,
+        create: &str,
+        terminal: &str,
+    ) -> Result<(), String> {
+        if caller.plugin.is_some() || caller.thread.is_some() {
+            return Err("terminal-created is the host's own method.".into());
+        }
+        let pane = parse_pane_slot(slot)?;
+        if !self.ws.terminal_created(pane, create, terminal) {
+            return Err(format!("{slot} doesn't show that create any more."));
+        }
+        Ok(())
+    }
+
+    /// `shell-pending [slot, create]`: only the host's own call, as
+    /// [`Layouts::place_created`]. Never saved: a create waits only in the
+    /// workspace it was confirmed in, while that one lasts.
+    fn shell_pending(&mut self, caller: &Caller, slot: &str, create: &str) -> Result<(), String> {
+        if caller.plugin.is_some() || caller.thread.is_some() {
+            return Err("shell-pending is the host's own method.".into());
+        }
+        let pane = parse_pane_slot(slot)?;
+        if !self.ws.shell_pending(pane, create) {
+            return Err(format!("{slot} doesn't show that create in a tagged workspace."));
+        }
+        Ok(())
+    }
+
+    /// `toggle-workspace-shell [slot, tag]` (see
+    /// [`workspaces::Workspaces::toggle_shell`]): the keyboard goes to what
+    /// it shows only in the workspace on screen.
+    fn toggle_workspace_shell(&mut self, slot: &str, tag: &str) {
+        self.load();
+        let entries = |tag: &str| host::computer_entries(tag).unwrap_or_default();
+        let changed = match self.ws.toggle_shell(slot, tag, entries) {
+            workspaces::Toggled::Nothing => false,
+            workspaces::Toggled::Hidden => true,
+            workspaces::Toggled::Shown(pane, ix) => {
+                if ix == self.ws.active {
+                    self.ws.tiling_mut().focus_on(pane);
+                }
+                true
+            }
+        };
+        self.finish_event(changed);
+    }
+
     /// `hand-over [slot, reference, view]`: the paired computer's equivalent of
     /// `reference` in pane `slot`, if its workspace is tagged with that
     /// computer's project (see [`workspaces::Workspaces::hand_over`]). Only
@@ -504,6 +620,12 @@ fn thread_project(
 fn parse_pane_id(pane: &str) -> Result<u32, String> {
     let id = pane.strip_prefix("pane-").unwrap_or(pane);
     id.parse().map_err(|_| format!("“{pane}” isn't a pane: `hal views` names them pane-<id>."))
+}
+
+/// Whether `caller` is hal.terminal itself (its `call-plugin`), not `hal
+/// call`, a thread or another plugin.
+fn from_terminal(caller: &Caller) -> bool {
+    caller.plugin.as_deref() == Some("hal.terminal") && caller.thread.is_none()
 }
 
 /// Parse a pane slot (`pane-<id>`, `hal.layouts/pane-<id>`, or `<id>`).
@@ -742,6 +864,10 @@ impl Plugin for Layouts {
     /// (`hal views`).
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
         match (method, args.as_slice()) {
+            // A workspace's shell on a paired computer (`workspaces::shell`).
+            ("terminal-created" | "shell-pending" | "toggle-workspace-shell", _) => {
+                self.shell_method(method, &args, caller)
+            }
             // The sidebar's project-specific New thread action.
             ("new-thread-pane", [project]) if Self::showing() => {
                 self.load();
@@ -1250,6 +1376,47 @@ mod tests {
         assert!(parse_pane_slot("hal.layouts/sidebar").is_err());
     }
 
+    /// `shell-pending` and `terminal-created` take only the host's own
+    /// call: one naming a plugin or a thread places and records nothing.
+    #[test]
+    fn terminal_created_is_the_hosts_alone() {
+        const TAG: &str = "remote:0123456789abcdef:/Users/me/app";
+        const CREATE: &str = r#"remote:0123456789abcdef:terminal:new#ctx={"project":"/Users/me/app","props":"{\"create\":\"c1\"}"}"#;
+        const TERMINAL: &str = "remote:0123456789abcdef:terminal:t1";
+        let mut layouts = Layouts { loaded: true, ..Layouts::default() };
+        layouts.ws.list[0].project = Some(TAG.into());
+        let pane = layouts.ws.list[0].tiling.put(CREATE, tiling::How::Beside, None).unwrap();
+        let slot = format!("pane-{pane}");
+        let host = Caller { plugin: None, thread: None, cwd: String::new() };
+        let plugin = Caller { plugin: Some("hal.terminal".into()), ..host.clone() };
+        let thread = Caller { thread: Some("t".into()), ..host.clone() };
+        for caller in [plugin, thread] {
+            assert!(layouts.shell_pending(&caller, &slot, CREATE).is_err());
+            assert!(layouts.ws.list[0].pending.is_empty());
+            assert!(layouts.terminal_created_call(&caller, &slot, CREATE, TERMINAL).is_err());
+            assert!(layouts.ws.list[0].tiling.shows(CREATE));
+            assert!(layouts.ws.list[0].shell.is_none());
+        }
+        // The host's own: waited for, placed and recorded; again, nothing
+        // to place is an error the host sees.
+        assert_eq!(layouts.shell_pending(&host, &slot, CREATE), Ok(()));
+        assert_eq!(layouts.place_created(&host, &slot, CREATE, TERMINAL), Ok(()));
+        assert!(layouts.ws.list[0].tiling.shows(TERMINAL));
+        assert_eq!(layouts.ws.list[0].shell.as_ref().map(|s| s.reference.as_str()), Some(TERMINAL));
+        assert!(layouts.place_created(&host, &slot, CREATE, TERMINAL).is_err());
+    }
+
+    /// `toggle-workspace-shell` takes only hal.terminal's own call.
+    #[test]
+    fn only_terminal_may_toggle_a_workspace_shell() {
+        let terminal =
+            Caller { plugin: Some("hal.terminal".into()), thread: None, cwd: String::new() };
+        assert!(from_terminal(&terminal));
+        assert!(!from_terminal(&Caller { plugin: None, ..terminal.clone() }), "hal call");
+        assert!(!from_terminal(&Caller { plugin: Some("hal.files".into()), ..terminal.clone() }));
+        assert!(!from_terminal(&Caller { thread: Some("t".into()), ..terminal }));
+    }
+
     #[test]
     fn open_routing_exempts_workspace_local_refs_and_preserves_concrete_cross_workspace_reveal() {
         let mut layouts = Layouts::default();
@@ -1257,6 +1424,8 @@ mod tests {
             id: 1,
             name: None,
             project: None,
+            shell: None,
+            pending: Vec::new(),
             tiling: tiling::Tiling::for_workspace(workspaces::SPAN, None),
         });
         let ws0_pane = 3;

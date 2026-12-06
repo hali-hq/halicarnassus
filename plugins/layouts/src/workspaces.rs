@@ -23,10 +23,12 @@
 mod hand_over;
 pub use hand_over::shown_by;
 mod remote;
+mod shell;
 mod thread_open;
 
 pub use remote::Places;
 use remote::{RemoteRow, TagState};
+pub use shell::Toggled;
 
 use hal_sdk::{
     json::{Persist, Value},
@@ -59,12 +61,21 @@ pub struct Workspace {
     pub name: Option<String>,
     /// A project folder: names the tab and is where new threads go.
     pub project: Option<String>,
+    /// The terminal it created on its tag's computer, which ctrl-` brings
+    /// back ([`shell`]). Only the host's `terminal-created` sets it, and a
+    /// new tag drops it.
+    pub shell: Option<shell::Shell>,
+    /// Creates the user confirmed in this workspace's panes, waiting for
+    /// their terminals ([`shell`]): only these may become its shell. Never
+    /// saved, and gone with the workspace or a new tag.
+    pub pending: Vec<String>,
     pub tiling: Tiling,
 }
 
 impl Workspace {
     fn new(id: u32, tiling: Tiling) -> Self {
-        let mut ws = Workspace { id, name: None, project: None, tiling };
+        let mut ws =
+            Workspace { id, name: None, project: None, shell: None, pending: Vec::new(), tiling };
         ws.tiling.rebase(id * SPAN, SPAN);
         ws
     }
@@ -469,6 +480,11 @@ impl Workspaces {
             return;
         };
         let tagged = project.is_some();
+        // Another tag: the shell was the old one's.
+        if ws.project != project {
+            ws.shell = None;
+            ws.pending.clear();
+        }
         ws.tiling.project.clone_from(&project);
         ws.project = project;
         if tagged && active {
@@ -1369,6 +1385,9 @@ impl Persist for Workspaces {
                 map.insert("id".into(), ws.id.to_json());
                 map.insert("name".into(), ws.name.to_json());
                 map.insert("project".into(), ws.project.to_json());
+                if let Some(shell) = &ws.shell {
+                    map.insert("shell".into(), shell.to_json());
+                }
                 map.insert("tiling".into(), ws.tiling.to_json());
                 Value::Object(map)
             })
@@ -1408,6 +1427,11 @@ impl Persist for Workspaces {
             ws.name = item.get("name").and_then(Option::<String>::from_json).flatten();
             ws.project = item.get("project").and_then(Option::<String>::from_json).flatten();
             ws.tiling.project.clone_from(&ws.project);
+            // Kept only with the tag it was made for.
+            ws.shell = item
+                .get("shell")
+                .and_then(shell::Shell::from_json)
+                .filter(|s| ws.project.as_deref() == Some(s.project.as_str()));
             list.push(ws);
         }
         if list.is_empty() {

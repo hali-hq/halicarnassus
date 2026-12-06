@@ -1081,15 +1081,15 @@ fn dragged_references_are_qualified_as_the_computers() {
 }
 
 /// Before a computer's catalog is in (offline since this app started), its
-/// terminals are still called "Terminal", as local ones are; other panes
-/// have no title yet.
+/// terminals are still called "Terminal" and "New terminal", as local ones
+/// are; other panes have no title yet.
 #[gpui::test]
 fn an_unknown_computers_terminal_is_still_a_terminal(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
         let terminal = format!("remote:{S}:terminal:term-x-1");
         assert_eq!(computer_title(&terminal, cx).as_deref(), Some("Terminal"));
         let new = format!("remote:{S}:terminal:new");
-        assert_eq!(computer_title(&new, cx).as_deref(), Some("Terminal"));
+        assert_eq!(computer_title(&new, cx).as_deref(), Some("New terminal"));
         assert_eq!(computer_title(&format!("remote:{S}:panel:hal.git/history"), cx), None);
     });
 }

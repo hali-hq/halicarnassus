@@ -15,8 +15,10 @@ use crate::models;
 
 mod hand_over;
 mod initials;
+mod terminals;
 pub use hand_over::{Equivalent, HAND_OVER, destination as hand_over_destination, hand_over};
 pub use initials::name_initials;
+pub use terminals::{NEW_TERMINAL, context_project, context_str, tag_parts, terminal_launcher};
 
 /// What qualified ids and folders start with.
 pub const PREFIX: &str = "remote:";

@@ -51,6 +51,11 @@ const REMOTE_UNAVAILABLE: &str =
 /// change what new terminals start.
 const REMOTE_REFUSED: [&str; 8] =
     ["new-terminal", "toggle", "close-hidden", "new-here", "close", "restart", "retry", "shell"];
+/// A paired computer's view of an ended terminal: that computer opens its
+/// own "New terminal on <this one>" in place of it (`host::open` from a
+/// computer's view opens there, in the view's context), which asks its user
+/// before anything is sent back here. Nothing starts here.
+const NEW_ON_COMPUTER: &str = "new-on-computer";
 /// Font sizes offered in Settings; the host's default is 12.5.
 const FONT_SIZES: [f32; 6] = [11., 12., 12.5, 13., 14., 16.];
 const DEFAULT_FONT_SIZE: f32 = 12.5;
@@ -646,45 +651,37 @@ impl Terminal {
                     host::kv_set(FONT_KEY, Some(&size.to_string()));
                 }
             }
-            // A new shell in a pane of its own.
-            "new-terminal" => self.new_terminal(),
+            // A new shell in a pane of its own: in a workspace tagged with a
+            // paired computer's project, that computer's launcher, which asks
+            // the user before opening one there.
+            "new-terminal" => match remote_tag() {
+                Some(tag) => {
+                    let entries = host::computer_entries(&tag).unwrap_or_default();
+                    if let Some(launcher) = hal_sdk::remote::terminal_launcher(&tag, &entries) {
+                        host::open(&launcher, Placement::Beside);
+                    }
+                }
+                None => self.new_terminal(),
+            },
             // Hide the terminal panes on screen, or bring back a live terminal
             // for this exact checkout (starting a new one if none matches).
-            "toggle" => {
-                let shown: Vec<String> = host::views()
-                    .into_iter()
-                    .filter(|v| v.plugin == ID && v.surface == "single")
-                    .map(|v| v.reference)
-                    .collect();
-                if !shown.is_empty() {
-                    for reference in shown {
-                        if let Some(id) = Ref::parse(&reference)
-                            .and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned))
-                            && id != "new"
-                            && !self.parked.contains(&id)
-                        {
-                            self.parked.push(id);
-                        }
-                        host::close(&reference);
+            "toggle" => match remote_tag() {
+                // In a workspace tagged with a paired computer's project, the
+                // layout toggles the shell that workspace created there, in the
+                // workspace holding the view the key went to (none: nothing).
+                Some(tag) => {
+                    if let Some(slot) = layout_slot(host::focused_view(), &host::views()) {
+                        host::call_plugin("hal.layouts", "toggle-workspace-shell", &[slot, tag]);
                     }
-                    self.save_session();
-                } else {
-                    match default_cwd() {
-                        Ok(cwd) => {
-                            if let Some(id) = self.pick_toggle_target(&cwd) {
-                                self.note_active(&id);
-                                self.focus_next = Some(id.clone());
-                                host::open(&Ref::terminal(id).as_string(), Placement::Beside);
-                            } else {
-                                self.new_terminal_in(cwd);
-                            }
-                        }
-                        Err(err) => {
-                            self.error = Some(err);
-                            self.pending_error_opening = true;
-                            host::open(LAUNCHER, Placement::Beside);
-                        }
-                    }
+                }
+                None => self.toggle_here(),
+            },
+            // Shown on a paired computer: its own launcher, there.
+            NEW_ON_COMPUTER => {
+                if view.is_some_and(|v| {
+                    hal_sdk::remote::mounted_elsewhere(v) && v.form_factor == FormFactor::Desktop
+                }) {
+                    host::open("terminal:new", Placement::Replace);
                 }
             }
             // A pane whose terminal was closed (or never started): a new
@@ -869,6 +866,47 @@ impl Terminal {
             .collect();
         host::publish_catalog(&entries);
         self.published = Some(now);
+    }
+
+    /// ctrl-` here: hide the terminal panes on screen, or bring back a live
+    /// terminal for this exact checkout (starting a new one if none
+    /// matches).
+    fn toggle_here(&mut self) {
+        let shown: Vec<String> = host::views()
+            .into_iter()
+            .filter(|v| v.plugin == ID && v.surface == "single")
+            .map(|v| v.reference)
+            .collect();
+        if !shown.is_empty() {
+            for reference in shown {
+                if let Some(id) =
+                    Ref::parse(&reference).and_then(|r| r.id_of(Ref::TERMINAL).map(str::to_owned))
+                    && id != "new"
+                    && !self.parked.contains(&id)
+                {
+                    self.parked.push(id);
+                }
+                host::close(&reference);
+            }
+            self.save_session();
+        } else {
+            match default_cwd() {
+                Ok(cwd) => {
+                    if let Some(id) = self.pick_toggle_target(&cwd) {
+                        self.note_active(&id);
+                        self.focus_next = Some(id.clone());
+                        host::open(&Ref::terminal(id).as_string(), Placement::Beside);
+                    } else {
+                        self.new_terminal_in(cwd);
+                    }
+                }
+                Err(err) => {
+                    self.error = Some(err);
+                    self.pending_error_opening = true;
+                    host::open(LAUNCHER, Placement::Beside);
+                }
+            }
+        }
     }
 
     /// "New terminal" (ctrl-~): a shell in a new pane beside. If it can't
@@ -1160,7 +1198,7 @@ impl Terminal {
         let waiting =
             id.is_empty() && (self.is_pending_view(view) || self.pending_opening.is_some());
         let body = match self.tabs.iter().find(|t| t.id == id) {
-            Some(term) => self.terminal_body(term, remote),
+            Some(term) => self.terminal_body(term, remote, hint),
             // The permission bar says what's happening.
             None if id.is_empty() && waiting => div().flex_1(),
             None => div()
@@ -1180,10 +1218,11 @@ impl Terminal {
                         .child(text("ctrl-~").text_xs())
                 })
                 // Shown on another computer: its New terminal and ctrl-~
-                // would open one here, or nowhere.
+                // would open one here, or nowhere. This asks that computer
+                // to open its own launcher, which asks its user first.
                 .when(hint, |d| {
-                    d.child(
-                        text("Open a new one from the pane picker or ⌘K.")
+                    d.child(primary_button("Open a new terminal").on_click(NEW_ON_COMPUTER)).child(
+                        text("Or open one from the pane picker or ⌘K.")
                             .text_xs()
                             .text_color("text-faint"),
                     )
@@ -1868,7 +1907,7 @@ impl Terminal {
             )
     }
 
-    fn terminal_body(&self, term: &Term, remote: bool) -> El {
+    fn terminal_body(&self, term: &Term, remote: bool, hint: bool) -> El {
         div()
             .flex_1()
             .min_h_0()
@@ -1884,7 +1923,7 @@ impl Terminal {
                     .pr(8.)
                     .pt(6.),
             )
-            .when_some(term.exited, |d, code| d.child(exited_bar(&term.id, code, remote)))
+            .when_some(term.exited, |d, code| d.child(exited_bar(&term.id, code, remote, hint)))
     }
 }
 
@@ -1905,7 +1944,9 @@ fn term_title(term: &Term) -> String {
     if name.is_empty() { "Terminal".into() } else { name.to_owned() }
 }
 
-fn exited_bar(id: &str, code: Option<i32>, remote: bool) -> El {
+/// `hint`: shown on another computer, which may open a new terminal of its
+/// own here ([`NEW_ON_COMPUTER`]).
+fn exited_bar(id: &str, code: Option<i32>, remote: bool, hint: bool) -> El {
     let message = match code {
         Some(0) => "Process exited".to_owned(),
         Some(code) => format!("Process exited with code {code}"),
@@ -1933,6 +1974,7 @@ fn exited_bar(id: &str, code: Option<i32>, remote: bool) -> El {
             d.child(button("Restart").on_click(action("restart", id)))
                 .child(ghost_button("Close").on_click(action("close", id)))
         })
+        .when(hint, |d| d.child(button("Open a new terminal").on_click(NEW_ON_COMPUTER)))
 }
 
 fn error_bar(err: &str) -> El {
@@ -2006,6 +2048,51 @@ fn terminal_ids(references: &[String]) -> Vec<String> {
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+/// The layout pane (`pane-3`) the key went to, as `views` (the window as
+/// drawn when the key was handled) has it: the one holding view `view`,
+/// itself or one it's nested in. With the keyboard on the sidebar or on the
+/// layout itself (none of its panes, as after closing the focused one),
+/// a pane of the workspace drawn then: pane ids are unique across
+/// workspaces, so the layout acts in that one even if another is in front
+/// by the time it hears. None without focus, or outside the layout.
+fn layout_slot(view: Option<u64>, views: &[ViewEntry]) -> Option<String> {
+    let find = |id: u64| views.iter().find(|v| v.id == id);
+    let is_layout = |v: &ViewEntry| v.slot == "layout" && v.plugin == "hal.layouts";
+    let is_pane = |slot: &str| slot.starts_with("pane-");
+    let mut at = find(view?);
+    let mut drawn = false;
+    if at.is_some_and(|v| is_layout(v) && v.parent.is_none()) {
+        drawn = true;
+        at = None;
+    }
+    while let Some(v) = at {
+        let parent = v.parent.and_then(find);
+        if parent.is_some_and(is_layout) {
+            if is_pane(&v.slot) {
+                return Some(v.slot.clone());
+            }
+            drawn = true;
+            break;
+        }
+        at = parent;
+    }
+    // The sidebar or the layout: a pane of the tree drawn.
+    drawn.then(|| {
+        views
+            .iter()
+            .find(|v| is_pane(&v.slot) && v.parent.and_then(find).is_some_and(is_layout))
+            .map(|v| v.slot.clone())
+    })?
+}
+
+/// The tag of the workspace on screen when it's a project of a computer
+/// still paired: its terminals open there, never on this device. (A
+/// forgotten computer's routes nowhere: [`default_cwd`] refuses it.)
+fn remote_tag() -> Option<String> {
+    workspace::tagged_computer()?;
+    host::current_workspace()?.project
 }
 
 /// The non-empty layout slot of `view`, if `views` lists it.
@@ -2166,6 +2253,34 @@ mod workspace_tests {
             parent: None,
             slot: slot.into(),
         }
+    }
+
+    /// ctrl-`'s slot: the layout's pane holding the focused view, through
+    /// the views it's nested in; from the sidebar or the layout itself, a
+    /// pane of the workspace drawn then.
+    #[test]
+    fn the_toggle_names_the_slot_the_key_went_to() {
+        let layout = ViewEntry {
+            plugin: "hal.layouts".into(),
+            ..view_entry(1, "layout", "panel:hal.layouts/tiling")
+        };
+        let pane = ViewEntry { parent: Some(1), ..view_entry(2, "pane-1048579", "thread:") };
+        let nested = ViewEntry { parent: Some(2), ..view_entry(3, "section:x", "panel:x/y") };
+        let sidebar = ViewEntry { parent: Some(1), ..view_entry(4, "sidebar", "panel:s/t") };
+        let loose = view_entry(5, "toasts", "panel:t/u");
+        let views = [layout, pane, nested, sidebar, loose];
+        let slot = |v| layout_slot(v, &views);
+        assert_eq!(slot(Some(2)).as_deref(), Some("pane-1048579"));
+        assert_eq!(slot(Some(3)).as_deref(), Some("pane-1048579"));
+        // The sidebar or the layout itself: a pane of the tree drawn when
+        // the key was handled, never the sidebar or the layout's own slot.
+        assert_eq!(slot(Some(4)).as_deref(), Some("pane-1048579"));
+        assert_eq!(slot(Some(1)).as_deref(), Some("pane-1048579"));
+        assert_eq!(layout_slot(Some(4), &views[..1]), None);
+        assert_eq!(layout_slot(Some(1), &[views[0].clone(), views[3].clone()]), None, "no pane");
+        assert_eq!(slot(Some(5)), None, "not the layout's");
+        assert_eq!(slot(Some(9)), None);
+        assert_eq!(slot(None), None, "no focus: nothing");
     }
 
     #[test]

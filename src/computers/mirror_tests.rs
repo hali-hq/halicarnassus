@@ -427,3 +427,20 @@ fn display_names_match_the_sdks_table() {
         assert_eq!(got, names, "{servers:?}");
     }
 }
+
+/// The same cases as the plugin SDK's `remote::project_label` test: the
+/// host's copy must name projects as plugins do.
+#[test]
+fn project_labels_match_the_sdks() {
+    let named = |path: &str, name: &str| proto::Project { name: name.into(), ..project(path, &[]) };
+    let projects = [named("/w/app", "app"), named("/old/app", "App"), named("/w/site", "Site")];
+    assert_eq!(super::project_label(&projects, "/w/app"), "app (/w/app)");
+    assert_eq!(super::project_label(&projects, "/old/app"), "App (/old/app)");
+    assert_eq!(super::project_label(&projects, "/w/site"), "Site");
+    assert_eq!(super::project_label(&projects, "/x/notes"), "notes");
+    assert_eq!(super::project_label(&projects, "/x/site"), "site (/x/site)");
+    let projects = [named("/w/app", "app"), named("/z/b", "app"), named("/y", "app (/w/app)")];
+    let labels: Vec<String> =
+        projects.iter().map(|p| super::project_label(&projects, &p.path)).collect();
+    assert_eq!(labels, ["/w/app", "app (/z/b)", "app (/w/app) (/y)"]);
+}
