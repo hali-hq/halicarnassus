@@ -1392,7 +1392,10 @@ impl Thread {
         self.persist_from = self.persist_from.min(Self::settle_items(&mut self.items));
     }
 
-    fn settle_items(items: &mut [Item]) -> usize {
+    /// Settle what a stopped session left mid-way in `items`: streaming
+    /// text ends, a pending prompt reads as denied, running subagent steps
+    /// as failed. Returns the first item changed (`usize::MAX`: none).
+    pub(crate) fn settle_items(items: &mut [Item]) -> usize {
         let mut from = usize::MAX;
         for (ix, item) in items.iter_mut().enumerate() {
             match &mut item.kind {

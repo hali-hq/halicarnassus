@@ -37,6 +37,12 @@ pub struct Images {
     /// ref, the connection it's for, and the PNG. The last
     /// [`MAX_COPIED`] only.
     copied: VecDeque<(String, u64, std::sync::Arc<[u8]>)>,
+    /// What archived transcripts read for a device hand out
+    /// ([`Images::adopt_archived`]), apart from the live threads' refs so
+    /// dropping them never drops one of those. The last
+    /// [`MAX_ARCHIVED_IMAGES`] only, oldest first in `archived_order`.
+    archived: HashMap<String, PathBuf>,
+    archived_order: VecDeque<String>,
 }
 
 /// A picture a view's tree names, and what serving it reads.
@@ -45,6 +51,10 @@ pub enum Staged {
     File(PathBuf),
     Web(String),
 }
+
+/// How many refs archived transcripts hand out are kept: browsing many
+/// archived threads mustn't pile them up.
+const MAX_ARCHIVED_IMAGES: usize = 1024;
 
 /// How many copied pictures are kept for computers to fetch.
 const MAX_COPIED: usize = 4;
@@ -168,7 +178,28 @@ impl Images {
 
     /// Where a ref handed out points.
     pub fn get(&self, image: &proto::ImageRef) -> Option<&Path> {
-        self.paths.get(&image.0).map(PathBuf::as_path)
+        self.paths.get(&image.0).or_else(|| self.archived.get(&image.0)).map(PathBuf::as_path)
+    }
+
+    /// Hand out the refs `read` made converting an archived transcript (in
+    /// a fresh [`Images`], off the main thread), within
+    /// [`MAX_ARCHIVED_IMAGES`]: the first handed out go first. Only file and
+    /// attachment refs (all an item's conversion makes).
+    pub fn adopt_archived(&mut self, read: Images) {
+        for (key, path) in read.paths {
+            if self.paths.contains_key(&key) {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(e) = self.archived.entry(key) {
+                self.archived_order.push_back(e.key().clone());
+                e.insert(path);
+            }
+        }
+        while self.archived_order.len() > MAX_ARCHIVED_IMAGES {
+            if let Some(old) = self.archived_order.pop_front() {
+                self.archived.remove(&old);
+            }
+        }
     }
 }
 
@@ -277,6 +308,8 @@ fn summary(
         mode: Some(mode(t.mode)),
         context: t.context.as_ref().map(context),
         outbox: t.outbox.iter().map(outgoing).collect(),
+        archived_at: None,
+        archive_gen: None,
     }
 }
 
@@ -487,6 +520,8 @@ pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
         mode: None,
         context: None,
         outbox: Vec::new(),
+        archived_at: Some(entry.archived_at),
+        archive_gen: Some(entry.archive_gen),
     }
 }
 
@@ -1594,6 +1629,29 @@ mod tests {
     }
 
     #[test]
+    fn archived_transcripts_hand_out_a_bounded_set_of_pictures() {
+        let mut images = Images::default();
+        let live = images.file(Path::new("/shots/live.png")).unwrap();
+        let read = |n: usize| {
+            let mut read = Images::default();
+            let image = read.file(Path::new(&format!("/old/{n}.png"))).unwrap();
+            // A live thread's picture an archived one shows too.
+            read.file(Path::new("/shots/live.png")).unwrap();
+            (read, image)
+        };
+        let (first_read, first) = read(0);
+        images.adopt_archived(first_read);
+        assert_eq!(images.get(&first), Some(Path::new("/old/0.png")));
+        for n in 1..=MAX_ARCHIVED_IMAGES {
+            images.adopt_archived(read(n).0);
+        }
+        assert_eq!(images.get(&first), None, "the first handed out went");
+        assert_eq!(images.archived.len(), MAX_ARCHIVED_IMAGES);
+        assert!(images.get(&live).is_some(), "never a live thread's");
+        assert_eq!(images.files.len(), 1, "the live ones' count untouched");
+    }
+
+    #[test]
     fn archived_search_matches_every_word() {
         let entry = ArchivedEntry {
             id: "t1".into(),
@@ -1603,6 +1661,7 @@ mod tests {
             parent: None,
             updated_at: 1,
             archived_at: 2,
+            archive_gen: 3,
         };
         assert!(archived_matches(&entry, "build HALI"));
         assert!(archived_matches(&entry, ""));

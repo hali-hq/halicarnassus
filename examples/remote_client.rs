@@ -154,9 +154,12 @@ fn run() -> Result<(), String> {
             return watch(&mut ws, secs.parse().unwrap_or(10));
         }
         ["models", cwd @ ..] => Some(Request::Models { cwd: cwd.first().map(|c| (*c).to_owned()) }),
-        ["archived", query @ ..] => {
-            Some(Request::Archived { query: (!query.is_empty()).then(|| query.join(" ")) })
-        }
+        ["archived", query @ ..] => Some(Request::Archived {
+            query: (!query.is_empty()).then(|| query.join(" ")),
+            project: None,
+            limit: None,
+            offset: None,
+        }),
         ["open", thread, rest @ ..] => Some(Request::OpenThread {
             thread: (*thread).into(),
             last: rest.first().and_then(|n| n.parse().ok()).unwrap_or(20),

@@ -19,15 +19,16 @@ use crate::views::{ConnectionState, NotificationInfo, ProjectInfo, ThreadInfo, T
 /// The phone's session: the remote client's, with the phone's plugin views.
 pub(crate) type Session = client::Session<Phone>;
 
-/// A session as the phone makes one: it asks for no protocol features, so
-/// the Mac talks to it as it always has (opening a thread marks it seen,
-/// items come without their rich fields).
+/// A session as the phone makes one: it asks only for the archive
+/// ([`proto::Feature::ThreadArchive`]), so the Mac talks to it about threads
+/// as it always has (opening a thread marks it seen, items come without
+/// their rich fields).
 pub(crate) fn session(device_name: String, mode: proto::Mode, hosts: proto::Hosts) -> Session {
     Session::new(options(device_name, mode, hosts), Phone::default())
 }
 
 fn options(device_name: String, mode: proto::Mode, hosts: proto::Hosts) -> client::Options {
-    client::Options { device_name, mode, hosts, features: Vec::new() }
+    client::Options { device_name, mode, hosts, features: vec![proto::Feature::ThreadArchive] }
 }
 
 /// The secret this device's connections are keyed by. Neither is ever sent:
@@ -128,6 +129,10 @@ pub struct Changes {
     pub threads: Vec<ThreadInfo>,
     /// Threads gone (deleted, archived, or the app unpaired).
     pub removed_threads: Vec<String>,
+    /// The Mac's archive changed (a thread archived, restored or deleted,
+    /// there or on another device): load an archive list shown again
+    /// ([`crate::HalClient::archived_threads`]).
+    pub archive_changed: bool,
     /// Open threads whose transcripts changed.
     pub transcripts: Vec<TranscriptPatch>,
     pub notifications: Vec<NotificationInfo>,
@@ -493,6 +498,7 @@ impl PhoneSession for Session {
                 .map(|projects| projects.into_iter().map(ProjectInfo::from).collect()),
             threads: changes.threads.into_iter().map(ThreadInfo::from).collect(),
             removed_threads: changes.removed_threads,
+            archive_changed: changes.archive_changed,
             transcripts: Vec::new(),
             notifications: changes.notifications.into_iter().map(NotificationInfo::from).collect(),
             withdrawn_notifications: changes.withdrawn_notifications,

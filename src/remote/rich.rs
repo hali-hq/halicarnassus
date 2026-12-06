@@ -44,6 +44,9 @@ pub(super) struct Granted {
     pub create: bool,
     /// Desktop views' payload events ([`Feature::DesktopEvents`]).
     pub desktop_events: bool,
+    /// The archive's requests and [`proto::Event::ArchivedChanged`]
+    /// ([`Feature::ThreadArchive`]).
+    pub archive: bool,
 }
 
 impl Granted {
@@ -58,6 +61,7 @@ impl Granted {
             terminals: features.contains(&Feature::TerminalInput),
             create: features.contains(&Feature::TerminalCreate),
             desktop_events: features.contains(&Feature::DesktopEvents),
+            archive: features.contains(&Feature::ThreadArchive),
         }
     }
 

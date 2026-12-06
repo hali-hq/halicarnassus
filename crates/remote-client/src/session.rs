@@ -325,6 +325,7 @@ struct Dirty {
     plugins: bool,
     threads: BTreeSet<String>,
     removed: BTreeSet<String>,
+    archive: bool,
 }
 
 /// Everything that changed since the caller last took changes.
@@ -342,6 +343,10 @@ pub struct Changes {
     pub threads: Vec<proto::ThreadSummary>,
     /// Threads gone (deleted, archived, or the client unpaired).
     pub removed_threads: Vec<String>,
+    /// The host's archive changed ([`proto::Event::ArchivedChanged`]): a
+    /// list of it shown is out of date. Never kept here: the caller asks
+    /// for archived threads itself ([`proto::Request::Archived`]).
+    pub archive_changed: bool,
     /// Open threads whose transcripts changed, by thread id.
     pub transcripts: Vec<RawPatch>,
     pub notifications: Vec<proto::Notification>,
@@ -686,6 +691,13 @@ impl<E: Extension> Session<E> {
     /// the paths it was set up with.
     pub fn server_id(&self) -> Option<&str> {
         self.server.as_ref().map(|s| s.paths.server_id.as_str())
+    }
+
+    /// Whether the host takes the archive's requests (it granted
+    /// [`Feature::ThreadArchive`], which this client asked for). False until
+    /// welcomed, and on an older host.
+    pub fn supports_archive(&self) -> bool {
+        self.granted(Feature::ThreadArchive)
     }
 
     /// The features the host granted this connection (none until welcomed).
@@ -1907,6 +1919,7 @@ impl<E: Extension> Session<E> {
                 self.ext.plugins_changed(&mut out);
                 self.ext_done(out);
             }
+            Event::ArchivedChanged => self.dirty.archive = true,
             Event::Unknown => return,
             // Plugin views and what their taps set off: the extension's.
             event => {
@@ -1969,6 +1982,7 @@ impl<E: Extension> Session<E> {
             synced: Some(self.ready() && self.projects_fresh),
             threads: dirty.threads.iter().filter_map(|id| self.threads.get(id).cloned()).collect(),
             removed_threads: dirty.removed.into_iter().collect(),
+            archive_changed: dirty.archive,
             transcripts,
             notifications: std::mem::take(&mut self.notifications),
             withdrawn_notifications: std::mem::take(&mut self.withdrawn_notifications),

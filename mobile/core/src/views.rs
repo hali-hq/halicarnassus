@@ -132,6 +132,17 @@ pub struct ThreadInfo {
     /// Messages waiting in the thread's outbox (queued or steering, not yet in
     /// the transcript).
     pub outbox: Vec<OutgoingMessage>,
+    /// When it was archived (Unix seconds): only for a thread from
+    /// [`crate::HalClient::archived_threads`]. Defaults to `None` in Kotlin
+    /// and Swift.
+    #[uniffi(default = None)]
+    pub archived_at: Option<i64>,
+    /// Which archiving of it this is: what the archive's calls
+    /// ([`crate::HalClient::open_archived`] and the rest) take back, as
+    /// is. Only for an archived thread. Defaults to `None` in Kotlin and
+    /// Swift.
+    #[uniffi(default = None)]
+    pub archive_gen: Option<u64>,
 }
 
 /// How a thread's worktree branch stands against its repository's default
@@ -243,6 +254,8 @@ impl From<proto::ThreadSummary> for ThreadInfo {
             mode: t.mode.and_then(PermissionMode::from_wire),
             context: t.context.map(Into::into),
             outbox: t.outbox.into_iter().filter_map(OutgoingMessage::from_wire).collect(),
+            archived_at: t.archived_at.map(to_i64),
+            archive_gen: t.archive_gen,
         }
     }
 }

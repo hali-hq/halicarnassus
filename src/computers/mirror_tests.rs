@@ -49,6 +49,8 @@ pub(crate) fn summary(id: &str, project: &str) -> proto::ThreadSummary {
         mode: None,
         context: None,
         outbox: Vec::new(),
+        archived_at: None,
+        archive_gen: None,
         background: false,
     }
 }

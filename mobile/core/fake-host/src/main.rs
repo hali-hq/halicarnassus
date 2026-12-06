@@ -61,6 +61,7 @@ use hal_remote_proto::{
 };
 use tungstenite::{Message, WebSocket};
 
+mod archive;
 mod panels;
 mod tracker;
 mod usage;
@@ -264,6 +265,8 @@ struct Conn {
     tx: Sender<String>,
     mode: Mode,
     open: HashSet<String>,
+    /// It asked for the archive ([`proto::Feature::ThreadArchive`]).
+    archive: bool,
 }
 
 /// What every Welcome says about where this "Mac" can be reached.
@@ -287,6 +290,9 @@ struct World {
     projects: Vec<Project>,
     threads: HashMap<String, ThreadSummary>,
     items: HashMap<String, Vec<Item>>,
+    /// Archived threads, most recently archived first.
+    archived: Vec<archive::Archived>,
+    next_archive_gen: u64,
     next_id: u64,
     uploads: HashMap<String, (String, Vec<u8>)>,
     conns: HashMap<u64, Conn>,
@@ -451,6 +457,8 @@ impl World {
             projects: Vec::new(),
             threads: HashMap::new(),
             items: HashMap::new(),
+            archived: Vec::new(),
+            next_archive_gen: 1,
             next_id: 1,
             uploads: HashMap::new(),
             conns: HashMap::new(),
@@ -483,6 +491,7 @@ impl World {
                 git: Some(true),
             },
         ];
+        self.seed_archive();
         // Oldest first, so each lands on top.
         self.add_thread("t-diagrams", site, "Sketch the signup flow", None, None);
         self.seed_diagrams("t-diagrams");
@@ -574,6 +583,8 @@ impl World {
                 mode: Some(PermissionMode::Auto),
                 context: None,
                 outbox: Vec::new(),
+                archived_at: None,
+                archive_gen: None,
             },
         );
         set_model(self.thread_mut(id), &models()[0], Some("medium"));
@@ -1362,7 +1373,7 @@ fn hello(
     pairing: bool,
     request: Request,
 ) -> (ReplyResult, bool) {
-    let Request::Hello { protocol, mode, device_name, .. } = request else {
+    let Request::Hello { protocol, mode, device_name, features } = request else {
         return (ReplyResult::Error("Say hello first".into()), true);
     };
     if protocol != proto::PROTOCOL {
@@ -1385,7 +1396,10 @@ fn hello(
         (String::new(), None)
     };
     let mut w = lock(world);
-    w.conn_opened(conn, Conn { tx: tx.clone(), mode, open: HashSet::new() });
+    // The one feature this Mac knows.
+    let features = proto::Feature::granted(&features, &[proto::Feature::ThreadArchive]);
+    let archive = features.contains(&proto::Feature::ThreadArchive);
+    w.conn_opened(conn, Conn { tx: tx.clone(), mode, open: HashSet::new(), archive });
     let late = LATE_CATALOG.load(Ordering::Relaxed);
     if late > 0 && mode == Mode::Full {
         // As after a restart in place: the plugins load after the phone is back.
@@ -1424,7 +1438,7 @@ fn hello(
         plugins: plugin_names(),
         catalog: Some(w.views.catalog()),
         computer_catalog: None,
-        features: Vec::new(),
+        features,
     };
     (ReplyResult::Ok(Response::Welcome(welcome)), false)
 }
@@ -1444,7 +1458,43 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             }
             ok(Response::Models { models: list })
         }
-        Request::Archived { .. } => ok(Response::Archived { threads: vec![] }),
+        Request::Archived { query, project, limit, offset } => {
+            ok(w.archived_page(query.as_deref(), project.as_deref(), limit, offset))
+        }
+        request @ (Request::OpenArchived { .. }
+        | Request::EarlierArchived { .. }
+        | Request::ArchiveThread { .. }
+        | Request::UnarchiveThread { .. }
+        | Request::DeleteArchivedThread { .. }) => {
+            if !w.conns.get(&conn).is_some_and(|c| c.archive) {
+                return err(archive::NOT_ASKED);
+            }
+            let result = match request {
+                Request::OpenArchived { thread, archive_gen, last } => {
+                    w.archived_items(&thread, archive_gen, None, last).map(Response::Transcript)
+                }
+                Request::EarlierArchived { thread, archive_gen, before, count } => w
+                    .archived_items(&thread, archive_gen, Some(before), count)
+                    .map(Response::Transcript),
+                Request::ArchiveThread { thread, force } => {
+                    w.archive(&thread, force).map(|archive_gen| Response::ArchiveResult {
+                        archived: archive_gen.is_some(),
+                        archive_gen,
+                    })
+                }
+                Request::UnarchiveThread { thread, archive_gen } => {
+                    w.unarchive(&thread, archive_gen).map(|()| Response::Done)
+                }
+                Request::DeleteArchivedThread { thread, archive_gen } => {
+                    w.delete_archived(&thread, archive_gen).map(|()| Response::Done)
+                }
+                _ => Err("This Mac doesn't know that request".into()),
+            };
+            match result {
+                Ok(response) => ok(response),
+                Err(reason) => err(&reason),
+            }
+        }
         Request::OpenThread { thread, last } => {
             let Some(items) = w.items.get(&thread) else { return err("No such thread") };
             let start = items.len().saturating_sub(last as usize);
@@ -2019,14 +2069,16 @@ fn stream_reply(world: Shared, thread: String, prompt: String) {
             }
             text.extend(chunk.iter().copied());
             let mut w = lock(&world);
-            let items = w.items.get_mut(&thread).expect("thread");
+            // Archived meanwhile: its turn ended with it.
+            let Some(items) = w.items.get_mut(&thread) else { return };
             let Some(ix) = items.iter().position(|i| i.id == id) else { return };
             items[ix].kind =
                 ItemKind::Assistant { text: text.clone(), streaming: true, images: vec![] };
             w.tell_items(&thread, &[ix]);
         }
         let mut w = lock(&world);
-        let items = w.items.get_mut(&thread).expect("thread");
+        // Archived (stopping it): nothing left to finish.
+        let Some(items) = w.items.get_mut(&thread) else { return };
         if let Some(ix) = items.iter().position(|i| i.id == id) {
             items[ix].kind = ItemKind::Assistant { text, streaming: false, images: vec![] };
             w.tell_items(&thread, &[ix]);
@@ -2102,7 +2154,7 @@ mod tests {
 
     fn dummy_conn() -> Conn {
         let (tx, _rx) = mpsc::channel();
-        Conn { tx, mode: Mode::Full, open: HashSet::new() }
+        Conn { tx, mode: Mode::Full, open: HashSet::new(), archive: true }
     }
 
     #[test]
@@ -2319,5 +2371,89 @@ mod tests {
         let resp = http_exchange(&world, b"POST /release/t-backoff HTTP/1.1\r\n\r\n");
         assert!(resp.starts_with("HTTP/1.1 409 Conflict\r\n"), "{resp}");
         assert!(resp.ends_with("\r\n\r\n0\n"), "{resp}");
+    }
+
+    #[test]
+    fn the_archive_keeps_generations_and_asks_before_stopping() {
+        let world: Shared = Arc::new(Mutex::new(World::new("code".into())));
+        let (tx, rx) = mpsc::channel();
+        let (plain_tx, plain_rx) = mpsc::channel();
+        {
+            let mut w = lock(&world);
+            w.conns.insert(1, Conn { tx, mode: Mode::Full, open: HashSet::new(), archive: true });
+            let plain =
+                Conn { tx: plain_tx, mode: Mode::Full, open: HashSet::new(), archive: false };
+            w.conns.insert(2, plain);
+        }
+        let ask = |conn, request| match request_ready(&world, conn, request).0 {
+            ReplyResult::Ok(response) => Ok(response),
+            ReplyResult::Error(reason) => Err(reason),
+        };
+        let page = |project: Option<&str>, limit| match ask(
+            1,
+            Request::Archived {
+                query: None,
+                project: project.map(Into::into),
+                limit,
+                offset: None,
+            },
+        ) {
+            Ok(Response::Archived { threads, has_more }) => (threads, has_more),
+            other => panic!("{other:?}"),
+        };
+        // Seeded: two, newest first, one a page.
+        let (first, more) = page(None, Some(1));
+        assert!(more);
+        assert_eq!(first[0].id, "t-old-icons");
+        let (site, _) = page(Some("/Users/demo/website"), None);
+        assert_eq!(site.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["t-old-nav"]);
+        // Its prompt reads as denied.
+        let generation = first[0].archive_gen.unwrap();
+        let open = Request::OpenArchived {
+            thread: "t-old-icons".into(),
+            archive_gen: generation,
+            last: 50,
+        };
+        let Ok(Response::Transcript(t)) = ask(1, open.clone()) else { panic!() };
+        assert!(t.items.iter().all(|i| !matches!(&i.kind,
+            ItemKind::Tool(tool) if matches!(tool.permission, Some(Permission::Pending { .. })))));
+        assert!(ask(2, open).is_err(), "only for a connection that asked");
+
+        // Waiting on the user: archived only when forced.
+        let archive = |force| Request::ArchiveThread { thread: "t-dark".into(), force };
+        assert_eq!(ask(1, archive(false)), Err(proto::ARCHIVE_BUSY.into()));
+        let Ok(Response::ArchiveResult { archived: true, archive_gen: Some(old) }) =
+            ask(1, archive(true))
+        else {
+            panic!()
+        };
+        assert!(rx.try_iter().any(|text| text.contains("archived_changed")));
+        assert!(!plain_rx.try_iter().any(|text| text.contains("archived_changed")));
+        // Restored, then archived again: the old generation touches nothing.
+        let restore = |g| Request::UnarchiveThread { thread: "t-dark".into(), archive_gen: g };
+        assert_eq!(ask(1, restore(old)), Ok(Response::Done));
+        assert!(lock(&world).threads.contains_key("t-dark"));
+        let Ok(Response::ArchiveResult { archive_gen: Some(new), .. }) = ask(1, archive(false))
+        else {
+            panic!()
+        };
+        assert_ne!(old, new);
+        let delete = |g| Request::DeleteArchivedThread { thread: "t-dark".into(), archive_gen: g };
+        assert!(ask(1, delete(old)).is_err());
+        assert!(ask(1, restore(old)).is_err());
+        // Never a live thread.
+        let live = Request::DeleteArchivedThread { thread: "t-site".into(), archive_gen: 1 };
+        assert!(ask(1, live).is_err());
+        assert!(lock(&world).threads.contains_key("t-site"));
+        assert_eq!(ask(1, delete(new)), Ok(Response::Done));
+        assert!(page(None, None).0.iter().all(|t| t.id != "t-dark"));
+
+        // An untouched thread is dropped: nothing to undo.
+        lock(&world).add_thread("t-empty", "/Users/demo/website", "New", None, None);
+        let empty = Request::ArchiveThread { thread: "t-empty".into(), force: false };
+        assert_eq!(
+            ask(1, empty),
+            Ok(Response::ArchiveResult { archived: false, archive_gen: None })
+        );
     }
 }

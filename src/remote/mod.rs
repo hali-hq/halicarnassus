@@ -14,6 +14,7 @@
 //! and nothing here runs; on with no phone connected, state changes stop at
 //! [`state_changed`]'s first line.
 
+mod archive;
 mod convert;
 mod devices;
 mod lan;
@@ -539,6 +540,9 @@ struct Remote {
     /// What the full connections were told last.
     sent_projects: Vec<proto::Project>,
     sent_threads: HashMap<String, proto::ThreadSummary>,
+    /// The [`app_state::AppState::archive_rev`] connections were last told
+    /// of ([`archive::tell_changed`]).
+    sent_archive_rev: u64,
     images: Images,
     /// Images uploaded and not sent yet: (upload id, device, the stored copy).
     uploads: VecDeque<(String, String, Attachment)>,
@@ -600,6 +604,7 @@ impl Remote {
             dirty: Dirty::default(),
             sent_projects: Vec::new(),
             sent_threads: HashMap::new(),
+            sent_archive_rev: 0,
             images: Images::default(),
             uploads: VecDeque::new(),
             tailscale: Ts::default(),
@@ -2398,6 +2403,9 @@ fn welcome(out: &Outbox, granted: rich::Granted, cx: &mut App) {
     if !has_full(remote) {
         remote.sent_projects = projects;
         remote.sent_threads = threads;
+        // A list it asks for is as of now.
+        let rev = app_state::get(cx).read(cx).archive_rev();
+        cx.global_mut::<Remote>().sent_archive_rev = rev;
     }
 }
 
@@ -2474,6 +2482,8 @@ fn flush(cx: &mut App) {
     if !has_full(remote) {
         return;
     }
+    archive::tell_changed(cx);
+    let remote = cx.global_mut::<Remote>();
     let mut events = Vec::new();
     let mut images = std::mem::take(&mut remote.images);
     let mut sent_threads = std::mem::take(&mut remote.sent_threads);
@@ -3022,17 +3032,27 @@ async fn answer(
             let hidden = parse_hidden_models(raw_hidden.as_deref());
             Ok(cx.update(|cx| models(dir.as_deref(), &hidden, cx)))
         }
-        Request::Archived { query } => Ok(cx.update(|cx| {
-            let state = app_state::get(cx);
-            let threads = state
-                .read(cx)
-                .archived
-                .iter()
-                .filter(|a| query.as_deref().is_none_or(|q| convert::archived_matches(a, q)))
-                .map(convert::archived)
-                .collect();
-            Response::Archived { threads }
-        })),
+        Request::Archived { query, project, limit, offset } => cx.update(|cx| {
+            allowed(conn, &device, cx)?;
+            Ok(archive::list(query.as_deref(), project.as_deref(), limit, offset, cx))
+        }),
+        Request::OpenArchived { thread, archive_gen, last } => {
+            let slice = archive::Slice::Last(last);
+            archive::read(conn, &device, thread, archive_gen, slice, cx).await
+        }
+        Request::EarlierArchived { thread, archive_gen, before, count } => {
+            let slice = archive::Slice::Before { item: before, count };
+            archive::read(conn, &device, thread, archive_gen, slice, cx).await
+        }
+        Request::ArchiveThread { thread, force } => {
+            archive::archive(conn, &device, thread, force, cx).await
+        }
+        Request::UnarchiveThread { thread, archive_gen } => {
+            archive::unarchive(conn, &device, thread, archive_gen, cx).await
+        }
+        Request::DeleteArchivedThread { thread, archive_gen } => {
+            cx.update(|cx| archive::delete(conn, &device, &thread, archive_gen, cx))
+        }
         Request::OpenThread { thread, last } => {
             let entity = loaded(&thread, cx).await?;
             cx.update(|cx| {
@@ -3325,9 +3345,9 @@ fn item_detail(
 
 /// Run `f` on a thread of its own (it may block a while, which mustn't tie
 /// up the background executor's few threads) and wait for its answer.
-async fn on_own_thread(
-    f: impl FnOnce() -> Result<Response, String> + Send + 'static,
-) -> Result<Response, String> {
+async fn on_own_thread<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
     let (tx, rx) = futures::channel::oneshot::channel();
     std::thread::Builder::new()
         .name("remote-read".into())
@@ -4466,7 +4486,7 @@ mod tests {
                 data_base64: String::new(),
             },
             Request::Models { cwd: None },
-            Request::Archived { query: None },
+            Request::Archived { query: None, project: None, limit: None, offset: None },
         ];
         for request in &asks {
             let refused = notifications_may(Mode::Notifications, request).unwrap_err();

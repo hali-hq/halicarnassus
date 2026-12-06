@@ -235,6 +235,10 @@ pub struct AppState {
     remote_active: Option<String>,
     /// Archived threads, most recently archived first (see [`ArchivedEntry`]).
     pub archived: Vec<ArchivedEntry>,
+    /// The [`ArchivedEntry::archive_gen`] the next archiving gets.
+    next_archive_gen: u64,
+    /// Goes up whenever `archived` changes ([`AppState::archive_rev`]).
+    archive_rev: u64,
     /// Thread files to remove on the next save.
     deleted: Vec<String>,
     /// Threads archived since the last save, written out with it: they're no
@@ -320,6 +324,8 @@ impl AppState {
             active: None,
             remote_active: None,
             archived: Vec::new(),
+            next_archive_gen: 1,
+            archive_rev: 0,
             deleted: Vec::new(),
             archived_writes: Vec::new(),
             archiving: Vec::new(),
@@ -369,6 +375,12 @@ impl AppState {
         this.restore(&index, cx);
         this.probe_projects(cx);
         this.archived = index.archived;
+        let (next, numbered) = number_archived(&mut this.archived, index.next_archive_gen);
+        this.next_archive_gen = next;
+        if numbered {
+            // Kept, so they keep these generations after a restart.
+            this.schedule_save(cx);
+        }
         crate::handoff::discard_unclaimed();
 
         let restored = index.active_thread.as_deref().and_then(|id| this.thread(id, cx));
@@ -1273,11 +1285,7 @@ impl AppState {
     /// Delete a thread for good, live or archived: its file goes too.
     pub fn delete_thread(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(ix) = self.archived.iter().position(|a| a.id == id) {
-            self.archived.remove(ix);
-            self.archived_writes.retain(|w| w.id != id);
-            self.deleted.push(id.to_owned());
-            self.schedule_save(cx);
-            self.list_changed(cx);
+            self.remove_archived(ix, cx);
             return;
         }
         if self.detach_thread(id, cx).is_some() {
@@ -1291,8 +1299,13 @@ impl AppState {
     /// one is running) but its file stays, so it can be found in the archive
     /// and brought back with [`Self::unarchive_thread`]. Plugins see it go as
     /// `thread-deleted`. An untouched thread has nothing to keep, so it's
-    /// just dropped.
-    pub fn archive_thread(&mut self, id: &str, cx: &mut Context<Self>) -> Result<(), String> {
+    /// just dropped. Returns the archive entry's
+    /// [`ArchivedEntry::archive_gen`], or `None` for a thread dropped.
+    pub fn archive_thread(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<Option<u64>, String> {
         let thread = self.thread(id, cx).ok_or_else(|| format!("No thread {id}."))?;
         let entry = {
             let t = thread.read(cx);
@@ -1305,16 +1318,68 @@ impl AppState {
             }
         };
         self.detach_thread(id, cx);
-        if let Some((bytes, entry)) = entry {
+        let generation = entry.map(|(bytes, mut entry)| {
             // Newer than any copy a failed save left to try again.
             self.unsaved.retain(|w| w != id);
             self.archived_writes.retain(|w| w.id != id);
             self.archived_writes.push(ThreadWrite::new(id.to_owned(), bytes));
+            entry.archive_gen = self.next_archive_gen;
+            self.next_archive_gen += 1;
             self.archived.insert(0, entry);
-        }
+            self.archive_rev += 1;
+            self.next_archive_gen - 1
+        });
         self.schedule_save(cx);
         self.list_changed(cx);
+        Ok(generation)
+    }
+
+    /// Goes up whenever the archive changes: a thread archived, restored or
+    /// deleted from it.
+    pub fn archive_rev(&self) -> u64 {
+        self.archive_rev
+    }
+
+    /// Archived thread `id`'s entry, if `generation` is its archiving now.
+    pub fn archived_entry(&self, id: &str, generation: u64) -> Option<&ArchivedEntry> {
+        self.archived.iter().find(|a| a.id == id && a.archive_gen == generation)
+    }
+
+    /// The newest copy of archived thread `id` that may not be in the
+    /// database yet ([`Self::archived_copy`]), to read it from: `None`
+    /// when the database has it.
+    pub fn archived_bytes(&self, id: &str) -> Option<Vec<u8>> {
+        self.archived_copy(id).map(|write| write.bytes.clone())
+    }
+
+    /// Delete archived thread `id` for good, only if `generation` is its
+    /// archiving now: never a live thread, nor a later archiving of it.
+    pub fn delete_archived(
+        &mut self,
+        id: &str,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let ix = self
+            .archived
+            .iter()
+            .position(|a| a.id == id && a.archive_gen == generation)
+            .ok_or_else(|| ARCHIVE_MOVED.to_owned())?;
+        if self.thread(id, cx).is_some() {
+            return Err(ARCHIVE_MOVED.to_owned());
+        }
+        self.remove_archived(ix, cx);
         Ok(())
+    }
+
+    /// Take archived entry `ix` out, and its file with the next save.
+    fn remove_archived(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let entry = self.archived.remove(ix);
+        self.archived_writes.retain(|w| w.id != entry.id);
+        self.deleted.push(entry.id);
+        self.archive_rev += 1;
+        self.schedule_save(cx);
+        self.list_changed(cx);
     }
 
     /// Bring an archived thread back into its project, and show it.
@@ -1323,25 +1388,34 @@ impl AppState {
         id: &str,
         cx: &mut Context<Self>,
     ) -> Result<Entity<Thread>, String> {
+        if !self.archived.iter().any(|a| a.id == id) {
+            return Err(format!("No archived thread {id}."));
+        }
+        let snapshot = read_archived(id, self.archived_bytes(id))?;
+        self.restore_archived(id, snapshot, true, cx)
+    }
+
+    /// Bring archived thread `id` back into its project from `snapshot`
+    /// (its copy, read with [`read_archived`]), showing it if `activate`.
+    /// Without, the window stays on the thread it shows: a paired device
+    /// restored it.
+    pub fn restore_archived(
+        &mut self,
+        id: &str,
+        snapshot: store::ThreadSnapshot,
+        activate: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<Thread>, String> {
         let ix = self
             .archived
             .iter()
             .position(|a| a.id == id)
             .ok_or_else(|| format!("No archived thread {id}."))?;
-        // Archived moments ago, or its save failed: the file may not have
-        // its newest copy yet.
-        let snapshot = match self.archived_copy(id) {
-            Some(write) => serde_json::from_slice(&write.bytes).map_err(|err| err.to_string())?,
-            None => match store::load_thread(id) {
-                Ok(Some(snapshot)) => snapshot,
-                Ok(None) => return Err(format!("Thread {id} has no file.")),
-                Err(err) => return Err(format!("Couldn't read thread {id}'s file: {err}")),
-            },
-        };
         // Live again: saved from what it holds from now on.
         self.archived_writes.retain(|w| w.id != id);
         self.auto_archive_spared.insert(id.to_owned());
         let entry = self.archived.remove(ix);
+        self.archive_rev += 1;
         let thread = cx.new(|_| Thread::from_snapshot(snapshot));
         self.register_thread(&thread, cx);
         let pix = self.ensure_project(entry.project);
@@ -1350,7 +1424,9 @@ impl AppState {
         // rewrite it in case it was archived before the last save.
         thread.update(cx, |t, _| t.mark_persist_dirty());
         cx.emit(AppEvent::ThreadCreated(id.to_owned()));
-        self.activate(thread.clone(), cx);
+        if activate {
+            self.activate(thread.clone(), cx);
+        }
         self.schedule_save(cx);
         self.list_changed(cx);
         Ok(thread)
@@ -1388,7 +1464,7 @@ impl AppState {
             self.active = None;
         }
         let ids: Vec<String> = threads.iter().map(|t| t.read(cx).id.clone()).collect();
-        let archived = ids.iter().try_for_each(|id| self.archive_thread(id, cx));
+        let archived = ids.iter().try_for_each(|id| self.archive_thread(id, cx).map(drop));
         // Still at `pix`: archiving only takes threads out of projects.
         if archived.is_ok() {
             // Restoring one of its threads brings the project back, without
@@ -2093,6 +2169,7 @@ impl AppState {
         index.manual_order = true;
         index.last_mode = Some(self.last_mode);
         index.archived.clone_from(&self.archived);
+        index.next_archive_gen = self.next_archive_gen;
         match store::encode_index(&index) {
             Ok(index) => batch.index = Some(index),
             Err(err) => batch.encoding_error = Some(err.context("encoding the project index")),
@@ -2146,6 +2223,8 @@ fn archived_entry(
         })
         .unwrap_or_default();
     ArchivedEntry {
+        // Given by `AppState::archive_thread`.
+        archive_gen: 0,
         id: t.id.clone(),
         title: t.title.as_ref().map(ToString::to_string),
         project: project.unwrap_or_else(|| t.cwd.clone()),
@@ -2158,6 +2237,45 @@ fn archived_entry(
 
 /// How much of an archived thread's first message is kept for search.
 const PREVIEW_CHARS: usize = 400;
+
+/// What a request about an archived thread hears when that archiving of
+/// it isn't there any more.
+pub const ARCHIVE_MOVED: &str =
+    "That archived thread was restored or deleted since. Refresh the list and try again.";
+
+/// Give the archived entries an index saved before generations had
+/// (`archive_gen` 0) one each, after every generation in use and
+/// `saved_next`. Returns the next generation to give, and whether any
+/// entry got one (the index needs saving).
+fn number_archived(archived: &mut [ArchivedEntry], saved_next: u64) -> (u64, bool) {
+    let mut next = archived
+        .iter()
+        .map(|a| a.archive_gen.saturating_add(1))
+        .chain([saved_next, 1])
+        .max()
+        .unwrap_or(1);
+    let mut numbered = false;
+    for entry in archived.iter_mut().filter(|a| a.archive_gen == 0) {
+        entry.archive_gen = next;
+        next += 1;
+        numbered = true;
+    }
+    (next, numbered)
+}
+
+/// Archived thread `id`'s saved state: from `bytes` (its copy not yet in
+/// the database, [`AppState::archived_bytes`]) if there are any, else
+/// from the database. Reads and decodes: off the main thread where it can.
+pub fn read_archived(id: &str, bytes: Option<Vec<u8>>) -> Result<store::ThreadSnapshot, String> {
+    match bytes {
+        Some(bytes) => serde_json::from_slice(&bytes).map_err(|err| err.to_string()),
+        None => match store::load_thread(id) {
+            Ok(Some(snapshot)) => Ok(snapshot),
+            Ok(None) => Err(format!("Thread {id} has no file.")),
+            Err(err) => Err(format!("Couldn't read thread {id}'s file: {err}")),
+        },
+    }
+}
 
 pub fn project_name(path: &std::path::Path) -> SharedString {
     path.file_name()
@@ -2784,6 +2902,82 @@ mod tests {
             unreadable_among(&kept),
             [before("u1", Some("c")), before("u2", Some("u3")), before("u3", None)]
         );
+    }
+
+    #[test]
+    fn archived_entries_from_before_generations_get_fresh_ones() {
+        let entry = |id: &str, archive_gen: u64| ArchivedEntry {
+            id: id.into(),
+            title: None,
+            project: PathBuf::from("/p"),
+            preview: String::new(),
+            parent: None,
+            updated_at: 1,
+            archived_at: 2,
+            archive_gen,
+        };
+        // Numbered after every generation in use and the saved counter,
+        // which may be past them all (their entries deleted since).
+        let mut archived = vec![entry("a", 0), entry("b", 4), entry("c", 0)];
+        assert_eq!(number_archived(&mut archived, 9), (11, true));
+        let gens: Vec<u64> = archived.iter().map(|a| a.archive_gen).collect();
+        assert_eq!(gens, [9, 4, 10]);
+        // Numbered already: kept, and nothing to save.
+        assert_eq!(number_archived(&mut archived, 11), (11, false));
+        let mut archived = vec![entry("a", 0)];
+        assert_eq!(number_archived(&mut archived, 0), (2, true));
+        assert_eq!(archived[0].archive_gen, 1);
+        assert_eq!(number_archived(&mut [], 0), (1, false));
+    }
+
+    #[test]
+    fn a_restore_from_another_device_leaves_the_window_alone() {
+        let app = gpui::TestAppContext::single();
+        let dir = std::env::temp_dir().join(format!("hal-restore-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = app.update(|cx| cx.new(|cx| AppState::new(None, Index::default(), cx)));
+        app.update(|cx| {
+            let start = |cx: &mut App| {
+                let thread = state.update(cx, |s, cx| {
+                    s.start_thread_with(dir.clone(), None, NewThread::default(), cx)
+                });
+                thread.update(cx, |t, _| {
+                    t.push_for_test(ItemKind::Notice { text: "hi".into(), error: false });
+                });
+                thread.read(cx).id.clone()
+            };
+            let shown = start(cx);
+            let away = start(cx);
+            state.update(cx, |s, cx| s.select_thread(&shown, cx));
+            let rev = state.read(cx).archive_rev();
+            let generation = state.update(cx, |s, cx| s.archive_thread(&away, cx)).unwrap();
+            let generation = generation.unwrap();
+            assert_eq!(state.read(cx).archive_rev(), rev + 1);
+            // Its project goes too; restoring brings it back.
+            state.update(cx, |s, cx| s.remove_project(&dir, cx)).unwrap();
+            assert!(state.read(cx).projects.is_empty());
+            assert!(state.read(cx).archived_entry(&away, generation).is_some());
+            let bytes = state.read(cx).archived_bytes(&away);
+            assert!(bytes.is_some(), "not saved yet: read from memory");
+            let snapshot = read_archived(&away, bytes).unwrap();
+            let active = state.read(cx).active.clone();
+            state.update(cx, |s, cx| s.restore_archived(&away, snapshot, false, cx)).unwrap();
+            let s = state.read(cx);
+            assert_eq!(s.active, active, "not shown");
+            assert!(s.thread(&away, cx).is_some());
+            assert_eq!(s.projects.len(), 1);
+            assert!(s.auto_archive_spared.contains(&away));
+            assert!(s.archived_entry(&away, generation).is_none());
+            // Deleting an archived thread names its generation.
+            let generation =
+                state.update(cx, |s, cx| s.archive_thread(&away, cx)).unwrap().unwrap();
+            let wrong = state.update(cx, |s, cx| s.delete_archived(&away, generation + 1, cx));
+            assert_eq!(wrong, Err(ARCHIVE_MOVED.to_owned()));
+            state.update(cx, |s, cx| s.delete_archived(&away, generation, cx)).unwrap();
+            // (The project's other thread was archived with it, and stays.)
+            assert!(state.read(cx).archived.iter().all(|a| a.id != away));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -184,6 +184,22 @@
 //!   slider stops, split sizes, drops and intercepted text input keys. The
 //!   view's trees and behaviour offers carry what the client needs to send
 //!   them. Granted only together with [`Feature::DesktopViews`].
+//! - [`Feature::ThreadArchive`]: the archive beyond a plain list: pages of
+//!   it scoped to a project, an archived thread's transcript read without
+//!   restoring it, archiving, restoring and deleting from the client, and
+//!   [`Event::ArchivedChanged`]. Granted to phones and computers alike.
+//!
+//! # Archived threads
+//!
+//! An archived thread is out of the live list ([`Event::ThreadRemoved`]),
+//! but its transcript is kept. Each time a thread is archived its entry
+//! gets a new [`ThreadSummary::archive_gen`], which no later archiving of
+//! the same thread reuses: every request about an archived thread names
+//! the generation it was listed with, and the host refuses one that's no
+//! longer the thread's (it was restored, and maybe archived again since),
+//! so a client acting on an old list can't restore or delete the wrong
+//! copy. Reading an archived transcript never subscribes the connection
+//! to it or marks it seen, and a pending prompt in it reads as denied.
 //!
 //! # Compatibility
 //!
@@ -255,6 +271,14 @@ pub const MAX_ROWS_HELD: usize = 256;
 
 /// The most lines one [`Request::FileLines`] asks for.
 pub const MAX_FILE_LINES: u32 = 500;
+
+/// The most archived threads one [`Request::Archived`] page holds.
+pub const MAX_ARCHIVED_PAGE: u32 = 200;
+
+/// [`Request::ArchiveThread`]'s error for a thread running a turn or
+/// waiting on a prompt: ask the user, then send it again with `force`.
+pub const ARCHIVE_BUSY: &str =
+    "The thread is busy. Archiving it stops it: confirm to archive it anyway.";
 
 /// The WebSocket's path on the host.
 pub const WS_PATH: &str = "/v1/ws";
@@ -371,10 +395,54 @@ pub enum Request {
     /// Archived threads, most recently archived first, optionally matching a
     /// query (title, first message or project). Answered with
     /// [`Response::Archived`].
+    ///
+    /// With [`Feature::ThreadArchive`] the client may also scope it and
+    /// page through it; an older host ignores those fields and sends every
+    /// match.
     Archived {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         query: Option<String>,
+        /// Only the threads that go back to this project when restored
+        /// (its [`Project::path`], as [`ThreadSummary::project`] says).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
+        /// At most this many (the host caps it at [`MAX_ARCHIVED_PAGE`]);
+        /// none: every match, as an older client asks.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+        /// Skip this many matches first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u32>,
     },
+    /// The last `last` items of an archived thread (its
+    /// [`ThreadSummary::archive_gen`] as listed), read only: no
+    /// [`Event::Items`] follow, and it isn't marked seen. Only with
+    /// [`Feature::ThreadArchive`]. Answered with [`Response::Transcript`],
+    /// or an error if that generation isn't archived any more.
+    OpenArchived { thread: String, archive_gen: u64, last: u32 },
+    /// Up to `count` items of an archived thread before the item with id
+    /// `before`, as [`Request::EarlierItems`] for a live one. Only with
+    /// [`Feature::ThreadArchive`]. Answered with [`Response::Transcript`].
+    EarlierArchived { thread: String, archive_gen: u64, before: u64, count: u32 },
+    /// Archive a live thread, as the host's sidebar does: it leaves the
+    /// live list. A thread running a turn or waiting on a prompt is refused
+    /// unless `force` (the user agreed to stop it). Only with
+    /// [`Feature::ThreadArchive`]. Answered with [`Response::ArchiveResult`].
+    ArchiveThread {
+        thread: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        force: bool,
+    },
+    /// Restore archived thread `thread` at generation `archive_gen` to its
+    /// project, without changing which thread the host's own window shows.
+    /// Only with [`Feature::ThreadArchive`]. Answered with
+    /// [`Response::Done`]; the thread comes as [`Event::Thread`], in no
+    /// particular order with the reply.
+    UnarchiveThread { thread: String, archive_gen: u64 },
+    /// Delete archived thread `thread` at generation `archive_gen` for
+    /// good. Never a live thread, nor a later archiving of it. Only with
+    /// [`Feature::ThreadArchive`]. Answered with [`Response::Done`].
+    DeleteArchivedThread { thread: String, archive_gen: u64 },
     /// The last `last` items of a thread, and its [`Event::Items`] from now
     /// on. Answered with [`Response::Transcript`]. Opening it again resends
     /// the end of it (after a reconnect, say).
@@ -818,8 +886,21 @@ pub enum Response {
     },
     Archived {
         threads: Vec<ThreadSummary>,
+        /// More matches past this page ([`Request::Archived::limit`]).
+        /// False from an older host, which sends them all.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        has_more: bool,
     },
     Transcript(Transcript),
+    /// [`Request::ArchiveThread`] went through. `archived`: it's in the
+    /// archive now, at `archive_gen` (what an undo restores). False for an
+    /// untouched empty thread, which is dropped rather than archived:
+    /// there's nothing to undo.
+    ArchiveResult {
+        archived: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archive_gen: Option<u64>,
+    },
     ThreadStarted {
         thread: String,
     },
@@ -991,6 +1072,10 @@ pub enum Event {
     Thread(ThreadSummary),
     /// A thread was deleted or archived: drop it.
     ThreadRemoved { thread: String },
+    /// The archive changed (a thread archived, restored or deleted, here or
+    /// on another device): a list of it shown is out of date. Only with
+    /// [`Feature::ThreadArchive`].
+    ArchivedChanged,
     /// Items of an open thread that were added or changed since the last
     /// time, whole: replace the app's copy of each by id, or add it at
     /// [`Item::ix`]. `len`: how many items the thread has now; drop any at or
@@ -1291,6 +1376,17 @@ pub struct ThreadSummary {
     /// steering not yet read by the agent). Empty from an older Mac.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outbox: Vec<Outgoing>,
+    /// When it was archived (Unix seconds): only in
+    /// [`Response::Archived`]'s list. None for a live thread, and from an
+    /// older host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
+    /// Which archiving of it this is (see "Archived threads"): what
+    /// [`Request::OpenArchived`] and the like name. Only in
+    /// [`Response::Archived`]'s list, from a host that knows
+    /// [`Feature::ThreadArchive`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_gen: Option<u64>,
 }
 
 /// A message waiting in a thread's outbox (not yet in the transcript).

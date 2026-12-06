@@ -200,6 +200,8 @@ mod tests {
             mode: None,
             context: None,
             outbox: Vec::new(),
+            archived_at: None,
+            archive_gen: None,
         }
     }
 

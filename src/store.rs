@@ -52,6 +52,11 @@ pub struct Index {
     /// recent first once, as the sidebar showed them.
     #[serde(default)]
     pub manual_order: bool,
+    /// The [`ArchivedEntry::archive_gen`] the next archiving gets, so
+    /// generations aren't reused across restarts even once the entries
+    /// that had them are gone. 0 in an index saved before generations.
+    #[serde(default)]
+    pub next_archive_gen: u64,
 }
 
 /// An archived thread: enough to list and search it without loading its file.
@@ -70,6 +75,12 @@ pub struct ArchivedEntry {
     /// Unix seconds.
     pub updated_at: u64,
     pub archived_at: u64,
+    /// Which archiving of the thread this is: a fresh one each time it's
+    /// archived, never reused (see [`Index::next_archive_gen`]), so a paired
+    /// device acting on an old list can't restore or delete a later copy.
+    /// 0 in an index saved before generations; given one at load.
+    #[serde(default)]
+    pub archive_gen: u64,
 }
 
 #[derive(Serialize, Deserialize)]

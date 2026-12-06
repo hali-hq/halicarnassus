@@ -117,6 +117,8 @@ fn summary(id: &str, status: ThreadStatus) -> ThreadSummary {
         mode: None,
         context: None,
         outbox: Vec::new(),
+        archived_at: None,
+        archive_gen: None,
     }
 }
 
@@ -1870,4 +1872,37 @@ fn changes_say_whether_the_list_is_this_connections() {
     assert_eq!(changes.synced, Some(false), "the old list isn't this connection's");
     mac.event(&mut s, listing(&["/Users/me/app"]));
     assert_eq!(s.take_changes().synced, Some(true));
+}
+
+#[test]
+fn the_archive_is_the_hosts_to_list_and_its_changes_only_a_signal() {
+    let mut s =
+        Session::new(Options { features: vec![proto::Feature::ThreadArchive], ..options() }, ());
+    assert!(!s.supports_archive(), "not before a welcome");
+    s.set_server(paths(), device());
+    let conn = opened(&s.take_effects());
+    let granted = match welcome(None) {
+        Response::Welcome(w) => {
+            Response::Welcome(Welcome { features: vec![proto::Feature::ThreadArchive], ..w })
+        }
+        _ => unreachable!(),
+    };
+    let (mut mac, _) = handshake(&mut s, conn, TOKEN, granted);
+    s.take_changes();
+    assert!(s.supports_archive());
+
+    mac.event(&mut s, Event::Thread(summary("live", ThreadStatus::Idle)));
+    mac.event(&mut s, Event::ArchivedChanged);
+    let changes = s.take_changes();
+    assert!(changes.archive_changed);
+    // Archived threads are never kept with the live ones.
+    assert_eq!(changes.threads.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["live"]);
+    assert_eq!(s.counts().1, 1);
+    assert!(!s.take_changes().archive_changed, "said once");
+
+    // An older host grants nothing: the archive's calls aren't offered.
+    let mut old =
+        Session::new(Options { features: vec![proto::Feature::ThreadArchive], ..options() }, ());
+    connected(&mut old);
+    assert!(!old.supports_archive());
 }

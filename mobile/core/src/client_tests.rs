@@ -590,3 +590,155 @@ fn a_big_upload_over_a_slow_network_goes_out_as_writes_finish() {
     mac.reply(&client, request.id, Response::Uploaded { upload: proto::Upload("up1".into()) });
     assert_eq!(futures_executor::block_on(upload).unwrap(), "up1");
 }
+
+/// A client paired with a Mac that grants `features`, ready for requests.
+fn paired(features: Vec<proto::Feature>) -> (Arc<Fake>, Arc<HalClient>, Mac) {
+    let fake = Arc::new(Fake::default());
+    let client = HalClient::new(fake.clone(), "Pixel".into(), false, false);
+    let text = format!("HAL-PAIR-3 id={MAC_ID} code={CODE} ts=mac.tail.ts.net:7841");
+    let link = parse_pairing_link(text, false).unwrap();
+    client.set_server(link.paths.clone(), Credentials::PairingCode { code: link.code });
+    fake.take();
+    let (mut server, opening) = upgrade(&fake, &client);
+    let (reply, channel) = HostOpening::read(&opening).unwrap().accept(CODE).unwrap();
+    client.on_data(1, server.say(Message::binary(reply)));
+    let mut mac = Mac(server, channel);
+    let hello = mac.last(&fake.take());
+    let Request::Hello { features: asked, .. } = &hello.request else { panic!() };
+    assert_eq!(asked, &[proto::Feature::ThreadArchive], "the phone asks for the archive only");
+    let welcome = proto::Welcome {
+        protocol: proto::PROTOCOL,
+        host_name: "Studio".into(),
+        host_version: "1".into(),
+        device_id: "dev".into(),
+        token: Some("tok".into()),
+        mac_id: MAC_ID.into(),
+        tailnet: Some("mac.tail.ts.net:7841".into()),
+        lan_port: None,
+        plugins: Vec::new(),
+        catalog: None,
+        computer_catalog: None,
+        features,
+    };
+    mac.reply(&client, hello.id, Response::Welcome(welcome));
+    client.confirm_pairing(true);
+    fake.take();
+    client.take_changes();
+    (fake, client, mac)
+}
+
+fn archived_summary(id: &str, archive_gen: u64) -> proto::ThreadSummary {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "project": "/p", "cwd": "/p", "status": "idle", "needs_input": false,
+        "unseen": false, "updated_at": 1, "archived_at": 5, "archive_gen": archive_gen
+    }))
+    .unwrap()
+}
+
+#[test]
+fn the_archive_is_read_and_changed_through_the_mac() {
+    let (fake, client, mut mac) = paired(vec![proto::Feature::ThreadArchive]);
+    assert!(client.supports_archive());
+
+    let page = start(client.archived_threads(Some("/p".into()), None, Some(20), Some(40)));
+    let request = mac.last(&fake.take());
+    assert_eq!(
+        request.request,
+        Request::Archived {
+            query: None,
+            project: Some("/p".into()),
+            limit: Some(20),
+            offset: Some(40)
+        }
+    );
+    let threads = vec![archived_summary("a", 7)];
+    mac.reply(&client, request.id, Response::Archived { threads, has_more: true });
+    let page = futures_executor::block_on(page).unwrap();
+    assert!(page.has_more);
+    assert_eq!((page.threads[0].archive_gen, page.threads[0].archived_at), (Some(7), Some(5)));
+    // Never among the live threads.
+    assert!(client.take_changes().threads.is_empty());
+
+    let open = start(client.open_archived("a".into(), 7, 30));
+    let request = mac.last(&fake.take());
+    assert_eq!(
+        request.request,
+        Request::OpenArchived { thread: "a".into(), archive_gen: 7, last: 30 }
+    );
+    let item = proto::Item {
+        id: 9,
+        ix: 4,
+        at: None,
+        kind: proto::ItemKind::Assistant {
+            text: "**Done**".into(),
+            streaming: false,
+            images: vec![],
+        },
+        meta: None,
+    };
+    let transcript = proto::Transcript { thread: "a".into(), items: vec![item], earlier: 4 };
+    mac.reply(&client, request.id, Response::Transcript(transcript));
+    let read = futures_executor::block_on(open).unwrap();
+    assert_eq!((read.earlier, read.items.len(), read.items[0].ix), (4, 1, 4));
+    assert!(
+        matches!(&read.items[0].body, ItemBody::Assistant { blocks, .. } if !blocks.is_empty())
+    );
+    let earlier = start(client.earlier_archived("a".into(), 7, 9, 10));
+    let request = mac.last(&fake.take());
+    assert_eq!(
+        request.request,
+        Request::EarlierArchived { thread: "a".into(), archive_gen: 7, before: 9, count: 10 }
+    );
+    let empty = proto::Transcript { thread: "a".into(), items: vec![], earlier: 0 };
+    mac.reply(&client, request.id, Response::Transcript(empty));
+    assert!(futures_executor::block_on(earlier).unwrap().items.is_empty());
+
+    let archive = start(client.archive_thread("b".into(), false));
+    let request = mac.last(&fake.take());
+    assert_eq!(request.request, Request::ArchiveThread { thread: "b".into(), force: false });
+    let busy = ServerMessage::Reply {
+        id: request.id,
+        result: ReplyResult::Error(proto::ARCHIVE_BUSY.into()),
+    };
+    for frame in mac.1.seal_json(&busy).unwrap() {
+        client.on_data(1, mac.0.say(Message::binary(frame)));
+    }
+    let error = futures_executor::block_on(archive).unwrap_err();
+    assert_eq!(error, ClientError::Host { reason: archive_busy_error() });
+    let archive = start(client.archive_thread("b".into(), true));
+    let request = mac.last(&fake.take());
+    mac.reply(
+        &client,
+        request.id,
+        Response::ArchiveResult { archived: true, archive_gen: Some(8) },
+    );
+    let outcome = futures_executor::block_on(archive).unwrap();
+    assert_eq!(outcome, ArchiveOutcome { archived: true, archive_gen: Some(8) });
+
+    let restore = start(client.unarchive_thread("b".into(), 8));
+    let request = mac.last(&fake.take());
+    assert_eq!(request.request, Request::UnarchiveThread { thread: "b".into(), archive_gen: 8 });
+    mac.reply(&client, request.id, Response::Done);
+    futures_executor::block_on(restore).unwrap();
+    let delete = start(client.delete_archived_thread("a".into(), 7));
+    let request = mac.last(&fake.take());
+    assert_eq!(
+        request.request,
+        Request::DeleteArchivedThread { thread: "a".into(), archive_gen: 7 }
+    );
+    mac.reply(&client, request.id, Response::Done);
+    futures_executor::block_on(delete).unwrap();
+
+    let changed = ServerMessage::Event(proto::Event::ArchivedChanged);
+    for frame in mac.1.seal_json(&changed).unwrap() {
+        client.on_data(1, mac.0.say(Message::binary(frame)));
+    }
+    assert!(client.take_changes().archive_changed);
+    assert!(!client.take_changes().archive_changed);
+}
+
+#[test]
+fn an_older_mac_offers_no_archive_calls() {
+    let (_fake, client, _mac) = paired(Vec::new());
+    assert!(!client.supports_archive());
+}

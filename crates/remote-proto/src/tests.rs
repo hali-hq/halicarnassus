@@ -506,6 +506,8 @@ fn plain_summary() -> ThreadSummary {
         mode: None,
         context: None,
         outbox: vec![],
+        archived_at: None,
+        archive_gen: None,
     }
 }
 
@@ -1386,7 +1388,8 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
             "desktop_views",
             "terminal_input",
             "terminal_create",
-            "desktop_events"
+            "desktop_events",
+            "thread_archive"
         ])
     );
     // An older host reads it as a feature it doesn't know, and grants it
@@ -2260,4 +2263,95 @@ fn desktop_events_is_granted_only_by_a_peer_that_knows_it() {
     assert!(Feature::granted(&[Feature::DesktopEvents], &Feature::ALL[..6]).is_empty());
     assert!(Feature::granted(&Feature::ALL, &Feature::ALL).contains(&Feature::DesktopEvents));
     assert_eq!(round_trip(&Feature::DesktopEvents), json!("desktop_events"));
+}
+
+#[test]
+fn the_archive_is_asked_for_and_older_peers_read_it_as_before() {
+    // Granted on its own: a phone may have it.
+    assert_eq!(
+        Feature::granted(&[Feature::ThreadArchive], &Feature::ALL),
+        [Feature::ThreadArchive]
+    );
+    // An older host doesn't know it: nothing granted, so the client keeps
+    // to the plain list.
+    let asked: Vec<Feature> = serde_json::from_value(json!(["thread_archive"])).unwrap();
+    let older_host = &Feature::ALL[..9];
+    assert!(Feature::granted(&asked, older_host).is_empty());
+    let older: Vec<Feature> = serde_json::from_value(json!(["thread_archive"])).unwrap();
+    assert_eq!(older, [Feature::ThreadArchive]);
+
+    // An older client's list request still reads, and still goes out as
+    // it did.
+    let legacy: Request =
+        serde_json::from_value(json!({"request": "archived", "query": "x"})).unwrap();
+    assert_eq!(
+        legacy,
+        Request::Archived { query: Some("x".into()), project: None, limit: None, offset: None }
+    );
+    assert_eq!(round_trip(&legacy), json!({"request": "archived", "query": "x"}));
+    let paged = Request::Archived {
+        query: None,
+        project: Some("/p".into()),
+        limit: Some(50),
+        offset: Some(100),
+    };
+    assert_eq!(
+        round_trip(&paged),
+        json!({"request": "archived", "project": "/p", "limit": 50, "offset": 100})
+    );
+    // An older host's reply: no `has_more`.
+    let reply: Response =
+        serde_json::from_value(json!({"response": "archived", "threads": []})).unwrap();
+    assert_eq!(reply, Response::Archived { threads: vec![], has_more: false });
+    let more = Response::Archived { threads: vec![], has_more: true };
+    assert_eq!(round_trip(&more)["has_more"], true);
+
+    // An archived summary carries its generation; a live one reads as before.
+    let archived = ThreadSummary { archived_at: Some(10), archive_gen: Some(7), ..plain_summary() };
+    let wire = round_trip(&archived);
+    assert_eq!((wire["archived_at"].clone(), wire["archive_gen"].clone()), (json!(10), json!(7)));
+    assert!(round_trip(&plain_summary()).get("archive_gen").is_none());
+}
+
+#[test]
+fn archive_requests_and_replies_on_the_wire() {
+    let cases = [
+        (
+            Request::OpenArchived { thread: "t".into(), archive_gen: 3, last: 50 },
+            json!({"request": "open_archived", "thread": "t", "archive_gen": 3, "last": 50}),
+        ),
+        (
+            Request::EarlierArchived { thread: "t".into(), archive_gen: 3, before: 9, count: 20 },
+            json!({"request": "earlier_archived", "thread": "t", "archive_gen": 3,
+                   "before": 9, "count": 20}),
+        ),
+        (
+            Request::ArchiveThread { thread: "t".into(), force: false },
+            json!({"request": "archive_thread", "thread": "t"}),
+        ),
+        (
+            Request::ArchiveThread { thread: "t".into(), force: true },
+            json!({"request": "archive_thread", "thread": "t", "force": true}),
+        ),
+        (
+            Request::UnarchiveThread { thread: "t".into(), archive_gen: 3 },
+            json!({"request": "unarchive_thread", "thread": "t", "archive_gen": 3}),
+        ),
+        (
+            Request::DeleteArchivedThread { thread: "t".into(), archive_gen: 3 },
+            json!({"request": "delete_archived_thread", "thread": "t", "archive_gen": 3}),
+        ),
+    ];
+    for (request, wire) in cases {
+        assert_eq!(round_trip(&request), wire);
+    }
+    let dropped = Response::ArchiveResult { archived: false, archive_gen: None };
+    assert_eq!(round_trip(&dropped), json!({"response": "archive_result", "archived": false}));
+    let kept = Response::ArchiveResult { archived: true, archive_gen: Some(4) };
+    assert_eq!(round_trip(&kept)["archive_gen"], 4);
+    let event = Event::ArchivedChanged;
+    assert_eq!(round_trip(&event), json!({"event": "archived_changed"}));
+    // An older client reads the new event as one it doesn't know.
+    let unknown: Event = serde_json::from_value(json!({"event": "archived_changed_v9"})).unwrap();
+    assert_eq!(unknown, Event::Unknown);
 }

@@ -69,6 +69,17 @@ pub enum Feature {
     /// sends none of the above and a client sends none of those requests; an
     /// older host never grants it.
     DesktopEvents,
+    /// Archived threads beyond the list ([`crate::Request::Archived`], which
+    /// every host answers): paging and scoping that list, reading an
+    /// archived thread's transcript ([`crate::Request::OpenArchived`],
+    /// [`crate::Request::EarlierArchived`]), archiving, restoring and
+    /// deleting ([`crate::Request::ArchiveThread`],
+    /// [`crate::Request::UnarchiveThread`],
+    /// [`crate::Request::DeleteArchivedThread`]), and
+    /// [`crate::Event::ArchivedChanged`] whenever the archive changes.
+    /// Granted to any client that asks, phones included; an older host
+    /// never grants it.
+    ThreadArchive,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -76,7 +87,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 9] = [
+    pub const ALL: [Feature; 10] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -86,6 +97,7 @@ impl Feature {
         Feature::TerminalInput,
         Feature::TerminalCreate,
         Feature::DesktopEvents,
+        Feature::ThreadArchive,
     ];
 
     /// The features of `asked` that `known` has too, once each, in

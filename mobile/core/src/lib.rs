@@ -48,6 +48,38 @@ pub struct TerminalScreen {
     pub rows: u16,
 }
 
+/// A page of the Mac's archived threads ([`HalClient::archived_threads`]),
+/// most recently archived first.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ArchivedPage {
+    /// Each with its [`ThreadInfo::archived_at`] and
+    /// [`ThreadInfo::archive_gen`].
+    pub threads: Vec<ThreadInfo>,
+    /// More past this page: ask again from the next offset.
+    pub has_more: bool,
+}
+
+/// What archiving a thread did ([`HalClient::archive_thread`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ArchiveOutcome {
+    /// It's in the archive now, at `archive_gen` (what an undo passes to
+    /// [`HalClient::unarchive_thread`]). False for an untouched empty
+    /// thread, which the Mac drops instead: offer no undo.
+    pub archived: bool,
+    pub archive_gen: Option<u64>,
+}
+
+/// Part of an archived thread's transcript ([`HalClient::open_archived`],
+/// [`HalClient::earlier_archived`]): read only, it doesn't change.
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct ArchivedTranscript {
+    pub thread: String,
+    /// Items before the first one here: ask for them with
+    /// [`HalClient::earlier_archived`] and the first one's id.
+    pub earlier: i64,
+    pub items: Vec<ItemView>,
+}
+
 /// Lines of a file ([`HalClient::file_lines`]).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FileLines {
@@ -335,6 +367,100 @@ impl HalClient {
     /// Read further back in an open thread.
     pub fn load_earlier(&self, thread: String) {
         self.run(|s| s.load_earlier(&thread));
+    }
+
+    /// Whether the Mac takes the archive's calls below (and says when its
+    /// archive changes, [`Changes::archive_changed`]). False until
+    /// connected, and with an older Mac, which only lists archived threads
+    /// (`archived_threads` without paging).
+    pub fn supports_archive(&self) -> bool {
+        self.lock().client.session().supports_archive()
+    }
+
+    /// The Mac's archived threads, most recently archived first: those
+    /// matching every word of `query` (title, first message or project),
+    /// that go back to `project` (a [`ProjectInfo`]'s path), `limit` at most
+    /// from `offset`. An older Mac ignores `project`, `limit` and `offset`
+    /// and sends every match.
+    #[uniffi::method(default(project = None, query = None, limit = None, offset = None))]
+    pub async fn archived_threads(
+        &self,
+        project: Option<String>,
+        query: Option<String>,
+        limit: Option<u32>,
+        offset: Option<u32>,
+    ) -> Result<ArchivedPage, ClientError> {
+        match self.call(Request::Archived { query, project, limit, offset }).await? {
+            Response::Archived { threads, has_more } => Ok(ArchivedPage {
+                threads: threads.into_iter().map(ThreadInfo::from).collect(),
+                has_more,
+            }),
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    /// The last `last` items of archived thread `thread` at `archive_gen`
+    /// (its [`ThreadInfo::archive_gen`]), read only: nothing follows, and
+    /// it isn't marked seen. An error if it was restored or deleted since.
+    pub async fn open_archived(
+        &self,
+        thread: String,
+        archive_gen: u64,
+        last: u32,
+    ) -> Result<ArchivedTranscript, ClientError> {
+        self.archived_transcript(Request::OpenArchived { thread, archive_gen, last }).await
+    }
+
+    /// Up to `count` items of archived thread `thread` before item `before`
+    /// (an [`ItemView::id`]).
+    pub async fn earlier_archived(
+        &self,
+        thread: String,
+        archive_gen: u64,
+        before: i64,
+        count: u32,
+    ) -> Result<ArchivedTranscript, ClientError> {
+        let before = u64::try_from(before).map_err(|_| ClientError::Unexpected)?;
+        let request = Request::EarlierArchived { thread, archive_gen, before, count };
+        self.archived_transcript(request).await
+    }
+
+    /// Archive a thread, as the Mac's sidebar does. One running a turn or
+    /// waiting on the user is refused with [`archive_busy_error`] unless
+    /// `force`: ask the user whether to stop it, then call again with it.
+    #[uniffi::method(default(force = false))]
+    pub async fn archive_thread(
+        &self,
+        thread: String,
+        force: bool,
+    ) -> Result<ArchiveOutcome, ClientError> {
+        match self.call(Request::ArchiveThread { thread, force }).await? {
+            Response::ArchiveResult { archived, archive_gen } => {
+                Ok(ArchiveOutcome { archived, archive_gen })
+            }
+            _ => Err(ClientError::Unexpected),
+        }
+    }
+
+    /// Restore archived thread `thread` at `archive_gen` to its project,
+    /// leaving the Mac's window on the thread it shows. It comes back in
+    /// [`Changes::threads`], maybe before this returns.
+    pub async fn unarchive_thread(
+        &self,
+        thread: String,
+        archive_gen: u64,
+    ) -> Result<(), ClientError> {
+        self.done(Request::UnarchiveThread { thread, archive_gen }).await
+    }
+
+    /// Delete archived thread `thread` at `archive_gen` for good. Never a
+    /// live thread, nor a later archiving of it.
+    pub async fn delete_archived_thread(
+        &self,
+        thread: String,
+        archive_gen: u64,
+    ) -> Result<(), ClientError> {
+        self.done(Request::DeleteArchivedThread { thread, archive_gen }).await
     }
 
     /// The models a new thread can use, in `cwd` when given (whose project
@@ -734,6 +860,25 @@ impl HalClient {
         }
     }
 
+    /// Send `request`, which answers with part of an archived transcript.
+    async fn archived_transcript(
+        &self,
+        request: Request,
+    ) -> Result<ArchivedTranscript, ClientError> {
+        let Response::Transcript(transcript) = self.call(request).await? else {
+            return Err(ClientError::Unexpected);
+        };
+        let (plugins, catalog) = self.run(|s| (s.plugins(), s.mounted().catalog()));
+        let items = (transcript.items.iter())
+            .map(|item| views::item_view(item, item.ix, &plugins, &catalog.fences))
+            .collect();
+        Ok(ArchivedTranscript {
+            thread: transcript.thread,
+            earlier: views::to_i64(transcript.earlier),
+            items,
+        })
+    }
+
     /// Send `request`, which answers with nothing to say.
     async fn done(&self, request: Request) -> Result<(), ClientError> {
         match self.call(request).await? {
@@ -750,6 +895,14 @@ impl Drop for Draining<'_> {
     fn drop(&mut self) {
         self.0.lock().draining = false;
     }
+}
+
+/// What [`HalClient::archive_thread`] fails with (as
+/// [`ClientError::Host`]'s reason) for a thread running a turn or waiting on
+/// the user: ask whether to stop it, then archive it with `force`.
+#[uniffi::export]
+pub fn archive_busy_error() -> String {
+    proto::ARCHIVE_BUSY.to_owned()
 }
 
 /// Read the text of a pairing QR code (`HAL-PAIR-3 id=… code=… ts=… lan=…`),

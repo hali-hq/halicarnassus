@@ -152,7 +152,7 @@ pub async fn run(
                     Err(err) => return fail(err),
                 };
                 match app_state::get(cx).update(cx, |state, cx| state.archive_thread(&id, cx)) {
-                    Ok(()) => ok(format!("Archived {id}.")),
+                    Ok(_) => ok(format!("Archived {id}.")),
                     Err(err) => fail(err),
                 }
             })
