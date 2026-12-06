@@ -1272,9 +1272,22 @@ impl<E: Extension> Session<E> {
     /// [`Clock`]'s time when the user made it: it may have waited for its
     /// images to upload first) rather than from now.
     pub fn request(&mut self, request: Request, responder: Responder, made_ms: Option<u64>) {
+        self.forget_cancelled();
         if let Err((error, Some(responder))) = self.call_made(request, Some(responder), made_ms) {
             let _ = responder.send(Err(error));
         }
+    }
+
+    /// Requests whose caller stopped waiting (dropped its receiver: a read
+    /// it no longer needs) are forgotten, before another goes: their reply,
+    /// if it comes, is dropped as unknown, and they don't pile up.
+    fn forget_cancelled(&mut self) {
+        self.pending.retain(|_, p| !matches!(p, Pending::Call(Some(r)) if r.is_canceled()));
+    }
+
+    /// How many requests wait for a reply (tests).
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
     }
 
     fn call_made(

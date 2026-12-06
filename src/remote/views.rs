@@ -1227,8 +1227,10 @@ pub fn terminal_screen(plugin: &str, process: &str) -> Result<proto::Response, S
     Ok(proto::Response::TerminalScreen { lines, cols, rows })
 }
 
-/// The longest line [`file_lines`] sends, in bytes.
-const MAX_LINE_BYTES: usize = 4096;
+/// The longest line [`file_lines`] sends, in bytes, before it's cut (and
+/// "…" added). A computer reading these takes no line longer than that can
+/// come out as (`computers::panels`).
+pub const MAX_LINE_BYTES: usize = 4096;
 
 /// A file's lines for the phone (`Response::FileLines`). Blocks: not on the
 /// main thread.

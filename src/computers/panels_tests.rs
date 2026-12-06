@@ -378,6 +378,7 @@ fn held(server: &str) -> Held {
         files: HashMap::new(),
         navs: HashMap::new(),
         shows: Vec::new(),
+        reads: HashMap::new(),
     }
 }
 
@@ -1261,18 +1262,18 @@ fn a_view_scrolls_to_a_line_once_its_part_is_here(cx: &mut gpui::TestAppContext)
         cx.set_global(store);
         // Far down: asked for, and the scroll waits for its lines.
         panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 6_000, reveal: false });
-        let (text, nav) = file(1, 3, true, cx).unwrap();
+        let (text, nav) = file(1, 3, true, gpui::px(20.), cx).unwrap();
         assert_eq!((text.start, nav.asked), (0, Some(5_750)));
         assert!(nav.go.is_some(), "not before its lines are here");
         assert!(panels(cx).held[&1].files[&3].asking);
         // They came: it scrolls, once.
         panels(cx).held.get_mut(&1).unwrap().files.insert(3, lines(5_750, 500));
-        let (text, nav) = file(1, 3, true, cx).unwrap();
+        let (text, nav) = file(1, 3, true, gpui::px(20.), cx).unwrap();
         assert_eq!((text.start, nav.cursor, nav.go), (5_750, Some(6_000), None));
         assert!(!panels(cx).held[&1].files[&3].asking, "nothing more asked");
         // Offline, a part not here is asked for once it may ask.
         panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 10, reveal: true });
-        let (_, nav) = file(1, 3, false, cx).unwrap();
+        let (_, nav) = file(1, 3, false, gpui::px(20.), cx).unwrap();
         assert_eq!((nav.asked, nav.go.is_some()), (Some(5_750), true));
     });
 }
@@ -1316,34 +1317,34 @@ fn a_line_past_the_end_goes_to_the_last_one_once(cx: &mut gpui::TestAppContext) 
     cx.update(|cx| {
         file_view_app(cx);
         panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 6_000, reveal: false });
-        file(1, 3, true, cx);
+        file(1, 3, true, gpui::px(20.), cx);
         // The file has 5,750 lines: none from there. The part with its
         // last line is asked for, and gone to.
         let asked = asked_now(cx);
         assert_eq!(asked.start, 5_750);
-        assert!(file_came(panels(cx), asked, part(5_750, 0..0, 5_750), None));
-        let (_, nav) = file(1, 3, true, cx).unwrap();
+        assert!(came(panels(cx), asked, None, part(5_750, 0..0, 5_750), None));
+        let (_, nav) = file(1, 3, true, gpui::px(20.), cx).unwrap();
         assert_eq!((nav.asked, nav.cursor), (Some(5_499), Some(5_749)));
         assert_eq!(nav.go.map(|g| g.line), Some(5_749));
         // It shrank meanwhile: empty again. It settles, asking nothing more.
         let asked = asked_now(cx);
-        assert!(file_came(panels(cx), asked, part(5_499, 0..0, 100), None));
+        assert!(came(panels(cx), asked, None, part(5_499, 0..0, 100), None));
         for _ in 0..3 {
-            file(1, 3, true, cx);
+            file(1, 3, true, gpui::px(20.), cx);
         }
         let held = &panels(cx).held[&1];
         assert_eq!(held.navs[&3].asked, Some(5_499));
         assert!(!held.files[&3].asking, "no more requests");
         // A new line gone to may recover once again.
         panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 6_000, reveal: false });
-        file(1, 3, true, cx);
+        file(1, 3, true, gpui::px(20.), cx);
         let asked = asked_now(cx);
-        assert!(file_came(panels(cx), asked, part(5_750, 0..0, 5_750), None));
-        let (_, nav) = file(1, 3, true, cx).unwrap();
+        assert!(came(panels(cx), asked, None, part(5_750, 0..0, 5_750), None));
+        let (_, nav) = file(1, 3, true, gpui::px(20.), cx).unwrap();
         assert_eq!(nav.asked, Some(5_499));
         let asked = asked_now(cx);
-        assert!(file_came(panels(cx), asked, part(5_499, 5_499..5_750, 5_750), None));
-        let (_, nav) = file(1, 3, true, cx).unwrap();
+        assert!(came(panels(cx), asked, None, part(5_499, 5_499..5_750, 5_750), None));
+        let (_, nav) = file(1, 3, true, gpui::px(20.), cx).unwrap();
         assert_eq!((nav.cursor, nav.go), (Some(5_749), None));
     });
 }
@@ -1353,16 +1354,16 @@ fn a_line_in_an_empty_file_settles_at_its_top(cx: &mut gpui::TestAppContext) {
     cx.update(|cx| {
         file_view_app(cx);
         panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 6_000, reveal: false });
-        file(1, 3, true, cx);
+        file(1, 3, true, gpui::px(20.), cx);
         let asked = asked_now(cx);
-        assert!(file_came(panels(cx), asked, part(5_750, 0..0, 0), None));
-        let (_, nav) = file(1, 3, true, cx).unwrap();
+        assert!(came(panels(cx), asked, None, part(5_750, 0..0, 0), None));
+        let (_, nav) = file(1, 3, true, gpui::px(20.), cx).unwrap();
         assert_eq!((nav.want, nav.cursor, nav.go), (0, None, None));
         // Its top is asked for once, and then nothing more.
         let asked = asked_now(cx);
         assert_eq!(asked.start, 0);
-        assert!(file_came(panels(cx), asked, part(0, 0..0, 0), None));
-        let (text, _) = file(1, 3, true, cx).unwrap();
+        assert!(came(panels(cx), asked, None, part(0, 0..0, 0), None));
+        let (text, _) = file(1, 3, true, gpui::px(20.), cx).unwrap();
         assert_eq!((text.start, text.lines.len()), (0, 0));
         assert!(!panels(cx).held[&1].files[&3].asking);
     });
@@ -1373,11 +1374,11 @@ fn only_the_part_asked_for_by_that_very_request_is_taken(cx: &mut gpui::TestAppC
     cx.update(|cx| {
         file_view_app(cx);
         panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 1_000, reveal: false });
-        file(1, 3, true, cx);
+        file(1, 3, true, gpui::px(20.), cx);
         let asked = asked_now(cx);
         assert_eq!(asked.start, 750);
         // Another part: refused, kept nowhere.
-        assert!(file_came(panels(cx), asked, part(0, 0..500, 9_000), None));
+        assert!(came(panels(cx), asked, None, part(0, 0..500, 9_000), None));
         let text = &panels(cx).held[&1].files[&3];
         assert!(text.error.is_some() && text.lines.is_empty(), "something else");
         // More lines than asked for, or numbers past a u64: refused too.
@@ -1387,9 +1388,9 @@ fn only_the_part_asked_for_by_that_very_request_is_taken(cx: &mut gpui::TestAppC
             let held = panels(cx).held.get_mut(&1).unwrap();
             held.files.insert(3, Text { stale: true, ..Text::default() });
             held.navs.get_mut(&3).unwrap().want = start;
-            file(1, 3, true, cx);
+            file(1, 3, true, gpui::px(20.), cx);
             let asked = asked_now(cx);
-            assert!(file_came(panels(cx), asked, reply, None));
+            assert!(came(panels(cx), asked, None, reply, None));
             assert!(panels(cx).held[&1].files[&3].lines.is_empty());
         }
         // The file left the tree and came back while one was out: the reply
@@ -1397,16 +1398,16 @@ fn only_the_part_asked_for_by_that_very_request_is_taken(cx: &mut gpui::TestAppC
         let held = panels(cx).held.get_mut(&1).unwrap();
         held.files.insert(3, Text { stale: true, ..Text::default() });
         held.navs.get_mut(&3).unwrap().want = 750;
-        file(1, 3, true, cx);
+        file(1, 3, true, gpui::px(20.), cx);
         let old = asked_now(cx);
         panels(cx).held.get_mut(&1).unwrap().files.remove(&3);
-        file(1, 3, true, cx);
+        file(1, 3, true, gpui::px(20.), cx);
         let new = asked_now(cx);
         assert_ne!(old.token, new.token);
-        assert!(!file_came(panels(cx), old, part(750, 750..1_250, 9_000), None));
+        assert!(!came(panels(cx), old, None, part(750, 750..1_250, 9_000), None));
         assert!(panels(cx).held[&1].files[&3].asking, "still waits for its own");
         // Its own: taken, from where it asked.
-        assert!(file_came(panels(cx), new, part(750, 750..1_250, 9_000), None));
+        assert!(came(panels(cx), new, None, part(750, 750..1_250, 9_000), None));
         let text = &panels(cx).held[&1].files[&3];
         assert_eq!((text.start, text.lines.len(), text.asking), (750, 500, false));
     });
@@ -1447,4 +1448,689 @@ fn a_line_is_scrolled_to_as_this_devices_viewer_does() {
     assert_eq!(window(499, 0), 0);
     assert_eq!(window(500, 0), 250);
     assert_eq!(window(100, 5_000), 0);
+}
+
+/// Rows `top..=bottom` in view of rows 20 px tall, as a test draws them.
+fn in_view(top: usize, bottom: usize) -> impl Fn(&gpui::ScrollHandle) -> Drawn {
+    move |_: &gpui::ScrollHandle| Drawn {
+        rows: Some((top, bottom)),
+        row_h: Some(gpui::px(20.)),
+        page: Some(40),
+        view_h: 800.,
+    }
+}
+
+/// File 3 of view 1 holding lines `start..start + n` of a file of `total`,
+/// drawn there.
+fn holding(start: u64, n: u64, total: u64, cx: &mut App) {
+    file_view_app(cx);
+    let held = panels(cx).held.get_mut(&1).unwrap();
+    held.files.insert(
+        3,
+        Text {
+            lines: (start..start + n).map(|i| SharedString::from(format!("line {i}"))).collect(),
+            total,
+            start,
+            ..Text::default()
+        },
+    );
+    held.navs.insert(
+        3,
+        FileNav {
+            want: start,
+            asked: Some(start),
+            drawn: Some(start),
+            scroll: Some(gpui::ScrollHandle::new()),
+            ..FileNav::default()
+        },
+    );
+}
+
+/// The scroll page file 3 of view 1 waits for.
+fn paged_now(cx: &mut App) -> (FileAsk, Page) {
+    let held = &panels(cx).held[&1];
+    let (text, nav) = (&held.files[&3], &held.navs[&3]);
+    assert!(text.asking, "a request is out");
+    let page = nav.paging.expect("a scroll page");
+    let asked = FileAsk {
+        view: 1,
+        file: 3,
+        generation: held.generation,
+        token: text.fetch,
+        start: page.start,
+        count: page.count,
+    };
+    (asked, page)
+}
+
+#[gpui::test]
+fn scrolling_near_an_end_pages_in_the_lines_past_it_once(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        holding(0, 500, 2_000, cx);
+        // Far from either end: nothing.
+        file_drawn(1, 3, true, in_view(100, 140), cx);
+        assert!(!panels(cx).held[&1].files[&3].asking);
+        // Near the bottom: the next part, asked for once however often it
+        // draws meanwhile.
+        file_drawn(1, 3, true, in_view(330, 370), cx);
+        let (asked, page) = paged_now(cx);
+        assert_eq!(page, Page { start: 500, count: 500, before: false });
+        for _ in 0..3 {
+            file_drawn(1, 3, true, in_view(400, 440), cx);
+        }
+        assert_eq!(paged_now(cx).0.token, asked.token);
+        // It came: joined below, nothing on screen moves.
+        assert!(came(panels(cx), asked, Some(page), part(500, 500..1_000, 2_000), None));
+        let (text, nav) = file_drawn(1, 3, true, in_view(400, 440), cx).unwrap();
+        assert_eq!((text.start, text.lines.len(), nav.shift), (0, 1_000, 0));
+        assert_eq!(&*text.lines[999], "line 999");
+        assert!(nav.paging.is_none() && !panels(cx).held[&1].files[&3].asking);
+    });
+}
+
+#[gpui::test]
+fn what_is_on_screen_stays_put_as_pages_join_and_drop(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        holding(0, 500, 10_000, cx);
+        let scroll = |cx: &mut App| panels(cx).held[&1].navs[&3].scroll.clone().unwrap();
+        file_drawn(1, 3, true, in_view(100, 140), cx);
+        // Down to line 1,500: three parts held, none dropped.
+        for end in [500, 1_000] {
+            file_drawn(1, 3, true, in_view(end - 50, end - 10), cx);
+            let (asked, page) = paged_now(cx);
+            assert!(came(
+                panels(cx),
+                asked,
+                Some(page),
+                part(end as u64, end as u64..end as u64 + 500, 10_000),
+                None
+            ));
+            let (_, nav) = file_drawn(1, 3, true, in_view(end - 50, end - 10), cx).unwrap();
+            assert_eq!(nav.shift, 0);
+        }
+        // The next: the top part goes, and the scroll moves up by its rows.
+        scroll(cx).set_offset(gpui::point(gpui::px(0.), gpui::px(-29_000.)));
+        file_drawn(1, 3, true, in_view(1_450, 1_490), cx);
+        let (asked, page) = paged_now(cx);
+        assert_eq!(page.start, 1_500);
+        assert!(came(panels(cx), asked, Some(page), part(1_500, 1_500..2_000, 10_000), None));
+        let (text, _) = file_drawn(1, 3, true, in_view(950, 990), cx).unwrap();
+        assert_eq!((text.start, text.lines.len()), (500, MAX_HELD));
+        assert_eq!(&*text.lines[0], "line 500");
+        assert_eq!(scroll(cx).offset().y, gpui::px(-29_000. + 500. * 20.));
+        let nav = &panels(cx).held[&1].navs[&3];
+        assert_eq!((nav.want, nav.asked, nav.drawn), (500, Some(500), Some(500)));
+        // Back up: the lines above join, the bottom part goes, and the
+        // scroll moves down by the rows added.
+        scroll(cx).set_offset(gpui::point(gpui::px(0.), gpui::px(-1_000.)));
+        file_drawn(1, 3, true, in_view(50, 90), cx);
+        let (asked, page) = paged_now(cx);
+        assert_eq!(page, Page { start: 0, count: 500, before: true });
+        assert!(came(panels(cx), asked, Some(page), part(0, 0..500, 10_000), None));
+        let (text, _) = file_drawn(1, 3, true, in_view(550, 590), cx).unwrap();
+        assert_eq!((text.start, text.lines.len()), (0, MAX_HELD));
+        assert_eq!(&*text.lines[1_499], "line 1499");
+        assert_eq!(scroll(cx).offset().y, gpui::px(-1_000. - 500. * 20.));
+    });
+}
+
+#[gpui::test]
+fn memory_stays_bounded_scrolling_through_a_long_file(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        let total = 20_000;
+        holding(0, 500, total, cx);
+        loop {
+            let len = panels(cx).held[&1].files[&3].lines.len();
+            file_drawn(1, 3, true, in_view(len - 40, len - 1), cx);
+            if !panels(cx).held[&1].files[&3].asking {
+                break;
+            }
+            let (asked, page) = paged_now(cx);
+            let to = (page.start + 500).min(total);
+            assert!(came(
+                panels(cx),
+                asked,
+                Some(page),
+                part(page.start, page.start..to, total),
+                None
+            ));
+            // The draw that keeps what is on screen steady.
+            file_drawn(1, 3, true, in_view(0, 0), cx);
+            let text = &panels(cx).held[&1].files[&3];
+            assert!(text.lines.len() <= MAX_HELD);
+            assert_eq!(&*text.lines[0], format!("line {}", text.start));
+        }
+        let text = &panels(cx).held[&1].files[&3];
+        assert_eq!((text.start, text.lines.len()), (total - MAX_HELD as u64, MAX_HELD));
+    });
+}
+
+#[gpui::test]
+fn nothing_is_paged_in_past_the_files_own_ends(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        // Its first lines, at the top: nothing above.
+        holding(0, 500, 2_000, cx);
+        file_drawn(1, 3, true, in_view(0, 40), cx);
+        assert!(!panels(cx).held[&1].files[&3].asking);
+        // Its last lines, at the bottom: nothing below.
+        holding(1_500, 500, 2_000, cx);
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        assert!(!panels(cx).held[&1].files[&3].asking);
+        // A short file, all of it held: nothing either way.
+        holding(0, 30, 30, cx);
+        file_drawn(1, 3, true, in_view(0, 29), cx);
+        assert!(!panels(cx).held[&1].files[&3].asking);
+        // Offline: nothing asked.
+        holding(0, 500, 2_000, cx);
+        file_drawn(1, 3, false, in_view(460, 499), cx);
+        assert!(!panels(cx).held[&1].files[&3].asking);
+        // Nothing more came past the end (the file shrank): the count
+        // follows, and nothing more is asked.
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        let (asked, page) = paged_now(cx);
+        assert!(came(panels(cx), asked, Some(page), part(500, 0..0, 500), None));
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        let text = &panels(cx).held[&1].files[&3];
+        assert_eq!((text.total, text.asking), (500, false));
+    });
+}
+
+#[gpui::test]
+fn a_line_gone_to_wins_over_a_scroll_page_in_flight(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        holding(0, 500, 9_000, cx);
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        let (asked, page) = paged_now(cx);
+        // Gone to far down meanwhile: its part is asked for at once.
+        panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 6_000, reveal: false });
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        let part_asked = asked_now(cx);
+        assert_eq!(part_asked.start, 5_750);
+        assert!(panels(cx).held[&1].navs[&3].paging.is_none());
+        // The page's late reply: dropped.
+        assert!(!came(panels(cx), asked, Some(page), part(500, 500..1_000, 9_000), None));
+        assert!(panels(cx).held[&1].files[&3].asking, "still waits for the part gone to");
+        assert!(came(panels(cx), part_asked, None, part(5_750, 5_750..6_250, 9_000), None));
+        let (text, nav) = file_drawn(1, 3, true, in_view(250, 290), cx).unwrap();
+        assert_eq!((text.start, text.lines.len(), nav.cursor), (5_750, 500, Some(6_000)));
+        // A line within a part grown by scrolling stays in it.
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        let (asked, page) = paged_now(cx);
+        assert!(came(panels(cx), asked, Some(page), part(6_250, 6_250..6_750, 9_000), None));
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 6_500, reveal: true });
+        let (text, nav) = file_drawn(1, 3, true, in_view(460, 499), cx).unwrap();
+        assert_eq!((text.start, nav.want, nav.cursor, nav.go), (5_750, 5_750, Some(6_500), None));
+        assert!(!panels(cx).held[&1].files[&3].asking, "nothing asked for it");
+        // Near its end (not the file's): the part around it, so it can be
+        // scrolled to its place.
+        panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 6_700, reveal: false });
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        assert_eq!(asked_now(cx).start, 6_450);
+        // A page in flight, and a line gone to in the part held: the draw
+        // that goes there asks for no page (its rows are from before).
+        holding(0, 500, 9_000, cx);
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        paged_now(cx);
+        panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 10, reveal: false });
+        let (_, nav) = file_drawn(1, 3, true, in_view(460, 499), cx).unwrap();
+        assert_eq!((nav.cursor, nav.paging), (Some(10), None));
+        assert!(!panels(cx).held[&1].files[&3].asking);
+    });
+}
+
+#[gpui::test]
+fn a_page_for_a_view_gone_or_replaced_is_dropped(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        // The file entry made again (it left the tree and came back).
+        holding(0, 500, 9_000, cx);
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        let (asked, page) = paged_now(cx);
+        let held = panels(cx).held.get_mut(&1).unwrap();
+        held.files.remove(&3);
+        held.navs.remove(&3);
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        assert!(!came(panels(cx), asked, Some(page), part(500, 500..1_000, 9_000), None));
+        assert!(panels(cx).held[&1].files[&3].lines.is_empty());
+        // A later connection.
+        holding(0, 500, 9_000, cx);
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        let (asked, page) = paged_now(cx);
+        panels(cx).held.get_mut(&1).unwrap().generation += 1;
+        assert!(!came(panels(cx), asked, Some(page), part(500, 500..1_000, 9_000), None));
+        assert_eq!(panels(cx).held[&1].files[&3].lines.len(), 500);
+        // The view gone.
+        holding(0, 500, 9_000, cx);
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        let (asked, page) = paged_now(cx);
+        panels(cx).held.remove(&1);
+        assert!(!came(panels(cx), asked, Some(page), part(500, 500..1_000, 9_000), None));
+    });
+}
+
+#[gpui::test]
+fn a_page_that_failed_isnt_asked_for_again_until_a_line_is_gone_to(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        holding(0, 500, 9_000, cx);
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        let (asked, page) = paged_now(cx);
+        // Something else came: the lines held stay, and nothing more goes.
+        assert!(came(panels(cx), asked, Some(page), part(700, 700..800, 9_000), None));
+        let (text, _) = file_drawn(1, 3, true, in_view(460, 499), cx).unwrap();
+        assert_eq!((text.lines.len(), text.error.is_none()), (500, true));
+        assert!(!panels(cx).held[&1].files[&3].asking);
+        // Said in the footer, and after a line gone to it pages again (not
+        // on the draw that goes there).
+        assert!(nav_of(cx).paging_stopped());
+        panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 10, reveal: false });
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        assert!(!panels(cx).held[&1].files[&3].asking && !nav_of(cx).paging_stopped());
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        let (asked, page) = paged_now(cx);
+        // Lost with the link: asked again on the next draw (a scroll), as if
+        // it never went.
+        assert!(!came(panels(cx), asked, Some(page), Fetched::NoLink, None));
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        assert!(panels(cx).held[&1].files[&3].asking);
+        // Lines above that no longer reach the part: it's asked for afresh.
+        holding(500, 500, 9_000, cx);
+        file_drawn(1, 3, true, in_view(10, 50), cx);
+        let (asked, page) = paged_now(cx);
+        assert!(came(panels(cx), asked, Some(page), part(0, 0..300, 9_000), None));
+        file_drawn(1, 3, true, in_view(10, 50), cx);
+        let asked = asked_now(cx);
+        assert_eq!((asked.start, asked.count), (500, 500));
+    });
+}
+
+#[test]
+fn colours_follow_their_lines_when_parts_join() {
+    use crate::highlight::{Kind, Spans};
+    let coloured = |n: usize| -> Option<Arc<[Spans]>> {
+        Some((0..n).map(|i| vec![(0..i + 1, Kind::Keyword)]).collect())
+    };
+    let lines = |r: std::ops::Range<u64>| r.map(|i| format!("line {i}")).collect::<Vec<_>>();
+    // A plain part, then a coloured one: the plain lines stay plain.
+    let mut text = Text { lines: shared(lines(0..3)), total: 10, ..Text::default() };
+    let shift = join_page(
+        &mut text,
+        Page { start: 3, count: 500, before: false },
+        lines(3..5),
+        coloured(2).as_deref(),
+        10,
+    );
+    let colours = text.colours.as_deref().unwrap();
+    assert_eq!((shift, text.lines.len(), colours.len()), (0, 5, 5));
+    assert!(colours[2].is_empty());
+    assert_eq!(colours[4], vec![(0..2, Kind::Keyword)]);
+    // Lines before: added above, and the scroll moves by them.
+    let mut text = Text { lines: shared(lines(5..8)), start: 5, total: 10, ..Text::default() };
+    let shift =
+        join_page(&mut text, Page { start: 3, count: 2, before: true }, lines(3..5), None, 10);
+    assert_eq!((shift, text.start, text.colours.is_none()), (2, 3, true));
+    assert_eq!(&*text.lines[0], "line 3");
+}
+
+fn nav_of(cx: &mut App) -> FileNav {
+    panels(cx).held[&1].navs[&3].clone()
+}
+
+#[gpui::test]
+fn replies_that_leave_the_view_near_an_end_ask_nothing_more_on_their_own(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(|cx| {
+        let still = |cx: &mut App| {
+            for _ in 0..5 {
+                file_drawn(1, 3, true, in_view(460, 499), cx);
+            }
+            assert!(!panels(cx).held[&1].files[&3].asking, "nothing more asked");
+        };
+        // An empty page below although the count says there's more: it
+        // stops, the same count or a new one, and says so.
+        for total in [9_000, 9_500] {
+            holding(0, 500, 9_000, cx);
+            file_drawn(1, 3, true, in_view(460, 499), cx);
+            let (asked, page) = paged_now(cx);
+            assert!(came(panels(cx), asked, Some(page), part(500, 0..0, total), None));
+            still(cx);
+            assert!(nav_of(cx).paging_stopped());
+            // Even scrolled about.
+            file_drawn(1, 3, true, in_view(459, 498), cx);
+            assert!(!panels(cx).held[&1].files[&3].asking);
+        }
+        // A few lines below, still near the end: nothing more until the
+        // view moves.
+        holding(0, 500, 9_000, cx);
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        let (asked, page) = paged_now(cx);
+        assert!(came(panels(cx), asked, Some(page), part(500, 500..503, 9_000), None));
+        still(cx);
+        // Lines above that came short of the part: it's asked for afresh
+        // once, and short again, paging stops.
+        holding(500, 500, 9_000, cx);
+        let above = |cx: &mut App| {
+            for _ in 0..5 {
+                file_drawn(1, 3, true, in_view(10, 50), cx);
+            }
+        };
+        above(cx);
+        let (asked, page) = paged_now(cx);
+        assert!(came(panels(cx), asked, Some(page), part(0, 0..300, 9_000), None));
+        above(cx);
+        let refresh = asked_now(cx);
+        assert_eq!(refresh.start, 500);
+        assert!(came(panels(cx), refresh, None, part(500, 500..1_000, 9_000), None));
+        above(cx);
+        assert!(!panels(cx).held[&1].files[&3].asking, "not while the view stays");
+        file_drawn(1, 3, true, in_view(11, 51), cx);
+        let (asked, page) = paged_now(cx);
+        assert!(came(panels(cx), asked, Some(page), part(0, 0..300, 9_000), None));
+        above(cx);
+        file_drawn(1, 3, true, in_view(12, 52), cx);
+        assert!(!panels(cx).held[&1].files[&3].asking && nav_of(cx).paging_stopped());
+    });
+}
+
+#[gpui::test]
+fn no_line_longer_than_a_computer_sends_is_kept(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        let long = |n: usize, bytes: usize| -> Fetched {
+            Fetched::Reply(Ok(Response::FileLines {
+                start: 0,
+                lines: vec!["x".repeat(bytes); n],
+                total: 20_000,
+                done: true,
+                language: None,
+            }))
+        };
+        // A part with a line one byte too long: something else.
+        file_view_app(cx);
+        file(1, 3, true, gpui::px(20.), cx);
+        let asked = asked_now(cx);
+        assert!(came(panels(cx), asked, None, long(500, MAX_LINE_BYTES + 1), None));
+        let text = &panels(cx).held[&1].files[&3];
+        assert!(text.error.is_some() && text.lines.is_empty());
+        // Lines as long as can be, part after part: each taken, and what's
+        // held stays within MAX_HELD of them.
+        holding(0, 0, 20_000, cx);
+        panels(cx)
+            .held
+            .get_mut(&1)
+            .unwrap()
+            .files
+            .insert(3, Text { stale: true, ..Text::default() });
+        file(1, 3, true, gpui::px(20.), cx);
+        let asked = asked_now(cx);
+        assert!(came(panels(cx), asked, None, long(500, MAX_LINE_BYTES), None));
+        for step in 0..8 {
+            let len = panels(cx).held[&1].files[&3].lines.len();
+            file_drawn(1, 3, true, in_view(len - 40 - step, len - 1), cx);
+            let (asked, page) = paged_now(cx);
+            let reply = Fetched::Reply(Ok(Response::FileLines {
+                start: page.start,
+                lines: vec!["x".repeat(MAX_LINE_BYTES); 500],
+                total: 20_000,
+                done: true,
+                language: None,
+            }));
+            assert!(came(panels(cx), asked, Some(page), reply, None));
+            file_drawn(1, 3, true, in_view(0, 0), cx);
+            let text = &panels(cx).held[&1].files[&3];
+            let bytes: usize = text.lines.iter().map(|l| l.len()).sum();
+            assert!(text.lines.len() <= MAX_HELD && bytes <= MAX_HELD * MAX_LINE_BYTES);
+        }
+        // A page with a line one byte too long: not kept, and paging stops.
+        let len = panels(cx).held[&1].files[&3].lines.len();
+        file_drawn(1, 3, true, in_view(len - 41, len - 1), cx);
+        let (asked, page) = paged_now(cx);
+        let reply = Fetched::Reply(Ok(Response::FileLines {
+            start: page.start,
+            lines: vec!["x".repeat(MAX_LINE_BYTES + 1); 2],
+            total: 20_000,
+            done: true,
+            language: None,
+        }));
+        let before = panels(cx).held[&1].files[&3].start;
+        came(panels(cx), asked, Some(page), reply, None);
+        let text = &panels(cx).held[&1].files[&3];
+        assert_eq!((text.start, text.lines.len()), (before, MAX_HELD));
+        assert!(nav_of(cx).paging_stopped());
+    });
+}
+
+/// The token of the read file 3 of view 1 waits for, if any.
+fn read_of(cx: &mut App, view: u64) -> Option<u64> {
+    panels(cx).held[&view].reads.get(&3).map(|(token, _)| *token)
+}
+
+#[gpui::test]
+fn a_line_gone_to_drops_an_unanswered_page_and_paging_resumes_after(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        holding(0, 500, 9_000, cx);
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        let (page_asked, page) = paged_now(cx);
+        assert_eq!(read_of(cx, 1), Some(page_asked.token));
+        // Gone to again and again (the page never answered): one read at a
+        // time, the one waited for; the page's was dropped with the first.
+        for line in [10, 480, 6_000, 20, 7_000, 490] {
+            panels(cx).held.get_mut(&1).unwrap().go(3, Go { line, reveal: false });
+            for rows in [(460, 499), (461, 499)] {
+                file_drawn(1, 3, true, in_view(rows.0, rows.1), cx);
+            }
+            let held = &panels(cx).held[&1];
+            assert!(held.reads.len() <= 1);
+            assert_eq!(read_of(cx, 1).unwrap_or(0), panels(cx).held[&1].files[&3].fetch);
+        }
+        // The page's late reply changes nothing; the part gone to comes,
+        // and scrolling pages again.
+        assert!(!came(panels(cx), page_asked, Some(page), part(500, 500..1_000, 9_000), None));
+        let asked = asked_now(cx);
+        // The part asked for before the last lines gone to comes; then the
+        // one around the last (490), and scrolling pages again.
+        assert_eq!(asked.start, 230);
+        assert!(came(panels(cx), asked, None, part(230, 230..730, 9_000), None));
+        file_drawn(1, 3, true, in_view(250, 290), cx);
+        let asked = asked_now(cx);
+        assert_eq!(asked.start, 240);
+        assert!(came(panels(cx), asked, None, part(240, 240..740, 9_000), None));
+        assert_eq!(read_of(cx, 1), None);
+        file_drawn(1, 3, true, in_view(250, 290), cx);
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        assert_eq!(paged_now(cx).1, Page { start: 740, count: 500, before: false });
+    });
+}
+
+#[gpui::test]
+fn reads_go_with_the_file_the_connection_and_the_view(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        let mut store = Panels::default();
+        store.held.insert(1, held(S));
+        cx.set_global(store);
+        let mut touched = HashSet::new();
+        let tree = |files: &[u32], cx: &mut App| {
+            panels(cx).keep_views(S, vec![file_tree(1, files)], Vec::new(), &mut HashSet::new());
+            for &file in files {
+                file_drawn(1, file, true, in_view(0, 40), cx);
+            }
+        };
+        let reads = |cx: &mut App| {
+            let mut files: Vec<u32> = panels(cx).held[&1].reads.keys().copied().collect();
+            files.sort_unstable();
+            files
+        };
+        // Two files, a read each, none answered.
+        tree(&[3, 4], cx);
+        assert_eq!(reads(cx), [3, 4]);
+        // The view switches files again and again: reads only for those it
+        // shows now.
+        for files in [&[4][..], &[5, 6], &[7], &[3, 8]] {
+            tree(files, cx);
+            assert_eq!(reads(cx), files);
+        }
+        // A later connection's tree: the old reads go (it asks afresh).
+        let mut later = file_tree(1, &[3]);
+        later.generation = 1;
+        panels(cx).keep_views(S, vec![later], Vec::new(), &mut touched);
+        assert!(reads(cx).is_empty());
+        // The view goes: so do its reads; unmounted, everything does.
+        tree(&[3], cx);
+        let gone = mounts::Gone { view: 1, reason: "closed".into(), waiting: false };
+        panels(cx).keep_gone(S, vec![gone], &mut touched);
+        assert!(reads(cx).is_empty());
+    });
+}
+
+#[gpui::test]
+fn one_computer_has_a_bounded_number_of_reads_out(cx: &mut gpui::TestAppContext) {
+    let views = 1..=(MAX_READS as u64 + 3);
+    cx.update(|cx| {
+        let mut store = Panels::default();
+        for view in views.clone() {
+            let mut held = held(S);
+            held.shows = vec![3];
+            store.held.insert(view, held);
+        }
+        // Another computer's view isn't counted with them.
+        let mut other = held("fedcba9876543210");
+        other.shows = vec![3];
+        store.held.insert(99, other);
+        cx.set_global(store);
+        for view in views.clone().chain([99]) {
+            file_drawn(view, 3, true, in_view(0, 40), cx);
+        }
+        let asking = |cx: &mut App| {
+            panels(cx).held.values().filter(|h| h.server == S).map(|h| h.reads.len()).sum::<usize>()
+        };
+        assert_eq!(asking(cx), MAX_READS);
+        assert!(read_of(cx, 99).is_some());
+        // The three turned away wait to be woken; the other computer's
+        // view wasn't turned away.
+        let waiting = |cx: &mut App| {
+            let mut views: Vec<u64> = panels(cx).denied.iter().copied().collect();
+            views.sort_unstable();
+            views
+        };
+        let denied: Vec<u64> = views.clone().filter(|v| read_of(cx, *v).is_none()).collect();
+        assert_eq!((denied.len(), waiting(cx)), (3, denied.clone()));
+        // A view with a read out goes (its read is cancelled): all three
+        // turned away are woken by that alone; one gets the slot, the other
+        // two are turned away again.
+        let gone = mounts::Gone { view: 1, reason: "closed".into(), waiting: false };
+        apply(S, Drained { gone: vec![gone], ..Drained::default() }, cx);
+        assert_eq!(asking(cx), MAX_READS - 1);
+        assert_eq!(waiting(cx), Vec::<u64>::new(), "room again: all of them woken");
+        // Woken, it asks (as its redraw does).
+        for &view in &denied {
+            file_drawn(view, 3, true, in_view(0, 40), cx);
+        }
+        assert_eq!(asking(cx), MAX_READS);
+        assert_eq!(waiting(cx).len(), 2, "full again: the rest wait");
+    });
+    // A read that comes back (lost: no link took it) wakes them too, with
+    // no draw of theirs in between.
+    cx.run_until_parked();
+    cx.update(|cx| assert!(panels(cx).denied.is_empty()));
+    // Their replies come (lost: no link took them), freeing the way.
+    cx.run_until_parked();
+    cx.update(|cx| {
+        for view in views.clone() {
+            file_drawn(view, 3, true, in_view(0, 40), cx);
+        }
+        let asked: Vec<bool> = views.clone().map(|v| read_of(cx, v).is_some()).collect();
+        assert_eq!(asked.iter().filter(|a| **a).count(), MAX_READS);
+    });
+}
+
+#[gpui::test]
+fn a_view_at_its_held_edge_turned_away_pages_when_a_read_frees_up(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        // View 1 holds its first 500 lines of 9,000; as many other views of
+        // the same computer as it allows each wait for a part.
+        holding(0, 500, 9_000, cx);
+        let others = 2..=(MAX_READS as u64 + 1);
+        for view in others {
+            let mut held = held(S);
+            held.shows = vec![3];
+            panels(cx).held.insert(view, held);
+            file_drawn(view, 3, true, in_view(0, 40), cx);
+        }
+        // Scrolled to its last rows: no page while they're all out, and it
+        // waits to be woken.
+        for _ in 0..3 {
+            file_drawn(1, 3, true, in_view(460, 499), cx);
+            assert!(nav_of(cx).paging.is_none() && read_of(cx, 1).is_none());
+            assert_eq!(panels(cx).denied.iter().copied().collect::<Vec<_>>(), [1]);
+            // Nothing freed: not woken (no wake, redraw and wake again).
+            assert!(wake_denied(cx).is_empty());
+        }
+        // Another view's read is cancelled (the view goes): woken by that
+        // alone, and its next draw pages in the lines below.
+        let gone = mounts::Gone { view: 2, reason: "closed".into(), waiting: false };
+        apply(S, Drained { gone: vec![gone], ..Drained::default() }, cx);
+        assert!(panels(cx).denied.is_empty(), "room again: woken");
+        file_drawn(1, 3, true, in_view(460, 499), cx);
+        let (asked, page) = paged_now(cx);
+        assert_eq!((page.start, page.before), (500, false));
+        assert_eq!(read_of(cx, 1), Some(asked.token));
+    });
+}
+
+#[test]
+fn coloured_lines_dropped_past_the_cap_take_their_colours() {
+    use crate::highlight::{Kind, Spans};
+    let colour = |i: usize| vec![(0..1 + i % 7, Kind::Keyword)];
+    let held = MAX_HELD as u64;
+    let mut text = Text {
+        lines: (0..held).map(|i| SharedString::from(format!("line {i}"))).collect(),
+        colours: Some((0..MAX_HELD).map(colour).collect()),
+        total: 9_000,
+        ..Text::default()
+    };
+    let more: Vec<String> = (held..held + 500).map(|i| format!("line {i}")).collect();
+    let spans: Arc<[Spans]> = (MAX_HELD..MAX_HELD + 500).map(colour).collect();
+    let page = Page { start: held, count: 500, before: false };
+    let shift = join_page(&mut text, page, more, Some(&spans), 9_000);
+    let colours = text.colours.as_deref().unwrap();
+    assert_eq!(
+        (shift, text.start, text.lines.len(), colours.len()),
+        (-500, 500, MAX_HELD, MAX_HELD)
+    );
+    assert_eq!((&*text.lines[0], &colours[0]), ("line 500", &colour(500)));
+    assert_eq!(colours[MAX_HELD - 1], colour(MAX_HELD + 499));
+}
+
+#[gpui::test]
+fn the_last_line_of_a_file_is_scrolled_to_no_further_than_its_end(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        // Its last 500 of 2,000 lines, a view 40 rows of 20 px tall.
+        holding(1_500, 500, 2_000, cx);
+        file_drawn(1, 3, true, in_view(0, 39), cx);
+        for reveal in [false, true] {
+            panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 1_999, reveal });
+            let (text, nav) = file_drawn(1, 3, true, in_view(0, 39), cx).unwrap();
+            assert_eq!((text.start, nav.cursor), (1_500, Some(1_999)));
+            // Its top at row 460 (as its layout will put it), not 496.
+            assert_eq!(nav.scroll.unwrap().offset().y, gpui::px(-(460. * 20.)));
+        }
+    });
+}
+
+#[gpui::test]
+fn a_match_in_view_stays_put_near_an_end_of_the_part_held(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        holding(0, 500, 9_000, cx);
+        file_drawn(1, 3, true, in_view(420, 459), cx);
+        let at = |cx: &mut App| nav_of(cx).scroll.unwrap().offset();
+        let before = at(cx);
+        // Found in view, 70 rows from the part's end: nothing asked or moved.
+        panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 430, reveal: true });
+        let (_, nav) = file_drawn(1, 3, true, in_view(420, 459), cx).unwrap();
+        assert_eq!((nav.want, nav.cursor, at(cx)), (0, Some(430), before));
+        assert!(!panels(cx).held[&1].files[&3].asking);
+        // Gone to (not found), the same line: the part around it.
+        panels(cx).held.get_mut(&1).unwrap().go(3, Go { line: 430, reveal: false });
+        file_drawn(1, 3, true, in_view(420, 459), cx);
+        assert_eq!(asked_now(cx).start, 180);
+    });
 }

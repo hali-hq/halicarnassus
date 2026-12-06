@@ -2683,9 +2683,10 @@ impl PluginView {
         };
         // Offline or gone, it shows what it has and asks for nothing.
         let ask = !self.remote_inert(cx);
-        let (text, nav) = match (process, file) {
+        let metrics = file.map(|_| crate::ui::file_view::Metrics::new(None, window));
+        let (text, nav) = match (process, file.zip(metrics)) {
             (Some(process), _) => (panels::terminal(mount, process, ask, cx), None),
-            (None, Some(file)) => match panels::file(mount, file, ask, cx) {
+            (None, Some((file, m))) => match panels::file(mount, file, ask, px(m.line_h), cx) {
                 Some((text, nav)) => (Some(text), Some(nav)),
                 None => (None, None),
             },
@@ -2693,6 +2694,13 @@ impl PluginView {
         };
         let Some(text) = text else { return div().into_any_element() };
         let more = file.and_then(|_| part_shown(text.start, text.lines.len(), text.total));
+        // Paging stopped after a page failed: said after where it stops.
+        let stopped = nav.as_ref().is_some_and(panels::FileNav::paging_stopped);
+        let more = match (more, stopped) {
+            (Some(more), true) => Some(format!("{more} Couldn't load more lines.")),
+            (None, true) => Some("Couldn't load more lines.".to_owned()),
+            (more, false) => more,
+        };
         if let Some(error) = text.error {
             return unavailable(&error);
         }
@@ -2703,11 +2711,32 @@ impl PluginView {
         // to edge. A terminal's screen, plain.
         let start = text.start;
         let end = start.saturating_add(text.lines.len() as u64);
-        let metrics = file.map(|_| crate::ui::file_view::Metrics::new(None, window));
         let gutter = metrics.map(|m| m.gutter_w(text.total.max(end)));
         let cursor = nav.as_ref().and_then(|n| n.cursor);
+        // A file draws only the rows near its view (the part held can be
+        // 1,500 lines), with space for the rest above and below; a
+        // terminal's screen, all of it.
+        let scroll = nav.as_ref().and_then(|n| n.scroll.as_ref());
+        let near = match metrics.zip(scroll) {
+            // As tall as it was last drawn, or as the window, whichever is
+            // more: a pane that grows at once (a split closed) has its rows.
+            Some((m, scroll)) => {
+                let last = f32::from(scroll.bounds().size.height);
+                let height = last.max(f32::from(window.viewport_size().height));
+                rows_near(f32::from(-scroll.offset().y), m.line_h, height, text.lines.len())
+            }
+            None => 0..text.lines.len(),
+        };
+        let space = |rows: usize| {
+            #[expect(clippy::cast_precision_loss, reason = "rows held: at most 1,500")]
+            let h = metrics.map_or(0., |m| m.line_h * rows as f32);
+            (rows > 0).then(|| div().flex_none().h(px(h)))
+        };
+        let (above, below) = (space(near.start), space(text.lines.len() - near.end));
         // Shared strings: drawing again copies no line.
         let lines: Vec<AnyElement> = (text.lines.iter().enumerate())
+            .skip(near.start)
+            .take(near.len())
             .map(|(ix, line)| {
                 let number = start.saturating_add(ix as u64);
                 let on_cursor = cursor == Some(number);
@@ -2766,7 +2795,9 @@ impl PluginView {
                     .line_height(px(m.line_h)),
                 None => d.p_2().text_size(fonts::scaled_mono(fonts::DEFAULT_MONO_SIZE)),
             })
+            .children(above)
             .children(lines)
+            .children(below)
             .when_some(more, |d, more| {
                 d.child(div().px_3().py_2().text_color(theme::text_muted()).child(more))
             });
@@ -4745,7 +4776,28 @@ fn terminal_font_size(cx: &App) -> FontSetting {
     }
 }
 
-/// In place of a slot whose reference nothing can show.
+/// The rows of `len`, each `row_h` tall, in a file view scrolled `above`
+/// (its offset, how far down the rows its top is) and `height` tall, and a
+/// few around them: the ones drawn. Where its top can be is clamped to
+/// where its layout will put it, so a position past the end (a line gone to
+/// near it) builds the rows that will show.
+fn rows_near(above: f32, row_h: f32, height: f32, len: usize) -> std::ops::Range<usize> {
+    /// Rows drawn past either edge of the view.
+    const AROUND: f32 = 4.;
+    if row_h <= 0. {
+        return 0..len;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "rows held: at most 1,500")]
+    let bottom = (len as f32 * row_h - height).max(0.);
+    let above = above.clamp(0., bottom);
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "rows, ≥ 0")]
+    let (first, last) = (
+        ((above / row_h).floor() - AROUND).max(0.) as usize,
+        ((above + height) / row_h).ceil() as usize + AROUND as usize,
+    );
+    first.min(len)..last.min(len)
+}
+
 /// What a remote file view says under the part of the file it shows, when
 /// that isn't all of it.
 fn part_shown(start: u64, len: usize, total: u64) -> Option<String> {
@@ -4869,6 +4921,32 @@ mod tests {
         // Numbers a computer sent at the edge of a u64 don't overflow.
         assert!(part_shown(u64::MAX, 3, 0).is_some());
         assert_eq!(part_shown(5_750, 0, 5_750), None, "no lines: nothing to say");
+        // A part grown or slid by scrolling.
+        assert_eq!(
+            part_shown(0, 1_000, 2_000).as_deref(),
+            Some("Showing the first 1000 of 2000 lines.")
+        );
+        assert_eq!(
+            part_shown(500, 1_500, 9000).as_deref(),
+            Some("Showing lines 501–2000 of 9000.")
+        );
+    }
+
+    #[test]
+    fn the_rows_near_a_file_views_place_are_drawn() {
+        // 2,000 rows 20 px tall, a view 40 rows (800 px) tall.
+        let (h, view) = (20., 800.);
+        assert_eq!(rows_near(0., h, view, 2_000), 0..44);
+        assert_eq!(rows_near(10_000., h, view, 2_000), 496..544);
+        // Asked past the end (the last line gone to, or a match there, puts
+        // its top too low): the rows the layout will show, the last 40.
+        assert_eq!(rows_near(1_999. * h, h, view, 2_000), 1_956..2_000);
+        assert_eq!(rows_near(-50., h, view, 2_000), 0..44, "above the top");
+        // Fewer rows than fit: all of them.
+        assert_eq!(rows_near(300., h, view, 10), 0..10);
+        // A view grown at once: as tall as the window, its rows are there.
+        assert_eq!(rows_near(0., h, 2_000., 2_000), 0..104);
+        assert_eq!(rows_near(0., 0., view, 7), 0..7, "no row height yet");
     }
 
     /// A create pane names a layout pane only from the root layout's own

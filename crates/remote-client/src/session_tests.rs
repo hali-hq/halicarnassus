@@ -1909,3 +1909,37 @@ fn the_archive_is_the_hosts_to_list_and_its_changes_only_a_signal() {
     connected(&mut old);
     assert!(!old.supports_archive());
 }
+
+#[test]
+fn a_request_its_caller_stopped_waiting_for_is_forgotten_before_the_next() {
+    let mut s = session();
+    let mut mac = connected(&mut s);
+    s.take_effects();
+    let read = |start| Request::FileLines { view: 1, file: 3, start, count: 500 };
+    // Three reads out, none answered; the caller drops two of them.
+    let (tx, first) = futures_channel::oneshot::channel();
+    s.request(read(0), tx, None);
+    let (tx, mut kept) = futures_channel::oneshot::channel();
+    s.request(read(500), tx, None);
+    let (tx, third) = futures_channel::oneshot::channel();
+    s.request(read(1_000), tx, None);
+    let sent = mac.read(&s.take_effects());
+    assert_eq!((sent.len(), s.pending_len()), (3, 3));
+    drop((first, third));
+    // The next request forgets them: only the waited-for ones are pending.
+    let (tx, _next) = futures_channel::oneshot::channel();
+    s.request(read(1_500), tx, None);
+    assert_eq!(s.pending_len(), 2);
+    // A late reply to a forgotten one goes nowhere; the kept one is answered.
+    let lines = |start| Response::FileLines {
+        start,
+        lines: Vec::new(),
+        total: 0,
+        done: true,
+        language: None,
+    };
+    mac.reply(&mut s, sent[0].0, lines(0));
+    mac.reply(&mut s, sent[1].0, lines(500));
+    assert!(matches!(kept.try_recv(), Ok(Some(Ok(Response::FileLines { start: 500, .. })))));
+    assert_eq!(s.pending_len(), 1);
+}

@@ -1081,6 +1081,12 @@ struct Held {
     navs: HashMap<u32, FileNav>,
     /// The files its latest tree shows, by handle.
     shows: Vec<u32>,
+    /// The read each of its files waits for (its [`Text::fetch`] token,
+    /// and the task waiting for the reply), by handle: at most one per file.
+    /// Dropped with the file entry, the view, or a scroll page a line gone
+    /// to replaced, which cancels the wait; the computer's session forgets
+    /// a request nobody waits for ([`Session::request`]).
+    reads: HashMap<u32, (u64, gpui::Task<()>)>,
 }
 
 impl Held {
@@ -1097,8 +1103,50 @@ impl Held {
         // or still be indexed. A line past its end is settled once the part
         // asked for comes back ([`file`]).
         let nav = self.navs.entry(file).or_default();
+        let mut text = self.files.get_mut(&file);
+        // A navigation wins over a scroll page: the page's reply, whenever
+        // it comes, is no longer this entry's ([`page_came`]).
+        if nav.paging.take().is_some()
+            && let Some(text) = text.as_deref_mut()
+        {
+            text.asking = false;
+            text.fetch = 0;
+            // Its wait is dropped (cancelled): nothing waits for it.
+            self.reads.remove(&file);
+        }
+        nav.page_failed = false;
+        nav.parked = None;
+        nav.refreshed = None;
         nav.recovered = false;
-        nav.want = window(go.line, nav.want);
+        // A line in the part held (grown by scrolling, so maybe longer than
+        // one request takes) stays in it, unless it's so near an end of it
+        // (not the file's own) that it couldn't be scrolled to its place:
+        // then the part around it.
+        let held = text
+            .filter(|t| !t.asking && !t.stale && t.error.is_none() && t.start == nav.want)
+            .map(|t| (t.start..t.start.saturating_add(t.lines.len() as u64), t.total));
+        nav.want = match held {
+            Some((held, total)) => {
+                let near = PAGE_NEAR as u64;
+                let room_above = held.start == 0 || go.line >= held.start.saturating_add(near);
+                let room_below = held.end >= total || go.line.saturating_add(near) < held.end;
+                // A match in view stays where it is, as the local viewer
+                // leaves it, wherever it is in the part.
+                let in_view = go.reveal
+                    && nav.drawn == Some(held.start)
+                    && go.line.checked_sub(held.start).is_some_and(|row| {
+                        nav.in_view.is_some_and(|(top, bottom)| {
+                            (top as u64..=bottom as u64).contains(&row)
+                        })
+                    });
+                if held.contains(&go.line) && (in_view || room_above && room_below) {
+                    nav.want
+                } else {
+                    go.line.saturating_sub(u64::from(proto::MAX_FILE_LINES) / 2)
+                }
+            }
+            None => window(go.line, nav.want),
+        };
         nav.cursor = Some(go.line);
         nav.go = Some(go);
         true
@@ -1126,8 +1174,10 @@ pub struct Go {
 /// and a line to show once its part of the file is here.
 #[derive(Clone, Debug, Default)]
 pub struct FileNav {
-    /// The first line of the part to show (as many lines as one request
-    /// takes from there): asked for, or here.
+    /// The first line of the part to show, asked for or here. A part asked
+    /// for is as many lines as one request takes ([`proto::MAX_FILE_LINES`]);
+    /// scrolling grows the part held to at most [`MAX_HELD`] lines, still
+    /// from here (moved as it slides).
     want: u64,
     /// The cursor line (0-based), as its computer last put it.
     pub cursor: Option<u64>,
@@ -1142,6 +1192,135 @@ pub struct FileNav {
     drawn: Option<u64>,
     /// Made once the file is drawn.
     pub scroll: Option<gpui::ScrollHandle>,
+    /// The scroll page in flight: one at a time, and none while a part is
+    /// asked for or gone to.
+    paging: Option<Page>,
+    /// Rows added above the rows last drawn (less those dropped from
+    /// above) by the page that came: the scroll moves by as many so what's
+    /// on screen stays put.
+    shift: i64,
+    /// A scroll page failed or came back as something else: none is asked
+    /// for again until the next line gone to.
+    page_failed: bool,
+    /// A scroll page's reply came: the rows in view at the next draw are
+    /// noted in `parked`.
+    landed: bool,
+    /// The rows in view when the last page's reply came: no page is asked
+    /// for again until they change (the view is scrolled), so a reply
+    /// that leaves it near an end (no lines, a few, a changed count) asks
+    /// for nothing more on its own.
+    parked: Option<(usize, usize)>,
+    /// Lines before the part came short of it, and the part was asked for
+    /// afresh: once per page. Short again, paging stops.
+    refreshed: Option<Page>,
+    /// The rows in view as last drawn (of the part `drawn` starts).
+    in_view: Option<(usize, usize)>,
+}
+
+/// The most file reads waiting for one computer's replies, across all its
+/// views: a read that doesn't come back holds one until the view, its file
+/// or its connection goes.
+const MAX_READS: usize = 8;
+
+/// The longest line a computer can send ([`crate::remote::views::MAX_LINE_BYTES`],
+/// each byte at most a replacement character's three when it isn't UTF-8,
+/// and the "…" of a line cut short). A reply with a longer one is
+/// something else, so a view holds at most this times [`MAX_HELD`] bytes
+/// of text.
+const MAX_LINE_BYTES: usize = 3 * crate::remote::views::MAX_LINE_BYTES + '…'.len_utf8();
+
+impl FileNav {
+    /// Paging stopped: a page failed or came back as something else, until
+    /// the next line gone to.
+    pub fn paging_stopped(&self) -> bool {
+        self.page_failed
+    }
+}
+
+/// A scroll page: lines just before or just after the part held, asked
+/// for as the scroll nears that end of it ([`page_to_ask`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Page {
+    start: u64,
+    count: u32,
+    /// Lines before the part (else after it).
+    before: bool,
+}
+
+/// The most lines a file view holds: as many as three requests take. The
+/// part slides as it's scrolled, dropping the far end, so memory stays
+/// bounded however long the file.
+const MAX_HELD: usize = 3 * proto::MAX_FILE_LINES as usize;
+
+/// How near (in rows) either end of the part held the rows in view come
+/// before the lines past it are asked for: well over a page, so a steady
+/// scroll rarely reaches the end before they're here.
+const PAGE_NEAR: usize = 150;
+
+/// The page to ask for, if any, for a part of `len` lines from `start` of
+/// a file with `total` lines, rows `shown` (first, last) of it in view: the
+/// next lines near its bottom, the previous ones near its top; nothing
+/// near the file's own start or end.
+fn page_to_ask(start: u64, len: usize, total: u64, shown: (usize, usize)) -> Option<Page> {
+    let (top, bottom) = shown;
+    let end = start.saturating_add(len as u64);
+    if len > 0 && bottom.saturating_add(PAGE_NEAR) >= len && end < total {
+        return Some(Page { start: end, count: proto::MAX_FILE_LINES, before: false });
+    }
+    if top < PAGE_NEAR && start > 0 {
+        let from = start.saturating_sub(u64::from(proto::MAX_FILE_LINES));
+        let count = u32::try_from(start - from).ok()?;
+        return Some(Page { start: from, count, before: true });
+    }
+    None
+}
+
+/// Join `lines` (with their `colours`), lines just before or after the part
+/// in `text`, to it, dropping from the far end past [`MAX_HELD`] lines.
+/// The rows added above the rows there before, less those dropped from
+/// above: how far to move the scroll.
+fn join_page(
+    text: &mut Text,
+    page: Page,
+    lines: Vec<String>,
+    colours: Option<&[crate::highlight::Spans]>,
+    total: u64,
+) -> i64 {
+    use crate::highlight::Spans;
+    let added = lines.len();
+    // Each line's colours (none for a part without them).
+    fn spans(c: Option<&[Spans]>, n: usize) -> impl Iterator<Item = Spans> + '_ {
+        (0..n).map(move |ix| c.and_then(|c| c.get(ix).cloned()).unwrap_or_default())
+    }
+    let coloured = text.colours.is_some() || colours.is_some();
+    let new = lines.into_iter().map(SharedString::from);
+    let (old, old_spans) =
+        (text.lines.iter().cloned(), spans(text.colours.as_deref(), text.lines.len()));
+    let (mut joined, mut joined_spans): (Vec<_>, Vec<Spans>) = if page.before {
+        let spans = coloured.then(|| spans(colours, added).chain(old_spans).collect());
+        (new.chain(old).collect(), spans.unwrap_or_default())
+    } else {
+        let spans = coloured.then(|| old_spans.chain(spans(colours, added)).collect());
+        (old.chain(new).collect(), spans.unwrap_or_default())
+    };
+    let rows = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+    let (mut start, mut shift) =
+        if page.before { (page.start, rows(added)) } else { (text.start, 0) };
+    let over = joined.len().saturating_sub(MAX_HELD);
+    if page.before {
+        joined.truncate(MAX_HELD);
+        joined_spans.truncate(MAX_HELD);
+    } else if over > 0 {
+        joined.drain(..over);
+        joined_spans.drain(..over.min(joined_spans.len()));
+        start = start.saturating_add(over as u64);
+        shift -= rows(over);
+    }
+    text.lines = joined.into();
+    text.colours = coloured.then(|| joined_spans.into());
+    text.start = start;
+    text.total = total;
+    shift
 }
 
 /// Lines kept above a line gone to, as this Mac's viewer keeps.
@@ -1212,6 +1391,10 @@ pub struct Panels {
     pacing_armed: bool,
     /// The remote `(server, mount)` that currently has keyboard focus here.
     focused: Option<(String, u64)>,
+    /// Views that would have asked for a file read while their computer
+    /// had [`MAX_READS`] out: redrawn (to ask) as soon as it has room again,
+    /// whether a read came back or was cancelled ([`wake_denied`]).
+    denied: HashSet<u64>,
 }
 
 impl gpui::Global for Panels {}
@@ -1279,6 +1462,7 @@ pub fn mount(
             files: HashMap::new(),
             navs: HashMap::new(),
             shows: Vec::new(),
+            reads: HashMap::new(),
         },
     );
     let spec = MountSpec {
@@ -1379,6 +1563,8 @@ pub fn unmount(view: u64, cx: &mut App) {
         p.focused = None;
     }
     on_session(&server, move |s| Desktop::unmount(s, view), cx);
+    // Its reads went with it.
+    wake_denied(cx);
 }
 
 /// Keyboard focus in this window moved to `view_id` (`screen::focus`): tell
@@ -2169,7 +2355,7 @@ pub fn terminal(view: u64, process: &str, ask: bool, cx: &mut App) -> Option<Tex
         let process = process.to_owned();
         let request = Request::TerminalScreen { view, process: process.clone() };
         let nothing = |_: &Response| None::<()>;
-        fetch(&server, request, cx, nothing, move |panels, reply, _| {
+        let read = fetch(&server, request, cx, nothing, move |panels, reply, _| {
             let Some(text) = panels
                 .held
                 .get_mut(&view)
@@ -2186,49 +2372,159 @@ pub fn terminal(view: u64, process: &str, ask: bool, cx: &mut App) -> Option<Tex
                 _ => false,
             })
         });
+        // A screen is asked for again once it's out of date: nothing to cancel.
+        if let Some(read) = read {
+            read.detach();
+        }
     }
     Some(shown)
 }
 
-/// The part of file `file` of `view` it shows (as many lines as one
-/// request takes: from the top, or around a line its computer went to),
-/// fetched once (again if that was lost, or for another part), unless `ask`
-/// is false, and where the view is in it. A line gone to is scrolled to
-/// once its part is here.
-pub fn file(view: u64, file: u32, ask: bool, cx: &mut App) -> Option<(Text, FileNav)> {
-    let Panels { held, next_fetch, .. } = panels(cx);
-    let held = held.get_mut(&view)?;
+/// The part of file `file` of `view` it holds (from the top, or around a
+/// line its computer went to: as many lines as one request takes, grown by
+/// scrolling up to [`MAX_HELD`]), fetched once (again if that was lost, or
+/// for another part), unless `ask` is false, and where the view is in it. A
+/// line gone to is scrolled to once its part is here; lines past either
+/// end of the part are asked for as the view nears it. `row_h`: how tall
+/// each of its rows is drawn (they're all as tall).
+pub fn file(
+    view: u64,
+    file: u32,
+    ask: bool,
+    row_h: gpui::Pixels,
+    cx: &mut App,
+) -> Option<(Text, FileNav)> {
+    file_drawn(view, file, ask, |scroll| Drawn::of(scroll, row_h), cx)
+}
+
+/// Where a file view's rows are, from its scroll handle (its offset and its
+/// height as last drawn) and how tall a row is.
+#[derive(Clone, Copy, Debug, Default)]
+struct Drawn {
+    /// The first and last rows wholly in view.
+    rows: Option<(usize, usize)>,
+    /// How tall a row is.
+    row_h: Option<gpui::Pixels>,
+    /// How many rows a page has.
+    page: Option<usize>,
+    /// How tall the view is.
+    view_h: f32,
+}
+
+impl Drawn {
+    fn of(scroll: &gpui::ScrollHandle, row_h: gpui::Pixels) -> Self {
+        let (h, view) = (f32::from(row_h), f32::from(scroll.bounds().size.height));
+        if h <= 0. {
+            return Self { view_h: view, ..Self::default() };
+        }
+        if view < h {
+            return Self { row_h: Some(row_h), view_h: view, ..Self::default() };
+        }
+        // How far down the rows the view's top is.
+        let above = f32::from(-scroll.offset().y).max(0.);
+        let top = (above / h).ceil();
+        let bottom = ((above + view) / h).floor() - 1.;
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "rows, ≥ 0")]
+        let (rows, page) =
+            ((bottom >= top).then_some((top as usize, bottom as usize)), (view / h) as usize);
+        Self { rows, row_h: Some(row_h), page: Some(page), view_h: view }
+    }
+}
+
+/// [`file`], with `drawn` measuring the rows as last drawn (a test's own).
+fn file_drawn(
+    view: u64,
+    file: u32,
+    ask: bool,
+    drawn: impl Fn(&gpui::ScrollHandle) -> Drawn,
+    cx: &mut App,
+) -> Option<(Text, FileNav)> {
+    let Panels { held: all, next_fetch, denied: turned_away, .. } = panels(cx);
+    // Room for another read of its computer's (counted only to ask).
+    let server = all.get(&view)?.server.clone();
+    let room = ask
+        && all.values().filter(|h| h.server == server).map(|h| h.reads.len()).sum::<usize>()
+            < MAX_READS;
+    let full = ask && !room;
+    let held = all.get_mut(&view)?;
     let nav = held.navs.entry(file).or_default();
     let text = held.files.entry(file).or_insert_with(|| Text { stale: true, ..Text::default() });
     past_the_end(text, nav);
     // Another part than the one asked for: ask for it (not again after the
     // computer couldn't send it).
     let other = nav.asked.is_some_and(|asked| asked != nav.want) && text.error.is_none();
-    let ask = ask && (text.stale || other) && !text.asking;
-    if ask {
+    let wants = (text.stale || other) && !text.asking;
+    let ask_part = room && wants;
+    if ask_part {
         *next_fetch += 1;
         text.asking = true;
         text.stale = false;
         text.fetch = *next_fetch;
         nav.asked = Some(nav.want);
     }
-    // The part asked for is here: show the line gone to.
-    if !text.asking
-        && !text.stale
-        && nav.asked == Some(nav.want)
-        && let Some(go) = nav.go.take()
+    // A page joined the part: move the scroll by the rows it added (or
+    // dropped) above, so what's on screen stays where it was.
+    let shift = std::mem::take(&mut nav.shift);
+    if shift != 0
+        && let Some(scroll) = &nav.scroll
+        && let Some(row_h) = drawn(scroll).row_h
     {
+        #[expect(clippy::cast_precision_loss, reason = "rows held: at most MAX_HELD")]
+        let by = row_h * shift as f32;
+        let offset = scroll.offset();
+        scroll.set_offset(gpui::point(offset.x, offset.y - by));
+    }
+    // The rows in view, and whether they moved since a page's reply came.
+    let rows = nav.scroll.as_ref().and_then(|s| drawn(s).rows);
+    nav.in_view = rows;
+    if std::mem::take(&mut nav.landed) {
+        nav.parked = rows;
+    } else if nav.parked.is_some() && rows != nav.parked {
+        nav.parked = None;
+    }
+    let here = !text.asking && !text.stale && nav.asked == Some(nav.want);
+    // The part asked for is here: show the line gone to. Nothing is paged
+    // in on that draw: the rows in view are where it was before.
+    let mut went = false;
+    if here && let Some(go) = nav.go.take() {
+        went = true;
         let scroll = nav.scroll.get_or_insert_with(gpui::ScrollHandle::new);
+        let at = drawn(scroll);
         // In view as last drawn, if that was this part; else how many rows
         // a page has (rows are as tall in every part).
-        let shown = (nav.drawn == Some(text.start)).then(|| rows_in_view(scroll)).flatten();
+        let shown = (nav.drawn == Some(text.start)).then_some(at.rows).flatten();
         if let Some(ix) = row_of(go.line, text.start, text.lines.len()) {
             // The line it's on: the last one, for a line past them.
             nav.cursor = u64::try_from(ix).ok().and_then(|ix| text.start.checked_add(ix));
-            if let Some(top) = scroll_row(ix, go.reveal, shown, page_rows(scroll)) {
-                scroll.scroll_to_top_of_item(top);
+            if let Some((top, row_h)) = scroll_row(ix, go.reveal, shown, at.page).zip(at.row_h) {
+                // No further than its last row can be scrolled (as its
+                // layout will clamp it): what's drawn is built from here.
+                #[expect(clippy::cast_precision_loss, reason = "rows held: at most MAX_HELD")]
+                let (y, end) =
+                    (f32::from(row_h) * top as f32, f32::from(row_h) * text.lines.len() as f32);
+                let y = y.min((end - at.view_h).max(0.));
+                scroll.set_offset(gpui::point(scroll.offset().x, gpui::px(-y)));
             }
         }
+    }
+    // Scrolled near either end of the part as last drawn (this part, not
+    // moved since): the lines past it, one page at a time.
+    let edge = (ask && here && !went && shift == 0 && !nav.page_failed)
+        .then_some(())
+        .filter(|()| text.error.is_none())
+        .filter(|()| nav.go.is_none() && nav.paging.is_none() && nav.drawn == Some(text.start))
+        .filter(|()| nav.parked.is_none())
+        .and(rows)
+        .and_then(|rows| page_to_ask(text.start, text.lines.len(), text.total, rows));
+    let page = edge.filter(|_| room);
+    // Turned away for its computer's reads: a part or a page it wants,
+    // asked for again when a read of that computer's ends.
+    let denied = full && (wants || edge.is_some());
+    if let Some(page) = page {
+        *next_fetch += 1;
+        text.asking = true;
+        text.fetch = *next_fetch;
+        nav.paging = Some(page);
     }
     if !text.lines.is_empty() {
         nav.drawn = Some(text.start);
@@ -2236,26 +2532,45 @@ pub fn file(view: u64, file: u32, ask: bool, cx: &mut App) -> Option<(Text, File
     // Drawn from here on: it scrolls by its own handle.
     nav.scroll.get_or_insert_with(gpui::ScrollHandle::new);
     let shown = (text.clone(), nav.clone());
-    let (server, generation, start) = (held.server.clone(), held.generation, nav.want);
-    if ask {
-        let count = proto::MAX_FILE_LINES;
-        let asked = FileAsk { view, file, generation, token: text.fetch, start, count };
-        let request = Request::FileLines { view, file, start, count };
-        // The lines' colours, worked out off the main thread: only for the
-        // part asked for.
-        let colour = move |response: &Response| match response {
-            Response::FileLines { lines, language: Some(language), .. }
-                if part_asked(response, start, count) =>
-            {
-                crate::highlight::lines(language, lines).map(Arc::<[_]>::from)
-            }
-            _ => None,
-        };
-        fetch(&server, request, cx, colour, move |panels, reply, colours| {
-            file_came(panels, asked, reply, colours)
-        });
+    let generation = held.generation;
+    let token = text.fetch;
+    if denied {
+        turned_away.insert(view);
+    }
+    let (start, count) = match page {
+        Some(page) => (page.start, page.count),
+        None => (nav.want, proto::MAX_FILE_LINES),
+    };
+    if ask_part || page.is_some() {
+        let asked = FileAsk { view, file, generation, token, start, count };
+        read(&server, asked, page, cx);
     }
     Some(shown)
+}
+
+/// Ask `server` for `asked` (a part, or scroll page `page`): the one read
+/// its file waits for, until the reply comes or the read is dropped.
+fn read(server: &str, asked: FileAsk, page: Option<Page>, cx: &mut App) {
+    let FileAsk { view, file, token, start, count, .. } = asked;
+    let request = Request::FileLines { view, file, start, count };
+    // The lines' colours, worked out off the main thread: only for the
+    // part asked for.
+    let colour = move |response: &Response| match response {
+        Response::FileLines { lines, language: Some(language), .. }
+            if part_asked(response, start, count) =>
+        {
+            crate::highlight::lines(language, lines).map(Arc::<[_]>::from)
+        }
+        _ => None,
+    };
+    let read = fetch(server, request, cx, colour, move |panels, reply, colours| {
+        came(panels, asked, page, reply, colours)
+    });
+    // The one read it waits for: one it waited for before (none, but for an
+    // entry made again) is dropped, and its wait with it.
+    if let (Some(held), Some(read)) = (panels(cx).held.get_mut(&view), read) {
+        held.reads.insert(file, (token, read));
+    }
 }
 
 /// A file part asked for ([`file`]).
@@ -2307,12 +2622,123 @@ fn file_came(
     })
 }
 
+/// The reply to `asked` (a part, or scroll page `page`) came, or it was
+/// lost: it's off the wire, and kept if it's what's waited for. Whether
+/// to redraw.
+fn came(
+    panels: &mut Panels,
+    asked: FileAsk,
+    page: Option<Page>,
+    reply: Fetched,
+    colours: Option<Arc<[crate::highlight::Spans]>>,
+) -> bool {
+    off_the_wire(panels, asked);
+    match page {
+        Some(page) => page_came(panels, asked, page, reply, colours.as_deref()),
+        None => file_came(panels, asked, reply, colours),
+    }
+}
+
+/// The read `asked` is answered (or lost): its file waits for it no more
+/// (views turned away for it are woken after: [`wake_denied`]).
+fn off_the_wire(panels: &mut Panels, asked: FileAsk) {
+    let Some(held) = panels.held.get_mut(&asked.view) else { return };
+    let Some((token, read)) = held.reads.remove(&asked.file) else { return };
+    if token != asked.token {
+        // Another's (this one was dropped, and then came anyway).
+        held.reads.insert(asked.file, (token, read));
+        return;
+    }
+    // This very task: let it finish.
+    read.detach();
+}
+
+/// The reply to scroll page `page` came: join it to the part held, if
+/// it's still the page that very file entry waits for (not one dropped for
+/// a line gone to since, nor one of an entry made again or a later
+/// connection), and is the lines asked for. Lost with the connection, it's
+/// asked for again on the next scroll; failed, or something else, none is
+/// asked for until the next line gone to. Whether to redraw.
+fn page_came(
+    panels: &mut Panels,
+    asked: FileAsk,
+    page: Page,
+    reply: Fetched,
+    colours: Option<&[crate::highlight::Spans]>,
+) -> bool {
+    let Some(held) = panels.held.get_mut(&asked.view).filter(|h| h.generation == asked.generation)
+    else {
+        return false;
+    };
+    let (Some(text), Some(nav)) = (
+        held.files.get_mut(&asked.file).filter(|t| t.fetch == asked.token),
+        held.navs.get_mut(&asked.file).filter(|n| n.paging == Some(page)),
+    ) else {
+        return false;
+    };
+    text.asking = false;
+    nav.paging = None;
+    let response = match reply {
+        Fetched::Reply(Ok(response)) => response,
+        // Lost: asked for again on the next scroll, as if it never went.
+        Fetched::Reply(Err(hal_remote_client::Error::Disconnected)) | Fetched::NoLink => {
+            return false;
+        }
+        // Said in its footer: redrawn once.
+        Fetched::Reply(Err(_)) => {
+            nav.page_failed = true;
+            return true;
+        }
+    };
+    // It came: the next draw notes the rows in view ([`FileNav::parked`]).
+    nav.landed = true;
+    // Lines before the part must reach it: the file changed under it if
+    // fewer came. Ask for the part afresh then.
+    let joins = |lines: &[String]| !page.before || lines.len() == page.count as usize;
+    match response {
+        Response::FileLines { start: from, lines, total, .. }
+            if part_asked_lines(from, &lines, asked.start, asked.count) && joins(&lines) =>
+        {
+            if lines.is_empty() {
+                // Nothing past the part: the file is no longer than it (or
+                // its computer says otherwise and sends nothing). Paging
+                // that way stops until the next line gone to.
+                let changed = text.total != total;
+                text.total = total;
+                nav.page_failed =
+                    !page.before && total > text.start.saturating_add(text.lines.len() as u64);
+                return changed || nav.page_failed;
+            }
+            nav.shift = join_page(text, page, lines, colours, total);
+            nav.want = text.start;
+            nav.asked = Some(text.start);
+            true
+        }
+        // Once per page: short again after that, it stops.
+        Response::FileLines { .. } if page.before && nav.refreshed != Some(page) => {
+            nav.refreshed = Some(page);
+            text.stale = true;
+            true
+        }
+        _ => {
+            nav.page_failed = true;
+            true
+        }
+    }
+}
+
 /// Whether `response` is the part of a file asked for: lines from `start`,
 /// at most `count` of them, each numbered (from 1) within a `u64`.
 fn part_asked(response: &Response, start: u64, count: u32) -> bool {
     let Response::FileLines { start: from, lines, .. } = response else { return false };
-    *from == start
+    part_asked_lines(*from, lines, start, count)
+}
+
+/// [`part_asked`], for lines from `from` that came.
+fn part_asked_lines(from: u64, lines: &[String], start: u64, count: u32) -> bool {
+    from == start
         && lines.len() <= count as usize
+        && lines.iter().all(|line| line.len() <= MAX_LINE_BYTES)
         && u64::try_from(lines.len())
             .ok()
             .and_then(|n| start.checked_add(n))
@@ -2380,31 +2806,6 @@ fn scroll_row(
     }
 }
 
-/// How many rows a page of a scrolled column of rows of one height has, as
-/// last drawn (whichever part it drew).
-fn page_rows(scroll: &gpui::ScrollHandle) -> Option<usize> {
-    let row = f32::from(scroll.bounds_for_item(0)?.size.height);
-    let page = f32::from(scroll.bounds().size.height);
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "rows, ≥ 1")]
-    (row > 0. && page >= row).then_some((page / row) as usize)
-}
-
-/// The first and last rows wholly in view of a scrolled column of rows of
-/// one height, as last drawn.
-fn rows_in_view(scroll: &gpui::ScrollHandle) -> Option<(usize, usize)> {
-    let first = scroll.bounds_for_item(0)?;
-    let (height, view) = (f32::from(first.size.height), scroll.bounds());
-    if height <= 0. || f32::from(view.size.height) < height {
-        return None;
-    }
-    // How far down the rows the view's top is.
-    let above = f32::from(view.top() - scroll.offset().y - first.top()).max(0.);
-    let top = (above / height).ceil();
-    let bottom = ((above + f32::from(view.size.height)) / height).floor() - 1.;
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "rows, ≥ 0")]
-    (bottom >= top).then_some((top as usize, bottom as usize))
-}
-
 /// What a terminal or file request came back with ([`fetch`]).
 #[expect(clippy::large_enum_variant, reason = "one per reply, moved once into `settle`")]
 enum Fetched {
@@ -2451,14 +2852,16 @@ fn fetch<P: Send + 'static>(
     cx: &mut App,
     prepare: impl FnOnce(&Response) -> Option<P> + Send + 'static,
     then: impl FnOnce(&mut Panels, Fetched, Option<P>) -> bool + 'static,
-) {
+) -> Option<gpui::Task<()>> {
     let view = match &request {
         Request::TerminalScreen { view, .. } | Request::FileLines { view, .. } => *view,
-        _ => return,
+        _ => return None,
     };
     let (tx, rx) = futures::channel::oneshot::channel();
     on_session(server, move |s| s.request(request, tx, None), cx);
-    cx.spawn(async move |cx| {
+    // Dropped (not detached) by its caller: the wait is cancelled, and the
+    // session forgets the request.
+    Some(cx.spawn(async move |cx| {
         // Cancelled: the closure was dropped with no link to run on.
         let reply = rx.await.map_or(Fetched::NoLink, Fetched::Reply);
         let (reply, prepared) = cx
@@ -2475,9 +2878,38 @@ fn fetch<P: Send + 'static>(
             if then(panels(cx), reply, prepared) {
                 notify_view(view, cx);
             }
+            wake_denied(cx);
         });
-    })
-    .detach();
+    }))
+}
+
+/// Redraw the views turned away for a read whose computer has room again
+/// (a read came back, or was cancelled: a line gone to, a file or view
+/// gone): they ask for what they wait for. The views woken.
+fn wake_denied(cx: &mut App) -> Vec<u64> {
+    if !cx.has_global::<Panels>() {
+        return Vec::new();
+    }
+    let Panels { held, denied, .. } = cx.global_mut::<Panels>();
+    if denied.is_empty() {
+        return Vec::new();
+    }
+    let out = |server: &str| {
+        held.values().filter(|h| h.server == server).map(|h| h.reads.len()).sum::<usize>()
+    };
+    let mut woken = Vec::new();
+    denied.retain(|view| {
+        let Some(h) = held.get(view) else { return false };
+        let room = out(&h.server) < MAX_READS;
+        if room {
+            woken.push(*view);
+        }
+        !room
+    });
+    for &view in &woken {
+        notify_view(view, cx);
+    }
+    woken
 }
 
 fn notify_view(view: u64, cx: &mut App) {
@@ -2534,11 +2966,13 @@ pub fn forget(server: &str, cx: &mut App) {
         held.terminals.clear();
         held.files.clear();
         held.navs.clear();
+        held.reads.clear();
         held.shows.clear();
         held.gone = Some((FORGOTTEN.to_owned(), false));
         held.version += 1;
     }
     notify_server(server, cx);
+    wake_denied(cx);
 }
 
 /// What `server`'s views did came: keep it, redraw the views it changed,
@@ -2606,6 +3040,8 @@ pub fn apply(server: &str, drained: Drained, cx: &mut App) {
     for view in touched {
         notify_view(view, cx);
     }
+    // Reads cancelled with files, views or pages gone: others may ask.
+    wake_denied(cx);
     // The drawers and pickers listing its panels.
     if catalog_changed {
         use crate::plugins::interests::{self, Change, Topics};
@@ -2648,6 +3084,7 @@ impl Panels {
                 held.terminals.clear();
                 held.files.clear();
                 held.navs.clear();
+                held.reads.clear();
                 held.sent_keybindings.clear();
                 held.clear_behaviours();
             }
@@ -2660,6 +3097,7 @@ impl Panels {
             let shows = &held.shows;
             held.navs.retain(|file, _| shows.binary_search(file).is_ok());
             held.files.retain(|file, _| shows.binary_search(file).is_ok());
+            held.reads.retain(|file, _| shows.binary_search(file).is_ok());
             held.nodes = Some(tree.nodes);
             held.gone = None;
             held.version += 1;
@@ -2733,6 +3171,7 @@ impl Panels {
             held.shows.clear();
             held.navs.clear();
             held.files.clear();
+            held.reads.clear();
             held.gone = Some((gone.reason, gone.waiting));
             held.version += 1;
             touched.insert(gone.view);
