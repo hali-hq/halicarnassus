@@ -8,11 +8,14 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use hal_sdk::{
-    allowance::{self, Bucket, Emitted, Source, State},
+    allowance::{self, Bucket, Emitted, Offer, OfferKind, Resets, Source, State},
     json::{Persist, Value},
 };
 
-use super::model::{group_by_provider, live_tightest, normalize_provider};
+use super::{
+    model::{OfferCopy, group_by_provider, live_tightest, normalize_provider, offer_default_name},
+    resets::count_label,
+};
 
 /// A window this far down (or lower) makes an account `low`.
 const LOW: f64 = 0.10;
@@ -210,6 +213,46 @@ fn account(e: &Emitted, now: u64) -> Value {
         ),
         ("badges", s.badges.iter().map(|b| b.label.clone()).collect::<Vec<_>>().to_json()),
         ("notes", s.notes.to_json()),
+        ("resets", s.resets.as_ref().map_or(Value::Null, |r| resets_json(r, now))),
+    ])
+}
+
+fn resets_json(r: &Resets, now: u64) -> Value {
+    let offers: Vec<Value> = r.offers.iter().map(|o| offer_json(r, o, now)).collect();
+    let attempt = r.attempt.as_ref().map_or(Value::Null, |a| {
+        obj([
+            ("offer", a.offer.to_json()),
+            ("id", a.id.to_json()),
+            ("state", text_value(a.state.as_str())),
+            ("open", a.state.is_open().to_json()),
+            ("at", a.at.to_json()),
+            ("age_secs", (a.at > 0).then(|| now.saturating_sub(a.at)).to_json()),
+            ("message", a.message.to_json()),
+        ])
+    });
+    obj([
+        ("understood", r.understood().to_json()),
+        ("can_start", r.can_start().to_json()),
+        ("offers", Value::Array(offers)),
+        ("attempt", attempt),
+    ])
+}
+
+fn offer_json(r: &Resets, o: &Offer, now: u64) -> Value {
+    let expired = o.expires_at.is_some_and(|t| t <= now);
+    obj([
+        ("id", o.id.to_json()),
+        ("label", o.label.to_json()),
+        ("kind", o.kind.to_json()),
+        ("clears", o.clears.to_json()),
+        ("left", o.left.to_json()),
+        ("total", o.total.to_json()),
+        ("expires_at", o.expires_at.to_json()),
+        ("expires_in_secs", o.expires_at.map(|t| t.saturating_sub(now)).to_json()),
+        ("expired", expired.to_json()),
+        ("usable_now", (r.can_reset(o) && !expired).to_json()),
+        ("why_not", o.why_not.to_json()),
+        ("detail", o.detail.to_json()),
     ])
 }
 
@@ -380,12 +423,84 @@ fn account_text(out: &mut String, s: &Source, now: u64) {
         let amount = if b.unlimited { "unlimited" } else { b.amount.as_deref().unwrap_or("–") };
         let _ = writeln!(out, "    {}: {amount}", b.label);
     }
+    if let Some(r) = &s.resets {
+        resets_text(out, s, r, now);
+    }
     let reasons = s.unavailable.as_ref().map_or(&[][..], |u| &u.reasons[..]);
     for note in s.notes.iter().filter(|n| !reasons.contains(n)) {
         let _ = writeln!(out, "    Note: {note}");
     }
     if let (Some(age), State::Ok) = (&age, &s.state) {
         let _ = writeln!(out, "    Read {age}.");
+    }
+}
+
+#[expect(clippy::let_underscore_must_use, reason = "writing to a String can't fail")]
+fn resets_text(out: &mut String, s: &Source, r: &Resets, now: u64) {
+    if r.offers.is_empty() && r.attempt.is_none() && r.understood() {
+        return;
+    }
+    let _ = writeln!(out, "    Resets:");
+    if !r.understood() {
+        let _ = writeln!(out, "      - Newer reset protocol (v{}): read-only", r.schema_version);
+    }
+    for o in &r.offers {
+        let label = if o.label.is_empty() {
+            offer_default_name(o.kind, OfferCopy::Info)
+        } else {
+            o.label.as_str()
+        };
+        let mut parts = vec![label.to_owned()];
+        if let Some(count) = count_label(o.left, o.total) {
+            parts.push(count);
+        }
+        if let Some(ids) = &o.clears {
+            let cleared: Vec<&str> = ids
+                .iter()
+                .filter_map(|id| {
+                    s.buckets()
+                        .find(|(_, b)| b.id == *id)
+                        .map(|(_, b)| b.label.as_str())
+                        .filter(|l| !l.is_empty())
+                })
+                .collect();
+            if !cleared.is_empty() {
+                parts.push(format!("clears {}", cleared.join(" + ")));
+            }
+        }
+        let expired = o.expires_at.is_some_and(|t| t <= now);
+        if let Some(exp) = o.expires_at {
+            if expired {
+                parts.push(format!("expired {}", allowance::age(exp, now)));
+            } else if let Some(left) = allowance::countdown(exp, now) {
+                parts.push(format!("expires in {left}"));
+            }
+        }
+        if !r.can_reset(o) || expired {
+            if let Some(why) = o.why_not.as_deref().filter(|w| !w.is_empty()) {
+                parts.push(format!("not usable now: {why}"));
+            } else if !expired {
+                parts.push("not usable now".to_owned());
+            }
+        } else {
+            match o.kind {
+                OfferKind::Spend => {}
+                OfferKind::Free => parts.push("free".to_owned()),
+                OfferKind::External => parts.push("external".to_owned()),
+            }
+        }
+        let _ = writeln!(out, "      - {}", parts.join(" · "));
+    }
+    if let Some(a) = &r.attempt {
+        let age =
+            if a.at > 0 { format!(" ({})", allowance::age(a.at, now)) } else { String::new() };
+        let msg = a
+            .message
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .map(|m| format!(" — {m}"))
+            .unwrap_or_default();
+        let _ = writeln!(out, "      Last attempt: {}{age}{msg}", a.state.as_str());
     }
 }
 
@@ -657,5 +772,148 @@ Local models: publishes no quota";
         source.unavailable.as_mut().unwrap().until = None;
         let text = one(&source, NOW);
         assert!(text.contains("    Can't take requests:\n      - Cooling down (quota)"), "{text}");
+    }
+
+    #[test]
+    fn json_and_text_include_resets() {
+        use hal_sdk::allowance::{Attempt, AttemptState};
+
+        let (emitted, names) = fixture();
+        let mut acct = emitted[0].source.clone();
+        acct.unavailable = None;
+        acct.resets = Some(Resets {
+            offers: vec![
+                Offer {
+                    id: "grant-1".into(),
+                    label: "Full reset".into(),
+                    kind: OfferKind::Spend,
+                    clears: Some(vec!["five_hour".into(), "seven_day".into()]),
+                    left: Some(1),
+                    total: Some(1),
+                    expires_at: Some(NOW + 90_000),
+                    usable_now: true,
+                    why_not: None,
+                    detail: Some("Bonus reset".into()),
+                },
+                Offer {
+                    id: "grant-expired".into(),
+                    label: "Model reset".into(),
+                    kind: OfferKind::Spend,
+                    clears: Some(vec!["unknown_bucket".into()]),
+                    left: Some(1),
+                    total: Some(1),
+                    expires_at: Some(NOW - 300),
+                    usable_now: true,
+                    why_not: None,
+                    detail: None,
+                },
+                Offer {
+                    id: "cooldown".into(),
+                    label: "Clear cooldown".into(),
+                    kind: OfferKind::Free,
+                    usable_now: true,
+                    ..Offer::default()
+                },
+                Offer {
+                    id: "limit-reset".into(),
+                    label: "Reset in Claude Code".into(),
+                    kind: OfferKind::External,
+                    usable_now: false,
+                    why_not: Some("Only at a limit".into()),
+                    ..Offer::default()
+                },
+            ],
+            attempt: Some(Attempt {
+                offer: "grant-0".into(),
+                id: "att-1".into(),
+                state: AttemptState::Failed,
+                at: NOW - 180,
+                message: Some("rate limited".into()),
+            }),
+            ..Resets::default()
+        });
+
+        let list = vec![self::emitted("hal.cliproxyapi", acct), emitted[1].clone()];
+        let json = Value::parse(&report(&list, &names, NOW).to_string()).unwrap();
+        let accounts = json.get("providers").and_then(Value::as_array).unwrap()[0]
+            .get("accounts")
+            .and_then(Value::as_array)
+            .unwrap();
+
+        // Account without resets publishes `null`.
+        assert_eq!(accounts[1].get("resets"), Some(&Value::Null));
+
+        let resets = accounts[0].get("resets").unwrap();
+        assert_eq!(resets.get("understood"), Some(&Value::Bool(true)));
+        assert_eq!(resets.get("can_start"), Some(&Value::Bool(true)));
+        let offers = resets.get("offers").and_then(Value::as_array).unwrap();
+        assert_eq!(offers.len(), 4);
+        assert_eq!(offers[0].get("id").and_then(Value::as_str), Some("grant-1"));
+        assert_eq!(offers[0].get("expires_in_secs").and_then(Value::as_f64), Some(90_000.));
+        assert_eq!(offers[0].get("expired"), Some(&Value::Bool(false)));
+        assert_eq!(offers[0].get("usable_now"), Some(&Value::Bool(true)));
+        // Expired since reading: flagged expired and not usable_now.
+        assert_eq!(offers[1].get("expires_in_secs").and_then(Value::as_f64), Some(0.));
+        assert_eq!(offers[1].get("expired"), Some(&Value::Bool(true)));
+        assert_eq!(offers[1].get("usable_now"), Some(&Value::Bool(false)));
+        let attempt = resets.get("attempt").unwrap();
+        assert_eq!(attempt.get("state").and_then(Value::as_str), Some("failed"));
+        assert_eq!(attempt.get("open"), Some(&Value::Bool(false)));
+        assert_eq!(attempt.get("age_secs").and_then(Value::as_f64), Some(180.));
+
+        let out = text(&list, &names, NOW);
+        assert!(
+            out.contains(
+                "    Resets:\n\
+                 \x20     - Full reset · 1/1 left · clears 5-hour + Weekly · expires in 1 d 1 h\n\
+                 \x20     - Model reset · 1/1 left · expired 5 min ago\n\
+                 \x20     - Clear cooldown · free\n\
+                 \x20     - Reset in Claude Code · not usable now: Only at a limit\n\
+                 \x20     Last attempt: failed (3 min ago) — rate limited"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn text_skips_empty_resets_and_marks_newer_protocol() {
+        let (emitted, names) = fixture();
+        let mut empty = emitted[1].source.clone();
+        empty.resets = Some(Resets::default());
+        let out = text(&[self::emitted("hal.cliproxyapi", empty)], &names, NOW);
+        assert!(!out.contains("Resets:"), "{out}");
+
+        let mut newer = emitted[1].source.clone();
+        newer.resets = Some(Resets {
+            schema_version: allowance::RESETS_VERSION + 1,
+            offers: vec![Offer {
+                id: "x".into(),
+                label: String::new(),
+                kind: OfferKind::External,
+                usable_now: true,
+                why_not: Some(String::new()),
+                ..Offer::default()
+            }],
+            attempt: Some(hal_sdk::allowance::Attempt::default()),
+        });
+        let list = [self::emitted("hal.cliproxyapi", newer)];
+        let out = text(&list, &names, NOW);
+        assert!(out.contains("Newer reset protocol (v"), "{out}");
+        assert!(out.contains("Provider reset · not usable now\n"), "{out}");
+        assert!(out.contains("Last attempt: unknown\n"), "{out}");
+
+        let json = Value::parse(&report(&list, &names, NOW).to_string()).unwrap();
+        let resets = json.get("providers").and_then(Value::as_array).unwrap()[0]
+            .get("accounts")
+            .and_then(Value::as_array)
+            .unwrap()[0]
+            .get("resets")
+            .unwrap();
+        assert_eq!(resets.get("understood"), Some(&Value::Bool(false)));
+        assert_eq!(resets.get("can_start"), Some(&Value::Bool(false)));
+        let offer = &resets.get("offers").and_then(Value::as_array).unwrap()[0];
+        assert_eq!(offer.get("usable_now"), Some(&Value::Bool(false)));
+        let attempt = resets.get("attempt").unwrap();
+        assert_eq!(attempt.get("age_secs"), Some(&Value::Null));
     }
 }
