@@ -71,8 +71,14 @@ pub fn summary_ok(summary: &proto::ThreadSummary) -> bool {
 }
 
 /// The project list cut to what's kept: at most [`MAX_PROJECTS`], none with
-/// an over-long path or thread id, and [`MAX_PROJECTS_BYTES`] in all.
+/// an over-long path or thread id, and [`MAX_PROJECTS_BYTES`] in all. The
+/// "No project" group ([`proto::Project::projectless`], last in the list) is
+/// counted first, so a long list never cuts it: it stays last.
 pub fn projects_kept(mut projects: Vec<proto::Project>) -> Vec<proto::Project> {
+    if let Some(ix) = projects.iter().position(|p| p.projectless) {
+        let group = projects.remove(ix);
+        projects.insert(0, group);
+    }
     let mut bytes = 0usize;
     projects.retain_mut(|project| {
         project.threads.retain(|id| id.len() <= MAX_ID_BYTES);
@@ -91,6 +97,9 @@ pub fn projects_kept(mut projects: Vec<proto::Project>) -> Vec<proto::Project> {
         keep
     });
     projects.truncate(MAX_PROJECTS);
+    if projects.first().is_some_and(|p| p.projectless) {
+        projects.rotate_left(1);
+    }
     projects
 }
 
@@ -115,6 +124,7 @@ mod tests {
             icon: None,
             threads: (0..threads).map(|i| format!("t{i}")).collect(),
             git: None,
+            projectless: false,
         };
         let many: Vec<_> = (0..MAX_PROJECTS + 5).map(|i| project(format!("/p{i}"), 1)).collect();
         assert_eq!(projects_kept(many).len(), MAX_PROJECTS);
@@ -131,5 +141,14 @@ mod tests {
         };
         let kept = projects_kept((0..10).map(big).collect());
         assert!(kept.len() < 10, "cut by bytes, kept {}", kept.len());
+        // The "No project" group, last, survives the cut and stays last.
+        let group = proto::Project { projectless: true, ..project("hal:no-project".into(), 1) };
+        let mut many: Vec<_> = (0..MAX_PROJECTS + 5).map(|i| project(format!("/p{i}"), 1)).collect();
+        many.push(group);
+        let kept = projects_kept(many);
+        assert_eq!(kept.len(), MAX_PROJECTS);
+        assert!(kept.last().is_some_and(|p| p.projectless));
+        assert!(kept.iter().take(MAX_PROJECTS - 1).all(|p| !p.projectless));
+        assert_eq!(kept[0].path, "/p0");
     }
 }

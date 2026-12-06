@@ -66,17 +66,27 @@ pub struct ProjectInfo {
     pub threads: Vec<String>,
     /// Whether the project is in a git repository with a main checkout (so a
     /// new thread can start in a new worktree). `None` from an older Mac.
+    /// Always `Some(false)` for the "No project" group.
     pub git: Option<bool>,
+    /// The "No project" group: `path` is [`crate::projectless_key`], not a
+    /// folder. Start its threads with [`NewThreadOptions::projectless`];
+    /// offer no worktree, terminal, files or project panels for it.
+    #[uniffi(default = false)]
+    pub projectless: bool,
 }
 
 impl From<proto::Project> for ProjectInfo {
     fn from(p: proto::Project) -> Self {
+        // Marked by the flag, or by the key from a Mac that left the flag
+        // out: never a folder with git either way.
+        let projectless = p.projectless || p.path == proto::PROJECTLESS_KEY;
         ProjectInfo {
             path: p.path,
             name: p.name,
             icon: p.icon.map(|i| i.0),
             threads: p.threads,
-            git: p.git,
+            git: if projectless { Some(false) } else { p.git },
+            projectless,
         }
     }
 }
@@ -460,6 +470,7 @@ impl From<PermissionMode> for proto::PermissionMode {
 /// How to start a thread. Left out: what the Mac gives a new thread there.
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct NewThreadOptions {
+    /// The project's folder. Ignored when `projectless`.
     pub cwd: String,
     pub prompt: String,
     /// Upload refs from [`crate::HalClient::upload`].
@@ -475,20 +486,28 @@ pub struct NewThreadOptions {
     /// by the app per action, so it can cancel it while held
     /// ([`crate::HalClient::cancel_held`]).
     pub op: String,
+    /// A conversation with no project, in the "No project" group: the Mac
+    /// makes its folder. Only to a Mac that offers it
+    /// ([`crate::HalClient::supports_projectless`]). `cwd`, `worktree` and
+    /// `new_worktree` are left out of the request.
+    #[uniffi(default = false)]
+    pub projectless: bool,
 }
 
 impl From<NewThreadOptions> for proto::NewThread {
     fn from(o: NewThreadOptions) -> Self {
+        let projectless = o.projectless;
         proto::NewThread {
-            cwd: o.cwd,
+            cwd: if projectless { String::new() } else { o.cwd },
             prompt: o.prompt,
             images: o.images.into_iter().map(proto::Upload).collect(),
-            worktree: o.worktree.filter(|w| !w.trim().is_empty()),
-            new_worktree: o.new_worktree,
+            worktree: o.worktree.filter(|w| !projectless && !w.trim().is_empty()),
+            new_worktree: o.new_worktree && !projectless,
             model: o.model,
             effort: o.effort,
             mode: o.mode.map(Into::into),
             title: None,
+            projectless,
             op: Some(o.op),
         }
     }

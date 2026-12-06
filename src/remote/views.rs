@@ -590,6 +590,11 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
         }
         m.project = Some(summary.project.clone());
     }
+    // The "No project" group isn't a folder: no panel shows it as a
+    // project, nor its threads' (their folders aren't a device's to browse).
+    if m.project.as_deref() == Some(proto::PROJECTLESS_KEY) {
+        return Err(Refused::Error(NO_PROJECT_PANELS.into()));
+    }
     let remote = cx.global::<RemoteViews>();
     if m.show.split_once(':').is_none_or(|(kind, _)| kind.is_empty()) {
         return Err(Refused::Error(format!("“{}” isn't a reference (kind:id).", m.show)));
@@ -667,6 +672,8 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
     insert(conn, handle, Child { plugin, surface, form, pending: false }, m, None, cx);
     Ok(())
 }
+
+const NO_PROJECT_PANELS: &str = "Panels aren't offered for conversations with no project.";
 
 /// What a mount shows: the plugin's surface, the form factor it's told,
 /// and whether it waits for the plugins to load.

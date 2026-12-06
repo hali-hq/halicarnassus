@@ -123,7 +123,7 @@ extension Machine {
         let sent = NewThreadOptions(
             cwd: options.cwd, prompt: options.prompt, images: options.images, worktree: options.worktree,
             newWorktree: options.newWorktree, model: options.model, effort: options.effort,
-            mode: options.mode, op: op)
+            mode: options.mode, op: op, projectless: options.projectless)
         let client = client
         return hold(pending, draft: newThreadDraftKey(draftId)) { try await client.newThread(options: sent) }
     }

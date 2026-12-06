@@ -28,7 +28,12 @@ pub(crate) fn session(device_name: String, mode: proto::Mode, hosts: proto::Host
 }
 
 fn options(device_name: String, mode: proto::Mode, hosts: proto::Hosts) -> client::Options {
-    client::Options { device_name, mode, hosts, features: vec![proto::Feature::ThreadArchive] }
+    client::Options {
+        device_name,
+        mode,
+        hosts,
+        features: vec![proto::Feature::ThreadArchive, proto::Feature::Projectless],
+    }
 }
 
 /// The secret this device's connections are keyed by. Neither is ever sent:

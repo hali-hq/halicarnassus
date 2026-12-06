@@ -184,6 +184,7 @@ fn run() -> Result<(), String> {
                 effort: None,
                 mode,
                 title: None,
+                projectless: false,
                 op: args.op.clone(),
             }))
         }

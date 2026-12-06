@@ -900,7 +900,11 @@ private fun rememberThreadPanels(machine: Machine, threadId: String, onProject: 
     val projectPath = resolved ?: info?.project?.takeIf { it.isNotBlank() } ?: info?.cwd.orEmpty()
     val projectInfo = remember(projects, projectPath) { projects.firstOrNull { it.path == projectPath } }
     val projectName = projectInfo?.name
-        ?: projectPath.trimEnd('/').substringAfterLast('/').ifBlank { projectPath }
+        ?: if (isProjectlessKey(projectPath)) {
+            stringResource(R.string.no_project)
+        } else {
+            projectPath.trimEnd('/').substringAfterLast('/').ifBlank { projectPath }
+        }
     val allPanels by remember(machine, projectPath) { machine.panelsFor(projectPath) }.collectAsStateWithLifecycle()
     // Subthreads only for a thread with a parent or subthreads: anything else has nothing to show there.
     val family = remember(threads, threadId) { hasSubthreadFamily(threads, threadId) }

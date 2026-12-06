@@ -287,6 +287,9 @@
     <string name="new_thread_title">New thread</string>
     <string name="new_thread_greeting">Let\'s build</string>
     <string name="new_thread_working_in">Working in %1$s</string>
+    <!-- A chat with no project: %1$s is the group's name ("No project"). -->
+    <string name="new_thread_no_project">%1$s, in a folder of its own</string>
+    <string name="no_project">No project</string>
     <string name="new_thread_prompt">What should it do?</string>
     <string name="new_thread_main_checkout">Main checkout</string>
     <string name="new_thread_new_worktree">New worktree</string>

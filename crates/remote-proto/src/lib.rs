@@ -188,6 +188,13 @@
 //!   it scoped to a project, an archived thread's transcript read without
 //!   restoring it, archiving, restoring and deleting from the client, and
 //!   [`Event::ArchivedChanged`]. Granted to phones and computers alike.
+//! - [`Feature::Projectless`]: conversations with no project. The "No
+//!   project" group comes in [`Event::Projects`] as a [`Project`] with
+//!   [`Project::projectless`] set and [`PROJECTLESS_KEY`] for a path, its
+//!   threads name that key as their [`ThreadSummary::project`], and
+//!   [`NewThread::projectless`] starts one. Without it the host sends none
+//!   of them (live, archived or as alerts) and refuses their ids, as an
+//!   older host does.
 //!
 //! # Archived threads
 //!
@@ -277,6 +284,12 @@ pub const MAX_FILE_LINES: u32 = 500;
 
 /// The most archived threads one [`Request::Archived`] page holds.
 pub const MAX_ARCHIVED_PAGE: u32 = 200;
+
+/// The "No project" group's [`Project::path`], and so the
+/// [`ThreadSummary::project`] of its threads ([`Feature::Projectless`]).
+/// A key, not a folder: no absolute path looks like it, and a host never
+/// takes it as a [`NewThread::cwd`], a terminal's or a panel's project.
+pub const PROJECTLESS_KEY: &str = "hal:no-project";
 
 /// [`Request::ArchiveThread`]'s error for a thread running a turn or
 /// waiting on a prompt: ask the user, then send it again with `force`.
@@ -804,7 +817,8 @@ pub enum Mode {
 /// in that project gets in the app.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NewThread {
-    /// The project's folder ([`Project::path`]), or a folder in it.
+    /// The project's folder ([`Project::path`]), or a folder in it. Empty
+    /// when `projectless`.
     pub cwd: String,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -828,6 +842,12 @@ pub struct NewThread {
     pub mode: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// A conversation with no project, in a folder of its own the host
+    /// makes ([`Feature::Projectless`]: only to a host that granted it).
+    /// `cwd` is left empty, so an older host refuses it rather than starting
+    /// it anywhere, and `worktree` and `new_worktree` are refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub projectless: bool,
     /// A random id the app makes for this one user action and sends again
     /// with the same request if it retries after a reconnect (when the reply
     /// never came). The host does an op at most once per device (it
@@ -1295,6 +1315,12 @@ pub struct Project {
     /// older host that didn't report it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub git: Option<bool>,
+    /// The "No project" group ([`Feature::Projectless`]): `path` is
+    /// [`PROJECTLESS_KEY`], `git` is `Some(false)`. Not a folder: start its
+    /// threads with [`NewThread::projectless`], never by `cwd`, and don't
+    /// offer terminals, files or project panels for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub projectless: bool,
 }
 
 /// How a linked worktree's branch stands against the repository's default

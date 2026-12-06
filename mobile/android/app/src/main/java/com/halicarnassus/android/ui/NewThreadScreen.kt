@@ -245,6 +245,9 @@ class NewThreadViewModel(
     val canStart: Boolean
         get() = !starting && prompt.text.isNotBlank() && !attachments.uploading
 
+    /** The "No project" group: the Mac makes the chat's folder; never a worktree. */
+    val projectless: Boolean = isProjectlessKey(project)
+
     fun start(isGit: Boolean) {
         if (!canStart) return
         // Saved as it is now (typing may not have been saved yet), so a start
@@ -263,17 +266,19 @@ class NewThreadViewModel(
                 model?.let { prefs.model = it.value }
                 effort?.let { prefs.effort = it }
                 prefs.mode = mode
-                if (isGit) prefs.newWorktree = useWorktree
+                val git = isGit && !projectless
+                if (git) prefs.newWorktree = useWorktree
                 val options = NewThreadOptions(
                     cwd = project,
                     prompt = prompt.text.toString().trim(),
                     images = attachments.refs,
                     worktree = null,
-                    newWorktree = isGit && useWorktree,
+                    newWorktree = git && useWorktree,
                     model = model?.value,
                     effort = effort,
                     mode = mode,
                     op = "",
+                    projectless = projectless,
                 )
                 // It's a thread now (or held by the Machine): no longer a draft.
                 drafts.deleteNewThreadDraft(draftId)
@@ -339,8 +344,11 @@ fun NewThreadScreen(
     LaunchedEffect(vm) { snapshotFlow { vm.mustStayOpen }.collect { onStayOpenNow(it) } }
     val projects by machine.projects.collectAsStateWithLifecycle()
     val project = projects.firstOrNull { it.path == projectPath }
-    val projectName = project?.name ?: projectPath.trimEnd('/').substringAfterLast('/')
-    val isGit = project?.git != false
+    val projectless = isProjectlessKey(projectPath)
+    // Never for the "No project" group, even before (or without) the list.
+    val isGit = project?.git != false && !projectless
+    val projectName = project?.name
+        ?: if (projectless) stringResource(R.string.no_project) else projectPath.trimEnd('/').substringAfterLast('/')
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(vm) { vm.errors.collect { snackbar.showSnackbar(it) } }
     // Why a start failed (a worktree, branch or mode the Mac refused).
@@ -484,14 +492,19 @@ fun NewThreadScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
                     ) {
-                        project?.let { ProjectAvatar(it, size = 64.dp) }
+                        if (projectless) NoProjectIcon(size = 64.dp) else project?.let { ProjectAvatar(it, size = 64.dp) }
                         Text(
                             stringResource(R.string.new_thread_greeting),
                             style = MaterialTheme.typography.headlineSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = colors.text,
                         )
-                        val workingIn = stringResource(R.string.new_thread_working_in, projectName)
+                        // No folder to name: the group, as the Mac's greeting says it.
+                        val workingIn = if (projectless) {
+                            stringResource(R.string.new_thread_no_project, projectName)
+                        } else {
+                            stringResource(R.string.new_thread_working_in, projectName)
+                        }
                         val at = workingIn.lastIndexOf(projectName)
                         Text(
                             buildAnnotatedString {

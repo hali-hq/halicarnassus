@@ -38,7 +38,8 @@ struct ProjectHubScreen: View {
     var body: some View {
         let projects = machine.projects
         let info = projects.first { $0.path == project }
-        let name = info?.name ?? (project.trimmingTrailingSlashes as NSString).lastPathComponent
+        let name = info?.name
+            ?? (isProjectlessKey(project) ? Strings.noProjectName : (project.trimmingTrailingSlashes as NSString).lastPathComponent)
         let panels = machine.projectPanels(project)
         let defaultOrder = [threadsTab] + panels.map(\.show)
         let order = resolveTabOrder(
@@ -126,7 +127,11 @@ struct ProjectHubScreen: View {
                 ToolbarItem(placement: .principal) {
                     Button(action: onOpenDrawer) {
                         HStack(spacing: 8) {
-                            if let info { ProjectAvatar(project: info, size: 26) }
+                            if isProjectlessKey(project) {
+                                NoProjectIcon(size: 26)
+                            } else if let info {
+                                ProjectAvatar(project: info, size: 26)
+                            }
                             VStack(alignment: .leading, spacing: 0) {
                                 Text(name)
                                     .font(.headline)

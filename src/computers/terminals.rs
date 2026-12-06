@@ -2321,6 +2321,7 @@ mod tests {
                 icon: None,
                 threads: Vec::new(),
                 git: None,
+                projectless: false,
             };
             let projects = vec![project("/w/app"), project("/old/app")];
             mirror.apply(SERVER, super::super::mirror::tests::synced(projects, Vec::new()));

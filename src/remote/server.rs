@@ -1659,20 +1659,9 @@ fn handshake<S: Socket>(
     let paired = token.is_some();
     // Granted for this connection only: a phone that asked for nothing new
     // gets exactly what phones always got.
-    let mut features = Feature::granted(&asked, &Feature::ALL);
-    // Not by negotiation: only a device paired as a computer (a phone that
-    // says it's one doesn't become one).
     let paired_computer = shared.devices.lock().as_ref().is_some_and(|d| d.is_computer(&device));
-    if !(computer && paired_computer) {
-        features.retain(|f| *f != Feature::DesktopViews);
-    }
-    // What needs a feature that went goes with it: a phone never gets
-    // terminals.
-    Feature::prune(&mut features);
+    let features = grant(&asked, computer, paired_computer);
     let desktop = features.contains(&Feature::DesktopViews);
-    if !desktop {
-        features.retain(|f| *f != Feature::DesktopEvents);
-    }
     let paths = shared.paths.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let welcome = ServerMessage::Reply {
         id,
@@ -1965,6 +1954,30 @@ fn write_loop<S: Socket>(
         }
     }
     ws.get_ref().hang_up();
+}
+
+/// What a hello asking for `asked` is granted: what this host knows of it,
+/// less what the device's kind rules out. `computer`: the hello said it's
+/// a computer ([`Feature::Computer`]); `paired_computer`: the device paired
+/// as one (its stored kind, which a phone can't change by saying so).
+pub(super) fn grant(asked: &[Feature], computer: bool, paired_computer: bool) -> Vec<Feature> {
+    let mut features = Feature::granted(asked, &Feature::ALL);
+    // Not by negotiation: only a device paired as a computer.
+    if !(computer && paired_computer) {
+        features.retain(|f| *f != Feature::DesktopViews);
+    }
+    // Chats with no project are a phone's: a computer's remote views don't
+    // draw the "No project" group.
+    if paired_computer {
+        features.retain(|f| *f != Feature::Projectless);
+    }
+    // What needs a feature that went goes with it: a phone never gets
+    // terminals.
+    Feature::prune(&mut features);
+    if !features.contains(&Feature::DesktopViews) {
+        features.retain(|f| *f != Feature::DesktopEvents);
+    }
+    features
 }
 
 static HOST_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();

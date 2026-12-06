@@ -62,6 +62,7 @@ fn requests_carry_their_id_beside_the_kind() {
         icon: None,
         threads: vec![],
         git: Some(true),
+        projectless: false,
     };
     assert_eq!(
         round_trip(&git_project),
@@ -1389,7 +1390,8 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
             "terminal_input",
             "terminal_create",
             "desktop_events",
-            "thread_archive"
+            "thread_archive",
+            "projectless"
         ])
     );
     // An older host reads it as a feature it doesn't know, and grants it
@@ -2387,4 +2389,60 @@ fn archive_requests_and_replies_on_the_wire() {
     // An older client reads the new event as one it doesn't know.
     let unknown: Event = serde_json::from_value(json!({"event": "archived_changed_v9"})).unwrap();
     assert_eq!(unknown, Event::Unknown);
+}
+
+#[test]
+fn a_chat_with_no_project_is_a_flag_older_peers_never_see() {
+    // The request: a flag, an empty folder, nothing else.
+    let new = ClientMessage {
+        id: 4,
+        request: Request::NewThread(NewThread {
+            projectless: true,
+            prompt: "hi".into(),
+            ..Default::default()
+        }),
+    };
+    assert_eq!(
+        round_trip(&new),
+        json!({"id": 4, "request": "new_thread", "cwd": "", "prompt": "hi", "projectless": true})
+    );
+    // An ordinary one says nothing of it, as before.
+    let plain = NewThread { cwd: "/w/app".into(), ..Default::default() };
+    let wire = round_trip(&plain);
+    assert!(wire.get("projectless").is_none(), "{wire}");
+    // From an older phone: not projectless.
+    let old: NewThread = serde_json::from_value(json!({"cwd": "/w/app", "prompt": ""})).unwrap();
+    assert!(!old.projectless);
+
+    // The group in the project list, by its key.
+    let group = Project {
+        path: PROJECTLESS_KEY.into(),
+        name: "No project".into(),
+        icon: None,
+        threads: vec!["t-1".into()],
+        git: Some(false),
+        projectless: true,
+    };
+    assert_eq!(
+        round_trip(&group),
+        json!({"path": "hal:no-project", "name": "No project", "threads": ["t-1"],
+               "git": false, "projectless": true})
+    );
+    assert!(!std::path::Path::new(PROJECTLESS_KEY).is_absolute());
+    // A project from an older host isn't the group.
+    let old: Project =
+        serde_json::from_value(json!({"path": "/w/app", "name": "app", "threads": []})).unwrap();
+    assert!(!old.projectless);
+    let wire = round_trip(&Project { projectless: false, ..old });
+    assert!(wire.get("projectless").is_none(), "{wire}");
+
+    // Asked for by a new phone; an older host never grants it, so the phone
+    // offers no "No project" there.
+    let asked = [Feature::ThreadArchive, Feature::Projectless];
+    let older_host = [Feature::ThreadArchive];
+    assert_eq!(Feature::granted(&asked, &older_host), [Feature::ThreadArchive]);
+    assert_eq!(Feature::granted(&asked, &Feature::ALL), asked);
+    // An older host reads the name as one it doesn't know.
+    let read: Vec<Feature> = serde_json::from_value(json!(["projectless"])).unwrap();
+    assert_eq!(read, [Feature::Projectless]);
 }

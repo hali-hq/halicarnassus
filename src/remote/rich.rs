@@ -47,6 +47,10 @@ pub(super) struct Granted {
     /// The archive's requests and [`proto::Event::ArchivedChanged`]
     /// ([`Feature::ThreadArchive`]).
     pub archive: bool,
+    /// Conversations with no project ([`Feature::Projectless`]): the "No
+    /// project" group, its threads, their archive entries and alerts, and
+    /// starting one.
+    pub projectless: bool,
 }
 
 impl Granted {
@@ -62,6 +66,7 @@ impl Granted {
             create: features.contains(&Feature::TerminalCreate),
             desktop_events: features.contains(&Feature::DesktopEvents),
             archive: features.contains(&Feature::ThreadArchive),
+            projectless: features.contains(&Feature::Projectless),
         }
     }
 

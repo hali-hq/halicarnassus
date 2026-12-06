@@ -37,6 +37,11 @@
 //! named after its folder unless named.
 //! `--extra-projects <n>` adds that many empty projects after the seeded
 //! ones, for a project list long enough to scroll.
+//! The "No project" group (`Feature::Projectless`) is last in the project
+//! list, with one chat ("Plan a weekend trip"); a phone that asked can start
+//! more. `--no-projects` drops the seeded projects and their threads (a Mac
+//! with only the group), and `--old-mac` grants no `projectless` and sends no
+//! group, as a Mac from before it.
 //! `--hold-thread <id>` holds streamed replies on that thread before their
 //! final chunk until `POST /release` (or `POST /release/<id>`) arrives over
 //! HTTP on the same port, or `Stop` interrupts the turn.
@@ -112,6 +117,7 @@ fn main() {
     let mut devices = None;
     let mut host_name = None;
     let mut seed_outbox = false;
+    let mut no_projects = false;
     let mut extra_projects = 0usize;
     let mut named_projects: Vec<(String, String)> = Vec::new();
     let mut hold_threads = HashSet::new();
@@ -126,6 +132,8 @@ fn main() {
             "--devices" => devices = args.next(),
             "--name" => host_name = Some(args.next().expect("--name <host name>")),
             "--outbox" => seed_outbox = true,
+            "--no-projects" => no_projects = true,
+            "--old-mac" => OLD_MAC.store(true, Ordering::Relaxed),
             // `--project <path>[=<name>]`: one more project, named after
             // its folder unless named.
             "--project" => {
@@ -169,7 +177,7 @@ fn main() {
             }
             _ => {
                 eprintln!(
-                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--outbox] [--chunk-ms 60] [--hold-thread <id>] [--late-catalog <secs>] [--terminals] [--desktop-panels] [--extra-projects <n>] [--misbehave huge|deflate|redirect|refusal|pings]"
+                    "usage: fake-host [--port 7841] [--lan 10.0.2.2:7841] [--ts <name>:<port>] [--mac-id <16 hex>] [--code <32 hex>] [--devices <file>] [--name <host name>] [--outbox] [--chunk-ms 60] [--hold-thread <id>] [--late-catalog <secs>] [--terminals] [--desktop-panels] [--extra-projects <n>] [--no-projects] [--old-mac] [--misbehave huge|deflate|redirect|refusal|pings]"
                 );
                 std::process::exit(2);
             }
@@ -190,9 +198,27 @@ fn main() {
         lan: Some(lan),
     };
     let mut world = World::new(code);
+    if no_projects {
+        world.projects.retain(|p| p.projectless);
+        world.threads.retain(|_, t| t.project == proto::PROJECTLESS_KEY);
+    }
+    if OLD_MAC.load(Ordering::Relaxed) {
+        world.projects.retain(|p| !p.projectless);
+        world.threads.retain(|_, t| t.project != proto::PROJECTLESS_KEY);
+    }
+    // Added projects go before the group, as the Mac lists them.
+    let group = world.projects.iter().position(|p| p.projectless);
+    let group = group.map(|ix| world.projects.remove(ix));
     // Empty projects after the seeded ones, for a list that has to scroll.
     for (path, name) in named_projects {
-        world.projects.push(Project { path, name, icon: None, threads: vec![], git: Some(false) });
+        world.projects.push(Project {
+            path,
+            name,
+            icon: None,
+            threads: vec![],
+            git: Some(false),
+            projectless: false,
+        });
     }
     for n in 1..=extra_projects {
         world.projects.push(Project {
@@ -201,8 +227,10 @@ fn main() {
             icon: None,
             threads: vec![],
             git: Some(false),
+            projectless: false,
         });
     }
+    world.projects.extend(group);
     if seed_outbox {
         world.thread_mut("t-backoff").outbox = vec![
             Outgoing {
@@ -497,6 +525,7 @@ impl World {
                 icon: Some(ImageRef("icon".into())),
                 threads: vec![],
                 git: Some(true),
+                projectless: false,
             },
             Project {
                 path: site.into(),
@@ -504,10 +533,29 @@ impl World {
                 icon: None,
                 threads: vec![],
                 git: Some(true),
+                projectless: false,
+            },
+            Project {
+                path: proto::PROJECTLESS_KEY.into(),
+                name: "No project".into(),
+                icon: None,
+                threads: vec![],
+                git: Some(false),
+                projectless: true,
             },
         ];
         self.seed_archive();
         // Oldest first, so each lands on top.
+        self.add_thread("t-trip", proto::PROJECTLESS_KEY, "Plan a weekend trip", None, None);
+        self.push(
+            "t-trip",
+            ItemKind::User {
+                text: "Plan a weekend trip to the coast".into(),
+                images: vec![],
+                sender: None,
+                from_other: None,
+            },
+        );
         self.add_thread("t-diagrams", site, "Sketch the signup flow", None, None);
         self.seed_diagrams("t-diagrams");
         self.add_thread("t-shots", site, "Review the landing page screenshots", None, None);
@@ -567,6 +615,7 @@ impl World {
         parent: Option<&str>,
     ) {
         let cwd = match branch {
+            _ if project == proto::PROJECTLESS_KEY => format!("/Users/demo/.hal-data/scratch/{id}"),
             Some(b) => format!("{project}/.hal/worktrees/{b}"),
             None => project.to_owned(),
         };
@@ -1413,8 +1462,12 @@ fn hello(
     let mut w = lock(world);
     // What this Mac knows: archiving, and with `--desktop-panels` its
     // desktop views.
-    let offered: Vec<_> =
-        [proto::Feature::ThreadArchive].iter().chain(desktop::offered()).copied().collect();
+    let known: &[proto::Feature] = if OLD_MAC.load(Ordering::Relaxed) {
+        &[proto::Feature::ThreadArchive]
+    } else {
+        &[proto::Feature::ThreadArchive, proto::Feature::Projectless]
+    };
+    let offered: Vec<_> = known.iter().chain(desktop::offered()).copied().collect();
     let features = proto::Feature::granted(&features, &offered);
     let archive = features.contains(&proto::Feature::ThreadArchive);
     w.conn_opened(conn, Conn { tx: tx.clone(), mode, open: HashSet::new(), archive });
@@ -1580,10 +1633,22 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 return err("The Mac's app doesn't know that mode: update it.");
             }
             let id = format!("t-{}", random_hex(3));
-            let Some(project) =
-                w.projects.iter().find(|p| new.cwd.starts_with(&p.path)).map(|p| p.path.clone())
-            else {
-                return err("That folder isn't a project here");
+            let project = if new.projectless {
+                if OLD_MAC.load(Ordering::Relaxed) {
+                    return err("That folder isn't a project here");
+                }
+                if new.worktree.is_some() || new.new_worktree {
+                    return err("A conversation with no project can't start in a git worktree.");
+                }
+                proto::PROJECTLESS_KEY.to_owned()
+            } else {
+                let found = w.projects.iter().filter(|p| !p.projectless);
+                let Some(project) =
+                    found.clone().find(|p| new.cwd.starts_with(&p.path)).map(|p| p.path.clone())
+                else {
+                    return err("That folder isn't a project here");
+                };
+                project
             };
             let title: String = new.prompt.chars().take(40).collect();
             let NewThread { worktree, new_worktree, prompt, images, model, effort, mode, .. } = new;
@@ -2096,6 +2161,9 @@ static CHUNK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 /// `--late-catalog`: seconds after each hello before the catalog arrives.
 static LATE_CATALOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// `--terminals`: grant the desktop and terminal features, and open terminals.
+/// `--old-mac`: no `projectless` feature and no "No project" group.
+static OLD_MAC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 static TERMINALS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The run `--terminals` says it's in.
 const FAKE_BOOT: &str = "fake-boot-1";

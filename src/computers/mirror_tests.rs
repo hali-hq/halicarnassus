@@ -20,6 +20,7 @@ pub(crate) fn project(path: &str, threads: &[&str]) -> proto::Project {
         icon: None,
         threads: threads.iter().map(|t| (*t).to_owned()).collect(),
         git: Some(true),
+        projectless: false,
     }
 }
 

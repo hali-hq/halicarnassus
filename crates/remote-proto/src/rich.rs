@@ -81,6 +81,13 @@ pub enum Feature {
     /// Granted to any client that asks, phones included; an older host
     /// never grants it.
     ThreadArchive,
+    /// Conversations with no project: the "No project" group in
+    /// [`crate::Event::Projects`] ([`crate::Project::projectless`], keyed
+    /// [`crate::PROJECTLESS_KEY`]), its threads and their archive entries,
+    /// and [`crate::NewThread::projectless`]. Without it a host keeps them
+    /// all off the connection, as it did before; an older host never grants
+    /// it, so a client offers no "No project" choice to one.
+    Projectless,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -88,7 +95,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 10] = [
+    pub const ALL: [Feature; 11] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -99,6 +106,7 @@ impl Feature {
         Feature::TerminalCreate,
         Feature::DesktopEvents,
         Feature::ThreadArchive,
+        Feature::Projectless,
     ];
 
     /// The features of `asked` that `known` has too, once each, in

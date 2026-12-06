@@ -169,11 +169,14 @@ final class NewThreadModel {
             if let model { prefs.model = model.value }
             if let effort { prefs.effort = effort }
             prefs.mode = mode
-            if isGit { prefs.newWorktree = useWorktree }
+            // The "No project" group: the Mac makes the chat's folder; never a worktree.
+            let projectless = isProjectlessKey(project)
+            let git = isGit && !projectless
+            if git { prefs.newWorktree = useWorktree }
             let options = NewThreadOptions(
                 cwd: project, prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines),
-                images: attachments.refs, worktree: nil, newWorktree: isGit && useWorktree, model: model?.value,
-                effort: effort, mode: mode, op: "")
+                images: attachments.refs, worktree: nil, newWorktree: git && useWorktree, model: model?.value,
+                effort: effort, mode: mode, op: "", projectless: projectless)
             // It's a thread now (or held by the Machine): no longer a draft.
             drafts.deleteNewThreadDraft(draftId)
             do {
@@ -242,35 +245,49 @@ private struct NewThreadContent: View {
     @State private var picked: [PhotosPickerItem] = []
     @State private var picking = false
     @FocusState private var focused: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         @Bindable var model = model
         let machine = model.machine
         let info = machine.projects.first { $0.path == model.project }
-        let name = info?.name ?? (model.project.trimmingTrailingSlashes as NSString).lastPathComponent
-        let isGit = info?.git != false
+        let projectless = isProjectlessKey(model.project)
+        let name = info?.name
+            ?? (projectless ? Strings.noProjectName : (model.project.trimmingTrailingSlashes as NSString).lastPathComponent)
+        // Never for the "No project" group, even before (or without) the list.
+        let isGit = info?.git != false && !projectless
         NavigationStack {
             VStack(spacing: 0) {
                 ConnectionBanner(machine: machine)
-                ScrollView {
-                    VStack(spacing: 10) {
-                        if let info { ProjectAvatar(project: info, size: 64) }
-                        Text(Strings.newThreadGreeting)
-                            .font(.title2.weight(.semibold))
-                            .foregroundStyle(HalColors.text)
-                        Text(workingIn(name))
-                            .font(.body)
-                            .foregroundStyle(HalColors.textMuted)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
+                // At least the room the composer leaves, so the greeting is
+                // centred, and taller when it needs it: it scrolls rather than
+                // squashing (large text with the keyboard up).
+                GeometryReader { room in
+                    ScrollView {
+                        VStack(spacing: 10) {
+                            if projectless {
+                                NoProjectIcon(size: 64)
+                            } else if let info {
+                                ProjectAvatar(project: info, size: 64)
+                            }
+                            Text(Strings.newThreadGreeting)
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(HalColors.text)
+                            Text(workingIn(name, projectless: projectless))
+                                .font(.body)
+                                .foregroundStyle(HalColors.textMuted)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 16)
+                        .frame(maxWidth: .infinity, minHeight: room.size.height)
                     }
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 16)
-                    .frame(maxWidth: .infinity)
-                    .containerRelativeFrame(.vertical, alignment: .center)
+                    .scrollDismissesKeyboard(.interactively)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .accessibilityIdentifier("newThread.greeting")
                 }
-                .scrollDismissesKeyboard(.interactively)
-                .scrollBounceBehavior(.basedOnSize)
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 8) {
@@ -345,8 +362,9 @@ private struct NewThreadContent: View {
         }
     }
 
-    private func workingIn(_ name: String) -> AttributedString {
-        var text = AttributedString(Strings.workingIn(name))
+    private func workingIn(_ name: String, projectless: Bool) -> AttributedString {
+        // No folder to name: the group, as the Mac's greeting says it.
+        var text = AttributedString(projectless ? Strings.newThreadNoProject(name) : Strings.workingIn(name))
         if let range = text.range(of: name, options: .backwards) {
             text[range].foregroundColor = HalColors.text
             text[range].font = .body.weight(.medium)

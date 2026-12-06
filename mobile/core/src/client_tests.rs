@@ -612,7 +612,11 @@ fn paired(features: Vec<proto::Feature>) -> (Arc<Fake>, Arc<HalClient>, Mac) {
     let mut mac = Mac(server, channel);
     let hello = mac.last(&fake.take());
     let Request::Hello { features: asked, .. } = &hello.request else { panic!() };
-    assert_eq!(asked, &[proto::Feature::ThreadArchive], "the phone asks for the archive only");
+    assert_eq!(
+        asked,
+        &[proto::Feature::ThreadArchive, proto::Feature::Projectless],
+        "the phone asks for the archive and chats with no project"
+    );
     let welcome = proto::Welcome {
         protocol: proto::PROTOCOL,
         host_name: "Studio".into(),
@@ -748,4 +752,30 @@ fn the_archive_is_read_and_changed_through_the_mac() {
 fn an_older_mac_offers_no_archive_calls() {
     let (_fake, client, _mac) = paired(Vec::new());
     assert!(!client.supports_archive());
+    assert!(!client.supports_projectless());
+}
+
+#[test]
+fn a_mac_that_grants_it_takes_chats_with_no_project() {
+    let (fake, client, mut mac) =
+        paired(vec![proto::Feature::ThreadArchive, proto::Feature::Projectless]);
+    assert!(client.supports_projectless());
+    let options = NewThreadOptions {
+        cwd: String::new(),
+        prompt: "hi".into(),
+        images: vec![],
+        worktree: None,
+        new_worktree: false,
+        model: None,
+        effort: None,
+        mode: None,
+        op: "op-pl".into(),
+        projectless: true,
+    };
+    let started = start(client.new_thread(options));
+    let request = mac.last(&fake.take());
+    let Request::NewThread(new) = &request.request else { panic!("{request:?}") };
+    assert!(new.projectless && new.cwd.is_empty());
+    mac.reply(&client, request.id, Response::ThreadStarted { thread: "t-9".into() });
+    assert_eq!(futures_executor::block_on(started).unwrap(), "t-9");
 }

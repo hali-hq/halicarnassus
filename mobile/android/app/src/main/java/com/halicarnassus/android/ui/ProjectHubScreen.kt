@@ -195,7 +195,8 @@ fun ProjectHubScreen(
     val allPanels by remember(machine, project) { machine.panelsFor(project) }.collectAsStateWithLifecycle()
     val prefValues by tabPrefs.values.collectAsStateWithLifecycle()
     val projectInfo = remember(projects, project) { projects.firstOrNull { it.path == project } }
-    val projectName = projectInfo?.name ?: project.trimEnd('/').substringAfterLast('/').ifBlank { project }
+    val projectName = projectInfo?.name
+        ?: if (isProjectlessKey(project)) stringResource(R.string.no_project) else project.trimEnd('/').substringAfterLast('/').ifBlank { project }
 
     // The project's own panels; thread ones go beside a conversation.
     val panels = remember(allPanels) { allPanels.filter { it.scope == PanelScope.PROJECT } }
@@ -370,6 +371,7 @@ fun ProjectHubScreen(
             topBar = {
                 HubTopBar(
                     projectInfo = projectInfo,
+                    projectless = isProjectlessKey(project),
                     projectName = projectName,
                     subtitle = selectedPanel?.title ?: pairing?.hostName?.takeIf { showMacName },
                     canCustomize = barVisible,
@@ -615,6 +617,7 @@ internal fun BottomFade(modifier: Modifier = Modifier) {
 @Composable
 private fun HubTopBar(
     projectInfo: ProjectInfo?,
+    projectless: Boolean,
     projectName: String,
     subtitle: String?,
     canCustomize: Boolean,
@@ -637,7 +640,11 @@ private fun HubTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    projectInfo?.let { ProjectAvatar(it, size = 26.dp) }
+                    if (projectless) {
+                        NoProjectIcon(size = 26.dp)
+                    } else {
+                        projectInfo?.let { ProjectAvatar(it, size = 26.dp) }
+                    }
                     Column(Modifier.weight(1f, fill = false)) {
                         Text(
                             projectName,

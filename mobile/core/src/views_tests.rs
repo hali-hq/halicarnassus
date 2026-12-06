@@ -582,6 +582,7 @@ fn new_thread_options_carry_auto_worktree_and_project_git() {
         effort: None,
         mode: Some(PermissionMode::Auto),
         op: "op-1".into(),
+        projectless: false,
     });
     assert!(wire.new_worktree);
     assert_eq!(wire.worktree, None);
@@ -592,6 +593,7 @@ fn new_thread_options_carry_auto_worktree_and_project_git() {
         icon: None,
         threads: vec![],
         git: Some(true),
+        projectless: false,
     });
     assert_eq!(git_project.git, Some(true));
 
@@ -601,8 +603,55 @@ fn new_thread_options_carry_auto_worktree_and_project_git() {
         icon: None,
         threads: vec![],
         git: Some(false),
+        projectless: false,
     });
     assert_eq!(plain_project.git, Some(false));
+    assert!(!plain_project.projectless);
+}
+
+#[test]
+fn a_chat_with_no_project_goes_by_the_key_and_never_has_git() {
+    // The request: no folder, no worktree, whatever the screen left in them
+    // (a remembered worktree preference, the last project's folder).
+    let wire = proto::NewThread::from(NewThreadOptions {
+        cwd: "/repo".into(),
+        prompt: "Plan a trip".into(),
+        images: vec![],
+        worktree: Some("topic".into()),
+        new_worktree: true,
+        model: None,
+        effort: None,
+        mode: None,
+        op: "op-2".into(),
+        projectless: true,
+    });
+    assert!(wire.projectless);
+    assert_eq!(wire.cwd, "");
+    assert_eq!(wire.worktree, None);
+    assert!(!wire.new_worktree);
+
+    // The group: keyed, and never git, even if a Mac said otherwise.
+    let group = ProjectInfo::from(proto::Project {
+        path: proto::PROJECTLESS_KEY.into(),
+        name: "No project".into(),
+        icon: None,
+        threads: vec!["t-1".into()],
+        git: Some(true),
+        projectless: true,
+    });
+    assert!(group.projectless);
+    assert_eq!(group.path, crate::projectless_key());
+    assert_eq!(group.git, Some(false));
+    // Its key alone marks it too.
+    let keyed = ProjectInfo::from(proto::Project {
+        path: proto::PROJECTLESS_KEY.into(),
+        name: "No project".into(),
+        icon: None,
+        threads: vec![],
+        git: None,
+        projectless: false,
+    });
+    assert!(keyed.projectless && keyed.git == Some(false));
 }
 
 #[test]

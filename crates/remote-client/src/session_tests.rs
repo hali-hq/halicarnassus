@@ -342,6 +342,7 @@ fn before_the_codes_match_a_pairing_peer_gets_little_room() {
             // A MiB of thread ids: big, yet within what's kept.
             threads: (0..16_384).map(|i| format!("{i:064}")).collect(),
             git: None,
+            projectless: false,
         }],
     });
     for welcome_first in [false, true] {
@@ -1041,6 +1042,7 @@ fn projects_and_threads_follow_events() {
         icon: None,
         threads: vec!["a".into()],
         git: Some(true),
+        projectless: false,
     };
     mac.event(&mut s, Event::Projects { projects: vec![project] });
     mac.event(&mut s, Event::Thread(summary("a", ThreadStatus::Idle)));
@@ -1656,6 +1658,7 @@ fn listing(paths: &[&str]) -> Event {
                 icon: None,
                 threads: Vec::new(),
                 git: None,
+                projectless: false,
             })
             .collect(),
     }

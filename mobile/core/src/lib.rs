@@ -218,6 +218,14 @@ pub fn notifications_socket_idle_ms() -> u32 {
     NOTIFICATIONS_IDLE_MS
 }
 
+/// The "No project" group's key: its [`ProjectInfo::path`] and its
+/// threads' [`ThreadInfo::project`]. Not a folder: key drafts and screens
+/// for the group by it, and never send it as a [`NewThreadOptions::cwd`].
+#[uniffi::export]
+pub fn projectless_key() -> String {
+    proto::PROJECTLESS_KEY.to_owned()
+}
+
 /// The client: one per Mac the app talks to.
 #[derive(uniffi::Object)]
 pub struct HalClient {
@@ -375,6 +383,15 @@ impl HalClient {
     /// (`archived_threads` without paging).
     pub fn supports_archive(&self) -> bool {
         self.lock().client.session().supports_archive()
+    }
+
+    /// Whether the Mac takes conversations with no project
+    /// ([`NewThreadOptions::projectless`]), and so sends the "No project"
+    /// group ([`ProjectInfo::projectless`]). False until connected, and with
+    /// an older Mac. The group in the project list says the same, offline
+    /// too: offer "No project" when it's there.
+    pub fn supports_projectless(&self) -> bool {
+        self.lock().client.session().granted(proto::Feature::Projectless)
     }
 
     /// The Mac's archived threads, most recently archived first: those
@@ -644,8 +661,13 @@ impl HalClient {
     /// [`ProjectInfo`]'s path): the project's (those for every project, then
     /// its own), then the conversation's own ([`PanelScope::Thread`]), each
     /// in the Mac's order. Empty until the catalog arrives;
-    /// [`Changes::catalog`] says when it changes.
+    /// [`Changes::catalog`] says when it changes. None for the "No project"
+    /// group ([`projectless_key`]): the Mac shows no panel for it, nor for its
+    /// conversations.
     pub fn panels_for(&self, project: String) -> Vec<PanelInfo> {
+        if project == proto::PROJECTLESS_KEY {
+            return Vec::new();
+        }
         self.lock().client.session().panels_for(&project)
     }
 

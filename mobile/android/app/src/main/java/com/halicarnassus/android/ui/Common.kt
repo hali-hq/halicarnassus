@@ -68,6 +68,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -557,13 +559,15 @@ fun projectSeriesIndex(name: String): Int {
  */
 val LocalHostId = staticCompositionLocalOf { "" }
 
-/** A project's icon from the Mac, or its deterministic 2-letter series tile. */
+/** A project's icon from the Mac, or its deterministic 2-letter series tile; the "No project" group's dashed folder. */
 @Composable
 fun ProjectAvatar(project: ProjectInfo, size: Dp = 40.dp) {
     val colors = HalTheme.colors
     val shape = HalTheme.shapes.iconFor(size)
     val icon = project.icon
-    if (icon != null) {
+    if (project.projectless) {
+        NoProjectIcon(size)
+    } else if (icon != null) {
         AsyncImage(
             model = HalImage(icon, LocalHostId.current),
             contentDescription = null,
@@ -592,6 +596,49 @@ fun ProjectAvatar(project: ProjectInfo, size: Dp = 40.dp) {
         }
     }
 }
+
+/**
+ * The "No project" group's icon, as the Mac's sidebar draws it: a folder's
+ * outline in dashes (a folder that isn't there), on a faint tile where a
+ * project's avatar goes.
+ */
+@Composable
+fun NoProjectIcon(size: Dp = 40.dp) {
+    val colors = HalTheme.colors
+    val shape = HalTheme.shapes.iconFor(size)
+    Box(
+        Modifier.size(size).clip(shape).background(colors.textMuted.copy(alpha = 0.10f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(size * 0.6f)) {
+            // The Mac's 16-unit outline, scaled to the box.
+            val u = this.size.width / 16f
+            val outline = Path().apply {
+                moveTo(1.5f * u, 13.5f * u)
+                lineTo(1.5f * u, 2.5f * u)
+                lineTo(6f * u, 2.5f * u)
+                lineTo(7.5f * u, 4f * u)
+                lineTo(14.5f * u, 4f * u)
+                lineTo(14.5f * u, 13.5f * u)
+                close()
+            }
+            drawPath(
+                outline,
+                color = colors.textMuted,
+                style = Stroke(
+                    width = 1.2f * u,
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(2f * u, 1.5f * u)),
+                ),
+            )
+        }
+    }
+}
+
+/** Whether [path] is the "No project" group's key rather than a folder. */
+fun isProjectlessKey(path: String?): Boolean = path == PROJECTLESS_KEY
+
+/** The "No project" group's key (the core's `projectlessKey()`), read once. */
+val PROJECTLESS_KEY: String by lazy { com.halicarnassus.core.projectlessKey() }
 
 /** "5 min. ago" for Unix seconds. */
 fun relativeTime(seconds: Long): String = DateUtils.getRelativeTimeSpanString(

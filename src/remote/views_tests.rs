@@ -555,6 +555,7 @@ fn offer_panels(cx: &mut App) {
         icon: None,
         threads: Vec::new(),
         git: None,
+        projectless: false,
     };
     let remote = cx.global_mut::<Remote>();
     remote.sent_projects = vec![project("/site"), project("/other")];
@@ -3154,5 +3155,47 @@ fn payload_events_never_reach_terminals_lifecycle() {
             event: wire::InputEvent::Changed,
         };
         assert_eq!(input_key(2, 5, input, "enter".into(), cx), Err(LIFECYCLE_REFUSED.into()));
+    });
+}
+
+/// The "No project" group was sent like a project, but no panel shows it
+/// as one, nor a thread in it: its threads' folders aren't a device's to
+/// browse.
+#[test]
+fn no_panel_mounts_for_the_no_project_group() {
+    let (app, _rx) = app();
+    app.update(|cx| {
+        offer_panels(cx);
+        let group = proto::Project {
+            path: proto::PROJECTLESS_KEY.into(),
+            name: "No project".into(),
+            icon: None,
+            threads: vec!["t-2".into()],
+            git: Some(false),
+            projectless: true,
+        };
+        let mut chat = thread("t-2");
+        chat.project = proto::PROJECTLESS_KEY.into();
+        let remote = cx.global_mut::<Remote>();
+        remote.sent_projects.push(group);
+        remote.sent_threads.insert("t-2".into(), chat);
+        let hard = |r: Result<(), Refused>| match r {
+            Err(Refused::Error(e)) => e,
+            other => panic!("{other:?}"),
+        };
+        for show in ["panel:me.tasks/tasks", "panel:hal.usage/usage"] {
+            let err = hard(super::mount(1, 1, mounting(show, Some(proto::PROJECTLESS_KEY)), cx));
+            assert_eq!(err, NO_PROJECT_PANELS);
+        }
+        let mut m = mounting("panel:hal.changes/changes", None);
+        m.thread = Some("t-2".into());
+        assert_eq!(hard(super::mount(1, 1, m, cx)), NO_PROJECT_PANELS);
+        // A project's thread still mounts its panel (refused later only
+        // because no plugin runs here).
+        let mut m = mounting("panel:hal.changes/changes", None);
+        m.thread = Some("t-1".into());
+        assert!(
+            !matches!(super::mount(1, 1, m, cx), Err(Refused::Error(e)) if e == NO_PROJECT_PANELS)
+        );
     });
 }

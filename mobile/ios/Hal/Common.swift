@@ -217,7 +217,9 @@ struct ProjectAvatar: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: HalRadii.icon(for: size), style: .continuous)
-        if let icon = project.icon, !icon.isEmpty {
+        if project.projectless {
+            NoProjectIcon(size: size)
+        } else if let icon = project.icon, !icon.isEmpty {
             HalImage(ref: icon, maxPixels: pixels(forPoints: size)) { image in
                 Image(uiImage: image)
                     .resizable()
@@ -233,6 +235,41 @@ struct ProjectAvatar: View {
         }
     }
 }
+
+/// The "No project" group's icon, as the Mac's sidebar draws it: a folder's
+/// outline in dashes (a folder that isn't there), on a faint tile where a
+/// project's avatar goes.
+struct NoProjectIcon: View {
+    var size: CGFloat = 40
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: HalRadii.icon(for: size), style: .continuous)
+        let side = size * 0.6
+        // The Mac's 16-unit outline, scaled to the box.
+        let u = side / 16
+        Path { p in
+            p.move(to: CGPoint(x: 1.5 * u, y: 13.5 * u))
+            p.addLine(to: CGPoint(x: 1.5 * u, y: 2.5 * u))
+            p.addLine(to: CGPoint(x: 6 * u, y: 2.5 * u))
+            p.addLine(to: CGPoint(x: 7.5 * u, y: 4 * u))
+            p.addLine(to: CGPoint(x: 14.5 * u, y: 4 * u))
+            p.addLine(to: CGPoint(x: 14.5 * u, y: 13.5 * u))
+            p.closeSubpath()
+        }
+        .stroke(HalColors.textMuted, style: StrokeStyle(lineWidth: 1.2 * u, dash: [2 * u, 1.5 * u]))
+        .frame(width: side, height: side)
+        .frame(width: size, height: size)
+        .background(HalColors.textMuted.opacity(0.10), in: shape)
+        .accessibilityHidden(true)
+    }
+}
+
+/// The "No project" group's key (the core's `projectlessKey()`): its
+/// `ProjectInfo.path` and its threads' `project`. Not a folder.
+let projectlessGroupKey = projectlessKey()
+
+/// Whether `path` is the "No project" group's key rather than a folder.
+func isProjectlessKey(_ path: String?) -> Bool { path == projectlessGroupKey }
 
 /// A Mac's tile, with its connection's dot at the corner.
 struct MacBadge: View {

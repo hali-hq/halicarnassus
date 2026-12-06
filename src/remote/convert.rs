@@ -210,32 +210,56 @@ fn fnv(bytes: &[u8]) -> u64 {
     })
 }
 
-/// Every project, in the user's order.
+/// Every project, in the user's order, then the "No project" group
+/// ([`proto::Project::projectless`]), always: a connection that wasn't
+/// granted it gets the list without it ([`super::for_conn`]).
 pub fn projects(cx: &App, images: &mut Images) -> Vec<proto::Project> {
     let state = app_state::get(cx);
-    state
-        .read(cx)
+    let state = state.read(cx);
+    let ids = |p: &app_state::Project| p.threads.iter().map(|t| t.read(cx).id.clone()).collect();
+    let mut projects: Vec<proto::Project> = state
         .projects
         .iter()
         .map(|p| proto::Project {
             path: p.path.display().to_string(),
             name: p.name.to_string(),
             icon: p.icon().and_then(|icon| images.icon(icon)),
-            threads: p.threads.iter().map(|t| t.read(cx).id.clone()).collect(),
+            threads: ids(p),
             git: p.is_git,
+            projectless: false,
         })
-        .collect()
+        .collect();
+    projects.push(proto::Project {
+        path: proto::PROJECTLESS_KEY.into(),
+        name: state.projectless.name.to_string(),
+        icon: None,
+        threads: ids(&state.projectless),
+        git: Some(false),
+        projectless: true,
+    });
+    projects
 }
 
-/// Every live thread's summary, by id.
+/// What a thread of `project` names as its [`proto::ThreadSummary::project`]:
+/// its folder, or [`proto::PROJECTLESS_KEY`] for the "No project" group.
+fn project_key(project: &app_state::Project, state: &app_state::AppState) -> String {
+    if std::ptr::eq(project, &state.projectless) {
+        proto::PROJECTLESS_KEY.into()
+    } else {
+        project.path.display().to_string()
+    }
+}
+
+/// Every live thread's summary, by id, the "No project" group's too.
 pub fn summaries(cx: &App) -> HashMap<String, proto::ThreadSummary> {
     let state = app_state::get(cx);
     let state = state.read(cx);
     let catalog = crate::agent::plugins::catalog();
     let mut all = HashMap::new();
-    for project in &state.projects {
+    for project in state.projects.iter().chain([&state.projectless]) {
+        let key = project_key(project, state);
         for thread in &project.threads {
-            let summary = summary(thread.read(cx), &project.path, &catalog, cx);
+            let summary = summary(thread.read(cx), &key, &catalog, cx);
             all.insert(summary.id.clone(), summary);
         }
     }
@@ -251,15 +275,15 @@ pub fn thread_summary(
 ) -> Option<proto::ThreadSummary> {
     let state = app_state::get(cx);
     let state = state.read(cx);
-    state.projects.iter().find_map(|project| {
+    state.projects.iter().chain([&state.projectless]).find_map(|project| {
         let thread = project.threads.iter().find(|t| t.read(cx).id == id)?;
-        Some(summary(thread.read(cx), &project.path, catalog, cx))
+        Some(summary(thread.read(cx), &project_key(project, state), catalog, cx))
     })
 }
 
 fn summary(
     t: &Thread,
-    project: &Path,
+    project: &str,
     catalog: &[(String, ModelInfo)],
     cx: &App,
 ) -> proto::ThreadSummary {
@@ -279,7 +303,7 @@ fn summary(
     proto::ThreadSummary {
         id: t.id.clone(),
         title: t.title.as_ref().map(ToString::to_string),
-        project: project.display().to_string(),
+        project: project.to_owned(),
         cwd: t.cwd.display().to_string(),
         worktree_status: branch
             .as_ref()
@@ -493,11 +517,17 @@ pub fn pinned_effort(current: Option<&str>, levels: &[String]) -> Option<String>
 }
 
 pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
-    let project = entry.project.display().to_string();
+    // Its scratch folder isn't recorded, and isn't a place to go anyway.
+    let (project, cwd) = if entry.projectless {
+        (proto::PROJECTLESS_KEY.to_owned(), String::new())
+    } else {
+        let project = entry.project.display().to_string();
+        (project.clone(), project)
+    };
     proto::ThreadSummary {
         id: entry.id.clone(),
         title: entry.title.clone(),
-        cwd: project.clone(),
+        cwd,
         project,
         branch: None,
         worktree_status: None,

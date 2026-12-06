@@ -11,6 +11,7 @@
 //! Reads and decodes happen off the main thread, a few at a time
 //! ([`MAX_READS`]): each holds a whole decoded thread.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Condvar, Mutex, PoisonError};
 
@@ -19,7 +20,7 @@ use hal_remote_proto::{self as proto, Mode, Response, ServerMessage};
 
 use super::convert::{self, Images};
 use super::{
-    MAX_ITEMS, Remote, allowed, entry_kept_here, find, granted, loaded, on_own_thread, rich,
+    MAX_ITEMS, Remote, allowed, entry_kept_from, find, granted, loaded, on_own_thread, rich,
 };
 use crate::app_state::{self, ARCHIVE_MOVED};
 use crate::thread::Thread;
@@ -38,11 +39,13 @@ fn archive_ok(conn: u64, device: &str, cx: &App) -> Result<(), String> {
 }
 
 /// Archived thread `thread` is at `generation` now.
-fn still_archived(thread: &str, generation: u64, cx: &App) -> Result<(), String> {
+/// (One the connection may know of: [`entry_kept_from`].)
+fn still_archived(conn: u64, thread: &str, generation: u64, cx: &App) -> Result<(), String> {
+    let granted = granted(conn, cx);
     let there = app_state::get(cx)
         .read(cx)
         .archived_entry(thread, generation)
-        .is_some_and(|entry| !entry_kept_here(entry));
+        .is_some_and(|entry| !entry_kept_from(granted, entry));
     if there { Ok(()) } else { Err(ARCHIVE_MOVED.into()) }
 }
 
@@ -50,29 +53,55 @@ fn still_archived(thread: &str, generation: u64, cx: &App) -> Result<(), String>
 /// that go back to `project`, from `offset`, `limit` at most (capped at
 /// [`proto::MAX_ARCHIVED_PAGE`]; none: all of them).
 pub(super) fn list(
+    conn: u64,
     query: Option<&str>,
     project: Option<&str>,
     limit: Option<u32>,
     offset: Option<u32>,
     cx: &App,
 ) -> Response {
+    let granted = granted(conn, cx);
     let state = app_state::get(cx);
+    // The "No project" group goes by its key, never by a folder: an
+    // entry's `project` is empty then.
+    let in_project = |a: &crate::store::ArchivedEntry, p: &str| {
+        if p == proto::PROJECTLESS_KEY {
+            a.projectless
+        } else {
+            !a.projectless && a.project == Path::new(p)
+        }
+    };
+    // A connection that doesn't know of chats with no project gets no
+    // parent that is one (see `super::for_conn`). Their ids are gathered
+    // once, not looked up per entry.
+    let hidden: HashSet<&str> = if granted.projectless {
+        HashSet::new()
+    } else {
+        let s = state.read(cx);
+        let live = s.projectless.threads.iter().map(|t| t.read(cx).id.as_str());
+        let archived = s.archived.iter().filter(|a| a.projectless).map(|a| a.id.as_str());
+        live.chain(archived).collect()
+    };
+    let shown = |a: &crate::store::ArchivedEntry| {
+        let mut summary = convert::archived(a);
+        if summary.parent.as_deref().is_some_and(|p| hidden.contains(p)) {
+            summary.parent = None;
+        }
+        summary
+    };
     let mut matches = state
         .read(cx)
         .archived
         .iter()
-        .filter(|a| !entry_kept_here(a))
+        .filter(|a| !entry_kept_from(granted, a))
         .filter(|a| query.is_none_or(|q| convert::archived_matches(a, q)))
-        .filter(|a| project.is_none_or(|p| a.project == Path::new(p)))
+        .filter(|a| project.is_none_or(|p| in_project(a, p)))
         .skip(offset.map_or(0, |o| o as usize));
     match limit {
-        None => Response::Archived {
-            threads: matches.map(convert::archived).collect(),
-            has_more: false,
-        },
+        None => Response::Archived { threads: matches.map(shown).collect(), has_more: false },
         Some(limit) => {
             let limit = limit.min(proto::MAX_ARCHIVED_PAGE) as usize;
-            let threads = matches.by_ref().take(limit).map(convert::archived).collect();
+            let threads = matches.by_ref().take(limit).map(shown).collect();
             Response::Archived { threads, has_more: matches.next().is_some() }
         }
     }
@@ -100,7 +129,7 @@ pub(super) async fn read(
 ) -> Result<Response, String> {
     let (bytes, granted) = cx.update(|cx| {
         archive_ok(conn, device, cx)?;
-        still_archived(&thread, generation, cx)?;
+        still_archived(conn, &thread, generation, cx)?;
         let bytes = app_state::get(cx).read(cx).archived_bytes(&thread);
         Ok::<_, String>((bytes, granted(conn, cx)))
     })?;
@@ -112,7 +141,7 @@ pub(super) async fn read(
     .await?;
     cx.update(|cx| {
         archive_ok(conn, device, cx)?;
-        still_archived(&thread, generation, cx)?;
+        still_archived(conn, &thread, generation, cx)?;
         cx.global_mut::<Remote>().images.adopt_archived(images);
         Ok(Response::Transcript(transcript))
     })
@@ -157,12 +186,12 @@ pub(super) async fn archive(
     cx.update(|cx| archive_ok(conn, device, cx))?;
     // Its transcript read in off the main thread first: the archive keeps
     // a copy of it.
-    let entity = loaded(&thread, cx).await?;
+    let entity = loaded(conn, &thread, cx).await?;
     cx.update(|cx| {
         archive_ok(conn, device, cx)?;
         // Still the thread that was read (not archived and restored as a
         // new one meanwhile).
-        if find(&thread, cx)? != entity {
+        if find(conn, &thread, cx)? != entity {
             return Err("The thread changed meanwhile. Try again.".into());
         }
         let t = entity.read(cx);
@@ -186,7 +215,7 @@ pub(super) async fn unarchive(
 ) -> Result<Response, String> {
     let bytes = cx.update(|cx| {
         archive_ok(conn, device, cx)?;
-        still_archived(&thread, generation, cx)?;
+        still_archived(conn, &thread, generation, cx)?;
         Ok::<_, String>(app_state::get(cx).read(cx).archived_bytes(&thread))
     })?;
     let id = thread.clone();
@@ -198,7 +227,7 @@ pub(super) async fn unarchive(
     cx.update(|cx| {
         archive_ok(conn, device, cx)?;
         // The same archiving: its copy is the one read.
-        still_archived(&thread, generation, cx)?;
+        still_archived(conn, &thread, generation, cx)?;
         app_state::get(cx).update(cx, |state, cx| {
             state.restore_archived(&thread, snapshot, false, cx).map(drop)
         })?;
@@ -215,7 +244,7 @@ pub(super) fn delete(
     cx: &mut App,
 ) -> Result<Response, String> {
     archive_ok(conn, device, cx)?;
-    still_archived(thread, generation, cx)?;
+    still_archived(conn, thread, generation, cx)?;
     app_state::get(cx).update(cx, |state, cx| state.delete_archived(thread, generation, cx))?;
     Ok(Response::Done)
 }

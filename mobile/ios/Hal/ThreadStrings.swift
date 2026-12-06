@@ -86,6 +86,12 @@ extension Strings {
 
     static let newThreadPending = String(localized: "Will start when connected")
     static let newThreadGreeting = String(localized: "Let's build")
+    /// The "No project" group's name, before the Mac's list says it.
+    static let noProjectName = String(localized: "No project")
+    /// A chat with no project: `name` is the group's ("No project").
+    static func newThreadNoProject(_ name: String) -> String {
+        String(localized: "\(name), in a folder of its own")
+    }
     static let newThreadPrompt = String(localized: "What should it do?")
     static let mainCheckout = String(localized: "Main checkout")
     static let newWorktree = String(localized: "New worktree")

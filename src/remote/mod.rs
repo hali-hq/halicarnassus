@@ -46,13 +46,15 @@ pub fn terminal_counters(cx: &App) -> Vec<serde_json::Value> {
         .collect()
 }
 #[cfg(test)]
+mod projectless_tests;
+#[cfg(test)]
 mod terminals_bench;
 mod view_nodes;
 mod view_pace;
 pub mod views;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -2387,7 +2389,9 @@ fn welcome(out: &Outbox, granted: rich::Granted, cx: &mut App) {
     let mut images = std::mem::take(&mut cx.global_mut::<Remote>().images);
     let projects = convert::projects(cx, &mut images);
     let threads = convert::summaries(cx);
-    out.send(&ServerMessage::Event(proto::Event::Projects { projects: projects.clone() }));
+    let hidden = Hidden::parents_of(threads.values(), cx);
+    let listed = ServerMessage::Event(proto::Event::Projects { projects: projects.clone() });
+    send_for(out, &listed, granted, &hidden);
     // The Welcome had them too, but read on the connection's thread: a
     // change since then reached the connections there were, not this one.
     let plugins = SHARED.plugins.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -2399,7 +2403,8 @@ fn welcome(out: &Outbox, granted: rich::Granted, cx: &mut App) {
         out.send(&ServerMessage::Event(proto::Event::ComputerCatalog(catalog)));
     }
     for summary in threads.values() {
-        out.send(&ServerMessage::Event(proto::Event::Thread(summary.clone())));
+        let event = ServerMessage::Event(proto::Event::Thread(summary.clone()));
+        send_for(out, &event, granted, &hidden);
     }
     let remote = cx.global_mut::<Remote>();
     remote.images = images;
@@ -2488,6 +2493,14 @@ fn flush(cx: &mut App) {
     archive::tell_changed(cx);
     let remote = cx.global_mut::<Remote>();
     let mut events = Vec::new();
+    // Chats with no project that went, by the summary sent before: an older
+    // phone never heard of them.
+    let mut removed = HashSet::new();
+    let mut gone_projectless = |summary: &proto::ThreadSummary| {
+        if summary.project == proto::PROJECTLESS_KEY {
+            removed.insert(summary.id.clone());
+        }
+    };
     let mut images = std::mem::take(&mut remote.images);
     let mut sent_threads = std::mem::take(&mut remote.sent_threads);
     if dirty.list {
@@ -2499,7 +2512,8 @@ fn flush(cx: &mut App) {
             views::projects_changed(cx);
         }
         let now = convert::summaries(cx);
-        for gone in sent_threads.keys().filter(|id| !now.contains_key(*id)) {
+        for (gone, summary) in sent_threads.iter().filter(|(id, _)| !now.contains_key(*id)) {
+            gone_projectless(summary);
             events.push(proto::Event::ThreadRemoved { thread: gone.clone() });
         }
         for (id, summary) in &now {
@@ -2518,7 +2532,8 @@ fn flush(cx: &mut App) {
                 }
                 Some(_) => {}
                 None => {
-                    if sent_threads.remove(id).is_some() {
+                    if let Some(summary) = sent_threads.remove(id) {
+                        gone_projectless(&summary);
                         events.push(proto::Event::ThreadRemoved { thread: id.clone() });
                     }
                 }
@@ -2533,10 +2548,16 @@ fn flush(cx: &mut App) {
     if events.iter().any(|e| matches!(e, proto::Event::ThreadRemoved { .. })) {
         views::threads_changed(cx);
     }
+    let threads = events.iter().filter_map(|e| match e {
+        proto::Event::Thread(summary) => Some(summary),
+        _ => None,
+    });
+    let hidden = Hidden { removed, ..Hidden::parents_of(threads, cx) };
+    let messages: Vec<ServerMessage> = events.into_iter().map(ServerMessage::Event).collect();
     let remote = cx.global_mut::<Remote>();
     for conn in remote.conns.values_mut().filter(|c| c.mode == Mode::Full) {
-        for event in &events {
-            conn.out.send(&ServerMessage::Event(event.clone()));
+        for message in &messages {
+            send_for(&conn.out, message, conn.granted, &hidden);
         }
         for (thread, revs, changed) in &items {
             let Some(sent) = conn.open.get_mut(thread) else { continue };
@@ -2545,8 +2566,8 @@ fn flush(cx: &mut App) {
                 conn.out.send(&ServerMessage::Event(event));
             }
         }
-        for event in &events {
-            if let proto::Event::ThreadRemoved { thread } = event {
+        for message in &messages {
+            if let ServerMessage::Event(proto::Event::ThreadRemoved { thread }) = message {
                 conn.open.remove(thread);
             }
         }
@@ -2616,35 +2637,114 @@ fn should_notify_phone(mac_input_age: Option<Duration>, from: convert::TurnFrom)
     }
 }
 
-/// Whether conversations with no project are offered to paired devices:
-/// not yet (#435, stage 1). The one switch for [`kept_here`] and
-/// [`entry_kept_here`].
-const PROJECTLESS_ON_DEVICES: bool = false;
-
-/// Whether thread `id`, live or archived, is kept off paired devices: a
-/// conversation with no project. Every lookup and event for a device asks
-/// this (or [`entry_kept_here`]), so a device can't reach one by its id.
-pub(super) fn kept_here(id: &str, cx: &App) -> bool {
-    !PROJECTLESS_ON_DEVICES
+/// Whether thread `id`, live or archived, is kept off connection `conn`: a
+/// conversation with no project, and the connection didn't ask for those
+/// ([`proto::Feature::Projectless`]: an older app, or another computer).
+/// Every lookup for a device asks this (or [`entry_kept_from`]), so one
+/// can't reach such a thread by its id.
+fn kept_from(conn: u64, id: &str, cx: &App) -> bool {
+    !granted(conn, cx).projectless
         && cx
             .try_global::<app_state::AppStateHandle>()
             .is_some_and(|state| state.0.read(cx).is_projectless(id, cx))
 }
 
-/// [`kept_here`] for an archive entry.
-pub(super) fn entry_kept_here(entry: &crate::store::ArchivedEntry) -> bool {
-    !PROJECTLESS_ON_DEVICES && entry.projectless
+/// [`kept_from`] for an archive entry, and a connection granted `granted`.
+fn entry_kept_from(granted: rich::Granted, entry: &crate::store::ArchivedEntry) -> bool {
+    !granted.projectless && entry.projectless
+}
+
+/// What a connection that doesn't know of conversations with no project
+/// mustn't hear of, beyond the group and its threads' own events
+/// ([`for_conn`]).
+#[derive(Default)]
+struct Hidden {
+    /// Parents the summaries sent name that are such conversations, live
+    /// or archived ([`Hidden::parents_of`]).
+    parents: HashSet<String>,
+    /// Such conversations gone from the list: their
+    /// [`proto::Event::ThreadRemoved`] (by the summary sent before).
+    removed: HashSet<String>,
+}
+
+impl Hidden {
+    /// The parents `summaries` name that are conversations with no project.
+    fn parents_of<'a>(
+        summaries: impl IntoIterator<Item = &'a proto::ThreadSummary>,
+        cx: &App,
+    ) -> Self {
+        let Some(state) = cx.try_global::<app_state::AppStateHandle>() else {
+            return Self::default();
+        };
+        let state = state.0.read(cx);
+        let parents = summaries
+            .into_iter()
+            .filter_map(|s| s.parent.as_ref())
+            .filter(|parent| state.is_projectless(parent, cx))
+            .cloned()
+            .collect();
+        Hidden { parents, removed: HashSet::new() }
+    }
+}
+
+/// `event` as a connection granted `granted` gets it: without
+/// [`proto::Feature::Projectless`], the project list without the "No
+/// project" group, none of its threads (added, changed or removed), and no
+/// thread naming one as its parent (shown on its own, as a thread whose
+/// parent isn't there, rather than with one the device can't open or
+/// restore). `None`: not sent at all.
+fn for_conn<'a>(
+    event: &'a proto::Event,
+    granted: rich::Granted,
+    hidden: &Hidden,
+) -> Option<std::borrow::Cow<'a, proto::Event>> {
+    use std::borrow::Cow;
+    if granted.projectless {
+        return Some(Cow::Borrowed(event));
+    }
+    match event {
+        proto::Event::Projects { projects } if projects.iter().any(|p| p.projectless) => {
+            let projects = projects.iter().filter(|p| !p.projectless).cloned().collect();
+            Some(Cow::Owned(proto::Event::Projects { projects }))
+        }
+        proto::Event::Thread(summary) if summary.project == proto::PROJECTLESS_KEY => None,
+        proto::Event::Thread(summary)
+            if summary.parent.as_ref().is_some_and(|p| hidden.parents.contains(p)) =>
+        {
+            let summary = proto::ThreadSummary { parent: None, ..summary.clone() };
+            Some(Cow::Owned(proto::Event::Thread(summary)))
+        }
+        proto::Event::ThreadRemoved { thread } if hidden.removed.contains(thread) => None,
+        _ => Some(Cow::Borrowed(event)),
+    }
+}
+
+/// Sends `message` as a connection granted `granted` gets it
+/// ([`for_conn`]), copying the event only when it differs.
+fn send_for(out: &Outbox, message: &ServerMessage, granted: rich::Granted, hidden: &Hidden) {
+    use std::borrow::Cow;
+    let ServerMessage::Event(event) = message else {
+        out.send(message);
+        return;
+    };
+    match for_conn(event, granted, hidden) {
+        Some(Cow::Borrowed(_)) => out.send(message),
+        Some(Cow::Owned(event)) => out.send(&ServerMessage::Event(event)),
+        None => {}
+    }
 }
 
 fn broadcast_withdraw(thread_id: &str, cx: &App) {
-    // A device never heard of it. (A deleted one can't be told apart: its
-    // id says nothing about it.)
-    if kept_here(thread_id, cx) {
-        return;
-    }
+    // A device that wasn't told of it never heard of it. (A deleted one
+    // can't be told apart: its id says nothing about it.)
+    let projectless = cx
+        .try_global::<app_state::AppStateHandle>()
+        .is_some_and(|state| state.0.read(cx).is_projectless(thread_id, cx));
     let message = ServerMessage::Event(proto::Event::WithdrawNotify { thread: thread_id.into() });
     for conn in cx.global::<Remote>().conns.values() {
-        conn.out.send(&message);
+        if !projectless || conn.granted.projectless {
+            conn.out.send(&message);
+        }
     }
 }
 
@@ -2693,11 +2793,13 @@ fn notify(event: &AppEvent, cx: &mut App) {
         _ => return,
     };
     let state = state.read(cx);
-    let Some(project) =
-        state.projects.iter().find(|p| p.threads.iter().any(|t| t.read(cx).id == thread_id))
+    let Some(project) = (state.projects.iter().chain([&state.projectless]))
+        .find(|p| p.threads.iter().any(|t| t.read(cx).id == thread_id))
     else {
         return;
     };
+    // Only to connections that know of conversations with no project.
+    let projectless = std::ptr::eq(project, &state.projectless);
     let Some(thread) = state.thread(thread_id, cx) else { return };
     let thread = thread.read(cx);
     // The audience first: a client with its own policy (another computer,
@@ -2706,8 +2808,10 @@ fn notify(event: &AppEvent, cx: &mut App) {
     // from another computer: the user is there).
     let input_age = crate::plugins::screen::mac_input_age(cx);
     let phones = should_notify_phone(input_age, convert::last_turn_from(thread));
+    let hears =
+        |c: &Conn| hears_alert(c.granted, phones) && (!projectless || c.granted.projectless);
     let conns = &cx.global::<Remote>().conns;
-    if !conns.values().any(|c| hears_alert(c.granted, phones)) {
+    if !conns.values().any(hears) {
         return;
     }
     let notification = match item {
@@ -2716,7 +2820,7 @@ fn notify(event: &AppEvent, cx: &mut App) {
     };
     let Some(notification) = notification else { return };
     let message = ServerMessage::Event(proto::Event::Notify(notification));
-    for conn in conns.values().filter(|c| hears_alert(c.granted, phones)) {
+    for conn in conns.values().filter(|c| hears(c)) {
         conn.out.send(&message);
     }
 }
@@ -3062,7 +3166,7 @@ async fn answer(
         }
         Request::Archived { query, project, limit, offset } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
-            Ok(archive::list(query.as_deref(), project.as_deref(), limit, offset, cx))
+            Ok(archive::list(conn, query.as_deref(), project.as_deref(), limit, offset, cx))
         }),
         Request::OpenArchived { thread, archive_gen, last } => {
             let slice = archive::Slice::Last(last);
@@ -3082,7 +3186,7 @@ async fn answer(
             cx.update(|cx| archive::delete(conn, &device, &thread, archive_gen, cx))
         }
         Request::OpenThread { thread, last } => {
-            let entity = loaded(&thread, cx).await?;
+            let entity = loaded(conn, &thread, cx).await?;
             cx.update(|cx| {
                 allowed(conn, &device, cx)?;
                 open_thread(conn, thread, &entity, last, cx)
@@ -3097,7 +3201,7 @@ async fn answer(
             Ok(Response::Done)
         }
         Request::EarlierItems { thread, before, count } => {
-            let entity = loaded(&thread, cx).await?;
+            let entity = loaded(conn, &thread, cx).await?;
             cx.update(|cx| {
                 allowed(conn, &device, cx)?;
                 earlier_items(conn, thread, &entity, before, count, cx)
@@ -3108,7 +3212,7 @@ async fn answer(
             mark_seen(conn, &thread, cx)
         }),
         Request::ItemDetail(request) => {
-            let entity = loaded(&request.thread, cx).await?;
+            let entity = loaded(conn, &request.thread, cx).await?;
             cx.update(|cx| {
                 allowed(conn, &device, cx)?;
                 item_detail(conn, &request, &entity, cx)
@@ -3116,7 +3220,7 @@ async fn answer(
         }
         Request::NewThread(new) => new_thread(new, conn, &device, cx).await,
         Request::Send { thread, text, images, queue, op: _ } => {
-            let entity = loaded(&thread, cx).await?;
+            let entity = loaded(conn, &thread, cx).await?;
             cx.update(|cx| {
                 allowed(conn, &device, cx)?;
                 // Queued, it waits for the turn that asked to end, like any
@@ -3145,19 +3249,19 @@ async fn answer(
         }
         Request::Stop { thread } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
-            find(&thread, cx)?.update(cx, |t, cx| t.interrupt(cx))?;
+            find(conn, &thread, cx)?.update(cx, |t, cx| t.interrupt(cx))?;
             Ok(Response::Done)
         }),
         Request::Unqueue { thread, message } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
-            find(&thread, cx)?.update(cx, |t, cx| {
+            find(conn, &thread, cx)?.update(cx, |t, cx| {
                 let _ = t.unqueue(message, cx);
             });
             Ok(Response::Done)
         }),
         Request::SetModel { thread, model, effort, handover } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
-            let entity = find(&thread, cx)?;
+            let entity = find(conn, &thread, cx)?;
             let t = entity.read(cx);
             let started = t.has_started().then(|| t.effective_provider(cx)).flatten();
             let switch = model_switch(
@@ -3176,7 +3280,7 @@ async fn answer(
         }),
         Request::SetEffort { thread, effort } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
-            let entity = find(&thread, cx)?;
+            let entity = find(conn, &thread, cx)?;
             let t = entity.read(cx);
             let model = t.effective_model(cx);
             let catalog = crate::agent::plugins::catalog();
@@ -3189,11 +3293,11 @@ async fn answer(
         Request::SetMode { thread, mode } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
             let mode = permission_mode(mode).ok_or(UNKNOWN_MODE)?;
-            find(&thread, cx)?.update(cx, |t, cx| t.set_mode(mode, cx))?;
+            find(conn, &thread, cx)?.update(cx, |t, cx| t.set_mode(mode, cx))?;
             Ok(Response::Done)
         }),
         Request::AnswerPermission { thread, item, allow, remember } => {
-            let entity = loaded(&thread, cx).await?;
+            let entity = loaded(conn, &thread, cx).await?;
             cx.update(|cx| {
                 allowed(conn, &device, cx)?;
                 entity.update(cx, |t, cx| {
@@ -3205,7 +3309,7 @@ async fn answer(
             })
         }
         Request::AnswerQuestion { thread, item, answers } => {
-            let entity = loaded(&thread, cx).await?;
+            let entity = loaded(conn, &thread, cx).await?;
             cx.update(|cx| {
                 allowed(conn, &device, cx)?;
                 entity.update(cx, |t, cx| {
@@ -3350,7 +3454,7 @@ fn mark_seen(conn: u64, thread: &str, cx: &mut App) -> Result<Response, String> 
     if !granted(conn, cx).seen_apart {
         return Err("This connection didn't ask to mark threads seen itself.".into());
     }
-    find(thread, cx)?;
+    find(conn, thread, cx)?;
     app_state::get(cx).update(cx, |s, cx| s.mark_seen(thread, cx));
     Ok(Response::Done)
 }
@@ -3485,21 +3589,22 @@ fn device_envelope(device: &str, name: Option<String>, computer: bool) -> Envelo
     }
 }
 
-fn find(id: &str, cx: &App) -> Result<gpui::Entity<crate::thread::Thread>, String> {
+fn find(conn: u64, id: &str, cx: &App) -> Result<gpui::Entity<crate::thread::Thread>, String> {
     app_state::get(cx)
         .read(cx)
         .thread(id, cx)
-        .filter(|_| !kept_here(id, cx))
+        .filter(|_| !kept_from(conn, id, cx))
         .ok_or_else(|| "There's no such thread (it may have been archived).".to_owned())
 }
 
 /// The thread, with its transcript read in (in the background, if it
 /// wasn't: the main thread doesn't wait on the database).
 async fn loaded(
+    conn: u64,
     id: &str,
     cx: &mut AsyncApp,
 ) -> Result<gpui::Entity<crate::thread::Thread>, String> {
-    let thread = cx.update(|cx| find(id, cx))?;
+    let thread = cx.update(|cx| find(conn, id, cx))?;
     if let Some(load) = cx.update(|cx| thread.update(cx, |t, cx| t.load_history(cx))) {
         load.await?;
     }
@@ -3615,6 +3720,15 @@ async fn new_thread(
     // Refused, not dropped: the Mac's default mode may allow more than the
     // phone asked for.
     let mode = new_thread_mode(new.mode)?;
+    if new.projectless {
+        projectless_request(&new)?;
+        return cx.update(|cx| {
+            if !granted(conn, cx).projectless {
+                return Err(NO_PROJECTLESS.to_owned());
+            }
+            start_new_thread(&mut new, Place::Projectless, mode, conn, device, cx)
+        });
+    }
     let mut projects = project_paths(cx);
     // One retry lets a surviving parent authorize the folder while bounding
     // the work a request can hold onto when other requests change the list.
@@ -3648,10 +3762,9 @@ async fn new_thread(
                 projects = app_state::get(cx).read(cx).project_paths();
                 return None;
             }
-            Some(
-                folder
-                    .and_then(|folder| start_new_thread(&mut new, folder, mode, conn, device, cx)),
-            )
+            Some(folder.and_then(|folder| {
+                start_new_thread(&mut new, Place::Folder(folder), mode, conn, device, cx)
+            }))
         });
         if let Some(result) = commit {
             return result;
@@ -3667,6 +3780,28 @@ fn outside_scratch(dir: &Path) -> Result<(), String> {
         crate::scratch::Place::Outside => Ok(()),
         _ => Err(format!("{} isn't in one of the remote computer's projects.", dir.display())),
     }
+}
+
+const NO_PROJECTLESS: &str = "This connection didn't ask for conversations with no project.";
+
+/// A new conversation with no project names no folder and no worktree: the
+/// host makes its folder.
+fn projectless_request(new: &proto::NewThread) -> Result<(), String> {
+    if !new.cwd.is_empty() {
+        return Err("A conversation with no project takes no folder.".into());
+    }
+    if new.worktree.is_some() || new.new_worktree {
+        return Err("A conversation with no project can't start in a git worktree.".into());
+    }
+    Ok(())
+}
+
+/// Where [`start_new_thread`] starts a thread.
+enum Place {
+    /// In a project's folder, or a worktree of it ([`thread_folder`]).
+    Folder(ThreadFolder),
+    /// In a new folder of its own, in the "No project" group.
+    Projectless,
 }
 
 struct ThreadFolder {
@@ -3704,7 +3839,7 @@ fn thread_folder(
 
 fn start_new_thread(
     new: &mut proto::NewThread,
-    folder: ThreadFolder,
+    place: Place,
     mode: Option<crate::agent::PermissionMode>,
     conn: u64,
     device: &str,
@@ -3719,6 +3854,14 @@ fn start_new_thread(
     let attachments = take_uploads(device, &new.images, cx)?;
     let setup =
         app_state::NewThread { model, effort, mode, title: new.title.take(), ..Default::default() };
+    let folder = match place {
+        Place::Folder(folder) => folder,
+        Place::Projectless => {
+            let thread =
+                app_state::get(cx).update(cx, |s, cx| s.start_projectless_with(None, setup, cx));
+            return Ok(send_first(new, &thread, attachments, conn, device, cx));
+        }
+    };
     let thread = match (folder.named, folder.auto_main) {
         (Some(named), _) => {
             let named = named?;
@@ -3734,12 +3877,24 @@ fn start_new_thread(
             app_state::get(cx).update(cx, |s, cx| s.start_thread_with(folder.dir, None, setup, cx))
         }
     };
+    Ok(send_first(new, &thread, attachments, conn, device, cx))
+}
+
+/// Sends a new thread's first message, if it has one.
+fn send_first(
+    new: &mut proto::NewThread,
+    thread: &gpui::Entity<crate::thread::Thread>,
+    attachments: Vec<crate::attachments::Attachment>,
+    conn: u64,
+    device: &str,
+    cx: &mut App,
+) -> Response {
     if !new.prompt.trim().is_empty() || !attachments.is_empty() {
         let envelope = from_device(device, granted(conn, cx).computer);
         let prompt = std::mem::take(&mut new.prompt);
         thread.update(cx, |t, cx| t.send_with(prompt, attachments, envelope, cx));
     }
-    Ok(Response::ThreadStarted { thread: thread.read(cx).id.clone() })
+    Response::ThreadStarted { thread: thread.read(cx).id.clone() }
 }
 
 /// The projects' folders.
@@ -3758,6 +3913,11 @@ fn models_dir(cwd: &str, projects: &[PathBuf]) -> Option<PathBuf> {
 /// one): a phone starts threads where the Mac already works, nowhere else.
 /// Reads the disk: not on the main thread.
 fn project_folder(cwd: &str, projects: &[PathBuf]) -> Result<PathBuf, String> {
+    // Never relative to wherever the app runs, and never the "No project"
+    // group's key, which isn't a folder.
+    if !Path::new(cwd).is_absolute() {
+        return Err(format!("{cwd} isn't a folder on the remote computer."));
+    }
     let dir = match PathBuf::from(cwd).canonicalize() {
         Ok(dir) if dir.is_dir() => dir,
         _ => return Err(format!("{cwd} isn't a folder on the remote computer.")),
