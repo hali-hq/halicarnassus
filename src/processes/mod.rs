@@ -304,10 +304,9 @@ pub fn write(host: &mut HostState, id: &str, data: Vec<u8>) -> Result<(), String
     global().write(&host.plugin_id, id, &data)
 }
 
-/// Whether the calling plugin is an agent provider, which `hal` input still
-/// lets start and write to its agent's CLI: that keeps the thread's rules,
-/// and what `hal` may send a thread is checked before it gets there
-/// (`{escape}` in the composer interrupts a turn by writing to it).
+/// Whether the calling plugin is an agent provider. Its CLI keeps the
+/// thread's rules, and the host checks what `hal` may send a thread before
+/// delivering the provider lifecycle call.
 fn is_agent_provider(host: &HostState) -> bool {
     host.capabilities.iter().any(|c| c == crate::agent::plugins::CAPABILITY)
 }

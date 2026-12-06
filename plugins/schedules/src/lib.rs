@@ -137,6 +137,8 @@ impl Plugin for Schedules {
             Interest::all(Topic::Keybindings),
             Interest::all(Topic::Models),
         ]);
+        // Existing records remain scheduled. Launch-capable CLI mutations
+        // check the calling plugin's grant before saving new state.
         self.list = store::load_schedules();
         self.runs = store::load_runs();
         self.paused = store::load_paused();
@@ -280,6 +282,19 @@ impl Schedules {
         if self.runs.iter().any(|r| r.status.active()) {
             self.settle_all();
         }
+        if self.run_due(now, offset, |schedules, ix| schedules.start_run(ix, false)) {
+            self.save();
+            self.save_runs();
+        }
+        self.arm_wake(now, offset);
+    }
+
+    fn run_due(
+        &mut self,
+        now: u64,
+        offset: i32,
+        mut launch: impl FnMut(&mut Self, usize) -> bool,
+    ) -> bool {
         let mut changed = false;
         for ix in 0..self.list.len() {
             let s = &self.list[ix];
@@ -345,7 +360,7 @@ impl Schedules {
             }
             self.list[ix].anchor = now;
             changed = true;
-            let started = !skip && self.start_run(ix, false);
+            let started = !skip && launch(self, ix);
             if when.is_once() {
                 self.end(
                     ix,
@@ -357,11 +372,7 @@ impl Schedules {
                 );
             }
         }
-        if changed {
-            self.save();
-            self.save_runs();
-        }
-        self.arm_wake(now, offset);
+        changed
     }
 
     fn arm_wake(&mut self, now: u64, offset: i32) {

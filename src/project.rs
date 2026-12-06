@@ -196,11 +196,23 @@ pub fn needs_probe(cwd: &Path, provider: &str, cx: &App) -> bool {
     next_attempt(cwd, provider, cx).is_some()
 }
 
+/// Probe only exact folders from the live project and thread lists. The
+/// file index is populated by public reads, so it cannot authorize a probe.
+pub fn known_probe_folder(cwd: &Path, cx: &App) -> bool {
+    if !cwd.is_absolute() {
+        return false;
+    }
+    let Some(handle) = cx.try_global::<crate::app_state::AppStateHandle>() else { return false };
+    let state = handle.0.read(cx);
+    state.projects.iter().any(|p| p.path == cwd)
+        || state.all_threads().any(|t| t.read(cx).cwd == cwd)
+}
+
 /// Request a provider's project-local completions on demand. The folder's
 /// skills are looked for first (off the main thread), and go with it as the
 /// probe's second argument (JSON `ImportedSkills`).
 pub fn probe_commands(cwd: PathBuf, provider: String, cx: &mut App) {
-    if !crate::agent::plugins::available(&provider, cx) {
+    if !known_probe_folder(&cwd, cx) || !crate::agent::plugins::available(&provider, cx) {
         return;
     }
     let Some(attempt) = next_attempt(&cwd, &provider, cx) else { return };
@@ -229,6 +241,11 @@ fn probe_with(
     if !current.is_some_and(|c| c.generation == attempt.generation && c.snapshot.is_none())
         || !crate::agent::plugins::available(provider, cx)
     {
+        return;
+    }
+    // The thread or project may have closed while its skills were resolving.
+    if !known_probe_folder(cwd, cx) {
+        completions_mut(cwd, provider, cx).probe = None;
         return;
     }
     let mut args = vec![cwd.display().to_string()];

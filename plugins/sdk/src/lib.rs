@@ -643,10 +643,12 @@ impl ManifestBuilder {
     /// `read_folder`, `watch`), `"write-files"` (`host::write_file`,
     /// `copy_file`, `remove_file`, `screenshot`), `"web"` (open web pages:
     /// `host::webview_open`), `"local-network"` (HTTP to servers on this Mac
-    /// and the local network, see [`http`]) and `"threads"` (drive Claude threads:
+    /// and the local network, see [`http`]) and `"threads"` (drive agent threads:
     /// `host::send(_with)`, `queue_message`, `start_thread(_with)`,
-    /// `answer_permission`, `answer_question`, `delete_thread`,
-    /// `create_plugin`, `move_to_new_worktree`, and `set_mode` or
+    /// `answer_permission`, `answer_question`, `interrupt`, `stop_task`,
+    /// `delete_thread`, `archive_thread`, `remove_project`, `create_plugin`,
+    /// `new_worktree_thread`, `move_to_new_worktree`, `new_thread` or
+    /// `new_pane_thread` in an unknown local folder, and `set_mode` or
     /// `set_new_thread_defaults` to a mode other than `Ask`/`Plan`). Built-ins and your copies of them have
     /// "threads", "web" and "local-network" without asking. `set_claude_config_dir` needs
     /// `"process"`, except for built-ins.

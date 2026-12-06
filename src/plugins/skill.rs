@@ -724,15 +724,23 @@ returns (watch the path to know when). Paths are absolute.
 
 Sending messages (`host::send`, `queue_message`), answering prompts (`answer_permission`,
 `answer_question`), loosening a thread's mode (`set_mode`, or the new-thread default in
-`set_new_thread_defaults`, to anything but `Ask`/`Plan`), deleting threads (`delete_thread`) and
-starting threads (`start_thread`, `create_plugin`, `move_to_new_worktree`) need the "threads"
-capability, approved by the user like "process". Without it the calls that return nothing do nothing;
-`host::capability("threads")` says why. Built-ins and the user's copies of them have it without
-asking. `set_claude_config_dir` needs "process" (that folder's hooks run programs). Only
+`set_new_thread_defaults`, to anything but `Ask`/`Plan`), stopping work (`interrupt`, `stop_task`),
+archiving or deleting threads (`archive_thread`, `delete_thread`), removing projects (`remove_project`),
+and starting or moving threads (`start_thread`, `create_plugin`, `new_worktree_thread`,
+`move_to_new_worktree`) need the "threads" capability, approved by the user like "process".
+`new_thread` and `new_pane_thread` also need it for a local folder that no registered project or
+live thread uses. Without it the calls that return nothing do nothing. `host::capability("threads")`
+says why. Built-ins and the user's copies of them have it without asking when acting for the user.
+For a delegated call that needs this grant, every non-built-in plugin that originates, forwards,
+or handles the request needs its own grant.
+`set_claude_config_dir` needs "process" (that folder's hooks run programs). Only
 built-ins may call `set_keybinding`, `set_plugin_enabled`, `customize_plugin`, `reset_plugin`,
 `merge_plugin_update`, `install_toolchain` and `remove_toolchain`. While the app handles `hal`
 input (`hal click`, `keys`, `input`, `mouse`, `run`), built-ins lose these rights and "threads",
-so driving their UI with `hal` can't send messages, answer prompts or loosen a thread's mode.
+so driving their UI with `hal` can't send messages, stop work, answer prompts or loosen a thread's mode.
+
+`host::slash_commands(cwd)` and `host::skills(cwd)` can start a provider probe in a registered
+project or live thread folder. For other folders they return cached completions when available.
 
 - `host::start_thread_with(cwd, prompt, &ThreadOptions {{ .. }})` starts a thread without opening it,
   set up before its first message: `model`, `mode`, `effort`, `title`, `instructions` (appended to

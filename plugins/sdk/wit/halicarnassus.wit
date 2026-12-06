@@ -2529,14 +2529,18 @@ interface host {
     /// The provider a thread runs on (`hal.claude`: Claude Code).
     thread-provider: func(thread: string) -> option<string>;
     cli-version: func() -> option<string>;
+    /// The provider's slash commands. May probe a registered project or live
+    /// thread folder. For other folders, returns cached commands if available.
     slash-commands: func(cwd: string) -> list<slash-command>;
     /// The slash commands that are skills (user, project, plugin and bundled
     /// ones), in the CLI's order. Claude Code runs a skill as `/name`.
+    /// Uses the same folder and cache rules as `slash-commands`.
     skills: func(cwd: string) -> list<slash-command>;
     /// Commands or skills of the provider running this thread, in its project.
     thread-commands: func(thread: string, skills: bool) -> list<slash-command>;
-    /// Publish this provider's project-local completions. The host calls the
-    /// optional provider.probe-project method with cwd when first requested.
+    /// Publish this provider's project-local completions. A read may call the
+    /// optional `provider.probe-project` method for a registered project or
+    /// live thread folder.
     agent-project-commands: func(cwd: string, commands: list<slash-command>, skills: list<string>) -> result<_, string>;
     /// Fuzzy file search in a project (respects .gitignore). Relative paths.
     search-files: func(cwd: string, query: string, limit: u32) -> list<string>;
@@ -2548,10 +2552,13 @@ interface host {
     // ---- Acting on threads (applied right after your call returns) -----------
     select-thread: func(id: string);
     /// In the given project (or the active thread's), reusing an empty thread.
+    /// Needs "threads" for an explicit local folder that no registered
+    /// project or live thread uses.
     new-thread: func(cwd: option<string>);
     /// Like `new-thread`, for a pane of its own: it never reuses an empty
     /// thread that a view already shows. The thread becomes the active one
-    /// (`host-event::active-thread-changed`).
+    /// (`host-event::active-thread-changed`). The same "threads" requirement
+    /// applies to an explicit local folder.
     new-pane-thread: func(cwd: option<string>);
     /// A new conversation with no project (`projectless`), in a folder the
     /// app makes for it first; it shows once that's there. Reuses an
@@ -2563,6 +2570,7 @@ interface host {
     delete-thread: func(id: string);
     /// Put a thread away: it leaves `projects`/`threads` (its turn stops, and
     /// plugins get `thread-deleted`) but is kept, listed by `archived-threads`.
+    /// Needs the "threads" capability.
     archive-thread: func(id: string);
     /// Put an archived thread back in its project and make it the active one
     /// (plugins get `thread-created`).
@@ -2575,7 +2583,7 @@ interface host {
     /// Take the project at `path` out of `projects`, archiving its threads
     /// (their turns stop; see `archive-thread`). Restoring one of them puts
     /// the project back. If it held the active thread, the next project's
-    /// first thread becomes active.
+    /// first thread becomes active. Needs the "threads" capability.
     remove-project: func(path: string);
     /// Give the project at `path` the image file at `image` as its icon:
     /// the app copies it into its own storage (in the background; `projects`
@@ -2612,7 +2620,7 @@ interface host {
     /// background on branch `name` (or the existing branch of that name);
     /// if git fails, the thread says why. The thread joins the main
     /// checkout's project and shows at once. `prompt`, unless empty, is its
-    /// first message (needs "threads", as `send` does). Returns the thread's
+    /// first message. Always needs "threads". Returns the thread's
     /// id. Errors if `cwd` isn't in a git repository, the name won't do as
     /// a branch, or the folder exists.
     new-worktree-thread: func(cwd: string, name: string, prompt: string) -> result<string, string>;
@@ -2668,9 +2676,11 @@ interface host {
     /// thread may be running. Switches to the new thread, nested under this
     /// one, and returns its id.
     fork-thread-at: func(thread: string, item: u64) -> result<string, string>;
+    /// Interrupt the thread's turn. Needs the "threads" capability.
     interrupt: func(thread: string);
     /// Stop one of a thread's running tasks (`background-task.id`), as
-    /// Claude's TaskStop does. Claude is told it was stopped.
+    /// Claude's TaskStop does. Claude is told it was stopped. Needs the
+    /// "threads" capability.
     stop-task: func(thread: string, task: string);
     set-model: func(thread: string, model: option<string>);
     set-effort: func(thread: string, effort: option<string>);

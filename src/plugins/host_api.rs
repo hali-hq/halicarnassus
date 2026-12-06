@@ -661,9 +661,15 @@ impl Host for HostState {
         self.effects.push(Effect::SelectThread(id));
     }
     fn new_thread(&mut self, cwd: Option<String>) {
+        if self.authorize_new_thread_folder(cwd.as_deref()).is_err() {
+            return;
+        }
         self.effects.push(Effect::NewThread(cwd));
     }
     fn new_pane_thread(&mut self, cwd: Option<String>) {
+        if self.authorize_new_thread_folder(cwd.as_deref()).is_err() {
+            return;
+        }
         self.effects.push(Effect::NewPaneThread(cwd));
     }
     fn new_projectless_thread(&mut self, own_pane: bool) {
@@ -676,6 +682,9 @@ impl Host for HostState {
         self.effects.push(Effect::DeleteThread(id));
     }
     fn archive_thread(&mut self, id: String) {
+        if self.drive_threads("archive threads").is_err() {
+            return;
+        }
         self.effects.push(Effect::ArchiveThread(id));
     }
     fn unarchive_thread(&mut self, id: String) {
@@ -685,6 +694,9 @@ impl Host for HostState {
         self.effects.push(Effect::MoveProject(PathBuf::from(path), to as usize));
     }
     fn remove_project(&mut self, path: String) {
+        if self.drive_threads("remove projects and archive their threads").is_err() {
+            return;
+        }
         self.effects.push(Effect::RemoveProject(PathBuf::from(path)));
     }
     fn set_project_icon(&mut self, path: String, image: Option<String>) {
@@ -767,9 +779,7 @@ impl Host for HostState {
         name: String,
         prompt: String,
     ) -> Result<String, String> {
-        if !prompt.trim().is_empty() {
-            self.drive_threads("send messages to threads")?;
-        }
+        self.drive_threads("create threads in new worktrees")?;
         ids::refuse_path(&cwd)?;
         let worktree = git::new_worktree(Path::new(&cwd), &name)?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -861,9 +871,15 @@ impl Host for HostState {
         Ok(fork)
     }
     fn interrupt(&mut self, thread: String) {
+        if self.drive_threads("interrupt threads").is_err() {
+            return;
+        }
         self.effects.push(Effect::Interrupt(thread));
     }
     fn stop_task(&mut self, thread: String, task: String) {
+        if self.drive_threads("stop tasks in threads").is_err() {
+            return;
+        }
         self.effects.push(Effect::StopTask(thread, task));
     }
     fn set_model(&mut self, thread: String, model: Option<String>) {
@@ -1767,8 +1783,18 @@ impl Host for HostState {
     // ---- Capabilities (src/processes/grants.rs) ------------------------------------
 
     fn capability(&mut self, name: String) -> t::CapabilityState {
+        use crate::processes::grants::{self, THREADS};
+
         self.reads("capability", &[Topic::Plugins], Read::List);
-        crate::processes::grants::state(self, &name)
+        // Schedules checks the caller before saving work it will run later.
+        if name == THREADS {
+            match self.thread_delegation() {
+                Some(Err(_)) => return t::CapabilityState::Declined,
+                Some(Ok(())) if self.is_builtin() => return t::CapabilityState::Allowed,
+                _ => {}
+            }
+        }
+        grants::state(self, &name)
     }
 
     fn refuse_hal_input(&mut self, doing: String) -> bool {
@@ -2568,9 +2594,7 @@ impl HostState {
         );
     }
 
-    /// Who the messages this plugin sends are from: itself, unless it's a
-    /// built-in (or the user's copy of one), like the composer, which sends
-    /// what the user wrote.
+    /// A trusted built-in can send user text. Other sends have a plugin sender.
     fn sender(&self) -> Option<thread::Sender> {
         (!self.is_trusted_builtin()).then(|| self.plugin_sender())
     }
@@ -2592,8 +2616,19 @@ impl HostState {
         })
     }
 
-    /// This plugin, as the sender of a message on its own behalf.
+    /// The executing plugin, or the nearest caller when a built-in acts for it.
     fn plugin_sender(&self) -> thread::Sender {
+        if let Some(id) = super::drive::nearest_plugin()
+            && self.is_builtin()
+        {
+            let name = self
+                .app()
+                .try_global::<PluginRegistry>()
+                .and_then(|registry| registry.serving(&id))
+                .and_then(|entry| entry.manifest.as_ref())
+                .map_or_else(|| id.clone(), |manifest| manifest.name.clone());
+            return thread::Sender::Plugin { id, name };
+        }
         thread::Sender::Plugin { id: self.plugin_id.clone(), name: self.plugin_name.clone() }
     }
 
@@ -2634,18 +2669,67 @@ impl HostState {
             return vec![];
         }
         let entries = project::commands(&path, &id, skills, self.app());
-        if project::needs_probe(&path, &id, self.app()) {
+        if project::needs_probe(&path, &id, self.app())
+            && project::known_probe_folder(&path, self.app())
+        {
             self.effects.push(Effect::ProbeCommands(path, id));
         }
         entries.iter().map(slash_command).collect()
     }
 
-    /// Check the threads capability and log declined actions.
-    fn drive_threads(&mut self, doing: &str) -> Result<(), String> {
+    /// Check the executing plugin's own thread capability.
+    fn drive_threads_as_callee(&mut self, doing: &str) -> Result<(), String> {
         crate::processes::grants::gate(self, crate::processes::grants::THREADS, doing, true)
             .inspect_err(|err| {
                 plugin_log!(self.plugin_id, "[plugin {}] {err}", self.plugin_id);
             })
+    }
+
+    /// Grant check for every plugin that passed on a delegated thread action.
+    /// On refusal, return the first plugin without the grant.
+    fn thread_delegation(&self) -> Option<Result<(), String>> {
+        use crate::processes::grants::{THREADS, allowed_for};
+
+        let chain = super::drive::delegation();
+        if chain.is_empty() {
+            return None;
+        }
+        Some(
+            chain
+                .into_iter()
+                .find(|plugin| !allowed_for(plugin, THREADS, self.app()))
+                .map_or(Ok(()), Err),
+        )
+    }
+
+    /// Check thread authority for every delegator and any non-built-in callee.
+    fn drive_threads(&mut self, doing: &str) -> Result<(), String> {
+        use crate::processes::grants::THREADS;
+
+        match self.thread_delegation() {
+            Some(Err(plugin)) => {
+                let err = format!(
+                    "The plugin {plugin} needs the \"{THREADS}\" grant to {doing} (`hal grant {plugin} {THREADS}`)."
+                );
+                plugin_log!(plugin, "[plugin {plugin}] {err}");
+                Err(err)
+            }
+            Some(Ok(())) if self.is_builtin() => Ok(()),
+            _ => self.drive_threads_as_callee(doing),
+        }
+    }
+
+    /// A new folder becomes eligible for provider probes once registered.
+    /// Require the thread grant before a plugin can add one to that context.
+    fn authorize_new_thread_folder(&mut self, cwd: Option<&str>) -> Result<(), String> {
+        // Remote folder ids route to the owning computer instead.
+        if let Some(cwd) = cwd
+            && !ids::is_remote(cwd)
+            && !project::known_probe_folder(Path::new(cwd), self.app())
+        {
+            return self.drive_threads("open threads in new folders");
+        }
+        Ok(())
     }
 
     /// For calls that change how the app itself is set up (its plugins, its
@@ -3122,6 +3206,511 @@ fn convert_item(kind: &ItemKind, cwd: &Path) -> t::Item {
 mod tests {
     use super::*;
     use PermissionMode::*;
+
+    #[test]
+    fn delegated_builtin_messages_and_first_prompts_name_the_originating_plugin() {
+        use super::super::{config::UiConfig, drive, registry::Origin};
+        use crate::processes::grants::THREADS;
+
+        gpui::TestAppContext::single().update(|cx| {
+            let composer = registry::tests::entry("composer", Origin::Builtin, "hal.composer");
+            let mut origin = registry::tests::entry("origin", Origin::User, "user.origin");
+            let manifest = origin.manifest.as_mut().unwrap();
+            manifest.name = "Example plugin".into();
+            manifest.capabilities = vec![THREADS.into()];
+            origin.serial = Some(1);
+            cx.set_global(registry::tests::registry(vec![composer, origin]));
+            let mut config = UiConfig::default();
+            config.grants.insert("user:origin".into(), [(THREADS.into(), true)].into());
+            cx.set_global(config);
+
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "hal.composer".into();
+            host.plugin_name = "Composer".into();
+            host.source = Some((Origin::Builtin, "composer".into()));
+
+            drive::as_plugin(Some("user.origin".into()), || {
+                Host::send(&mut host, "thread".into(), "Message".into(), vec![]);
+                Host::send_with(
+                    &mut host,
+                    "thread".into(),
+                    "Explicit plugin message".into(),
+                    vec![],
+                    t::SendOptions { as_plugin: true, meta: vec![], quiet: false },
+                );
+                let cwd = std::env::temp_dir().display().to_string();
+                assert!(!Host::start_thread(&mut host, cwd, "First prompt".into()).is_empty());
+            });
+            let expected =
+                thread::Sender::Plugin { id: "user.origin".into(), name: "Example plugin".into() };
+            assert!(matches!(
+                host.effects.as_slice(),
+                [Effect::Send { envelope: message, .. }, Effect::Send { envelope: explicit, .. },
+                    Effect::StartThread { sender: Some(sender), prompt, .. }]
+                if message.sender.as_ref() == Some(&expected)
+                    && explicit.sender.as_ref() == Some(&expected)
+                    && !explicit.trusted
+                    && sender == &expected
+                    && prompt == "First prompt"
+            ));
+        });
+    }
+
+    #[test]
+    fn delegated_custom_plugin_sends_as_itself() {
+        use super::super::{config::UiConfig, drive, registry::Origin};
+        use crate::processes::grants::THREADS;
+
+        gpui::TestAppContext::single().update(|cx| {
+            let mut config = UiConfig::default();
+            let entries = ["caller", "callee"]
+                .into_iter()
+                .map(|key| {
+                    let mut entry =
+                        registry::tests::entry(key, Origin::User, &format!("user.{key}"));
+                    entry.manifest.as_mut().unwrap().capabilities = vec![THREADS.into()];
+                    entry.serial = Some(1);
+                    config.grants.insert(format!("user:{key}"), [(THREADS.into(), true)].into());
+                    entry
+                })
+                .collect();
+            cx.set_global(registry::tests::registry(entries));
+            cx.set_global(config);
+
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "user.callee".into();
+            host.plugin_name = "Callee".into();
+            host.source = Some((Origin::User, "callee".into()));
+            host.capabilities = vec![THREADS.into()];
+            drive::as_plugin(Some("user.caller".into()), || {
+                Host::send(&mut host, "thread".into(), "Message".into(), vec![]);
+            });
+            let expected =
+                thread::Sender::Plugin { id: "user.callee".into(), name: "Callee".into() };
+            assert!(matches!(
+                host.effects.as_slice(),
+                [Effect::Send { envelope, .. }] if envelope.sender.as_ref() == Some(&expected)
+            ));
+        });
+    }
+
+    #[test]
+    fn archive_and_remove_project_check_the_origin_before_detaching_live_threads() {
+        use super::super::{config::UiConfig, drive, registry::Origin};
+        use crate::processes::grants::THREADS;
+        use gpui::AppContext as _;
+
+        registry::tests::bare_app().update(|cx| {
+            let root = PathBuf::from("/tmp/example-project");
+            let state = app_state::get(cx);
+            let ids = state.update(cx, |state, cx| {
+                (0..3)
+                    .map(|_| {
+                        let thread = cx.new(|_| {
+                            let mut thread = Thread::new(root.clone(), None, None, Ask);
+                            thread.status = ThreadStatus::Running;
+                            thread
+                        });
+                        let id = thread.read(cx).id.clone();
+                        state.insert_for_test(thread, cx);
+                        id
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let sidebar = registry::tests::entry("sidebar", Origin::Builtin, "hal.sidebar");
+            let mut caller = registry::tests::entry("caller", Origin::User, "user.caller");
+            caller.manifest.as_mut().unwrap().capabilities = vec![THREADS.into()];
+            caller.serial = Some(1);
+            cx.set_global(registry::tests::registry(vec![sidebar, caller]));
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            let archive_and_remove = |host: &mut HostState| {
+                Host::archive_thread(host, ids[0].clone());
+                Host::remove_project(host, root.display().to_string());
+            };
+
+            archive_and_remove(&mut host);
+            assert!(host.effects.is_empty());
+            host.plugin_id = "hal.sidebar".into();
+            host.source = Some((Origin::Builtin, "sidebar".into()));
+            drive::as_plugin(Some("user.unknown".into()), || archive_and_remove(&mut host));
+            assert!(host.effects.is_empty());
+            assert!(state.read(cx).archived.is_empty());
+            assert!(
+                ids.iter().all(|id| state.read(cx).thread(id, cx).unwrap().read(cx).is_running())
+            );
+            drop(state);
+
+            cx.global_mut::<UiConfig>()
+                .grants
+                .insert("user:caller".into(), [(THREADS.into(), true)].into());
+            drive::as_plugin(Some("user.caller".into()), || archive_and_remove(&mut host));
+            assert!(matches!(host.effects.as_slice(),
+                [Effect::ArchiveThread(thread), Effect::RemoveProject(path)]
+                if thread == &ids[0] && path == &root
+            ));
+            host.effects.clear();
+            archive_and_remove(&mut host);
+            assert!(matches!(
+                host.effects.as_slice(),
+                [Effect::ArchiveThread(..), Effect::RemoveProject(..)]
+            ));
+        });
+    }
+
+    #[test]
+    fn empty_worktree_thread_from_a_known_repo_requires_thread_control() {
+        use super::super::registry::Origin;
+        use crate::git::tests::{git, tmp};
+        use gpui::AppContext as _;
+
+        let tmp = tmp();
+        let root = &tmp.0;
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "Initial"]);
+        git(root, &["switch", "-q", "-c", "other-branch"]);
+        git(root, &["commit", "-q", "--allow-empty", "-m", "Other branch"]);
+        git(root, &["switch", "-q", "main"]);
+        registry::tests::bare_app().update(|cx| {
+            let thread = cx.new(|_| Thread::new(root.clone(), None, None, Ask));
+            app_state::get(cx).update(cx, |state, cx| state.insert_for_test(thread, cx));
+            assert!(project::known_probe_folder(root, cx));
+
+            let github = registry::tests::entry("github-pr", Origin::Builtin, "hal.github-pr");
+            cx.set_global(registry::tests::registry(vec![github]));
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            let create = |host: &mut HostState| {
+                Host::new_worktree_thread(
+                    host,
+                    root.display().to_string(),
+                    "other-branch".into(),
+                    String::new(),
+                )
+            };
+            assert!(create(&mut host).unwrap_err().contains("\"threads\""));
+            assert!(host.effects.is_empty());
+
+            host.plugin_id = "hal.github-pr".into();
+            host.source = Some((Origin::Builtin, "github-pr".into()));
+            assert!(create(&mut host).is_ok());
+            assert!(matches!(host.effects.as_slice(),
+                [Effect::WorktreeThread { worktree, prompt, .. }]
+                if &worktree.main == root && worktree.name == "other-branch" && prompt.is_empty()
+            ));
+        });
+    }
+
+    #[test]
+    fn completion_reads_only_probe_live_project_and_thread_folders() {
+        use super::super::{drive, registry::Origin};
+        use gpui::AppContext as _;
+
+        let provider = "test.completion-folders";
+        let root = PathBuf::from("/tmp/example-app");
+        let worktree = root.join(".hal/worktrees/example");
+        let unknown = root.join("unregistered");
+        let app = registry::tests::bare_app();
+        app.update(|cx| {
+            agent::plugins::provide(provider, r#"{"name":"Test","available":true}"#).unwrap();
+            agent::plugins::load_for_test(provider);
+            let thread = cx.new(|_| {
+                Thread::with_provider(root.clone(), None, None, Ask, Some(provider.into()))
+            });
+            let thread_id = thread.read(cx).id.clone();
+            app_state::get(cx).update(cx, |state, cx| {
+                state.insert_for_test(thread.clone(), cx);
+                thread.update(cx, |thread, _| thread.cwd.clone_from(&worktree));
+                state.active = Some(thread.clone());
+            });
+            drop(thread);
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "hal.composer".into();
+
+            assert!(Host::slash_commands(&mut host, unknown.display().to_string()).is_empty());
+            assert!(Host::skills(&mut host, unknown.display().to_string()).is_empty());
+            assert!(host.effects.is_empty());
+            project::probe_commands(unknown.clone(), provider.into(), cx);
+            assert!(project::info(&unknown, cx).is_none(), "no provider probe was attempted");
+            project::set_skills(&unknown, provider, vec!["review".into()], cx);
+            let cached = Host::skills(&mut host, unknown.display().to_string());
+            assert_eq!(cached[0].name, "review");
+            assert!(host.effects.is_empty(), "a cache entry alone cannot authorize a probe");
+
+            let unknown_folder = unknown.display().to_string();
+            Host::new_thread(&mut host, Some(unknown_folder.clone()));
+            Host::new_pane_thread(&mut host, Some(unknown_folder.clone()));
+            let err = Host::new_worktree_thread(
+                &mut host,
+                unknown_folder.clone(),
+                "example".into(),
+                String::new(),
+            )
+            .unwrap_err();
+            assert!(err.contains("\"threads\""), "{err}");
+            assert!(host.effects.is_empty(), "a completion caller cannot register a new folder");
+            Host::new_pane_thread(&mut host, Some(root.display().to_string()));
+            assert!(matches!(host.effects.as_slice(), [Effect::NewPaneThread(Some(_))]));
+            host.effects.clear();
+
+            Host::slash_commands(&mut host, root.display().to_string());
+            assert!(matches!(host.effects.as_slice(),
+                [Effect::ProbeCommands(cwd, id)] if cwd == &root && id == provider
+            ));
+            host.effects.clear();
+            Host::thread_commands(&mut host, thread_id, true);
+            assert!(matches!(host.effects.as_slice(),
+                [Effect::ProbeCommands(cwd, id)] if cwd == &worktree && id == provider
+            ));
+            project::probe_commands(root.clone(), provider.into(), cx);
+            assert!(!project::needs_probe(&root, provider, cx), "the project probe was attempted");
+
+            host.effects.clear();
+            let sidebar = registry::tests::entry("sidebar", Origin::Builtin, "hal.sidebar");
+            cx.set_global(registry::tests::registry(vec![sidebar]));
+            host.plugin_id = "hal.sidebar".into();
+            host.source = Some((Origin::Builtin, "sidebar".into()));
+            if std::env::var("HAL_GRANT_ALL").as_deref() != Ok("1") {
+                drive::as_synthetic(|| Host::new_thread(&mut host, Some(unknown_folder.clone())));
+                assert!(host.effects.is_empty());
+            }
+            Host::new_thread(&mut host, Some(unknown_folder.clone()));
+            Host::new_pane_thread(&mut host, Some(unknown_folder.clone()));
+            assert!(matches!(
+                host.effects.as_slice(),
+                [Effect::NewThread(Some(path)), Effect::NewPaneThread(Some(pane))]
+                    if path == &unknown_folder && pane == path
+            ));
+            agent::plugins::unload_for_test(provider);
+            agent::plugins::forget(provider);
+        });
+    }
+
+    #[test]
+    fn stopping_thread_work_requires_the_originating_plugins_grant() {
+        use super::super::{config::UiConfig, drive, registry::Origin};
+        use crate::processes::grants::THREADS;
+
+        gpui::TestAppContext::single().update(|cx| {
+            let composer = registry::tests::entry("composer", Origin::Builtin, "hal.composer");
+            let mut caller = registry::tests::entry("caller", Origin::User, "user.caller");
+            caller.manifest.as_mut().unwrap().capabilities = vec![THREADS.into()];
+            caller.serial = Some(1);
+            cx.set_global(registry::tests::registry(vec![composer, caller]));
+            cx.set_global(UiConfig::default());
+
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            let stop = |host: &mut HostState| {
+                Host::interrupt(host, "thread".into());
+                Host::stop_task(host, "thread".into(), "task".into());
+            };
+            let assert_stops = |host: &mut HostState| {
+                assert!(matches!(
+                    host.effects.as_slice(),
+                    [Effect::Interrupt(thread), Effect::StopTask(owner, task)]
+                        if thread == "thread" && owner == thread && task == "task"
+                ));
+                host.effects.clear();
+            };
+            stop(&mut host);
+            assert!(host.effects.is_empty(), "an undeclared caller cannot stop work");
+
+            host.plugin_id = "user.caller".into();
+            host.source = Some((Origin::User, "caller".into()));
+            host.capabilities = vec![THREADS.into()];
+            if std::env::var("HAL_GRANT_ALL").as_deref() != Ok("1") {
+                stop(&mut host);
+                assert!(matches!(
+                    host.effects.as_slice(),
+                    [Effect::RequestCapability(..), Effect::RequestCapability(..)]
+                ));
+                host.effects.clear();
+
+                host.plugin_id = "hal.composer".into();
+                host.source = Some((Origin::Builtin, "composer".into()));
+                drive::as_plugin(Some("user.caller".into()), || stop(&mut host));
+                assert!(host.effects.is_empty(), "a delegated call cannot ask for a grant");
+                host.plugin_id = "user.caller".into();
+                host.source = Some((Origin::User, "caller".into()));
+            }
+            cx.global_mut::<UiConfig>()
+                .grants
+                .insert("user:caller".into(), [(THREADS.into(), true)].into());
+            stop(&mut host);
+            assert_stops(&mut host);
+
+            host.plugin_id = "hal.composer".into();
+            host.source = Some((Origin::Builtin, "composer".into()));
+            host.capabilities.clear();
+            stop(&mut host);
+            assert_stops(&mut host);
+
+            drive::as_plugin(Some("user.unknown".into()), || stop(&mut host));
+            assert!(host.effects.is_empty(), "a delegated call must not use the built-in's rights");
+            drive::as_plugin(Some("user.caller".into()), || stop(&mut host));
+            assert_stops(&mut host);
+        });
+    }
+
+    #[test]
+    fn delegation_to_a_custom_plugin_requires_both_thread_grants() {
+        use super::super::{config::UiConfig, drive, registry::Origin};
+        use crate::processes::grants::THREADS;
+
+        gpui::TestAppContext::single().update(|cx| {
+            let mut caller = registry::tests::entry("caller", Origin::User, "user.caller");
+            caller.manifest.as_mut().unwrap().capabilities = vec![THREADS.into()];
+            caller.serial = Some(1);
+            let callee = registry::tests::entry("callee", Origin::User, "user.callee");
+            cx.set_global(registry::tests::registry(vec![caller, callee]));
+            let mut config = UiConfig::default();
+            config.grants.insert("user:caller".into(), [(THREADS.into(), true)].into());
+            cx.set_global(config);
+
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "user.callee".into();
+            host.source = Some((Origin::User, "callee".into()));
+            let stop = |host: &mut HostState, origin: &str, expected| {
+                drive::as_plugin(Some(origin.into()), || {
+                    assert_eq!(
+                        Host::capability(host, THREADS.into()) == t::CapabilityState::Allowed,
+                        expected
+                    );
+                    Host::interrupt(host, "thread".into());
+                });
+            };
+            stop(&mut host, "user.caller", false);
+            assert!(host.effects.is_empty(), "the receiving plugin must declare the capability");
+            host.capabilities = vec![THREADS.into()];
+            if std::env::var("HAL_GRANT_ALL").as_deref() != Ok("1") {
+                stop(&mut host, "user.caller", false);
+                assert!(matches!(host.effects.as_slice(), [Effect::RequestCapability(..)]));
+                host.effects.clear();
+            }
+            cx.global_mut::<UiConfig>()
+                .grants
+                .insert("user:callee".into(), [(THREADS.into(), true)].into());
+            stop(&mut host, "user.unknown", false);
+            assert!(host.effects.is_empty(), "the origin must also have the grant");
+            stop(&mut host, "user.caller", true);
+            assert!(matches!(host.effects.as_slice(), [Effect::Interrupt(..)]));
+        });
+    }
+
+    #[test]
+    fn a_relay_cannot_pass_a_granted_origins_rights_to_a_built_in() {
+        use super::super::{config::UiConfig, drive, registry::Origin};
+        use crate::processes::grants::THREADS;
+
+        gpui::TestAppContext::single().update(|cx| {
+            let granted_entry = |key, id| {
+                let mut entry = registry::tests::entry(key, Origin::User, id);
+                entry.manifest.as_mut().unwrap().capabilities = vec![THREADS.into()];
+                entry.serial = Some(1);
+                entry
+            };
+            let schedules = registry::tests::entry("schedules", Origin::Builtin, "hal.schedules");
+            cx.set_global(registry::tests::registry(vec![
+                granted_entry("origin", "user.origin"),
+                granted_entry("relay", "user.relay"),
+                schedules,
+            ]));
+            let mut config = UiConfig::default();
+            config.grants.insert("user:origin".into(), [(THREADS.into(), true)].into());
+            cx.set_global(config);
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "hal.schedules".into();
+            host.source = Some((Origin::Builtin, "schedules".into()));
+            let stop = |host: &mut HostState, expected| {
+                drive::as_plugin(Some("user.origin".into()), || {
+                    drive::as_plugin(Some("user.relay".into()), || {
+                        assert_eq!(
+                            Host::capability(host, THREADS.into()) == t::CapabilityState::Allowed,
+                            expected
+                        );
+                        Host::interrupt(host, "thread".into());
+                    });
+                });
+            };
+            if std::env::var("HAL_GRANT_ALL").as_deref() != Ok("1") {
+                stop(&mut host, false);
+                assert!(host.effects.is_empty());
+            }
+            cx.global_mut::<UiConfig>()
+                .grants
+                .insert("user:relay".into(), [(THREADS.into(), true)].into());
+            stop(&mut host, true);
+            assert!(matches!(host.effects.as_slice(), [Effect::Interrupt(..)]));
+        });
+    }
+
+    #[test]
+    fn delete_and_move_require_grants_from_the_origin_and_any_relay() {
+        use super::super::{config::UiConfig, drive, registry::Origin};
+        use crate::processes::grants::THREADS;
+        use gpui::AppContext as _;
+
+        if std::env::var("HAL_GRANT_ALL").as_deref() == Ok("1") {
+            return;
+        }
+        let tmp = crate::git::tests::tmp();
+        let destination = tmp.0.join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        registry::tests::bare_app().update(|cx| {
+            let mut config = UiConfig::default();
+            let entries = [("origin", true), ("relay", false), ("callee", true)]
+                .into_iter()
+                .map(|(key, allowed)| {
+                    let mut entry =
+                        registry::tests::entry(key, Origin::User, &format!("user.{key}"));
+                    entry.manifest.as_mut().unwrap().capabilities = vec![THREADS.into()];
+                    entry.serial = Some(1);
+                    config.grants.insert(format!("user:{key}"), [(THREADS.into(), allowed)].into());
+                    entry
+                })
+                .collect();
+            cx.set_global(registry::tests::registry(entries));
+            cx.set_global(config);
+
+            let (running, idle) = app_state::get(cx).update(cx, |state, cx| {
+                let mut insert = |status| {
+                    let thread = cx.new(|_| {
+                        let mut thread = Thread::new(tmp.0.clone(), None, None, Ask);
+                        thread.status = status;
+                        thread
+                    });
+                    let id = thread.read(cx).id.clone();
+                    state.insert_for_test(thread, cx);
+                    id
+                };
+                (insert(ThreadStatus::Running), insert(ThreadStatus::Idle))
+            });
+            assert!(!project::known_probe_folder(&destination, cx));
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "user.callee".into();
+            host.source = Some((Origin::User, "callee".into()));
+            host.capabilities = vec![THREADS.into()];
+
+            let delete_and_move = |host: &mut HostState| {
+                Host::delete_thread(host, running.clone());
+                Host::move_thread_to_folder(host, idle.clone(), destination.display().to_string())
+            };
+            for chain in
+                [vec!["user.relay".into()], vec!["user.origin".into(), "user.relay".into()]]
+            {
+                drive::with_delegation(chain, || {
+                    let err = delete_and_move(&mut host).unwrap_err();
+                    assert!(err.contains("user.relay"), "{err}");
+                });
+                assert!(host.effects.is_empty(), "the denied request must queue no mutation");
+            }
+
+            drive::as_plugin(Some("user.origin".into()), || delete_and_move(&mut host)).unwrap();
+            assert!(matches!(
+                host.effects.as_slice(),
+                [Effect::DeleteThread(id), Effect::MoveThreadToFolder(moved, folder)]
+                if id == &running && moved == &idle && folder == &destination
+            ));
+        });
+    }
 
     /// A built-in's user-only calls (`builtin_only`) are refused for a phone's
     /// or another computer's view: they'd change this computer's Settings,

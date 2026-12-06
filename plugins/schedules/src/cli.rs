@@ -85,6 +85,9 @@ pub fn call(
     args: &[String],
     caller: &Caller,
 ) -> Result<String, String> {
+    check_launch_authority(caller, method, || {
+        matches!(host::capability("threads"), CapabilityState::Allowed)
+    })?;
     match method {
         "list" => Ok(list(p)),
         "show" | "history" => {
@@ -538,6 +541,30 @@ fn edit(p: &mut Schedules, ix: usize, args: &[String], caller: &Caller) -> Resul
     Ok(format!("Updated “{}”.\n{}", p.list[ix].name, show(p, ix)))
 }
 
+/// A saved schedule can launch later under the built-in's authority, even
+/// after its project is closed. Check the calling plugin before saving or
+/// dispatching it, regardless of its folder.
+fn check_launch_authority(
+    caller: &Caller,
+    method: &str,
+    has_grant: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    // Pausing or removing a single schedule also calls `tick`, which can
+    // launch another schedule that's due. Pausing all prevents those runs.
+    if caller.plugin.is_some()
+        && matches!(
+            method,
+            "add" | "edit" | "remove" | "delete" | "run" | "pause" | "resume" | "resume-all"
+        )
+        && !has_grant()
+    {
+        return Err(
+            "The calling plugin needs the threads grant to change or start scheduled runs.".into(),
+        );
+    }
+    Ok(())
+}
+
 /// Whether `caller` is a chat with no project (or, not from a thread, runs
 /// in one's folder): a schedule it makes runs as such chats.
 fn from_projectless(caller: &Caller) -> bool {
@@ -575,6 +602,7 @@ fn is_projectless_caller(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hal_sdk::json::Persist;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| (*s).to_owned()).collect()
@@ -676,5 +704,54 @@ mod tests {
         let mut kept = s;
         strict.impose(&mut kept);
         assert!(strict.allow(&kept).is_ok());
+    }
+
+    #[test]
+    fn plugin_launch_authority_is_checked_before_a_schedule_can_run_after_restart() {
+        let caller =
+            Caller { plugin: Some("example.scheduler".into()), thread: None, cwd: "/repo".into() };
+        for method in ["add", "edit", "resume", "resume-all", "run", "pause", "remove", "delete"] {
+            assert!(check_launch_authority(&caller, method, || false).is_err(), "{method}");
+        }
+        for method in ["list", "pause-all"] {
+            assert!(check_launch_authority(&caller, method, || panic!("no launch")).is_ok());
+        }
+        let now = 1_795_694_400;
+        let schedule = Schedule {
+            id: "s-demo".into(),
+            name: "Example".into(),
+            cwd: caller.cwd.clone(),
+            prompt: "Check the project".into(),
+            when: "hourly".into(),
+            enabled: true,
+            anchor: now,
+            ..Default::default()
+        };
+        let mut persisted = Vec::new();
+        let rejected = check_launch_authority(&caller, "add", || false)
+            .map(|()| persisted.push(schedule.clone()));
+        assert!(rejected.is_err());
+        let mut restarted = Schedules::default();
+        assert!(persisted.is_empty());
+        let due = now + 3600;
+        assert!(!restarted.run_due(due, 0, |_, _| panic!("no schedule was saved")));
+        check_launch_authority(&caller, "add", || true).unwrap();
+        persisted.push(schedule);
+
+        let saved = persisted.to_json().to_string();
+        restarted.list = Vec::<Schedule>::from_json(&json::Value::parse(&saved).unwrap()).unwrap();
+        assert!(!restarted.run_due(now, 0, |_, _| panic!("the schedule is not due yet")));
+        let mut launches = Vec::new();
+        assert!(restarted.run_due(due, 0, |schedules, ix| {
+            launches.push(schedules.list[ix].cwd.clone());
+            true
+        }));
+        assert_eq!(launches, ["/repo"]);
+        assert!(!restarted.run_due(due, 0, |_, _| panic!("already launched")));
+
+        let agent = Caller { plugin: None, thread: Some("thread".into()), cwd: "/repo".into() };
+        assert!(
+            check_launch_authority(&agent, "add", || panic!("agent rules are separate")).is_ok()
+        );
     }
 }

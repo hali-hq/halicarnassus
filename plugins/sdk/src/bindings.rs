@@ -21089,6 +21089,8 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// The provider's slash commands. May probe a registered project or live
+            /// thread folder. For other folders, returns cached commands if available.
             #[allow(async_fn_in_trait)]
             pub fn slash_commands(cwd: &str) -> _rt::Vec<SlashCommand> {
                 unsafe {
@@ -21179,6 +21181,7 @@ pub mod hal {
             #[allow(unused_unsafe, clippy::all)]
             /// The slash commands that are skills (user, project, plugin and bundled
             /// ones), in the CLI's order. Claude Code runs a skill as `/name`.
+            /// Uses the same folder and cache rules as `slash-commands`.
             #[allow(async_fn_in_trait)]
             pub fn skills(cwd: &str) -> _rt::Vec<SlashCommand> {
                 unsafe {
@@ -21372,8 +21375,9 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
-            /// Publish this provider's project-local completions. The host calls the
-            /// optional provider.probe-project method with cwd when first requested.
+            /// Publish this provider's project-local completions. A read may call the
+            /// optional `provider.probe-project` method for a registered project or
+            /// live thread folder.
             #[allow(async_fn_in_trait)]
             pub fn agent_project_commands(
                 cwd: &str,
@@ -21675,6 +21679,8 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// In the given project (or the active thread's), reusing an empty thread.
+            /// Needs "threads" for an explicit local folder that no registered
+            /// project or live thread uses.
             #[allow(async_fn_in_trait)]
             pub fn new_thread(cwd: ::core::option::Option<&str>) -> () {
                 unsafe {
@@ -21703,7 +21709,8 @@ pub mod hal {
             #[allow(unused_unsafe, clippy::all)]
             /// Like `new-thread`, for a pane of its own: it never reuses an empty
             /// thread that a view already shows. The thread becomes the active one
-            /// (`host-event::active-thread-changed`).
+            /// (`host-event::active-thread-changed`). The same "threads" requirement
+            /// applies to an explicit local folder.
             #[allow(async_fn_in_trait)]
             pub fn new_pane_thread(cwd: ::core::option::Option<&str>) -> () {
                 unsafe {
@@ -21780,6 +21787,7 @@ pub mod hal {
             #[allow(unused_unsafe, clippy::all)]
             /// Put a thread away: it leaves `projects`/`threads` (its turn stops, and
             /// plugins get `thread-deleted`) but is kept, listed by `archived-threads`.
+            /// Needs the "threads" capability.
             #[allow(async_fn_in_trait)]
             pub fn archive_thread(id: &str) -> () {
                 unsafe {
@@ -22041,7 +22049,7 @@ pub mod hal {
             /// Take the project at `path` out of `projects`, archiving its threads
             /// (their turns stop; see `archive-thread`). Restoring one of them puts
             /// the project back. If it held the active thread, the next project's
-            /// first thread becomes active.
+            /// first thread becomes active. Needs the "threads" capability.
             #[allow(async_fn_in_trait)]
             pub fn remove_project(path: &str) -> () {
                 unsafe {
@@ -22298,7 +22306,7 @@ pub mod hal {
             /// background on branch `name` (or the existing branch of that name);
             /// if git fails, the thread says why. The thread joins the main
             /// checkout's project and shows at once. `prompt`, unless empty, is its
-            /// first message (needs "threads", as `send` does). Returns the thread's
+            /// first message. Always needs "threads". Returns the thread's
             /// id. Errors if `cwd` isn't in a git repository, the name won't do as
             /// a branch, or the folder exists.
             #[allow(async_fn_in_trait)]
@@ -23217,6 +23225,7 @@ pub mod hal {
                 }
             }
             #[allow(unused_unsafe, clippy::all)]
+            /// Interrupt the thread's turn. Needs the "threads" capability.
             #[allow(async_fn_in_trait)]
             pub fn interrupt(thread: &str) -> () {
                 unsafe {
@@ -23238,7 +23247,8 @@ pub mod hal {
             }
             #[allow(unused_unsafe, clippy::all)]
             /// Stop one of a thread's running tasks (`background-task.id`), as
-            /// Claude's TaskStop does. Claude is told it was stopped.
+            /// Claude's TaskStop does. Claude is told it was stopped. Needs the
+            /// "threads" capability.
             #[allow(async_fn_in_trait)]
             pub fn stop_task(thread: &str, task: &str) -> () {
                 unsafe {

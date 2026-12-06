@@ -738,7 +738,7 @@ impl PluginRegistry {
     /// [`Self::installed`], by the serial its instance loaded with: the
     /// same entry (both are set together), found without an instance, so
     /// tests can stand one up.
-    pub(super) fn serving(&self, id: &str) -> Option<&PluginEntry> {
+    pub(crate) fn serving(&self, id: &str) -> Option<&PluginEntry> {
         self.installed_by(id, |e| e.serial.is_some())
     }
 
@@ -1915,6 +1915,19 @@ fn timer_origin() -> Option<RemoteOrigin> {
     if PHONE_RENDER.get() || RENDER_EFFECTS.get() { None } else { remote_origin() }
 }
 
+/// A timer fires for the same delegation and remote view that armed it.
+fn schedule_plugin_timer(ms: u32, cx: &mut App, fire: impl FnOnce(&mut App) + 'static) {
+    let delegation = super::drive::capture_delegation();
+    let remote = timer_origin();
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(Duration::from_millis(u64::from(ms))).await;
+        cx.update(|cx| {
+            as_remote(remote, || super::drive::restore_delegation(delegation, || fire(cx)));
+        });
+    })
+    .detach();
+}
+
 /// Whether the plugin called now works for the phone: it renders a view for
 /// it, or handles a tap on one. The phone has no project, so project
 /// plugins' channel values aren't for it (see `channels`).
@@ -2234,7 +2247,7 @@ pub(super) fn after_call(plugin_id: &str, crashed: bool, effects: Vec<Effect>, c
 fn defer_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
     let id = plugin_id.to_owned();
     let thread = CALLING_THREAD.with_borrow(Clone::clone);
-    let principal = super::drive::for_plugin();
+    let delegation = super::drive::capture_delegation();
     let remote = remote_origin();
     let rendering = PHONE_RENDER.get();
     cx.defer(move |cx| {
@@ -2247,7 +2260,7 @@ fn defer_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
         // timer an event of theirs set fires as theirs ([`timer_origin`]).
         let outer = RENDER_EFFECTS.replace(rendering);
         as_remote(remote, || {
-            super::drive::as_plugin(principal, || {
+            super::drive::restore_delegation(delegation, || {
                 apply_effects_for(&id, effects, thread.as_deref(), cx);
             });
         });
@@ -3422,23 +3435,9 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::VectorZoom(name, op) => super::vector::zoom(plugin_id, &name, op, cx),
             Effect::SetTimer(ms, token) => {
                 let id = plugin_id.to_owned();
-                // A timer set for another plugin's request fires for it too,
-                // and one a remote view's event set fires as that view's (its
-                // effects go there, or nowhere if it's gone). One its render
-                // set is this Mac's own ([`timer_origin`]).
-                let principal = super::drive::for_plugin();
-                let remote = timer_origin();
-                cx.spawn(async move |cx| {
-                    cx.background_executor().timer(Duration::from_millis(ms as u64)).await;
-                    cx.update(|cx| {
-                        as_remote(remote, || {
-                            super::drive::as_plugin(principal, || {
-                                dispatch(&id, None, t::UiEvent::Timer(token), cx);
-                            });
-                        });
-                    });
-                })
-                .detach();
+                schedule_plugin_timer(ms, cx, move |cx| {
+                    dispatch(&id, None, t::UiEvent::Timer(token), cx);
+                });
             }
             Effect::OpenModal(panel, props) => super::root::open_modal(panel, props, cx),
             Effect::OpenFullscreen(panel, props) => super::root::open_fullscreen(panel, props, cx),
@@ -4085,6 +4084,108 @@ pub(crate) mod tests {
         app.executor().advance_clock(Duration::from_millis(10));
         app.run_until_parked();
         assert_eq!(probe::take(), [("dispatch", evil)]);
+    }
+
+    #[test]
+    fn forwarded_plugin_chains_survive_deferred_commands_and_timers() {
+        use super::super::drive::{as_plugin, probe, with_delegation};
+
+        let app = bare_app();
+        let origin = "user.origin".to_owned();
+        let relay = "user.relay".to_owned();
+        let chain = vec![origin.clone(), relay.clone()];
+        app.update(|cx| {
+            probe::take();
+            as_plugin(Some(origin), || {
+                defer_effects(
+                    &relay,
+                    vec![
+                        Effect::RunCommand("hal.palette/anything".into()),
+                        Effect::CallPlugin("hal.palette".into(), "anything".into(), vec![]),
+                    ],
+                    cx,
+                );
+            });
+        });
+        let seen = probe::take_delegations();
+        assert_eq!(
+            seen,
+            [
+                ("run-command", chain.clone()),
+                ("dispatch", chain.clone()),
+                ("call-plugin", chain.clone()),
+            ]
+        );
+
+        for _ in 0..2 {
+            app.update(|cx| {
+                with_delegation(chain.clone(), || {
+                    apply_effects("hal.palette", vec![Effect::SetTimer(1, "follow-up".into())], cx)
+                });
+            });
+            app.executor().advance_clock(Duration::from_millis(10));
+            app.run_until_parked();
+            assert_eq!(probe::take_delegations(), [("dispatch", chain.clone())]);
+        }
+    }
+
+    #[test]
+    fn delegated_composer_and_timer_messages_name_the_plugin_that_sent_them() {
+        use std::cell::Cell;
+
+        use super::super::{drive, runtime::wit::hal::plugin::host::Host};
+        use crate::{processes::grants::THREADS, thread::Sender};
+
+        let app = bare_app();
+        let fired = Rc::new(Cell::new(false));
+        let send = |cx: &mut App, id: &str, origin, key: &str| {
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = id.into();
+            host.plugin_name = key.into();
+            host.source = Some((origin, key.into()));
+            host.capabilities = vec![THREADS.into()];
+            Host::send(&mut host, "thread".into(), "Message".into(), vec![]);
+            let expected = Sender::Plugin { id: "user.relay".into(), name: "relay".into() };
+            assert!(matches!(
+                host.effects.as_slice(),
+                [Effect::Send { envelope, .. }] if envelope.sender.as_ref() == Some(&expected)
+            ));
+        };
+        app.update(|cx| {
+            let mut config = UiConfig::default();
+            let mut callers: Vec<_> = ["origin", "relay"]
+                .into_iter()
+                .map(|key| {
+                    let mut entry = entry(key, Origin::User, &format!("user.{key}"));
+                    let manifest = entry.manifest.as_mut().unwrap();
+                    manifest.name = key.into();
+                    manifest.capabilities = vec![THREADS.into()];
+                    entry.serial = Some(1);
+                    config.grants.insert(format!("user:{key}"), [(THREADS.into(), true)].into());
+                    entry
+                })
+                .collect();
+            callers.push(entry("composer", Origin::Builtin, "hal.composer"));
+            cx.set_global(registry(callers));
+            cx.set_global(config);
+            let fired = fired.clone();
+            drive::as_plugin(Some("user.origin".into()), || {
+                drive::as_plugin(Some("user.relay".into()), || {
+                    send(cx, "hal.composer", Origin::Builtin, "composer");
+                });
+                // The relay arms a timer while serving the origin. The
+                // relay's callback should still speak on its own behalf.
+                schedule_plugin_timer(1, cx, move |cx| {
+                    assert_eq!(drive::for_plugin().as_deref(), Some("user.origin"));
+                    send(cx, "user.relay", Origin::User, "relay");
+                    fired.set(true);
+                });
+            });
+        });
+        assert!(!fired.get());
+        app.executor().advance_clock(Duration::from_millis(10));
+        app.run_until_parked();
+        assert!(fired.get());
     }
 
     #[test]

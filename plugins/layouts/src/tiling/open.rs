@@ -4,6 +4,18 @@
 use super::*;
 
 impl Tiling {
+    /// An explicit project from the sidebar's public call must come from
+    /// the host's project lists. Preserve both local and paired projects.
+    pub(crate) fn has_explicit_thread_project(project: &str) -> bool {
+        if hal_sdk::is_remote(project) {
+            hal_sdk::remote::server_id(project)
+                .and_then(host::remote_threads)
+                .is_some_and(|share| share.projects.iter().any(|p| p.id == project))
+        } else {
+            host::projects().iter().any(|p| p.path == project)
+        }
+    }
+
     /// Add `pane` to the tree with `put`, remembering the sizes from before
     /// so closing it straight away puts them back. Returns whether it went in.
     pub(super) fn add(
