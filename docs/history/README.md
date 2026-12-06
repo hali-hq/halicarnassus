@@ -3,6 +3,10 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-05](2026-12-05.md): Interactive remote terminals (T-w0ki stage 1) and remote
+  workspaces (#392 stages 1–3); GitHub Issues tracker cutover (#402); shared skills across
+  Codex, Claude Code and Antigravity (#406–#408); provider handover and archived threads across
+  desktop and phones; restart-in-place plugin startup speedups and `lock_profile` retry.
 - [2026-12-04](2026-12-04.md): Tracker moving to GitHub Issues (issue service, `hal call`
   waiting, import); release signing in its own job; `hal models`, `hal quota`, search tabs.
 - [2026-12-03](2026-12-03.md): Repo public under hali-hq (licence, privacy rules, signing and
