@@ -13,6 +13,7 @@ use std::{
     os::unix::{fs::MetadataExt as _, process::CommandExt as _},
     path::Path,
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 use anyhow::Context as _;
@@ -211,13 +212,53 @@ fn metadata(path: &Path) -> anyhow::Result<std::fs::Metadata> {
     path.metadata().with_context(|| format!("Reading {}", path.display()))
 }
 
+const LOCK_RETRY_TIMEOUT: Duration = Duration::from_millis(500);
+const LOCK_RETRY_BACKOFF: Duration = Duration::from_millis(5);
+
+/// Lock the profile directory exclusively, retrying transient `WouldBlock` for
+/// a bounded window after an in-place `exec` (e.g. XNU finishing close-on-exec
+/// descriptor teardown or a just-forked child not yet exec'd).
+pub fn lock_profile(dir: &Path) -> anyhow::Result<std::fs::File> {
+    lock_profile_with_retry(dir, LOCK_RETRY_TIMEOUT)
+}
+
 /// Lock the directory itself, before either a new database or socket exists.
 /// Mark an empty custom profile so a later reset can distinguish it from
 /// an arbitrary existing directory supplied via HAL_DATA_DIR.
-pub fn lock_profile(dir: &Path) -> anyhow::Result<std::fs::File> {
+///
+/// Retries only on `TryLockError::WouldBlock` up to `retry_timeout` to ride out
+/// transient `WouldBlock` after an in-place `exec` (e.g. XNU finishing
+/// close-on-exec descriptor teardown or a just-forked child not yet exec'd).
+fn lock_profile_with_retry(dir: &Path, retry_timeout: Duration) -> anyhow::Result<std::fs::File> {
     std::fs::create_dir_all(dir).with_context(|| format!("Creating {}", dir.display()))?;
-    let file = std::fs::File::open(dir).with_context(|| format!("Opening {}", dir.display()))?;
-    file.try_lock().map_err(|e| anyhow::anyhow!("Could not lock {}: {e}", dir.display()))?;
+    let started = Instant::now();
+    let deadline = started + retry_timeout;
+    let mut attempts: u32 = 0;
+    let file = loop {
+        attempts += 1;
+        let file =
+            std::fs::File::open(dir).with_context(|| format!("Opening {}", dir.display()))?;
+        match file.try_lock() {
+            Ok(()) => break file,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::fs::TryLockError::WouldBlock)
+                        .with_context(|| format!("Could not lock {}", dir.display()));
+                }
+                std::thread::sleep(remaining.min(LOCK_RETRY_BACKOFF));
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("Could not lock {}", dir.display()));
+            }
+        }
+    };
+    if attempts > 1 {
+        log!(
+            "[data-folder] profile lock acquired on retry after {} ms ({attempts} attempts)",
+            started.elapsed().as_millis()
+        );
+    }
     let opened = file.metadata().with_context(|| format!("Reading {}", dir.display()))?;
     let current = metadata(dir)?;
     anyhow::ensure!(
@@ -322,6 +363,64 @@ mod tests {
         let _lock = lock_profile(&dir).unwrap();
         fs::write(dir.join(crate::store::database::NAME), "db").unwrap();
         assert!(validate_reset_dir(&dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lock_profile_zero_timeout_fails_immediately_when_contended() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let held = lock_profile(&dir).unwrap();
+        let started = Instant::now();
+        let err = lock_profile_with_retry(&dir, Duration::ZERO).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(
+                err.downcast_ref::<std::fs::TryLockError>(),
+                Some(std::fs::TryLockError::WouldBlock)
+            ),
+            "expected WouldBlock, got {err:#}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "expected immediate failure, took {elapsed:?}"
+        );
+        drop(held);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lock_profile_retry_succeeds_after_transient_contention() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let held = lock_profile(&dir).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(held);
+        });
+        let acquired = lock_profile_with_retry(&dir, Duration::from_millis(250)).unwrap();
+        releaser.join().unwrap();
+        drop(acquired);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lock_profile_retry_fails_when_contended_past_deadline() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let held = lock_profile(&dir).unwrap();
+        let started = Instant::now();
+        let err = lock_profile_with_retry(&dir, Duration::from_millis(30)).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(
+                err.downcast_ref::<std::fs::TryLockError>(),
+                Some(std::fs::TryLockError::WouldBlock)
+            ),
+            "expected WouldBlock, got {err:#}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(30),
+            "expected retry to wait until deadline, took {elapsed:?}"
+        );
+        drop(held);
         fs::remove_dir_all(dir).unwrap();
     }
 }

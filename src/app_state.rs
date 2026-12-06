@@ -1220,7 +1220,13 @@ impl AppState {
             .iter_mut()
             .find(|p| p.threads.contains(parent))
             .ok_or("The thread isn't in any project.")?;
-        let fork = cx.new(|_| Thread::from_snapshot(snapshot));
+        let fork = cx.new(|_| {
+            let mut thread = Thread::from_snapshot(snapshot);
+            // A fork is a new thread id not yet in SQLite; mark it dirty so the
+            // next debounced save writes its row alongside the project index.
+            thread.mark_persist_dirty();
+            thread
+        });
         let at = project.threads.iter().position(|t| t == parent).map_or(0, |i| i + 1);
         project.threads.insert(at, fork.clone());
         self.register_thread(&fork, cx);
@@ -3690,6 +3696,47 @@ mod tests {
             assert_eq!(restored.read(cx).title.as_deref(), Some("Standby worker"));
             assert_eq!(restored.read(cx).instructions.as_deref(), Some("Stay quiet"));
             assert!(restored.read(cx).background());
+        });
+
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn forked_thread_is_persisted_on_ordinary_debounced_save() {
+        let tmp = std::env::temp_dir().join(format!("hal-fork-dirty-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let state = cx.new(|cx| AppState::new(None, Index::default(), cx));
+            let parent = state.update(cx, |s, cx| {
+                s.start_thread_with(tmp.clone(), None, NewThread::default(), cx)
+            });
+            parent.update(cx, |t, _| {
+                t.session_id = Some("sess-parent".into());
+            });
+            let parent_id = parent.read(cx).id.clone();
+
+            // Fork without activating so the fork is non-active and not in `keep`.
+            let fork = state.update(cx, |s, cx| s.fork_thread(&parent_id, false, cx)).unwrap();
+            let fork_id = fork.read(cx).id.clone();
+            assert_ne!(state.read(cx).active_local_id(cx).as_deref(), Some(fork_id.as_str()));
+
+            // Ordinary debounced save (`all = false`, `keep = &[]`) must include
+            // the fork in BOTH `batch.threads` and the encoded `index`.
+            let batch = state.update(cx, |s, cx| s.collect_save(false, &[], cx));
+            assert!(
+                batch.threads.iter().any(|w| w.id == fork_id),
+                "forked thread must be written in batch.threads on ordinary debounced save"
+            );
+            let index: Index = serde_json::from_slice(
+                batch.index.as_deref().expect("encoded index must be present"),
+            )
+            .unwrap();
+            assert!(
+                index.projects.iter().any(|p| p.threads.contains(&fork_id)),
+                "forked thread must be listed in encoded index"
+            );
         });
 
         std::fs::remove_dir_all(&tmp).unwrap();
