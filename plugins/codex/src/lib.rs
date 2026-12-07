@@ -162,6 +162,13 @@ struct Sess {
     /// skills to be set up.
     deferred_thread: Option<String>,
     deferred_params: Option<Value>,
+    /// The instructions the host appends for this session
+    /// (`append_system_prompt`).
+    instructions: Option<String>,
+    /// The Codex thread whose instructions a resumed or forked one carries
+    /// (`None` for a new thread, which Codex gives them itself): Codex keeps
+    /// them from when that thread began ([`instructions_note`]).
+    instructions_of: Option<String>,
 }
 persist!(Sess {
     offset,
@@ -194,7 +201,9 @@ persist!(Sess {
     setup,
     own_catalog,
     deferred_thread,
-    deferred_params
+    deferred_params,
+    instructions,
+    instructions_of
 });
 
 /// What Stop does, given where the session's turn is.
@@ -394,6 +403,40 @@ impl Sess {
     fn allows_by_itself(&self, elicitation: bool) -> bool {
         self.mode == Some(PermissionMode::FullAccess) && !elicitation
     }
+}
+
+/// Where the digest of the instructions a Codex thread last received is
+/// kept (`host::kv`, so it outlives the session).
+fn instructions_key(thread: &str) -> String {
+    format!("instructions:{thread}")
+}
+
+/// A stable digest of instructions (FNV-1a, 64 bits), so storage holds a
+/// short value per thread rather than the text.
+fn instructions_digest(text: &str) -> String {
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
+}
+
+/// What to tell a thread that carries instructions from an earlier session
+/// (`carried`: their digest, `None` when unknown) so that it follows
+/// `current`. `None` when they're the same, or when there's nothing to say.
+fn instructions_note(carried: Option<&str>, current: &str) -> Option<String> {
+    if carried == Some(instructions_digest(current).as_str()) {
+        return None;
+    }
+    if current.trim().is_empty() {
+        return carried.map(|_| {
+            "The instructions Halicarnassus gave you earlier in this thread no longer apply."
+                .to_owned()
+        });
+    }
+    Some(format!(
+        "Halicarnassus changed your instructions for this thread. These replace the ones it \
+         gave you earlier:\n\n{current}"
+    ))
 }
 
 /// A turn that can't run: says why, and ends it.
@@ -672,6 +715,8 @@ impl Codex {
                         .filter(|_| !self.no_imports.contains(&config.cwd)),
                 ),
                 own_catalog: config.hal.imported_skills.is_some(),
+                instructions: config.append_system_prompt.clone(),
+                instructions_of: config.resume.clone(),
                 ..Sess::default()
             },
         );
@@ -710,12 +755,12 @@ impl Codex {
         if let Some(model) = config.model.as_ref().filter(|m| m.as_str() != "default") {
             params.insert("model".into(), string(model));
         }
-        // Sent on resume and fork too: what the host appends can change
-        // between sessions (a thread moved out of the background loses its
-        // worker note, a moved one is told so), and a fork is a thread of
-        // its own. Codex (CLI 0.172.0) doesn't apply it on `thread/resume`,
-        // though: the rollout keeps the developer instructions the thread
-        // began with, and no new ones appear.
+        // What the host appends can change between sessions (a thread moved
+        // out of the background loses its worker note, a moved one is told
+        // so), but Codex (CLI 0.172.0) applies it only on `thread/start`: a
+        // resumed or forked thread keeps the instructions it began with.
+        // Changed ones reach it as a note once its thread is up
+        // (`deliver_instructions`).
         if let Some(prompt) = &config.append_system_prompt {
             params.insert("developerInstructions".into(), string(prompt));
         }
@@ -754,7 +799,12 @@ impl Codex {
             sess.queued.push(input);
             return Ok(());
         };
-        if sess.pending.values().any(|purpose| skills::is_setup(purpose)) && sess.turn.is_none() {
+        if sess
+            .pending
+            .values()
+            .any(|purpose| skills::is_setup(purpose) || purpose == "instructions")
+            && sess.turn.is_none()
+        {
             sess.queued.push(input);
             return Ok(());
         }
@@ -859,6 +909,54 @@ impl Codex {
                 emit(id, &failed_turn("send", error));
             } else {
                 emit(id, &[Event::CommandFailed { command: "start".into(), error }]);
+            }
+        }
+    }
+
+    /// Give a resumed or forked thread the host's instructions when they
+    /// differ from the ones it last received (Codex keeps those), as a
+    /// developer message added to its history, and record them as its own.
+    /// Whether a note went out (its answer then runs the queued input).
+    fn deliver_instructions(&mut self, id: &str) -> bool {
+        let Some(sess) = self.sessions.get(id) else {
+            return false;
+        };
+        let Some(thread) = sess.thread.clone() else {
+            return false;
+        };
+        let current = sess.instructions.clone().unwrap_or_default();
+        let digest = instructions_digest(&current);
+        let note = sess.instructions_of.as_ref().and_then(|of| {
+            let carried = host::kv_get(&instructions_key(of));
+            instructions_note(carried.as_deref(), &current)
+        });
+        // Recorded before the note is answered, on purpose: retrying would
+        // fail on every resume with a Codex that lacks `thread/inject_items`.
+        let key = instructions_key(&thread);
+        if host::kv_get(&key).as_deref() != Some(digest.as_str()) {
+            host::kv_set(&key, Some(&digest));
+        }
+        let Some(note) = note else {
+            return false;
+        };
+        let message = object([
+            ("type", string("message")),
+            ("role", string("developer")),
+            (
+                "content",
+                Value::Array(vec![object([
+                    ("type", string("input_text")),
+                    ("text", string(&note)),
+                ])]),
+            ),
+        ]);
+        let params =
+            object([("threadId", string(&thread)), ("items", Value::Array(vec![message]))]);
+        match self.request(id, "instructions", "thread/inject_items", params) {
+            Ok(_) => true,
+            Err(err) => {
+                host::log(&format!("[codex] instructions note for {id}: {err}"));
+                false
             }
         }
     }
@@ -1103,6 +1201,12 @@ impl Codex {
                 }
                 Vec::new()
             }
+            // The thread works without it: say so, and run what waited.
+            "instructions" => {
+                host::log(&format!("[codex] instructions note for {id}: {error}"));
+                self.flush(id);
+                vec![Event::CommandFailed { command: purpose.to_owned(), error }]
+            }
             // Nothing will run: end the turn the thread is waiting on.
             "thread" | "turn" => {
                 sess.turn = None;
@@ -1202,8 +1306,16 @@ impl Codex {
                     permission_mode: sess.mode,
                     skills: sess.skill_paths.keys().cloned().collect(),
                 });
-                self.flush(id);
+                // Queued input waits for the note: a turn started meanwhile
+                // might not see it.
+                if !self.deliver_instructions(id) {
+                    self.flush(id);
+                }
                 event.into_iter().collect()
+            }
+            "instructions" => {
+                self.flush(id);
+                Vec::new()
             }
             "turn" => {
                 if let Some(turn) = result.get("turn").and_then(|t| str_field(t, "id")) {
@@ -2414,6 +2526,33 @@ export_plugin!(Codex, worker: recorded::Recorded);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_instructions_get_a_note_once() {
+        let old = instructions_digest("Report to your coordinator.");
+        let note = instructions_note(Some(&old), "Moved from /Users/me/old.");
+        assert!(note.is_some_and(|n| n.ends_with("\n\nMoved from /Users/me/old.")));
+        // Recorded as delivered, the same instructions say nothing again.
+        let now = instructions_digest("Moved from /Users/me/old.");
+        assert_eq!(instructions_note(Some(&now), "Moved from /Users/me/old."), None);
+        // Unknown (a thread from before the record): they're sent.
+        assert!(instructions_note(None, "Moved from /Users/me/old.").is_some());
+    }
+
+    #[test]
+    fn instructions_taken_away_are_withdrawn() {
+        let old = instructions_digest("Report to your coordinator.");
+        assert!(instructions_note(Some(&old), "").is_some_and(|n| n.contains("no longer apply")));
+        assert_eq!(instructions_note(None, ""), None);
+        assert_eq!(instructions_note(Some(&instructions_digest("")), ""), None);
+    }
+
+    #[test]
+    fn instructions_digest_is_stable() {
+        // Stored across builds: it must never change for the same text.
+        assert_eq!(instructions_digest(""), "cbf29ce484222325");
+        assert_eq!(instructions_digest("a"), "af63dc4c8601ec8c");
+    }
 
     #[test]
     fn session_and_mcp_environment_values_stay_out_of_argv() {
