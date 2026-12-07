@@ -488,6 +488,18 @@ pub fn boot_id() -> &'static str {
     })
 }
 
+/// The binary this process started from, noted at launch (`main` reads it
+/// first). Restarting runs whatever is at that path now. On Linux
+/// `current_exe` reads `/proc/self/exe`, which follows the file when an
+/// update moves the install aside, so it's asked before anything is moved.
+static LAUNCHED_FROM: LazyLock<Result<PathBuf, String>> = LazyLock::new(|| {
+    std::env::current_exe().map_err(|err| format!("Can't find the app's binary: {err}"))
+});
+
+pub fn launched_from() -> Result<PathBuf, String> {
+    LAUNCHED_FROM.clone()
+}
+
 /// Whether this run is a restart in place.
 pub fn restarted() -> bool {
     RECEIVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
@@ -952,8 +964,7 @@ fn restart_inner(
     reply_flushed: Option<futures::channel::oneshot::Receiver<()>>,
     cx: &mut App,
 ) -> Result<(), String> {
-    let exe =
-        std::env::current_exe().map_err(|err| format!("Can't find the app's binary: {err}"))?;
+    let exe = launched_from()?;
     if !exe.is_file() {
         return Err(format!("There's no binary at {} (is a build still running?).", exe.display()));
     }

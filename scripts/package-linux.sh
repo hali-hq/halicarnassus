@@ -10,6 +10,9 @@
 #   share/halicarnassus/plugins/       plugin sources and their prebuilt .wasm
 #                                      (src/plugins/manager.rs, builtin_root)
 #   share/halicarnassus/halicarnassus.service   a systemd user unit
+#   VERSION                            the app's version: the updater replaces
+#                                      only a folder whose VERSION is its own
+#                                      (src/updater.rs, verify_install)
 # No Rust toolchain is needed to run it: the plugins ship built, and each
 # machine compiles them to native code once, into its data folder.
 # Prints the tarball's path last.
@@ -33,6 +36,9 @@ rsync -a --exclude target --exclude .DS_Store plugins/ "$share/plugins/"
 # After the sources, so the prebuilt components stay newer than them.
 cp plugins/target/wasm32-wasip2/release/*.wasm "$share/plugins/target/wasm32-wasip2/release/"
 cp scripts/linux/halicarnassus.service "$share/"
+# As build.rs names it: the release's, else Cargo.toml's.
+version=${HAL_RELEASE_VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)}
+printf '%s\n' "$version" > "$out/VERSION"
 tarball=build/Halicarnassus-linux-$arch.tar.gz
 # tar keeps modification times, as the .wasm-newer-than-sources check needs.
 tar -C build -czf "$tarball" halicarnassus

@@ -28,6 +28,13 @@
 //! A copy built from a source tree never updates itself: that's what
 //! `scripts/install.sh` is for.
 //!
+//! On Linux the same goes for a release unpacked from its tarball
+//! (`scripts/package-linux.sh`): the `halicarnassus/` folder takes the
+//! bundle's place (`.halicarnassus.new`, `.halicarnassus.old` beside it). Only
+//! a folder laid out as the tarball has it, with a `VERSION` file naming the
+//! running build, is replaced ([`verify_install`]); any other copy says why in
+//! `hal update` and is left alone.
+//!
 //! Requests go through `curl` (always on macOS) without authentication, since
 //! the releases repository is public. A download through our own client isn't
 //! quarantined, so the ad-hoc signed build runs without Gatekeeper asking.
@@ -77,6 +84,13 @@ const CONFIRM_AFTER: Duration = Duration::from_secs(15);
 const ONBOARDING: &str = "hal.onboarding/";
 /// The ledger, in the data folder.
 const LEDGER: &str = "update.json";
+/// The folder a Linux release unpacks to, which an update replaces.
+const INSTALL_DIR: &str = "halicarnassus";
+/// The app's binary, inside what an update replaces.
+const BINARY: &str =
+    if cfg!(target_os = "macos") { "Contents/MacOS/halicarnassus" } else { "bin/halicarnassus" };
+/// macOS always has curl here; elsewhere it's wherever `PATH` has it.
+const CURL: &str = if cfg!(target_os = "macos") { "/usr/bin/curl" } else { "curl" };
 
 /// A release of the app.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,7 +102,8 @@ pub struct Release {
     pub notes: String,
     /// When it was published ("2026-11-24T10:00:00Z").
     pub published: String,
-    /// Where its zip for this Mac is (an API URL), if it has one.
+    /// Where its archive for this machine is (an API URL), if it has one:
+    /// the macOS zip or the Linux tarball ([`asset_name`]).
     asset: Option<String>,
 }
 
@@ -136,16 +151,18 @@ struct Updates {
     waiting: bool,
     /// When [`start`] ran: how long the app has been quiet, before any input.
     started: Option<Instant>,
+    /// Why this copy can't replace itself, when it can't ([`install_root`]).
+    blocked: Option<String>,
 }
 
 impl Global for Updates {}
 
-/// Whether this copy updates itself: a macOS release build, not running
-/// from a source tree (or any copy, with the testing hook). Updates replace
-/// the `.app` bundle, so a Linux release is updated by unpacking a new one.
+/// Whether this copy updates itself: a macOS or Linux release build, not
+/// running from a source tree (or any copy, with the testing hook). Whether
+/// its files can be replaced is [`install_root`]'s to say.
 pub fn supported() -> bool {
     test_feed().is_some()
-        || (cfg!(target_os = "macos")
+        || (cfg!(any(target_os = "macos", target_os = "linux"))
             && !RELEASE_VERSION.is_empty()
             && !manager::running_from_source())
 }
@@ -179,8 +196,15 @@ pub fn start(cx: &mut App) {
     }
     cx.default_global::<Updates>().started = Some(Instant::now());
     cx.spawn(async move |cx| {
-        let ledger = cx.background_spawn(async move { Ledger::read() }).await;
-        cx.update(|cx| after_boot(&ledger, cx));
+        let (ledger, blocked) =
+            cx.background_spawn(async move { (Ledger::read(), install_root().err()) }).await;
+        cx.update(|cx| {
+            if let Some(why) = &blocked {
+                log!("[updater] {why}");
+            }
+            change(cx, |u| u.blocked = blocked);
+            after_boot(&ledger, cx);
+        });
         if ledger.pending.is_none() {
             cx.background_spawn(async move { tidy() }).await;
             return;
@@ -237,15 +261,20 @@ pub fn check(cx: &mut App) -> Task<()> {
                 }
             });
             let Some(newer) = cx.default_global::<Updates>().newer.clone() else { return };
-            // One that failed to start here before waits for the user's say.
+            // One that failed to start here before waits for the user's say,
+            // and a copy that can't be replaced doesn't download it at all.
             let automatic = install_mode() == UpdateInstall::Automatic
                 && newer.asset.is_some()
-                && skip.as_deref() != Some(newer.version.as_str());
+                && skip.as_deref() != Some(newer.version.as_str())
+                && cx.default_global::<Updates>().blocked.is_none();
             if automatic {
                 download(newer, cx);
                 return;
             }
-            offer(&newer, Offer::Out, cx);
+            // Installing would only fail with the reason `hal update` gives.
+            if cx.default_global::<Updates>().blocked.is_none() {
+                offer(&newer, Offer::Out, cx);
+            }
         })
     })
 }
@@ -324,27 +353,74 @@ fn install_inner(
             asset_name()
         ));
     }
-    bundle_path()?;
+    install_path()?;
+    if let Some(why) = &state.blocked {
+        return Err(why.clone());
+    }
     state.restart_now = true;
     download(release, cx);
     Ok(())
 }
 
-/// This copy's app bundle, which an update replaces.
-fn bundle_path() -> Result<PathBuf, String> {
-    let app = crate::instance::app_path();
-    if app.extension().is_none_or(|e| e != "app") {
-        return Err(format!("{} isn't an app bundle: it can't be replaced.", app.display()));
+/// What an update replaces: this copy's app bundle on macOS, the folder its
+/// `bin/` is in elsewhere. Only the path: [`verify_install`] looks at it.
+fn install_path() -> Result<PathBuf, String> {
+    if cfg!(target_os = "macos") {
+        let app = crate::instance::app_path();
+        if app.extension().is_none_or(|e| e != "app") {
+            return Err(format!("{} isn't an app bundle: it can't be replaced.", app.display()));
+        }
+        return Ok(app);
     }
-    Ok(app)
+    let exe = crate::handoff::launched_from()?;
+    exe.parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("{} isn't in a release's bin/ folder.", exe.display()))
+}
+
+/// That `root` holds this very release, as its download unpacks: the only
+/// copy an update may replace, or tidy beside. Bundles are checked by their
+/// path alone. Reads the disk.
+fn verify_install(root: &Path) -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return Ok(());
+    }
+    let checked = if root.file_name().is_some_and(|n| n == INSTALL_DIR) {
+        check_layout(root, VERSION)
+    } else {
+        Err(format!("it isn't a folder named {INSTALL_DIR}"))
+    };
+    checked.map_err(|why| {
+        format!(
+            "{} isn't a release install that can update itself ({why}): unpack a newer \
+             release from https://github.com/{REPO}/releases over it.",
+            root.display()
+        )
+    })
+}
+
+/// [`install_path`], once [`verify_install`] passes it. On a background thread.
+fn install_root() -> Result<PathBuf, String> {
+    let root = install_path()?;
+    verify_install(&root)?;
+    Ok(root)
 }
 
 /// Download `release` and stage it next to the app (`Phase::Ready`). Then
 /// apply it at once if the user asked to install, else once the app is idle.
 fn download(release: Release, cx: &mut App) {
-    let (Some(asset), Ok(app)) = (release.asset.clone(), bundle_path()) else {
+    let Some(asset) = release.asset.clone() else {
         cx.default_global::<Updates>().restart_now = false;
         return;
+    };
+    let app = match install_path() {
+        Ok(app) => app,
+        Err(err) => {
+            cx.default_global::<Updates>().restart_now = false;
+            change(cx, |u| u.error = Some(err));
+            return;
+        }
     };
     change(cx, |u| {
         u.phase = Phase::Downloading;
@@ -386,7 +462,7 @@ fn apply(cx: &mut App) {
     let Some(release) = state.newer.clone().filter(|_| state.phase == Phase::Ready) else {
         return;
     };
-    let Ok(app) = bundle_path() else { return };
+    let Ok(app) = install_path() else { return };
     state.restart_now = false;
     change(cx, |u| u.phase = Phase::Applying);
     // Its "ready" toast: what it offered is happening.
@@ -600,7 +676,10 @@ pub fn phase_name(phase: Phase) -> &'static str {
 /// `hal update`'s report.
 pub fn describe(cx: &App) -> String {
     let status = status(cx);
-    if !status.supported && !cfg!(target_os = "macos") && !RELEASE_VERSION.is_empty() {
+    if !status.supported
+        && !cfg!(any(target_os = "macos", target_os = "linux"))
+        && !RELEASE_VERSION.is_empty()
+    {
         return format!(
             "Halicarnassus {VERSION} doesn't update itself on this system: unpack a newer \
              release from https://github.com/{REPO}/releases over it."
@@ -624,6 +703,9 @@ pub fn describe(cx: &App) -> String {
         None if status.checked.is_some() => "newer: none, up to date".to_owned(),
         None => "newer: not checked yet".to_owned(),
     });
+    if let Some(why) = cx.try_global::<Updates>().and_then(|u| u.blocked.as_ref()) {
+        lines.push(format!("can't install: {why}"));
+    }
     if let Some(err) = &status.error {
         lines.push(format!("error: {err}"));
     }
@@ -885,7 +967,7 @@ pub fn guard_boot() {
 /// only on failure.
 fn roll_back(mut ledger: Ledger, pending: Pending) -> Result<(), String> {
     log!("[updater] {} didn't start last time: going back to {}", pending.to, pending.from);
-    let exe = Path::new("Contents/MacOS/halicarnassus");
+    let exe = Path::new(BINARY);
     if !pending.previous.join(exe).is_file() {
         // Nothing to go back to: stop trying, and stay.
         ledger.write()?;
@@ -979,13 +1061,14 @@ fn confirm(remove: bool) {
 /// With no update pending, what an earlier one left beside the app: the app
 /// it replaced, and one that failed to start. On a background thread.
 fn tidy() {
-    let Ok(app) = bundle_path() else { return };
-    for leftover in [sibling(&app, "old"), sibling(&app, "bad")] {
+    let Ok(app) = install_root() else { return };
+    for leftover in [sibling(&app, "old"), sibling(&app, "bad"), sibling(&app, "unpacking")] {
         clear(&leftover);
     }
 }
 
-/// `.<name>.app.<what>` next to `app`.
+/// `.<name>.<what>` next to `app` (`.Halicarnassus.app.new`,
+/// `.halicarnassus.new`).
 fn sibling(app: &Path, what: &str) -> PathBuf {
     let name = app.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     app.with_file_name(format!(".{name}.{what}"))
@@ -993,13 +1076,17 @@ fn sibling(app: &Path, what: &str) -> PathBuf {
 
 // ---- Releases ----------------------------------------------------------------
 
-/// The zip a release carries for this Mac (`release.yml` names it).
+/// The archive a release carries for this machine (`release.yml` names it).
 fn asset_name() -> String {
     let arch = match std::env::consts::ARCH {
         "aarch64" => "arm64",
         other => other,
     };
-    format!("Halicarnassus-macos-{arch}.zip")
+    if cfg!(target_os = "macos") {
+        format!("Halicarnassus-macos-{arch}.zip")
+    } else {
+        format!("Halicarnassus-linux-{arch}.tar.gz")
+    }
 }
 
 /// A release as GitHub's API describes it.
@@ -1113,7 +1200,7 @@ fn curl(url: &str, accept: &str, output: Option<&Path>) -> Result<Vec<u8>, Fetch
         quoted(&format!("Accept: {accept}"))?,
         quoted(&format!("Halicarnassus/{VERSION}"))?,
     );
-    let mut cmd = Command::new("/usr/bin/curl");
+    let mut cmd = Command::new(CURL);
     cmd.args(["--silent", "--show-error", "--fail", "--location", "--max-time"])
         .arg(if output.is_some() { "900" } else { "30" })
         .args(["--config", "-"]);
@@ -1125,7 +1212,7 @@ fn curl(url: &str, accept: &str, output: Option<&Path>) -> Result<Vec<u8>, Fetch
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| FetchError::Other(format!("couldn't run curl: {err}")))?;
+        .map_err(|err| FetchError::Other(couldnt_run("curl", &err)))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(config.as_bytes())
@@ -1144,12 +1231,21 @@ fn curl(url: &str, accept: &str, output: Option<&Path>) -> Result<Vec<u8>, Fetch
     Ok(out.stdout)
 }
 
+/// Why `program` didn't start: most likely, it isn't installed.
+fn couldnt_run(program: &str, err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        format!("{program} isn't installed: updates need it")
+    } else {
+        format!("couldn't run {program}: {err}")
+    }
+}
+
 fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
     let out = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .output()
-        .map_err(|err| format!("couldn't run {program}: {err}"))?;
+        .map_err(|err| couldnt_run(program, &err))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -1159,12 +1255,14 @@ fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
 
 // ---- Installing ----------------------------------------------------------------
 
-/// Download the zip at `asset`, check it holds `version` of the app, and
-/// stage that next to the bundle at `app` (`.<name>.app.new`), for [`swap`].
+/// Download the archive at `asset` (the macOS zip or the Linux tarball),
+/// check it holds `version` of the app, and stage that next to what it
+/// replaces at `app` (`.<name>.app.new`, `.halicarnassus.new`), for [`swap`].
 /// One staged by an earlier run is kept. On a background thread.
 fn stage(asset: &str, version: &str, app: &Path) -> Result<(), String> {
+    verify_install(app)?;
     let incoming = sibling(app, "new");
-    if check_bundle(&incoming, version).is_ok() {
+    if check_build(&incoming, version).is_ok() {
         return Ok(());
     }
     let dir = crate::store::data_dir().join("updates");
@@ -1191,6 +1289,9 @@ const LSREGISTER: &str = "/System/Library/Frameworks/CoreServices.framework/Fram
                           LaunchServices.framework/Support/lsregister";
 
 fn download_and_stage(asset: &str, version: &str, app: &Path, dir: &Path) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return download_and_unpack(asset, version, app, dir);
+    }
     let zip = dir.join("update.zip");
     curl(asset, "application/octet-stream", Some(&zip)).map_err(FetchError::into_message)?;
     let unpacked = dir.join("unpacked");
@@ -1218,7 +1319,7 @@ fn download_and_stage(asset: &str, version: &str, app: &Path, dir: &Path) -> Res
 /// itself (see [`guard_boot`]). On a background thread.
 fn swap(version: &str, app: &Path) -> Result<(), String> {
     let incoming = sibling(app, "new");
-    check_bundle(&incoming, version)
+    check_build(&incoming, version)
         .map_err(|err| format!("the downloaded update isn't whole any more ({err})"))?;
     let outgoing = sibling(app, "old");
     clear(&outgoing);
@@ -1252,7 +1353,9 @@ fn swap(version: &str, app: &Path) -> Result<(), String> {
         return Err(format!("couldn't put the new app at {}: {err}", app.display()));
     }
     // Tell Launch Services (and so Spotlight) about the new build.
-    if let Err(err) = run(LSREGISTER, &["-f".as_ref(), app.as_os_str()]) {
+    if cfg!(target_os = "macos")
+        && let Err(err) = run(LSREGISTER, &["-f".as_ref(), app.as_os_str()])
+    {
         log!("[updater] {err}");
     }
     Ok(())
@@ -1270,6 +1373,59 @@ fn find_app(dir: &Path) -> Result<PathBuf, String> {
         (Some(app), None) => Ok(app),
         _ => Err("the download doesn't hold exactly one app".to_owned()),
     }
+}
+
+/// Linux: download the tarball at `asset` into `dir` and unpack it beside
+/// the install at `root` (so its modes and modification times stay, and the
+/// swap is renames on one volume), then stage its `halicarnassus/` as
+/// `.halicarnassus.new` once it checks out.
+fn download_and_unpack(asset: &str, version: &str, root: &Path, dir: &Path) -> Result<(), String> {
+    let tarball = dir.join("update.tar.gz");
+    curl(asset, "application/octet-stream", Some(&tarball)).map_err(FetchError::into_message)?;
+    let unpacking = sibling(root, "unpacking");
+    clear(&unpacking);
+    std::fs::create_dir(&unpacking).map_err(|err| {
+        let parent = root.parent().unwrap_or(root);
+        format!("can't write next to the install in {}: {err}", parent.display())
+    })?;
+    let result =
+        run("tar", &["-xzf".as_ref(), tarball.as_os_str(), "-C".as_ref(), unpacking.as_os_str()])
+            .and_then(|()| {
+                let new = unpacking.join(INSTALL_DIR);
+                check_layout(&new, version)
+                    .map_err(|why| format!("the download isn't whole: {why}"))?;
+                let incoming = sibling(root, "new");
+                clear(&incoming);
+                std::fs::rename(&new, &incoming)
+                    .map_err(|err| format!("couldn't stage it at {}: {err}", incoming.display()))
+            });
+    clear(&unpacking);
+    result
+}
+
+/// That `dir` holds a whole build of `version`: the bundle on macOS, the
+/// release's folder elsewhere.
+fn check_build(dir: &Path, version: &str) -> Result<(), String> {
+    if cfg!(target_os = "macos") { check_bundle(dir, version) } else { check_layout(dir, version) }
+}
+
+/// That `root` is laid out as a Linux release's `halicarnassus/` folder
+/// (`scripts/package-linux.sh`) of `version`.
+fn check_layout(root: &Path, version: &str) -> Result<(), String> {
+    for file in ["bin/halicarnassus", "bin/hal"] {
+        if !root.join(file).is_file() {
+            return Err(format!("{file} is missing"));
+        }
+    }
+    if !root.join("share/halicarnassus/plugins").is_dir() {
+        return Err("share/halicarnassus/plugins is missing".to_owned());
+    }
+    let found = std::fs::read_to_string(root.join("VERSION"))
+        .map_err(|err| format!("its VERSION doesn't read: {err}"))?;
+    if found.trim() != version {
+        return Err(format!("its VERSION says {:?}, not {version}", found.trim()));
+    }
+    Ok(())
 }
 
 /// That `app` is a whole bundle of `version`.
@@ -1358,6 +1514,62 @@ mod tests {
     }
 
     #[test]
+    fn a_linux_install_and_its_leftovers_sit_beside_each_other() {
+        let root = Path::new("/home/me/.local/opt/halicarnassus");
+        assert_eq!(sibling(root, "new"), Path::new("/home/me/.local/opt/.halicarnassus.new"));
+        assert_eq!(sibling(root, "old"), Path::new("/home/me/.local/opt/.halicarnassus.old"));
+        assert_eq!(
+            sibling(root, "unpacking"),
+            Path::new("/home/me/.local/opt/.halicarnassus.unpacking")
+        );
+    }
+
+    #[test]
+    fn the_asset_is_this_systems_archive() {
+        let name = asset_name();
+        if cfg!(target_os = "macos") {
+            assert!(name.starts_with("Halicarnassus-macos-") && name.ends_with(".zip"), "{name}");
+        } else {
+            assert!(
+                name.starts_with("Halicarnassus-linux-") && name.ends_with(".tar.gz"),
+                "{name}"
+            );
+        }
+        assert!(!name.contains("aarch64"), "release.yml calls it arm64: {name}");
+    }
+
+    #[test]
+    fn only_a_whole_release_folder_of_the_version_passes() {
+        let dir = std::env::temp_dir()
+            .join(format!("hal-updater-test-{}", std::process::id()))
+            .join(INSTALL_DIR);
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::create_dir_all(dir.join("share/halicarnassus/plugins")).unwrap();
+        std::fs::write(dir.join("bin/halicarnassus"), "").unwrap();
+        assert!(check_layout(&dir, "0.2.0").unwrap_err().contains("bin/hal "), "hal missing");
+        std::fs::write(dir.join("bin/hal"), "").unwrap();
+        assert!(check_layout(&dir, "0.2.0").unwrap_err().contains("VERSION"), "no VERSION");
+        std::fs::write(dir.join("VERSION"), "0.1.0\n").unwrap();
+        assert!(check_layout(&dir, "0.2.0").unwrap_err().contains("0.1.0"), "another version");
+        std::fs::write(dir.join("VERSION"), "0.2.0\n").unwrap();
+        assert_eq!(check_layout(&dir, "0.2.0"), Ok(()));
+        std::fs::remove_dir_all(dir.join("share")).unwrap();
+        assert!(check_layout(&dir, "0.2.0").unwrap_err().contains("plugins"));
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_outside_a_release_folder_is_left_alone() {
+        let err = verify_install(Path::new("/usr/local")).unwrap_err();
+        assert!(err.contains("isn't a folder named halicarnassus"), "{err}");
+        assert!(err.contains("/usr/local"), "{err}");
+    }
+
+    #[test]
     fn the_toast_says_when_the_update_goes_in() {
         let (title, body) = offer_text("0.2.0", Offer::Ready);
         assert_eq!(title, "Halicarnassus 0.2.0 is ready");
@@ -1440,7 +1652,7 @@ mod tests {
             net::TcpListener,
         };
 
-        if !Path::new("/usr/bin/curl").is_file() {
+        if Command::new(CURL).arg("--version").output().is_err() {
             return;
         }
 

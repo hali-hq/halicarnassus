@@ -17,12 +17,47 @@ export PATH="$HOME/.local/opt/halicarnassus/bin:$PATH"   # add to your shell's p
 ```
 
 No Rust is needed: the plugins ship built, and the app compiles them for
-this machine on its first start (a few seconds). It doesn't update itself on
-Linux: unpack a newer release over the old one, then restart it with
-`systemctl --user restart halicarnassus` (or stop and start it). `hal
-restart` doesn't pick up a new release unpacked over the running one.
-Stopping it (`systemctl --user stop`, Ctrl-C) saves everything first, as
-quitting the Mac app does.
+this machine on its first start (a few seconds). Stopping it (`systemctl
+--user stop`, Ctrl-C) saves everything first, as quitting the Mac app does.
+
+Unpack it somewhere you can write to, as your own user (like
+`~/.local/opt`): it updates itself by replacing that folder. It needs `curl`
+and `tar` on the `PATH`.
+
+## Updates
+
+It looks for a newer release a minute after it starts and every 4 hours.
+A newer one is downloaded at once, unpacked next to the install
+(`.halicarnassus.new`), and goes in once nobody is using the server (two
+minutes without input, nothing waiting for an answer): the folder is
+swapped and the app restarts in place. Threads, agents and terminals keep
+running and the process keeps its PID, so systemd doesn't notice; paired
+phones and computers drop off for a few seconds and reconnect.
+
+`hal update` shows what it found and why it can't install, if it can't;
+`hal update install` puts a newer release in now, and `hal update
+install-mode ask` makes it wait for that. `hal update channel off` stops
+looking.
+
+It only replaces a folder as the release unpacks it: named `halicarnassus`,
+with `bin/halicarnassus`, `bin/hal`, `share/halicarnassus/plugins` and a
+`VERSION` file naming the running version. Releases from before updates
+came to Linux have no `VERSION`: unpack a newer one over them once by hand
+and restart it (`systemctl --user restart halicarnassus`). A binary copied
+elsewhere never updates itself.
+
+The replaced folder is kept as `.halicarnassus.old` until the new version
+has run for 15 seconds. If the new one doesn't start, it goes back the next
+time it's launched: under systemd (`Restart=on-failure`), that's 5 seconds
+later; run by hand, it's when you start it again. That version then doesn't
+install by itself again (`hal update install` still installs it). If even
+that fails, put the old folder back yourself:
+
+```sh
+cd ~/.local/opt
+mv halicarnassus halicarnassus.broken && mv .halicarnassus.old halicarnassus
+systemctl --user restart halicarnassus
+```
 
 Install and sign in to the agents you want to use (Claude Code, Codex…) as
 the same user, the way you would on a laptop.

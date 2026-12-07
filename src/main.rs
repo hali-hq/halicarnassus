@@ -89,6 +89,8 @@ fn main() {
     handoff::take_from_env();
     // Latched now: what was handed over goes once the app has started.
     let _boot = handoff::boot_id();
+    // Before an update can move the install aside (see `launched_from`).
+    let _exe = handoff::launched_from();
     install_panic_log();
     // Before anything touches the data folder (stopping "leftover" sessions
     // would stop the other copy's).
