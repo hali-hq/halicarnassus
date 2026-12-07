@@ -32,6 +32,14 @@ pub const NAME: &str = "conversations.sqlite";
 const HANDBACK: &str = "[Subagent hand-back]";
 const REQUIRES_ACCOUNTS: &str = "requires:accounts";
 
+/// Older builds check, before restarting in place into a new binary, that
+/// it contains this marker for every `requires:<feature>` the store has.
+/// This build opens stores marked `requires:accounts`, so it carries the
+/// marker, or such a build would refuse to restart into it. It can go once
+/// no build from before the simple accounts (#438) is still running.
+#[used]
+static FEATURE_MARKERS: [&str; 1] = ["hal-store-feature=accounts;"];
+
 pub(super) const TURNS_SCHEMA: &str = "CREATE TABLE turns(
   thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
   turn_index INTEGER NOT NULL,
