@@ -330,7 +330,7 @@ fn summary(
         provider,
         started: t.has_started(),
         account: (t.effective_provider(cx).as_deref() == Some(crate::agent::CLAUDE))
-            .then(|| crate::claude::accounts::remote_account(t.account.as_deref(), cx))
+            .then(|| t.remote_account(cx))
             .flatten(),
         mode: Some(mode(t.mode)),
         context: t.context.as_ref().map(context),

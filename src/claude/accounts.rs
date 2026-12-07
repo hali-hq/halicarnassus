@@ -1,8 +1,8 @@
 //! Claude accounts, as the Claude plugin publishes them: a name and a config
-//! folder each. A thread runs on its account's folder; one that names none,
-//! or one that's gone, runs on the default.
+//! folder each. A thread runs on its account's folder, pinned at its first
+//! launch ([`Accounts::pin`]); one whose account is gone runs on the default.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::App;
 use serde::Deserialize;
@@ -37,6 +37,18 @@ impl Accounts {
     pub fn resolve(&self, id: Option<&str>) -> Option<&Account> {
         let find = |id: &str| self.list.iter().find(|a| a.id == id);
         id.and_then(find).or_else(|| find(&self.default)).or_else(|| self.list.first())
+    }
+
+    /// The account a thread naming `id` is pinned to: `id` itself when set,
+    /// else the account whose folder `last` (the folder its session last ran
+    /// in) is, else the default. Changing the default never moves a thread
+    /// that has run: only one with no account and no folder yet takes it.
+    pub fn pin(&self, id: Option<&str>, last: Option<&Path>) -> Option<String> {
+        if let Some(id) = id {
+            return Some(id.to_owned());
+        }
+        let ran_in = |a: &&Account| last.is_some_and(|l| config_dir::expand(&a.dir) == l);
+        self.list.iter().find(ran_in).or_else(|| self.resolve(None)).map(|a| a.id.clone())
     }
 
     /// [`for_remote`] of this list.
@@ -80,11 +92,16 @@ pub fn for_remote(cx: &App, value: impl Fn(&str) -> String) -> Vec<hal_remote_pr
     published(cx).map(|a| a.for_remote(value)).unwrap_or_default()
 }
 
-/// The account a thread naming `id` runs on, as a remote client sees it:
-/// none unless there's more than one.
-pub fn remote_account(id: Option<&str>, cx: &App) -> Option<hal_remote_proto::Account> {
+/// The account a thread naming `id`, whose session last ran in `last`, runs
+/// on ([`Accounts::pin`]), as a remote client sees it: none unless there's
+/// more than one.
+pub fn remote_account(
+    id: Option<&str>,
+    last: Option<&Path>,
+    cx: &App,
+) -> Option<hal_remote_proto::Account> {
     let accounts = published(cx).filter(|a| a.list.len() > 1)?;
-    accounts.resolve(id).map(Account::to_proto)
+    accounts.resolve(accounts.pin(id, last).as_deref()).map(Account::to_proto)
 }
 
 /// The list the Claude plugin published, if it's running.
@@ -92,6 +109,13 @@ pub fn published(cx: &App) -> Option<Accounts> {
     let values = crate::plugins::channels::published(CHANNEL, None, cx);
     let value = values.iter().find(|v| v.plugin == crate::agent::CLAUDE)?;
     serde_json::from_str(&value.value).ok()
+}
+
+/// The account a thread naming `account`, whose session last ran in `last`,
+/// is pinned to ([`Accounts::pin`]); none while the Claude plugin isn't
+/// publishing a list.
+pub fn pinned(account: Option<&str>, last: Option<&Path>, cx: &App) -> Option<String> {
+    published(cx).and_then(|accounts| accounts.pin(account, last))
 }
 
 /// The config folder a thread on `account` runs in.
@@ -126,5 +150,23 @@ mod tests {
         assert_eq!(remote[0].models, ["hal.claude:opus", "hal.claude:qwen3:8b"]);
         assert!(remote[1].models.is_empty());
         assert!(none.for_remote(|m| m.to_owned()).is_empty());
+    }
+
+    /// A thread keeps the account it ran on when the default changes; one
+    /// that never ran takes the default; an explicit account stays.
+    #[test]
+    fn a_thread_is_pinned_where_it_last_ran() {
+        let accounts: Accounts = serde_json::from_str(
+            r#"{"default":"work","list":[
+                {"id":"main","name":"Main","dir":"/a"},
+                {"id":"work","name":"Work","dir":"/b"}]}"#,
+        )
+        .unwrap();
+        let a = Path::new("/a");
+        assert_eq!(accounts.pin(None, Some(a)).as_deref(), Some("main"));
+        assert_eq!(accounts.pin(None, None).as_deref(), Some("work"));
+        assert_eq!(accounts.pin(None, Some(Path::new("/gone"))).as_deref(), Some("work"));
+        assert_eq!(accounts.pin(Some("work"), Some(a)).as_deref(), Some("work"));
+        assert_eq!(Accounts::default().pin(None, Some(a)), None);
     }
 }

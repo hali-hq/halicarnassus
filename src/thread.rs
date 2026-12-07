@@ -753,8 +753,9 @@ pub struct Thread {
     /// The Claude config folder the session last ran in (see
     /// `claude::config_dir`).
     claude_config_dir: Option<PathBuf>,
-    /// The Claude account it runs on (`claude::accounts`); `None`, or one
-    /// that's gone: the default.
+    /// The Claude account it runs on (`claude::accounts`). `None` until its
+    /// first Claude launch pins it: read it through [`Thread::account_id`].
+    /// One that's gone: the default.
     pub account: Option<String>,
     /// Messages steered or queued, not yet in the transcript.
     pub outbox: Vec<Outgoing>,
@@ -2772,9 +2773,30 @@ impl Thread {
         id
     }
 
+    /// The Claude account it runs on: the one it names, else the one it's
+    /// pinned to at its next launch ([`accounts::pinned`]).
+    pub fn account_id(&self, cx: &App) -> Option<String> {
+        accounts::pinned(self.account.as_deref(), self.claude_config_dir.as_deref(), cx)
+    }
+
+    /// Store [`Thread::account_id`] if it names no account yet, so a new
+    /// default doesn't move it (#489).
+    fn pin_account(&mut self, cx: &App) {
+        if self.account.is_none() {
+            self.account = self.account_id(cx);
+            self.persist_dirty |= self.account.is_some();
+        }
+    }
+
+    /// The account it runs on, as a remote client sees it
+    /// ([`accounts::remote_account`]).
+    pub fn remote_account(&self, cx: &App) -> Option<hal_remote_proto::Account> {
+        accounts::remote_account(self.account.as_deref(), self.claude_config_dir.as_deref(), cx)
+    }
+
     /// The Claude config folder its account runs in (`claude::accounts`).
     fn claude_dir(&self, cx: &App) -> PathBuf {
-        accounts::dir_for(self.account.as_deref(), cx)
+        accounts::dir_for(self.account_id(cx).as_deref(), cx)
     }
 
     /// The Claude session a new process would resume, if its transcript
@@ -3941,7 +3963,7 @@ impl Thread {
     /// folder in the background, and then the account is set. If the copy
     /// fails, it says so and stays on the account it was on.
     pub fn set_account(&mut self, account: Option<String>, cx: &mut Context<Self>) {
-        if self.account == account {
+        if self.account == account || (self.account.is_none() && self.account_id(cx) == account) {
             return;
         }
         let claude = self.provider.as_deref() == Some(agent::CLAUDE);
@@ -4347,6 +4369,9 @@ impl Thread {
                     true,
                 );
             }
+        }
+        if provider == agent::CLAUDE {
+            self.pin_account(cx);
         }
         let claude_dir = (provider == agent::CLAUDE).then(|| self.claude_dir(cx));
         let drawing_note = crate::instance::drawing_note(&provider, cx);
@@ -5914,6 +5939,54 @@ mod tests {
             meta: Default::default(),
         });
         t
+    }
+
+    /// A thread with no account stays where its session last ran when the
+    /// default changes (#489), and is pinned there, or to the default if it
+    /// never ran, when it launches.
+    #[test]
+    fn changing_the_default_account_moves_no_thread() {
+        let app = gpui::TestAppContext::single();
+        let publish = |default: &str, cx: &mut App| {
+            let list = format!(
+                r#"{{"default":"{default}","list":[{{"id":"main","name":"Main","dir":"/hal-a"}},
+                    {{"id":"work","name":"Work","dir":"/hal-b"}}]}}"#
+            );
+            crate::plugins::channels::publish_for_test(
+                agent::CLAUDE,
+                "hal.claude.accounts/v1",
+                "list",
+                &list,
+                cx,
+            );
+        };
+        app.update(|cx| {
+            publish("main", cx);
+            let ran = cx.new(|_| {
+                let mut t = started_on_claude();
+                t.claude_config_dir = Some("/hal-a".into());
+                t
+            });
+            let fresh = cx.new(|_| started_on_claude());
+            let named = cx.new(|_| {
+                let mut t = started_on_claude();
+                t.account = Some("main".into());
+                t
+            });
+            publish("work", cx);
+            assert_eq!(ran.read(cx).account_id(cx).as_deref(), Some("main"));
+            assert_eq!(ran.read(cx).claude_dir(cx), PathBuf::from("/hal-a"));
+            assert_eq!(fresh.read(cx).account_id(cx).as_deref(), Some("work"));
+            assert_eq!(named.read(cx).account_id(cx).as_deref(), Some("main"));
+            assert_eq!(ran.read(cx).remote_account(cx).map(|a| a.id).as_deref(), Some("main"));
+            // Launching stores it; a named account is left alone.
+            for (thread, pinned) in [(&ran, "main"), (&fresh, "work"), (&named, "main")] {
+                thread.update(cx, |t, cx| t.pin_account(cx));
+                assert_eq!(thread.read(cx).account.as_deref(), Some(pinned));
+            }
+            publish("main", cx);
+            assert_eq!(fresh.read(cx).account_id(cx).as_deref(), Some("work"));
+        });
     }
 
     /// Moving to another account copies the session into its folder

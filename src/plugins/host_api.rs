@@ -898,7 +898,7 @@ impl Host for HostState {
         self.reads("thread-account", &[Topic::Threads], Read::Thread(&thread));
         let cx = self.app();
         let thread = app_state::get(cx).read(cx).thread(&thread, cx)?;
-        thread.read(cx).account.clone()
+        thread.read(cx).account_id(cx)
     }
     fn rename_thread(&mut self, thread: String, title: String) {
         self.effects.push(Effect::RenameThread(thread, title));

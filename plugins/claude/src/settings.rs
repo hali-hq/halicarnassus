@@ -302,9 +302,9 @@ impl Settings {
             .child(settings_heading("Accounts", hl == Some("accounts")))
             .child(note(
                 "Each account is a Claude Code config folder (CLAUDE_CONFIG_DIR) with its own \
-                 login, settings and sessions. New threads start on the default; pick another \
-                 in the model menu. To log in to a new folder, run \
-                 `CLAUDE_CONFIG_DIR=<folder> claude` in a terminal.",
+                 login, settings and sessions. New threads start on the default, and changing it \
+                 doesn't move existing ones; pick another in the model menu. To log in to a \
+                 new folder, run `CLAUDE_CONFIG_DIR=<folder> claude` in a terminal.",
             ))
             .child(self.accounts())
             .child(div().h(6.))
