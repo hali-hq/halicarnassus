@@ -110,6 +110,10 @@ pub struct ProviderInfo {
     /// `cwd` and resumes the conversation by its session id. With a reason,
     /// a thread that has started is refused with it.
     pub cant_move: Option<String>,
+    /// Your accounts, if you keep several (Claude Code and Codex only; see
+    /// [`Accounts`]). Private to the host: it's never shown to other
+    /// plugins.
+    pub accounts: Option<Accounts>,
 }
 persist!(ProviderInfo {
     name,
@@ -124,8 +128,121 @@ persist!(ProviderInfo {
     off,
     installed,
     imports_skills,
-    cant_move
+    cant_move,
+    accounts
 });
+
+/// The accounts format this SDK knows ([`Accounts::api`]).
+pub const ACCOUNTS_API: u32 = 1;
+
+/// `call` method the host acks your [`Accounts`] with: `[challenge,
+/// revision]`. Only the host ever calls it (a plugin's or thread's call is
+/// refused before it reaches you), and only with the challenge of your
+/// current load, which you check: an older host never sends it.
+pub const ACCOUNTS_ACK: &str = "provider.accounts-ack";
+
+/// `call` method the host changes your [`Accounts`] with, for the user's
+/// own click or key in Settings: `["add", name, folder]`, `["rename", id,
+/// name]` or `["default", id]`. Only the host ever calls it (a plugin's,
+/// thread's or `hal`'s call is refused before it reaches you), so check
+/// that the caller names no plugin and no thread, and change nothing on
+/// any other path.
+pub const ACCOUNTS_CHANGE: &str = "provider.accounts-change";
+
+/// Your accounts: the live handshake with the host
+/// (docs/design/provider-accounts.md §7). Each account is one CLI config
+/// folder. The host binds threads to an account by `id` and starts them
+/// with it in [`StartRequest::account`]; you resolve the folder from your
+/// own list, never from the request.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Accounts {
+    /// [`ACCOUNTS_API`].
+    pub api: u32,
+    /// Moves on with every change to the list or the default.
+    pub revision: u64,
+    /// The account a model without one runs on, where the app asks for the
+    /// current default.
+    pub default: String,
+    /// Made fresh on each load: the host's ack names it
+    /// ([`ACCOUNTS_ACK`]).
+    pub challenge: String,
+    /// More than one account has ever existed (never cleared).
+    pub used: bool,
+    /// Every account there is now, `main` included.
+    pub list: Vec<Account>,
+    /// Accounts that were removed: their ids are never used again.
+    pub removed: Vec<RemovedAccount>,
+    /// In a handshake only: you had accounts but can't read your list now.
+    /// List none and run nothing; the app holds your threads' starts and
+    /// keeps what it knew of your list.
+    pub unusable: bool,
+    /// In a handshake only: your storage couldn't be read at this load
+    /// ([`crate::KV_UNREADABLE`]), so this list is one rebuilt from
+    /// nothing. The app takes it only where it knows main's folder is
+    /// unchanged.
+    pub lost: bool,
+}
+persist!(Accounts { api, revision, default, challenge, used, list, removed, unusable, lost });
+
+/// One of your [`Accounts`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Account {
+    /// `[a-z0-9][a-z0-9-]{0,31}`; never changes, never reused.
+    pub id: String,
+    /// Display only, unique within the provider.
+    pub name: String,
+    /// Its badge: up to two letters.
+    pub initials: String,
+    /// Its config folder: absolute, or empty for the folder the app's
+    /// environment names (only `main`'s can be).
+    pub dir: String,
+    /// Its processes keep auth variables from the app's environment.
+    pub env_auth: bool,
+}
+persist!(Account { id, name, initials, dir, env_auth });
+
+/// An account that was removed ([`Accounts::removed`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RemovedAccount {
+    /// Never given to another account.
+    pub id: String,
+    /// What threads still bound to it call it.
+    pub name: String,
+}
+persist!(RemovedAccount { id, name });
+
+/// The channel ([`crate::channels`]) each provider with accounts publishes
+/// its accounts on, keyed by its own id: names and badges for menus,
+/// headers and Settings ([`AccountsView`]). Display only: it never names a
+/// folder, and nothing reads authority from it.
+pub const ACCOUNTS_CHANNEL: &str = "hal.accounts/v1";
+
+/// What [`ACCOUNTS_CHANNEL`] carries for one provider.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AccountsView {
+    /// The provider's plugin id.
+    pub provider: String,
+    /// Its accounts, in its order.
+    pub accounts: Vec<AccountEntry>,
+}
+persist!(AccountsView { provider, accounts });
+
+/// One account in an [`AccountsView`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AccountEntry {
+    /// The id threads bind to.
+    pub id: String,
+    /// Its name.
+    pub name: String,
+    /// Its badge.
+    pub initials: String,
+    /// The account a model without one runs on.
+    pub default: bool,
+    /// `ready`, or `unconfirmed` while the app hasn't taken the list in
+    /// yet (nothing starts on it then).
+    pub state: String,
+}
+persist!(AccountEntry { id, name, initials, default, state });
 
 /// A model you offer.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -242,6 +359,13 @@ pub struct StartRequest {
     pub env: BTreeMap<String, String>,
     /// The app's own tools, for the agent.
     pub hal: HalTools,
+    /// The account to run on (an id of your [`Accounts`]), for a provider
+    /// with accounts. Refuse an id you don't have, and take nothing else
+    /// about the account (its folder, its auth) from the request. `None`
+    /// from an app that doesn't send one: your `main`.
+    pub account: Option<String>,
+    /// The [`Accounts::revision`] the host bound it at.
+    pub revision: Option<u64>,
 }
 
 impl Default for StartRequest {
@@ -258,6 +382,8 @@ impl Default for StartRequest {
             append_system_prompt: None,
             env: BTreeMap::new(),
             hal: HalTools::default(),
+            account: None,
+            revision: None,
         }
     }
 }
@@ -272,7 +398,9 @@ persist!(StartRequest {
     worktree,
     append_system_prompt,
     env,
-    hal
+    hal,
+    account,
+    revision
 });
 
 /// The app's own tools: give the agent what it can take.

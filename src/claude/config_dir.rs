@@ -225,6 +225,22 @@ pub enum Resume {
     SourceMissing(PathBuf),
     /// No folder has it (a thread saved before folders were recorded).
     Missing,
+    /// The folder the session was recorded in is another account's: it's
+    /// never read or copied from (it belongs to another login).
+    OtherAccount(PathBuf),
+    /// The folder the session was recorded in is no account's, and
+    /// accounts were used ([`Sources::strict`]): nothing was read or copied.
+    NoAccount(PathBuf),
+}
+
+/// Where a session may come from ([`prepare_resume`]).
+#[derive(Debug, Default)]
+pub struct Sources<'a> {
+    /// The folders of accounts other than the thread's: never a source.
+    pub others: &'a [PathBuf],
+    /// Accounts were used: a recorded folder must be the thread's
+    /// account's own (`target`), links resolved.
+    pub strict: bool,
 }
 
 /// Make `session_id` resumable from `target`. `recorded` is the folder the
@@ -235,12 +251,30 @@ pub enum Resume {
 /// earlier switch), and a missing session there is [`Resume::SourceMissing`]
 /// rather than a stale copy from `target` or another folder. Only threads
 /// with no recorded folder look in `target` and then the other known folders.
-pub fn prepare_resume(session_id: &str, recorded: Option<&Path>, target: &Path) -> Result<Resume> {
+/// Neither ever reads `sources.others` (the folders of accounts other than the
+/// thread's: a session there belongs to another login), links resolved; with
+/// [`Sources::strict`], a recorded folder that isn't `target` isn't read
+/// either. Reads the filesystem: never on the main thread.
+pub fn prepare_resume(
+    session_id: &str,
+    recorded: Option<&Path>,
+    target: &Path,
+    sources: &Sources<'_>,
+) -> Result<Resume> {
+    let others = sources.others;
     if let Some(recorded) = recorded {
+        let real = real(recorded);
+        if others.iter().any(|o| self::real(o) == real) {
+            return Ok(Resume::OtherAccount(recorded.to_owned()));
+        }
+        let in_target = real == self::real(target);
+        if sources.strict && !in_target {
+            return Ok(Resume::NoAccount(recorded.to_owned()));
+        }
         let Some(transcript) = find_session(recorded, session_id) else {
             return Ok(Resume::SourceMissing(recorded.to_owned()));
         };
-        if recorded == target {
+        if in_target {
             return Ok(Resume::Ready);
         }
         copy_session(recorded, &transcript, session_id, target)?;
@@ -252,13 +286,35 @@ pub fn prepare_resume(session_id: &str, recorded: Option<&Path>, target: &Path) 
     let mut candidates = vec![default_dir(), cli_default()];
     candidates.extend(found());
     candidates.dedup();
-    for source in candidates.iter().filter(|c| *c != target) {
+    resume_from(session_id, target, &candidates, others)
+}
+
+/// [`prepare_resume`] for a thread with no recorded folder, its session not
+/// in `target`: copy it from the first of `candidates` that has it, never
+/// from `target` itself or one of `others` (symlinks resolved).
+fn resume_from(
+    session_id: &str,
+    target: &Path,
+    candidates: &[PathBuf],
+    others: &[PathBuf],
+) -> Result<Resume> {
+    let others: Vec<PathBuf> = others.iter().map(|p| real(p)).collect();
+    let target_real = real(target);
+    for source in candidates.iter().filter(|c| {
+        let c = real(c);
+        c != target_real && !others.contains(&c)
+    }) {
         if let Some(transcript) = find_session(source, session_id) {
             copy_session(source, &transcript, session_id, target)?;
             return Ok(Resume::CopiedFrom(source.clone()));
         }
     }
     Ok(Resume::Missing)
+}
+
+/// `path` with links resolved, or as it is when it can't be.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// Copy the transcript, its sibling folder (subagent transcripts, large tool
@@ -374,7 +430,7 @@ mod tests {
         write(&old.join("file-history/abc/f@v1"), "v1");
         write(&new.join("projects/-x/abc.jsonl"), "stale");
 
-        let result = prepare_resume(sid, Some(&old), &new).unwrap();
+        let result = prepare_resume(sid, Some(&old), &new, &Sources::default()).unwrap();
         assert_eq!(result, Resume::CopiedFrom(old.clone()));
         let read = |p: &str| std::fs::read_to_string(new.join(p)).unwrap();
         assert_eq!(read("projects/-x/abc.jsonl"), "newest");
@@ -384,9 +440,12 @@ mod tests {
         assert!(old.join("projects/-x/abc.jsonl").is_file());
 
         // Already there and recorded there: nothing to do.
-        assert_eq!(prepare_resume(sid, Some(&new), &new).unwrap(), Resume::Ready);
         assert_eq!(
-            prepare_resume("nope", Some(&old), &new).unwrap(),
+            prepare_resume(sid, Some(&new), &new, &Sources::default()).unwrap(),
+            Resume::Ready
+        );
+        assert_eq!(
+            prepare_resume("nope", Some(&old), &new, &Sources::default()).unwrap(),
             Resume::SourceMissing(old.clone())
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -406,12 +465,12 @@ mod tests {
         std::fs::create_dir_all(&recorded).unwrap();
         write(&target.join("projects/-x/abc.jsonl"), "stale");
         assert_eq!(
-            prepare_resume("abc", Some(&recorded), &target).unwrap(),
+            prepare_resume("abc", Some(&recorded), &target, &Sources::default()).unwrap(),
             Resume::SourceMissing(recorded.clone())
         );
         // Recorded in the target itself, and gone from it: missing too.
         assert_eq!(
-            prepare_resume("abc", Some(&recorded), &recorded).unwrap(),
+            prepare_resume("abc", Some(&recorded), &recorded, &Sources::default()).unwrap(),
             Resume::SourceMissing(recorded.clone())
         );
         // Untouched.
@@ -426,7 +485,57 @@ mod tests {
         write(&recorded.join("projects/-x/abc.jsonl"), "newest");
         // `projects` can't be made in the target: a file is in its place.
         write(&target.join("projects"), "not a folder");
-        assert!(prepare_resume("abc", Some(&recorded), &target).is_err());
+        assert!(prepare_resume("abc", Some(&recorded), &target, &Sources::default()).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A recorded folder that's another account's (links resolved) is
+    /// never read; once accounts were used, nor is one that isn't the
+    /// thread's account's own.
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_session_never_comes_from_another_accounts_folder() {
+        let root = scratch("config-recorded");
+        let (main, work, alias) = (root.join("main"), root.join("work"), root.join("alias"));
+        write(&work.join("projects/-x/abc.jsonl"), "work's");
+        std::fs::create_dir_all(&main).unwrap();
+        std::os::unix::fs::symlink(&work, &alias).unwrap();
+        let others = [work.clone()];
+        let sources = Sources { others: &others, strict: false };
+        for recorded in [&work, &alias] {
+            assert_eq!(
+                prepare_resume("abc", Some(recorded), &main, &sources).unwrap(),
+                Resume::OtherAccount(recorded.clone())
+            );
+        }
+        let strict = Sources { others: &[], strict: true };
+        assert_eq!(
+            prepare_resume("abc", Some(&work), &main, &strict).unwrap(),
+            Resume::NoAccount(work.clone())
+        );
+        assert!(!main.join("projects").exists(), "nothing read or copied");
+        // Its own folder, through a link: as before.
+        assert_eq!(prepare_resume("abc", Some(&alias), &work, &strict).unwrap(), Resume::Ready);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A thread with no recorded folder is looked for in the known folders,
+    /// never in another account's: its session there belongs to another
+    /// login, and copying it in would move it without the user.
+    #[test]
+    fn an_unrecorded_session_never_comes_from_another_accounts_folder() {
+        let root = scratch("config-accounts");
+        let (main, work, other) = (root.join("main"), root.join("work"), root.join("other"));
+        write(&work.join("projects/-x/abc.jsonl"), "work's");
+        std::fs::create_dir_all(&main).unwrap();
+        let candidates = [work.clone(), other];
+        assert_eq!(
+            resume_from("abc", &main, &candidates, std::slice::from_ref(&work)).unwrap(),
+            Resume::Missing
+        );
+        assert!(!main.join("projects/-x/abc.jsonl").exists());
+        // Not another account's: found and copied, as before accounts.
+        assert_eq!(resume_from("abc", &main, &candidates, &[]).unwrap(), Resume::CopiedFrom(work));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -440,16 +549,25 @@ mod tests {
         write(&a.join(transcript), "turn 1\n");
         std::fs::create_dir_all(&b).unwrap();
 
-        assert_eq!(prepare_resume("abc", Some(&a), &b).unwrap(), Resume::CopiedFrom(a.clone()));
+        assert_eq!(
+            prepare_resume("abc", Some(&a), &b, &Sources::default()).unwrap(),
+            Resume::CopiedFrom(a.clone())
+        );
         // The session runs in B and grows there.
         write(&b.join(transcript), "turn 1\nturn 2 in b\n");
 
-        assert_eq!(prepare_resume("abc", Some(&b), &a).unwrap(), Resume::CopiedFrom(b.clone()));
+        assert_eq!(
+            prepare_resume("abc", Some(&b), &a, &Sources::default()).unwrap(),
+            Resume::CopiedFrom(b.clone())
+        );
         assert_eq!(std::fs::read_to_string(a.join(transcript)).unwrap(), "turn 1\nturn 2 in b\n");
 
         // B lost it: A's older copy isn't resumed in its place.
         std::fs::remove_file(b.join(transcript)).unwrap();
-        assert_eq!(prepare_resume("abc", Some(&b), &a).unwrap(), Resume::SourceMissing(b.clone()));
+        assert_eq!(
+            prepare_resume("abc", Some(&b), &a, &Sources::default()).unwrap(),
+            Resume::SourceMissing(b.clone())
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

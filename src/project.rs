@@ -740,8 +740,12 @@ mod tests {
         gpui::TestAppContext::single().update(|cx| {
             let root = Path::new("/tmp/example-app");
             let provider = "test.skills";
-            crate::agent::plugins::provide(provider, r#"{"name": "T", "imports_skills": true}"#)
-                .unwrap();
+            crate::agent::plugins::provide(
+                provider,
+                None,
+                r#"{"name": "T", "imports_skills": true}"#,
+            )
+            .unwrap();
             let generation = registry::generation(provider, cx);
             completions_mut(root, provider, cx).probe = Some(ProbeAttempt {
                 generation,

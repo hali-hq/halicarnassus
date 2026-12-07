@@ -56,6 +56,16 @@ pub struct Provider {
     pub models: Vec<ModelInfo>,
     /// It also takes unlisted ids that start with one of these.
     pub prefixes: Vec<String>,
+    /// Its accounts, for a provider that keeps them (none removed).
+    pub accounts: Vec<AccountLine>,
+}
+
+/// One of a provider's accounts, as `hal models` lists it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct AccountLine {
+    pub id: String,
+    pub name: String,
+    pub default: bool,
 }
 
 impl Provider {
@@ -286,6 +296,22 @@ pub fn list(providers: &[Provider], default: Option<&str>) -> String {
                 provider.prefixes.join(", ")
             ));
         }
+        // Set apart with `#`, so nothing reads it as a model line.
+        if !provider.accounts.is_empty() {
+            let accounts: Vec<String> = provider
+                .accounts
+                .iter()
+                .map(|a| match (a.name == a.id, a.default) {
+                    (true, true) => format!("{} (default)", a.id),
+                    (true, false) => a.id.clone(),
+                    (false, true) => format!("{} ({}, default)", a.id, a.name),
+                    (false, false) => format!("{} ({})", a.id, a.name),
+                })
+                .collect();
+            out.push_str("  # accounts: ");
+            out.push_str(&accounts.join(" · "));
+            out.push('\n');
+        }
         out.push('\n');
     }
     if out.is_empty() {
@@ -305,6 +331,50 @@ pub fn list(providers: &[Provider], default: Option<&str>) -> String {
         ),
     }
     out.trim_end().to_owned()
+}
+
+/// `hal models --json`: the same, as data. Each provider's `accounts` is
+/// its own field (§2), apart from its models.
+pub fn json(providers: &[Provider], default: Option<&str>) -> serde_json::Value {
+    let providers: Vec<serde_json::Value> = providers
+        .iter()
+        .filter(|p| !p.id.is_empty())
+        .map(|p| {
+            let (state, why) = match &p.state {
+                State::Ready => ("ready", None),
+                State::Stale => ("refreshing", None),
+                State::Unknown => ("unknown", None),
+                State::Off => ("off", None),
+                State::Unavailable(why) => ("unavailable", Some(why.trim())),
+            };
+            let models: Vec<serde_json::Value> = p
+                .models
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": format!("{}:{}", p.id, m.value),
+                        "name": m.display_name,
+                        "efforts": m.effort_levels,
+                    })
+                })
+                .collect();
+            let mut out = serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "state": state,
+                "models": models,
+                "prefixes": p.prefixes,
+            });
+            if let Some(why) = why.filter(|w| !w.is_empty()) {
+                out["why"] = why.into();
+            }
+            if !p.accounts.is_empty() {
+                out["accounts"] = serde_json::json!(p.accounts);
+            }
+            out
+        })
+        .collect();
+    serde_json::json!({ "providers": providers, "default": default })
 }
 
 /// Levenshtein distance, by characters.
@@ -352,7 +422,14 @@ mod tests {
     }
 
     fn provider(id: &str, state: State, models: Vec<ModelInfo>) -> Provider {
-        Provider { id: id.into(), name: id.into(), state, models, prefixes: Vec::new() }
+        Provider {
+            id: id.into(),
+            name: id.into(),
+            state,
+            models,
+            prefixes: Vec::new(),
+            accounts: Vec::new(),
+        }
     }
 
     fn providers() -> Vec<Provider> {
@@ -524,6 +601,27 @@ mod tests {
         ));
         let marked = list(&providers(), Some("hal.codex:gpt-6.2-astra"));
         assert!(marked.ends_with("(`--parent none`, or started outside a thread)."), "{marked}");
+    }
+
+    #[test]
+    fn accounts_get_one_metadata_line_and_their_own_json_field() {
+        let mut all = providers();
+        all[0].accounts = vec![
+            AccountLine { id: "main".into(), name: "Main".into(), default: true },
+            AccountLine { id: "work".into(), name: "Work".into(), default: false },
+        ];
+        let out = list(&all, None);
+        assert!(out.contains("  # accounts: main (Main, default) · work (Work)\n"), "{out}");
+        assert_eq!(out.matches("# accounts").count(), 1, "{out}");
+        // The model lines are as before, and the check takes none of the line.
+        assert!(out.contains("  hal.claude:opus    effort: low, high\n"), "{out}");
+        let json = json(&all, Some("hal.claude:opus"));
+        let claude = &json["providers"][0];
+        assert_eq!(claude["accounts"][1]["id"], "work");
+        assert_eq!(claude["accounts"][0]["default"], true);
+        assert!(claude["models"].as_array().is_some_and(|m| m.len() == 2));
+        assert!(json["providers"][1].get("accounts").is_none());
+        assert_eq!(json["default"], "hal.claude:opus");
     }
 
     #[test]

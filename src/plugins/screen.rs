@@ -318,7 +318,8 @@ fn commit_frame(window: &mut Window, cx: &mut App) {
     let opened_folder_picker =
         frame.views.iter().any(claude_settings) && !screen.views.iter().any(claude_settings);
     screen.views = frame.views;
-    if opened_folder_picker {
+    // Once accounts were used, folders change only through them: no scan.
+    if opened_folder_picker && !crate::agent::accounts::accounts_used(crate::agent::CLAUDE) {
         crate::claude::config_dir::refresh_found(cx);
     }
     // Remote threads are followed while a view shows them.

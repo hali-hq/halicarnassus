@@ -53,5 +53,7 @@
         "/tmp/example-app"
       ]
     }
-  }
+  },
+  "account": "work",
+  "revision": 3
 }

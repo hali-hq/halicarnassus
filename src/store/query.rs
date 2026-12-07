@@ -109,7 +109,7 @@ pub async fn run(args: &[String]) -> Result<String> {
     execute(super::database::database()?, sql, format).await
 }
 
-async fn execute(db: &Database, sql: &str, format: &str) -> Result<String> {
+pub(super) async fn execute(db: &Database, sql: &str, format: &str) -> Result<String> {
     ensure!(sql.len() <= 64 * 1024, "SQL exceeds 64 KiB");
     let mut parser = Parser::new(sql.as_bytes());
     ensure!(

@@ -179,6 +179,7 @@ fn main() {
             project::ensure(&path, cx);
         }
         agent::plugins::init(cx);
+        agent::accounts::init(cx);
         plugins::init(cx);
         if headless {
             handoff::dismiss_legacy_curtain();

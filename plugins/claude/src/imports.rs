@@ -84,23 +84,23 @@ macro_rules! owned {
 }
 
 /// Part of the launch script, run before anything else: with a folder in
-/// `$3`, makes it (failing if anything is there already), first with
-/// `.hal-owner` holding the token `$5`, then `plugin.json` and an empty
+/// `$4`, makes it (failing if anything is there already), first with
+/// `.hal-owner` holding the token `$6`, then `plugin.json` and an empty
 /// `skills/`, inside a parent that is private (the `private!` shell
-/// function). With a folder in `$4` (the real path the repository's skills
+/// function). With a folder in `$5` (the real path the repository's skills
 /// were found for), only if the process runs in exactly that folder: the
 /// trust check is for it too ([`TRUST_SCRIPT`]). `made` says whether it
 /// made it; the script then passes it as `--plugin-dir`, and not otherwise.
 pub const MAKE_DIR: &str = concat!(
     private!(),
-    r#"imports=$3; made=
+    r#"imports=$4; made=
 if [ -n "$imports" ]; then
   base=${imports%/*}
   here=$(pwd -P && echo x) && here=${here%?x} || here=
-  if [ -n "$4" ] && [ "$here" != "$4" ]; then
+  if [ -n "$5" ] && [ "$here" != "$5" ]; then
     echo 'hal-imported: this folder is no longer the one its skills were found for, so none are passed' >&2
   elif (umask 077 && /bin/mkdir -p -- "$base") && private "$base" \
-    && /bin/mkdir -m 700 -- "$imports" && [ -n "$5" ] && (set -C && printf '%s\n' "$5" > "$imports/.hal-owner") \
+    && /bin/mkdir -m 700 -- "$imports" && [ -n "$6" ] && (set -C && printf '%s\n' "$6" > "$imports/.hal-owner") \
     && /bin/mkdir -- "$imports/.claude-plugin" "$imports/skills" \
     && (set -C && printf '%s\n' '{"name":"hal-imported","description":"Skills from other CLI folders, passed on by Halicarnassus"}' > "$imports/.claude-plugin/plugin.json"); then
     made=1
@@ -372,7 +372,7 @@ impl Prep {
     }
 
     /// The folder the process must run in for repository skills to pass
-    /// ([`MAKE_DIR`]'s `$4`): [`Prep::expect`], or empty without any.
+    /// ([`MAKE_DIR`]'s `$5`): [`Prep::expect`], or empty without any.
     pub fn bind_cwd(&self) -> &str {
         if has_repo_skills(&self.imports) { &self.expect } else { "" }
     }
@@ -917,7 +917,7 @@ mod tests {
         let base = scratch("make");
         let make = |dir: &std::path::Path| {
             let script = format!(r#"{MAKE_DIR}printf '%s' "$made""#);
-            let out = sh(&script, &["chosen", "off", dir.to_str().unwrap(), "", TOKEN]);
+            let out = sh(&script, &["chosen", "off", "on", dir.to_str().unwrap(), "", TOKEN]);
             String::from_utf8(out.stdout).unwrap() == "1"
         };
         let folder = base.join("imports/s1-1");
@@ -1022,7 +1022,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("sentinel"), "keep").unwrap();
         let script = format!(r#"{MAKE_DIR}printf '%s' "$made""#);
-        let made = sh(&script, &["chosen", "off", dir.to_str().unwrap(), "", TOKEN]);
+        let made = sh(&script, &["chosen", "off", "on", dir.to_str().unwrap(), "", TOKEN]);
         assert_eq!(made.stdout, b"", "the launch refuses it");
         assert!(!dir.join(OWNER).exists());
         // Nothing links into it, and cleanup leaves it, and is done with it.
@@ -1118,7 +1118,7 @@ mod tests {
         let imports = base.join("imports/s1-1");
         let made = run(
             &format!(r#"{MAKE_DIR}printf '%s' "$made""#),
-            &["chosen", "off", imports.to_str().unwrap(), r, TOKEN],
+            &["chosen", "off", "on", imports.to_str().unwrap(), r, TOKEN],
         );
         assert_eq!(made.stdout, b"1");
         let i = imports.to_str().unwrap();

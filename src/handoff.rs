@@ -963,15 +963,44 @@ fn restart_inner(
         if let Some(ready) = reply_flushed {
             wait_for_reply(ready, cx.background_executor().timer(REPLY_FLUSH_TIMEOUT)).await;
         }
+        use crate::store::database;
+        // A build that can't open the store would exit at once, with every
+        // session handed to it: check it first, and stay on this one.
+        let mut checked = None;
         // Settle all readers and pending commands; the final `settled()` check
         // and `hand_over_and_exec` run in the same main-thread `cx.update`, so
-        // nothing can start in between.
+        // nothing can start in between. A requirement written since the
+        // check (a first second account's guard) means checking again; one
+        // being written means waiting, and none is written from the last
+        // look until the `exec` ([`database::requirement_gate`]).
         let deadline = Instant::now() + QUIET_TIMEOUT;
         let err = loop {
+            let generation = database::requirements_generation();
+            if checked != Some(generation) {
+                let binary = exe.clone();
+                let fits = cx
+                    .background_executor()
+                    .spawn(async move { database::build_supports(&binary) })
+                    .await;
+                if let Err(err) = fits {
+                    log!("[handoff] {err}");
+                    cx.update(|cx| {
+                        refused(&err, cx);
+                        // A check again after settling began: carry on.
+                        resume_all(cx);
+                    });
+                    return;
+                }
+                checked = Some(generation);
+                continue;
+            }
             let attempt = cx.update(|cx| {
-                if !settled(cx) {
+                let gate = database::requirement_gate()?;
+                if database::requirements_generation() != generation || !settled(cx) {
                     return None;
                 }
+                // Held until the `exec`, or dropped with its failure.
+                let _gate = gate;
                 let focus = cx
                     .windows()
                     .first()
@@ -995,6 +1024,28 @@ fn restart_inner(
     })
     .detach();
     Ok(())
+}
+
+/// Tell the user a restart in place was refused, and why.
+fn refused(err: &str, cx: &mut App) {
+    use crate::plugins::notifications;
+    let spec = crate::plugins::runtime::t::NotificationSpec {
+        key: "app.restart-refused".into(),
+        kind: "app.restart".into(),
+        level: crate::plugins::runtime::t::NotificationLevel::Error,
+        title: "Didn't restart".into(),
+        body: Some(err.to_owned()),
+        open: None,
+        actions: Vec::new(),
+        sticky: false,
+    };
+    notifications::notify(
+        notifications::next_id(),
+        notifications::HAL,
+        notifications::HAL,
+        spec,
+        cx,
+    );
 }
 
 fn threads(cx: &App) -> Vec<gpui::Entity<crate::thread::Thread>> {

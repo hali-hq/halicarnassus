@@ -132,6 +132,9 @@ struct Delivery {
     what: String,
     /// Host-internal correlation for `agent.command` send failures.
     origin: Option<DeliveryOrigin>,
+    /// For a start or a helper: the provider account it runs on, admitted
+    /// again right before it's delivered ([`admit`]).
+    account: Option<String>,
 }
 
 /// Start delivering commands, and keeping the providers' last model lists.
@@ -189,9 +192,37 @@ fn keep_known(path: std::path::PathBuf) {
 }
 
 fn deliver(delivery: Delivery, cx: &mut App) {
-    let Delivery { plugin, session, caller, method, args, what, origin } = delivery;
-    let result =
-        registry::call(&plugin, cx, |p, s| p.call_call(s, method, &args, &caller)).and_then(|r| r);
+    let Delivery { plugin, session, caller, method, mut args, what, origin, account } = delivery;
+    let refused = match &account {
+        Some(account) => admit(&plugin, account, method, &mut args, cx).err(),
+        None => lock(&REFUSED).iter().find(|(s, _)| *s == session).map(|(_, why)| why.clone()),
+    };
+    if let Some(why) = &refused {
+        if method == "agent.start" {
+            // Nothing reached the provider: the session's first message,
+            // delivered next, goes back to the queue unread with this.
+            plugin_log!(plugin, "[agent] {plugin}: not starting session {session}: {why}");
+            let mut refused = lock(&REFUSED);
+            if refused.len() >= MAX_REFUSED {
+                refused.pop_front();
+            }
+            refused.push_back((session, why.clone()));
+            return;
+        }
+        if method == "agent.stop" {
+            lock(&REFUSED).retain(|(s, _)| *s != session);
+            return;
+        }
+        if origin.is_none() && method != "agent.utility" {
+            // A command for a session that never started: nothing to say.
+            return;
+        }
+    }
+    let result = match refused {
+        Some(why) => Err(why),
+        None => registry::call(&plugin, cx, |p, s| p.call_call(s, method, &args, &caller))
+            .and_then(|r| r),
+    };
     let Err(error) = result else { return };
     plugin_log!(plugin, "[agent] {plugin} failed {what} for session {session}: {error}");
     if method == "agent.stop" {
@@ -212,6 +243,82 @@ fn deliver(delivery: Delivery, cx: &mut App) {
     }
 }
 
+/// `agent.utility`'s arguments: `[session, model, instructions, input,
+/// source]`, and the account (an id) as the 6th only for one (a provider
+/// with accounts): others take five. The revision is added when it's
+/// delivered ([`admit`]).
+pub fn utility_args(
+    session: &str,
+    model: &str,
+    instructions: &str,
+    input: String,
+    source: Option<&str>,
+    account: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
+        session.to_owned(),
+        model.to_owned(),
+        instructions.to_owned(),
+        input,
+        source.unwrap_or_default().to_owned(),
+    ];
+    args.extend(account.map(str::to_owned));
+    args
+}
+
+/// Sessions whose start wasn't delivered ([`admit`]), with why: what's
+/// sent to them after fails with that, unread. The newest few.
+static REFUSED: Mutex<std::collections::VecDeque<(String, String)>> =
+    Mutex::new(std::collections::VecDeque::new());
+const MAX_REFUSED: usize = 64;
+
+/// Admit a start or a helper on `account` of `plugin` right before it's
+/// delivered (docs/design/provider-accounts.md §7 "Live provider
+/// required"): the instance serving it now must be the one whose list the
+/// host acked, and the account in it. What was admitted when the thread
+/// queued it may not hold any more (a reload, a rebuild from older source,
+/// a removal). The request carries the revision admitted now.
+fn admit(
+    plugin: &str,
+    account: &str,
+    method: &str,
+    args: &mut Vec<String>,
+    cx: &App,
+) -> Result<(), String> {
+    use super::accounts::Admission;
+    let revision = match super::accounts::admission(plugin, account, cx) {
+        Admission::Ready(revision) => revision,
+        Admission::Pending => {
+            return Err(format!(
+                "{} is still starting up, so nothing was sent",
+                name(Some(plugin))
+            ));
+        }
+        Admission::Hold(why) => return Err(why),
+    };
+    match method {
+        "agent.start" => {
+            let request = args.get_mut(1).ok_or("no start request")?;
+            let mut json: serde_json::Value =
+                serde_json::from_str(request).map_err(|err| format!("bad start request: {err}"))?;
+            let fields = json.as_object_mut().ok_or("bad start request")?;
+            fields.insert("account".into(), account.into());
+            match revision {
+                Some(revision) => fields.insert("revision".into(), revision.into()),
+                None => fields.remove("revision"),
+            };
+            *request = json.to_string();
+        }
+        "agent.utility" => {
+            // [session, model, instructions, input, source, account, revision]
+            args.truncate(6);
+            args.extend(revision.map(|r| r.to_string()));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn queue(delivery: Delivery) -> anyhow::Result<()> {
     let outbox = OUTBOX.get().ok_or_else(|| anyhow::anyhow!("provider plugins aren't running"))?;
     PENDING.fetch_add(1, Ordering::AcqRel);
@@ -230,16 +337,30 @@ pub fn commands_pending() -> bool {
 
 // ---- Host functions ---------------------------------------------------------------
 
+/// What [`provide`] found.
+#[derive(Debug, Default)]
+pub struct Provided {
+    /// The description changed, and whether its readiness did (`None`:
+    /// nothing changed).
+    pub changed: Option<bool>,
+    /// The ack the host owes for its accounts ([`super::accounts`]).
+    pub ack: Option<super::accounts::Ack>,
+}
+
 /// `agent-provide`: what `plugin` offers.
 /// Identical publications have no UI effect. A change of readiness also
 /// invalidates any project probes that the old provider state was serving.
-pub fn provide(plugin: &str, info: &str) -> Result<Option<bool>, String> {
-    let info: ProviderInfo =
+/// Its accounts go to [`super::accounts`], never into what's kept here:
+/// nothing else reads them.
+/// `serial` is the instance's that said it (`None` in tests).
+pub fn provide(plugin: &str, serial: Option<u64>, info: &str) -> Result<Provided, String> {
+    let mut info: ProviderInfo =
         serde_json::from_str(info).map_err(|err| format!("Not a provider description: {err}"))?;
+    let ack = super::accounts::publish(plugin, serial, info.accounts.take());
     let mut providers = lock(&PROVIDERS);
     let previous = providers.get(plugin);
     if previous == Some(&info) {
-        return Ok(None);
+        return Ok(Provided { changed: None, ack });
     }
     let readiness_changed =
         previous.is_some_and(|p| p.available && !p.off) != (info.available && !info.off);
@@ -254,7 +375,12 @@ pub fn provide(plugin: &str, info: &str) -> Result<Option<bool>, String> {
     if let Some(known) = known {
         remember_known(plugin, known);
     }
-    Ok(Some(readiness_changed))
+    Ok(Provided { changed: Some(readiness_changed), ack })
+}
+
+/// Whether `plugin` has said what it offers since the app started.
+pub fn has_provided(plugin: &str) -> bool {
+    lock(&PROVIDERS).contains_key(plugin)
 }
 
 /// Keep `plugin`'s full list as its last known one, on disk too when it
@@ -300,6 +426,15 @@ fn model_state(info: &ProviderInfo, loaded: bool, has_list: bool) -> super::mode
     }
 }
 
+/// `provider`'s accounts for `hal models`, from its live handshake.
+fn account_lines(provider: &str) -> Vec<super::model_check::AccountLine> {
+    super::accounts::listing(provider)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, name, default)| super::model_check::AccountLine { id, name, default })
+        .collect()
+}
+
 /// Every provider and what it offers now, for checking a new thread's
 /// model (see [`super::model_check`]). A provider that's loading or
 /// refreshing is checked against its last known list ([`KNOWN`]); one that
@@ -323,6 +458,7 @@ pub fn model_providers(cx: &App) -> Vec<super::model_check::Provider> {
                 state: model_state(info, loaded(id, cx), !models.is_empty()),
                 models,
                 prefixes,
+                accounts: account_lines(id),
             }
         })
         .collect();
@@ -338,6 +474,7 @@ pub fn model_providers(cx: &App) -> Vec<super::model_check::Provider> {
         }
         out.push(match known.get(&id) {
             Some(last) => Provider {
+                accounts: account_lines(&id),
                 id,
                 name: last.name.clone(),
                 state: State::Stale,
@@ -350,6 +487,7 @@ pub fn model_providers(cx: &App) -> Vec<super::model_check::Provider> {
                 state: State::Unknown,
                 models: Vec::new(),
                 prefixes: Vec::new(),
+                accounts: Vec::new(),
             },
         });
     }
@@ -362,6 +500,7 @@ pub fn model_providers(cx: &App) -> Vec<super::model_check::Provider> {
             state: State::Unknown,
             models: Vec::new(),
             prefixes: Vec::new(),
+            accounts: Vec::new(),
         });
     }
     out
@@ -480,33 +619,42 @@ pub fn readiness(provider: Option<&str>, cwd: &std::path::Path, cx: &App) -> Rea
 /// decided. While a preferred provider is still starting, admission waits for
 /// it, and the ready fallback that `default_model_for` would name isn't
 /// where the thread's first message will go: `None` until then (#440).
-pub fn binding_for(cwd: &std::path::Path, cx: &App) -> Option<String> {
-    (readiness(None, cwd, cx) == Readiness::Ready).then(|| default_model_for(cwd, cx)).flatten()
+/// With the account from the same source (see [`default_binding_for`]).
+pub fn binding_for(cwd: &std::path::Path, cx: &App) -> Option<(String, Option<String>)> {
+    (readiness(None, cwd, cx) == Readiness::Ready).then(|| default_binding_for(cwd, cx)).flatten()
 }
 
 /// The preference [`readiness`] is waiting for in `cwd`, for a thread with
 /// no provider of its own: a project's or the global "new threads use"
 /// provider that's still starting, and its model if it names one. `None`
 /// when admission isn't waiting on a preference (#440).
-pub fn awaited_binding(cwd: &std::path::Path, cx: &App) -> Option<(String, Option<String>)> {
+/// With the account saved next to it (`None`: a saved omission, `main`).
+pub fn awaited_binding(
+    cwd: &std::path::Path,
+    cx: &App,
+) -> Option<(String, Option<String>, Option<String>)> {
     let mut preferences = Vec::with_capacity(2);
     if crate::settings::has_project_settings() {
         let root = crate::app_state::project_root_in_memory(cwd, cx);
         let project = crate::settings::project_settings(&root);
         let model = project.model.map(qualify_model);
         if let Some(provider) = model.as_deref().and_then(provider_of).or(project.provider) {
-            preferences.push((provider, model));
+            preferences.push((provider, model, project.account));
         }
     }
     if let Some(model) = configured_model()
         && let Some(provider) = provider_of(&model)
     {
-        preferences.push((provider, Some(model)));
+        let account = crate::settings::get(|s| s.new_thread_account.clone());
+        preferences.push((provider, Some(model), account));
     }
     // As `readiness_with`: the first preference that isn't unavailable.
-    for (provider, model) in preferences {
+    for (provider, model, account) in preferences {
         match single_provider_readiness(&provider, cx) {
-            Readiness::Pending => return Some((provider, model)),
+            Readiness::Pending => {
+                let account = account.filter(|_| super::accounts::keeps_accounts(&provider));
+                return Some((provider, model, account));
+            }
             Readiness::Ready => return None,
             Readiness::Unavailable(_) => {}
         }
@@ -663,7 +811,12 @@ pub(super) fn utility_model(
     if info.off || !info.available || !info.models.iter().any(|m| m.value == model) {
         return None;
     }
-    Some(super::utility::Model { provider: id.into(), model: model.into(), utility: info.utility })
+    Some(super::utility::Model {
+        provider: id.into(),
+        model: model.into(),
+        utility: info.utility,
+        account: None,
+    })
 }
 
 /// The first ready provider when a new thread has no usable preference.
@@ -708,19 +861,40 @@ pub fn default_model(cx: &App) -> Option<String> {
 /// its project's defaults first and falling back to [`default_model`].
 /// Uses only in-memory project roots so `host::thread` never touches disk.
 pub fn default_model_for(cwd: &std::path::Path, cx: &App) -> Option<String> {
-    if !crate::settings::has_project_settings() {
-        return default_model(cx);
+    default_binding_for(cwd, cx).map(|(model, _)| model)
+}
+
+/// [`default_model_for`], with the account from the same source (§2): a
+/// saved default's saved account, else `main`; `None` for the fallback,
+/// whose provider's current default it binds to.
+pub fn default_binding_for(cwd: &std::path::Path, cx: &App) -> Option<(String, Option<String>)> {
+    use super::accounts::{MAIN, keeps_accounts};
+    let saved = |model: &str, account: Option<String>| {
+        provider_of(model)
+            .is_some_and(|p| keeps_accounts(&p))
+            .then(|| account.unwrap_or_else(|| MAIN.to_owned()))
+    };
+    if crate::settings::has_project_settings() {
+        let root = crate::app_state::project_root_in_memory(cwd, cx);
+        let project = crate::settings::project_settings(&root);
+        let proj_model = project.model.map(qualify_model);
+        let proj_provider = proj_model.as_deref().and_then(provider_of).or(project.provider);
+        if let Some(provider) = proj_provider
+            && available(&provider, cx)
+        {
+            return proj_model.or_else(|| first_model_for(&provider, cx)).map(|model| {
+                let account = saved(&model, project.account);
+                (model, account)
+            });
+        }
     }
-    let root = crate::app_state::project_root_in_memory(cwd, cx);
-    let project = crate::settings::project_settings(&root);
-    let proj_model = project.model.map(qualify_model);
-    let proj_provider = proj_model.as_deref().and_then(provider_of).or(project.provider);
-    if let Some(provider) = proj_provider
-        && available(&provider, cx)
+    if let Some(model) =
+        configured_model().filter(|value| provider_of(value).is_some_and(|id| available(&id, cx)))
     {
-        return proj_model.or_else(|| first_model_for(&provider, cx));
+        let account = saved(&model, crate::settings::get(|s| s.new_thread_account.clone()));
+        return Some((model, account));
     }
-    default_model(cx)
+    first_model_on(cx).map(|model| (model, None))
 }
 
 /// The ready provider's fast model, qualified for use in the picker.
@@ -784,11 +958,17 @@ impl PluginSession {
         };
         let echoes = lock(&PROVIDERS).get(plugin).is_some_and(|p| p.echoes);
         let (session, events) = Self::open(plugin, id, caller, Vec::new(), 0, echoes);
-        session.queue(
+        // Every start on a provider with accounts is admitted at delivery,
+        // `main` included.
+        let account = request.account.clone().or_else(|| {
+            super::accounts::keeps_accounts(plugin).then(|| super::accounts::MAIN.to_owned())
+        });
+        session.deliver(
             "agent.start",
-            serde_json::to_string(request)?,
+            vec![session.id.clone(), serde_json::to_string(request)?],
             "agent.start".into(),
             None,
+            account,
         )?;
         Ok((session, events))
     }
@@ -800,6 +980,7 @@ impl PluginSession {
         instructions: &str,
         input: String,
         source: Option<String>,
+        account: Option<String>,
     ) -> anyhow::Result<(Self, UnboundedReceiver<AgentEvent>)> {
         let caller = t::Caller {
             plugin: None,
@@ -808,12 +989,15 @@ impl PluginSession {
         };
         let id = format!("utility-{}", uuid::Uuid::new_v4());
         let (session, rx) = Self::open(plugin, id.clone(), caller.clone(), Vec::new(), 0, false);
+        let args =
+            utility_args(&id, model, instructions, input, source.as_deref(), account.as_deref());
         queue(Delivery {
             plugin: plugin.into(),
             session: id.clone(),
             caller,
             method: "agent.utility",
-            args: vec![id, model.into(), instructions.into(), input, source.unwrap_or_default()],
+            account: args.get(5).cloned(),
+            args,
             what: "utility completion".into(),
             origin: None,
         })?;
@@ -877,6 +1061,19 @@ impl PluginSession {
         if !arg.is_empty() {
             args.push(arg);
         }
+        self.deliver(method, args, what, origin, None)
+    }
+
+    /// Queue `method` with `args` for this session, admitted on `account`
+    /// when it's delivered.
+    fn deliver(
+        &self,
+        method: &'static str,
+        args: Vec<String>,
+        what: String,
+        origin: Option<DeliveryOrigin>,
+        account: Option<String>,
+    ) -> anyhow::Result<()> {
         queue(Delivery {
             plugin: self.plugin.clone(),
             session: self.id.clone(),
@@ -885,6 +1082,7 @@ impl PluginSession {
             args,
             what,
             origin,
+            account,
         })
     }
 
@@ -999,6 +1197,86 @@ pub fn unload_for_test(plugin: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// §7: a start is admitted again right before it's delivered, against
+    /// the instance serving the provider then. What's admitted carries the
+    /// revision admitted now; a helper on a removed account is refused;
+    /// and when another instance serves the provider than the one whose
+    /// list was acked (a rebuild that hasn't said anything yet), nothing
+    /// reaches it, and the session's first message comes back unread, with
+    /// why, to wait in the queue.
+    #[test]
+    fn starts_and_helpers_are_admitted_when_delivered() {
+        use super::super::accounts;
+        let p = "test.accounts.delivery";
+        accounts::forget_for_test(p);
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let mut shake =
+                accounts::handshake_for_test(3, "main", &[("main", "Main"), ("work", "Work")]);
+            accounts::publish_acked_for_test(p, shake.clone());
+            let mut args = vec![
+                "s".to_owned(),
+                serde_json::json!({ "account": "work", "revision": 1 }).to_string(),
+            ];
+            admit(p, "work", "agent.start", &mut args, cx).unwrap();
+            let sent: Value = serde_json::from_str(&args[1]).unwrap();
+            assert_eq!(
+                (sent["account"].as_str(), sent["revision"].as_u64()),
+                (Some("work"), Some(3))
+            );
+            let mut helper = utility_args("utility-1", "m", "i", "x".into(), None, Some("work"));
+            admit(p, "work", "agent.utility", &mut helper, cx).unwrap();
+            assert_eq!(helper.get(6).map(String::as_str), Some("3"));
+            // Work removed since: a helper for it is refused, not run elsewhere.
+            shake.revision = 4;
+            shake.list.retain(|a| a.id != "work");
+            shake.removed.push(accounts::Removed { id: "work".into(), name: "Work".into() });
+            accounts::publish_acked_for_test(p, shake.clone());
+            let err = admit(p, "work", "agent.utility", &mut helper, cx).unwrap_err();
+            assert!(err.contains("removed"), "{err}");
+            // Acked for instance 7, and another one serves it now.
+            accounts::publish_acked_by_for_test(p, Some(7), shake);
+            let caller = t::Caller { plugin: None, thread: Some("t".into()), cwd: "/".into() };
+            let (session, mut events) =
+                PluginSession::open(p, "s-refused".into(), caller.clone(), Vec::new(), 0, false);
+            let delivery = |method, args: Vec<String>, origin, account: Option<&str>| Delivery {
+                plugin: p.into(),
+                session: "s-refused".into(),
+                caller: caller.clone(),
+                method,
+                args,
+                what: method.into(),
+                origin,
+                account: account.map(str::to_owned),
+            };
+            deliver(
+                delivery("agent.start", vec!["s-refused".into(), "{}".into()], None, Some("main")),
+                cx,
+            );
+            let origin = DeliveryOrigin::TurnStart { turn_id: "turn".into(), written_count: 1 };
+            deliver(
+                delivery(
+                    "agent.command",
+                    vec!["s-refused".into(), "{}".into()],
+                    Some(origin),
+                    None,
+                ),
+                cx,
+            );
+            match events.try_recv() {
+                Ok(AgentEvent::DeliveryFailed {
+                    error,
+                    origin: DeliveryOrigin::TurnStart { .. },
+                    ..
+                }) => assert!(error.contains("still starting up"), "{error}"),
+                other => panic!("{other:?}"),
+            }
+            assert!(events.try_recv().is_err(), "nothing else: no exit, no start");
+            drop(session);
+        });
+        accounts::forget_for_test(p);
+    }
+
     use super::*;
 
     #[test]
@@ -1039,27 +1317,37 @@ mod tests {
     #[test]
     fn only_full_lists_become_the_last_known_one() {
         let id = "test.known";
-        provide(id, r#"{"name":"T","available":true,"loading":true,"models":[{"value":"a"}]}"#)
-            .unwrap();
+        provide(
+            id,
+            None,
+            r#"{"name":"T","available":true,"loading":true,"models":[{"value":"a"}]}"#,
+        )
+        .unwrap();
         assert!(!lock(&KNOWN).contains_key(id));
-        provide(id, r#"{"name":"T","available":true,"models":[{"value":"a"}]}"#).unwrap();
+        provide(id, None, r#"{"name":"T","available":true,"models":[{"value":"a"}]}"#).unwrap();
         assert_eq!(lock(&KNOWN)[id].models[0].value, "a");
         // Off, or an empty list while it looks again: the last one stays.
-        provide(id, r#"{"name":"T","off":true}"#).unwrap();
-        provide(id, r#"{"name":"T","loading":true}"#).unwrap();
+        provide(id, None, r#"{"name":"T","off":true}"#).unwrap();
+        provide(id, None, r#"{"name":"T","loading":true}"#).unwrap();
         assert_eq!(lock(&KNOWN)[id].models[0].value, "a");
     }
 
     #[test]
     fn provider_reports_distinguish_readiness_and_catalog_changes() {
         let id = "test.readiness";
-        assert_eq!(provide(id, "{}").unwrap(), Some(false));
-        assert_eq!(provide(id, "{}").unwrap(), None);
-        assert_eq!(provide(id, r#"{"available":true}"#).unwrap(), Some(true));
-        assert_eq!(provide(id, r#"{"available":true,"note":"v2"}"#).unwrap(), Some(false));
-        assert_eq!(provide(id, r#"{"available":true,"off":true}"#).unwrap(), Some(true));
-        assert_eq!(provide(id, r#"{"available":true,"off":true}"#).unwrap(), None);
-        assert_eq!(provide(id, r#"{"available":true}"#).unwrap(), Some(true));
+        assert_eq!(provide(id, None, "{}").unwrap().changed, Some(false));
+        assert_eq!(provide(id, None, "{}").unwrap().changed, None);
+        assert_eq!(provide(id, None, r#"{"available":true}"#).unwrap().changed, Some(true));
+        assert_eq!(
+            provide(id, None, r#"{"available":true,"note":"v2"}"#).unwrap().changed,
+            Some(false)
+        );
+        assert_eq!(
+            provide(id, None, r#"{"available":true,"off":true}"#).unwrap().changed,
+            Some(true)
+        );
+        assert_eq!(provide(id, None, r#"{"available":true,"off":true}"#).unwrap().changed, None);
+        assert_eq!(provide(id, None, r#"{"available":true}"#).unwrap().changed, Some(true));
         lock(&PROVIDERS).remove(id);
     }
 
@@ -1114,15 +1402,15 @@ mod tests {
             // Startup done, provider loaded, detect() still running.
             cx.global_mut::<registry::PluginRegistry>().ready = true;
             load_for_test(id);
-            provide(id, r#"{"name":"TestProv","loading":true,"available":false}"#).unwrap();
+            provide(id, None, r#"{"name":"TestProv","loading":true,"available":false}"#).unwrap();
             assert_eq!(single_provider_readiness(id, cx), Readiness::Pending);
 
             // detect() finishes ready.
-            provide(id, r#"{"name":"TestProv","loading":false,"available":true}"#).unwrap();
+            provide(id, None, r#"{"name":"TestProv","loading":false,"available":true}"#).unwrap();
             assert_eq!(single_provider_readiness(id, cx), Readiness::Ready);
 
             // Provider turned off -> Unavailable.
-            provide(id, r#"{"name":"TestProv","off":true,"available":false}"#).unwrap();
+            provide(id, None, r#"{"name":"TestProv","off":true,"available":false}"#).unwrap();
             assert!(matches!(single_provider_readiness(id, cx), Readiness::Unavailable(_)));
 
             unload_for_test(id);
@@ -1142,10 +1430,10 @@ mod tests {
 
             // Fallback provider B is already ready, while preferred provider A is still probing.
             load_for_test(other);
-            provide(other, r#"{"name":"OtherB","available":true,"models":[{"value":"b1"}]}"#)
+            provide(other, None, r#"{"name":"OtherB","available":true,"models":[{"value":"b1"}]}"#)
                 .unwrap();
             load_for_test(pref);
-            provide(pref, r#"{"name":"PrefA","loading":true,"available":false}"#).unwrap();
+            provide(pref, None, r#"{"name":"PrefA","loading":true,"available":false}"#).unwrap();
 
             assert_eq!(
                 readiness_with(None, std::path::Path::new("/repo"), Some(&configured), cx),
@@ -1157,21 +1445,24 @@ mod tests {
             assert_eq!(binding_for(std::path::Path::new("/repo"), cx), None);
 
             // Once preferred provider A becomes available, it is selected.
-            provide(pref, r#"{"name":"PrefA","loading":false,"available":true}"#).unwrap();
+            provide(pref, None, r#"{"name":"PrefA","loading":false,"available":true}"#).unwrap();
             assert_eq!(
                 readiness_with(None, std::path::Path::new("/repo"), Some(&configured), cx),
                 Readiness::Ready
             );
-            assert_eq!(binding_for(std::path::Path::new("/repo"), cx), Some(configured.clone()));
+            assert_eq!(
+                binding_for(std::path::Path::new("/repo"), cx),
+                Some((configured.clone(), None))
+            );
 
             // Only if preferred provider A is definitively unavailable do we fall back to B.
-            provide(pref, r#"{"name":"PrefA","loading":false,"available":false}"#).unwrap();
+            provide(pref, None, r#"{"name":"PrefA","loading":false,"available":false}"#).unwrap();
             assert_eq!(
                 readiness_with(None, std::path::Path::new("/repo"), Some(&configured), cx),
                 Readiness::Ready
             );
             assert_eq!(
-                binding_for(std::path::Path::new("/repo"), cx).as_deref(),
+                binding_for(std::path::Path::new("/repo"), cx).map(|(m, _)| m).as_deref(),
                 Some("test.other-provider-b:b1")
             );
             configure_for_test(None);

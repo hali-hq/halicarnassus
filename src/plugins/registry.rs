@@ -2241,6 +2241,12 @@ pub fn instance(plugin_id: &str, cx: &App) -> Option<Rc<RefCell<Instance>>> {
     registry.active(plugin_id, cx.global::<UiConfig>())?.instance.clone()
 }
 
+/// The serial (`HostState::serial`) of the instance [`call`] reaches for
+/// `plugin_id` now: another one after a reload or a swap.
+pub fn serving_serial(plugin_id: &str, cx: &App) -> Option<u64> {
+    cx.try_global::<PluginRegistry>()?.active(plugin_id, cx.try_global::<UiConfig>()?)?.serial
+}
+
 /// The generation of the instance serving `plugin_id` (changes on reload).
 pub fn generation(plugin_id: &str, cx: &App) -> u64 {
     cx.try_global::<PluginRegistry>()
@@ -2477,7 +2483,7 @@ const HOST_ONLY_METHODS: [&str; 12] = [
 
 /// Provider lifecycle and control calls are delivered directly by the host.
 /// Detection, enablement and allowance calls also serve public callers.
-const HOST_ONLY_PROVIDER_METHODS: [&str; 8] = [
+const HOST_ONLY_PROVIDER_METHODS: [&str; 9] = [
     "agent.start",
     "agent.command",
     "agent.stop",
@@ -2486,6 +2492,9 @@ const HOST_ONLY_PROVIDER_METHODS: [&str; 8] = [
     "provider.probe-project",
     "provider.config-changed",
     "provider.accounts-ack",
+    // Account changes: the host makes them for the user's own click or
+    // key in Settings (docs/design/provider-accounts.md §8).
+    "provider.accounts-change",
 ];
 
 /// Whether `plugin_id`'s active entry is the one that ships with the app
@@ -3262,6 +3271,8 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::Visit(_) => Reach::Own,
         Effect::Changed(topics) => Reach::Topics(*topics),
         Effect::ProvidersChanged { .. } => Reach::Topics(Topics::of(Topic::Models)),
+        // Its handler calls `providers_changed` once the ack is in.
+        Effect::AccountsAck(_) => Reach::Nothing,
         // No `_` arm: a new effect must be placed in one of these by hand.
         Effect::ActivateNotification(..)
         | Effect::AnswerPermission { .. }
@@ -3529,19 +3540,23 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     plugin_log!(plugin_id, "[plugins] fork-thread-at: {err}");
                 }
             }
-            Effect::SetModel(id, model, handover) => {
+            Effect::SetModel(id, model, account, handover) => {
                 let mut asks = None;
-                with_thread(&id, cx, |t, cx| match t.set_model(model, handover, cx) {
-                    Ok(crate::thread::ModelChange::Asks(model)) => asks = Some(model),
-                    Ok(crate::thread::ModelChange::Done) => {}
-                    Err(err) => {
-                        t.notice(err, true);
-                        cx.notify();
+                with_thread(&id, cx, |t, cx| {
+                    match t.set_model_account(model, account, handover, cx) {
+                        Ok(crate::thread::ModelChange::Asks(model, account)) => {
+                            asks = Some((model, account))
+                        }
+                        Ok(crate::thread::ModelChange::Done) => {}
+                        Err(err) => {
+                            t.notice(err, true);
+                            cx.notify();
+                        }
                     }
                 });
                 // A question the user can't see can't be answered.
-                if let Some(model) = asks
-                    && !super::host_api::ask_handover(&id, &model, cx)
+                if let Some((model, account)) = asks
+                    && !super::host_api::ask_handover(&id, &model, account.as_deref(), cx)
                 {
                     with_thread(&id, cx, |t, _| t.withdraw_handover());
                 }
@@ -3900,6 +3915,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 bump_epoch(cx);
             }
             Effect::ClaudeConfigChanged => claude_config_changed(cx),
+            Effect::AccountsAck(ack) => crate::agent::accounts::send_ack(ack, cx),
             Effect::ProvidersChanged { readiness_changed } => {
                 if readiness_changed {
                     crate::project::forget_probes(plugin_id, cx);
@@ -4289,6 +4305,7 @@ pub(crate) mod tests {
                         "provider.probe-project",
                         "provider.config-changed",
                         "provider.accounts-ack",
+                        "provider.accounts-change",
                     ] {
                         assert_eq!(
                             call_method(provider, method, &[], &caller, cx).unwrap_err(),

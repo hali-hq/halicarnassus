@@ -51,8 +51,11 @@ pub(crate) const HANDOVER_WITHDRAW: &str = "\nhandover-withdraw\n";
 /// Have the composer ask the user whether to hand `thread` over to
 /// `model` (#440). Whether it could: if not, the caller ends the question,
 /// so nothing can answer one the user never saw.
-pub(crate) fn ask_handover(thread: &str, model: &str, cx: &mut App) -> bool {
-    let args = [thread.to_owned(), model.to_owned()];
+pub(crate) fn ask_handover(thread: &str, model: &str, account: Option<&str>, cx: &mut App) -> bool {
+    // The account goes third, and only when there is one: a composer that
+    // predates accounts reads two arguments.
+    let mut args = vec![thread.to_owned(), model.to_owned()];
+    args.extend(account.map(str::to_owned));
     match registry::call_as_host(COMPOSER, ASK_HANDOVER, &args, cx) {
         Ok(_) => true,
         Err(err) => {
@@ -518,8 +521,12 @@ impl Host for HostState {
 
     fn agent_provide(&mut self, info: String) -> Result<(), String> {
         self.is_provider()?;
-        if let Some(readiness_changed) = agent::plugins::provide(&self.plugin_id, &info)? {
+        let provided = agent::plugins::provide(&self.plugin_id, Some(self.serial), &info)?;
+        if let Some(readiness_changed) = provided.changed {
             self.effects.push(Effect::ProvidersChanged { readiness_changed });
+        }
+        if let Some(ack) = provided.ack {
+            self.effects.push(Effect::AccountsAck(ack));
         }
         Ok(())
     }
@@ -929,6 +936,18 @@ impl Host for HostState {
         self.effects.push(Effect::StopTask(thread, task));
     }
     fn set_model(&mut self, thread: String, model: Option<String>) {
+        self.set_model_account(thread, model, None);
+    }
+    /// `set-model` with the account (§3): one authorizer behind both. A
+    /// change of account is a handover like a change of provider, so the
+    /// user's pick or answer is what confirms it.
+    fn set_model_account(
+        &mut self,
+        thread: String,
+        model: Option<String>,
+        account: Option<String>,
+    ) {
+        let account = account.map(|a| a.trim().to_owned()).filter(|a| !a.is_empty());
         let users = self.picks_for_the_user();
         let (model, handover) = match model {
             Some(ref m) if m == HANDOVER_WITHDRAW => (None, thread::Handover::Withdraw),
@@ -951,7 +970,7 @@ impl Host for HostState {
                 (model, handover)
             }
         };
-        self.effects.push(Effect::SetModel(thread, model, handover));
+        self.effects.push(Effect::SetModel(thread, model, account, handover));
     }
     fn rename_thread(&mut self, thread: String, title: String) {
         self.effects.push(Effect::RenameThread(thread, title));
@@ -1659,7 +1678,17 @@ impl Host for HostState {
             current: show(&config_dir::current()),
             chosen: config_dir::chosen().as_deref().map(show),
             default_dir: show(&config_dir::default_dir()),
-            found: config_dir::cached_found(self.app()).to_vec(),
+            // The home scan's folders are for Claude Code's own folder picker
+            // in its Settings, while that's still the way to choose one: no
+            // other plugin learns which folders hold logins (§4).
+            found: if self.plugin_id == agent::CLAUDE
+                && self.is_trusted_builtin()
+                && !agent::accounts::accounts_used(agent::CLAUDE)
+            {
+                config_dir::cached_found(self.app()).to_vec()
+            } else {
+                Vec::new()
+            },
         }
     }
     fn legacy_claude_settings(&mut self) -> (bool, Option<String>) {
@@ -1675,6 +1704,19 @@ impl Host for HostState {
             self.builtin_only(doing)?;
         } else {
             crate::processes::grants::gate(self, crate::processes::CAPABILITY, doing, true)?;
+        }
+        // The folder is `main`'s account (§1): only the user moves it, on
+        // their own click or key here, never another call behind that.
+        if !self.local_user_gesture() {
+            return Err("Only you can choose the Claude config folder, in Settings.".into());
+        }
+        // Once a second account has existed, folders change only through
+        // the accounts in Settings (§4). Before that, Claude Code takes the
+        // new folder as `main`'s (`provider.config-changed`).
+        if agent::accounts::accounts_used(agent::CLAUDE) {
+            return Err(
+                "Claude Code keeps accounts now: use Settings → Claude Code → Accounts.".into()
+            );
         }
         use crate::claude::config_dir;
         let dir = config_dir::validate(dir.as_deref())?;
@@ -1735,16 +1777,50 @@ impl Host for HostState {
     }
     fn mini_agent_model(&mut self, provider: Option<String>) -> (Option<String>, Option<String>) {
         self.reads("mini-agent-model", &[Topic::Models, Topic::Settings], Read::List);
-        let choice = crate::settings::get(|s| s.mini_agent_model.clone());
-        let selected = agent::utility::select(choice.as_deref(), provider.as_deref(), self.app());
+        let (choice, account) =
+            crate::settings::get(|s| (s.mini_agent_model.clone(), s.mini_agent_account.clone()));
+        let selected = agent::utility::select(
+            choice.as_deref(),
+            account.as_deref(),
+            provider.as_deref(),
+            None,
+            self.app(),
+        );
         (choice, selected.map(|m| format!("{}:{}", m.provider, m.model)))
     }
 
     fn set_mini_agent_model(&mut self, choice: Option<String>) -> Result<(), String> {
+        self.set_mini_agent_model_account(choice, None)
+    }
+
+    fn mini_agent_model_account(&mut self, provider: Option<String>) -> Option<String> {
+        self.reads("mini-agent-model-account", &[Topic::Settings], Read::List);
+        let (choice, account) =
+            crate::settings::get(|s| (s.mini_agent_model.clone(), s.mini_agent_account.clone()));
+        mini_agent_account(choice.as_deref(), account, provider.as_deref())
+    }
+
+    fn set_mini_agent_model_account(
+        &mut self,
+        choice: Option<String>,
+        account: Option<String>,
+    ) -> Result<(), String> {
         if self.plugin_id != "hal.mini-agent" {
             return Err("The mini-agent owns this setting.".into());
         }
-        crate::settings::update(|s| s.mini_agent_model = choice)?;
+        let (old_choice, old_account) =
+            crate::settings::get(|s| (s.mini_agent_model.clone(), s.mini_agent_account.clone()));
+        let before = utility_pair(old_choice.as_deref(), old_account.as_deref());
+        let provider = provider_of_saved(choice.as_deref(), None);
+        let account = saved_account(provider.as_deref(), account, before.as_ref())?;
+        let after = utility_pair(choice.as_deref(), account.as_deref());
+        if !self.moves_mini_agent_model(old_choice.as_deref(), account.as_deref()) {
+            self.saved_pair_change(before.as_ref(), after.as_ref(), "the mini-agent")?;
+        }
+        crate::settings::update(|s| {
+            s.mini_agent_model = choice;
+            s.mini_agent_account = account;
+        })?;
         self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
         Ok(())
     }
@@ -1755,6 +1831,7 @@ impl Host for HostState {
             model: s.new_thread_model.clone().map(agent::plugins::qualify_model),
             effort: s.new_thread_effort.clone(),
             mode: s.new_thread_mode.map(to_wit_mode),
+            account: s.new_thread_account.clone(),
         })
     }
     fn set_new_thread_defaults(&mut self, defaults: t::ThreadDefaults) -> Result<(), String> {
@@ -1765,8 +1842,17 @@ impl Host for HostState {
             self.drive_threads("change what new threads may do unasked")?;
         }
         let blank = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
+        let model = blank(defaults.model);
+        let before = crate::settings::get(|s| {
+            saved_pair(s.new_thread_model.as_deref(), None, s.new_thread_account.as_deref())
+        });
+        let provider = provider_of_saved(model.as_deref(), None);
+        let account = saved_account(provider.as_deref(), blank(defaults.account), before.as_ref())?;
+        let after = saved_pair(model.as_deref(), None, account.as_deref());
+        self.saved_pair_change(before.as_ref(), after.as_ref(), "new threads")?;
         crate::settings::update(|s| {
-            s.new_thread_model = blank(defaults.model);
+            s.new_thread_model = model;
+            s.new_thread_account = account;
             s.new_thread_effort = blank(defaults.effort);
             s.new_thread_mode = defaults.mode.map(from_wit_mode);
         })
@@ -1814,6 +1900,14 @@ impl Host for HostState {
         settings: t::ProjectSettings,
     ) -> Result<(), String> {
         let path_buf = PathBuf::from(&path);
+        let old = crate::settings::project_settings(&path_buf);
+        let before =
+            saved_pair(old.model.as_deref(), old.provider.as_deref(), old.account.as_deref());
+        let provider = provider_of_saved(settings.model.as_deref(), settings.provider.as_deref());
+        let account = saved_account(provider.as_deref(), settings.account, before.as_ref())?;
+        let after =
+            saved_pair(settings.model.as_deref(), settings.provider.as_deref(), account.as_deref());
+        self.saved_pair_change(before.as_ref(), after.as_ref(), "this project's new threads")?;
         let next = crate::settings::ProjectSettings {
             name: settings.name,
             initials: settings.initials,
@@ -1821,6 +1915,7 @@ impl Host for HostState {
             model: settings.model,
             effort: settings.effort,
             auto_archive_hours: settings.auto_archive_hours,
+            account,
         };
         crate::settings::set_project_settings(&path_buf, next)?;
         self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
@@ -2567,6 +2662,7 @@ impl Host for HostState {
             rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
             parent: None,
             background: false,
+            account: None,
         };
         self.start_thread_with(cwd, prompt, options).unwrap_or_default()
     }
@@ -2622,6 +2718,24 @@ impl HostState {
             }
             None => None,
         };
+        let account = match options.account.filter(|a| !a.trim().is_empty()) {
+            Some(account) => {
+                let cx = self.app();
+                let parent_id = match &parent {
+                    thread::ThreadParent::Thread(id) => Some(id.as_str()),
+                    thread::ThreadParent::Plugin(_) => None,
+                };
+                app_state::get(cx).read(cx).check_new_account(
+                    cwd.as_deref(),
+                    parent_id,
+                    model.as_deref(),
+                    &account,
+                    cx,
+                )?;
+                Some(account)
+            }
+            None => legacy_schedule_account(&self.plugin_id),
+        };
         let id = uuid::Uuid::new_v4().to_string();
         let sender = self.sender();
         self.effects.push(Effect::StartThread {
@@ -2641,6 +2755,7 @@ impl HostState {
                 // its own instructions for being unattended).
                 reports_to: None,
                 background: options.background,
+                account,
             }),
         });
         Ok(id)
@@ -2688,6 +2803,49 @@ impl HostState {
     /// doing (see `drive`).
     fn is_trusted_builtin(&self) -> bool {
         !crate::processes::grants::builtins_withheld() && self.is_builtin()
+    }
+
+    /// Whether this call comes from the user's own click or key in this
+    /// plugin, in this window: a trusted built-in handling an input event
+    /// delivered to it, not acting for another plugin or `hal` input, and
+    /// not in a view a phone or paired computer mounted. What changing a
+    /// saved default's provider or account, or the legacy Claude folder,
+    /// takes (docs/design/provider-accounts.md §8).
+    fn local_user_gesture(&self) -> bool {
+        self.is_trusted_builtin()
+            && super::drive::user_event_for().as_deref() == Some(self.plugin_id.as_str())
+            && registry::remote_origin().is_none()
+    }
+
+    /// Whether this save is the mini-agent's own move of the model it kept
+    /// before the host did (its `init`, while its old `model` key is still
+    /// there) to a setting that has none yet (`old_choice`), naming no
+    /// account: the one save of that setting that needs no user gesture.
+    fn moves_mini_agent_model(&self, old_choice: Option<&str>, account: Option<&str>) -> bool {
+        old_choice.is_none()
+            && account.is_none()
+            && self.is_trusted_builtin()
+            && self.kv.contains_key(MINI_AGENT_LEGACY_MODEL)
+    }
+
+    /// A saved default's (provider, account) going from `before` to
+    /// `after` (for `whose` new threads): only the user may change it.
+    /// Other edits to the same settings (effort, mode, a name) go ahead.
+    fn saved_pair_change(
+        &self,
+        before: Option<&(String, Option<String>)>,
+        after: Option<&(String, Option<String>)>,
+        whose: &str,
+    ) -> Result<(), String> {
+        if before == after || self.local_user_gesture() {
+            return Ok(());
+        }
+        let err = format!(
+            "Only you can change which provider and account {whose} use, in Settings or the \
+             model menu."
+        );
+        plugin_log!(self.plugin_id, "[plugin {}] {err}", self.plugin_id);
+        Err(err)
     }
 
     /// Whether a model change asked for now is the user's own, which may
@@ -2744,7 +2902,8 @@ impl HostState {
         } else {
             let mut kv = super::config::load_kv(agent::CLAUDE);
             kv.insert(key.to_owned(), value);
-            super::config::save_kv(agent::CLAUDE, &kv).map_err(|err| err.to_string())?;
+            super::config::save_kv_or_refuse(agent::CLAUDE, &kv)
+                .map_err(|err| format!("{err:#}"))?;
         }
         Ok(())
     }
@@ -2932,7 +3091,107 @@ fn to_wit_project_settings(s: crate::settings::ProjectSettings) -> t::ProjectSet
         model: s.model,
         effort: s.effort,
         auto_archive_hours: s.auto_archive_hours,
+        account: s.account,
     }
+}
+
+/// The account an old copy of the schedules plugin's launch runs on when it
+/// names none (docs/design/provider-accounts.md §7 "Launches from an old
+/// copy"): a launch from `hal.schedules` without one is a saved launch, so
+/// `main`, never the current default. The current plugin always names one.
+///
+/// It's `main` whatever `accounts_used` says, so a launch at
+/// app start, before any provider says what it has, never takes the current
+/// default (§2: a saved schedule never runs on it). With `main` the only
+/// account, that changes nothing; `Thread::with_account` drops it for a
+/// provider without accounts.
+fn legacy_schedule_account(plugin: &str) -> Option<String> {
+    (plugin == "hal.schedules").then(|| agent::accounts::MAIN.to_owned())
+}
+
+/// The provider a saved default runs on: its model's, else the one it
+/// names without a model (a project's).
+fn provider_of_saved(model: Option<&str>, provider: Option<&str>) -> Option<String> {
+    model
+        .map(|m| agent::plugins::qualify_model(m.to_owned()))
+        .as_deref()
+        .and_then(agent::plugins::provider_of)
+        .or_else(|| provider.map(str::to_owned))
+}
+
+/// What a saved default runs new threads on: (provider, account), the
+/// account as the resolution rule reads it (§2: a saved omission is
+/// `main`; none for a provider without accounts). `None`: no saved default.
+fn saved_pair(
+    model: Option<&str>,
+    provider: Option<&str>,
+    account: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let provider = provider_of_saved(model, provider)?;
+    let account = agent::accounts::keeps_accounts(&provider)
+        .then(|| account.unwrap_or(agent::accounts::MAIN).to_owned());
+    Some((provider, account))
+}
+
+/// The account the mini-agent's threads on `provider` run on, by the
+/// resolution rule (§2: a saved omission is `main`): the one saved with
+/// `choice` when that's `provider`'s, else `main` for a provider that
+/// keeps accounts (whether it's loaded or not), else none. With no
+/// `provider`: the saved one.
+fn mini_agent_account(
+    choice: Option<&str>,
+    saved: Option<String>,
+    provider: Option<&str>,
+) -> Option<String> {
+    let Some(provider) = provider else { return saved };
+    let chosen = choice.map(|c| agent::plugins::qualify_model(c.to_owned()));
+    let chosen = chosen.as_deref().and_then(agent::plugins::provider_of);
+    let keeps = agent::accounts::keeps_accounts(provider);
+    saved
+        .filter(|_| chosen.as_deref() == Some(provider))
+        .or_else(|| keeps.then(|| agent::accounts::MAIN.to_owned()))
+        .filter(|_| keeps)
+}
+
+/// The mini-agent's own key for the model it kept before the host did:
+/// while it's there, its first save is that model moving over.
+const MINI_AGENT_LEGACY_MODEL: &str = "model";
+
+/// What the utility-model setting runs helpers on: (provider, account as
+/// saved), `None` meaning "no model chosen". Unlike [`saved_pair`], no
+/// account isn't `main`: it's the thread's own account when the helper
+/// runs on the thread's provider (`agent::utility`), so an explicit `main`
+/// and none differ.
+fn utility_pair(model: Option<&str>, account: Option<&str>) -> Option<(String, Option<String>)> {
+    let provider = provider_of_saved(model, None)?;
+    let account = account.filter(|_| agent::accounts::keeps_accounts(&provider));
+    Some((provider, account.map(str::to_owned)))
+}
+
+/// The account to save next to a default on `provider` (a new-thread
+/// default, a project's, the utility model's): one of its provider's (§2
+/// "Naming an account"). Dropped for a provider without accounts or none:
+/// an account never crosses providers, so a model change that leaves an
+/// old account behind doesn't carry it over. One already saved for the
+/// same provider (`before`) is kept as it is, so an unrelated edit works
+/// while the provider is still starting.
+fn saved_account(
+    provider: Option<&str>,
+    account: Option<String>,
+    before: Option<&(String, Option<String>)>,
+) -> Result<Option<String>, String> {
+    let Some(account) = account.map(|a| a.trim().to_owned()).filter(|a| !a.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(provider) = provider.filter(|p| agent::accounts::keeps_accounts(p)) else {
+        return Ok(None);
+    };
+    let unchanged =
+        before.is_some_and(|(p, a)| p == provider && a.as_deref() == Some(account.as_str()));
+    if !unchanged {
+        agent::accounts::check_named(provider, &account)?;
+    }
+    Ok(Some(account))
 }
 
 pub fn to_wit_mode(mode: PermissionMode) -> t::PermissionMode {
@@ -3120,6 +3379,12 @@ fn thread_info(t: &Thread, model: Option<String>) -> t::ThreadInfo {
         instructions: t.instructions.clone(),
         rules: to_wit_rules(&t.rules),
         background: t.background(),
+        account: t.account_ref().map(|(provider, id, name, removed)| t::AccountRef {
+            provider,
+            id,
+            name,
+            removed,
+        }),
     }
 }
 
@@ -3507,7 +3772,7 @@ mod tests {
         let unknown = root.join("unregistered");
         let app = registry::tests::bare_app();
         app.update(|cx| {
-            agent::plugins::provide(provider, r#"{"name":"Test","available":true}"#).unwrap();
+            agent::plugins::provide(provider, None, r#"{"name":"Test","available":true}"#).unwrap();
             agent::plugins::load_for_test(provider);
             let thread = cx.new(|_| {
                 Thread::with_provider(root.clone(), None, None, Ask, Some(provider.into()))
@@ -3981,7 +4246,7 @@ mod tests {
             };
             let set = |host: &mut HostState| {
                 Host::set_model(host, "t".into(), Some("hal.codex:gpt".into()));
-                let Some(Effect::SetModel(_, _, handover)) = host.effects.pop() else {
+                let Some(Effect::SetModel(_, _, _, handover)) = host.effects.pop() else {
                     panic!("no set-model effect")
                 };
                 handover
@@ -3995,12 +4260,12 @@ mod tests {
             drive::delivering(Some(COMPOSER), || {
                 Host::set_model(&mut composer, "t".into(), Some(answer.clone()));
             });
-            let Some(Effect::SetModel(_, Some(model), Answer)) = composer.effects.pop() else {
+            let Some(Effect::SetModel(_, Some(model), _, Answer)) = composer.effects.pop() else {
                 panic!("not an answer")
             };
             assert_eq!(model, "hal.codex:gpt");
             Host::set_model(&mut composer, "t".into(), Some(HANDOVER_WITHDRAW.into()));
-            assert!(matches!(composer.effects.pop(), Some(Effect::SetModel(_, None, Withdraw))));
+            assert!(matches!(composer.effects.pop(), Some(Effect::SetModel(_, None, _, Withdraw))));
             // An answer naming no model, or not one model, only ends it.
             for bad in ["", "hal.codex:gpt\nhal.claude:opus"] {
                 drive::delivering(Some(COMPOSER), || {
@@ -4011,17 +4276,38 @@ mod tests {
                     );
                 });
                 let effect = composer.effects.pop();
-                assert!(matches!(effect, Some(Effect::SetModel(_, None, Withdraw))), "{bad:?}");
+                assert!(matches!(effect, Some(Effect::SetModel(_, None, _, Withdraw))), "{bad:?}");
             }
             // An answer outside the user's input answers nothing.
             Host::set_model(&mut composer, "t".into(), Some(answer));
-            assert!(matches!(composer.effects.pop(), Some(Effect::SetModel(_, _, Unconfirmed))));
+            assert!(matches!(composer.effects.pop(), Some(Effect::SetModel(_, _, _, Unconfirmed))));
             // Outside the user's input (a timer, a call, a host event).
             assert_eq!(set(&mut composer), Unconfirmed);
             // `hal` input driving it, or another plugin's request it carries out.
             let driven =
                 drive::as_synthetic(|| drive::delivering(Some(COMPOSER), || set(&mut composer)));
             assert_eq!(driven, Unconfirmed);
+            // `set-model-account` goes through the same gate, the account
+            // carried as it was named.
+            let set_account = |host: &mut HostState| {
+                Host::set_model_account(
+                    host,
+                    "t".into(),
+                    Some("hal.claude:opus".into()),
+                    Some(" work ".into()),
+                );
+                let Some(Effect::SetModel(_, _, account, handover)) = host.effects.pop() else {
+                    panic!("no set-model effect")
+                };
+                (account, handover)
+            };
+            let picked = drive::delivering(Some(COMPOSER), || set_account(&mut composer));
+            assert_eq!(picked, (Some("work".into()), UserPick));
+            let driven = drive::as_synthetic(|| {
+                drive::delivering(Some(COMPOSER), || set_account(&mut composer))
+            });
+            assert_eq!(driven.1, Unconfirmed);
+            assert_eq!(set_account(&mut composer).1, Unconfirmed, "outside the user's input");
             let for_plugin = drive::as_plugin(Some("user.evil".into()), || {
                 drive::delivering(Some(COMPOSER), || set(&mut composer))
             });
@@ -4055,6 +4341,176 @@ mod tests {
         });
     }
 
+    /// A saved default's provider or account changes only on the user's
+    /// own click or key in that plugin, here (§8). Other edits go ahead,
+    /// and so does an account named as it was already saved.
+    #[test]
+    fn only_the_user_moves_a_saved_default_to_another_account() {
+        use super::super::{
+            config::UiConfig,
+            drive,
+            registry::{Origin, PhoneOrigin, RemoteOrigin, as_remote},
+        };
+        let shake =
+            agent::accounts::handshake_for_test(1, "main", &[("main", "Main"), ("work", "Work")]);
+        agent::accounts::publish_acked_for_test(agent::CLAUDE, shake);
+        gpui::TestAppContext::single().update(|cx| {
+            cx.set_global(UiConfig::default());
+            let settings = registry::tests::entry("settings", Origin::Builtin, "hal.settings");
+            cx.set_global(registry::tests::registry(vec![settings]));
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "hal.settings".into();
+            host.source = Some((Origin::Builtin, "settings".into()));
+
+            let main = saved_pair(Some("hal.claude:opus"), None, None);
+            assert_eq!(main, Some((agent::CLAUDE.into(), Some("main".into()))), "omitted is main");
+            let work = saved_pair(Some("hal.claude:opus"), None, Some("work"));
+            let local = saved_pair(Some("hal.local:qwen3"), None, Some("work"));
+            assert_eq!(local, Some(("hal.local".into(), None)), "no accounts: none");
+            let change = |host: &HostState| {
+                host.saved_pair_change(main.as_ref(), work.as_ref(), "new threads")
+            };
+            // The same pair (an effort or mode edit) is anyone's.
+            assert_eq!(host.saved_pair_change(main.as_ref(), main.as_ref(), "x"), Ok(()));
+            // The user's click in Settings.
+            assert_eq!(drive::delivering(Some("hal.settings"), || change(&host)), Ok(()));
+            // A clear is a change too.
+            assert!(host.saved_pair_change(work.as_ref(), None, "x").is_err());
+            // Outside input, `hal` input, for another plugin, another
+            // plugin's event, a remote view.
+            assert!(change(&host).is_err());
+            let driven =
+                drive::as_synthetic(|| drive::delivering(Some("hal.settings"), || change(&host)));
+            assert!(driven.is_err());
+            let for_plugin = drive::as_plugin(Some("user.evil".into()), || {
+                drive::delivering(Some("hal.settings"), || change(&host))
+            });
+            assert!(for_plugin.is_err());
+            assert!(drive::delivering(Some("hal.sidebar"), || change(&host)).is_err());
+            let origin = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: None };
+            let remote = as_remote(Some(origin), || {
+                drive::delivering(Some("hal.settings"), || change(&host))
+            });
+            assert!(remote.is_err());
+        });
+
+        // The utility setting: no account (the thread's own, on its
+        // provider) isn't `main`, so moving between them is a change.
+        let inherit = utility_pair(Some("hal.claude:opus"), None);
+        let explicit = utility_pair(Some("hal.claude:opus"), Some("main"));
+        assert_ne!(inherit, explicit);
+        assert_eq!(
+            utility_pair(Some("hal.local:qwen3"), Some("main")),
+            Some(("hal.local".into(), None))
+        );
+        gpui::TestAppContext::single().update(|cx| {
+            use super::super::{config::UiConfig, drive, registry::Origin};
+            cx.set_global(UiConfig::default());
+            let mini = registry::tests::entry("mini-agent", Origin::Builtin, "hal.mini-agent");
+            cx.set_global(registry::tests::registry(vec![mini]));
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "hal.mini-agent".into();
+            host.source = Some((Origin::Builtin, "mini-agent".into()));
+            // Its legacy "set-model" action, outside the user's input.
+            let cleared = host.saved_pair_change(explicit.as_ref(), inherit.as_ref(), "x");
+            assert!(cleared.is_err());
+            let driven = drive::as_synthetic(|| {
+                drive::delivering(Some("hal.mini-agent"), || {
+                    host.saved_pair_change(explicit.as_ref(), inherit.as_ref(), "x")
+                })
+            });
+            assert!(driven.is_err());
+            // The migration: only while its old key is there, only into an
+            // empty setting, naming no account.
+            assert!(!host.moves_mini_agent_model(None, None), "an ordinary first save");
+            host.kv.insert(MINI_AGENT_LEGACY_MODEL.into(), "opus".into());
+            assert!(host.moves_mini_agent_model(None, None));
+            assert!(!host.moves_mini_agent_model(Some("hal.claude:opus"), None));
+            assert!(!host.moves_mini_agent_model(None, Some("work")));
+        });
+
+        // The mini-agent's questions, with no accounts channel anywhere:
+        // an explicit account survives (a provider that can't take it
+        // refuses the start, never moves it to main); an omitted one is
+        // main for a provider that keeps accounts (Codex, which shows
+        // none); none for Local.
+        agent::accounts::forget_for_test(agent::CLAUDE);
+        let claude = Some("hal.claude:opus");
+        let work = || Some("work".to_owned());
+        assert_eq!(mini_agent_account(claude, work(), Some(agent::CLAUDE)), work());
+        assert!(agent::accounts::check_named(agent::CLAUDE, "work").is_err(), "its start holds");
+        assert_eq!(mini_agent_account(claude, None, Some(agent::CLAUDE)).as_deref(), Some("main"));
+        assert_eq!(mini_agent_account(None, None, Some("hal.codex")).as_deref(), Some("main"));
+        assert_eq!(mini_agent_account(claude, work(), Some("hal.codex")).as_deref(), Some("main"));
+        assert_eq!(mini_agent_account(Some("hal.local:qwen3"), work(), Some("hal.local")), None);
+        assert_eq!(mini_agent_account(claude, work(), None), work());
+        let shake =
+            agent::accounts::handshake_for_test(1, "main", &[("main", "Main"), ("work", "Work")]);
+        agent::accounts::publish_acked_for_test(agent::CLAUDE, shake);
+
+        // The account saved next to a model: one of its provider's, or none.
+        let before = (agent::CLAUDE.to_owned(), Some("work".to_owned()));
+        assert_eq!(
+            saved_account(Some(agent::CLAUDE), Some(" work ".into()), None),
+            Ok(Some("work".into()))
+        );
+        assert_eq!(saved_account(Some("hal.local"), Some("work".into()), Some(&before)), Ok(None));
+        assert_eq!(saved_account(None, Some("work".into()), None), Ok(None));
+        assert_eq!(saved_account(Some(agent::CLAUDE), Some("  ".into()), None), Ok(None));
+        assert!(saved_account(Some(agent::CLAUDE), Some("personal".into()), None).is_err());
+        // Kept as saved, even while it isn't ready.
+        let gone = (agent::CLAUDE.to_owned(), Some("personal".to_owned()));
+        assert_eq!(
+            saved_account(Some(agent::CLAUDE), Some("personal".into()), Some(&gone)),
+            Ok(Some("personal".into()))
+        );
+        agent::accounts::forget_for_test(agent::CLAUDE);
+
+        // An old schedules copy's launch, naming no account, is `main`'s.
+        assert_eq!(legacy_schedule_account("hal.schedules").as_deref(), Some("main"));
+        assert_eq!(legacy_schedule_account("hal.sidebar"), None);
+    }
+
+    /// The legacy Claude folder setting: the user's own pick in Claude
+    /// Code's Settings, and only while it has had one account. The home
+    /// scan's folders are for that picker alone.
+    #[test]
+    fn the_legacy_claude_folder_is_the_users_until_accounts_are_used() {
+        use super::super::{config::UiConfig, drive, registry::Origin};
+        gpui::TestAppContext::single().update(|cx| {
+            cx.set_global(UiConfig::default());
+            let claude = registry::tests::entry("claude", Origin::Builtin, agent::CLAUDE);
+            let sidebar = registry::tests::entry("sidebar", Origin::Builtin, "hal.sidebar");
+            cx.set_global(registry::tests::registry(vec![claude, sidebar]));
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = agent::CLAUDE.into();
+            host.source = Some((Origin::Builtin, "claude".into()));
+            let dir = Some("/tmp/hal-accounts-test/elsewhere".to_owned());
+
+            let err = Host::set_claude_config_dir(&mut host, dir.clone()).unwrap_err();
+            assert!(err.contains("Only you"), "{err}");
+            let shake = agent::accounts::handshake_for_test(
+                1,
+                "main",
+                &[("main", "Main"), ("work", "Work")],
+            );
+            agent::accounts::publish_acked_for_test(agent::CLAUDE, shake);
+            let err = drive::delivering(Some(agent::CLAUDE), || {
+                Host::set_claude_config_dir(&mut host, dir.clone())
+            })
+            .unwrap_err();
+            assert!(err.contains("Accounts"), "{err}");
+            assert!(host.effects.is_empty());
+            assert!(Host::claude_config(&mut host).found.is_empty(), "accounts are used");
+
+            let mut sidebar = HostState::new(Default::default(), cx as *mut App, None);
+            sidebar.plugin_id = "hal.sidebar".into();
+            sidebar.source = Some((Origin::Builtin, "sidebar".into()));
+            agent::accounts::forget_for_test(agent::CLAUDE);
+            assert!(Host::claude_config(&mut sidebar).found.is_empty(), "not Claude Code's");
+        });
+    }
+
     /// #440, Astra's scenario: a provider-only imported thread (a session,
     /// no model chosen). The composer's pick asks; the user cancels; picking
     /// the same model again asks again and hands nothing over; only the
@@ -4080,7 +4536,7 @@ mod tests {
             thread.update(cx, |t, cx| {
                 assert!(t.is_bound() && t.model.is_none());
                 let asks = |change: Result<ModelChange, String>| {
-                    matches!(change, Ok(ModelChange::Asks(_)))
+                    matches!(change, Ok(ModelChange::Asks(..)))
                 };
                 assert!(asks(t.set_model(codex(), Handover::UserPick, cx)));
                 // Cancel: no model needed to say so.
@@ -4092,7 +4548,7 @@ mod tests {
             });
             // Through the effect: the composer can't show it, so it's over.
             thread.update(cx, |t, _| t.withdraw_handover());
-            let pick = Effect::SetModel("imported".into(), codex(), Handover::UserPick);
+            let pick = Effect::SetModel("imported".into(), codex(), None, Handover::UserPick);
             registry::apply_effects(COMPOSER, vec![pick], cx);
         });
         app.run_until_parked();
@@ -4100,7 +4556,10 @@ mod tests {
             let thread = app_state::get(cx).read(cx).thread("imported", cx).unwrap();
             thread.update(cx, |t, cx| {
                 let answer = t.set_model(Some("hal.codex:gpt-5.5".into()), Handover::Answer, cx);
-                assert!(matches!(answer, Ok(ModelChange::Asks(_))), "the unshown question is over");
+                assert!(
+                    matches!(answer, Ok(ModelChange::Asks(..))),
+                    "the unshown question is over"
+                );
                 assert_eq!(t.provider.as_deref(), Some("hal.claude"));
             });
         });

@@ -1391,6 +1391,13 @@ interface types {
         /// Start in background mode (mutes finished/error alerts and unseen
         /// badges; inherited from a background parent thread).
         background: bool,
+        /// The account of the model's provider to run on (an id `models`
+        /// lists, Claude Code and Codex only), set with the model so it
+        /// can't race the first prompt. A start naming an account the
+        /// provider doesn't have is refused. None: the provider's current
+        /// default with an explicit `model`, otherwise whatever the model
+        /// came from says (a parent's account, a saved default's).
+        account: option<string>,
     }
 
     /// A thread put away with `archive-thread`: out of its project's list,
@@ -1589,6 +1596,23 @@ interface types {
         rules: permission-rules,
         /// Running in the background (see `thread-summary.background`).
         background: bool,
+        /// The provider account it's bound to (Claude Code and Codex only),
+        /// once it's bound. None for other providers, and for a draft that
+        /// hasn't bound yet.
+        account: option<account-ref>,
+    }
+
+    /// A provider account a thread is bound to (`thread-info.account`).
+    record account-ref {
+        /// The provider plugin, e.g. `hal.claude`.
+        provider: string,
+        /// The account's id there (`main`, `work`): never reused.
+        id: string,
+        /// Its name, for display; the id when it's not known.
+        name: string,
+        /// The account was removed: the thread asks which account to go
+        /// on with before its next message.
+        removed: bool,
     }
 
     /// Where a thread is working now (`thread-location`).
@@ -2124,6 +2148,8 @@ interface types {
         model: option<string>,
         effort: option<string>,
         mode: option<permission-mode>,
+        /// The account of `model`'s provider, saved with it. None: `main`.
+        account: option<string>,
     }
 
     /// Per-project overrides (Settings → Projects). Unset fields inherit
@@ -2143,6 +2169,8 @@ interface types {
         /// whatever `get-auto-archive` says. 0: never. None: follow
         /// `get-auto-archive`. Saved clamped to 8760 (a year).
         auto-archive-hours: option<u32>,
+        /// The account of `model`'s provider, saved with it. None: `main`.
+        account: option<string>,
     }
 
     /// Archiving threads nothing has happened in for a while (Settings →
@@ -2693,6 +2721,12 @@ interface host {
     /// "threads" capability.
     stop-task: func(thread: string, task: string);
     set-model: func(thread: string, model: option<string>);
+    /// `set-model` with the account of the model's provider to run on (an
+    /// id `models` lists; none: the thread's own, or the provider's only
+    /// one). A started thread moves between accounts only when the user
+    /// confirms it in its model menu: anyone else's change of account on
+    /// a bound thread is refused, as a handover to another provider is.
+    set-model-account: func(thread: string, model: option<string>, account: option<string>);
     set-effort: func(thread: string, effort: option<string>);
     /// Retitle a thread. A blank title is ignored.
     rename-thread: func(thread: string, title: string);
@@ -3313,6 +3347,14 @@ interface host {
     mini-agent-model: func(provider: option<string>) -> tuple<option<string>, option<string>>;
     /// Save the model choice shared by the mini-agent and background jobs.
     set-mini-agent-model: func(choice: option<string>) -> result<_, string>;
+    /// The account the mini-agent's own threads on `provider` run on: the
+    /// one saved with the mini-agent model choice, if `provider`'s, else
+    /// `main` for a provider that keeps accounts (a saved omission is
+    /// `main`), else none. With no `provider`, the saved one. (Helpers on a
+    /// thread follow the host's own rule: none saved means the thread's.)
+    mini-agent-model-account: func(provider: option<string>) -> option<string>;
+    /// Save the mini-agent model choice with an account of its provider.
+    set-mini-agent-model-account: func(choice: option<string>, account: option<string>) -> result<_, string>;
     /// What new threads start with.
     new-thread-defaults: func() -> thread-defaults;
     /// Change what new threads start with. Threads already open keep theirs.
@@ -4776,6 +4818,11 @@ interface host {
         effort-levels: list<string>,
         /// What a new thread gets there when it doesn't say.
         default: bool,
+        /// The account of that computer's provider it runs on, and its
+        /// name there (none: one row for the model). Never this
+        /// computer's accounts: two machines' "Work" are unrelated.
+        account: option<string>,
+        account-name: option<string>,
     }
 
     /// How fetching the rest of a remote item stands (`remote-item-detail`).

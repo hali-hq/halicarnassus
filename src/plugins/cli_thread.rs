@@ -40,6 +40,9 @@ pub const HELP: &str = "\
                                     --model <m> (`<provider>:<model>`, or a model only one
                                     provider offers; checked before the thread starts;
                                     `hal models` lists them),
+                                    --account <id> with --model (one of that model's
+                                    provider's accounts, which `hal models` lists; without
+                                    it, the provider's current default),
                                     --effort <e> (it always starts in auto mode),
                                     --title <t>, --instructions <text> or --instructions-file
                                     <path> (added to its system prompt), --allow/--deny/--ask
@@ -365,6 +368,16 @@ pub async fn run(
     }
 }
 
+/// `--account` for `hal thread new` (§2 "Naming an account"): only with
+/// `--model`, and one of that model's provider's accounts (`model` is
+/// resolved and qualified already).
+fn check_account(model: Option<&str>, account: &str) -> Result<(), String> {
+    let model = model.ok_or("`--account` goes with `--model`: name the model too.")?;
+    let provider = crate::agent::plugins::provider_of(model)
+        .ok_or_else(|| format!("{model} isn't a provider's model."))?;
+    crate::agent::accounts::check_named(&provider, account)
+}
+
 // ---- Options ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -373,6 +386,8 @@ struct Options {
     /// `--worktree <name>`: in a new git worktree of `cwd`'s repository.
     worktree: Option<String>,
     model: Option<String>,
+    /// `--account <id>`: with `--model`, one of its provider's accounts.
+    account: Option<String>,
     effort: Option<String>,
     focus: bool,
     background: bool,
@@ -410,6 +425,7 @@ impl Options {
                 "--cwd" => opts.cwd = Some(value("--cwd")?),
                 "--worktree" => opts.worktree = Some(value("--worktree")?),
                 "--model" => opts.model = Some(value("--model")?),
+                "--account" => opts.account = Some(value("--account")?.trim().to_owned()),
                 "--effort" => opts.effort = Some(value("--effort")?.trim().to_owned()),
                 // Gone: plan threads couldn't build or report back, and ask
                 // ones stalled on every read. Old briefs fail loudly.
@@ -600,7 +616,7 @@ fn status(thread: &Thread) -> &'static str {
 /// `hal models`: every provider's models as `hal thread new --model` takes
 /// them, with their effort levels, the default for a new thread in `cwd`
 /// marked. Run by a thread, it also names the model its subthreads inherit.
-pub async fn models(cwd: &Path, caller: Option<&str>, cx: &mut AsyncApp) -> Reply {
+pub async fn models(cwd: &Path, caller: Option<&str>, json: bool, cx: &mut AsyncApp) -> Reply {
     // Which project a new thread here goes to, found as `new` finds it (it
     // reads the disk: not on the main thread).
     let projects = cx.update(|cx| app_state::get(cx).read(cx).project_paths());
@@ -619,6 +635,9 @@ pub async fn models(cwd: &Path, caller: Option<&str>, cx: &mut AsyncApp) -> Repl
     cx.update(|cx| {
         let default = app_state::get(cx).read(cx).new_thread_model(&project, cx);
         let providers = crate::agent::plugins::model_providers(cx);
+        if json {
+            return ok(crate::agent::model_check::json(&providers, default.as_deref()).to_string());
+        }
         let mut out = crate::agent::model_check::list(&providers, default.as_deref());
         let inherited = caller.and_then(|id| find(id, cx).ok()).map(|t| {
             let t = t.read(cx);
@@ -776,6 +795,13 @@ async fn new(
             Err(err) => return fail(err),
         }
     }
+    // The account, against the provider of the model as resolved (a bare
+    // model name included), never falling back to another account.
+    if let Some(account) = opts.account.as_deref()
+        && let Err(err) = check_account(opts.model.as_deref(), account)
+    {
+        return fail(err);
+    }
     // What the prompt is from: the thread running `hal` (see `caller_sender`).
     let sender = cx.update(|cx| caller_sender(caller, cx));
     // The thread running `hal`, if it's still here (not archived mid-turn).
@@ -817,6 +843,7 @@ async fn new(
     let background = opts.background || caller_background || parent_background;
     let setup = app_state::NewThread {
         model: opts.model.take(),
+        account: opts.account.take(),
         effort: opts.effort.take(),
         // Always auto, not None: None takes the app's new-thread default,
         // which may be plan or ask, and those threads can't work unattended.
@@ -1100,6 +1127,11 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
         t.model.as_deref().unwrap_or("default model"),
         if t.total_cost > 0. { format!("  ·  ${:.4}", t.total_cost) } else { String::new() },
     );
+    // The provider it's bound to, and its account (`Claude Code · Work`).
+    if t.account().is_some() {
+        out.push('\n');
+        out.push_str(&t.binding_label());
+    }
     if let Some(checkout) = &t.checkout {
         let head = checkout.branch.as_deref().or(checkout.commit.as_deref()).unwrap_or("?");
         let kind = if checkout.is_linked() { "worktree, " } else { "" };
@@ -1312,6 +1344,27 @@ fn age(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `hal thread new --account`: with `--model`, one of that model's
+    /// provider's accounts, never a fallback.
+    #[test]
+    fn an_account_goes_with_a_model_of_a_provider_that_has_it() {
+        let shake = crate::agent::accounts::handshake_for_test(
+            1,
+            "main",
+            &[("main", "Main"), ("work", "Work")],
+        );
+        crate::agent::accounts::publish_acked_for_test(crate::agent::CLAUDE, shake);
+        assert_eq!(check_account(Some("hal.claude:opus"), "work"), Ok(()));
+        let err = check_account(None, "work").unwrap_err();
+        assert!(err.contains("--model"), "{err}");
+        let err = check_account(Some("hal.claude:opus"), "personal").unwrap_err();
+        assert!(err.contains("Work (work)"), "{err}");
+        assert!(
+            check_account(Some("hal.local:qwen3"), "main").unwrap_err().contains("no accounts")
+        );
+        crate::agent::accounts::forget_for_test(crate::agent::CLAUDE);
+    }
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()

@@ -226,6 +226,7 @@ fn thread_options() -> t::ThreadOptions {
         rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
         parent: None,
         background: false,
+        account: None,
     }
 }
 
@@ -566,7 +567,12 @@ fn a_new_remote_thread_is_a_draft_until_it_starts() {
         assert_eq!(host.remote_thread_info(draft.clone()).unwrap().path, SHARED_PATH);
         // Settings on a draft are what the thread will start with.
         let effects = vec![
-            Effect::SetModel(draft.clone(), Some("hal.claude:opus".into()), Handover::Unconfirmed),
+            Effect::SetModel(
+                draft.clone(),
+                Some("hal.claude:opus".into()),
+                None,
+                Handover::Unconfirmed,
+            ),
             Effect::SetMode(draft.clone(), t::PermissionMode::Plan),
         ];
         registry::apply_effects("hal.composer", effects, cx);

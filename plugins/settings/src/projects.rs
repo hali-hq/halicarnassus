@@ -311,7 +311,12 @@ impl ProjectsUi {
             return;
         }
         let mut settings = host::get_project_settings(&self.selected);
+        let before = (settings.provider.clone(), settings.model.clone());
         mutate(&mut settings);
+        // The account went with the old model: never carried to another.
+        if (settings.provider.clone(), settings.model.clone()) != before {
+            settings.account = None;
+        }
         self.error = host::set_project_settings(&self.selected, &settings).err();
     }
 }

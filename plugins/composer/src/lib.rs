@@ -501,12 +501,14 @@ impl Plugin for Composer {
             return Ok(String::new());
         }
         // The host asks whether to hand a thread over (`ask-handover
-        // <thread> <model>`, which only the host may call).
+        // <thread> <model> [<account>]`, which only the host may call).
         if method == "ask-handover" {
-            let [thread, model] = args.as_slice() else {
-                return Err("Usage: ask-handover <thread> <model>".into());
+            let (thread, model, account) = match args.as_slice() {
+                [thread, model] => (thread, model, None),
+                [thread, model, account] => (thread, model, Some(account.as_str())),
+                _ => return Err("Usage: ask-handover <thread> <model> [<account>]".into()),
             };
-            self.ask_handover(thread, model);
+            self.ask_handover(thread, model, account);
             return Ok(String::new());
         }
         // The greeting's project name was clicked (`conversation`).
@@ -1252,7 +1254,14 @@ impl Composer {
                 let mut d = host::new_thread_defaults();
                 let value = Some(arg.to_owned()).filter(|v| !v.is_empty());
                 match name {
-                    "default-model" => d.model = value,
+                    "default-model" => {
+                        // The account went with the old model: never carried
+                        // to another (the model menu sets the pair).
+                        if d.model != value {
+                            d.account = None;
+                        }
+                        d.model = value;
+                    }
                     "default-effort" => d.effort = value,
                     _ => {
                         d.mode = value.and_then(|v| {

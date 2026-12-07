@@ -32,6 +32,12 @@ const REACHES_PLUGINS: [&str; 9] = [
 /// Files (or folders, ending in `/`) whose queues reach plugins only as
 /// host events, or not at all, with why.
 const HOST_EVENTS_ONLY: &[(&str, &str)] = &[
+    (
+        "src/agent/accounts.rs",
+        "the host's own account checks: the launch folder check, acks and their retries \
+         reach the provider only by call_as_host (Local), and redraw through \
+         providers_changed; Settings' add goes as the host's reserved call",
+    ),
     ("src/agent/utility.rs", "titling a thread: no plugin decision"),
     ("src/app_state.rs", "the app's own state: reaches plugins as host events"),
     ("src/claude/config_dir.rs", "Claude's config folders found: a Settings redraw only"),

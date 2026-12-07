@@ -60,6 +60,11 @@ pub struct StartConfig {
     /// this start. `None`: that failed, so the agent gets the app's skills
     /// and its own only.
     pub skills: Option<Arc<crate::skills::Snapshot>>,
+    /// The provider account the thread is bound to (see
+    /// `crate::agent::accounts`); `None` for a provider without accounts.
+    pub account: Option<String>,
+    /// The account list's revision it was admitted at.
+    pub revision: Option<u64>,
 }
 
 /// The app's own tools for a thread's agent: the `hal` MCP server, the
@@ -118,6 +123,8 @@ impl StartConfig {
                     .then(|| crate::claude::integration::session_settings(&self.hal.rules)),
                 imported_skills,
             },
+            account: self.account.clone(),
+            revision: self.revision.filter(|_| self.account.is_some()),
         }
     }
 }
@@ -277,7 +284,7 @@ mod tests {
     #[test]
     fn a_provider_that_imports_skills_always_gets_a_list() {
         let importing = "test.session-importing";
-        crate::agent::plugins::provide(importing, r#"{"name": "T", "imports_skills": true}"#)
+        crate::agent::plugins::provide(importing, None, r#"{"name": "T", "imports_skills": true}"#)
             .unwrap();
         let config = StartConfig {
             provider: importing.into(),
@@ -291,6 +298,8 @@ mod tests {
             worktree: None,
             append_system_prompt: None,
             env: Vec::new(),
+            account: None,
+            revision: None,
             hal: HalIntegration { thread: "t".into(), rules: Default::default() },
             skills: None,
         };

@@ -684,6 +684,7 @@ pub fn draft_info(id: &str, cx: &App) -> Option<t::ThreadInfo> {
         instructions: None,
         rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
         background: false,
+        account: None,
     })
 }
 
@@ -757,7 +758,7 @@ pub fn set(plugin: &str, thread: Remote, setting: Setting, cx: &mut App) {
                     let model = question.model.clone();
                     ASKED.with_borrow_mut(|asked| asked.insert(qualified.clone(), question));
                     // A question the user can't see can't be answered.
-                    if !crate::plugins::ask_handover(&qualified, &model, cx) {
+                    if !crate::plugins::ask_handover(&qualified, &model, None, cx) {
                         ASKED.with_borrow_mut(|asked| asked.remove(&qualified));
                     }
                     return;
@@ -839,9 +840,9 @@ pub(super) fn model_pick(
         return Pick::Send(plain(thread, model));
     };
     let answered = handover == Handover::Answer
-        && asked.is_some_and(|a| a.answered_by(&model, generation, now));
+        && asked.is_some_and(|a| a.answered_by(&model, None, generation, now));
     if !answered {
-        return Pick::Ask(Asked { model, generation, at: now });
+        return Pick::Ask(Asked { model, account: None, generation, at: now });
     }
     Pick::Send(Request::SetModel {
         thread,
@@ -1020,6 +1021,9 @@ pub fn models(thread: &str, cx: &App) -> Option<Vec<h::RemoteModel>> {
         models
             .iter()
             .map(|m| h::RemoteModel {
+                // Stage 5 (#450): the owner's accounts, when it grants them.
+                account: None,
+                account_name: None,
                 value: m.value.clone(),
                 display_name: m.display_name.clone(),
                 description: m.description.clone(),

@@ -2995,6 +2995,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::SetPluginLiveReload(..)
         | Effect::ClaudeConfigChanged
         | Effect::ProvidersChanged { .. }
+        | Effect::AccountsAck(_)
         | Effect::ImportsChanged
         | Effect::ImportRefresh
         | Effect::ImportLoad(..)

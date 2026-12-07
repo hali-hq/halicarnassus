@@ -1,5 +1,6 @@
 //! Agent provider plugins, their session lifecycle and their shared protocol.
 
+pub mod accounts;
 pub mod model_check;
 pub mod plugins;
 pub mod protocol;

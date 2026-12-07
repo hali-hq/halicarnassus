@@ -206,15 +206,18 @@ impl Composer {
     /// the host may call). Answering picks the same model again, which the
     /// host takes as the user's confirmation only on the same binding and
     /// soon after; anything else ends the question there (#440).
-    pub(crate) fn ask_handover(&mut self, thread: &str, model: &str) {
+    pub(crate) fn ask_handover(&mut self, thread: &str, model: &str, account: Option<&str>) {
         // Asked again about this thread: the host's question is the new
         // one, so the one shown isn't withdrawn (that would end it).
         if self.handover.as_ref().is_some_and(|q| q.thread == thread) {
             self.handover = None;
         }
         self.close_menus();
-        self.handover =
-            Some(HandoverQuestion { thread: thread.to_owned(), model: model.to_owned() });
+        self.handover = Some(HandoverQuestion {
+            thread: thread.to_owned(),
+            model: model.to_owned(),
+            account: account.map(str::to_owned),
+        });
         // The question's rows, Hand over first, and nothing typed.
         self.model_menu.open(filter_id(thread), 0);
         self.menu = Some((thread.to_owned(), Menu::Model));
@@ -232,7 +235,8 @@ impl Composer {
         }
         // Every pick goes to the host, which tells nothing from a change
         // and a handover: what the menu shows for a thread with no model
-        // of its own is a guess (#440).
+        // of its own is a guess (#440). Picking the current model costs a
+        // remote thread one request the owner finds there's nothing to do.
         host::set_model(thread, Some(id));
         // Saying what it switched to only where it surely did: a handover
         // says so itself, and with no model of its own the thread's
@@ -258,7 +262,8 @@ impl Composer {
         let Some(question) = self.handover.take().filter(|q| q.thread == thread) else {
             return self.close_model_menu(thread);
         };
-        host::set_model(thread, Some(&format!("{HANDOVER_ANSWER}{}", question.model)));
+        let answer = format!("{HANDOVER_ANSWER}{}", question.model);
+        host::set_model_account(thread, Some(&answer), question.account.as_deref());
         self.close_model_menu(thread);
     }
 
@@ -359,6 +364,9 @@ pub(crate) struct HandoverQuestion {
     thread: String,
     /// The model it asks about: answering picks exactly this one.
     model: String,
+    /// The account it asks about, when the host named one: answering picks
+    /// exactly this one too.
+    account: Option<String>,
 }
 
 /// The user said no to `question` (or left it): end it at the host too,

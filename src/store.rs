@@ -179,10 +179,26 @@ pub struct ThreadSnapshot {
     /// before this was counted.
     #[serde(default)]
     pub compactions: u32,
-    /// The Claude config folder the session was last run in (its transcript
-    /// is there). `None` for threads saved before this was recorded.
+    /// The folder the session's newest copy is in: for Claude Code, the
+    /// config folder it last ran in (its transcript is there). `None` for
+    /// threads saved before this was recorded. Older builds called it
+    /// `claude_config_dir`.
+    #[serde(default, alias = "claude_config_dir")]
+    pub session_dir: Option<PathBuf>,
+    /// The provider account it's bound to (`Thread::account`).
     #[serde(default)]
-    pub claude_config_dir: Option<PathBuf>,
+    pub account: Option<String>,
+    /// The account list's revision when it bound.
+    #[serde(default)]
+    pub account_revision: Option<u64>,
+    /// An import whose folder's account wasn't known yet: it binds to
+    /// that account once it is (`Thread::bind_account`).
+    #[serde(default)]
+    pub account_from_folder: bool,
+    /// Written by a build that binds threads to accounts. A bound Claude
+    /// Code or Codex thread saved before that binds to `main`.
+    #[serde(default)]
+    pub knows_accounts: bool,
     /// Where the session was last working, if it moved from `cwd`.
     #[serde(default)]
     pub work_dir: Option<PathBuf>,
@@ -312,7 +328,15 @@ pub struct ThreadSnapshotRef<'a> {
     pub rules: &'a PermissionRules,
     pub context: Option<&'a ContextUsage>,
     pub compactions: u32,
-    pub claude_config_dir: Option<&'a Path>,
+    pub session_dir: Option<&'a Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_revision: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub account_from_folder: bool,
+    /// Always written (see [`ThreadSnapshot::knows_accounts`]).
+    pub knows_accounts: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work_dir: Option<&'a Path>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -424,6 +448,31 @@ pub fn load_json<T: DeserializeOwned>(path: &Path, how: SetAside) -> Option<T> {
         Err(aside_err) => log!("[store] {err}; couldn't set it aside either: {aside_err}"),
     }
     None
+}
+
+/// Keep a JSON file that won't parse beside it, before it's written over:
+/// a hard link to `<name>.json.unreadable-<unix time>[-n]`, never over
+/// another. Where, or `None` if it's gone. The write after it replaces
+/// `path` itself.
+pub fn keep_aside(path: &std::path::Path) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    for n in 0..1000 {
+        let suffix = if n == 0 { String::new() } else { format!("-{n}") };
+        let aside = path.with_extension(format!("json.unreadable-{stamp}{suffix}"));
+        match std::fs::hard_link(path, &aside) {
+            Ok(()) => return Ok(Some(aside)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("couldn't keep {} aside, so it isn't written over", path.display())
+                });
+            }
+        }
+    }
+    anyhow::bail!("couldn't keep {} aside: too many copies", path.display())
 }
 
 /// Keep `path` as `<name>.corrupt-<unix time>` beside it (with `-2`, `-3`, …

@@ -794,6 +794,10 @@ revision is acked.
     older than your accounts setup"). That is a durable kv flag, set when a second account is
     first added and never cleared; tombstones count. So after Work is removed and only Main is
     left, threads still bound to Work are protected.
+  - Work for no thread (probes, usage) and unqualified sessions and helpers wait for the ack
+    even before accounts were used, since only the host knows when a reset list isn't to be
+    trusted. Built-in providers ship with their host, and an older host can't load this WIT,
+    so this only bites a mismatched install; its message says to update the app.
 - **Downgrading the whole app** (an older host with its older built-in providers) is handled
   by the decided stage-0 guard. Going below stage 0 is unsupported.
 

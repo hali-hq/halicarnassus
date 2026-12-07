@@ -27,6 +27,21 @@ pub struct AwaitedBinding {
     /// The preference's model, when it names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The account saved with the preference, for a provider with
+    /// accounts (docs/design/provider-accounts.md §2): `None` is a saved
+    /// omission, `main` ([`AwaitedBinding::account`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+}
+
+impl AwaitedBinding {
+    /// The account its first message runs on: the saved one, else `main`
+    /// (a saved omission); none for a provider without accounts.
+    pub fn account(&self) -> Option<String> {
+        crate::agent::accounts::keeps_accounts(&self.provider).then(|| {
+            self.account.clone().unwrap_or_else(|| crate::agent::accounts::MAIN.to_owned())
+        })
+    }
 }
 
 /// Who asks for a model change, which decides whether it may hand a bound
@@ -61,19 +76,24 @@ pub enum Handover {
 pub enum ModelChange {
     /// Done (or nothing to do).
     Done,
-    /// It would hand the thread over: the user is to be asked about this
-    /// model, the composer's question ([`Handover::UserPick`]).
-    Asks(String),
+    /// It would hand the thread over, or move it to another account: the
+    /// user is to be asked about this model on this account, the
+    /// composer's question ([`Handover::UserPick`]).
+    Asks(String, Option<String>),
 }
 
 /// How long a handover question stays answerable, in seconds.
 pub const QUESTION_LIFETIME: u64 = 120;
 
-/// A handover the thread asked the user about ([`ModelChange::Asks`]).
+/// A handover (or a move to another account) the thread asked the user
+/// about ([`ModelChange::Asks`]): the exact destination.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asked {
-    /// The model, as the thread keeps it (qualified).
+    /// The model, as the thread keeps it (qualified): it names the
+    /// provider.
     pub model: String,
+    /// The account of that provider (`None`: a provider without accounts).
+    pub account: Option<String>,
     /// [`Thread::binding_gen`](super::Thread::binding_gen) when it asked.
     pub generation: u64,
     /// Unix seconds.
@@ -81,9 +101,18 @@ pub struct Asked {
 }
 
 impl Asked {
-    /// Whether picking `model` at `generation`, at `now`, answers it.
-    pub fn answered_by(&self, model: &str, generation: u64, now: u64) -> bool {
+    /// Whether picking `model` on `account` at `generation`, at `now`,
+    /// answers it: the same destination, on the same binding, soon after.
+    /// An answer about one account never answers a question about another.
+    pub fn answered_by(
+        &self,
+        model: &str,
+        account: Option<&str>,
+        generation: u64,
+        now: u64,
+    ) -> bool {
         self.model == model
+            && self.account.as_deref() == account
             && self.generation == generation
             && now.saturating_sub(self.at) <= QUESTION_LIFETIME
     }
@@ -102,6 +131,13 @@ pub struct PastSession {
     pub effort: Option<String>,
     /// The provider's id for it (what it resumes by).
     pub session: String,
+    /// The provider account that ran it (`None`: the provider keeps none,
+    /// or it ran before accounts, on `main`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// The folder its newest copy is in (Claude Code's config folder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_dir: Option<std::path::PathBuf>,
 }
 
 /// How much of the transcript a recap holds, in bytes of UTF-8 (about four

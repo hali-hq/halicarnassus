@@ -699,7 +699,9 @@ pub struct Thread {
     /// With no provider or model of its own, the preferred provider its
     /// first message waits for while it starts ([`Thread::bind_here`]): it
     /// answers for the thread's provider until it's pinned. Saved with the
-    /// held message.
+    /// held message. Taking that message back keeps it, on purpose: the
+    /// thread stays bound (as `bound` does), so its next message waits for
+    /// the same provider.
     awaited: Option<AwaitedBinding>,
     /// The handover the composer asked the user about
     /// ([`ModelChange::Asks`]), until it's answered, another model change
@@ -760,9 +762,24 @@ pub struct Thread {
     /// move it back to the foreground.
     background: bool,
     context_poll: ContextPoll,
-    /// The Claude config folder the session last ran in (see
-    /// `claude::config_dir`).
-    claude_config_dir: Option<PathBuf>,
+    /// The folder the session's newest copy is in: for Claude Code, the
+    /// config folder it last ran in (see `claude::config_dir`).
+    session_dir: Option<PathBuf>,
+    /// The provider account it runs on (docs/design/provider-accounts.md
+    /// §2), for a provider that keeps accounts
+    /// ([`agent::accounts::keeps_accounts`]). Once it's bound
+    /// ([`Thread::is_bound`]) this is its binding, which only a move the
+    /// user confirms changes. Before that it's the account the source of
+    /// its model named (a request's, a parent's, a saved default's), or
+    /// `None` for the provider's default when it binds.
+    account: Option<String>,
+    /// The account list's revision `account` was bound at.
+    account_revision: Option<u64>,
+    /// An imported session whose folder's account isn't known yet (its
+    /// list isn't acked or durably kept): `account` stays unset, and the
+    /// thread binds to that folder's owner once it's known, never to the
+    /// default or `main` meanwhile ([`Thread::bind_account`]).
+    account_from_folder: bool,
     /// The config folder changed mid-turn: end the process once the turn is
     /// over, so the next message starts in the new folder.
     restart_after_turn: bool,
@@ -881,6 +898,9 @@ pub struct ImportedThread {
     pub session: Option<String>,
     /// Where a Claude Code session's transcript is.
     pub claude_config_dir: Option<PathBuf>,
+    /// The provider account whose folder the session is in (`None`: `main`,
+    /// for a provider with accounts).
+    pub account: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
     pub origin: ImportOrigin,
@@ -1097,7 +1117,10 @@ impl Thread {
             finished_unseen: false,
             background: false,
             context_poll: ContextPoll::default(),
-            claude_config_dir: None,
+            session_dir: None,
+            account: None,
+            account_revision: None,
+            account_from_folder: false,
             restart_after_turn: false,
             outbox: Vec::new(),
             in_flight: Vec::new(),
@@ -1146,17 +1169,40 @@ impl Thread {
         }
     }
 
+    /// The account the source of its model named (see
+    /// `app_state::resolve_parentless_thread`), for a thread that hasn't
+    /// bound yet; only for a provider that keeps accounts.
+    pub fn with_account(mut self, account: Option<String>) -> Self {
+        self.account = account
+            .filter(|_| self.provider.as_deref().is_some_and(agent::accounts::keeps_accounts));
+        self
+    }
+
     /// A thread created before providers loaded follows its project's default
     /// (else the global new-thread default) until a model is selected or its
     /// first turn pins the provider.
     pub fn effective_model(&self, cx: &App) -> Option<String> {
+        self.effective_binding(cx).0
+    }
+
+    /// [`Thread::effective_model`], with the account from the same source
+    /// (§2): its own, the awaited preference's (saved with it), or the
+    /// default the project or global setting saved. `None` where the
+    /// provider's current default decides when it binds.
+    fn effective_binding(&self, cx: &App) -> (Option<String>, Option<String>) {
         match (&self.model, &self.provider, &self.awaited) {
-            (None, None, Some(awaited)) => awaited
-                .model
-                .clone()
-                .or_else(|| agent::plugins::first_model_for(&awaited.provider, cx)),
-            (None, None, None) => agent::plugins::default_model_for(&self.cwd, cx),
-            (model, ..) => model.clone(),
+            (None, None, Some(awaited)) => (
+                awaited
+                    .model
+                    .clone()
+                    .or_else(|| agent::plugins::first_model_for(&awaited.provider, cx)),
+                awaited.account(),
+            ),
+            (None, None, None) => match agent::plugins::default_binding_for(&self.cwd, cx) {
+                Some((model, account)) => (Some(model), account),
+                None => (None, None),
+            },
+            (model, ..) => (model.clone(), self.account.clone()),
         }
     }
 
@@ -1188,15 +1234,22 @@ impl Thread {
 
     /// Apply a target project's resolved defaults when an untouched parentless
     /// thread moves into that project (e.g. via the composer's ⌥O menu).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the resolved defaults, as `resolve_parentless_thread` gives them"
+    )]
     pub fn apply_project_defaults(
         &mut self,
         provider: Option<String>,
         model: Option<String>,
+        account: Option<String>,
         effort: Option<String>,
         update_model: bool,
         update_effort: bool,
         cx: &mut Context<Self>,
     ) {
+        // A thread that is bound, holds input or has history keeps its
+        // account and binding generation (§2).
         if !self.is_untouched() {
             return;
         }
@@ -1211,9 +1264,15 @@ impl Thread {
             });
             let next_provider =
                 provider.or_else(|| next_model.as_deref().and_then(agent::plugins::provider_of));
-            if self.provider != next_provider || self.model != next_model {
+            let next_account = account
+                .filter(|_| next_provider.as_deref().is_some_and(agent::accounts::keeps_accounts));
+            if self.provider != next_provider
+                || self.model != next_model
+                || self.account != next_account
+            {
                 self.set_provider(next_provider);
                 self.model = next_model;
+                self.set_account(next_account);
                 changed = true;
             }
         }
@@ -1228,15 +1287,38 @@ impl Thread {
         }
     }
 
+    /// The Claude config folder its session last ran in (tests).
+    #[cfg(test)]
+    pub fn session_dir(&self) -> Option<&std::path::Path> {
+        self.session_dir.as_deref()
+    }
+
+    /// The provider an import carries on with: the one it names, else its
+    /// model's, else Claude Code.
+    pub fn imported_provider(provider: Option<String>, model: Option<&str>) -> String {
+        provider
+            .or_else(|| model.and_then(agent::plugins::provider_of))
+            .unwrap_or_else(|| agent::CLAUDE.into())
+    }
+
+    /// Whether an import on `provider` from a config folder
+    /// (`session_dir`), naming no account, waits for that folder's account
+    /// ([`Self::account_from_folder`]) when the owner isn't known yet: the
+    /// store must need accounts before its row is saved (`import::create`).
+    pub fn import_waits_for_account(
+        provider: &str,
+        account: Option<&str>,
+        session_dir: bool,
+    ) -> bool {
+        account.is_none() && session_dir && agent::accounts::keeps_accounts(provider)
+    }
+
     /// A thread made from a conversation imported from another app (see
     /// `crate::import`): its transcript as given, and the session it
     /// continues, which its first message forks so the original is left
     /// alone.
     pub fn imported(setup: ImportedThread) -> Self {
-        let provider = setup
-            .provider
-            .or_else(|| setup.model.as_deref().and_then(agent::plugins::provider_of))
-            .or_else(|| Some(agent::CLAUDE.into()));
+        let provider = Some(Self::imported_provider(setup.provider, setup.model.as_deref()));
         let mut thread =
             Self::with_provider(setup.cwd, setup.model, setup.effort, setup.mode, provider);
         thread.title = setup.title.map(Into::into);
@@ -1244,7 +1326,27 @@ impl Thread {
         thread.fork_pending =
             setup.session.is_some() && thread.provider.as_deref() != Some("hal.antigravity");
         thread.session_id = setup.session;
-        thread.claude_config_dir = setup.claude_config_dir;
+        thread.session_dir = setup.claude_config_dir;
+        // It binds to the account whose folder holds it (§3 "Imports"), so
+        // a later default never copies it to another login: `main` when
+        // the importer names no folder, or one that's no account's (its
+        // resume then holds once accounts were used, as it does for one
+        // that's another account's through a link). While that isn't
+        // known, it binds to nothing yet.
+        thread.account = setup.account;
+        thread.account_from_folder = Self::import_waits_for_account(
+            thread.provider.as_deref().unwrap_or_default(),
+            thread.account.as_deref(),
+            thread.session_dir.is_some(),
+        );
+        if thread.account.is_none() && !thread.account_from_folder {
+            thread.account = thread
+                .provider
+                .as_deref()
+                .filter(|p| agent::accounts::keeps_accounts(p))
+                .map(|_| agent::accounts::MAIN.to_owned());
+        }
+        thread.bind_account();
         thread.created_at = setup.created_at;
         thread.updated_at = setup.updated_at;
         thread.imported = Some(setup.origin);
@@ -1288,6 +1390,9 @@ impl Thread {
         }
         let mut thread = Self::restore_snapshot(snapshot, true);
         thread.bound |= legacy_bound;
+        if legacy_bound {
+            thread.bind_legacy_account();
+        }
         if !handed_over {
             thread.settle_interrupted();
         }
@@ -1469,7 +1574,10 @@ impl Thread {
         thread.tasks = snapshot.tasks;
         thread.background = snapshot.background;
         thread.finished_unseen = snapshot.finished_unseen && !snapshot.background;
-        thread.claude_config_dir = snapshot.claude_config_dir;
+        thread.session_dir = snapshot.session_dir;
+        thread.account = snapshot.account.filter(|id| agent::accounts::valid_id(id));
+        thread.account_revision = snapshot.account_revision;
+        thread.account_from_folder = snapshot.account_from_folder && thread.account.is_none();
         if snapshot.work_dir.is_some() {
             thread.work_dir = snapshot.work_dir;
             thread.checkout = git::checkout(thread.work_dir());
@@ -1512,6 +1620,9 @@ impl Thread {
         thread.binding_gen = snapshot.binding_gen;
         thread.awaited = snapshot.awaited;
         thread.bound = snapshot.bound == Some(true) || thread.bound_by_state();
+        if !snapshot.knows_accounts {
+            thread.bind_legacy_account();
+        }
         if let Some(path) = moved_to {
             let waiting =
                 if thread.outbox.is_empty() { "" } else { " Your message is still queued." };
@@ -1620,7 +1731,11 @@ impl Thread {
             rules: &self.rules,
             context: self.context.as_ref(),
             compactions: self.compactions,
-            claude_config_dir: self.claude_config_dir.as_deref(),
+            session_dir: self.session_dir.as_deref(),
+            account: self.account.as_deref(),
+            account_revision: self.account_revision,
+            account_from_folder: self.account_from_folder,
+            knows_accounts: true,
             work_dir: self.work_dir.as_deref(),
             moved_from: self.moved_from.as_deref(),
             began_in: self.began_in.as_deref(),
@@ -1681,13 +1796,14 @@ impl Thread {
         }
         let session = self.session_id.clone();
         let known = self.transcript.clone();
-        let config = self.claude_config_dir.clone();
+        let config = self.session_dir.clone();
+        let current = self.claude_folder();
         self._location = Some(cx.spawn(async move |this, cx| {
             let lookup = session.clone();
             let (transcript, dir) = cx
                 .background_spawn(async move {
                     let transcript = known.filter(|t| t.is_file()).or_else(|| {
-                        let config = config.unwrap_or_else(config_dir::current);
+                        let config = config.unwrap_or(current);
                         config_dir::find_session(&config, lookup.as_deref()?)
                     });
                     let dir = transcript.as_deref().and_then(config_dir::transcript_cwd);
@@ -2236,25 +2352,40 @@ impl Thread {
 
     // ---- User actions -----------------------------------------------------
 
-    /// Swap the first-line placeholder title for one a small model writes,
-    /// unless the title has changed in the meantime. On failure the
-    /// placeholder stays. A worktree waiting for its name gets it then
-    /// (see [`Thread::move_to_titled_worktree`]).
-    fn suggest_title(&mut self, text: String, cx: &mut Context<Self>) {
+    /// The model its title is asked of, on the account the thread's
+    /// content stays on (§2 "The utility-model setting"): the one it's
+    /// bound to, else the one it's about to bind to.
+    fn title_model(&self, cx: &App) -> Option<agent::utility::Model> {
         let provider = self.effective_provider(cx);
-        let choice = crate::settings::get(|s| s.mini_agent_model.clone());
+        let (choice, choice_account) =
+            crate::settings::get(|s| (s.mini_agent_model.clone(), s.mini_agent_account.clone()));
         let provider = provider.as_deref();
-        let model = match agent::utility::select(choice.as_deref(), provider, cx) {
+        let account = self
+            .effective_binding(cx)
+            .1
+            .or_else(|| provider.and_then(agent::accounts::live_default).map(|(id, _)| id));
+        let select = |choice: Option<&str>, saved: Option<&str>| {
+            agent::utility::select(choice, saved, provider, account.as_deref(), cx)
+        };
+        match select(choice.as_deref(), choice_account.as_deref()) {
             // A pinned model that samples its own turns has no source turn here.
             // Ask the thread provider for its fast model instead.
             Some(m)
                 if m.utility == Some(protocol::Utility::AfterTurn)
                     && Some(m.provider.as_str()) != provider =>
             {
-                agent::utility::select(None, provider, cx)
+                select(None, None)
             }
             model => model,
-        };
+        }
+    }
+
+    /// Swap the first-line placeholder title for one a small model writes,
+    /// unless the title has changed in the meantime. On failure the
+    /// placeholder stays. A worktree waiting for its name gets it then
+    /// (see [`Thread::move_to_titled_worktree`]).
+    fn suggest_title(&mut self, text: String, cx: &mut Context<Self>) {
+        let model = self.title_model(cx);
         match model {
             Some(model) if model.utility == Some(protocol::Utility::Standalone) => {
                 self.request_title(model, text, None, cx)
@@ -2596,6 +2727,18 @@ impl Thread {
                             self.steer(m, foreground, cx);
                         }
                         return None;
+                    } else if self.session.is_none()
+                        && let agent::accounts::Admission::Hold(why) = self.account_admission(cx)
+                    {
+                        // Its account can't run it (removed, or a provider
+                        // that doesn't know it): the messages stay queued,
+                        // and nothing falls back to another account.
+                        let ids: Vec<u64> =
+                            messages.into_iter().map(|m| self.hold(m, foreground, cx)).collect();
+                        self.held_first(&ids, place);
+                        self.notice(why, true);
+                        cx.notify();
+                        return None;
                     } else if self.session.is_none() && self.scratch_unready() {
                         // The process this starts waits for the folder the
                         // app makes.
@@ -2831,8 +2974,18 @@ impl Thread {
     fn resume_to_prepare(&self) -> Option<String> {
         let session_id =
             self.session_id.as_ref().filter(|_| self.provider.as_deref() == Some(agent::CLAUDE))?;
-        let current = config_dir::current();
+        let current = self.claude_folder();
         (self.resume_prepared.as_ref() != Some(&current)).then(|| session_id.clone())
+    }
+
+    /// The Claude Code config folder its sessions run in: its account's
+    /// (from the provider's live handshake), else the provider's one folder
+    /// (a provider that keeps no list, `main`'s).
+    fn claude_folder(&self) -> PathBuf {
+        self.account
+            .as_deref()
+            .and_then(|id| agent::accounts::folder_of(agent::CLAUDE, id))
+            .unwrap_or_else(config_dir::current)
     }
 
     /// Bring the session's transcript into the current Claude config folder
@@ -2842,11 +2995,23 @@ impl Thread {
     /// brought over, they stay queued (see [`Thread::resume_ready`]).
     fn prepare_resume(&mut self, session_id: String, id: u64, cx: &mut Context<Self>) {
         self.resume_pending = Some(id);
-        let target = config_dir::current();
-        let recorded = self.claude_config_dir.clone();
+        let target = self.claude_folder();
+        let recorded = self.session_dir.clone();
+        // A session with no recorded folder is looked for elsewhere, but
+        // never in another account's folder.
+        let others = agent::accounts::other_folders(
+            agent::CLAUDE,
+            self.account.as_deref().unwrap_or(agent::accounts::MAIN),
+        );
+        // Once accounts were used, a recorded folder must be the account's
+        // own: one that's no account's may hold another login.
+        let strict = agent::accounts::accounts_used(agent::CLAUDE);
         let task = cx.background_spawn({
             let target = target.clone();
-            async move { config_dir::prepare_resume(&session_id, recorded.as_deref(), &target) }
+            async move {
+                let sources = config_dir::Sources { others: &others, strict };
+                config_dir::prepare_resume(&session_id, recorded.as_deref(), &target, &sources)
+            }
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -2898,6 +3063,18 @@ impl Thread {
                      thread."
                 ))
             }
+            Ok(config_dir::Resume::OtherAccount(source)) => Some(format!(
+                "This thread's session is in {}, another account's Claude config folder, so it \
+                 isn't brought over to this one. Your message wasn't sent: it's still queued, \
+                 and you can take it back to send it in a new thread.",
+                config_dir::tidy(&source)
+            )),
+            Ok(config_dir::Resume::NoAccount(source)) => Some(format!(
+                "This thread's session is in {}, which isn't the folder of any of Claude Code's \
+                 accounts, so it isn't brought over. Your message wasn't sent: it's still \
+                 queued, and you can take it back to send it in a new thread.",
+                config_dir::tidy(&source)
+            )),
             Err(err) => Some(format!(
                 "Couldn't copy this thread's session into {}: {err:#}. Your message wasn't \
                  sent and is still queued: send it from the queue to try again, or take it \
@@ -3081,6 +3258,17 @@ impl Thread {
                 }
                 (None, None) => agent::plugins::readiness(None, &self.cwd, cx),
             }
+        };
+        // A session about to start waits for its account's list to be acked
+        // too (§7): the provider starts on no account before that.
+        let readiness = match readiness {
+            agent::plugins::Readiness::Ready
+                if self.session.is_none()
+                    && self.account_admission(cx) == agent::accounts::Admission::Pending =>
+            {
+                agent::plugins::Readiness::Pending
+            }
+            readiness => readiness,
         };
         if self.provider_wait_expired && matches!(readiness, agent::plugins::Readiness::Pending) {
             let provider = self.effective_provider(cx);
@@ -3942,9 +4130,39 @@ impl Thread {
     /// ([`Handover`]): refused outright for anyone else, and for the
     /// composer asked about first ([`ModelChange::Asks`]) and taken only
     /// as the answer to that question, at the same [`Thread::binding_gen`].
+    /// Keeps the thread's account for the same provider (see
+    /// [`Thread::set_model_account`]).
     pub fn set_model(
         &mut self,
         model: Option<String>,
+        handover: Handover,
+        cx: &mut Context<Self>,
+    ) -> Result<ModelChange, String> {
+        self.set_model_account(model, None, handover, cx)
+    }
+
+    /// [`Thread::set_model`] on `account` of the model's provider
+    /// (docs/design/provider-accounts.md §3): the one resolver and
+    /// authorizer for every model change.
+    ///
+    /// 1. The destination (provider, model, account) is resolved: a named
+    ///    account must be one of that provider's; with none, the same
+    ///    provider keeps the thread's, and another provider's model on a
+    ///    bound thread needs that provider never to have had more than one
+    ///    account (else "pick the account"). An account is never carried
+    ///    across providers.
+    /// 2. The whole destination is compared before deciding there's
+    ///    nothing to do: the same model on another account is a change.
+    /// 3. On a bound thread, a change of (provider, account) is the user's
+    ///    alone, asked and answered as a handover is, the answer naming the
+    ///    exact destination at the same binding generation.
+    /// 4. A confirmed change of account on a thread that has started is a
+    ///    move ([`Thread::begin_account_move`]); one that hasn't just binds
+    ///    to the new account.
+    pub fn set_model_account(
+        &mut self,
+        model: Option<String>,
+        account: Option<String>,
         handover: Handover,
         cx: &mut Context<Self>,
     ) -> Result<ModelChange, String> {
@@ -3956,36 +4174,40 @@ impl Thread {
         let model = model
             .map(agent::plugins::qualify_model)
             .or_else(|| self.provider.as_ref().map(|id| format!("{id}:default")));
-        if self.model == model {
-            return Ok(ModelChange::Done);
-        }
         // The model says which provider runs the thread: until it's bound
         // to one, just that; after, it's handed over. A thread bound before
         // any provider could be named has none to hand over from.
         let provider = model.as_deref().and_then(agent::plugins::provider_of);
         let current = self.effective_provider(cx);
-        if current.is_some() && provider != current && self.is_bound() {
-            let generation = self.binding_gen;
-            let value = model.clone().unwrap_or_default();
-            let now = store::now_unix();
-            match handover {
-                Handover::Unconfirmed => {
-                    return Err(format!(
-                        "This thread runs on {}. Only you can hand it over to {}: pick that \
-                         model in its model menu and confirm.",
-                        agent::plugins::name(current.as_deref()),
-                        agent::plugins::name(provider.as_deref()),
-                    ));
-                }
-                Handover::Answer
-                    if asked.as_ref().is_some_and(|a| a.answered_by(&value, generation, now)) => {}
-                Handover::UserPick | Handover::Answer => {
-                    self.handover_asked =
-                        Some(handover::Asked { model: value.clone(), generation, at: now });
-                    return Ok(ModelChange::Asks(value));
-                }
-                Handover::Confirmed | Handover::Withdraw => {}
+        let target = self.resolve_account(provider.as_deref(), current.as_deref(), account)?;
+        if self.model == model && target == self.account {
+            return Ok(ModelChange::Done);
+        }
+        let moves_account = provider == current
+            && provider.as_deref().is_some_and(agent::accounts::keeps_accounts)
+            && target != self.account;
+        let crossing = current.is_some() && (provider != current || moves_account);
+        if crossing && self.is_bound() {
+            let destination = Destination {
+                current: current.as_deref(),
+                provider: provider.as_deref(),
+                model: model.as_deref(),
+                account: target.as_deref(),
+                moves_account,
+            };
+            if let Some(change) = self.authorize(&destination, handover, asked.as_ref())? {
+                return Ok(change);
             }
+        }
+        if moves_account && self.has_started() {
+            // A started thread's session goes with it: that's a move.
+            let target = target.unwrap_or_default();
+            if let Err(err) = self.begin_account_move(model.clone(), &target, cx) {
+                self.notice(err, true);
+                cx.emit(ThreadEvent::MetadataChanged);
+                cx.notify();
+            }
+            return Ok(ModelChange::Done);
         }
         if provider == self.provider {
             match self.session_command_gate(cx) {
@@ -4008,6 +4230,7 @@ impl Thread {
                 self.set_provider(provider);
             }
         }
+        self.set_account(target);
         self.model = model;
         self.resolved_model = None;
         self.persist_dirty = true;
@@ -4030,6 +4253,222 @@ impl Thread {
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
         Ok(ModelChange::Done)
+    }
+
+    /// Whether the user's `handover` lets a bound thread cross to
+    /// `destination` (§3): refused when it's not the user's, `Some` question
+    /// to ask first (a pick, or an answer to another question), `None` when
+    /// it may go ahead (the answer to this very question, or confirmed).
+    fn authorize(
+        &mut self,
+        destination: &Destination<'_>,
+        handover: Handover,
+        asked: Option<&handover::Asked>,
+    ) -> Result<Option<ModelChange>, String> {
+        let Destination { current, provider, model, account, moves_account } = *destination;
+        let generation = self.binding_gen;
+        let value = model.unwrap_or_default().to_owned();
+        let now = store::now_unix();
+        match handover {
+            Handover::Unconfirmed if moves_account => Err(format!(
+                "This thread runs on {}. Only you can move it to {}: pick that account in its \
+                 model menu and confirm.",
+                self.binding_label(),
+                account_label(provider, account),
+            )),
+            Handover::Unconfirmed => Err(format!(
+                "This thread runs on {}. Only you can hand it over to {}: pick that model in \
+                 its model menu and confirm.",
+                agent::plugins::name(current),
+                agent::plugins::name(provider),
+            )),
+            Handover::Answer
+                if asked.is_some_and(|a| a.answered_by(&value, account, generation, now)) =>
+            {
+                Ok(None)
+            }
+            Handover::UserPick | Handover::Answer => {
+                let account = account.map(str::to_owned);
+                self.handover_asked = Some(handover::Asked {
+                    model: value.clone(),
+                    account: account.clone(),
+                    generation,
+                    at: now,
+                });
+                Ok(Some(ModelChange::Asks(value, account)))
+            }
+            Handover::Confirmed | Handover::Withdraw => Ok(None),
+        }
+    }
+
+    /// The account a model change to `provider` (from `current`) lands on
+    /// ([`Thread::set_model_account`]'s first step), or why it can't.
+    fn resolve_account(
+        &self,
+        provider: Option<&str>,
+        current: Option<&str>,
+        account: Option<String>,
+    ) -> Result<Option<String>, String> {
+        let Some(provider) = provider.filter(|p| agent::accounts::keeps_accounts(p)) else {
+            return Ok(None);
+        };
+        if let Some(account) = account {
+            agent::accounts::check_named(provider, &account)?;
+            return Ok(Some(account));
+        }
+        if Some(provider) == current {
+            return Ok(self.account.clone());
+        }
+        if !self.is_bound() {
+            // It binds to that provider's default when it starts.
+            return Ok(None);
+        }
+        // Another provider for a bound thread, and nobody said which of its
+        // accounts: only when there's no telling them apart.
+        if agent::accounts::accounts_used(provider) {
+            return Err(format!(
+                "{} has more than one account: pick the account in this thread's model menu.",
+                agent::plugins::name(Some(provider))
+            ));
+        }
+        Ok(Some(
+            agent::accounts::live_default(provider)
+                .map_or_else(|| agent::accounts::MAIN.to_owned(), |(id, _)| id),
+        ))
+    }
+
+    /// Run on `account` from now on (for a thread that hasn't started, or a
+    /// handover), moving [`Thread::binding_gen`] on if it's bound and that's
+    /// a change.
+    fn set_account(&mut self, account: Option<String>) {
+        if self.account == account {
+            return;
+        }
+        if self.is_bound() {
+            self.binding_gen += 1;
+        }
+        self.account = account;
+        self.account_revision = None;
+        self.persist_dirty = true;
+    }
+
+    /// Move a thread that has started to another account of its provider
+    /// (docs/design/provider-accounts.md §3), the user having confirmed it:
+    /// its whole session goes with it. Not in this build yet (#463).
+    fn begin_account_move(
+        &mut self,
+        _model: Option<String>,
+        to: &str,
+        _cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let provider = self.provider.as_deref().unwrap_or_default();
+        Err(format!(
+            "Moving a started thread between accounts isn't available yet: it stays on {}. \
+             Start a new thread on {} instead.",
+            self.binding_label(),
+            agent::accounts::name(provider, to)
+        ))
+    }
+
+    /// The provider account it's bound to (or, before it binds, the one
+    /// it will bind to, if that's known).
+    pub fn account(&self) -> Option<&str> {
+        self.account.as_deref()
+    }
+
+    /// The account it's bound to, for showing: (provider, id, name,
+    /// removed). `None` for a provider without accounts, or before it's
+    /// bound.
+    pub fn account_ref(&self) -> Option<(String, String, String, bool)> {
+        let provider = self.provider.as_deref()?;
+        let id = self.account.as_deref().filter(|_| self.is_bound())?;
+        let (name, removed) = agent::accounts::display(provider, id);
+        Some((provider.to_owned(), id.to_owned(), name, removed))
+    }
+
+    /// "Claude Code · Work", or the provider alone with no account.
+    pub fn binding_label(&self) -> String {
+        account_label(self.provider.as_deref(), self.account.as_deref())
+    }
+
+    /// A Claude Code or Codex thread saved before accounts, bound to its
+    /// provider, binds to `main`: the folder it ran in then (§2 "Old Claude
+    /// and Codex rows bind to main"). However late it's opened, and
+    /// whatever the default is by then.
+    fn bind_legacy_account(&mut self) {
+        if self.account.is_none()
+            && self.is_bound()
+            && self.provider.as_deref().is_some_and(agent::accounts::keeps_accounts)
+        {
+            self.account = Some(agent::accounts::MAIN.to_owned());
+            self.persist_dirty = true;
+        }
+    }
+
+    /// Bind its account now, if its provider keeps accounts and it has
+    /// none yet: the provider's current default, from its live handshake
+    /// (§2: "binds at creation if that pair is known then, otherwise at the
+    /// first send"). Left alone while the provider hasn't said.
+    fn bind_account(&mut self) {
+        let Some(provider) = self.provider.as_deref() else { return };
+        if self.account.is_some() || !agent::accounts::keeps_accounts(provider) {
+            return;
+        }
+        if self.account_from_folder {
+            let Some(dir) = self.session_dir.as_deref() else { return };
+            let account = match agent::accounts::owner_of_folder(provider, dir) {
+                agent::accounts::Owner::Account(id) => id,
+                agent::accounts::Owner::Nobody => agent::accounts::MAIN.to_owned(),
+                agent::accounts::Owner::Unknown => return,
+            };
+            self.account = Some(account);
+            self.account_from_folder = false;
+            self.persist_dirty = true;
+            return;
+        }
+        if let Some((id, revision)) = agent::accounts::live_default(provider) {
+            self.account = Some(id);
+            self.account_revision = revision;
+            self.persist_dirty = true;
+        }
+    }
+
+    /// Whether its account lets it start a session now (§7 "Live provider
+    /// required"): the one it's bound to, else the one it would bind to
+    /// (the source of its model's, else the provider's current default).
+    /// It doesn't bind: callers do ([`Thread::bind_account`]).
+    fn account_admission(&self, cx: &App) -> agent::accounts::Admission {
+        use agent::accounts::Admission;
+        let Some(provider) = self.effective_provider(cx) else { return Admission::Ready(None) };
+        if !agent::accounts::keeps_accounts(&provider) {
+            return Admission::Ready(None);
+        }
+        if self.account.is_none()
+            && self.account_from_folder
+            && let Some(dir) = self.session_dir.as_deref()
+        {
+            // An import waits for its folder's owner to be known.
+            return match agent::accounts::owner_of_folder(&provider, dir) {
+                agent::accounts::Owner::Account(id) => {
+                    agent::accounts::admission(&provider, &id, cx)
+                }
+                agent::accounts::Owner::Nobody => {
+                    agent::accounts::admission(&provider, agent::accounts::MAIN, cx)
+                }
+                agent::accounts::Owner::Unknown => Admission::Pending,
+            };
+        }
+        let (model, account) = self.effective_binding(cx);
+        let same_provider = model.as_deref().and_then(agent::plugins::provider_of).as_deref()
+            == Some(provider.as_str());
+        let account = match account.filter(|_| same_provider || self.provider.is_some()) {
+            Some(account) => account,
+            None => match agent::accounts::live_default(&provider) {
+                Some((id, _)) => id,
+                None => return Admission::Pending,
+            },
+        };
+        agent::accounts::admission(&provider, &account, cx)
     }
 
     /// Give the thread a title of the user's choosing. Blank is ignored. A
@@ -4277,6 +4716,8 @@ impl Thread {
                 model: self.model.clone(),
                 effort: self.effort.clone(),
                 session,
+                account: self.account.clone(),
+                session_dir: self.session_dir.clone(),
             });
         }
         // The new session starts where the old one was working (never the
@@ -4383,15 +4824,19 @@ impl Thread {
         // Only the first bind decides: a later message waits for the same
         // preference, whatever the default has become meanwhile.
         if self.provider.is_none() && self.model.is_none() && self.awaited.is_none() {
-            if let Some(model) = agent::plugins::binding_for(&self.cwd, cx) {
+            if let Some((model, account)) = agent::plugins::binding_for(&self.cwd, cx) {
                 let provider = agent::plugins::provider_of(&model);
                 self.model = Some(model);
                 self.set_provider(provider);
-            } else if let Some((provider, model)) = agent::plugins::awaited_binding(&self.cwd, cx) {
-                self.awaited = Some(AwaitedBinding { provider, model });
+                self.account = account;
+            } else if let Some((provider, model, account)) =
+                agent::plugins::awaited_binding(&self.cwd, cx)
+            {
+                self.awaited = Some(AwaitedBinding { provider, model, account });
                 self.persist_dirty = true;
             }
         }
+        self.bind_account();
         self.bind();
     }
 
@@ -4424,8 +4869,16 @@ impl Thread {
     fn start_session(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
         self.turn_took_input = false;
         if self.provider.is_none() && self.model.is_none() {
-            self.model = self.effective_model(cx);
+            // The account comes from the same source as the model (§2): the
+            // awaited preference's, saved with it.
+            let (model, account) = self.effective_binding(cx);
+            self.model = model;
             self.set_provider(self.model.as_deref().and_then(agent::plugins::provider_of));
+            if self.account.is_none() {
+                self.account = account.filter(|_| {
+                    self.provider.as_deref().is_some_and(agent::accounts::keeps_accounts)
+                });
+            }
         }
         let provider = self.effective_provider(cx).ok_or_else(|| {
             anyhow::anyhow!("Enable an available agent provider before sending a message.")
@@ -4453,10 +4906,24 @@ impl Thread {
                 );
             }
         }
-        let claude_dir = (provider == agent::CLAUDE).then(config_dir::current);
+        self.bind_account();
+        let revision = match self.account_admission(cx) {
+            agent::accounts::Admission::Ready(revision) => revision,
+            agent::accounts::Admission::Pending => anyhow::bail!(
+                "{} is still starting up. Send your message again in a moment.",
+                agent::plugins::name(Some(&provider))
+            ),
+            agent::accounts::Admission::Hold(why) => anyhow::bail!("{why}"),
+        };
+        if self.account.is_some() && self.account_revision.is_none() {
+            self.account_revision = revision;
+            self.persist_dirty = true;
+        }
+        let claude_dir = (provider == agent::CLAUDE).then(|| self.claude_folder());
         let drawing_note = crate::instance::drawing_note(&provider, cx);
         self.resume_prepared = None;
         let skills = self.take_prepared_skills(&provider);
+        let account = self.account.clone().filter(|_| agent::accounts::keeps_accounts(&provider));
         let config = StartConfig {
             provider,
             cwd: self.cwd.clone(),
@@ -4493,6 +4960,8 @@ impl Thread {
             },
             hal: HalIntegration { thread: self.id.clone(), rules: self.rules.clone() },
             skills,
+            account,
+            revision,
         };
         let (session, events) = AgentSession::start(&config)?;
         self.process_cost = 0.;
@@ -4501,8 +4970,8 @@ impl Thread {
         self.stderr_tail.clear();
         self.listen(session, events, cx);
         self.restart_after_turn = false;
-        if self.claude_config_dir != claude_dir {
-            self.claude_config_dir = claude_dir;
+        if self.session_dir != claude_dir {
+            self.session_dir = claude_dir;
             self.persist_dirty = true;
         }
         Ok(())
@@ -6007,6 +6476,28 @@ fn drop_missing_items(
     streamed.retain(|_, entries| !entries.is_empty());
 }
 
+/// Where a model change on a bound thread goes ([`Thread::authorize`]).
+#[derive(Clone, Copy)]
+struct Destination<'a> {
+    current: Option<&'a str>,
+    provider: Option<&'a str>,
+    model: Option<&'a str>,
+    account: Option<&'a str>,
+    /// The same provider, another account.
+    moves_account: bool,
+}
+
+/// "Claude Code · Work", or the provider alone with no account.
+fn account_label(provider: Option<&str>, account: Option<&str>) -> String {
+    let name = agent::plugins::name(provider);
+    match (provider, account) {
+        (Some(provider), Some(account)) => {
+            format!("{name} · {}", agent::accounts::name(provider, account))
+        }
+        _ => name,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6061,6 +6552,8 @@ mod tests {
                         model: Some("hal.claude:opus".into()),
                         effort: None,
                         session: "s1".into(),
+                        account: None,
+                        session_dir: None,
                     }]
                 );
                 // It's saved, and loads still waiting to send the recap.
@@ -6163,10 +6656,13 @@ mod tests {
             let thread = cx.new(|_| started_on_claude());
             thread.update(cx, |t, cx| {
                 let codex = || Some("hal.codex:gpt-5.5".to_owned());
-                let asks = |change: ModelChange| matches!(change, ModelChange::Asks(_));
+                let asks = |change: ModelChange| matches!(change, ModelChange::Asks(..));
                 // The first pick asks and changes nothing.
                 let first = t.set_model(codex(), Handover::UserPick, cx).unwrap();
-                assert_eq!(first, ModelChange::Asks("hal.codex:gpt-5.5".into()));
+                assert_eq!(
+                    first,
+                    ModelChange::Asks("hal.codex:gpt-5.5".into(), Some("main".into()))
+                );
                 assert_eq!(t.provider.as_deref(), Some("hal.claude"));
                 // Picking it again from the list isn't an answer: it asks again.
                 assert!(asks(t.set_model(codex(), Handover::UserPick, cx).unwrap()));
@@ -6201,6 +6697,610 @@ mod tests {
         });
     }
 
+    /// Claude Code with Main, Work and Personal, Main the default and the
+    /// list acked (this test thread's registry only).
+    fn claude_accounts(revision: u64, default: &str) {
+        agent::accounts::publish_acked_for_test(
+            agent::CLAUDE,
+            agent::accounts::handshake_for_test(
+                revision,
+                default,
+                &[("main", "Main"), ("work", "Work"), ("personal", "Personal")],
+            ),
+        );
+    }
+
+    fn on_account(mut t: Thread, account: &str) -> Thread {
+        t.account = Some(account.to_owned());
+        t
+    }
+
+    /// §3: the same model on another account is a change, and the user's
+    /// alone; the answer must name that very account; a started thread's
+    /// move refuses in this build and leaves it where it was.
+    #[test]
+    fn another_account_is_asked_for_and_answered_exactly() {
+        claude_accounts(1, "main");
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| on_account(started_on_claude(), "main"));
+            thread.update(cx, |t, cx| {
+                let opus = || Some("hal.claude:opus".to_owned());
+                let on = |a: &str| Some(a.to_owned());
+                // Not a no-op, and not for anyone but the user.
+                let err = t.set_model_account(opus(), on("work"), Handover::Unconfirmed, cx);
+                assert!(err.unwrap_err().contains("Only you can move it"));
+                let asked = t.set_model_account(opus(), on("work"), Handover::UserPick, cx);
+                assert_eq!(asked, Ok(ModelChange::Asks("hal.claude:opus".into(), on("work"))));
+                // An answer for Personal doesn't answer a question about Work.
+                let other = t.set_model_account(opus(), on("personal"), Handover::Answer, cx);
+                assert!(matches!(other, Ok(ModelChange::Asks(_, Some(ref a))) if a == "personal"));
+                assert_eq!(t.account(), Some("main"));
+                // Answered: a started thread would move, which isn't here yet.
+                t.set_model_account(opus(), on("work"), Handover::UserPick, cx).unwrap();
+                let generation = t.binding_gen();
+                let done = t.set_model_account(opus(), on("work"), Handover::Answer, cx);
+                assert_eq!(done, Ok(ModelChange::Done));
+                assert_eq!(t.account(), Some("main"), "not moved");
+                assert_eq!(t.binding_gen(), generation);
+                assert!(t.items.iter().any(|i| matches!(&i.kind,
+                    ItemKind::Notice { text, .. } if text.contains("isn't available yet"))));
+                // A name nobody has is refused, never a fallback.
+                let err = t.set_model_account(opus(), on("nobody"), Handover::UserPick, cx);
+                assert!(err.unwrap_err().contains("no account"));
+            });
+        });
+        agent::accounts::forget_for_test(agent::CLAUDE);
+    }
+
+    /// A thread that holds input but hasn't started rebinds once the user
+    /// confirms, moving its binding generation on: a question from before
+    /// that is stale, and so is one whose account was removed meanwhile.
+    #[test]
+    fn an_unstarted_thread_rebinds_and_old_questions_go_stale() {
+        claude_accounts(1, "main");
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                let t = Thread::with_provider(
+                    "/repo".into(),
+                    Some("hal.claude:opus".into()),
+                    None,
+                    PermissionMode::Auto,
+                    Some("hal.claude".into()),
+                );
+                on_account(t, "main")
+            });
+            thread.update(cx, |t, cx| {
+                t.hold(plain("first"), Foreground::Keep, cx);
+                assert!(t.is_bound() && !t.has_started());
+                let opus = || Some("hal.claude:opus".to_owned());
+                let on = |a: &str| Some(a.to_owned());
+                t.set_model_account(opus(), on("work"), Handover::UserPick, cx).unwrap();
+                let asked = t.handover_asked.clone().unwrap();
+                let generation = t.binding_gen();
+                t.set_model_account(opus(), on("personal"), Handover::Confirmed, cx).unwrap();
+                assert_eq!(t.account(), Some("personal"), "rebound");
+                assert_eq!(t.binding_gen(), generation + 1);
+                // The question from before the change doesn't take an answer.
+                t.handover_asked = Some(asked);
+                let stale = t.set_model_account(opus(), on("work"), Handover::Answer, cx);
+                assert!(matches!(stale, Ok(ModelChange::Asks(..))));
+                assert_eq!(t.account(), Some("personal"));
+                // Work removed before the answer: refused.
+                t.set_model_account(opus(), on("work"), Handover::UserPick, cx).unwrap();
+                let mut later = agent::accounts::handshake_for_test(
+                    2,
+                    "main",
+                    &[("main", "Main"), ("personal", "Personal")],
+                );
+                later
+                    .removed
+                    .push(agent::accounts::Removed { id: "work".into(), name: "Work".into() });
+                agent::accounts::publish_acked_for_test(agent::CLAUDE, later);
+                let gone = t.set_model_account(opus(), on("work"), Handover::Answer, cx);
+                assert!(gone.unwrap_err().contains("no account “work”"));
+                assert_eq!(t.account(), Some("personal"));
+            });
+        });
+        agent::accounts::forget_for_test(agent::CLAUDE);
+    }
+
+    /// No model, a reset to the default model, or another of the same
+    /// provider's models never moves the account.
+    #[test]
+    fn model_changes_keep_the_account() {
+        claude_accounts(1, "personal");
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| on_account(started_on_claude(), "work"));
+            thread.update(cx, |t, cx| {
+                t.set_model(None, Handover::UserPick, cx).unwrap();
+                assert_eq!(t.account(), Some("work"));
+                t.set_model(Some("hal.claude:sonnet".into()), Handover::Unconfirmed, cx).unwrap();
+                assert_eq!(
+                    (t.model.as_deref(), t.account()),
+                    (Some("hal.claude:sonnet"), Some("work"))
+                );
+            });
+        });
+        agent::accounts::forget_for_test(agent::CLAUDE);
+    }
+
+    /// A legacy `set-model` from another provider onto Claude Code can't
+    /// tell which account once Claude Code has had several: refused, not
+    /// guessed. Before that, it lands on the default (main).
+    #[test]
+    fn a_legacy_cross_provider_pick_needs_an_account_once_accounts_were_used() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let on_codex = || {
+                let mut t = started_on_claude();
+                t.provider = Some("hal.codex".into());
+                t.model = Some("hal.codex:gpt-5.5".into());
+                t
+            };
+            let thread = cx.new(|_| on_codex());
+            thread.update(cx, |t, cx| {
+                // No handshake yet, nothing used: main.
+                t.set_model(Some("hal.claude:opus".into()), Handover::Confirmed, cx).unwrap();
+                assert_eq!(
+                    (t.provider.as_deref(), t.account()),
+                    (Some("hal.claude"), Some("main"))
+                );
+            });
+            claude_accounts(1, "work");
+            let thread = cx.new(|_| on_codex());
+            thread.update(cx, |t, cx| {
+                let err = t.set_model(Some("hal.claude:opus".into()), Handover::Confirmed, cx);
+                assert!(err.unwrap_err().contains("pick the account"));
+                assert_eq!(t.provider.as_deref(), Some("hal.codex"));
+                // Naming it works.
+                t.set_model_account(
+                    Some("hal.claude:opus".into()),
+                    Some("work".into()),
+                    Handover::Confirmed,
+                    cx,
+                )
+                .unwrap();
+                assert_eq!(t.account(), Some("work"));
+            });
+        });
+        agent::accounts::forget_for_test(agent::CLAUDE);
+    }
+
+    /// Rows saved before accounts that are bound bind to main, however late
+    /// they're opened and whatever the default is by then; a later default
+    /// change doesn't move them. Other providers' rows get no account.
+    #[test]
+    fn old_rows_bind_to_main_and_stay_there() {
+        claude_accounts(3, "work");
+        let legacy = |t: &Thread| {
+            let bytes = store::encode_thread(&t.snapshot().unwrap()).unwrap();
+            let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let map = value.as_object_mut().unwrap();
+            map.remove("account");
+            map.remove("knows_accounts");
+            Thread::from_snapshot(serde_json::from_value(value).unwrap())
+        };
+        let old = legacy(&started_on_claude());
+        assert_eq!(old.account(), Some("main"));
+        claude_accounts(4, "personal");
+        let bytes = store::encode_thread(&old.snapshot().unwrap()).unwrap();
+        let reopened = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
+        assert_eq!(reopened.account(), Some("main"));
+        // A draft that never bound stays unbound.
+        let draft = Thread::with_provider(
+            "/repo".into(),
+            Some("hal.claude:opus".into()),
+            None,
+            PermissionMode::Auto,
+            Some("hal.claude".into()),
+        );
+        assert_eq!(legacy(&draft).account(), None);
+        // Local and Antigravity rows get none.
+        let mut local = started_on_claude();
+        local.provider = Some("hal.local".into());
+        local.model = Some("hal.local:q".into());
+        assert_eq!(legacy(&local).account(), None);
+        agent::accounts::forget_for_test(agent::CLAUDE);
+    }
+
+    /// A first send binds the live default with its revision; a Make
+    /// default after that doesn't move it. Providers without accounts get
+    /// none, even if asked.
+    #[test]
+    fn a_first_send_binds_the_default_of_that_moment() {
+        claude_accounts(1, "work");
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some("hal.claude:opus".into()),
+                    None,
+                    PermissionMode::Auto,
+                    Some("hal.claude".into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.hold(plain("first"), Foreground::Keep, cx);
+                assert_eq!(t.account(), Some("work"));
+                assert_eq!(t.account_revision, Some(1));
+            });
+            claude_accounts(2, "personal");
+            thread.update(cx, |t, cx| {
+                t.hold(plain("second"), Foreground::Keep, cx);
+                assert_eq!(t.account(), Some("work"), "a later default doesn't move it");
+                assert_eq!(t.binding_label(), "hal.claude · Work");
+            });
+            let local = Thread::with_provider(
+                "/repo".into(),
+                Some("hal.local:q".into()),
+                None,
+                PermissionMode::Auto,
+                Some("hal.local".into()),
+            )
+            .with_account(Some("work".into()));
+            assert_eq!(local.account(), None);
+        });
+        agent::accounts::forget_for_test(agent::CLAUDE);
+    }
+
+    /// §7: a thread starts only once its account's list is acked, and a
+    /// thread bound to a removed account keeps its messages queued, with a
+    /// notice, rather than start on another.
+    #[test]
+    fn an_account_that_cant_run_holds_the_messages() {
+        let p = "test.accounts.thread-hold";
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.default_global::<crate::plugins::config::UiConfig>();
+            cx.set_global(crate::plugins::registry::PluginRegistry {
+                ready: true,
+                ..Default::default()
+            });
+            agent::plugins::load_for_test(p);
+            agent::plugins::provide(
+                p,
+                None,
+                r#"{"name":"T","available":true,"models":[{"value":"m"}]}"#,
+            )
+            .unwrap();
+            let mut shake = agent::accounts::handshake_for_test(1, "main", &[("main", "Main")]);
+            shake.removed.push(agent::accounts::Removed { id: "work".into(), name: "Work".into() });
+            // Published, not acked yet: it waits.
+            agent::accounts::publish(p, None, Some(shake.clone()));
+            let thread = cx.new(|_| {
+                let t = Thread::with_provider(
+                    "/repo".into(),
+                    Some(format!("{p}:m")),
+                    None,
+                    PermissionMode::Auto,
+                    Some(p.into()),
+                );
+                on_account(t, "work")
+            });
+            thread.update(cx, |t, cx| {
+                t.send("first".into(), Vec::new(), cx);
+                assert!(t.has_provider_pending(), "waits for the ack");
+                assert!(t.session.is_none());
+            });
+            agent::accounts::publish_acked_for_test(p, shake);
+            thread.update(cx, |t, cx| {
+                t.check_provider_ready(cx);
+                assert!(t.session.is_none(), "nothing starts on another account");
+                assert_eq!(t.account(), Some("work"));
+                assert!(t.outbox.iter().any(|o| o.text == "first"), "still queued");
+                assert!(t.items.iter().any(|i| matches!(&i.kind,
+                    ItemKind::Notice { text, .. } if text.contains("removed"))));
+            });
+        });
+        agent::plugins::unload_for_test(p);
+        agent::plugins::forget(p);
+        agent::accounts::forget_for_test(p);
+    }
+
+    /// A test provider that keeps accounts, loaded, with a model `m` that
+    /// also writes titles, and Main, Work and Personal (`default` the
+    /// default) acked.
+    fn provider_with_accounts(p: &str, default: &str, cx: &mut App) {
+        agent::accounts::forget_for_test(p);
+        cx.default_global::<crate::plugins::config::UiConfig>();
+        cx.set_global(crate::plugins::registry::PluginRegistry {
+            ready: true,
+            ..Default::default()
+        });
+        agent::plugins::load_for_test(p);
+        agent::plugins::provide(
+            p,
+            None,
+            r#"{"name":"T","available":true,"models":[{"value":"m"}],"fast_model":"m",
+                "utility":"Standalone"}"#,
+        )
+        .unwrap();
+        agent::accounts::publish_acked_for_test(
+            p,
+            agent::accounts::handshake_for_test(
+                1,
+                default,
+                &[("main", "Main"), ("work", "Work"), ("personal", "Personal")],
+            ),
+        );
+    }
+
+    fn drop_provider(p: &str) {
+        agent::plugins::unload_for_test(p);
+        agent::plugins::forget(p);
+        agent::accounts::forget_for_test(p);
+    }
+
+    /// An imported session on provider `p` from `dir`.
+    fn import_from(p: &str, dir: &std::path::Path) -> Thread {
+        Thread::imported(ImportedThread {
+            cwd: "/repo".into(),
+            title: None,
+            model: None,
+            effort: None,
+            mode: PermissionMode::Auto,
+            provider: Some(p.into()),
+            session: Some("abc".into()),
+            claude_config_dir: Some(dir.to_path_buf()),
+            account: None,
+            created_at: 1,
+            updated_at: 1,
+            origin: ImportOrigin { plugin: "hal.import".into(), id: "x".into(), session: None },
+            items: Vec::new(),
+        })
+    }
+
+    /// An import from the folder of an account the host hasn't taken in
+    /// yet (its guard write is late, or keeps failing) binds to nothing:
+    /// not Work before the guard is durable, and never `main` meanwhile. It
+    /// binds to Work once Work's list is acked.
+    #[test]
+    fn an_import_binds_only_once_its_folders_account_is_taken_in() {
+        let p = "test.accounts.import_guard";
+        let app = gpui::TestAppContext::single();
+        let work_dir = PathBuf::from("/tmp/hal-accounts-test/work");
+        app.update(|cx| {
+            provider_with_accounts(p, "main", cx);
+            // A fresh load with Work, whose guard write fails.
+            agent::accounts::forget_for_test(p);
+            agent::accounts::fake_acks_for_test(Some(true));
+            let shake = agent::accounts::handshake_for_test(
+                1,
+                "main",
+                &[("main", "Main"), ("work", "Work")],
+            );
+            agent::accounts::send_ack(agent::accounts::publish(p, None, Some(shake)).unwrap(), cx);
+        });
+        app.run_until_parked();
+        let mut t = import_from(p, &work_dir);
+        app.update(|cx| {
+            assert_eq!(t.account(), None, "not Work before its guard, not main");
+            assert_eq!(t.account_admission(cx), agent::accounts::Admission::Pending);
+        });
+        // The guard keeps failing: still nothing.
+        for _ in 0..3 {
+            app.executor().advance_clock(std::time::Duration::from_secs(60));
+            app.run_until_parked();
+        }
+        app.update(|cx| {
+            t.bind_account();
+            assert_eq!(t.account(), None);
+            assert_eq!(t.account_admission(cx), agent::accounts::Admission::Pending);
+        });
+        // It's written at last: Work is taken in, and the import binds to it.
+        agent::accounts::fake_acks_for_test(Some(false));
+        app.executor().advance_clock(std::time::Duration::from_secs(60));
+        app.run_until_parked();
+        app.update(|cx| {
+            assert_eq!(t.account_admission(cx), agent::accounts::Admission::Ready(Some(1)));
+            t.bind_account();
+            assert_eq!(t.account(), Some("work"));
+            // A folder that's no account's, by the acked list: main's.
+            let elsewhere =
+                import_from(p, std::path::Path::new("/tmp/hal-accounts-test/elsewhere"));
+            assert_eq!(elsewhere.account(), Some("main"));
+        });
+        agent::accounts::fake_acks_for_test(None);
+        drop_provider(p);
+    }
+
+    /// While main is held on Work's folder (main's environment moved onto
+    /// it), the folder is Work's: a Work thread resumes its own transcript
+    /// in place, and an import from it binds to Work, never the held main.
+    #[test]
+    fn while_main_is_held_on_works_folder_work_owns_it() {
+        use crate::claude::config_dir::{self, Resume, Sources};
+        let p = "test.accounts.main_on_work";
+        let base = std::env::temp_dir().join(format!("hal-owner-{}", uuid::Uuid::new_v4()));
+        let work_dir = base.join("work");
+        std::fs::create_dir_all(work_dir.join("projects/-x")).unwrap();
+        std::fs::write(work_dir.join("projects/-x/abc.jsonl"), "work's").unwrap();
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            provider_with_accounts(p, "main", cx);
+            let mut shake = agent::accounts::handshake_for_test(
+                1,
+                "main",
+                &[("main", "Main"), ("work", "Work")],
+            );
+            shake.list[0].dir = work_dir.display().to_string();
+            shake.list[1].dir = work_dir.display().to_string();
+            agent::accounts::publish_acked_for_test(p, shake);
+            agent::accounts::hold_for_test(p, "main", "work");
+            let t = import_from(p, &work_dir);
+            assert_eq!(t.account(), Some("work"));
+            let others = agent::accounts::other_folders(p, "work");
+            assert!(others.is_empty(), "main's folder is Work's: {others:?}");
+            let sources = Sources { others: &others, strict: true };
+            let resumed = config_dir::prepare_resume("abc", Some(&work_dir), &work_dir, &sources);
+            assert_eq!(resumed.unwrap(), Resume::Ready);
+            // Main's own resume still never reads it.
+            let main_others = agent::accounts::other_folders(p, "main");
+            assert_eq!(main_others, [work_dir.clone()]);
+        });
+        drop_provider(p);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A first message waiting for its preferred provider keeps the account
+    /// saved with that preference, across a restart: never the live default
+    /// once the provider is up. A saved omission is `main`.
+    #[test]
+    fn a_first_send_waiting_for_its_provider_keeps_the_saved_account() {
+        let p = "test.accounts.awaited";
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            provider_with_accounts(p, "personal", cx);
+            let mut t = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+            t.awaited = Some(AwaitedBinding {
+                provider: p.into(),
+                model: Some(format!("{p}:m")),
+                account: Some("work".into()),
+            });
+            assert_eq!(t.effective_binding(cx), (Some(format!("{p}:m")), Some("work".into())));
+            assert_eq!(t.account_admission(cx), agent::accounts::Admission::Ready(Some(1)));
+            // Saved with the held message, and read back.
+            let json = serde_json::to_string(&t.awaited).unwrap();
+            let back: Option<AwaitedBinding> = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, t.awaited);
+            // A preference saved without an account: main, not Personal.
+            t.awaited.as_mut().unwrap().account = None;
+            assert_eq!(t.effective_binding(cx).1.as_deref(), Some("main"));
+            // One saved before accounts reads the same way.
+            let old: AwaitedBinding =
+                serde_json::from_str(&format!(r#"{{"provider":"{p}"}}"#)).unwrap();
+            assert_eq!(old.account().as_deref(), Some("main"));
+        });
+        drop_provider(p);
+    }
+
+    /// A title is asked on the thread's account: the one it's bound to,
+    /// else the one it will bind to (§2, §8 "Helpers don't leak").
+    #[test]
+    fn titles_run_on_the_threads_account() {
+        let p = "test.accounts.titles";
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            provider_with_accounts(p, "personal", cx);
+            let bound = on_account(
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some(format!("{p}:m")),
+                    None,
+                    PermissionMode::Auto,
+                    Some(p.into()),
+                ),
+                "work",
+            );
+            let model = bound.title_model(cx).expect("a title model");
+            assert_eq!((model.provider.as_str(), model.account.as_deref()), (p, Some("work")));
+            // Not bound yet: the account it's about to bind to.
+            let mut fresh = bound;
+            fresh.account = None;
+            assert_eq!(fresh.title_model(cx).unwrap().account.as_deref(), Some("personal"));
+            // The request carries it, as the provider's 6th argument.
+            let args =
+                agent::plugins::utility_args("utility-1", "m", "i", "x".into(), None, Some("work"));
+            assert_eq!(args.get(5).map(String::as_str), Some("work"));
+            assert_eq!(
+                agent::plugins::utility_args("utility-1", "m", "i", "x".into(), None, None).len(),
+                5
+            );
+        });
+        drop_provider(p);
+    }
+
+    /// Model ids never change and never carry an account, Bedrock ARNs and
+    /// Vertex `@` versions included: a model change keeps the account, and
+    /// both come back from the store as they were.
+    #[test]
+    fn model_ids_round_trip_unchanged_next_to_the_account() {
+        claude_accounts(1, "personal");
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            for model in [
+                "hal.claude:arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc",
+                "hal.claude:claude-opus-4@20250514",
+                "hal.claude:opus[1m]",
+            ] {
+                let thread = cx.new(|_| on_account(started_on_claude(), "work"));
+                thread.update(cx, |t, cx| {
+                    t.set_model(Some(model.into()), Handover::Unconfirmed, cx).unwrap();
+                    assert_eq!((t.model.as_deref(), t.account()), (Some(model), Some("work")));
+                    let bytes = store::encode_thread(&t.snapshot().unwrap()).unwrap();
+                    let loaded = Thread::from_snapshot(serde_json::from_slice(&bytes).unwrap());
+                    assert_eq!((loaded.model.as_deref(), loaded.account()), (Some(model), Some("work")));
+                });
+            }
+        });
+        agent::accounts::forget_for_test(agent::CLAUDE);
+    }
+
+    /// §2: saving a project default of Personal reaches only untouched
+    /// threads. A Work thread holding input keeps its account and binding
+    /// generation; an untouched one takes the saved pair.
+    #[test]
+    fn a_project_default_doesnt_move_a_thread_holding_input() {
+        claude_accounts(1, "main");
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let held = cx.new(|_| {
+                on_account(
+                    Thread::with_provider(
+                        "/repo".into(),
+                        Some("hal.claude:opus".into()),
+                        None,
+                        PermissionMode::Auto,
+                        Some("hal.claude".into()),
+                    ),
+                    "work",
+                )
+            });
+            held.update(cx, |t, cx| {
+                t.hold(plain("waiting"), Foreground::Keep, cx);
+                let generation = t.binding_gen();
+                t.apply_project_defaults(
+                    Some("hal.claude".into()),
+                    Some("hal.claude:sonnet".into()),
+                    Some("personal".into()),
+                    None,
+                    true,
+                    false,
+                    cx,
+                );
+                assert_eq!(t.account(), Some("work"));
+                assert_eq!(t.binding_gen(), generation);
+            });
+            let fresh = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some("hal.claude:opus".into()),
+                    None,
+                    PermissionMode::Auto,
+                    Some("hal.claude".into()),
+                )
+            });
+            fresh.update(cx, |t, cx| {
+                assert!(t.is_untouched());
+                t.apply_project_defaults(
+                    Some("hal.claude".into()),
+                    Some("hal.claude:sonnet".into()),
+                    Some("personal".into()),
+                    None,
+                    true,
+                    false,
+                    cx,
+                );
+                assert_eq!(t.account(), Some("personal"));
+            });
+        });
+        agent::accounts::forget_for_test(agent::CLAUDE);
+    }
+
     /// A question asked on one binding doesn't answer for a later one, even
     /// when the thread is back on the provider it was asked from.
     #[test]
@@ -6213,7 +7313,7 @@ mod tests {
                 let generation = t.binding_gen();
                 assert!(matches!(
                     t.set_model(codex(), Handover::UserPick, cx).unwrap(),
-                    ModelChange::Asks(_)
+                    ModelChange::Asks(..)
                 ));
                 let asked = t.handover_asked.clone().unwrap();
                 // Claude, then Local, then Claude again, confirmed elsewhere.
@@ -6225,7 +7325,7 @@ mod tests {
                 t.handover_asked = Some(asked);
                 assert!(matches!(
                     t.set_model(codex(), Handover::Answer, cx).unwrap(),
-                    ModelChange::Asks(_)
+                    ModelChange::Asks(..)
                 ));
                 assert_eq!(t.provider.as_deref(), Some("hal.claude"));
                 // The generation is saved with the thread.
@@ -6243,7 +7343,7 @@ mod tests {
     fn a_thread_without_a_provider_binds_to_the_default_of_the_time() {
         let (a, b) = ("test.pin-default-a", "test.pin-default-b");
         let info = r#"{"name": "T", "available": true, "models": [{"value": "m"}]}"#;
-        agent::plugins::provide(a, info).unwrap();
+        agent::plugins::provide(a, None, info).unwrap();
         agent::plugins::load_for_test(a);
         let app = gpui::TestAppContext::single();
         app.update(|cx| {
@@ -6266,7 +7366,7 @@ mod tests {
             });
             // The default moves to B while it waits.
             agent::plugins::unload_for_test(a);
-            agent::plugins::provide(b, info).unwrap();
+            agent::plugins::provide(b, None, info).unwrap();
             agent::plugins::load_for_test(b);
             thread.update(cx, |t, cx| {
                 assert_eq!(t.effective_provider(cx).as_deref(), Some(a), "still A's");
@@ -6322,11 +7422,13 @@ mod tests {
             agent::plugins::load_for_test(b);
             agent::plugins::provide(
                 b,
+                None,
                 r#"{"name":"B","available":true,"models":[{"value":"b1"}]}"#,
             )
             .unwrap();
             agent::plugins::load_for_test(a);
-            agent::plugins::provide(a, r#"{"name":"A","loading":true,"available":false}"#).unwrap();
+            agent::plugins::provide(a, None, r#"{"name":"A","loading":true,"available":false}"#)
+                .unwrap();
             let thread = cx.new(|_| {
                 Thread::with_provider("/repo".into(), None, None, PermissionMode::Auto, None)
             });
@@ -6344,7 +7446,7 @@ mod tests {
                 assert!(t.set_model(b1(), Handover::Unconfirmed, cx).is_err());
                 assert!(matches!(
                     t.set_model(b1(), Handover::UserPick, cx).unwrap(),
-                    ModelChange::Asks(_)
+                    ModelChange::Asks(..)
                 ));
                 assert_eq!((t.provider.as_ref(), t.model.as_ref()), (None, None));
                 // Saved with the held message.
@@ -6367,6 +7469,7 @@ mod tests {
             });
             agent::plugins::provide(
                 a,
+                None,
                 r#"{"name":"A","loading":false,"available":true,"models":[{"value":"m1"}]}"#,
             )
             .unwrap();
@@ -6383,7 +7486,8 @@ mod tests {
             });
             // Only once A turns out to be unavailable does one go to B.
             agent::plugins::configure_for_test(Some(&format!("{a}:m1")));
-            agent::plugins::provide(a, r#"{"name":"A","loading":true,"available":false}"#).unwrap();
+            agent::plugins::provide(a, None, r#"{"name":"A","loading":true,"available":false}"#)
+                .unwrap();
             let other = cx.new(|_| {
                 Thread::with_provider("/repo".into(), None, None, PermissionMode::Auto, None)
             });
@@ -6391,7 +7495,7 @@ mod tests {
                 t.send("second".into(), Vec::new(), cx);
                 assert_eq!(t.awaited_provider(), Some(a));
             });
-            agent::plugins::provide(a, r#"{"name":"A","loading":false,"available":false}"#)
+            agent::plugins::provide(a, None, r#"{"name":"A","loading":false,"available":false}"#)
                 .unwrap();
             other.update(cx, |t, cx| {
                 t.check_provider_ready(cx);
@@ -6955,8 +8059,9 @@ mod tests {
         let to = std::env::temp_dir();
         let (stays, moves) = ("test.stays-put", "test.moves");
         let _forget = Forget(&["test.stays-put", "test.moves"]);
-        agent::plugins::provide(stays, r#"{"name":"Stays","cant_move":"It stays put."}"#).unwrap();
-        agent::plugins::provide(moves, r#"{"name":"Moves"}"#).unwrap();
+        agent::plugins::provide(stays, None, r#"{"name":"Stays","cant_move":"It stays put."}"#)
+            .unwrap();
+        agent::plugins::provide(moves, None, r#"{"name":"Moves"}"#).unwrap();
         let unknown = "test.unknown";
         for (provider, started, refusal) in [
             (stays, false, None),
@@ -7169,6 +8274,7 @@ mod tests {
         let provider = "test.importing-move";
         agent::plugins::provide(
             provider,
+            None,
             r#"{"name": "T", "available": true, "imports_skills": true}"#,
         )
         .unwrap();
@@ -7217,6 +8323,7 @@ mod tests {
         let provider = "test.importing-batch";
         agent::plugins::provide(
             provider,
+            None,
             r#"{"name": "T", "available": true, "imports_skills": true}"#,
         )
         .unwrap();
@@ -7258,6 +8365,7 @@ mod tests {
         let provider = "test.importing";
         agent::plugins::provide(
             provider,
+            None,
             r#"{"name": "T", "available": true, "imports_skills": true}"#,
         )
         .unwrap();
@@ -8479,6 +9587,7 @@ mod tests {
             agent::plugins::load_for_test(provider);
             agent::plugins::provide(
                 provider,
+                None,
                 r#"{"name":"TestHeld","loading":true,"available":false}"#,
             )
             .unwrap();
@@ -8493,6 +9602,7 @@ mod tests {
             // (consistent with an immediate send, never stranding the message in outbox).
             agent::plugins::provide(
                 provider,
+                None,
                 r#"{"name":"TestHeld","loading":false,"available":false}"#,
             )
             .unwrap();
@@ -8599,6 +9709,7 @@ mod tests {
             agent::plugins::load_for_test(provider);
             agent::plugins::provide(
                 provider,
+                None,
                 r#"{"name":"TestAdopt","loading":false,"available":true,"models":[{"value":"m1"}]}"#,
             )
             .unwrap();
@@ -8808,6 +9919,7 @@ mod tests {
             agent::plugins::load_for_test(provider);
             agent::plugins::provide(
                 provider,
+                None,
                 r#"{"name":"HungProbe","loading":true,"available":false}"#,
             )
             .unwrap();
@@ -9350,7 +10462,7 @@ mod tests {
             thread.update(cx, |t, cx| {
                 t.session_id = Some("s1".into());
                 // Not the user's real config folder: nothing is read there.
-                t.claude_config_dir = Some(scratch.clone());
+                t.session_dir = Some(scratch.clone());
                 t.outbox.push(unconfirmed(0, "First"));
                 t.outbox.push(unconfirmed(1, "Second"));
                 t.next_outgoing_id = 2;

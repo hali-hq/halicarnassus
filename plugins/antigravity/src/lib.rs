@@ -2120,6 +2120,7 @@ impl Antigravity {
         }
         let info = ProviderInfo {
             model_prefixes: Vec::new(),
+            accounts: None,
             loading: matches!(status, Status::Looking),
             utility: Some(agent::Utility::Standalone),
             fast_model: models

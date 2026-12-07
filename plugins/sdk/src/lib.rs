@@ -70,7 +70,8 @@
 //!   `session::get`/`set` for strings, `session::load`/`save` for any
 //!   [`json::Persist`] type.
 //! - [`host::kv_get`]/[`host::kv_set`]: written to disk; survives restarts.
-//!   Use it for settings.
+//!   Use it for settings. Storage the host couldn't read at load comes back
+//!   empty but for [`KV_UNREADABLE`].
 //!   It's written soon after, off the main thread. When something you're
 //!   about to do can't be undone (spending a credit), call `kv_set`, then
 //!   [`host::kv_commit`]`("saved:<attempt>")` (one action per commit), and
@@ -159,6 +160,15 @@ pub use reference::Ref;
 pub use remote::is_remote;
 pub use vector::{expand_vector_action, vector};
 pub use worker::Worker;
+
+/// The key [`host::kv_get`] answers (with the reason) when this plugin's
+/// storage was there at load but couldn't be read: nothing else of it is
+/// in the map (the host set a copy of the file aside), so it isn't a fresh
+/// install. It's never saved: the next load says how that one went. What
+/// you set meanwhile isn't written over a file that couldn't be read (it
+/// stays in memory), and one that won't parse is kept aside before your
+/// first save replaces it.
+pub const KV_UNREADABLE: &str = "hal.storage-unreadable";
 
 /// Implement this for your plugin type (which must also be `Default`) and
 /// register it with [`export_plugin!`].
@@ -736,6 +746,7 @@ impl Default for ThreadOptions {
             rules: PermissionRules::default(),
             parent: None,
             background: false,
+            account: None,
         }
     }
 }
@@ -919,6 +930,7 @@ impl Default for ProjectSettings {
             model: None,
             effort: None,
             auto_archive_hours: None,
+            account: None,
         }
     }
 }

@@ -412,6 +412,8 @@ pub fn info(thread: Remote, cx: &App) -> Option<t::ThreadInfo> {
         instructions: None,
         rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
         background: s.background,
+        // Its owner's account, by name, once it says (#450).
+        account: None,
     })
 }
 
@@ -770,7 +772,16 @@ pub fn apply(plugin: &str, effect: &Effect, cx: &mut App) {
         }
         Effect::Interrupt(_) => actions::interrupt(remote, cx),
         Effect::Unqueue(_, message) => actions::unqueue(remote, *message, cx),
-        Effect::SetModel(_, model, handover) => {
+        // Naming an account there needs that computer to say it takes one
+        // (#450): until then, no account choice is sent without it.
+        Effect::SetModel(_, _, Some(account), _) => {
+            plugin_log!(
+                plugin,
+                "[remote] picking the account {account} isn't available for threads on other \
+                 computers yet: dropped ({qualified})"
+            );
+        }
+        Effect::SetModel(_, model, None, handover) => {
             actions::set(plugin, remote, Setting::Model(model.clone(), *handover), cx);
         }
         Effect::SetEffort(_, effort) => {

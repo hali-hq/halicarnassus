@@ -32,6 +32,7 @@ mod ui;
 
 use hal_sdk::{
     interests::{Interest, Topic},
+    json::Persist,
     *,
 };
 use store::{Run, Schedule, Status};
@@ -58,6 +59,19 @@ const ALERT: &str = "ALERT";
 const SKIP_LATE_SECS: u64 = 86_400;
 /// The longest note kept for a run.
 const NOTE_CHARS: usize = 160;
+
+/// kv: what [`Pending`] held when this instance went (a reload, a swap for
+/// another build of this plugin). The next instance of this build takes it
+/// back; an older copy never reads it (docs/design/provider-accounts.md §7).
+const PENDING_KEY: &str = "schedules-v2-pending";
+
+/// [`PENDING_KEY`]'s runs, read once: an instance after a restart mustn't
+/// find them again.
+fn take_pending() -> Option<Pending> {
+    let pending = host::kv_get(PENDING_KEY)?;
+    host::kv_set(PENDING_KEY, None);
+    Pending::from_json(&json::Value::parse(&pending)?)
+}
 
 #[derive(Default)]
 pub struct Schedules {
@@ -128,8 +142,9 @@ impl Plugin for Schedules {
     }
 
     fn init(&mut self, previous: Option<String>) {
-        // A hot reload mid-start: carry on with it.
-        self.pending = util::restore(previous).unwrap_or_default();
+        // A hot reload mid-start: carry on with it. Kept in kv, not in the
+        // state an older copy of this plugin would restore (and drop).
+        self.pending = take_pending().or_else(|| util::restore(previous)).unwrap_or_default();
         interests::subscribe(&[
             // Run threads finishing, asking, going away. Not what's said in
             // them: that's read once, when a run ends.
@@ -151,7 +166,15 @@ impl Plugin for Schedules {
     }
 
     fn save_state(&self) -> Option<String> {
-        util::save(&self.pending)
+        // For the next instance of this build ([`PENDING_KEY`]); an older
+        // copy gets nothing it could drop.
+        let empty = self.pending.waiting.is_empty()
+            && self.pending.fresh_headers.is_empty()
+            && self.pending.to_move.is_empty();
+        if !empty {
+            host::kv_set(PENDING_KEY, Some(&self.pending.to_json().to_string()));
+        }
+        None
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -485,6 +508,9 @@ impl Schedules {
         let offset = host::utc_offset();
         let options = ThreadOptions {
             model: s.model.clone(),
+            // Its own: none is `main` of whichever provider runs it, which
+            // the app gives a schedule's launch that names none.
+            account: s.account.clone(),
             effort: s.effort.clone(),
             // Always auto: plan runs can't act, and ask ones stall unattended.
             mode: Some(PermissionMode::Auto),

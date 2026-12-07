@@ -17,33 +17,36 @@ exit 1"#;
 const DETECT: &str = "provider-detect";
 const PROBE: &str = "provider-probe-";
 
-/// The launch preferences a process starts with: the config folder (as
-/// the setting has it) and 1-hour prompt caching.
+/// The launch preferences a process starts with: its account's config
+/// folder (as the account has it), 1-hour prompt caching, and whether the
+/// auth variables of the app's environment are removed.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Prefs {
     pub config_dir: String,
     pub cache_1h: bool,
+    /// The account signs in only from its folder ([`accounts::AUTH_VARS`]
+    /// go). Saved before accounts: `false`, as they ran then.
+    pub strip_auth: bool,
 }
-persist!(Prefs { config_dir, cache_1h });
+persist!(Prefs { config_dir, cache_1h, strip_auth });
 
 impl Prefs {
-    /// As they're set now.
-    pub(super) fn current() -> Self {
+    /// For `launch`'s account, with prompt caching as it's set now.
+    pub(super) fn of(launch: &accounts::Launch) -> Self {
         Self {
-            config_dir: host::kv_get("config-dir").unwrap_or_default(),
+            config_dir: launch.dir.clone(),
             cache_1h: host::kv_get("cache-1h").as_deref() == Some("on"),
+            strip_auth: !launch.env_auth,
         }
     }
 }
 
-/// The command that runs `claude` with `args`, in the chosen config folder.
+/// The one launch function: the command that runs `claude` with `args` as
+/// `prefs` say, for every Claude Code process (sessions, helpers, probes,
+/// usage). Its script runs after the spawn's environment overlay, so the
+/// account's folder and auth policy come last. No secret goes in argv.
 /// With a prep, the launch script first makes its generated plugin folder
 /// ([`MAKE_DIR`]) and passes it as `--plugin-dir` only if it did.
-pub(super) fn claude_command(args: Vec<String>, prep: Option<&imports::Prep>) -> Vec<String> {
-    claude_command_with(&Prefs::current(), args, prep)
-}
-
-/// [`claude_command`] with these preferences.
 pub(super) fn claude_command_with(
     prefs: &Prefs,
     args: Vec<String>,
@@ -51,14 +54,14 @@ pub(super) fn claude_command_with(
 ) -> Vec<String> {
     command_with_prefs(
         args,
-        prefs.config_dir.clone(),
-        prefs.cache_1h,
+        prefs,
         prep.map_or(("", "", ""), |p| (p.dir.as_str(), p.bind_cwd(), p.token.as_str())),
     )
 }
 
-/// Sets the config folder (`$1`, as the setting has it) and prompt caching
-/// (`$2`), then drops both arguments.
+/// Sets the config folder (`$1`, as the account has it) and prompt caching
+/// (`$2`), removes the auth variables unless `$3` is `on`
+/// ([`accounts::AUTH_VARS`], by name), then drops the three arguments.
 const PROFILE: &str = r#"case "$1" in
   "") ;;
   "~/.claude"|"$HOME/.claude") unset CLAUDE_CONFIG_DIR ;;
@@ -66,15 +69,16 @@ const PROFILE: &str = r#"case "$1" in
   *) export CLAUDE_CONFIG_DIR="$1" ;;
 esac
 if [ "$2" = on ]; then export ENABLE_PROMPT_CACHING_1H=1; else unset ENABLE_PROMPT_CACHING_1H; fi
-shift 2
+if [ "$3" != on ]; then unset ANTHROPIC_AUTH_TOKEN ANTHROPIC_API_KEY ANTHROPIC_BASE_URL CLAUDE_CODE_OAUTH_TOKEN; fi
+shift 3
 "#;
 
 /// `imports`: the generated folder, the folder the process must run in for
-/// it, and its token ([`MAKE_DIR`]'s `$3`, `$4` and `$5`; empty for none).
+/// it, and its token ([`MAKE_DIR`]'s `$4`, `$5` and `$6`, after the three
+/// [`PROFILE`] reads; empty for none).
 fn command_with_prefs(
     args: Vec<String>,
-    chosen: String,
-    cache_1h: bool,
+    prefs: &Prefs,
     imports: (&str, &str, &str),
 ) -> Vec<String> {
     let script = format!(
@@ -84,20 +88,22 @@ bin=$({LOCATE}) || {{ echo 'Claude Code CLI not found.' >&2; exit 127; }}
 if [ -n "$made" ]; then set -- "$@" --plugin-dir "$imports"; fi
 exec "$bin" "$@""#
     );
-    let mut cmd = with_prefs(script, Vec::new(), chosen, cache_1h);
+    let mut cmd = with_prefs(script, Vec::new(), prefs);
     cmd.extend([imports.0.to_owned(), imports.1.to_owned(), imports.2.to_owned()]);
     cmd.extend(args);
     cmd
 }
 
-fn with_prefs(script: String, args: Vec<String>, chosen: String, cache_1h: bool) -> Vec<String> {
+fn with_prefs(script: String, args: Vec<String>, prefs: &Prefs) -> Vec<String> {
+    let on = |yes: bool| if yes { "on" } else { "off" }.to_owned();
     let mut cmd = vec![
         "/bin/sh".into(),
         "-c".into(),
         script,
         "claude".into(),
-        chosen,
-        if cache_1h { "on" } else { "off" }.into(),
+        prefs.config_dir.clone(),
+        on(prefs.cache_1h),
+        on(!prefs.strip_auth),
     ];
     cmd.extend(args);
     cmd
@@ -109,8 +115,7 @@ pub(super) fn trust_command(prefs: &Prefs, cwd: &str) -> Vec<String> {
     with_prefs(
         format!("{PROFILE}{}", imports::TRUST_SCRIPT),
         vec![cwd.to_owned()],
-        prefs.config_dir.clone(),
-        false,
+        &Prefs { cache_1h: false, ..prefs.clone() },
     )
 }
 
@@ -136,7 +141,7 @@ pub(super) struct Discovery {
     next: u64,
     /// A probe for the model list has ended (or couldn't start) since the
     /// config last changed: an empty catalog after that isn't "loading".
-    probed: bool,
+    pub(super) probed: bool,
 }
 
 pub(super) struct Probe {
@@ -189,6 +194,10 @@ impl Claude {
         if host::kv_get("cache-1h").is_none() {
             host::kv_set("cache-1h", Some(if host::prompt_cache_1h() { "on" } else { "off" }));
         }
+        // The account list, `config-dir` becoming `main` the first time,
+        // with this load's challenge: nothing of it is acked yet.
+        self.accounts = accounts::Registry::load();
+        self.accounts.publish_view();
         self.enabled = host::kv_get("enabled").as_deref() == Some("on");
         self.discovery.catalog = host::kv_get("models")
             .and_then(|json| Vec::from_json(&Value::parse(&json)?))
@@ -209,7 +218,7 @@ impl Claude {
         }
     }
 
-    fn publish(&self) {
+    pub(super) fn publish(&self) {
         let available = self.enabled && self.discovery.installed == Some(true);
         let models = if available { self.discovery.catalog.clone() } else { Vec::new() };
         let fast_model = models
@@ -238,6 +247,8 @@ impl Claude {
             available,
             installed: self.discovery.installed,
             cant_move: None,
+            // The private handshake: the host acks it ([`accounts`]).
+            accounts: Some(self.accounts.handshake()),
             off: !self.enabled,
             echoes: true,
             fast_model,
@@ -275,6 +286,9 @@ impl Claude {
     }
 
     pub(super) fn config_changed(&mut self) {
+        // The legacy folder setting moved `main`, while it's the only
+        // account there's ever been: a new revision, published below.
+        self.accounts.config_changed();
         for id in std::mem::take(&mut self.discovery.probes).into_keys() {
             process::kill(&id);
         }
@@ -344,7 +358,12 @@ impl Claude {
             prep.token = token;
             Some((prep, ask))
         });
-        let prefs = Prefs::current();
+        let launch = match self.accounts.background() {
+            Ok(launch) => launch,
+            // Probed again once the host acks the list.
+            Err(err) => return Err(format!("[claude] model probe: {err}")),
+        };
+        let prefs = Prefs::of(&launch);
         let spawn =
             Spawn::new(claude_command_with(&prefs, args, prep.as_ref().map(|(prep, _)| prep)))
                 .cwd(cwd.as_deref().unwrap_or("/tmp"));
@@ -540,7 +559,11 @@ impl Claude {
 
 #[cfg(test)]
 mod tests {
-    use super::{PROFILE, command_with_prefs, imports, with_prefs};
+    use super::{PROFILE, Prefs, command_with_prefs, imports, with_prefs};
+
+    fn prefs(chosen: &str, cache_1h: bool, strip_auth: bool) -> Prefs {
+        Prefs { config_dir: chosen.to_owned(), cache_1h, strip_auth }
+    }
 
     #[test]
     fn launch_passes_config_and_arguments_literally() {
@@ -553,8 +576,7 @@ mod tests {
             ];
             let cmd = command_with_prefs(
                 args.map(str::to_owned).into(),
-                chosen.into(),
-                cache,
+                &prefs(chosen, cache, false),
                 ("", "", ""),
             );
             let result = std::process::Command::new(&cmd[0])
@@ -571,6 +593,44 @@ mod tests {
         assert_eq!(run("~/.claude", false), "unset|unset|$HOME/test ; x");
         assert_eq!(run("~/other dir", true), "/test home/other dir|1|$HOME/test ; x");
         assert_eq!(run("", true), "/old|1|$HOME/test ; x");
+    }
+
+    /// An account without `env_auth` loses every auth variable, whatever
+    /// the thread's environment set; one with it keeps them. The values
+    /// never reach argv.
+    #[test]
+    fn the_launch_removes_auth_variables_for_an_account_without_env_auth() {
+        let run = |strip: bool| {
+            let args = [
+                "-c",
+                r#"printf '%s|%s|%s|%s|%s' "${ANTHROPIC_AUTH_TOKEN-unset}" "${ANTHROPIC_API_KEY-unset}" "${ANTHROPIC_BASE_URL-unset}" "${CLAUDE_CODE_OAUTH_TOKEN-unset}" "${CLAUDE_CONFIG_DIR-unset}""#,
+                "probe",
+            ];
+            let cmd = command_with_prefs(
+                args.map(str::to_owned).into(),
+                &prefs("/tmp/example-work", false, strip),
+                ("", "", ""),
+            );
+            assert!(!cmd.iter().any(|a| a.contains("secret")), "{cmd:?}");
+            let result = std::process::Command::new(&cmd[0])
+                .args(&cmd[1..])
+                .env("CLAUDE_BIN", "/bin/sh")
+                .env("ANTHROPIC_AUTH_TOKEN", "secret-1")
+                .env("ANTHROPIC_API_KEY", "secret-2")
+                .env("ANTHROPIC_BASE_URL", "https://example.com")
+                .env("CLAUDE_CODE_OAUTH_TOKEN", "secret-3")
+                .env("CLAUDE_CONFIG_DIR", "/elsewhere")
+                .output()
+                .unwrap();
+            assert!(result.status.success());
+            String::from_utf8(result.stdout).unwrap()
+        };
+        assert_eq!(run(true), "unset|unset|unset|unset|/tmp/example-work");
+        assert_eq!(run(false), "secret-1|secret-2|https://example.com|secret-3|/tmp/example-work");
+        // Every variable the script removes is one the list names.
+        for var in super::accounts::AUTH_VARS {
+            assert!(PROFILE.contains(&format!(" {var}")), "{var}");
+        }
     }
 
     /// A fresh folder, by its real path (the trust check resolves links).
@@ -594,8 +654,7 @@ mod tests {
             let args = ["-c", r#"printf '%s|' "$@""#, "probe", "x"];
             let cmd = command_with_prefs(
                 args.map(str::to_owned).into(),
-                String::new(),
-                false,
+                &prefs("", false, false),
                 (imports, bind, "0123456789abcdef"),
             );
             let out = std::process::Command::new(&cmd[0])
@@ -654,7 +713,7 @@ mod tests {
         let sub = repo.join("sub").display().to_string();
         let check = |chosen: &str, env: &[(&str, &str)]| {
             let script = format!("{PROFILE}{}", imports::TRUST_SCRIPT);
-            let cmd = with_prefs(script, vec![sub.clone()], chosen.to_owned(), false);
+            let cmd = with_prefs(script, vec![sub.clone()], &prefs(chosen, false, false));
             let mut run = std::process::Command::new(&cmd[0]);
             run.args(&cmd[1..]).env("HOME", &home).env_remove("CLAUDE_CONFIG_DIR");
             for (k, v) in env {

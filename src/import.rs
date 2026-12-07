@@ -546,22 +546,78 @@ pub fn create(plugin: &str, id: &str, conversation: Conversation, cx: &mut App) 
     cx.spawn(async move |cx| {
         let folder = folder.await;
         cx.update(|cx| {
-            let (plugin, id) = (origin.plugin.clone(), origin.id.clone());
             match folder {
-                Ok(folder) => {
-                    let state = app_state::get(cx);
-                    let thread = state.update(cx, |state, cx| {
-                        state.import_thread(origin, conversation, folder, cx)
-                    });
-                    plugin_log!(plugin, "[import] {plugin} {id} is thread {thread}");
-                    lock(&LOADS).remove(&(plugin, id));
+                Ok(folder) if needs_guard_first(&conversation) => {
+                    guard_then_import(origin, conversation, folder, cx);
                 }
-                Err(err) => fail(&plugin, &id, err),
+                Ok(folder) => import_now(origin, conversation, folder, cx),
+                Err(err) => fail(&origin.plugin, &origin.id, err),
             }
             registry::bump_epoch(cx);
         });
     })
     .detach();
+}
+
+/// Whether `conversation` waits for its folder's account and the store
+/// isn't marked as needing accounts yet: it must be, before its row is
+/// saved, so an older build never resumes it from wherever it finds the
+/// session. One whose folder's owner is known (`main`'s, nobody's,
+/// another account's) binds at once and marks nothing (`Thread::imported`).
+fn needs_guard_first(conversation: &Conversation) -> bool {
+    use crate::{agent::accounts, thread::Thread};
+    let Some(dir) = conversation.claude_config_dir.as_deref() else { return false };
+    let provider = Thread::imported_provider(
+        conversation.provider.clone().filter(|p| !p.is_empty()),
+        conversation.model.as_deref().filter(|m| !m.trim().is_empty()),
+    );
+    Thread::import_waits_for_account(&provider, None, true)
+        && accounts::owner_of_folder(&provider, dir) == accounts::Owner::Unknown
+        && !accounts::guarded()
+}
+
+/// Write the store's guard off the main thread, then make the thread: an
+/// import whose folder's owner isn't known yet. Its folder was found
+/// first, so a failure there leaves no mark.
+fn guard_then_import(
+    origin: ImportOrigin,
+    conversation: Conversation,
+    folder: app_state::ImportFolder,
+    cx: &mut App,
+) {
+    let written = cx.background_spawn(async { crate::store::database::require_accounts() });
+    cx.spawn(async move |cx| {
+        let written = written.await;
+        cx.update(|cx| {
+            match written {
+                Ok(()) => {
+                    crate::agent::accounts::guard_written();
+                    import_now(origin, conversation, folder, cx);
+                }
+                Err(err) => fail(
+                    &origin.plugin,
+                    &origin.id,
+                    format!("The app couldn't mark its store as needing accounts: {err:#}"),
+                ),
+            }
+            registry::bump_epoch(cx);
+        });
+    })
+    .detach();
+}
+
+/// Make `conversation` a thread in `folder`.
+fn import_now(
+    origin: ImportOrigin,
+    conversation: Conversation,
+    folder: app_state::ImportFolder,
+    cx: &mut App,
+) {
+    let (plugin, id) = (origin.plugin.clone(), origin.id.clone());
+    let thread = app_state::get(cx)
+        .update(cx, |state, cx| state.import_thread(origin, conversation, folder, cx));
+    plugin_log!(plugin, "[import] {plugin} {id} is thread {thread}");
+    lock(&LOADS).remove(&(plugin, id));
 }
 
 #[cfg(test)]

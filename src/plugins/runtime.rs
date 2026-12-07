@@ -101,9 +101,11 @@ pub enum Effect {
         item: u64,
         fork: String,
     },
-    /// (thread, model, whether it may hand a bound thread over: see
-    /// `HostState::picks_for_the_user`).
-    SetModel(String, Option<String>, crate::thread::Handover),
+    /// (thread, model, account, whether it may hand a bound thread over or
+    /// move it to another account: see `HostState::picks_for_the_user`).
+    SetModel(String, Option<String>, Option<String>, crate::thread::Handover),
+    /// Ack a provider's accounts (`agent::accounts::send_ack`).
+    AccountsAck(crate::agent::accounts::Ack),
     SetEffort(String, Option<String>),
     RenameThread(String, String),
     SetThreadBackground(String, bool),
@@ -903,7 +905,9 @@ mod tests {
     /// A plugin built against the WIT of 2026-12-01, before remote threads
     /// (rebuilt 2026-12-02 when `surface-info` gained `computers`, T-tekg,
     /// and again when `style` gained `line-clamp`, T-xob0, and on 2026-12-04
-    /// when `surface-info` gained `listed`)
+    /// when `surface-info` gained `listed`, and on 2026-12-06 when
+    /// `thread-info`, `thread-options`, `thread-defaults`,
+    /// `project-settings` and `remote-model` gained `account`, #438)
     /// (`fixtures/compat_probe/`, kept compiled): the host must still link
     /// it, hand it events and take its calls. Additions to the WIT that
     /// change an existing record, variant or function break this.

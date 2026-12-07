@@ -32,6 +32,15 @@ pub const NAME: &str = "conversations.sqlite";
 const HANDBACK: &str = "[Subagent hand-back]";
 const REQUIRES_ACCOUNTS: &str = "requires:accounts";
 
+/// Held while a requirement is written, and by a restart in place from its
+/// check of the store's requirements until it `exec`s ([`requirement_gate`]).
+/// One lock order: this gate, then the save's `WRITE` (the restart saves
+/// under it). Nothing takes the gate while holding `WRITE`: [`commit`]
+/// never takes it, and [`require_accounts`] runs outside a save.
+static REQUIREMENT_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Moves on with every requirement written ([`requirements_generation`]).
+static REQUIREMENTS_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 pub(super) const TURNS_SCHEMA: &str = "CREATE TABLE turns(
   thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
   turn_index INTEGER NOT NULL,
@@ -85,9 +94,19 @@ CREATE INDEX turns_turn_id ON turns(turn_id);";
 
 pub fn initialize(dir: &Path) -> Result<Index> {
     let (db, index, fresh) = block_on(open(dir))?;
+    let guarded = block_on(accounts_guarded(&db))?;
+    crate::agent::accounts::restore(guarded, dir);
     ensure!(DATABASE.set(db).is_ok(), "conversation store already initialized");
     super::FIRST_RUN.get_or_init(|| fresh);
     Ok(index)
+}
+
+/// Whether the store's downgrade guard for provider accounts is set
+/// ([`require_accounts`]).
+async fn accounts_guarded(db: &Database) -> Result<bool> {
+    let conn = db.connect()?;
+    let mut rows = conn.query("SELECT 1 FROM settings WHERE key = ?1", [REQUIRES_ACCOUNTS]).await?;
+    Ok(rows.next().await?.is_some())
 }
 
 pub(super) fn database() -> Result<&'static Database> {
@@ -104,12 +123,93 @@ async fn writer(db: &Database) -> Result<Connection> {
 /// Persist the downgrade guard before acknowledging account data that needs it.
 /// Call from a background task. The marker lives in SQLite with the data it
 /// protects, so reopening the store or restoring a database backup keeps it.
-#[expect(
-    dead_code,
-    reason = "the accounts stage will write this before acknowledging account data"
-)]
+/// The account lists themselves aren't kept here: `hal query` reads every table
+/// (`agent::accounts` keeps them in a file of their own).
 pub fn require_accounts() -> Result<()> {
-    block_on(record_requirement(database()?, REQUIRES_ACCOUNTS))
+    let _gate = REQUIREMENT_GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let written = database().and_then(|db| block_on(record_requirement(db, REQUIRES_ACCOUNTS)));
+    REQUIREMENTS_GENERATION.fetch_add(1, Ordering::AcqRel);
+    written
+}
+
+/// The gate a restart in place holds from its last look at
+/// [`requirements_generation`] until it `exec`s, so no requirement lands in
+/// between: `None` while one is being written (try again shortly). Never
+/// blocks.
+pub fn requirement_gate() -> Option<std::sync::MutexGuard<'static, ()>> {
+    match REQUIREMENT_GATE.try_lock() {
+        Ok(gate) => Some(gate),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Moves on each time a requirement is written: a restart in place checks
+/// the new build again if it moved since its check ([`build_supports`]).
+pub fn requirements_generation() -> u64 {
+    REQUIREMENTS_GENERATION.load(Ordering::Acquire)
+}
+
+/// The features this build can open a store marked with
+/// (`requires:<feature>`). A newer build that needs more adds to it.
+pub const SUPPORTED_FEATURES: &[&str] = &["accounts"];
+
+/// Each supported feature's marker, kept in the binary so a restart in
+/// place can tell whether the build it's about to `exec` opens this store
+/// ([`build_supports`]). One literal per feature, written whole: the
+/// marker text must appear in no build that lacks the feature.
+#[used]
+static FEATURE_MARKERS: [&str; 1] = ["hal-store-feature=accounts;"];
+
+/// What a build's binary must contain to support `feature`.
+fn marker(feature: &str) -> String {
+    format!("hal-store-feature={feature};")
+}
+
+/// Whether the build at `exe` opens this store: `Err` names the first
+/// feature the store needs that the build lacks (one from before the
+/// feature had a marker counts as lacking it, rightly: it refuses every
+/// `requires:` key). Reads the whole binary: off the main thread.
+pub fn build_supports(exe: &Path) -> std::result::Result<(), String> {
+    let required =
+        required_features().map_err(|err| format!("Couldn't read the store's needs: {err:#}"))?;
+    if required.is_empty() {
+        return Ok(());
+    }
+    let binary = fs::read(exe).map_err(|err| format!("Couldn't read {}: {err}", exe.display()))?;
+    match lacking(&binary, &required) {
+        Some(feature) => Err(format!(
+            "The build at {} can't open this app's data (it needs “{feature}” support, which \
+             that build predates). Not restarting into it: install a newer build.",
+            exe.display()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The first of `required` whose marker `binary` lacks.
+fn lacking<'a>(binary: &[u8], required: &'a [String]) -> Option<&'a str> {
+    required
+        .iter()
+        .find(|f| memchr::memmem::find(binary, marker(f).as_bytes()).is_none())
+        .map(String::as_str)
+}
+
+/// The features the open store is marked as needing (`requires:<feature>`),
+/// for checking a build before restarting into it. Call off the main thread.
+pub fn required_features() -> Result<Vec<String>> {
+    block_on(async {
+        let conn = database()?.connect()?;
+        let mut rows = conn
+            .query("SELECT key FROM settings WHERE key GLOB 'requires:*' ORDER BY key", ())
+            .await?;
+        let mut features = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let key: String = row.get(0)?;
+            features.push(key.trim_start_matches("requires:").to_owned());
+        }
+        Ok(features)
+    })
 }
 
 async fn record_requirement(db: &Database, key: &str) -> Result<()> {
@@ -119,14 +219,19 @@ async fn record_requirement(db: &Database, key: &str) -> Result<()> {
 }
 
 async fn check_requirements(conn: &Connection) -> Result<()> {
-    // This stage does not yet support any required features, including accounts.
-    let mut rows = conn
-        .query("SELECT key FROM settings WHERE key GLOB 'requires:*' ORDER BY key LIMIT 1", ())
-        .await?;
-    if let Some(row) = rows.next().await? {
+    check_requirements_of(conn, SUPPORTED_FEATURES).await
+}
+
+/// [`check_requirements`] for a build that knows `supported`.
+async fn check_requirements_of(conn: &Connection, supported: &[&str]) -> Result<()> {
+    let mut rows =
+        conn.query("SELECT key FROM settings WHERE key GLOB 'requires:*' ORDER BY key", ()).await?;
+    while let Some(row) = rows.next().await? {
         let key: String = row.get(0)?;
         let feature = key.trim_start_matches("requires:");
-        bail!("This data needs a newer Halicarnassus (required feature: {feature}).");
+        if !supported.contains(&feature) {
+            bail!("This data needs a newer Halicarnassus (required feature: {feature}).");
+        }
     }
     Ok(())
 }
@@ -511,6 +616,18 @@ async fn replaced_suffix_affects_turns(c: &Connection, id: &str, from: usize) ->
 async fn put(c: &Connection, w: &ThreadWrite) -> Result<bool> {
     let mut doc: Value = serde_json::from_slice(&w.bytes)?;
     ensure!(doc["id"].as_str() == Some(&w.id), "thread ID mismatch");
+    if doc["account_from_folder"] == Value::Bool(true) {
+        // An import waiting for its folder's account: a build without
+        // accounts would resume it from wherever it finds the session, so
+        // the store needs accounts from the same transaction on. The import
+        // wrote the marker before (`import::create`): this only makes sure,
+        // and announces nothing.
+        c.execute(
+            "INSERT INTO settings VALUES (?, '1') ON CONFLICT(key) DO NOTHING",
+            [REQUIRES_ACCOUNTS],
+        )
+        .await?;
+    }
     let Value::Array(items) = doc["items"].take() else { bail!("missing transcript") };
     doc["items"] = Value::Array(Vec::new());
     let Some(from) = w.from else {
@@ -1134,6 +1251,12 @@ async fn commit_inner(
     Ok(usage_changed)
 }
 
+/// Takes no lock but the store's own: a restart in place saves through it
+/// while holding [`requirement_gate`], and the save thread calls it holding
+/// the store's `WRITE` lock. The one order is the gate, then `WRITE`; the
+/// marker an import needs is written before its row is saved
+/// ([`require_accounts`], from `import::create`), so a commit never needs
+/// the gate.
 pub(super) async fn commit(
     db: &Database,
     writes: &[&ThreadWrite],
@@ -1423,25 +1546,164 @@ mod tests {
 
     #[test]
     fn required_feature_is_refused_after_reopening_the_store() {
-        for key in ["requires:future-feature", REQUIRES_ACCOUNTS] {
-            let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-            block_on(async {
-                let (db, _, fresh) = open(&dir).await.unwrap();
-                assert!(fresh);
-                drop(db);
+        let key = "requires:future-feature";
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        block_on(async {
+            let (db, _, fresh) = open(&dir).await.unwrap();
+            assert!(fresh);
+            drop(db);
 
-                let (db, _, fresh) = open(&dir).await.unwrap();
-                assert!(!fresh, "an existing unmarked database still opens");
-                record_requirement(&db, key).await.unwrap();
-                record_requirement(&db, key).await.unwrap();
-                drop(db);
+            let (db, _, fresh) = open(&dir).await.unwrap();
+            assert!(!fresh, "an existing unmarked database still opens");
+            record_requirement(&db, key).await.unwrap();
+            record_requirement(&db, key).await.unwrap();
+            drop(db);
 
-                let err = open(&dir).await.err().expect("marked database opened");
-                assert!(err.to_string().contains("This data needs a newer Halicarnassus"));
-                assert!(err.to_string().contains(key.strip_prefix("requires:").unwrap()));
-            });
-            fs::remove_dir_all(dir).unwrap();
+            let err = open(&dir).await.err().expect("marked database opened");
+            assert!(err.to_string().contains("This data needs a newer Halicarnassus"));
+            assert!(err.to_string().contains(key.strip_prefix("requires:").unwrap()));
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_build_is_checked_for_the_stores_features_before_a_restart() {
+        // Every feature this build supports has its marker, and the marker
+        // is in the binary itself.
+        for feature in SUPPORTED_FEATURES {
+            assert!(FEATURE_MARKERS.contains(&marker(feature).as_str()), "{feature}");
         }
+        let exe = std::env::current_exe().unwrap();
+        let binary = fs::read(&exe).unwrap();
+        let required = vec!["accounts".to_owned()];
+        assert_eq!(lacking(&binary, &required), None);
+        // An older build, without the marker, is refused; so is one lacking
+        // a feature added later.
+        assert_eq!(lacking(b"an older build", &required), Some("accounts"));
+        let later = vec!["accounts".to_owned(), "future-feature".to_owned()];
+        assert_eq!(lacking(&binary, &later), Some("future-feature"));
+        assert_eq!(lacking(b"", &[]), None);
+    }
+
+    /// The guard is kept in the store and comes back at the next launch:
+    /// "were accounts used" never depends on a provider having said so
+    /// yet. The account lists, which name each account's folder, are kept
+    /// beside it, never where `hal query` reads.
+    #[test]
+    fn the_account_lists_stay_out_of_hal_query() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        block_on(async {
+            let (db, _, _) = open(&dir).await.unwrap();
+            assert!(!accounts_guarded(&db).await.unwrap());
+            record_requirement(&db, REQUIRES_ACCOUNTS).await.unwrap();
+            crate::agent::accounts::keep_list_for_test(&dir, "/Users/me/.claude-work");
+            drop(db);
+            let (db, _, _) = open(&dir).await.expect("this build supports accounts");
+            assert!(accounts_guarded(&db).await.unwrap());
+            for sql in [
+                "SELECT key, value FROM settings",
+                "SELECT type, name, sql FROM sqlite_schema",
+                "SELECT * FROM thread_stats",
+            ] {
+                let seen = super::super::query::execute(&db, sql, "json").await.unwrap();
+                assert!(!seen.contains(".claude-work"), "{sql}: {seen}");
+            }
+        });
+        let kept = fs::read_to_string(dir.join("accounts.json")).unwrap();
+        assert!(kept.contains("/Users/me/.claude-work"), "kept beside the store");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A restart in place holds the gate from its last look at the
+    /// requirements until it `exec`s: no guard is written meanwhile, and one
+    /// being written makes it wait.
+    #[test]
+    fn a_requirement_write_and_a_restart_take_turns() {
+        let gate = requirement_gate().expect("nothing is being written");
+        assert!(requirement_gate().is_none(), "held until the exec");
+        drop(gate);
+        let before = requirements_generation();
+        // A write (it fails: no store is open in tests) still moves the
+        // generation on, so a restart checks the build again.
+        assert!(require_accounts().is_err());
+        assert!(requirements_generation() > before);
+        assert!(requirement_gate().is_some());
+    }
+
+    /// An import waiting for its folder's account marks the store as
+    /// needing accounts in the transaction that saves it: a build without
+    /// accounts never opens a store with it. A save that fails leaves
+    /// neither.
+    #[test]
+    #[expect(
+        clippy::await_holding_lock,
+        reason = "a restart in place saves while it holds the gate: the case under test"
+    )]
+    fn an_import_waiting_for_its_account_marks_the_store_with_it() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let thread = |id: &str, waiting: bool| {
+            let doc = json!({"id":id,"cwd":"/test","mode":"Ask","total_cost":0.0,"created_at":1,
+                "updated_at":2,"session_id":"abc","session_dir":"/Users/me/.claude-work",
+                "account_from_folder":waiting,"items":[]});
+            ThreadWrite::new(id.into(), serde_json::to_vec(&doc).unwrap())
+        };
+        block_on(async {
+            let (db, _, _) = open(&dir).await.unwrap();
+            // Fails within the transaction (a write for a missing prefix).
+            let mut broken = thread("b", false);
+            broken.from = Some(3);
+            assert!(commit(&db, &[&thread("a", true), &broken], &[], None).await.is_err());
+            assert!(!accounts_guarded(&db).await.unwrap(), "no marker without the row");
+            let c = db.connect().unwrap();
+            let rows = c.query("SELECT id FROM threads", ()).await.unwrap().next().await.unwrap();
+            assert!(rows.is_none(), "no row without the marker");
+            // An ordinary thread marks nothing.
+            commit(&db, &[&thread("c", false)], &[], None).await.unwrap();
+            assert!(!accounts_guarded(&db).await.unwrap());
+            // The same words inside a transcript item aren't the thread's.
+            let nested = json!({"id":"n","cwd":"/test","mode":"Ask","total_cost":0.0,
+                "created_at":1,"updated_at":2,"items":[{"id":1,"kind":{"Tool":{"id":"t",
+                "name":"Bash","input":{"account_from_folder":true},"output":null}}}]});
+            let nested = ThreadWrite::new("n".into(), serde_json::to_vec(&nested).unwrap());
+            commit(&db, &[&nested], &[], None).await.unwrap();
+            assert!(!accounts_guarded(&db).await.unwrap(), "a tool's input marks nothing");
+            // A restart in place saves while it holds the gate: the commit
+            // takes no lock of its own, so it doesn't wait on itself.
+            let gate = loop {
+                // Another test's `require_accounts` may hold it a moment.
+                if let Some(gate) = requirement_gate() {
+                    break gate;
+                }
+                std::thread::yield_now();
+            };
+            commit(&db, &[&thread("a", true)], &[], None).await.unwrap();
+            drop(gate);
+            assert!(accounts_guarded(&db).await.unwrap());
+            // A build without accounts refuses it; this one opens it.
+            let old = check_requirements_of(&db.connect().unwrap(), &[]).await;
+            assert!(old.unwrap_err().to_string().contains("accounts"));
+            drop(db);
+            open(&dir).await.expect("this build supports accounts");
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_marked_for_accounts_opens_here() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        block_on(async {
+            let (db, _, _) = open(&dir).await.unwrap();
+            record_requirement(&db, REQUIRES_ACCOUNTS).await.unwrap();
+            drop(db);
+            let (db, _, fresh) = open(&dir).await.expect("this build supports accounts");
+            assert!(!fresh);
+            // A feature added later still stops it.
+            record_requirement(&db, "requires:future-feature").await.unwrap();
+            drop(db);
+            let err = open(&dir).await.err().expect("marked database opened");
+            assert!(err.to_string().contains("future-feature"), "{err}");
+        });
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

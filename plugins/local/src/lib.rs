@@ -557,6 +557,7 @@ impl Local {
         // joins the transcript where the model took it in.
         let info = ProviderInfo {
             model_prefixes: Vec::new(),
+            accounts: None,
             loading: !off && status == Status::Looking,
             utility: Some(agent::Utility::Standalone),
             fast_model: default,
@@ -958,6 +959,7 @@ impl Env for HostEnv<'_> {
             rules: PermissionRules { allow: vec![], deny: vec![], ask: vec![] },
             parent: Some(sess.thread.clone()),
             background: false,
+            account: None,
         };
         let thread = host::start_thread_with(&sess.cwd, &seed, &options)?;
         if !host::thread(&sess.thread).is_some_and(|t| t.background) {

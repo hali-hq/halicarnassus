@@ -9,6 +9,7 @@
 //! storage: where in its output the next unread line starts, and the next
 //! control request's number. A fresh instance carries on from there.
 
+mod accounts;
 mod imports;
 mod protocol;
 mod provider;
@@ -92,6 +93,8 @@ persist!(Sess { offset, next_request, prep, held, deferred, relaunch, restarting
 #[derive(Default)]
 struct Claude {
     enabled: bool,
+    /// The accounts, and what the host has acked of them.
+    accounts: accounts::Registry,
     discovery: provider::Discovery,
     settings: settings::Settings,
     sessions: BTreeMap<String, Sess>,
@@ -255,10 +258,15 @@ impl Claude {
                 Some((prep, ask))
             },
         );
+        // The thread's account, from this plugin's own list: never a folder
+        // from the request, and never another account in its place.
+        let launch = self.accounts.session(config.account.as_deref(), config.revision)?;
         let args = command(config);
         // Kept for a replacement: a setting changed meanwhile applies to new sessions.
-        let prefs = provider::Prefs::current();
-        let mut env: Vec<(String, String)> = config.env.clone().into_iter().collect();
+        let prefs = provider::Prefs::of(&launch);
+        // The account decides the folder: the thread's environment doesn't.
+        let mut env: Vec<(String, String)> =
+            config.env.clone().into_iter().filter(|(k, _)| k != "CLAUDE_CONFIG_DIR").collect();
         // A size in the thread's own environment wins over the setting.
         if let Some(window) = self.settings.compact.value()
             && !config.env.iter().any(|(k, _)| k == AUTO_COMPACT_WINDOW_ENV)
@@ -512,8 +520,16 @@ impl Claude {
     }
 
     fn start_get_usage(&mut self) {
+        let launch = match self.accounts.background() {
+            Ok(launch) => launch,
+            Err(err) => {
+                self.usage_error = Some(err);
+                return;
+            }
+        };
         let id = self.next_usage_id();
-        let cmd = provider::claude_command(
+        let cmd = provider::claude_command_with(
+            &provider::Prefs::of(&launch),
             [
                 "-p",
                 "--input-format",
@@ -554,8 +570,16 @@ impl Claude {
     /// --no-session-persistence`, parsed as text.
     fn start_usage_text(&mut self) {
         self.stop_usage();
+        let launch = match self.accounts.background() {
+            Ok(launch) => launch,
+            Err(err) => {
+                self.usage_error = Some(err);
+                return;
+            }
+        };
         let id = self.next_usage_id();
-        let cmd = provider::claude_command(
+        let cmd = provider::claude_command_with(
+            &provider::Prefs::of(&launch),
             ["-p", "/usage", "--output-format", "json", "--no-session-persistence"]
                 .map(str::to_owned)
                 .into(),
@@ -710,9 +734,10 @@ impl Claude {
                 if !offered.is_some_and(|o| o.kind == OfferKind::External && o.usable_now) {
                     return Err("There's no such offer now.".to_owned());
                 }
-                let folder = host::kv_get("config-dir").unwrap_or_default();
+                // The allowance read is `main`'s ([`accounts::Registry::background`]).
+                let launch = self.accounts.background()?;
                 let mut args = vec![LIMIT_RESET_TITLE.to_owned()];
-                args.extend(limit_reset_args(&folder, &host::home_dir()));
+                args.extend(limit_reset_args(&launch, &host::home_dir()));
                 host::call_plugin("hal.terminal", "run", &args);
                 Ok(())
             }
@@ -720,14 +745,20 @@ impl Claude {
     }
 }
 
-/// `/usr/bin/env` and its arguments to run `claude /limit-reset` in the
-/// config folder `chosen`, as `provider::claude_command` reads it: empty is
-/// the app's own environment, `~/.claude` the default folder, `~/` the
-/// home folder `home`.
-fn limit_reset_args(chosen: &str, home: &str) -> Vec<String> {
+/// `/usr/bin/env` and its arguments to run `claude /limit-reset` as
+/// `launch` says, as `provider::claude_command_with` reads it: the folder
+/// empty is the app's own environment, `~/.claude` the default folder, `~/`
+/// the home folder `home`; an account without `env_auth` loses the auth
+/// variables (by name only).
+fn limit_reset_args(launch: &accounts::Launch, home: &str) -> Vec<String> {
     let mut args = vec!["/usr/bin/env".to_owned()];
+    if !launch.env_auth {
+        for var in accounts::AUTH_VARS {
+            args.extend(["-u".to_owned(), var.to_owned()]);
+        }
+    }
     let default = format!("{home}/.claude");
-    match chosen {
+    match launch.dir.as_str() {
         "" => {}
         "~/.claude" => args.extend(["-u".to_owned(), "CLAUDE_CONFIG_DIR".to_owned()]),
         dir if dir == default => {
@@ -891,6 +922,8 @@ impl Plugin for Claude {
                 return Err("Claude Code is off.".into());
             }
             let request = hal_sdk::utility::Request::parse(&args)?;
+            // On the thread's account, as its session runs.
+            let launch = self.accounts.helper(request.account, request.revision)?;
             let mut args = vec![
                 "-p",
                 "--output-format",
@@ -907,10 +940,43 @@ impl Plugin for Claude {
                 args.extend(["--model", request.model]);
             }
             request.spawn(
-                provider::claude_command(args.into_iter().map(str::to_owned).collect(), None),
+                provider::claude_command_with(
+                    &provider::Prefs::of(&launch),
+                    args.into_iter().map(str::to_owned).collect(),
+                    None,
+                ),
                 &caller.cwd,
                 request.input,
             )?;
+            return Ok(String::new());
+        }
+        if method == agent::ACCOUNTS_CHANGE {
+            // Only the host's own call, which it makes for the user's click
+            // or key in Settings: never a plugin's, a thread's or `hal`'s.
+            let event = accounts::UserEvent::from_host(caller)?;
+            let answer = self.accounts.change(&event, &args)?;
+            self.accounts.publish_view();
+            self.publish();
+            return Ok(answer);
+        }
+        if method == agent::ACCOUNTS_ACK {
+            // The host reserves the method; the challenge and the caller
+            // are checked here too, for a host that doesn't.
+            self.accounts.ack(&args, caller)?;
+            // A list rebuilt from lost storage is the list once taken.
+            self.accounts.store();
+            self.accounts.publish_view();
+            // What waited for the ack (`accounts::Registry::background`).
+            if self.enabled
+                && self.discovery.installed == Some(true)
+                && !self.discovery.probed
+                && let Err(err) = self.probe(None, None)
+            {
+                host::log(&err);
+            }
+            if self.enabled && self.usage.is_none() && self.usage_proc.is_none() {
+                self.fetch_usage();
+            }
             return Ok(String::new());
         }
         match Request::parse(method, &args) {
@@ -961,7 +1027,16 @@ mod tests {
 
     #[test]
     fn limit_reset_runs_in_the_chosen_config_folder() {
-        let args = |chosen: &str| limit_reset_args(chosen, "/Users/me").join(" ");
+        let args = |chosen: &str| {
+            let launch = accounts::Launch { dir: chosen.to_owned(), env_auth: true };
+            limit_reset_args(&launch, "/Users/me").join(" ")
+        };
+        let work = accounts::Launch { dir: "/Users/me/.claude-work".into(), env_auth: false };
+        assert_eq!(
+            limit_reset_args(&work, "/Users/me").join(" "),
+            "/usr/bin/env -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL \
+             -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR=/Users/me/.claude-work claude /limit-reset"
+        );
         assert_eq!(args(""), "/usr/bin/env claude /limit-reset");
         assert_eq!(args("~/.claude"), "/usr/bin/env -u CLAUDE_CONFIG_DIR claude /limit-reset");
         assert_eq!(
@@ -972,7 +1047,15 @@ mod tests {
             args("~/.claude work"),
             "/usr/bin/env CLAUDE_CONFIG_DIR=/Users/me/.claude work claude /limit-reset"
         );
-        assert_eq!(limit_reset_args("~/.claude work", "/Users/me").len(), 4, "one argument");
+        assert_eq!(
+            limit_reset_args(
+                &accounts::Launch { dir: "~/.claude work".into(), env_auth: true },
+                "/Users/me"
+            )
+            .len(),
+            4,
+            "one argument"
+        );
     }
 
     #[test]
