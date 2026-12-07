@@ -2467,6 +2467,7 @@ impl Host for HostState {
             rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
             parent: None,
             background: false,
+            account: None,
         };
         self.start_thread_with(cwd, prompt, options).unwrap_or_default()
     }
@@ -2522,6 +2523,15 @@ impl HostState {
             }
             None => None,
         };
+        let account = options.account.filter(|account| {
+            let cx = self.app();
+            let listed = crate::claude::accounts::published(cx)
+                .is_some_and(|a| a.list.iter().any(|a| &a.id == account));
+            if !listed {
+                plugin_log!(self.plugin_id, "[plugins] no Claude account {account}: the default");
+            }
+            listed
+        });
         let id = uuid::Uuid::new_v4().to_string();
         let sender = self.sender();
         self.effects.push(Effect::StartThread {
@@ -2529,6 +2539,7 @@ impl HostState {
             cwd,
             prompt,
             sender,
+            account,
             setup: Box::new(app_state::NewThread {
                 model,
                 effort,
@@ -3264,6 +3275,54 @@ mod tests {
                 host.effects
             );
         });
+    }
+
+    /// A new thread carries its account to where it's made, which sets it
+    /// before the first message; one that isn't listed runs on the default.
+    #[test]
+    fn a_new_thread_starts_on_a_listed_account_only() {
+        use super::super::config::UiConfig;
+        use super::super::registry::Origin;
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(UiConfig::default());
+            let entry = registry::tests::entry("schedules", Origin::Builtin, "hal.schedules");
+            cx.set_global(registry::tests::registry(vec![entry]));
+            crate::plugins::channels::publish_for_test(
+                crate::agent::CLAUDE,
+                "hal.claude.accounts/v1",
+                "list",
+                r#"{"default":"main","list":[{"id":"main","name":"Main","dir":"/a"},
+                    {"id":"work","name":"Work","dir":"/b"}]}"#,
+                cx,
+            );
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "hal.schedules".into();
+            host.source = Some((Origin::Builtin, "schedules".into()));
+            for (asked, set) in [(Some("work"), Some("work")), (Some("gone"), None), (None, None)] {
+                let options =
+                    t::ThreadOptions { account: asked.map(Into::into), ..thread_options() };
+                Host::start_projectless_thread(&mut host, "hi".into(), options).unwrap();
+                let Some(Effect::StartThread { account, .. }) = host.effects.pop() else {
+                    panic!("no thread started: {:?}", host.effects);
+                };
+                assert_eq!(account.as_deref(), set, "asked for {asked:?}");
+            }
+        });
+    }
+
+    fn thread_options() -> t::ThreadOptions {
+        t::ThreadOptions {
+            model: None,
+            mode: None,
+            effort: None,
+            title: None,
+            instructions: None,
+            rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
+            parent: None,
+            background: false,
+            account: None,
+        }
     }
 
     #[test]

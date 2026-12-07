@@ -733,6 +733,7 @@ impl Default for ThreadOptions {
             rules: PermissionRules::default(),
             parent: None,
             background: false,
+            account: None,
         }
     }
 }

@@ -56,6 +56,8 @@ next open, unless `--skip-late` says to skip it when it's more than a day late.
   `--worktree`); `--cwd` makes it run in that folder instead.
 - `--model <model>`, `--effort <level>`: e.g. `haiku` and `low` for a cheap frequent check.
   `<provider>:<model>` runs on another agent provider.
+- `--account <id>`: the Claude account runs use, by id (Settings › Claude Code › Accounts);
+  `--account ""` goes back to the default. Other providers ignore it.
 - Runs always start in auto mode (there's no `--mode`). Your own thread's deny and ask rules
   go with them, and you can't make, change, run or resume a schedule at all if your rules deny
   or ask for `hal thread new`; the user can, in the pane. Nobody is there to answer prompts,
@@ -197,8 +199,9 @@ fn list(p: &Schedules) -> String {
             || "never ran".into(),
             |r| format!("{} {}", r.status.name(), cron::label(r.at, now, offset)),
         );
+        let account = s.account.as_deref().map(|a| format!("  account: {a}")).unwrap_or_default();
         out.push_str(&format!(
-            "{}  “{}”  {}  [{state}]  next: {next}  last: {last}\n",
+            "{}  “{}”  {}  [{state}]  next: {next}  last: {last}{account}\n",
             s.id, s.name, s.when
         ));
     }
@@ -223,6 +226,9 @@ fn show(p: &Schedules, ix: usize) -> String {
     line(&mut out, "model", s.model.as_deref().unwrap_or("default"));
     if let Some(e) = &s.effort {
         line(&mut out, "effort", e);
+    }
+    if let Some(a) = &s.account {
+        line(&mut out, "account", a);
     }
     line(&mut out, "worktree", if s.worktree { "yes, a new one per run" } else { "no" });
     if s.skip_late {
@@ -276,6 +282,8 @@ struct Opts {
     cwd: Option<String>,
     model: Option<String>,
     effort: Option<String>,
+    /// Empty: back to the default.
+    account: Option<String>,
     worktree: Option<bool>,
     skip_late: Option<bool>,
     allow: Option<Vec<String>>,
@@ -304,6 +312,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "--cwd" => o.cwd = Some(value()?),
             "--model" => o.model = Some(value()?),
             "--effort" => o.effort = Some(value()?),
+            "--account" => o.account = Some(value()?),
             "--mode" => {
                 return Err("There's no --mode: runs always start in auto mode. Limit them \
                             with --deny or --ask rules."
@@ -451,6 +460,7 @@ fn add(p: &mut Schedules, args: &[String], caller: &Caller) -> Result<String, St
         projectless,
         model: o.model.filter(|m| !m.is_empty()),
         effort: o.effort.filter(|e| !e.is_empty()),
+        account: o.account.filter(|a| !a.is_empty()),
         worktree: o.worktree.unwrap_or(false),
         skip_late: o.skip_late.unwrap_or(false),
         allow: o.allow.unwrap_or_default(),
@@ -496,6 +506,9 @@ fn edit(p: &mut Schedules, ix: usize, args: &[String], caller: &Caller) -> Resul
     }
     if let Some(v) = o.effort {
         s.effort = Some(v).filter(|e| !e.is_empty());
+    }
+    if let Some(v) = o.account {
+        s.account = Some(v).filter(|a| !a.is_empty());
     }
     if let Some(v) = o.worktree {
         s.worktree = v;
@@ -597,8 +610,11 @@ mod tests {
             "--keep",
             "3",
             "--no-count",
+            "--account",
+            "work",
         ]))
         .unwrap();
+        assert_eq!(o.account.as_deref(), Some("work"));
         assert_eq!(o.name.as_deref(), Some("CI"));
         assert_eq!(o.deny, Some(vec!["Bash(rm:*)".to_owned(), "WebFetch".to_owned()]));
         assert_eq!(o.worktree, Some(true));

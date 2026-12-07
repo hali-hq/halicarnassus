@@ -73,13 +73,17 @@ pub struct Schedules {
     /// What waits for a thread to appear (carried over a hot reload).
     pending: Pending,
     ui: ui::Ui,
+    /// When the plugin loaded (unix seconds): runs on an account wait for
+    /// Claude's accounts until [`APPEAR_SECS`] after it.
+    loaded_at: u64,
 }
 
 /// What waits for a thread just started to appear: they exist once the call
 /// that started them returns.
 #[derive(Default)]
 struct Pending {
-    /// Runs waiting for their schedule's header thread.
+    /// Runs waiting for their schedule's header thread, or for Claude's
+    /// accounts to be listed ([`holds_for_accounts`]).
     waiting: Vec<Waiting>,
     /// Header threads started and not seen yet.
     fresh_headers: Vec<String>,
@@ -136,10 +140,12 @@ impl Plugin for Schedules {
             Interest::all(Topic::Threads),
             Interest::all(Topic::Keybindings),
             Interest::all(Topic::Models),
+            Interest::channels([ui::ACCOUNTS]),
         ]);
         self.list = store::load_schedules();
         self.runs = store::load_runs();
         self.paused = store::load_paused();
+        self.loaded_at = host::now();
         self.sync_command_state();
         // Runs that ended while the plugin wasn't looking (a reload, a
         // restart) are settled now.
@@ -435,12 +441,19 @@ impl Schedules {
             return false;
         }
         let s = &self.list[ix];
+        let waiting = Waiting { schedule: id.clone(), by_hand, since: now };
+        // At launch, Claude may not have listed its accounts yet: without
+        // them, the host would start it on the default account.
+        if holds_for_accounts(s, !ui::accounts().is_empty(), now.saturating_sub(self.loaded_at)) {
+            self.pending.waiting.push(waiting);
+            self.arm_follow_up();
+            return true;
+        }
         // Its runs nest under its header thread, which has to exist first.
         let header = s
             .header
             .clone()
             .filter(|h| host::thread(h).is_some() || self.pending.fresh_headers.contains(h));
-        let waiting = Waiting { schedule: id.clone(), by_hand, since: now };
         let header = match header {
             Some(h) if host::thread(&h).is_some() => h,
             Some(_) => {
@@ -453,6 +466,7 @@ impl Schedules {
                     title: Some(s.name.clone()),
                     instructions: Some(header_instructions(s)),
                     mode: Some(PermissionMode::Plan),
+                    account: s.account.clone(),
                     ..Default::default()
                 };
                 return match start(s, "", &options) {
@@ -471,23 +485,7 @@ impl Schedules {
             }
         };
         let s = &self.list[ix];
-        let offset = host::utc_offset();
-        let options = ThreadOptions {
-            model: s.model.clone(),
-            effort: s.effort.clone(),
-            // Always auto: plan runs can't act, and ask ones stall unattended.
-            mode: Some(PermissionMode::Auto),
-            title: Some(format!(
-                "{} · {}",
-                s.name,
-                cron::label(now, now, offset).trim_start_matches("today ")
-            )),
-            instructions: Some(run_instructions(s)),
-            rules: s.rules(),
-            parent: Some(header),
-            // Scheduled runs are unattended; `schedules` posts its own ALERT toast.
-            background: true,
-        };
+        let options = run_options(s, header, now, host::utc_offset());
         // In a worktree, the thread has to exist before it moves there, and
         // the prompt goes after the move.
         let first = if s.worktree { "" } else { s.prompt.as_str() };
@@ -587,7 +585,11 @@ impl Schedules {
         }
         for item in std::mem::take(&mut self.pending.waiting) {
             let Some(ix) = self.index(&item.schedule) else { continue };
-            let header = self.list[ix].header.clone().unwrap_or_default();
+            // No header yet: it waited for the accounts, and makes one.
+            let Some(header) = self.list[ix].header.clone() else {
+                self.start_run(ix, item.by_hand);
+                continue;
+            };
             if host::thread(&header).is_some() {
                 self.start_run(ix, item.by_hand);
             } else if gave_up(item.since) {
@@ -870,6 +872,35 @@ impl Schedules {
     }
 }
 
+/// Whether a run of `s` waits for Claude's accounts: it names one, none are
+/// `listed`, and the plugin loaded under [`APPEAR_SECS`] ago (`loaded`),
+/// so Claude may still be loading. After that, it runs on the default.
+fn holds_for_accounts(s: &Schedule, listed: bool, loaded: u64) -> bool {
+    s.account.is_some() && !listed && loaded <= APPEAR_SECS
+}
+
+/// A run's thread: auto, in the background, under the schedule's header
+/// thread, on its model and account.
+fn run_options(s: &Schedule, header: String, now: u64, offset: i32) -> ThreadOptions {
+    ThreadOptions {
+        model: s.model.clone(),
+        effort: s.effort.clone(),
+        // Always auto: plan runs can't act, and ask ones stall unattended.
+        mode: Some(PermissionMode::Auto),
+        title: Some(format!(
+            "{} · {}",
+            s.name,
+            cron::label(now, now, offset).trim_start_matches("today ")
+        )),
+        instructions: Some(run_instructions(s)),
+        rules: s.rules(),
+        parent: Some(header),
+        // Scheduled runs are unattended; `schedules` posts its own ALERT toast.
+        background: true,
+        account: s.account.clone(),
+    }
+}
+
 /// Start a thread of `s` (a run, or its header) with `prompt` and
 /// `options`: in its folder, or in a new one of its own if it has no project.
 fn start(s: &Schedule, prompt: &str, options: &ThreadOptions) -> Result<String, String> {
@@ -1083,6 +1114,28 @@ mod tests {
         let long = "x".repeat(400);
         assert_eq!(clip(&long).chars().count(), NOTE_CHARS);
         assert!(clip(&long).ends_with('…'));
+    }
+
+    #[test]
+    fn runs_go_on_the_schedules_account() {
+        let s = Schedule { name: "CI".into(), account: Some("work".into()), ..Default::default() };
+        let options = run_options(&s, "h1".into(), 1_795_694_400, 0);
+        assert_eq!(options.account.as_deref(), Some("work"));
+        assert_eq!(options.parent.as_deref(), Some("h1"));
+        let s = Schedule { account: None, ..s };
+        assert_eq!(run_options(&s, "h1".into(), 1_795_694_400, 0).account, None);
+    }
+
+    #[test]
+    fn a_run_on_an_account_waits_for_the_accounts_at_launch() {
+        let on = Schedule { account: Some("work".into()), ..Default::default() };
+        assert!(holds_for_accounts(&on, false, 0));
+        assert!(holds_for_accounts(&on, false, APPEAR_SECS));
+        // Listed, or Claude never came: it runs.
+        assert!(!holds_for_accounts(&on, true, 0));
+        assert!(!holds_for_accounts(&on, false, APPEAR_SECS + 1));
+        // On the default, nothing to wait for.
+        assert!(!holds_for_accounts(&Schedule::default(), false, 0));
     }
 
     #[test]

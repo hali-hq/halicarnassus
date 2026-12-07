@@ -1391,6 +1391,10 @@ interface types {
         /// Start in background mode (mutes finished/error alerts and unseen
         /// badges; inherited from a background parent thread).
         background: bool,
+        /// The Claude account to run on, by id (as `hal.claude.accounts/v1`
+        /// lists them). None, or one that isn't listed: the default.
+        /// Other providers ignore it.
+        account: option<string>,
     }
 
     /// A thread put away with `archive-thread`: out of its project's list,

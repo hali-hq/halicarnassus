@@ -31,6 +31,8 @@ pub struct Schedule {
     /// A model alias or id; `<provider>:<model>` runs on another provider.
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// The Claude account its runs use, by id; None: the default.
+    pub account: Option<String>,
     // No mode: runs always start in auto. A `mode` saved by older
     // versions is ignored on load and dropped on the next save.
     /// Each run in a new git worktree of `cwd`'s repository.
@@ -66,6 +68,7 @@ persist!(Schedule {
     prompt,
     model,
     effort,
+    account,
     worktree,
     allow,
     deny,
@@ -231,6 +234,7 @@ mod tests {
             name: "CI".into(),
             when: "weekdays 9:00".into(),
             model: Some("haiku".into()),
+            account: Some("work".into()),
             deny: vec!["Bash(git push:*)".into()],
             remaining: Some(3),
             enabled: true,
@@ -251,6 +255,8 @@ mod tests {
         let s = Schedule::from_json(&json::Value::parse(old).unwrap()).unwrap();
         assert!(!s.projectless);
         assert_eq!(s.folder(), "/Users/me/app");
+        // And from before accounts: the default one.
+        assert_eq!(s.account, None);
     }
 
     #[test]

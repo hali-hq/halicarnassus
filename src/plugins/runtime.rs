@@ -332,6 +332,8 @@ pub enum Effect {
         cwd: Option<PathBuf>,
         prompt: String,
         sender: Option<crate::thread::Sender>,
+        /// The Claude account to run on, set before the first message.
+        account: Option<String>,
         setup: Box<crate::app_state::NewThread>,
     },
     /// The user went somewhere (`host::visit`).

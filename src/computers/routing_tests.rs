@@ -230,6 +230,7 @@ fn thread_options() -> t::ThreadOptions {
         rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
         parent: None,
         background: false,
+        account: None,
     }
 }
 

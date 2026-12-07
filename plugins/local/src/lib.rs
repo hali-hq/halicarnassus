@@ -958,6 +958,7 @@ impl Env for HostEnv<'_> {
             rules: PermissionRules { allow: vec![], deny: vec![], ask: vec![] },
             parent: Some(sess.thread.clone()),
             background: false,
+            account: None,
         };
         let thread = host::start_thread_with(&sess.cwd, &seed, &options)?;
         if !host::thread(&sess.thread).is_some_and(|t| t.background) {

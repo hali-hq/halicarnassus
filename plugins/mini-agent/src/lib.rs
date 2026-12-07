@@ -827,6 +827,7 @@ impl MiniAgent {
             },
             parent: None,
             background: false,
+            account: None,
         };
         host::start_thread_with(&host::app_info().data_dir, message, &options)
     }

@@ -3673,14 +3673,15 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     plugin_log!(plugin_id, "[plugins] new-worktree-thread: {err}");
                 }
             }
-            Effect::StartThread { id, cwd: None, prompt, sender, setup } => {
+            Effect::StartThread { id, cwd: None, prompt, sender, account, setup } => {
                 let thread =
                     state.update(cx, |s, cx| s.start_projectless_with(Some(id), *setup, cx));
+                thread.update(cx, |t, cx| t.set_account(account, cx));
                 if !prompt.trim().is_empty() {
                     thread.update(cx, |t, cx| t.send_initial(prompt, Vec::new(), sender, cx));
                 }
             }
-            Effect::StartThread { id, cwd: Some(cwd), prompt, sender, setup } => {
+            Effect::StartThread { id, cwd: Some(cwd), prompt, sender, account, setup } => {
                 // A way into the scratch root (a symlink, another spelling)
                 // is where it leads, found off the main thread: a chat's
                 // folder joins that chat, the root makes a new one.
@@ -3696,6 +3697,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     cx.update(|cx| {
                         let thread = state
                             .update(cx, |s, cx| s.start_thread_with(cwd, Some(id), *setup, cx));
+                        thread.update(cx, |t, cx| t.set_account(account, cx));
                         if !prompt.trim().is_empty() {
                             thread
                                 .update(cx, |t, cx| t.send_initial(prompt, Vec::new(), sender, cx));

@@ -41,6 +41,8 @@ const UNTIL: &str = "f-until";
 /// Timing short forms offered as chips in the form.
 const PRESETS: [&str; 7] =
     ["every 30m", "hourly", "daily 9:00", "weekdays 9:00", "mon 9:00", "0 */4 * * *", "in 1h"];
+/// Where `hal.claude` lists its accounts (`{"list": [{"id", "name"}, …]}`).
+pub const ACCOUNTS: &str = "hal.claude.accounts/v1";
 /// How often "next run in…" is brought up to date while the pane is drawn.
 const CLOCK_MS: u32 = 30_000;
 
@@ -75,6 +77,8 @@ struct Draft {
     prompt: String,
     model: String,
     effort: String,
+    /// A Claude account id; empty: the default.
+    account: String,
     worktree: bool,
     skip_late: bool,
     enabled: bool,
@@ -100,6 +104,7 @@ impl Draft {
             prompt: s.prompt.clone(),
             model: s.model.clone().unwrap_or_default(),
             effort: s.effort.clone().unwrap_or_default(),
+            account: s.account.clone().unwrap_or_default(),
             worktree: s.worktree,
             skip_late: s.skip_late,
             enabled: s.enabled,
@@ -213,6 +218,7 @@ impl Draft {
         self.prompt.trim().clone_into(&mut s.prompt);
         s.model = Some(self.model.trim().to_owned()).filter(|m| !m.is_empty());
         s.effort = Some(self.effort.trim().to_owned()).filter(|e| !e.is_empty());
+        s.account = Some(self.account.clone()).filter(|a| !a.is_empty());
         s.worktree = self.worktree;
         s.skip_late = self.skip_late;
         s.allow = rules(&self.allow);
@@ -366,6 +372,12 @@ fn act(p: &mut Schedules, action: &str) {
             if let Some(d) = &mut p.ui.draft {
                 arg.clone_into(&mut d.model);
                 host::set_input_text(MODEL, arg);
+            }
+            return;
+        }
+        "account" => {
+            if let Some(d) = &mut p.ui.draft {
+                arg.clone_into(&mut d.account);
             }
             return;
         }
@@ -754,6 +766,18 @@ fn field(id: &str, placeholder: &str, lines: u32, keys: &[&str]) -> El {
         .child(text_input(id, placeholder).max_lines(lines).intercept(keys))
 }
 
+/// Claude's accounts as (id, name), as `hal.claude` lists them.
+pub fn accounts() -> Vec<(String, String)> {
+    let value = channels::published(ACCOUNTS, None)
+        .into_iter()
+        .find(|v| v.plugin == "hal.claude")
+        .and_then(|v| json::Value::parse(&v.value));
+    let list = value.as_ref().and_then(|v| v.get("list")?.as_array().cloned()).unwrap_or_default();
+    let field =
+        |a: &json::Value, k: &str| a.get(k).and_then(json::Value::as_str).unwrap_or("").to_owned();
+    list.iter().map(|a| (field(a, "id"), field(a, "name"))).collect()
+}
+
 fn chip(title: &str, act: String, on: bool) -> El {
     div()
         .px(8.)
@@ -792,6 +816,7 @@ fn form(p: &Schedules, d: &Draft) -> El {
         Err(err) => text(err).text_xs().text_color("danger"),
     };
     let models = host::models();
+    let accounts = accounts();
     let section = |title: &str, body: El| div().flex_col().gap(4.).child(label(title)).child(body);
     div()
         .size_full()
@@ -868,6 +893,18 @@ fn form(p: &Schedules, d: &Draft) -> El {
                         })
                         .child(field(EFFORT, "Effort: default, or low / medium / high…", 1, &keys)),
                 ))
+                // Also while it names one, so one that was removed can go back to Default.
+                .when(accounts.len() > 1 || !d.account.is_empty(), |el| {
+                    el.child(section(
+                        "Account",
+                        div()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(4.)
+                            .child(chip("Default", action("account", ""), d.account.is_empty()))
+                            .children(accounts.iter().map(|(id, name)| chip(name, action("account", id), d.account == *id))),
+                    ))
+                })
                 .child(section(
                     "Permissions",
                     div()
