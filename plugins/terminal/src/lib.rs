@@ -53,10 +53,6 @@ const STATE_KEY: &str = "tabs";
 const SHELL_KEY: &str = "shell";
 const FONT_KEY: &str = "font-size";
 const SHELL_INPUT: &str = "shell";
-/// Shown when the user tries to open an interactive terminal in a remote
-/// workspace (thread or project on another computer).
-const REMOTE_UNAVAILABLE: &str =
-    "This workspace is on another computer: a terminal there isn't available.";
 /// What a remote view's events may not do: start or end processes, or
 /// change what new terminals start.
 const REMOTE_REFUSED: [&str; 8] =
@@ -492,10 +488,7 @@ impl Plugin for Terminal {
             return Err("Expected a command to run.".into());
         }
         self.attach();
-        // Provider sign-in and Claude's limit reset run locally on this Mac
-        // (they don't operate on a remote project's files), so fall back to
-        // home_dir() when invoked while viewing a remote workspace.
-        let cwd = run_command_cwd(default_cwd(), home_dir);
+        let cwd = default_cwd();
         let id = match self.spawn_command(&cwd, cmd.to_vec()) {
             Ok(id) => id,
             Err(SpawnError::Permission) => {
@@ -708,6 +701,11 @@ impl Terminal {
                         host::call_plugin("hal.layouts", "open-at", &args);
                     }
                 }
+                // About another computer, but not one this workspace is
+                // tagged with (an untagged workspace on its thread, or a
+                // forgotten computer's tag): no key opens one here. This
+                // Mac's "Terminal", picked, still does.
+                None if about_another_computer() => {}
                 None => self.new_terminal(),
             },
             // Hide the terminal panes on screen, or bring back a live terminal
@@ -733,8 +731,9 @@ impl Terminal {
             }
             // A pane whose terminal was closed (or never started): a new
             // one, in that pane.
-            "new-here" => match default_cwd() {
-                Ok(cwd) => match self.open_term(cwd.clone(), true) {
+            "new-here" => {
+                let cwd = default_cwd();
+                match self.open_term(cwd.clone(), true) {
                     Ok(id) => {
                         self.focus_next = Some(id.clone());
                         host::open(&Ref::terminal(id).as_string(), Placement::Replace);
@@ -759,9 +758,8 @@ impl Terminal {
                         }
                     }
                     Err(SpawnError::Failed) => {}
-                },
-                Err(err) => self.error = Some(err),
-            },
+                }
+            }
             "close" => self.close(arg),
             "close-hidden" => {
                 for id in self.hidden(&Shown::read()) {
@@ -952,22 +950,14 @@ impl Terminal {
                 host::close(&reference);
             }
             self.save_session();
-        } else {
-            match default_cwd() {
-                Ok(cwd) => {
-                    if let Some(id) = self.pick_toggle_target(&cwd) {
-                        self.note_active(&id);
-                        self.focus_next = Some(id.clone());
-                        host::open(&Ref::terminal(id).as_string(), Placement::Beside);
-                    } else {
-                        self.new_terminal_in(cwd);
-                    }
-                }
-                Err(err) => {
-                    self.error = Some(err);
-                    self.pending_error_opening = true;
-                    host::open(LAUNCHER, Placement::Beside);
-                }
+        } else if !about_another_computer() {
+            let cwd = default_cwd();
+            if let Some(id) = self.pick_toggle_target(&cwd) {
+                self.note_active(&id);
+                self.focus_next = Some(id.clone());
+                host::open(&Ref::terminal(id).as_string(), Placement::Beside);
+            } else {
+                self.new_terminal_in(cwd);
             }
         }
     }
@@ -975,14 +965,7 @@ impl Terminal {
     /// "New terminal" (ctrl-~): a shell in a new pane beside. If it can't
     /// start yet, the launcher opens there instead and says why.
     fn new_terminal(&mut self) {
-        match default_cwd() {
-            Ok(cwd) => self.new_terminal_in(cwd),
-            Err(err) => {
-                self.error = Some(err);
-                self.pending_error_opening = true;
-                host::open(LAUNCHER, Placement::Beside);
-            }
-        }
+        self.new_terminal_in(default_cwd());
     }
 
     /// Start a new shell in `cwd`, opening it beside or falling back to the
@@ -1050,7 +1033,7 @@ impl Terminal {
         view: u64,
         views: &[ViewEntry],
         focused_view: Option<u64>,
-        cwd_fn: impl FnOnce() -> Result<String, String>,
+        cwd_fn: impl FnOnce() -> String,
         mut cap_fn: impl FnMut() -> CapabilityState,
         mut spawn_fn: impl FnMut(&mut Self, &str) -> Result<String, SpawnError>,
         mut on_placed: impl FnMut(LaunchPlacement, &str),
@@ -1123,14 +1106,7 @@ impl Terminal {
         {
             return (String::new(), false);
         }
-        let cwd = match cwd_fn() {
-            Ok(cwd) => cwd,
-            Err(err) => {
-                self.error = Some(err);
-                self.launched.insert(view, String::new());
-                return (String::new(), false);
-            }
-        };
+        let cwd = cwd_fn();
         if !self.pending_launches.is_empty()
             && matches!(cap_fn(), CapabilityState::Waiting | CapabilityState::Declined)
         {
@@ -2232,11 +2208,17 @@ fn layout_slot(view: Option<u64>, views: &[ViewEntry]) -> Option<String> {
 }
 
 /// The tag of the workspace on screen when it's a project of a computer
-/// still paired: its terminals open there, never on this device. (A
-/// forgotten computer's routes nowhere: [`default_cwd`] refuses it.)
+/// still paired: its terminals open there, never on this device.
 fn remote_tag() -> Option<String> {
     workspace::tagged_computer()?;
     host::current_workspace()?.project
+}
+
+/// Whether the workspace on screen is about another computer's thread or
+/// project: ctrl-` and ctrl-~ open nothing on this device then (ctrl-`
+/// still hides terminals on screen).
+fn about_another_computer() -> bool {
+    workspace::here().or_active_thread().remote()
 }
 
 /// The non-empty layout slot of `view`, if `views` lists it.
@@ -2275,33 +2257,20 @@ fn apply_launch_placement(placement: LaunchPlacement, id: &str) {
     }
 }
 
-/// Resolve the default working directory for an interactive terminal from
-/// workspace context `here`: remote workspaces are rejected rather than
-/// falling back to local `$HOME`.
+/// Where a terminal on this Mac starts from workspace context `here`: its
+/// checkout folder, else `fallback_home`. A thread or project on another
+/// computer has no folder here, so a terminal opened on this Mac in its
+/// workspace starts at home.
 fn resolve_cwd(
     here: &workspace::Here,
     folder: impl FnOnce(&workspace::Here) -> Option<String>,
     fallback_home: impl FnOnce() -> String,
-) -> Result<String, String> {
-    if here.remote() {
-        return Err(REMOTE_UNAVAILABLE.into());
-    }
-    Ok(folder(here).filter(|d| !d.is_empty()).unwrap_or_else(fallback_home))
-}
-
-/// Provider sign-in and Claude's limit reset run locally on this Mac, so fall
-/// back to `fallback_home` when invoked from a remote workspace.
-fn run_command_cwd(
-    default: Result<String, String>,
-    fallback_home: impl FnOnce() -> String,
 ) -> String {
-    default.unwrap_or_else(|_| fallback_home())
+    folder(here).filter(|d| !d.is_empty()).unwrap_or_else(fallback_home)
 }
 
-/// The current workspace's checkout folder, else the home folder. A remote
-/// thread or project has no folder here, and a terminal for it isn't one in
-/// this computer's home folder either: `Err` says so.
-fn default_cwd() -> Result<String, String> {
+/// The current workspace's checkout folder, else the home folder.
+fn default_cwd() -> String {
     let here = workspace::here().or_active_thread();
     resolve_cwd(&here, workspace::Here::folder, home_dir)
 }
@@ -2428,54 +2397,25 @@ mod workspace_tests {
     }
 
     #[test]
-    fn default_cwd_rejects_remote_workspaces_and_uses_local_or_home() {
+    fn a_terminal_here_starts_in_the_local_checkout_else_home() {
+        let home = || "/Users/me".to_owned();
+        // `Here::folder` has none for another computer's thread or project.
+        let no_folder = |_: &workspace::Here| None;
+        // Another computer's thread or project: home on this Mac.
         let remote_thread = workspace::Here::Thread("remote:srv1:t1".into());
-        assert_eq!(
-            resolve_cwd(
-                &remote_thread,
-                |_| unreachable!("remote never queries folder"),
-                || { "/Users/me".into() }
-            ),
-            Err(REMOTE_UNAVAILABLE.into())
-        );
-
+        assert_eq!(resolve_cwd(&remote_thread, no_folder, home), "/Users/me");
         let remote_project = workspace::Here::Project("remote:srv1:/srv/app".into());
-        assert_eq!(
-            resolve_cwd(
-                &remote_project,
-                |_| unreachable!("remote never queries folder"),
-                || { "/Users/me".into() }
-            ),
-            Err(REMOTE_UNAVAILABLE.into())
-        );
+        assert_eq!(resolve_cwd(&remote_project, no_folder, home), "/Users/me");
 
         let local_wt = workspace::Here::Thread("t-wt".into());
-        assert_eq!(
-            resolve_cwd(
-                &local_wt,
-                |_| Some("/repo/.hal/worktrees/feat".into()),
-                || "/Users/me".into(),
-            ),
-            Ok("/repo/.hal/worktrees/feat".into())
-        );
+        let worktree = |_: &workspace::Here| Some("/repo/.hal/worktrees/feat".into());
+        assert_eq!(resolve_cwd(&local_wt, worktree, home), "/repo/.hal/worktrees/feat");
 
         let local_project = workspace::Here::Project("/repo".into());
-        assert_eq!(
-            resolve_cwd(&local_project, |_| Some("/repo".into()), || "/Users/me".into()),
-            Ok("/repo".into())
-        );
+        assert_eq!(resolve_cwd(&local_project, |_| Some("/repo".into()), home), "/repo");
 
         let empty = workspace::Here::Nothing;
-        assert_eq!(resolve_cwd(&empty, |_| None, || "/Users/me".into()), Ok("/Users/me".into()));
-    }
-
-    #[test]
-    fn provider_run_command_falls_back_to_home_from_remote_workspace() {
-        assert_eq!(
-            run_command_cwd(Err(REMOTE_UNAVAILABLE.into()), || "/Users/me".into()),
-            "/Users/me"
-        );
-        assert_eq!(run_command_cwd(Ok("/repo".into()), || "/Users/me".into()), "/repo");
+        assert_eq!(resolve_cwd(&empty, |_| None, home), "/Users/me");
     }
 
     fn ids(v: &[&str]) -> Vec<String> {
@@ -3084,7 +3024,7 @@ mod workspace_tests {
             42,
             &ws1_return,
             Some(42),
-            || Ok("/should-not-be-used".into()),
+            || "/should-not-be-used".into(),
             || CapabilityState::Allowed,
             |_, cwd| {
                 spawned_cwds.push(cwd.to_owned());
@@ -3243,7 +3183,7 @@ mod workspace_tests {
                 50,
                 &ws2_views,
                 Some(50),
-                || Ok("/ws2".into()),
+                || "/ws2".into(),
                 || cap,
                 |_, _| unreachable!("must not spawn while Waiting/Declined"),
                 |_, _| unreachable!(),

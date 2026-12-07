@@ -321,8 +321,11 @@ thread's project isn't known yet.
   Hiding a remote terminal detaches it, and it stays parked on B (terminals stage 1). If the
   recorded shell has ended, its pane says so and offers "Open a new terminal", which goes
   through the confirm and replaces the record. B's other shells, and A's shells created from
-  other workspaces, are never picked automatically: they're listed to open explicitly. The
-  `REMOTE_UNAVAILABLE` error in `plugins/terminal/src/lib.rs` goes away for tagged workspaces.
+  other workspaces, are never picked automatically: they're listed to open explicitly.
+- **A terminal on A, picked explicitly** (This Mac's "Terminal" in the picker or ⌘K), opens on
+  A in A's home folder (marked, in a tagged workspace). In a workspace about another computer
+  that isn't a paired computer's tag (an untagged one on B's thread, or a forgotten computer's
+  tag), ctrl-` and "New terminal" open nothing; ctrl-` still hides terminals on screen.
 
 ## 5. Offline, forgotten, paired again, renamed
 
