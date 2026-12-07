@@ -65,6 +65,10 @@
 //!   override the remote `models.dev` / curated `pricing.json` endpoints; `HAL_PRICING_REFRESH=0`
 //!   disables background pricing fetches (`pricing`)
 //! - `HAL_DATA_DIR=/tmp/x`             keep data somewhere other than the real store
+//! - `HAL_SKIP_ONBOARDING=1`          a new data folder opens without the welcome
+//!   (`hal.onboarding`), straight on the window. To open a folder as a project, pass
+//!   it as the argument: `halicarnassus /tmp/x/project` adds it and starts a thread
+//!   there, so the composer is up
 //! - `HAL_SUPPORT_DIR=/tmp/x`          look for both copies' data folders (and the data
 //!   folder choice) in /tmp/x instead of ~/Library/Application Support, to try the
 //!   data folder switch (`data_folder`) without touching the real ones
@@ -160,6 +164,11 @@ pub fn remote_tcp_port() -> Option<u16> {
 /// `HAL_FLOAT`: the window floats in a corner without taking the keyboard.
 pub fn float() -> bool {
     std::env::var_os("HAL_FLOAT").is_some_and(|v| v == "1")
+}
+
+/// `HAL_SKIP_ONBOARDING`: a new data folder doesn't count as a first run.
+pub fn skip_onboarding() -> bool {
+    std::env::var_os("HAL_SKIP_ONBOARDING").is_some_and(|v| v == "1")
 }
 
 /// `HAL_BACKGROUND`: the window opens behind everything, out of the way.

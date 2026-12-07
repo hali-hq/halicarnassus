@@ -365,9 +365,11 @@ So waste turns into lag, not just into heat.
     main checkout. Don't copy wasm or sources into a data dir, and don't merge just to test.
   - Start it as a background command with its output in a log, not as a blocking one, and
     wait until `whoami` answers on its data dir (not until a socket file appears).
-  - `HAL_GRANT_ALL=1` skips capability prompts. A fresh data dir opens on the welcome screen.
-    It has three steps, and only the last has `key:skip`: wait until `hal ui hal.onboarding`
-    shows it, then `hal click key:next hal.onboarding` until `key:skip` is there, and click that.
+  - `HAL_GRANT_ALL=1` skips capability prompts and `HAL_SKIP_ONBOARDING=1` skips the welcome
+    screen a fresh data dir opens on. A folder passed as the argument opens as a project with
+    a thread, so the composer is up: `HAL_DATA_DIR=/tmp/<name> HAL_BACKGROUND=1
+    HAL_SKIP_ONBOARDING=1 ./target/debug/halicarnassus /tmp/<name>/project`. Don't hand-write
+    plugin data, `index.json` or sqlite rows for this.
   - To seed real conversations, clone the database and its WAL together into a fresh folder,
     then check the copy: `cp -c <data>/conversations.sqlite <data>/conversations.sqlite-wal
     /tmp/<name>/` and `sqlite3 /tmp/<name>/conversations.sqlite 'pragma quick_check'`. The

@@ -356,8 +356,10 @@ pub struct ThreadSnapshotRef<'a> {
 
 static FIRST_RUN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
+/// Whether this data folder was new at launch, so the welcome shows. Never
+/// under `HAL_SKIP_ONBOARDING`.
 pub fn first_run() -> bool {
-    FIRST_RUN.get().copied().unwrap_or(false)
+    FIRST_RUN.get().copied().unwrap_or(false) && !crate::dev::skip_onboarding()
 }
 
 pub fn load_thread(id: &str) -> Result<Option<ThreadSnapshot>, String> {
