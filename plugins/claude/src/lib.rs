@@ -221,6 +221,29 @@ fn head(live: &setup::Live) -> Vec<String> {
     cmd
 }
 
+/// The session's `--settings` JSON with the thread's Claude Code variables
+/// (`CLAUDE_CODE_*`) in its `env` block too. `claude -p` reads some only from
+/// there, such as `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE`; the process
+/// environment alone leaves that mode off. Other variables stay in the process
+/// environment only, off the command line that `ps` shows other accounts.
+fn settings_with_env(settings: Option<&str>, env: &BTreeMap<String, String>) -> Option<String> {
+    let env: Vec<_> = env.iter().filter(|(key, _)| key.starts_with("CLAUDE_CODE_")).collect();
+    if env.is_empty() {
+        return settings.map(str::to_owned);
+    }
+    let mut root = match settings.and_then(Value::parse) {
+        Some(Value::Object(root)) => root,
+        _ => BTreeMap::new(),
+    };
+    let block = root.entry("env".to_owned()).or_insert_with(|| Value::Object(BTreeMap::new()));
+    if let Value::Object(block) = block {
+        for (key, value) in env {
+            block.insert(key.clone(), Value::String(value.clone()));
+        }
+    }
+    Some(Value::Object(root).to_string())
+}
+
 /// The flags after [`head`]: what a session keeps from its start.
 fn rest(config: &StartRequest) -> Vec<String> {
     let mut cmd = Vec::new();
@@ -237,8 +260,9 @@ fn rest(config: &StartRequest) -> Vec<String> {
     flag("--append-system-prompt", &config.append_system_prompt);
     // The app's skills, as a session-only Claude Code plugin.
     flag("--plugin-dir", &config.hal.skills_dir);
-    // The app's own `hal` commands that are safe to run unasked, and hooks.
-    flag("--settings", &config.hal.claude_settings);
+    // The app's own `hal` commands that are safe to run unasked, hooks, and the
+    // thread's `CLAUDE_CODE_*` variables (see `settings_with_env`).
+    flag("--settings", &settings_with_env(config.hal.claude_settings.as_deref(), &config.env));
     if config.resume.is_some() && config.fork_session {
         cmd.push("--fork-session".into());
     }
@@ -1000,6 +1024,30 @@ export_plugin!(Claude);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thread_env_goes_into_the_settings_env_block() {
+        let env = BTreeMap::from([("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE".into(), "1".into())]);
+        let merged = settings_with_env(Some(r#"{"permissions":{"allow":[]}}"#), &env);
+        let merged = Value::parse(&merged.unwrap()).unwrap();
+        assert!(merged.get("permissions").is_some());
+        let block = merged.get("env").unwrap();
+        assert_eq!(block.get("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE").unwrap().as_str(), Some("1"));
+        // No settings of the app's own: the env block alone.
+        let alone = settings_with_env(None, &env).unwrap();
+        assert!(Value::parse(&alone).unwrap().get("env").is_some());
+        // No Claude Code variables: the settings pass through untouched.
+        assert_eq!(settings_with_env(Some("{}"), &BTreeMap::new()).as_deref(), Some("{}"));
+        let other = BTreeMap::from([("API_TOKEN".into(), "secret".into())]);
+        assert_eq!(settings_with_env(Some("{}"), &other).as_deref(), Some("{}"));
+        // A mix: only the Claude Code variable reaches the env block.
+        let mut mixed = env.clone();
+        mixed.extend(other);
+        let merged = Value::parse(&settings_with_env(None, &mixed).unwrap()).unwrap();
+        let block = merged.get("env").unwrap();
+        assert!(block.get("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE").is_some());
+        assert!(block.get("API_TOKEN").is_none());
+    }
 
     #[test]
     fn utility_completion_reads_only_successful_cli_results() {
