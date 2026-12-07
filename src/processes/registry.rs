@@ -26,6 +26,7 @@ use super::{
     stdin::{Stdin, USER_LANE},
     term_core::{Size, TermCore},
     term_link::{ClipboardWrite, ReaderTerm, Subscription, TermShared, Waker},
+    wake::Wake,
 };
 use crate::{plugins::runtime::t, ui::terminal::colors::Palette};
 
@@ -110,6 +111,9 @@ struct Shared {
     /// A handoff asked the reader to stop between reads; it's stopped.
     pause: AtomicBool,
     parked: AtomicBool,
+    /// Written to wake the reader out of a wait on its output: a terminal's
+    /// inbox, a handoff's pause. It polls this beside the output.
+    wake: Arc<Wake>,
     /// The reader has ended (end of output): as good as parked, for good.
     reader_done: AtomicBool,
     /// A write to stdin failed (the child closed it, or exited): later ones would too.
@@ -557,6 +561,7 @@ impl Registry {
                 input.thaw();
             }
             proc.shared.pause.store(pause, Ordering::Release);
+            proc.shared.wake.wake();
         }
     }
 
@@ -770,10 +775,8 @@ fn start(
     }
 
     let describe = |err: std::io::Error| format!("Couldn't start {}: {err}", command[0]);
-    let term = match opts.pty {
-        Some(_) => Some(Arc::new(TermShared::new().map_err(describe)?)),
-        None => None,
-    };
+    let wake = Arc::new(Wake::new().map_err(describe)?);
+    let term = opts.pty.map(|_| Arc::new(TermShared::with_wake(wake.clone())));
     let core =
         opts.pty.map(|(rows, cols)| NewCore::new(TermCore::new(Size { rows, cols }, palette)));
     let shared = Arc::new(Shared {
@@ -792,6 +795,7 @@ fn start(
         pause: AtomicBool::new(false),
         parked: AtomicBool::new(false),
         reader_done: AtomicBool::new(false),
+        wake,
         stdin_broken: AtomicBool::new(false),
         input: Mutex::new(None),
         term,
@@ -896,6 +900,7 @@ fn adopt_one(
     }
     let mut ring = Ring::new(BUFFER_BYTES);
     ring.restore(h.ring_start, &data);
+    let wake = Arc::new(Wake::new()?);
     let (term, core) = match &master {
         Some(master) => {
             let (rows, cols) = winsize_of(master.as_raw_fd()).unwrap_or((24, 80));
@@ -905,7 +910,7 @@ fn adopt_one(
                 core: TermCore::new(Size { rows, cols }, palette),
                 replay: Some(Replay { data, term: h.term }),
             };
-            (Some(Arc::new(TermShared::new()?)), Some(core))
+            (Some(Arc::new(TermShared::with_wake(wake.clone()))), Some(core))
         }
         None => (None, None),
     };
@@ -925,6 +930,7 @@ fn adopt_one(
         pause: AtomicBool::new(false),
         parked: AtomicBool::new(false),
         reader_done: AtomicBool::new(false),
+        wake,
         stdin_broken: AtomicBool::new(false),
         input: Mutex::new(None),
         term,
@@ -1240,7 +1246,7 @@ fn read_output(
     mut term: Option<ReaderTerm>,
 ) {
     let fd = output.as_raw_fd();
-    let wake = term.as_ref().map(|t| t.shared.wake_fd());
+    let wake = shared.wake.fd();
     let mut buf = vec![0u8; 64 * 1024];
     let mut publish_in = None;
     // Answers are being dropped (logged once a run).
@@ -1250,20 +1256,29 @@ fn read_output(
         if shared.pause.load(Ordering::Acquire) {
             shared.parked.store(true, Ordering::Release);
             while shared.pause.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(5));
+                // Lifting the pause wakes it (`Registry::pause_readers`).
+                shared.wake.wait();
+                shared.wake.drain();
             }
             shared.parked.store(false, Ordering::Release);
+            // What the main thread asked meanwhile had its wake drained:
+            // wake once more, so it's applied (and published) below.
+            shared.wake.wake();
         }
-        let timeout = term.as_ref().map_or(Duration::from_millis(50), |t| t.timeout(publish_in));
-        let (readable, woken) = match poll_two(fd, wake, timeout) {
+        // Quiet output is waited on for as long as it's quiet: whatever else
+        // needs the reader wakes it.
+        let timeout = term.as_ref().and_then(|t| t.timeout(publish_in));
+        let (readable, woken) = match poll_two(fd, Some(wake), timeout) {
             Ok(ready) => ready,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        if let Some(term) = &mut term
-            && woken
-        {
-            term.apply_inbox();
+        if woken {
+            // Before the inbox, so a wake for anything asked after stays.
+            shared.wake.drain();
+            if let Some(term) = &mut term {
+                term.apply_inbox();
+            }
         }
         if readable && !shared.pause.load(Ordering::Acquire) {
             match output.read(&mut buf) {
@@ -1315,15 +1330,20 @@ fn read_output(
     let _ = done.send(());
 }
 
-/// Waits up to `timeout` for `fd` (output) or `wake` to be readable.
-/// Returns which are (EOF and errors count as readable).
-fn poll_two(fd: RawFd, wake: Option<RawFd>, timeout: Duration) -> std::io::Result<(bool, bool)> {
+/// Waits up to `timeout` (`None`: for as long as it takes) for `fd`
+/// (output) or `wake` to be readable. Returns which are (EOF and errors
+/// count as readable).
+fn poll_two(
+    fd: RawFd,
+    wake: Option<RawFd>,
+    timeout: Option<Duration>,
+) -> std::io::Result<(bool, bool)> {
     let mut fds = [
         libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
         libc::pollfd { fd: wake.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
     ];
     let count: libc::nfds_t = if wake.is_some() { 2 } else { 1 };
-    let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    let ms = timeout.map_or(-1, |t| i32::try_from(t.as_millis()).unwrap_or(i32::MAX));
     // SAFETY: `count` valid pollfds.
     match unsafe { libc::poll(fds.as_mut_ptr(), count, ms) } {
         -1 => Err(std::io::Error::last_os_error()),
@@ -1549,6 +1569,20 @@ mod tests {
         let h: ProcHandoff = serde_json::from_str(json).unwrap();
         assert_eq!((h.out_fd, h.in_fd), (7, Some(8)));
         assert_eq!(h.term, None);
+    }
+
+    #[test]
+    fn a_follower_that_came_during_a_pause_gets_a_screen_on_a_quiet_terminal() {
+        let (r, _) = registry();
+        r.spawn("p", "t", opts(&["sh", "-c", "printf ready; sleep 30"], Some((10, 40)))).unwrap();
+        eventually("the output", || all_output(&r, "p", "t").contains("ready"));
+        r.pause_readers(true);
+        eventually("the reader to park", || r.readers_parked());
+        let follower = r.subscribe("p", "t", Arc::new(|| {})).unwrap();
+        r.pause_readers(false);
+        // The program prints nothing more: the reader publishes anyway.
+        eventually("a screen", || follower.latest().is_some());
+        r.kill("p", "t", Some(libc::SIGKILL));
     }
 
     #[test]

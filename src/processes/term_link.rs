@@ -5,7 +5,6 @@
 
 use std::{
     collections::VecDeque,
-    os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -16,6 +15,7 @@ use std::{
 use super::{
     size::{Side, SizeArbiter},
     term_core::{Screen, Size, TermCore},
+    wake::Wake,
 };
 use crate::ui::terminal::colors::Palette;
 
@@ -60,30 +60,21 @@ pub struct TermShared {
     clipboard: Mutex<Option<ClipboardWrite>>,
     /// Who decides the size, and so gets the clipboard.
     arbiter: Mutex<SizeArbiter>,
-    /// Written to wake the reader; it polls the other end with the PTY.
-    wake_write: OwnedFd,
-    wake_read: OwnedFd,
+    /// Written to wake the reader, which polls the other end beside the PTY.
+    wake: Arc<Wake>,
 }
 
 impl TermShared {
+    /// A terminal of its own (a test), with its own pipe.
+    #[cfg(test)]
     pub fn new() -> std::io::Result<Self> {
-        let mut fds = [0 as libc::c_int; 2];
-        // SAFETY: `pipe` writes two descriptors into a valid array.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: just opened, and ours alone.
-        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-        // SAFETY: as above.
-        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-        for fd in [&read, &write] {
-            super::set_cloexec(fd.as_raw_fd(), true);
-            // SAFETY: plain fcntl on a descriptor we own.
-            let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-            // SAFETY: as above, with the flags it had plus non-blocking.
-            unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
-        }
-        Ok(TermShared {
+        Ok(Self::with_wake(Arc::new(Wake::new()?)))
+    }
+
+    /// A process's terminal: the pipe its reader polls for everything that
+    /// needs waking, which the process shares (see [`super::wake::Wake`]).
+    pub(super) fn with_wake(wake: Arc<Wake>) -> Self {
+        TermShared {
             modes: AtomicU64::new(0),
             uncertain: AtomicBool::new(false),
             subscribers: Mutex::default(),
@@ -92,30 +83,13 @@ impl TermShared {
             inbox: Mutex::default(),
             clipboard: Mutex::default(),
             arbiter: Mutex::default(),
-            wake_write: write,
-            wake_read: read,
-        })
-    }
-
-    pub fn wake_fd(&self) -> RawFd {
-        self.wake_read.as_raw_fd()
+            wake,
+        }
     }
 
     /// Wake the reader (it drains the pipe and reads its inbox).
     pub fn wake(&self) {
-        let byte = 1u8;
-        // SAFETY: writes one byte from a valid buffer; a full pipe (EAGAIN)
-        // means a wake is pending already.
-        unsafe { libc::write(self.wake_write.as_raw_fd(), (&raw const byte).cast(), 1) };
-    }
-
-    /// Empty the wake pipe (the reader, after it woke).
-    pub fn drain_wake(&self) {
-        let mut buf = [0u8; 64];
-        // SAFETY: reads into a valid buffer from a non-blocking descriptor.
-        while unsafe { libc::read(self.wake_read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) }
-            > 0
-        {}
+        self.wake.wake();
     }
 
     pub fn ask(&self, f: impl FnOnce(&mut Inbox)) {
@@ -238,6 +212,9 @@ impl Subscription {
 impl Drop for Subscription {
     fn drop(&mut self) {
         super::lock(&self.shared.subscribers).retain(|(id, _)| *id != self.id);
+        // The reader may be waiting on quiet output with a screen held: let it
+        // drop the screen now, not at the next byte.
+        self.shared.wake();
     }
 }
 
@@ -273,9 +250,9 @@ impl ReaderTerm {
         }
     }
 
-    /// Apply what the main thread asked for.
+    /// Apply what the main thread asked for. The reader has drained the wake
+    /// pipe already.
     pub fn apply_inbox(&mut self) {
-        self.shared.drain_wake();
         let inbox = self.shared.take_inbox();
         if let Some(size) = inbox.resize
             && self.core.resize(size)
@@ -381,14 +358,15 @@ impl ReaderTerm {
         self.shared.published(screen);
     }
 
-    /// How long the reader may wait for output before it has to look again.
-    pub fn timeout(&self, publish_in: Option<Duration>) -> Duration {
-        let mut wait = Duration::from_millis(50);
-        if let Some(publish_in) = publish_in {
-            wait = wait.min(publish_in);
-        }
+    /// How long the reader may wait for output before it has to look again:
+    /// the soonest of a screen it held back and a clipboard write it is
+    /// rate-limiting. `None`: neither is due, so it waits for output (or a
+    /// wake) for as long as that takes.
+    pub fn timeout(&self, publish_in: Option<Duration>) -> Option<Duration> {
+        let mut wait = publish_in;
         if let Some(due) = self.clipboard_due() {
-            wait = wait.min(due.saturating_duration_since(Instant::now()));
+            let due = due.saturating_duration_since(Instant::now());
+            wait = Some(wait.map_or(due, |wait| wait.min(due)));
         }
         wait
     }

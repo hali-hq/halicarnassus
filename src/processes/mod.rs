@@ -28,6 +28,7 @@ pub mod size;
 pub mod stdin;
 pub mod term_core;
 pub mod term_link;
+mod wake;
 
 use std::{
     collections::{HashMap, HashSet},
