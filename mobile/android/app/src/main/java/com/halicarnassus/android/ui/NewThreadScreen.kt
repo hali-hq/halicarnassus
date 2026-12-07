@@ -31,7 +31,6 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.AccountTree
@@ -328,8 +327,12 @@ fun NewThreadScreen(
     draftId: String,
     /** It's on screen, slid fully in: the prompt may take the keyboard. */
     focusReady: Boolean,
-    /** Back to the project's hub, the draft kept. */
+    /** Back to the project's hub (or toggle the docked hub on wide screens), the draft kept. */
     onBack: () -> Unit,
+    /** Docked left Project Hub is available on wide screens (top-left becomes a sidebar toggle). */
+    dockedHub: Boolean = false,
+    /** Whether the docked left Project Hub is currently open. */
+    hubOpen: Boolean = false,
     /** Throw the draft away. */
     onDiscard: () -> Unit,
     onStarted: (String) -> Unit,
@@ -412,12 +415,11 @@ fun NewThreadScreen(
                             )
                         },
                         navigationIcon = {
-                            IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.ArrowBack,
-                                    stringResource(R.string.action_back_to_project),
-                                )
-                            }
+                            ForegroundNavIcon(
+                                onClick = onBack,
+                                dockedHub = dockedHub,
+                                hubOpen = hubOpen,
+                            )
                         },
                         actions = {
                             if (!vm.isEmpty) {

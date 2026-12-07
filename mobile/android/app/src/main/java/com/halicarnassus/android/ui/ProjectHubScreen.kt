@@ -167,6 +167,11 @@ fun ProjectHubScreen(
     carriedTab: String? = null,
     /** The user picked a tab: the next project's hub opens on it too. */
     onTabPicked: (String) -> Unit = {},
+    /** Docked side-by-side beside a conversation on wide screens. */
+    docked: Boolean = false,
+    /** Whether this hub is visible on screen (for mounted project panels and hub snackbars). */
+    visible: Boolean = true,
+    /** Show shared Mac notices here (false when a side-by-side conversation already shows them). */
     showNotices: Boolean = true,
     /** Open an archived thread read only (from the Threads tab's Archived view). */
     onOpenArchived: (ThreadInfo) -> Unit = {},
@@ -278,8 +283,8 @@ fun ProjectHubScreen(
     // Archived here or from the conversation over this hub: offer it back, while
     // that's still news. The restore itself runs on the Machine, so it isn't
     // dropped if the hub is covered while it's under way.
-    LaunchedEffect(machine, showNotices) {
-        if (!showNotices) return@LaunchedEffect
+    LaunchedEffect(machine, visible) {
+        if (!visible) return@LaunchedEffect
         launch { machine.hubNotices.collect { snackbar.showSnackbar(it) } }
         machine.archived.collect { notice ->
             if (!notice.fresh(SystemClock.elapsedRealtime())) return@collect
@@ -462,7 +467,7 @@ fun ProjectHubScreen(
                                 }
                                 .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
                         ) {
-                            CompositionLocalProvider(LocalPanelVisible provides showNotices) {
+                            CompositionLocalProvider(LocalPanelVisible provides visible) {
                                 MountedPanelView(
                                     show = selectedPanel.show,
                                     scope = PanelScope.PROJECT,
@@ -474,7 +479,7 @@ fun ProjectHubScreen(
                                     host = host,
                                     connection = connection,
                                     bottomContentPadding = if (barVisible && !imeVisible) FloatingBarPanelRoom else 0.dp,
-                                    handleBack = showNotices,
+                                    handleBack = visible,
                                 )
                             }
                         }
@@ -521,6 +526,7 @@ fun ProjectHubScreen(
                                         view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                                         showCustomize = true
                                     },
+                                    horizontalPadding = if (docked) 10.dp else 16.dp,
                                 )
                             }
                         }

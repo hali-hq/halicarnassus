@@ -385,6 +385,8 @@
     <string name="hub_new_thread">New thread</string>
     <string name="action_back_to_projects">Back to projects</string>
     <string name="action_back_to_project">Back to project</string>
+    <string name="action_show_project">Show project</string>
+    <string name="action_hide_project">Hide project</string>
     <string name="action_back_to_thread">Back to conversation</string>
     <string name="action_back_to_draft">Back to new thread</string>
     <string name="projects_tabs">Projects tabs</string>

@@ -33,7 +33,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.automirrored.outlined.ViewSidebar
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.NotificationsOff
@@ -45,6 +47,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
@@ -79,6 +82,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalResources
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -148,6 +152,41 @@ fun halTopAppBarColors(): TopAppBarColors {
         navigationIconContentColor = colors.textMuted,
         actionIconContentColor = colors.textMuted,
     )
+}
+
+/**
+ * Top-left navigation button for a foreground screen (Thread, Archived, New thread):
+ * on wide screens with a docked left Project Hub, a mirrored sidebar toggle (accented
+ * when open); on compact screens (or drawerless threads), a Back arrow.
+ */
+@Composable
+internal fun ForegroundNavIcon(
+    onClick: () -> Unit,
+    dockedHub: Boolean = false,
+    hubOpen: Boolean = false,
+) {
+    val colors = HalTheme.colors
+    val view = LocalView.current
+    IconButton(
+        onClick = {
+            if (dockedHub) HalHaptics.click(view)
+            onClick()
+        },
+        modifier = Modifier.size(48.dp),
+    ) {
+        if (dockedHub) {
+            Icon(
+                Icons.AutoMirrored.Outlined.ViewSidebar,
+                contentDescription = stringResource(
+                    if (hubOpen) R.string.action_hide_project else R.string.action_show_project,
+                ),
+                tint = if (hubOpen) colors.accent else colors.textMuted,
+                modifier = Modifier.graphicsLayer { scaleX = -1f },
+            )
+        } else {
+            Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.action_back_to_project))
+        }
+    }
 }
 
 /**

@@ -39,7 +39,6 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ViewSidebar
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Stop
@@ -388,8 +387,12 @@ data class Handover(val model: ModelInfo, val effort: String?, val account: Stri
 fun ThreadScreen(
     machine: Machine,
     threadId: String,
-    /** Back to the project's hub. */
+    /** Back to the project's hub (or toggle the docked hub on wide screens). */
     onBack: () -> Unit,
+    /** Docked left Project Hub is available on wide screens (top-left becomes a sidebar toggle). */
+    dockedHub: Boolean = false,
+    /** Whether the docked left Project Hub is currently open. */
+    hubOpen: Boolean = false,
     /** The conversation is what shows (the drawer isn't over it): say here what the Mac reports. */
     showNotices: Boolean = true,
     /** Whether the current project has opted-in phone panels to show. */
@@ -582,9 +585,11 @@ fun ThreadScreen(
                             }
                         },
                         navigationIcon = {
-                            IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.action_back_to_project))
-                            }
+                            ForegroundNavIcon(
+                                onClick = onBack,
+                                dockedHub = dockedHub,
+                                hubOpen = hubOpen,
+                            )
                         },
                         actions = {
                             if (subthreads.live > 0 && onOpenSubthreads != null) {

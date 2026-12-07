@@ -17,10 +17,11 @@ class PaneStateTest {
         panelsPx: Float = 360f,
         sideBySide: Boolean = false,
         canOpenPanels: Boolean = true,
+        canDockBoth: Boolean = false,
     ): PaneState {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         return PaneState(drawerOpen, panelsOpen, scope).apply {
-            setGeometry(drawerPx, panelsPx, sideBySide, canOpenPanels)
+            setGeometry(drawerPx, panelsPx, sideBySide, canOpenPanels, canDockBoth = canDockBoth)
         }
     }
 
@@ -99,33 +100,56 @@ class PaneStateTest {
     }
 
     @Test
-    fun foldUnfoldKeepsPanelsOpenAndAllowsDrawerSimultaneouslyInSideBySide() {
+    fun foldMutuallyExcludesSidebarsAndFoldingShutKeepsConversation() {
         // Start on Fold cover screen (compact) with Panels open full-page over the conversation.
         val s = state(drawerOpen = false, panelsOpen = true, drawerPx = 310f, panelsPx = 310f, sideBySide = false)
         assertTrue(s.panelsOpen)
         assertEquals(310f, s.panelsOffset, 0.01f)
         assertEquals(0f, s.drawerOffset, 0.01f)
 
-        // Unfold to Fold inner screen (side-by-side): Panels stays open, conversation offset is 0 (no scrim).
-        s.setGeometry(drawerPx = 440f, panelsPx = 320f, sideBySide = true, canOpenPanels = true)
+        // Unfold to Fold inner screen (side-by-side, !canDockBoth): Panels stays open.
+        s.setGeometry(drawerPx = 300f, panelsPx = 320f, sideBySide = true, canOpenPanels = true, canDockBoth = false)
         assertTrue(s.panelsOpen)
         assertEquals(320f, s.panelsOffset, 0.01f)
         assertEquals(0f, s.drawerOffset, 0.01f)
 
-        // Opening drawer in side-by-side keeps panelsOpen true.
+        // Opening the docked left Hub on Fold widths collapses docked Panels.
+        s.animateDrawer(true)
+        assertTrue(s.drawerOpen)
+        assertFalse(s.panelsOpen)
+
+        // Folding shut from docked Hub | Thread keeps the active conversation on screen.
+        s.setGeometry(drawerPx = 310f, panelsPx = 310f, sideBySide = false, canOpenPanels = true, canDockBoth = false)
+        assertFalse(s.drawerOpen)
+        assertEquals(0f, s.drawerOffset, 0.01f)
+        assertFalse(s.panelsOpen)
+        assertEquals(0f, s.panelsOffset, 0.01f)
+    }
+
+    @Test
+    fun tabletThreePaneAllowsBothSidebarsSimultaneously() {
+        val s = state(
+            drawerOpen = false,
+            panelsOpen = true,
+            drawerPx = 380f,
+            panelsPx = 420f,
+            sideBySide = true,
+            canOpenPanels = true,
+            canDockBoth = true,
+        )
         s.animateDrawer(true)
         assertTrue(s.drawerOpen)
         assertTrue(s.panelsOpen)
 
-        // Folding back to compact resolves mutual exclusion in favor of Drawer.
-        s.setGeometry(drawerPx = 310f, panelsPx = 310f, sideBySide = false, canOpenPanels = true)
+        // Shrinking to Fold width resolves mutual exclusion in favor of the docked Hub.
+        s.setGeometry(drawerPx = 300f, panelsPx = 311f, sideBySide = true, canOpenPanels = true, canDockBoth = false)
         assertTrue(s.drawerOpen)
         assertFalse(s.panelsOpen)
         assertEquals(0f, s.panelsOffset, 0.01f)
     }
 
     @Test
-    fun responsiveBreakpointsMatchPhoneAndFoldWidths() {
+    fun responsiveBreakpointsMatchPhoneFoldAndTabletWidths() {
         // Phone & Fold cover screen stay compact overlay.
         assertFalse(isSideBySideWidth(360.dp))
         assertFalse(isSideBySideWidth(412.dp))
@@ -134,6 +158,13 @@ class PaneStateTest {
         assertTrue(isSideBySideWidth(660.dp))
         assertTrue(isSideBySideWidth(707.dp))
         assertTrue(isSideBySideWidth(823.dp))
+        assertFalse(isThreePaneWidth(707.dp))
+        assertFalse(isThreePaneWidth(1199.dp))
+        assertTrue(isThreePaneWidth(1200.dp))
+        assertEquals(300.dp, dockedDrawerWidth(660.dp))
+        assertEquals(300.dp, dockedDrawerWidth(707.dp))
+        assertEquals(345.66.dp.value, dockedDrawerWidth(823.dp).value, 0.1f)
+        assertEquals(380.dp, dockedDrawerWidth(1200.dp))
         assertEquals(300.dp, dockedPanelsWidth(660.dp))
         assertEquals(311.08.dp.value, dockedPanelsWidth(707.dp).value, 0.1f)
         assertEquals(420.dp, dockedPanelsWidth(1200.dp))
@@ -320,24 +351,41 @@ class PaneStateTest {
     }
 
     @Test
-    fun sideBySideHubWithDockedPanelsOpenStillPullsProjects() {
-        val s = state(drawerOpen = false, panelsOpen = true, drawerPx = 707f, panelsPx = 311f, sideBySide = true)
-        // Open drawer while docked panels stay at full width (simulates returning to hub on Fold).
-        s.beginDrag()
-        s.dragBy(707f)
-        s.settle(velocity = 0f, flingPx = 400f)
+    fun sideBySideDockedHubPullsProjectsRightAndCollapsesLeft() {
+        val s = state(
+            drawerOpen = true,
+            panelsOpen = false,
+            drawerPx = 300f,
+            panelsPx = 311f,
+            sideBySide = true,
+            canDockBoth = true,
+        )
+        s.animatePanels(true)
         assertTrue(s.drawerOpen)
-        assertEquals(707f, s.drawerOffset, 0.01f)
         assertTrue(s.panelsOpen)
-        assertEquals(311f, s.panelsOffset, 0.01f)
 
+        // Dragging right inside the docked Hub pulls Projects via pastDrawer.
         s.beginDrag()
-        s.dragBy(140f, overswipeMax = 707f)
+        s.dragDrawerBy(140f, overswipeMax = 707f)
         assertEquals(140f, s.overswipe, 0.01f)
+        // Reversing left gives back overswipe first, then collapses the docked Hub.
+        s.dragDrawerBy(-200f, overswipeMax = 707f)
+        assertEquals(0f, s.overswipe, 0.01f)
+        assertEquals(240f, s.drawerOffset, 0.01f)
         s.clearOverswipe()
 
-        assertEquals(90f, s.dragPastDrawer(90f, overswipeMax = 707f), 0.01f)
-        assertEquals(90f, s.overswipe, 0.01f)
+        // Dragging left inside the docked Hub collapses it without opening Panels on the opposite side.
+        val hubDrag = state(drawerOpen = true, panelsOpen = false, drawerPx = 300f, panelsPx = 311f, sideBySide = true)
+        assertEquals(-120f, hubDrag.dragDrawerBy(-120f), 0.01f)
+        assertEquals(180f, hubDrag.drawerOffset, 0.01f)
+        assertEquals(0f, hubDrag.panelsOffset, 0.01f)
+        assertEquals(DragAxis.Drawer, hubDrag.dragAxis)
+
+        // Dragging right inside the conversation when docked Hub is open does not pull Projects.
+        val docked = state(drawerOpen = true, panelsOpen = false, drawerPx = 300f, panelsPx = 311f, sideBySide = true)
+        docked.beginDrag(allowPastDrawer = false)
+        assertEquals(0f, docked.dragBy(120f, overswipeMax = 707f), 0.01f)
+        assertEquals(0f, docked.overswipe, 0.01f)
     }
 
     @Test

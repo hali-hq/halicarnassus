@@ -354,7 +354,13 @@ private fun PairedNav(
         if (!pane.sideBySide && pane.panelsOpen) pane.animatePanels(false)
         while (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
         setForeground(it)
-        if (fromProjects) pane.snapToContent() else pane.showContent()
+        when {
+            fromProjects -> pane.snapToContent()
+            // Wide/Fold screens keep the docked left Hub open beside the conversation so
+            // switching threads from the list stays side-by-side.
+            pane.sideBySide -> Unit
+            else -> pane.showContent()
+        }
     }
     // A thread over its project's hub. [project] is a listed project's path,
     // or `null` to leave the hub be until [ThreadForeground] knows it.
@@ -375,11 +381,16 @@ private fun PairedNav(
     }
     // Slide the foreground away to the hub, then let it go.
     val closeForeground: () -> Unit = {
-        val closing = foregroundCode
-        pane.animateDrawer(true)
-        scope.launch {
-            snapshotFlow { !pane.drawerOpen || pane.drawerOffset >= pane.drawerWidth }.first { it }
-            if (foregroundCode == closing && pane.drawerOpen) setForeground(null)
+        if (openProject == null || pane.drawerWidth == 0f) {
+            setForeground(null)
+            showProjects = true
+        } else {
+            val closing = foregroundCode
+            pane.animateDrawer(true)
+            scope.launch {
+                snapshotFlow { !pane.drawerOpen || pane.drawerOffset >= pane.drawerWidth }.first { it }
+                if (foregroundCode == closing && pane.drawerOpen) setForeground(null)
+            }
         }
     }
     val discardDraft: (String) -> Unit = { id ->
@@ -387,14 +398,14 @@ private fun PairedNav(
         val open = foreground as? OpenForeground.NewThread
         if (open?.draftId == id) closeForeground()
     }
-    // A new thread slid away to the hub closes once it's out of the way: its
-    // text is saved, and listed at the top of the threads to pick up again, so
-    // no edge of it is left peeking.
+    // On compact screens, a new thread slid away to the hub closes once it's out of
+    // the way: its text is saved, and listed at the top of the threads to pick up again.
+    // On wide screens the hub docks beside the draft, so keep the draft open.
     val openNew = foreground as? OpenForeground.NewThread
-    LaunchedEffect(openNew, newThreadStaysOpen, pane.drawerOpen) {
-        if (openNew != null && newThreadStaysOpen == false && pane.drawerOpen) {
-            snapshotFlow { pane.drawerOffset >= pane.drawerWidth }.first { it }
-            setForeground(null)
+    LaunchedEffect(openNew, newThreadStaysOpen, pane.drawerOpen, pane.sideBySide) {
+        if (openNew != null && newThreadStaysOpen == false && !pane.sideBySide && pane.drawerOpen) {
+            snapshotFlow { !pane.sideBySide && pane.drawerOffset >= pane.drawerWidth }.first { it }
+            if (!pane.sideBySide && pane.drawerOpen) setForeground(null)
         }
     }
     // A Mac unpaired: its hub, panels, threads, drafts and screens go with it.
@@ -421,7 +432,7 @@ private fun PairedNav(
         if (hubProjects.isNotEmpty() && hubProjects.none { it.path == path }) {
             openHost?.let { tabPrefs.setLastProject(it, null) }
             openProject = null
-            if (foreground == null || pane.drawerOpen) {
+            if (foreground == null || (!pane.sideBySide && pane.drawerOpen)) {
                 setForeground(null)
                 showProjects = true
             }
@@ -483,7 +494,7 @@ private fun PairedNav(
     val threadOnScreen = openThread?.takeIf {
         pendingOpen == null &&
             backStack.lastOrNull() == HomeKey && !projectsShowing && currentPanel == null &&
-            !pane.drawerOpen && !(!pane.sideBySide && pane.panelsOpen)
+            (pane.sideBySide || (!pane.drawerOpen && !pane.panelsOpen))
     }
     LaunchedEffect(threadOnScreen) {
         hub.setOnScreenThread(threadOnScreen?.hostId, threadOnScreen?.threadId)
@@ -738,9 +749,9 @@ private fun HomePane(
         }
     }
     val hasContent = foreground != null && fgMachine != null &&
-        !(hubSettledOpen && projectOpen != null && !hubOnThreads)
-    // The foreground has slid fully in: it may take focus.
-    val settled by remember(pane) { derivedStateOf { !pane.drawerOpen && pane.drawerOffset == 0f } }
+        (pane.sideBySide || !(hubSettledOpen && projectOpen != null && !hubOnThreads))
+    // The foreground has slid fully in (or sits side-by-side): it may take focus.
+    val settled by remember(pane) { derivedStateOf { pane.sideBySide || (!pane.drawerOpen && pane.drawerOffset == 0f) } }
     val threadPanels = if (foreground is OpenForeground.Thread && fgMachine != null) {
         key(fgKey) { rememberThreadPanels(fgMachine, foreground.threadId, onProject) }
     } else {
@@ -803,7 +814,9 @@ private fun HomePane(
                             },
                             carriedTab = hubTab,
                             onTabPicked = { hubTab = it },
-                            showNotices = !showProjects && (!hasContent || pane.drawerOpen),
+                            docked = pane.sideBySide && hasContent,
+                            visible = !showProjects && (!hasContent || pane.drawerOpen),
+                            showNotices = !showProjects && (!hasContent || (!pane.sideBySide && pane.drawerOpen)),
                         )
                     }
                 }
@@ -831,7 +844,7 @@ private fun HomePane(
                             onClose = { pane.animatePanels(false) },
                             docked = pane.sideBySide,
                             handleBack = !showProjects && !pane.sideBySide && pane.panelsOpen && !pane.drawerOpen,
-                            visible = !showProjects && !pane.drawerOpen && pane.panelsOpen,
+                            visible = !showProjects && (pane.sideBySide || !pane.drawerOpen) && pane.panelsOpen,
                         )
                     }
                 }
@@ -844,6 +857,12 @@ private fun HomePane(
                     LocalViewModelStoreOwner provides fgStore,
                     LocalHostId provides fgMachine.hostId,
                 ) {
+                    val dockedHub = pane.sideBySide && projectOpen != null
+                    val fgBack: () -> Unit = when {
+                        dockedHub -> pane::toggleDrawer
+                        projectOpen != null -> ({ pane.animateDrawer(true) })
+                        else -> onOpenProjects
+                    }
                     when (foreground) {
                         is OpenForeground.Thread -> {
                             val tp = threadPanels
@@ -853,16 +872,13 @@ private fun HomePane(
                             val panelsHost = tp?.projectPath?.takeIf { it.isNotEmpty() }
                                 ?.let { threadPanelsViewModel(fgMachine, it).host }
                             val hasSubthreadsTab = tp?.panels?.any { it.show == SUBTHREADS_PANEL } == true
-                            val fgBack: () -> Unit = if (projectOpen != null) {
-                                { pane.animateDrawer(true) }
-                            } else {
-                                onOpenProjects
-                            }
                             ThreadScreen(
                                 fgMachine,
                                 foreground.threadId,
                                 onBack = fgBack,
-                                showNotices = !showProjects && !pane.drawerOpen,
+                                dockedHub = dockedHub,
+                                hubOpen = pane.drawerOpen,
+                                showNotices = !showProjects && (pane.sideBySide || !pane.drawerOpen),
                                 panelsAvailable = available,
                                 panelsOpen = pane.panelsOpen,
                                 onTogglePanels = if (available) pane::togglePanels else null,
@@ -887,18 +903,22 @@ private fun HomePane(
                             archiveGen = foreground.archiveGen,
                             title = foreground.title,
                             archivedAt = foreground.archivedAt,
-                            onBack = if (projectOpen != null) ({ pane.animateDrawer(true) }) else onOpenProjects,
+                            onBack = fgBack,
+                            dockedHub = dockedHub,
+                            hubOpen = pane.drawerOpen,
                             // Live again: the same thread, now followed, with its composer.
                             onRestored = { onStarted(fgMachine.hostId, foreground.threadId) },
                             onDeleted = onCloseForeground,
-                            showNotices = !showProjects && !pane.drawerOpen,
+                            showNotices = !showProjects && (pane.sideBySide || !pane.drawerOpen),
                         )
                         is OpenForeground.NewThread -> NewThreadScreen(
                             fgMachine,
                             foreground.project,
                             draftId = foreground.draftId,
                             focusReady = settled,
-                            onBack = if (projectOpen != null) ({ pane.animateDrawer(true) }) else onOpenProjects,
+                            onBack = fgBack,
+                            dockedHub = dockedHub,
+                            hubOpen = pane.drawerOpen,
                             onDiscard = { onDiscardDraft(foreground.draftId) },
                             onStarted = { thread -> onStarted(fgMachine.hostId, thread) },
                             onMustStayOpenChange = onNewThreadStaysOpen,

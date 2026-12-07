@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -108,6 +107,10 @@ fun ArchivedThreadScreen(
     /** Unix seconds, when known. */
     archivedAt: Long?,
     onBack: () -> Unit,
+    /** Docked left Project Hub is available on wide screens (top-left becomes a sidebar toggle). */
+    dockedHub: Boolean = false,
+    /** Whether the docked left Project Hub is currently open. */
+    hubOpen: Boolean = false,
     /** It's live again: show it as an ordinary conversation. */
     onRestored: () -> Unit,
     /** It's gone for good. */
@@ -203,9 +206,11 @@ fun ArchivedThreadScreen(
                             }
                         },
                         navigationIcon = {
-                            IconButton(onClick = onBack, modifier = Modifier.size(48.dp)) {
-                                Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.action_back_to_project))
-                            }
+                            ForegroundNavIcon(
+                                onClick = onBack,
+                                dockedHub = dockedHub,
+                                hubOpen = hubOpen,
+                            )
                         },
                     )
                     HorizontalDivider(color = colors.border)

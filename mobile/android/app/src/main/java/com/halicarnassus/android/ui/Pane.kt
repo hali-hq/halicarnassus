@@ -24,6 +24,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
@@ -96,8 +98,10 @@ internal enum class DragAxis { None, Drawer, Panels }
  * (with per-drag clamping so a swipe never overshoots from Drawer straight
  * into Panels or back).
  *
- * In expanded / Fold inner screen mode (`sideBySide == true`), Panels docks
- * beside the conversation with no scrim while Drawer can still slide over both.
+ * In expanded / Fold inner screen mode (`sideBySide == true`), both Drawer
+ * (on the left) and Panels (on the right) dock beside the conversation with no
+ * scrim, mutually exclusive on Fold widths (`< 1200 dp`) and simultaneously
+ * allowed on wide tablets (`>= 1200 dp`).
  * Only [drawerOpen] and [panelsOpen] are saved; pixel offsets follow geometry.
  */
 @Stable
@@ -122,8 +126,12 @@ class PaneState internal constructor(
     var panelsWidth by mutableFloatStateOf(0f)
         private set
 
-    /** True on Fold inner screens / tablets where Panels docks beside the conversation. */
+    /** True on Fold inner screens / tablets where Drawer and Panels dock beside the conversation. */
     var sideBySide by mutableStateOf(false)
+        private set
+
+    /** True on wide tablets where Drawer and Panels can stay docked simultaneously. */
+    var canDockBoth by mutableStateOf(false)
         private set
 
     /** True when a conversation is open so the Panels pane can be revealed. */
@@ -185,9 +193,11 @@ class PaneState internal constructor(
         canOpenPanels: Boolean,
         hasContent: Boolean = true,
         fullPx: Float = drawerPx,
+        canDockBoth: Boolean = false,
     ) {
         val dClamped = drawerPx.coerceAtLeast(0f)
         val pClamped = panelsPx.coerceAtLeast(0f)
+        val wasSideBySide = this.sideBySide
         val appeared = hasContent && this.hasContent == false
         this.hasContent = hasContent
         if (!hasContent) {
@@ -198,6 +208,7 @@ class PaneState internal constructor(
             panelsOpen = false
             this.canOpenPanels = false
             this.sideBySide = sideBySide
+            this.canDockBoth = canDockBoth
             drawerWidth = dClamped
             panelsWidth = pClamped
             drawerOffset = dClamped
@@ -205,10 +216,19 @@ class PaneState internal constructor(
             return
         }
         val geometryChanged = dClamped != drawerWidth || pClamped != panelsWidth ||
-            this.sideBySide != sideBySide || appeared
+            wasSideBySide != sideBySide || this.canDockBoth != canDockBoth || appeared
 
         this.canOpenPanels = canOpenPanels
         this.sideBySide = sideBySide
+        this.canDockBoth = canDockBoth
+
+        // Folding shut from a docked Hub | Thread split keeps the active conversation on screen.
+        if (wasSideBySide && !sideBySide && drawerOpen) {
+            drawerAnim?.cancel()
+            drawerOpen = false
+            drawerOffset = 0f
+            if (dragAxis == DragAxis.Drawer) dragAxis = DragAxis.None
+        }
 
         if (!canOpenPanels) {
             panelsAnim?.cancel()
@@ -225,8 +245,8 @@ class PaneState internal constructor(
             if (dragAxis == DragAxis.Drawer) dragAxis = DragAxis.None
         }
 
-        // Compact overlay mode cannot show Drawer and Panels simultaneously.
-        if (!sideBySide && drawerOpen && panelsOpen) {
+        // Compact and Fold widths cannot show Drawer and Panels simultaneously.
+        if (!canDockBoth && drawerOpen && panelsOpen) {
             panelsAnim?.cancel()
             panelsOpen = false
             panelsOffset = 0f
@@ -240,7 +260,7 @@ class PaneState internal constructor(
             panelsWidth = pClamped
             drawerOffset = if (drawerOpen) dClamped else 0f
             panelsOffset = if (panelsOpen && canOpenPanels) pClamped else 0f
-            if (appeared && !drawerOpen) {
+            if (appeared && !drawerOpen && !sideBySide) {
                 if (skipNextAppearSlide) {
                     skipNextAppearSlide = false
                     drawerOffset = 0f
@@ -301,15 +321,18 @@ class PaneState internal constructor(
     }
 
     /** Start a horizontal drag; locks axis if a side is already partly/fully revealed. */
-    internal fun beginDrag(preferred: DragAxis? = null) {
+    internal fun beginDrag(preferred: DragAxis? = null, allowPastDrawer: Boolean = true) {
         drawerAnim?.cancel()
         panelsAnim?.cancel()
-        dragFromOpenDrawer = preferred == null && (sideBySide || panelsOffset == 0f) && drawerOffset >= drawerWidth
+        dragFromOpenDrawer = allowPastDrawer && preferred == null &&
+            (sideBySide || panelsOffset == 0f) && drawerOffset >= drawerWidth
         overswipe = 0f
         dragAxis = when {
             preferred != null -> preferred
-            drawerOffset > 0f -> DragAxis.Drawer
+            !sideBySide && drawerOffset > 0f -> DragAxis.Drawer
             !sideBySide && panelsOffset > 0f -> DragAxis.Panels
+            sideBySide && drawerOffset > 0f && drawerOffset < drawerWidth -> DragAxis.Drawer
+            sideBySide && panelsOffset > 0f && panelsOffset < panelsWidth -> DragAxis.Panels
             else -> DragAxis.None
         }
     }
@@ -335,15 +358,21 @@ class PaneState internal constructor(
         if (delta == 0f || hasContent == false) return 0f
         if (dragAxis == DragAxis.None) {
             dragAxis = when {
-                drawerOffset > 0f -> DragAxis.Drawer
+                !sideBySide && drawerOffset > 0f -> DragAxis.Drawer
                 !sideBySide && panelsOffset > 0f -> DragAxis.Panels
-                delta > 0f -> DragAxis.Drawer
-                delta < 0f && canOpenPanels && (!sideBySide || !panelsOpen) -> DragAxis.Panels
+                sideBySide && delta > 0f && drawerOffset < drawerWidth -> DragAxis.Drawer
+                sideBySide && delta < 0f && canOpenPanels && !panelsOpen -> DragAxis.Panels
+                sideBySide && delta < 0f && drawerOffset > 0f -> DragAxis.Drawer
+                !sideBySide && delta > 0f -> DragAxis.Drawer
+                !sideBySide && delta < 0f && canOpenPanels -> DragAxis.Panels
                 else -> return 0f
             }
         }
         return when (dragAxis) {
             DragAxis.Drawer -> {
+                if (sideBySide && !canDockBoth && delta > 0f && panelsOpen) {
+                    animatePanels(false)
+                }
                 drawerAnim?.cancel()
                 val before = drawerOffset
                 drawerOffset = (drawerOffset + delta).coerceIn(0f, drawerWidth)
@@ -351,6 +380,9 @@ class PaneState internal constructor(
             }
             DragAxis.Panels -> {
                 if (!canOpenPanels) return 0f
+                if (sideBySide && !canDockBoth && delta < 0f && drawerOpen) {
+                    animateDrawer(false)
+                }
                 panelsAnim?.cancel()
                 val before = panelsOffset
                 // Dragging left (negative delta) increases panelsOffset.
@@ -359,6 +391,27 @@ class PaneState internal constructor(
             }
             DragAxis.None -> 0f
         }
+    }
+
+    /**
+     * Follow a finger dragging inside the docked left drawer (dragging left collapses it,
+     * dragging right pulls [PastDrawer] once at full width).
+     */
+    fun dragDrawerBy(delta: Float, overswipeMax: Float = 0f): Float {
+        if (delta == 0f) return 0f
+        if (overswipeMax > 0f && (overswipe > 0f || (delta > 0f && drawerOffset >= drawerWidth))) {
+            val before = overswipe
+            overswipe = (overswipe + delta).coerceIn(0f, overswipeMax)
+            val taken = overswipe - before
+            val rest = delta - taken
+            return taken + if (rest < 0f && overswipe == 0f) dragDrawerBy(rest, 0f) else 0f
+        }
+        if (hasContent == false) return 0f
+        drawerAnim?.cancel()
+        dragAxis = DragAxis.Drawer
+        val before = drawerOffset
+        drawerOffset = (drawerOffset + delta).coerceIn(0f, drawerWidth)
+        return drawerOffset - before
     }
 
     /**
@@ -419,7 +472,8 @@ class PaneState internal constructor(
     /** Open or close the left drawer. */
     fun animateDrawer(toOpen: Boolean, velocity: Float = 0f) {
         if (!toOpen && hasContent == false) return
-        if (toOpen && !sideBySide && (panelsOpen || panelsOffset > 0f)) {
+        if (toOpen && drawerWidth <= 0f) return
+        if (toOpen && !canDockBoth && (panelsOpen || panelsOffset > 0f)) {
             animatePanels(false)
         }
         drawerOpen = toOpen
@@ -433,10 +487,13 @@ class PaneState internal constructor(
         }
     }
 
+    /** Toggle the left drawer. */
+    fun toggleDrawer() = animateDrawer(!drawerOpen)
+
     /** Open or close the right Panels pane. */
     fun animatePanels(toOpen: Boolean, velocity: Float = 0f) {
         val allowed = toOpen && canOpenPanels
-        if (allowed && !sideBySide && (drawerOpen || drawerOffset > 0f)) {
+        if (allowed && !canDockBoth && (drawerOpen || drawerOffset > 0f)) {
             animateDrawer(false)
         }
         panelsOpen = allowed
@@ -475,6 +532,10 @@ fun rememberPaneState(initiallyOpen: Boolean): PaneState {
     }
 }
 
+/** Responsive width for the docked left drawer (Project Hub) on Fold inner screens / tablets. */
+internal fun dockedDrawerWidth(totalWidth: Dp): Dp =
+    (totalWidth * DOCKED_DRAWER_FRACTION).coerceIn(MIN_DOCKED_DRAWER, MAX_DOCKED_DRAWER)
+
 /** Responsive width for the docked Panels pane on Fold inner screens / tablets. */
 internal fun dockedPanelsWidth(totalWidth: Dp): Dp =
     (totalWidth * DOCKED_PANELS_FRACTION).coerceIn(MIN_DOCKED_PANELS, MAX_DOCKED_PANELS)
@@ -488,15 +549,20 @@ internal fun drawerWidthFor(totalWidth: Dp): Dp {
     return min((totalWidth - PEEK).coerceAtLeast(0.dp), cap)
 }
 
-/** Whether [totalWidth] has room to dock Panels beside the conversation without a scrim. */
+/** Whether [totalWidth] has room to dock sidebars beside the conversation without a scrim. */
 internal fun isSideBySideWidth(totalWidth: Dp): Boolean = totalWidth >= SIDE_BY_SIDE_MIN_WIDTH
+
+/** Whether [totalWidth] has room to dock both the left Project Hub and right Panels at once. */
+internal fun isThreePaneWidth(totalWidth: Dp): Boolean = totalWidth >= THREE_PANE_MIN_WIDTH
 
 /**
  * Three-pane conversation shell:
- * - Dragging right reveals [drawer] underneath on the left.
- * - Dragging left (when [canOpenPanels]) reveals [panels] on the right:
- *   underneath with a peeking conversation strip on compact phones, or docked
- *   side-by-side with no scrim on Fold inner screens and tablets (`>= 660 dp`).
+ * - On compact screens (`< 660 dp`): dragging right reveals [drawer] underneath
+ *   on the left; dragging left (when [canOpenPanels]) slides [panels] full-page
+ *   in from the right over the conversation.
+ * - On wide / Fold inner screens (`>= 660 dp`): both [drawer] (left) and [panels]
+ *   (right) dock side-by-side beside the conversation with no scrim (mutually
+ *   exclusive below `1200 dp`, both allowed on wide tablets `>= 1200 dp`).
  *
  * Horizontal scrollers inside the conversation and panels scroll first; once
  * one hits its boundary, continuing the drag moves the pane smoothly.
@@ -543,11 +609,14 @@ fun SlidingPane(
     }
     val drawerClosed by remember(state) { derivedStateOf { state.drawerOffset == 0f && !state.drawerOpen } }
     val panelsRevealed by remember(state) { derivedStateOf { state.panelsOffset > 0f || state.panelsOpen } }
+    val panelsClosed by remember(state) { derivedStateOf { state.panelsOffset == 0f && !state.panelsOpen } }
     val overlayRevealed by remember(state) {
         derivedStateOf {
-            drawerRevealed || (!state.sideBySide && panelsRevealed)
+            !state.sideBySide && (drawerRevealed || panelsRevealed)
         }
     }
+    var drawerHasFocus by remember { mutableStateOf(false) }
+    var panelsHasFocus by remember { mutableStateOf(false) }
 
     LaunchedEffect(overlayRevealed) {
         if (overlayRevealed) {
@@ -555,6 +624,23 @@ fun SlidingPane(
             keyboard?.hide()
         }
     }
+    LaunchedEffect(state.sideBySide, drawerClosed) {
+        if (state.sideBySide && drawerClosed && drawerHasFocus) {
+            focusManager.clearFocus()
+            keyboard?.hide()
+        }
+    }
+    LaunchedEffect(state.sideBySide, panelsClosed) {
+        if (state.sideBySide && panelsClosed && panelsHasFocus) {
+            focusManager.clearFocus()
+            keyboard?.hide()
+        }
+    }
+
+    // Preserve Project Hub state (scroll position, search, mounted panels) when
+    // moving between full-screen, docked left pane, and compact underlay.
+    val currentDrawer by rememberUpdatedState(drawer)
+    val drawerSlot = remember { movableContentOf { currentDrawer() } }
 
     // Back priority: in compact mode, close Panels first; otherwise Back opens the Drawer.
     BackHandler(enabled = handleBack && !state.sideBySide && state.panelsOpen) {
@@ -578,7 +664,7 @@ fun SlidingPane(
                     return Offset(consumed, 0f)
                 }
                 if (state.drawerOffset > 0f && state.drawerOffset < state.drawerWidth) {
-                    return Offset(state.dragBy(available.x), 0f)
+                    return Offset(state.dragDrawerBy(available.x), 0f)
                 }
                 return Offset.Zero
             }
@@ -594,7 +680,7 @@ fun SlidingPane(
                     }
                 }
                 if (available.x < 0f && state.hasContent == true && state.overswipe == 0f && state.drawerOffset > 0f) {
-                    return Offset(state.dragBy(available.x), 0f)
+                    return Offset(state.dragDrawerBy(available.x), 0f)
                 }
                 return Offset.Zero
             }
@@ -631,7 +717,8 @@ fun SlidingPane(
                     pull.pull(state.overswipe)
                     return Offset(consumed, 0f)
                 }
-                val slidingDrawer = state.drawerOffset > 0f
+                val slidingDrawer = state.drawerOffset > 0f &&
+                    (!state.sideBySide || state.drawerOffset < state.drawerWidth)
                 val slidingPanels = state.panelsOffset > 0f &&
                     (!state.sideBySide || state.panelsOffset < state.panelsWidth)
                 if (!slidingDrawer && !slidingPanels) return Offset.Zero
@@ -649,9 +736,15 @@ fun SlidingPane(
                             return Offset(taken, 0f)
                         }
                     }
-                    return Offset(state.dragBy(available.x), 0f)
+                    if (!state.sideBySide || state.drawerOffset < state.drawerWidth) {
+                        return Offset(state.dragBy(available.x), 0f)
+                    }
+                    return Offset.Zero
                 }
                 if (available.x < 0f && state.canOpenPanels && (!state.sideBySide || !state.panelsOpen)) {
+                    return Offset(state.dragBy(available.x), 0f)
+                }
+                if (available.x < 0f && state.sideBySide && !state.canOpenPanels && state.drawerOffset > 0f) {
                     return Offset(state.dragBy(available.x), 0f)
                 }
                 return Offset.Zero
@@ -704,6 +797,11 @@ fun SlidingPane(
         state.dragBy(delta, pull?.width ?: 0f)
         if (pull != null && (state.overswipe > 0f || pull.pulling)) pull.pull(state.overswipe)
     }
+    val dockedDrawerDragState = rememberDraggableState { delta ->
+        val pull = past
+        state.dragDrawerBy(delta, pull?.width ?: 0f)
+        if (pull != null && (state.overswipe > 0f || pull.pulling)) pull.pull(state.overswipe)
+    }
     val panelsDragState = rememberDraggableState { state.dragPanelsBy(it) }
 
     BoxWithConstraints(
@@ -714,7 +812,12 @@ fun SlidingPane(
                 state = rootDragState,
                 orientation = Orientation.Horizontal,
                 enabled = hasContent || pastDrawer != null,
-                onDragStarted = { state.beginDrag() },
+                onDragStarted = {
+                    // On wide screens with a docked drawer, dragging on the conversation itself
+                    // toggles the docked sidebars rather than pulling Projects; dragging on the
+                    // docked drawer uses `dockedDrawerDragState` (which does pull Projects).
+                    state.beginDrag(allowPastDrawer = !state.sideBySide || !hasContent || state.drawerWidth == 0f)
+                },
                 onDragStopped = { velocity ->
                     // Still pulled out: the drawer stays put and the sheet takes the fling.
                     val pulled = state.overswipe > 0f
@@ -724,8 +827,11 @@ fun SlidingPane(
             ),
     ) {
         val sideBySide = isSideBySideWidth(maxWidth)
+        val canDockBoth = isThreePaneWidth(maxWidth)
+        val dockDrawer = sideBySide && hasContent && hasDrawer
         val drawerWidth = when {
             !hasDrawer -> 0.dp
+            dockDrawer -> dockedDrawerWidth(maxWidth)
             fullWidthDrawer || !hasContent -> maxWidth
             else -> drawerWidthFor(maxWidth)
         }
@@ -737,29 +843,33 @@ fun SlidingPane(
         val drawerPx = with(density) { drawerWidth.toPx() }
         val panelsPx = with(density) { panelsWidth.toPx() }
         val fullPx = with(density) { maxWidth.toPx() }
-        SideEffect { state.setGeometry(drawerPx, panelsPx, sideBySide, canOpenPanels && hasContent, hasContent, fullPx) }
+        SideEffect {
+            state.setGeometry(drawerPx, panelsPx, sideBySide, canOpenPanels && hasContent, hasContent, fullPx, canDockBoth)
+        }
 
-        // Left underneath: Project Hub
-        if (hasDrawer) {
+        // Compact mode (or wide with no conversation open): drawer fills the base layer.
+        if (hasDrawer && !dockDrawer) {
             Box(
                 Modifier
                     .width(drawerWidth)
                     .fillMaxHeight()
                     .nestedScroll(drawerNested)
                     .then(if (drawerClosed) Hidden else Modifier),
-            ) { drawer() }
+            ) { drawerSlot() }
         }
 
         if (!hasContent) return@BoxWithConstraints
 
         val closeDrawerLabel = showContentLabel ?: stringResource(R.string.action_close_drawer)
 
-        // Foreground sheet: conversation (plus docked Panels beside it on Fold/tablet).
+        // Foreground sheet: on compact, conversation sliding over the drawer;
+        // on wide/Fold, docked left Hub + conversation + docked right Panels in one Row.
         Box(
             Modifier
                 .fillMaxSize()
-                .offset { IntOffset(state.drawerOffset.roundToInt(), 0) }
+                .offset { IntOffset(if (dockDrawer) 0 else state.drawerOffset.roundToInt(), 0) }
                 .drawBehind {
+                    if (dockDrawer) return@drawBehind
                     val edge = EDGE.toPx()
                     // Soft edge shadow where the conversation meets the left drawer.
                     val leftShade = 0.28f * (state.drawerFraction * 4f).coerceAtMost(1f)
@@ -777,6 +887,47 @@ fun SlidingPane(
                 },
         ) {
             Row(Modifier.fillMaxSize()) {
+                // Expanded / Fold mode: Project Hub docks on the left beside the conversation.
+                if (dockDrawer) {
+                    // Kept composed at 0 visible width when collapsed so scroll/search/panels stay live.
+                    Box(
+                        Modifier
+                            .fillMaxHeight()
+                            .layout { measurable, constraints ->
+                                val visibleWidth = state.drawerOffset.roundToInt().coerceIn(0, constraints.maxWidth)
+                                val fullDrawerPx = drawerWidth.roundToPx().coerceAtLeast(0)
+                                val p = measurable.measure(
+                                    constraints.copy(minWidth = fullDrawerPx, maxWidth = fullDrawerPx),
+                                )
+                                layout(visibleWidth, p.height) {
+                                    if (visibleWidth > 0) p.placeRelative(visibleWidth - fullDrawerPx, 0)
+                                }
+                            }
+                            .clipToBounds()
+                            .onFocusChanged { drawerHasFocus = it.hasFocus }
+                            .nestedScroll(drawerNested)
+                            .draggable(
+                                state = dockedDrawerDragState,
+                                orientation = Orientation.Horizontal,
+                                onDragStarted = { state.beginDrag() },
+                                onDragStopped = { velocity ->
+                                    val pulled = state.overswipe > 0f
+                                    state.settle(if (pulled) 0f else velocity, flingPx)
+                                    past?.takeIf { it.pulling }?.release(if (pulled) velocity else 0f)
+                                },
+                            )
+                            .then(if (drawerClosed) Hidden else Modifier),
+                    ) { drawerSlot() }
+                    if (drawerRevealed) {
+                        Box(
+                            Modifier
+                                .width(1.dp)
+                                .fillMaxHeight()
+                                .background(colors.border),
+                        )
+                    }
+                }
+
                 Box(
                     Modifier
                         .weight(1f)
@@ -809,14 +960,14 @@ fun SlidingPane(
                                 }
                             }
                             .clipToBounds()
+                            .onFocusChanged { panelsHasFocus = it.hasFocus }
                             .nestedScroll(panelsNested)
                             .draggable(
                                 state = panelsDragState,
                                 orientation = Orientation.Horizontal,
                                 onDragStarted = { state.beginDrag(DragAxis.Panels) },
                                 onDragStopped = { velocity -> state.settle(velocity, flingPx) },
-                            )
-                            .then(if (drawerRevealed) Hidden else Modifier),
+                            ),
                     ) {
                         panels()
                     }
@@ -832,8 +983,8 @@ fun SlidingPane(
                 )
             }
 
-            // When the drawer isn't full-width and is revealed, tapping the peeking conversation closes it.
-            if (drawerRevealed && !(fullWidthDrawer && drawerFullyOpen)) {
+            // On compact when the drawer isn't full-width and is revealed, tapping the peeking conversation closes it.
+            if (!sideBySide && drawerRevealed && !(fullWidthDrawer && drawerFullyOpen)) {
                 Box(
                     Modifier
                         .fillMaxSize()
@@ -901,6 +1052,10 @@ private val PEEK = 52.dp
 private val MAX_DRAWER = 440.dp
 private val MAX_WIDE_DRAWER = 520.dp
 private val SIDE_BY_SIDE_MIN_WIDTH = 660.dp
+private val THREE_PANE_MIN_WIDTH = 1200.dp
+private const val DOCKED_DRAWER_FRACTION = 0.42f
+private val MIN_DOCKED_DRAWER = 300.dp
+private val MAX_DOCKED_DRAWER = 380.dp
 private const val DOCKED_PANELS_FRACTION = 0.44f
 private val MIN_DOCKED_PANELS = 300.dp
 private val MAX_DOCKED_PANELS = 420.dp
