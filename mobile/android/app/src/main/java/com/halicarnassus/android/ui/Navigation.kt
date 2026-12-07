@@ -10,34 +10,29 @@ import androidx.compose.ui.draw.drawWithContent
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.unit.min
+import androidx.compose.ui.unit.Velocity
 import com.halicarnassus.core.PanelInfo
 import com.halicarnassus.core.ProjectInfo
 import java.util.UUID
@@ -302,7 +297,7 @@ private fun PairedNav(
     var foregroundCode by rememberSaveable { mutableStateOf<String?>(null) }
     val foreground = remember(foregroundCode) { decodeForeground(foregroundCode) }
     var showProjects by rememberSaveable { mutableStateOf(lastProject == null) }
-    val projectsReveal = remember(scope) { ProjectsReveal(scope) { showProjects = it } }
+    val projectsReveal = remember(scope) { HubReveal(scope) { showProjects = it } }
     // Whether the open new-thread draft has nothing in it (`null`: not known yet).
     // Whether the open new thread holds what its saved draft can't (photos, a
     // start under way), so it stays open beside the hub (`null`: not known yet).
@@ -333,17 +328,18 @@ private fun PairedNav(
         panelProject = null
         panelLink = null
     }
-    // Picked in the Projects drawer: another project's hub, full screen.
+    // Picked in the Projects screen: that project's hub slides in from the right.
     val showProject: (OpenProject) -> Unit = {
         showProjects = false
         closePanel()
         if (currentProject != it) {
             setProject(it)
             setForeground(null)
+        } else if (!pane.drawerOpen) {
+            pane.animateDrawer(true)
         }
     }
     val showPanel: (OpenAppPanel) -> Unit = {
-        showProjects = false
         panelHost = it.hostId
         panelShow = it.show
         panelTitle = it.title
@@ -352,12 +348,13 @@ private fun PairedNav(
         panelLink = it.link
     }
     val openForeground: (OpenForeground) -> Unit = {
+        val fromProjects = showProjects
         showProjects = false
         closePanel()
         if (!pane.sideBySide && pane.panelsOpen) pane.animatePanels(false)
         while (backStack.size > 1) backStack.removeAt(backStack.lastIndex)
         setForeground(it)
-        pane.showContent()
+        if (fromProjects) pane.snapToContent() else pane.showContent()
     }
     // A thread over its project's hub. [project] is a listed project's path,
     // or `null` to leave the hub be until [ThreadForeground] knows it.
@@ -424,7 +421,10 @@ private fun PairedNav(
         if (hubProjects.isNotEmpty() && hubProjects.none { it.path == path }) {
             openHost?.let { tabPrefs.setLastProject(it, null) }
             openProject = null
-            if (foreground == null) showProjects = true
+            if (foreground == null || pane.drawerOpen) {
+                setForeground(null)
+                showProjects = true
+            }
         }
     }
     // Tapping a notification opens its Mac and thread directly.
@@ -470,12 +470,19 @@ private fun PairedNav(
             )
         }
     }
+    // Keep the hub layer mounted whenever a project OR a foreground thread is open
+    // (e.g. a notification tap before the Mac lists the project, or a removed project).
+    val projectOpen = currentProject?.let { open -> hub.machine(open.hostId)?.let { it to open.path } }
+    val fgMachine = foreground?.let { hub.machine(it.hostId) }
+    val hasHub = projectOpen != null || fgMachine != null
+    val projectsShowing = showProjects || !hasHub
+
     // Tell the Hub which thread is actually on screen so alerts for it are
     // suppressed: the foreground one, unless something covers it.
     val openThread = foreground as? OpenForeground.Thread
     val threadOnScreen = openThread?.takeIf {
         pendingOpen == null &&
-            backStack.lastOrNull() == HomeKey && !showProjects && currentPanel == null &&
+            backStack.lastOrNull() == HomeKey && !projectsShowing && currentPanel == null &&
             !pane.drawerOpen && !(!pane.sideBySide && pane.panelsOpen)
     }
     LaunchedEffect(threadOnScreen) {
@@ -487,7 +494,9 @@ private fun PairedNav(
 
     // Web links tapped anywhere (messages, panels) open in the panel of a Mac plugin
     // that shows such links itself, as on the Mac; others in the browser.
-    val linkHost by rememberUpdatedState(currentPanel?.hostId ?: foreground?.hostId ?: openHost)
+    val linkHost by rememberUpdatedState(
+        currentPanel?.hostId ?: if (projectsShowing) active else (foreground?.hostId ?: openHost),
+    )
     val browser = LocalUriHandler.current
     val uriHandler = remember(hub, browser) {
         object : UriHandler {
@@ -527,95 +536,118 @@ private fun PairedNav(
             },
             entryProvider = entryProvider {
                 entry<HomeKey> {
-                    // The screens' ViewModels: the hub's (with its mounted panels),
-                    // the foreground's and an app panel's, each emptied when what it
-                    // shows changes. The Machine too: a Mac paired again gets a new
-                    // one, and its screens new ViewModels.
+                    // The screens' ViewModels: the Projects screen's app panels,
+                    // the hub's (with its mounted project panels), the foreground's
+                    // and a link panel's, each emptied when what it shows changes.
+                    // The Machine too: a Mac paired again gets a new one, and its
+                    // screens new ViewModels.
+                    val projectsPanelsStore: ScopedStore = viewModel(key = "projects-panels")
                     val hubStore: ScopedStore = viewModel(key = "pane")
                     val fgStore: ScopedStore = viewModel(key = "foreground")
                     val panelStore: ScopedStore = viewModel(key = "app-panel")
-                    val projectOpen = currentProject?.let { open -> hub.machine(open.hostId)?.let { it to open.path } }
+                    val activeMachine = active?.let { hub.machine(it) }
                     val appPanel = currentPanel?.let { open -> hub.machine(open.hostId)?.let { it to open } }
-                    val fgMachine = foreground?.let { hub.machine(it.hostId) }
+                    val projectsPanelsKey = activeMachine?.let { "projects-panels:${it.hostId}:${it.instanceId}" }
                     val hubKey = projectOpen?.let { (machine, path) -> "hub:${machine.hostId}:${machine.instanceId}:$path" }
                     val fgKey = fgMachine?.let { "${it.instanceId}:$foregroundCode" }
                     val panelKey = appPanel?.let { (machine, open) ->
                         "app-panel:${machine.hostId}:${machine.instanceId}:${open.show}:${open.project.orEmpty()}:${open.link.orEmpty()}"
                     }
+                    projectsPanelsStore.use(projectsPanelsKey)
                     hubStore.use(hubKey)
                     fgStore.use(fgKey)
                     panelStore.use(panelKey)
                     val saveable = rememberSaveableStateHolder()
+                    val canSwipeToHub = (projectOpen != null && currentProject.hostId == active) ||
+                        (projectOpen == null && fgMachine != null && fgMachine.hostId == active)
 
                     Box(Modifier.fillMaxSize()) {
-                        // Out of reach under the Projects drawer: no focus, nothing for the screen reader.
-                        Box(Modifier.fillMaxSize().then(if (showProjects) Hidden else Modifier)) {
-                            if (appPanel != null) {
-                                val (machine, open) = appPanel
-                                // Registered before AppPanelScreen so an in-panel detail back
-                                // button wins over closing the panel, and ProjectsOverlay wins
-                                // over both when open.
-                                BackHandler(enabled = !showProjects, onBack = closePanel)
-                                key(panelKey) {
-                                    CompositionLocalProvider(
-                                        LocalViewModelStoreOwner provides panelStore,
-                                        LocalHostId provides machine.hostId,
-                                    ) {
-                                        AppPanelScreen(
-                                            machine = machine,
-                                            show = open.show,
-                                            fallbackTitle = open.title,
-                                            showMacName = machines.size > 1,
-                                            onOpenDrawer = { showProjects = true },
-                                            showNotices = !showProjects,
-                                            props = open.props,
-                                            project = open.project,
-                                            onClose = if (open.link != null) closePanel else null,
+                        // Registered before HomePane so an in-panel detail back button in ProjectHubScreen
+                        // wins over returning to Projects, and Projects itself has no BackHandler so Back exits.
+                        BackHandler(
+                            enabled = !projectsShowing && appPanel == null && hasHub &&
+                                (pane.drawerOpen || (projectOpen == null && (pane.sideBySide || !pane.panelsOpen))),
+                        ) {
+                            showProjects = true
+                        }
+                        Box(Modifier.fillMaxSize().then(if (appPanel != null) Hidden else Modifier)) {
+                            ProjectsStack(
+                                visible = projectsShowing,
+                                hasHub = hasHub,
+                                canSwipeToHub = canSwipeToHub,
+                                reveal = projectsReveal,
+                                projects = {
+                                    val appPanelsHost = activeMachine?.let { m ->
+                                        viewModel(
+                                            viewModelStoreOwner = projectsPanelsStore,
+                                            key = projectsPanelsKey,
+                                        ) { PanelsViewModel(m, project = null) }.host
+                                    }
+                                    MachinesDrawer(
+                                        machines = machines,
+                                        active = active,
+                                        currentProject = currentProject,
+                                        tabPrefs = tabPrefs,
+                                        panelsHost = appPanelsHost,
+                                        onSelectMac = hub::select,
+                                        onOpenProject = showProject,
+                                        onOpenThread = showThread,
+                                        onAddMac = { backStack.add(AddMacKey) },
+                                        onOpenSettings = { backStack.add(SettingsKey) },
+                                        showNotices = projectsShowing && appPanel == null,
+                                    )
+                                },
+                                hub = {
+                                    saveable.SaveableStateProvider("home") {
+                                        HomePane(
+                                            pane = pane,
+                                            machines = machines,
+                                            projectOpen = projectOpen,
+                                            hubKey = hubKey,
+                                            hubStore = hubStore,
+                                            foreground = foreground.takeIf { fgMachine != null },
+                                            fgMachine = fgMachine,
+                                            fgKey = fgKey,
+                                            fgStore = fgStore,
+                                            showProjects = projectsShowing || appPanel != null,
+                                            draftStore = draftStore,
+                                            tabPrefs = tabPrefs,
+                                            onOpenProjects = { showProjects = true },
+                                            projectsPull = projectsReveal,
+                                            onOpenThread = showThread,
+                                            onOpenForeground = openForeground,
+                                            onDiscardDraft = discardDraft,
+                                            onCloseForeground = closeForeground,
+                                            onStarted = { host, thread -> setForeground(OpenForeground.Thread(host, thread)) },
+                                            onNewThreadStaysOpen = { newThreadStaysOpen = it },
+                                            onProject = syncProject,
                                         )
                                     }
-                                }
-                            } else {
-                                saveable.SaveableStateProvider("home") {
-                                    HomePane(
-                                        pane = pane,
-                                        machines = machines,
-                                        projectOpen = projectOpen,
-                                        hubKey = hubKey,
-                                        hubStore = hubStore,
-                                        foreground = foreground.takeIf { fgMachine != null },
-                                        fgMachine = fgMachine,
-                                        fgKey = fgKey,
-                                        fgStore = fgStore,
-                                        showProjects = showProjects,
-                                        draftStore = draftStore,
-                                        tabPrefs = tabPrefs,
-                                        onOpenProjects = { showProjects = true },
-                                        projectsPull = projectsReveal,
-                                        onOpenThread = showThread,
-                                        onOpenForeground = openForeground,
-                                        onDiscardDraft = discardDraft,
-                                        onCloseForeground = closeForeground,
-                                        onStarted = { host, thread -> setForeground(OpenForeground.Thread(host, thread)) },
-                                        onNewThreadStaysOpen = { newThreadStaysOpen = it },
-                                        onProject = syncProject,
+                                },
+                            )
+                        }
+                        if (appPanel != null) {
+                            val (machine, open) = appPanel
+                            // Registered before AppPanelScreen so an in-panel detail back
+                            // button wins over closing the link panel.
+                            BackHandler(onBack = closePanel)
+                            key(panelKey) {
+                                CompositionLocalProvider(
+                                    LocalViewModelStoreOwner provides panelStore,
+                                    LocalHostId provides machine.hostId,
+                                ) {
+                                    AppPanelScreen(
+                                        machine = machine,
+                                        show = open.show,
+                                        fallbackTitle = open.title,
+                                        showMacName = machines.size > 1,
+                                        showNotices = true,
+                                        props = open.props,
+                                        project = open.project,
+                                        onClose = closePanel,
                                     )
                                 }
                             }
-                        }
-                        ProjectsOverlay(visible = showProjects, reveal = projectsReveal, onDismiss = { showProjects = false }) {
-                            MachinesDrawer(
-                                machines = machines,
-                                active = active,
-                                currentProject = currentProject,
-                                currentPanel = currentPanel,
-                                onSelectMac = hub::select,
-                                onOpenProject = showProject,
-                                onOpenThread = showThread,
-                                onOpenPanel = showPanel,
-                                onAddMac = { backStack.add(AddMacKey) },
-                                onOpenSettings = { backStack.add(SettingsKey) },
-                                showNotices = showProjects,
-                            )
                         }
                     }
                 }
@@ -716,10 +748,12 @@ private fun HomePane(
     }
     SlidingPane(
         state = pane,
-        backOpensDrawer = true,
+        backOpensDrawer = projectOpen != null,
         canOpenPanels = threadPanels?.panels?.isNotEmpty() == true,
+        hasDrawer = projectOpen != null,
         hasContent = hasContent,
         fullWidthDrawer = true,
+        handleBack = !showProjects,
         pastDrawer = projectsPull,
         showContentLabel = stringResource(
             if (foreground is OpenForeground.NewThread) R.string.action_back_to_draft else R.string.action_back_to_thread,
@@ -773,8 +807,6 @@ private fun HomePane(
                         )
                     }
                 }
-            } else {
-                NoProjectPane(onOpenDrawer = onOpenProjects)
             }
         },
         panels = {
@@ -788,13 +820,16 @@ private fun HomePane(
                         val panelsVm = threadPanelsViewModel(fgMachine, tp.projectPath)
                         PanelsPane(
                             machine = fgMachine,
+                            projectPath = tp.projectPath,
                             projectName = tp.projectName,
                             projectInfo = tp.projectInfo,
                             threadId = foreground.threadId,
                             panels = tp.panels,
                             catalogLoaded = tp.catalogLoaded,
+                            tabPrefs = tabPrefs,
                             host = panelsVm.host,
                             onClose = { pane.animatePanels(false) },
+                            docked = pane.sideBySide,
                             handleBack = !showProjects && !pane.sideBySide && pane.panelsOpen && !pane.drawerOpen,
                             visible = !showProjects && !pane.drawerOpen && pane.panelsOpen,
                         )
@@ -818,10 +853,15 @@ private fun HomePane(
                             val panelsHost = tp?.projectPath?.takeIf { it.isNotEmpty() }
                                 ?.let { threadPanelsViewModel(fgMachine, it).host }
                             val hasSubthreadsTab = tp?.panels?.any { it.show == SUBTHREADS_PANEL } == true
+                            val fgBack: () -> Unit = if (projectOpen != null) {
+                                { pane.animateDrawer(true) }
+                            } else {
+                                onOpenProjects
+                            }
                             ThreadScreen(
                                 fgMachine,
                                 foreground.threadId,
-                                onBack = { pane.animateDrawer(true) },
+                                onBack = fgBack,
                                 showNotices = !showProjects && !pane.drawerOpen,
                                 panelsAvailable = available,
                                 panelsOpen = pane.panelsOpen,
@@ -847,7 +887,7 @@ private fun HomePane(
                             archiveGen = foreground.archiveGen,
                             title = foreground.title,
                             archivedAt = foreground.archivedAt,
-                            onBack = { pane.animateDrawer(true) },
+                            onBack = if (projectOpen != null) ({ pane.animateDrawer(true) }) else onOpenProjects,
                             // Live again: the same thread, now followed, with its composer.
                             onRestored = { onStarted(fgMachine.hostId, foreground.threadId) },
                             onDeleted = onCloseForeground,
@@ -858,7 +898,7 @@ private fun HomePane(
                             foreground.project,
                             draftId = foreground.draftId,
                             focusReady = settled,
-                            onBack = { pane.animateDrawer(true) },
+                            onBack = if (projectOpen != null) ({ pane.animateDrawer(true) }) else onOpenProjects,
                             onDiscard = { onDiscardDraft(foreground.draftId) },
                             onStarted = { thread -> onStarted(fgMachine.hostId, thread) },
                             onMustStayOpenChange = onNewThreadStaysOpen,
@@ -915,106 +955,155 @@ private fun rememberThreadPanels(machine: Machine, threadId: String, onProject: 
 }
 
 /**
- * The Projects drawer (Macs, threads needing input, app panels, projects)
- * sliding in from the left over everything, a scrim beside it. A tap on the
- * scrim, Back or a swipe left closes it.
+ * Full-page linear stack of the Projects root screen (left) underneath the
+ * Project Hub + Thread shell (right). Dragging right on the Project Hub slides
+ * it completely off to the right to reveal Projects; tapping a project or
+ * dragging left on Projects slides the hub back in from the right edge.
  */
 @Composable
-private fun ProjectsOverlay(
+private fun ProjectsStack(
     visible: Boolean,
-    reveal: ProjectsReveal,
-    onDismiss: () -> Unit,
-    content: @Composable () -> Unit,
+    hasHub: Boolean,
+    canSwipeToHub: Boolean,
+    reveal: HubReveal,
+    projects: @Composable () -> Unit,
+    hub: @Composable () -> Unit,
 ) {
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    val shown by remember(reveal) { derivedStateOf { reveal.offset > 0f } }
-    LaunchedEffect(shown) {
-        if (shown) {
+    val projectsRevealed by remember(reveal, hasHub) { derivedStateOf { !hasHub || reveal.offset > 0f } }
+    val projectsFullyOpen by remember(reveal, hasHub) {
+        derivedStateOf { !hasHub || (reveal.width > 0f && reveal.offset >= reveal.width) }
+    }
+    LaunchedEffect(projectsRevealed) {
+        if (projectsRevealed) {
             focusManager.clearFocus()
             keyboard?.hide()
         }
     }
-    BackHandler(enabled = visible, onBack = onDismiss)
-    val closeLabel = stringResource(R.string.action_close_drawer)
     val drawerTitle = stringResource(R.string.projects_drawer_title)
     val density = LocalDensity.current
-    val onDismissNow by rememberUpdatedState(onDismiss)
-    val dragState = rememberDraggableState { reveal.pull(reveal.offset + it) }
+    val canSwipeNow by rememberUpdatedState(canSwipeToHub)
+    val projectsDragState = rememberDraggableState { delta ->
+        if (canSwipeNow && (reveal.pulling || delta < 0f)) {
+            reveal.pull(reveal.offset + delta)
+        }
+    }
+    val projectsNested = remember(reveal) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.UserInput || available.x == 0f) return Offset.Zero
+                if (!reveal.pulling || reveal.offset >= reveal.width) return Offset.Zero
+                val before = reveal.offset
+                reveal.pull(before + available.x)
+                return Offset(reveal.offset - before, 0f)
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (source != NestedScrollSource.UserInput || available.x >= 0f) return Offset.Zero
+                if (!canSwipeNow || reveal.offset <= 0f) return Offset.Zero
+                val before = reveal.offset
+                reveal.pull(before + available.x)
+                return Offset(reveal.offset - before, 0f)
+            }
+
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (!reveal.pulling) return Velocity.Zero
+                reveal.release(available.x)
+                return Velocity(available.x, 0f)
+            }
+        }
+    }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val width = min((maxWidth - OVERLAY_PEEK).coerceAtLeast(0.dp), MAX_OVERLAY)
-        val widthPx = with(density) { width.toPx() }
-        reveal.flingPx = with(density) { OVERLAY_FLING.toPx() }
-        SideEffect { reveal.layout(widthPx, visible) }
-        LaunchedEffect(visible) { reveal.animateTo(visible) }
-        if (shown) {
+        val widthPx = with(density) { maxWidth.toPx() }
+        val flingPx = with(density) { STACK_FLING.toPx() }
+        val targetOpen = visible || !hasHub
+        SideEffect {
+            reveal.flingPx = flingPx
+            reveal.layout(widthPx, targetOpen)
+        }
+        LaunchedEffect(targetOpen) { reveal.animateTo(targetOpen, cancelPull = true) }
+
+        // Root layer: Projects screen (full page, underneath the hub).
+        Box(
+            Modifier
+                .fillMaxSize()
+                .then(if (projectsRevealed) Modifier else Hidden)
+                .drawWithContent { if (!hasHub || reveal.offset > 0f) drawContent() }
+                .semantics { paneTitle = drawerTitle }
+                .nestedScroll(projectsNested)
+                .draggable(
+                    state = projectsDragState,
+                    orientation = Orientation.Horizontal,
+                    enabled = canSwipeToHub && (visible || projectsRevealed || reveal.pulling),
+                    onDragStopped = { velocity -> if (reveal.pulling) reveal.release(velocity) },
+                ),
+        ) { projects() }
+
+        // Foreground layer: Project Hub (+ Thread + Thread Panels), sliding over Projects.
+        if (hasHub) {
             Box(
                 Modifier
                     .fillMaxSize()
-                    .drawBehind { drawRect(Color.Black.copy(alpha = OVERLAY_SCRIM * reveal.fraction)) }
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onDismiss,
-                    )
-                    .clearAndSetSemantics {
-                        contentDescription = closeLabel
-                        role = Role.Button
-                        onClick {
-                            onDismissNow()
-                            true
+                    .offset { IntOffset(reveal.offset.roundToInt(), 0) }
+                    .then(if (projectsFullyOpen) Hidden else Modifier)
+                    .drawWithContent { if (reveal.width == 0f || reveal.offset < reveal.width) drawContent() }
+                    .drawBehind {
+                        val edge = STACK_EDGE.toPx()
+                        val shade = 0.28f * (reveal.fraction * 4f).coerceAtMost(1f)
+                        if (shade > 0f && reveal.offset < reveal.width) {
+                            drawRect(
+                                Brush.horizontalGradient(
+                                    listOf(Color.Transparent, Color.Black.copy(alpha = shade)),
+                                    startX = -edge,
+                                    endX = 0f,
+                                ),
+                                topLeft = Offset(-edge, 0f),
+                                size = Size(edge, size.height),
+                            )
                         }
                     },
-            )
+            ) { hub() }
         }
-        // Composed while shut too, so a pull only moves it: building it as the
-        // finger starts would stall the first frames.
-        Box(
-            Modifier
-                .offset { IntOffset((reveal.offset - reveal.width).roundToInt(), 0) }
-                .then(if (shown) Modifier else Hidden)
-                .drawWithContent { if (reveal.offset > 0f) drawContent() }
-                .width(width)
-                .fillMaxHeight()
-                .shadow(16.dp)
-                .semantics { paneTitle = drawerTitle }
-                .draggable(
-                    state = dragState,
-                    orientation = Orientation.Horizontal,
-                    onDragStopped = { velocity -> reveal.release(velocity) },
-                ),
-        ) { content() }
     }
 }
 
 /**
- * Where the Projects drawer sits: [offset] px out of [width], following the
- * finger while it's pulled (from the Project Hub, or pushed back on the
- * drawer itself) and springing to open or shut when let go.
+ * Where the Project Hub sits over the Projects screen: [offset] px right of
+ * resting (`0`: hub on screen, [width]: hub slid completely off to the right
+ * revealing Projects underneath). Follows the finger on swipes in either
+ * direction and springs to open or shut when let go.
  */
 @Stable
-private class ProjectsReveal(
+internal class HubReveal(
     private val scope: CoroutineScope,
-    /** A let-go pull decided the drawer's state. */
+    /** A let-go pull decided whether Projects is revealed. */
     private val onSettle: (open: Boolean) -> Unit,
 ) : PastDrawer {
     override var width by mutableFloatStateOf(0f)
         private set
     var offset by mutableFloatStateOf(0f)
         private set
-    override var pulling = false
+    override var pulling by mutableStateOf(false)
         private set
     var flingPx = 0f
     private var anim: Job? = null
     private var goal = 0f
 
-    /** How far out: 0 shut, 1 open. */
+    /** How far Projects is revealed: 0 hidden (hub showing), 1 fully revealed. */
     val fraction: Float get() = if (width > 0f) (offset / width).coerceIn(0f, 1f) else 0f
 
     fun layout(widthPx: Float, open: Boolean) {
         if (widthPx == width) return
         width = widthPx
-        if (!pulling && anim?.isActive != true) offset = if (open) widthPx else 0f
+        if (!pulling) {
+            anim?.cancel()
+            goal = if (open) widthPx else 0f
+            offset = goal
+        } else {
+            anim?.cancel()
+            offset = offset.coerceIn(0f, widthPx)
+        }
     }
 
     override fun pull(px: Float) {
@@ -1034,7 +1123,8 @@ private class ProjectsReveal(
         onSettle(open)
     }
 
-    fun animateTo(open: Boolean, velocity: Float = 0f) {
+    fun animateTo(open: Boolean, velocity: Float = 0f, cancelPull: Boolean = false) {
+        if (cancelPull) pulling = false
         if (pulling) return
         val target = if (open) width else 0f
         // Already springing there (from a fling): keep its speed.
@@ -1050,10 +1140,8 @@ private class ProjectsReveal(
     }
 }
 
-private val OVERLAY_PEEK = 52.dp
-private val MAX_OVERLAY = 360.dp
-private const val OVERLAY_SCRIM = 0.45f
-private val OVERLAY_FLING = 400.dp
+private val STACK_EDGE = 14.dp
+private val STACK_FLING = 400.dp
 
 /** The Keystore didn't answer at start: the pairing is kept, try again. */
 @Composable

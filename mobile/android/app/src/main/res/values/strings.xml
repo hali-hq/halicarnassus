@@ -314,11 +314,9 @@
     <string name="mode_full_access">Full access</string>
     <string name="mode_full_access_body">Never asks</string>
     <!-- The drawer: Macs, their projects and threads, and the conversation over it. -->
-    <string name="action_open_navigation">Open drawer</string>
     <string name="action_close_drawer">Close drawer</string>
     <string name="action_open_panels">Open panels</string>
     <string name="action_close_panels">Close panels</string>
-    <string name="drawer_panels">Panels</string>
     <string name="panels_title">Panels</string>
     <string name="panels_loading">Loading panels…</string>
     <string name="panels_loading_one">Loading %1$s…</string>
@@ -353,8 +351,6 @@
         <item quantity="one">%1$s · %2$d running</item>
         <item quantity="other">%1$s · %2$d running</item>
     </plurals>
-    <string name="hub_no_project">Pick a project</string>
-    <string name="hub_no_project_body">Open the drawer to choose a project on any of your computers.</string>
     <string name="hub_tab_threads">Threads</string>
     <string name="hub_tab_more">More</string>
     <string name="hub_tabs">Project tabs</string>
@@ -387,16 +383,22 @@
         <item quantity="other">Expand %d hidden subthreads</item>
     </plurals>
     <string name="hub_new_thread">New thread</string>
+    <string name="action_back_to_projects">Back to projects</string>
     <string name="action_back_to_project">Back to project</string>
     <string name="action_back_to_thread">Back to conversation</string>
     <string name="action_back_to_draft">Back to new thread</string>
+    <string name="projects_tabs">Projects tabs</string>
+    <string name="projects_more_title">More in %1$s</string>
+    <string name="projects_needs_input">Projects, some need your input</string>
+    <string name="projects_unseen">Projects, some have finished</string>
+    <string name="thread_panels_tabs">Conversation panels</string>
+    <string name="thread_panels_more_title">More panels</string>
     <string name="action_discard_draft">Discard draft</string>
     <string name="draft_discarded">Draft discarded</string>
     <string name="action_undo">Undo</string>
     <string name="projects_drawer_title">Projects</string>
     <string name="draft_badge">Draft</string>
     <string name="draft_new_thread">Not started</string>
-    <string name="hub_switch_project">Switch project</string>
     <string name="hub_no_matches">No matching threads</string>
     <string name="hub_threads_needs_input">Threads, some need your input</string>
     <string name="hub_threads_unseen">Threads, some have finished</string>

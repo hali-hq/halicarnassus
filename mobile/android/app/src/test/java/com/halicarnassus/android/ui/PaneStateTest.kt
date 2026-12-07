@@ -41,10 +41,9 @@ class PaneStateTest {
     fun dragLeftOpensPanelsAndClampsWithoutCrossingIntoDrawer() {
         val s = state(drawerOpen = false, panelsOpen = false, canOpenPanels = true)
         s.beginDrag()
-        // Negative screen delta drags conversation left, increasing panelsOffset.
+        // Negative screen delta pulls Panels in from the right over the conversation.
         assertEquals(-140f, s.dragBy(-140f), 0.01f)
         assertEquals(140f, s.panelsOffset, 0.01f)
-        assertEquals(-140f, s.offset, 0.01f)
         assertEquals(0f, s.drawerOffset, 0.01f)
         // Pulling back right past zero clamps cleanly at 0 instead of crossing into Drawer.
         assertEquals(140f, s.dragBy(300f), 0.01f)
@@ -101,16 +100,17 @@ class PaneStateTest {
 
     @Test
     fun foldUnfoldKeepsPanelsOpenAndAllowsDrawerSimultaneouslyInSideBySide() {
-        // Start on Fold cover screen (compact) with Panels open.
+        // Start on Fold cover screen (compact) with Panels open full-page over the conversation.
         val s = state(drawerOpen = false, panelsOpen = true, drawerPx = 310f, panelsPx = 310f, sideBySide = false)
         assertTrue(s.panelsOpen)
-        assertEquals(-310f, s.offset, 0.01f)
+        assertEquals(310f, s.panelsOffset, 0.01f)
+        assertEquals(0f, s.drawerOffset, 0.01f)
 
         // Unfold to Fold inner screen (side-by-side): Panels stays open, conversation offset is 0 (no scrim).
         s.setGeometry(drawerPx = 440f, panelsPx = 320f, sideBySide = true, canOpenPanels = true)
         assertTrue(s.panelsOpen)
         assertEquals(320f, s.panelsOffset, 0.01f)
-        assertEquals(0f, s.offset, 0.01f)
+        assertEquals(0f, s.drawerOffset, 0.01f)
 
         // Opening drawer in side-by-side keeps panelsOpen true.
         s.animateDrawer(true)
@@ -252,5 +252,144 @@ class PaneStateTest {
         s.beginDrag()
         s.dragBy(100f)
         assertEquals(0f, s.overswipe, 0.01f)
+    }
+
+    @Test
+    fun snapToContentSkipsAppearSlideWhenContentAppears() {
+        val s = state(drawerOpen = true)
+        s.setGeometry(drawerPx = 412f, panelsPx = 412f, sideBySide = false, canOpenPanels = false, hasContent = false)
+        s.snapToContent()
+        assertFalse(s.drawerOpen)
+        s.setGeometry(drawerPx = 412f, panelsPx = 412f, sideBySide = false, canOpenPanels = false, hasContent = true, fullPx = 412f)
+        assertFalse(s.drawerOpen)
+        assertEquals(0f, s.drawerOffset, 0.01f)
+    }
+
+    @Test
+    fun dragPastDrawerWorksOnlyWhenDrawerIsFullyOpen() {
+        val s = state(drawerOpen = false)
+        assertEquals(0f, s.dragPastDrawer(80f, overswipeMax = 412f), 0.01f)
+        assertEquals(0f, s.overswipe, 0.01f)
+
+        val open = state(drawerOpen = true)
+        assertEquals(120f, open.dragPastDrawer(120f, overswipeMax = 412f), 0.01f)
+        assertEquals(120f, open.overswipe, 0.01f)
+        assertEquals(-120f, open.dragPastDrawer(-200f, overswipeMax = 412f), 0.01f)
+        assertEquals(0f, open.overswipe, 0.01f)
+    }
+
+    @Test
+    fun snapToContentKeepsDockedPanelsOnWideScreensAndClosesOnCompact() {
+        val wide = state(drawerOpen = true, panelsOpen = false, sideBySide = true, canOpenPanels = true)
+        wide.animatePanels(true)
+        assertTrue(wide.panelsOpen)
+        wide.snapToContent()
+        assertFalse(wide.drawerOpen)
+        assertEquals(0f, wide.drawerOffset, 0.01f)
+        assertTrue(wide.panelsOpen)
+
+        val compact = state(drawerOpen = false, panelsOpen = true, sideBySide = false, canOpenPanels = true)
+        compact.snapToContent()
+        assertFalse(compact.panelsOpen)
+        assertEquals(0f, compact.panelsOffset, 0.01f)
+    }
+
+    @Test
+    fun draggingDrawerAllTheWayToZeroStillLocksAxisForSettle() {
+        val s = state(drawerOpen = true, drawerPx = 360f)
+        assertEquals(-360f, s.dragBy(-400f), 0.01f)
+        assertEquals(0f, s.drawerOffset, 0.01f)
+        assertEquals(DragAxis.Drawer, s.dragAxis)
+        s.settle(velocity = 0f, flingPx = 400f)
+        assertFalse(s.drawerOpen)
+        assertEquals(DragAxis.None, s.dragAxis)
+    }
+
+    @Test
+    fun pullingRightWithNoDrawerDelegatesDirectlyToPastDrawer() {
+        val s = state(drawerOpen = false, panelsOpen = false, drawerPx = 0f, panelsPx = 360f)
+        s.beginDrag()
+        s.dragBy(120f, overswipeMax = 360f)
+        assertEquals(120f, s.overswipe, 0.01f)
+        // With compact Panels open, dragging right closes Panels instead of pulling pastDrawer.
+        val withPanels = state(drawerOpen = false, panelsOpen = true, drawerPx = 0f, panelsPx = 360f)
+        withPanels.beginDrag()
+        withPanels.dragBy(120f, overswipeMax = 360f)
+        assertEquals(0f, withPanels.overswipe, 0.01f)
+        assertEquals(240f, withPanels.panelsOffset, 0.01f)
+    }
+
+    @Test
+    fun sideBySideHubWithDockedPanelsOpenStillPullsProjects() {
+        val s = state(drawerOpen = false, panelsOpen = true, drawerPx = 707f, panelsPx = 311f, sideBySide = true)
+        // Open drawer while docked panels stay at full width (simulates returning to hub on Fold).
+        s.beginDrag()
+        s.dragBy(707f)
+        s.settle(velocity = 0f, flingPx = 400f)
+        assertTrue(s.drawerOpen)
+        assertEquals(707f, s.drawerOffset, 0.01f)
+        assertTrue(s.panelsOpen)
+        assertEquals(311f, s.panelsOffset, 0.01f)
+
+        s.beginDrag()
+        s.dragBy(140f, overswipeMax = 707f)
+        assertEquals(140f, s.overswipe, 0.01f)
+        s.clearOverswipe()
+
+        assertEquals(90f, s.dragPastDrawer(90f, overswipeMax = 707f), 0.01f)
+        assertEquals(90f, s.overswipe, 0.01f)
+    }
+
+    @Test
+    fun removingDrawerWhileOpenForcesDrawerClosed() {
+        val s = state(drawerOpen = true, drawerPx = 360f)
+        assertTrue(s.drawerOpen)
+        s.setGeometry(drawerPx = 0f, panelsPx = 360f, sideBySide = false, canOpenPanels = false, hasContent = true)
+        assertFalse(s.drawerOpen)
+        assertEquals(0f, s.drawerOffset, 0.01f)
+    }
+
+    @Test
+    fun hubRevealLayoutResetsToTargetWidthAndCancelPullUnsticksAnimateTo() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var settled: Boolean? = null
+        val reveal = HubReveal(scope) { settled = it }
+        reveal.flingPx = 400f
+        reveal.layout(400f, open = true)
+        assertEquals(400f, reveal.offset, 0.01f)
+
+        // Rotation / unfold while open snaps cleanly to the new width.
+        reveal.layout(700f, open = true)
+        assertEquals(700f, reveal.offset, 0.01f)
+
+        // If a nested-scroll pull is orphaned without release, animateTo(cancelPull = true) clears it.
+        reveal.pull(500f)
+        assertTrue(reveal.pulling)
+        reveal.animateTo(false, cancelPull = true)
+        assertFalse(reveal.pulling)
+        assertEquals(null, settled)
+    }
+
+    @Test
+    fun hubRevealFollowsPullAndSettlesByVelocityOrHalfway() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var settled: Boolean? = null
+        val reveal = HubReveal(scope) { settled = it }
+        reveal.flingPx = 400f
+        reveal.layout(400f, open = false)
+        assertEquals(0f, reveal.offset, 0.01f)
+
+        // Pulling right past halfway settles open (Projects revealed).
+        reveal.pull(250f)
+        assertTrue(reveal.pulling)
+        assertEquals(250f, reveal.offset, 0.01f)
+        reveal.release(velocity = 0f)
+        assertFalse(reveal.pulling)
+        assertEquals(true, settled)
+
+        // From Projects open, flinging left settles closed (Project Hub shown).
+        reveal.pull(360f)
+        reveal.release(velocity = -900f)
+        assertEquals(false, settled)
     }
 }

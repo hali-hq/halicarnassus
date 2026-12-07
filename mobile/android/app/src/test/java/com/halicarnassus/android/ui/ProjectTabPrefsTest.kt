@@ -140,4 +140,35 @@ class ProjectTabPrefsTest {
         assertEquals(emptySet<String>(), again.expandedThreads(again.values.value, "mac-2"))
         assertTrue(backing.isEmpty())
     }
+
+    @Test
+    fun appAndThreadTabOrdersPersistAndClearOnUnpair() {
+        val backing = mutableMapOf<String, String>()
+        val first = prefs(backing)
+        val appDefault = listOf(PROJECTS_TAB, tasks, notes)
+        val threadDefault = listOf(files, git)
+        first.setAppOrder("mac-1", listOf(notes, PROJECTS_TAB, tasks), appDefault)
+        first.setThreadOrder("mac-1", "/repo/a", listOf(git, files), threadDefault)
+        first.setAppOrder("mac-2", listOf(tasks, PROJECTS_TAB, notes), appDefault)
+        first.setThreadOrder("mac-2", "/repo/a", listOf(git, files), threadDefault)
+
+        val again = prefs(backing)
+        val values = again.values.value
+        assertEquals(listOf(notes, PROJECTS_TAB, tasks), again.appOrder(values, "mac-1"))
+        assertEquals(listOf(git, files), again.threadOrder(values, "mac-1", "/repo/a"))
+        assertEquals(emptyList<String>(), again.threadOrder(values, "mac-1", "/repo/b"))
+
+        // Resetting to default removes the stored keys.
+        again.setAppOrder("mac-1", appDefault, appDefault)
+        again.setThreadOrder("mac-1", "/repo/a", threadDefault, threadDefault)
+        assertEquals(emptyList<String>(), again.appOrder(again.values.value, "mac-1"))
+        assertEquals(emptyList<String>(), again.threadOrder(again.values.value, "mac-1", "/repo/a"))
+        assertFalse(backing.keys.any { "mac-1" in it })
+
+        // Unpairing mac-2 removes both its app and thread orders.
+        again.retainHosts(setOf("mac-1"))
+        assertEquals(emptyList<String>(), again.appOrder(again.values.value, "mac-2"))
+        assertEquals(emptyList<String>(), again.threadOrder(again.values.value, "mac-2", "/repo/a"))
+        assertTrue(backing.isEmpty())
+    }
 }

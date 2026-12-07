@@ -282,15 +282,15 @@ wait_for "NEEDS INPUT.*" 10
 wait_for "Pick an auth method"
 grep -q 'pairing code on the Mac' "$OUT/fake-host.log" || fail "the Mac never saw the pairing"
 
-# Opens project $1's hub from the Projects drawer (sliding a conversation
-# away to its hub and opening the drawer first, if need be).
+# Opens project $1's hub from the Projects screen (sliding a conversation
+# away to its hub and returning to Projects first, if need be).
 open_project() {
   if views | grep -qE '^Back to project\|'; then
     tap "Back to project"
-    wait_for "Open drawer" 5
+    wait_for "Back to projects" 5
   fi
   if ! views | grep -qE '^Settings\|'; then
-    tap "Open drawer"
+    tap "Back to projects"
     wait_for "Settings" 5
   fi
   tap "$1"
@@ -395,11 +395,11 @@ for _ in $(seq 1 14); do adb shell input keyevent KEYCODE_DEL; done
 type_text "smoke held"
 tap "Send"
 wait_for "Waiting to send.*" 5
-# Back to the hub, then the Projects drawer; the message stays with the app, listed there.
+# Back to the hub, then the Projects screen; the message stays with the app, listed there.
 adb shell input keyevent KEYCODE_BACK   # the keyboard
 adb shell input keyevent KEYCODE_BACK   # the conversation slides away, to the hub
 wait_for "Search threads…" 5
-tap "Open drawer"
+tap "Back to projects"
 wait_for "Waiting to send" 5
 kill -CONT "$host_pid"
 for _ in $(seq 1 60); do grep -qi 'text: "smoke held"' "$OUT/fake-host.log" && break; sleep 1; done
@@ -454,14 +454,14 @@ views | grep -qE '^Message\|' && fail "the conversation still shows over the hub
 swipe_left
 wait_for "Message" 5
 views | grep -qE '^Search threads…\|' && fail "the hub shows under the conversation"
-# A swipe right anywhere on it shows the hub too, and the hub's menu the Projects drawer.
+# A swipe right anywhere on it shows the hub too, and swiping right on the hub reveals Projects.
 swipe_right
 wait_for "Search threads…" 5
-tap "Open drawer"
+swipe_right
 wait_for "Settings" 5
-adb shell input keyevent KEYCODE_BACK   # Back closes the Projects drawer
+swipe_left
 wait_for "Search threads…" 5
-views | grep -qE '^Settings\|' && fail "the Projects drawer still shows after Back"
+views | grep -qE '^Settings\|' && fail "the Projects screen still shows after swiping left"
 
 echo "== a thread's draft survives checking Tasks"
 tap "Add a dark theme"
@@ -549,7 +549,7 @@ hide_keyboard
 swipe_right
 wait_for "Search threads…" 5
 wait_gone "smoke draft" 5
-tap "Open drawer"
+tap "Back to projects"
 wait_for "Settings" 5
 
 echo "== a second Mac"
@@ -594,7 +594,7 @@ wait_for "Message" 60                  # the turn ended
 hide_keyboard
 adb shell input keyevent KEYCODE_BACK   # the conversation slides away, to the hub
 wait_for "Search threads…" 5
-tap "Open drawer"
+tap "Back to projects"
 wait_for "Settings" 5
 # Switching Macs in the header dropdown shows the first one's projects again.
 tap "Switch computer, .*"

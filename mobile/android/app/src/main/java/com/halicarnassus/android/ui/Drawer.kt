@@ -1,5 +1,7 @@
 package com.halicarnassus.android.ui
 
+import android.view.HapticFeedbackConstants
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
@@ -9,45 +11,49 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.GridView
+import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -59,6 +65,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.pluralStringResource
@@ -76,17 +83,20 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.halicarnassus.android.R
 import com.halicarnassus.android.data.Machine
 import com.halicarnassus.core.ConnectionState
-import com.halicarnassus.core.PanelInfo
+import com.halicarnassus.core.PanelScope
 import com.halicarnassus.core.ProjectInfo
 import com.halicarnassus.core.ThreadInfo
+import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 
 /** The conversation on screen: a thread on one Mac. */
 data class OpenThread(val hostId: String, val thread: String)
 
 /**
- * A plugin panel open full screen in the conversation's place: an app-wide one from
- * the drawer, or the panel a tapped web link opens in ([link], mounted with [props]
- * and, for a project panel, [project]).
+ * A plugin panel open full screen for a tapped web link ([link], mounted with
+ * [props] and, for a project panel, [project]).
  */
 data class OpenAppPanel(
     val hostId: String,
@@ -101,40 +111,159 @@ data class OpenAppPanel(
 data class OpenProject(val hostId: String, val path: String)
 
 /**
- * The drawer under the Project Hub: threads waiting on the user (when any),
- * full-width app-wide panels (when any) and the Mac's projects, with a
- * header dropdown switcher for paired Macs and Settings at the top right.
+ * The root Projects screen under the Project Hub: a header dropdown switcher
+ * for paired Macs and Settings at the top right, the Projects list (with
+ * threads waiting on the user and pending sends at the top), and the Mac's
+ * app-wide panels switched with a floating capsule tab bar at the bottom
+ * (hidden when the Mac has no app-wide panels).
  */
 @Composable
 fun MachinesDrawer(
     machines: List<Machine>,
     active: String?,
     currentProject: OpenProject?,
-    currentPanel: OpenAppPanel?,
+    tabPrefs: ProjectTabPrefs,
+    panelsHost: PanelsHost?,
     onSelectMac: (String) -> Unit,
     onOpenProject: (OpenProject) -> Unit,
     /** A thread waiting on the user, opened over its project's hub. */
     onOpenThread: (OpenThread, project: String) -> Unit,
-    onOpenPanel: (OpenAppPanel) -> Unit,
     onAddMac: () -> Unit,
     onOpenSettings: () -> Unit,
-    /** The drawer is what shows: say here what the Mac reports (a send that failed). */
+    /** This screen is what shows: say here what the Mac reports and handle Back. */
     showNotices: Boolean,
 ) {
     val colors = HalTheme.colors
+    val density = LocalDensity.current
+    val view = LocalView.current
     val machine = machines.firstOrNull { it.hostId == active }
+    val appPanels = machine?.appPanels?.collectAsStateWithLifecycle()?.value.orEmpty()
+    val connection = machine?.connection?.collectAsStateWithLifecycle()?.value ?: ConnectionState.NotPaired
+    val pairing = machine?.pairing?.collectAsStateWithLifecycle()?.value
+    val prefValues by tabPrefs.values.collectAsStateWithLifecycle()
+
+    val panelsByKey = remember(appPanels) { appPanels.associateBy { it.show } }
+    val defaultOrder = remember(appPanels) { listOf(PROJECTS_TAB) + appPanels.map { it.show } }
+    val order = remember(prefValues, defaultOrder, machine?.hostId) {
+        if (machine == null) {
+            defaultOrder
+        } else {
+            resolveTabOrder(tabPrefs.appOrder(prefValues, machine.hostId), defaultOrder)
+        }
+    }
+    val split = remember(order) { splitTabs(order) }
+    val barVisible = appPanels.isNotEmpty()
+    val selectedTab = panelsHost?.selectedShow?.takeIf { it in order } ?: PROJECTS_TAB
+    val selectedPanel = panelsByKey[selectedTab]
+    val selectTab: (String) -> Unit = { tab ->
+        HalHaptics.click(view)
+        panelsHost?.selectedShow = tab
+    }
+
+    var showMore by rememberSaveable { mutableStateOf(false) }
+    var showCustomize by rememberSaveable { mutableStateOf(false) }
+    var showPanelCommands by rememberSaveable { mutableStateOf(false) }
+    val selectedPanelHandle = selectedPanel?.let { panelsHost?.liveHandle(panelMountKey(it.show, PanelScope.APP, null)) }
+    val panelCommandsFlow = remember(machine, selectedPanelHandle) {
+        if (machine != null && selectedPanelHandle != null) machine.commandsFor(selectedPanelHandle) else null
+    }
+    val panelCommands = panelCommandsFlow?.collectAsStateWithLifecycle()?.value.orEmpty()
+    var lastCommandHandle by remember { mutableStateOf(selectedPanelHandle) }
+    LaunchedEffect(selectedPanelHandle) {
+        if (selectedPanelHandle != lastCommandHandle) {
+            lastCommandHandle = selectedPanelHandle
+            showPanelCommands = false
+        }
+    }
+    LaunchedEffect(panelCommands.isEmpty()) {
+        if (panelCommands.isEmpty()) showPanelCommands = false
+    }
+    val imeInsets = WindowInsets.ime
+    val imeVisible by remember(density, imeInsets) { derivedStateOf { imeInsets.getBottom(density) > 0 } }
+    val openCustomize = {
+        showMore = false
+        showCustomize = true
+    }
+
+    // Only emit when the coarse attention bucket changes so transcript/status ticks
+    // on the active Mac don't recompose this screen while it sits hidden under the hub.
+    val attentionFlow = remember(machine) {
+        machine?.threads
+            ?.map { map ->
+                when {
+                    map.values.any { it.needsInput } -> TabAttention.NEEDS_INPUT
+                    map.values.any { it.unseen } -> TabAttention.UNSEEN
+                    else -> TabAttention.NONE
+                }
+            }
+            ?.distinctUntilChanged()
+            ?: flowOf(TabAttention.NONE)
+    }
+    val projectsAttention by attentionFlow.collectAsStateWithLifecycle(TabAttention.NONE)
+    val projectsTabLabel = stringResource(R.string.drawer_projects)
+    val projectsAttentionCd = when (projectsAttention) {
+        TabAttention.NEEDS_INPUT -> stringResource(R.string.projects_needs_input)
+        TabAttention.UNSEEN -> stringResource(R.string.projects_unseen)
+        TabAttention.NONE -> null
+    }
+    val tabItemsByKey: Map<String, FloatingTabItem> = remember(
+        order,
+        panelsByKey,
+        machine,
+        projectsTabLabel,
+        projectsAttention,
+        projectsAttentionCd,
+    ) {
+        order.associateWith { key ->
+            val panel = panelsByKey[key]
+            if (key == PROJECTS_TAB || panel == null || machine == null) {
+                FloatingTabItem(
+                    key = key,
+                    label = projectsTabLabel,
+                    attention = projectsAttention,
+                    attentionDescription = projectsAttentionCd,
+                    icon = { tint, size ->
+                        Icon(Icons.Outlined.Folder, null, tint = tint, modifier = Modifier.size(size))
+                    },
+                )
+            } else {
+                FloatingTabItem(
+                    key = key,
+                    label = panel.title,
+                    icon = { tint, size -> PanelIcon(machine, panel.icon, tint = tint, size = size) },
+                )
+            }
+        }
+    }
+    val barTabs = remember(split, tabItemsByKey) { split.bar.mapNotNull { tabItemsByKey[it] } }
+    val overflowTabs = remember(split, tabItemsByKey) { split.overflow.mapNotNull { tabItemsByKey[it] } }
+
     val snackbar = remember { SnackbarHostState() }
     LaunchedEffect(machine, showNotices) {
         if (machine != null && showNotices) machine.notices.collect { snackbar.showSnackbar(it) }
     }
-    Box(Modifier.fillMaxSize().background(colors.appBg)) {
-        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+
+    var widthDp by remember { mutableFloatStateOf(0f) }
+    var heightDp by remember { mutableFloatStateOf(0f) }
+
+    Box(Modifier.fillMaxSize().halCanvasBackground(colors)) {
+        Column(Modifier.fillMaxSize()) {
             MacSwitcherHeader(
                 machines = machines,
                 active = machine,
                 drawerOpen = showNotices,
+                canCustomize = barVisible,
+                hasPanelCommands = selectedPanel != null && panelCommands.isNotEmpty(),
                 onSelectMac = onSelectMac,
                 onAddMac = onAddMac,
+                onOpenPanelCommands = {
+                    HalHaptics.click(view)
+                    showPanelCommands = true
+                },
+                onCustomize = {
+                    HalHaptics.click(view)
+                    showCustomize = true
+                },
                 onOpenSettings = onOpenSettings,
             )
             HorizontalDivider(color = colors.border)
@@ -142,24 +271,131 @@ fun MachinesDrawer(
                 if (machine != null) {
                     key(machine.hostId) {
                         CompositionLocalProvider(LocalHostId provides machine.hostId) {
-                            MachineProjectsBody(
-                                machine = machine,
-                                currentProject = currentProject?.path?.takeIf {
-                                    currentProject.hostId == machine.hostId && currentPanel == null
-                                },
-                                currentPanelShow = currentPanel?.show?.takeIf { currentPanel.hostId == machine.hostId },
-                                onOpenProject = { onOpenProject(OpenProject(machine.hostId, it)) },
-                                onOpenThread = { thread, project -> onOpenThread(OpenThread(machine.hostId, thread), project) },
-                                onOpenPanel = { panel ->
-                                    onOpenPanel(OpenAppPanel(machine.hostId, panel.show, panel.title))
-                                },
-                            )
+                            if (selectedPanel == null || panelsHost == null) {
+                                MachineProjectsBody(
+                                    machine = machine,
+                                    currentProject = currentProject?.path?.takeIf {
+                                        currentProject.hostId == machine.hostId
+                                    },
+                                    bottomRoom = if (barVisible) FloatingBarPanelRoom else 12.dp,
+                                    onOpenProject = { onOpenProject(OpenProject(machine.hostId, it)) },
+                                    onOpenThread = { thread, project ->
+                                        onOpenThread(OpenThread(machine.hostId, thread), project)
+                                    },
+                                )
+                            } else {
+                                Column(Modifier.fillMaxSize()) {
+                                    ConnectionBanner(machine)
+                                    Box(
+                                        Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth()
+                                            .onSizeChanged { sz ->
+                                                if (sz.width > 0 && sz.height > 0) {
+                                                    val w = (sz.width / density.density).roundToInt().toFloat()
+                                                    val h = (sz.height / density.density).roundToInt().toFloat()
+                                                    if (w != widthDp) widthDp = w
+                                                    if (h != heightDp) heightDp = h
+                                                }
+                                            }
+                                            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
+                                    ) {
+                                        CompositionLocalProvider(LocalPanelVisible provides showNotices) {
+                                            MountedPanelView(
+                                                show = selectedPanel.show,
+                                                scope = PanelScope.APP,
+                                                threadId = null,
+                                                title = selectedPanel.title,
+                                                widthDp = widthDp,
+                                                heightDp = heightDp,
+                                                machine = machine,
+                                                host = panelsHost,
+                                                connection = connection,
+                                                bottomContentPadding = if (barVisible && !imeVisible) FloatingBarPanelRoom else 0.dp,
+                                                handleBack = showNotices,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
+                    }
+                }
+
+                if (barVisible && (!imeVisible || selectedPanel == null)) {
+                    BottomFade(Modifier.align(Alignment.BottomCenter))
+                }
+                Column(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(bottom = if (barVisible) FloatingBarGap else 0.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    HalSnackbarHost(snackbar, Modifier.fillMaxWidth())
+                    if (barVisible && (!imeVisible || selectedPanel == null)) {
+                        FloatingTabBar(
+                            tabs = barTabs,
+                            hasMore = split.overflow.isNotEmpty(),
+                            selectedKey = selectedTab,
+                            moreSelected = selectedTab in split.overflow,
+                            tabsLabel = stringResource(R.string.projects_tabs),
+                            onSelect = selectTab,
+                            onMore = {
+                                HalHaptics.click(view)
+                                showMore = true
+                            },
+                            onCustomize = {
+                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                showCustomize = true
+                            },
+                        )
                     }
                 }
             }
         }
-        SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).navigationBarsPadding())
+    }
+
+    if (showMore && machine != null) {
+        val macName = pairing?.hostName ?: stringResource(R.string.app_name)
+        MoreTabsSheet(
+            title = stringResource(R.string.projects_more_title, macName),
+            tabs = overflowTabs,
+            selectedKey = selectedTab,
+            onSelect = { tab ->
+                selectTab(tab)
+                showMore = false
+            },
+            onCustomize = openCustomize,
+            onDismiss = { showMore = false },
+        )
+    }
+    if (showCustomize && machine != null) {
+        CustomizeTabsSheet(
+            order = order,
+            defaultOrder = defaultOrder,
+            itemsByKey = tabItemsByKey,
+            onChange = { tabPrefs.setAppOrder(machine.hostId, it, defaultOrder) },
+            onDismiss = { showCustomize = false },
+        )
+    }
+    if (showPanelCommands && machine != null && selectedPanel != null && selectedPanelHandle != null && panelCommands.isNotEmpty()) {
+        PanelCommandsSheet(
+            title = selectedPanel.title,
+            commands = panelCommands,
+            onRun = { cmd -> machine.runViewCommand(selectedPanelHandle, cmd.name) },
+            onDismiss = { showPanelCommands = false },
+        )
+    }
+    panelsHost?.expanded?.let { current ->
+        VectorViewer(
+            scene = current.scene,
+            title = current.title,
+            copySource = current.copySource,
+            onHotspotAction = current.onHotspotAction,
+            onDismiss = panelsHost::closeVector,
+        )
     }
 }
 
@@ -180,8 +416,12 @@ private fun MacSwitcherHeader(
     machines: List<Machine>,
     active: Machine?,
     drawerOpen: Boolean,
+    canCustomize: Boolean,
+    hasPanelCommands: Boolean,
     onSelectMac: (String) -> Unit,
     onAddMac: () -> Unit,
+    onOpenPanelCommands: () -> Unit,
+    onCustomize: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val colors = HalTheme.colors
@@ -191,6 +431,7 @@ private fun MacSwitcherHeader(
     LaunchedEffect(drawerOpen) {
         if (!drawerOpen) expanded = false
     }
+    BackHandler(enabled = drawerOpen && expanded) { expanded = false }
 
     // Aggregate attention badge across non-active Macs so nothing is missed while collapsed.
     var otherNeedsInput = false
@@ -210,13 +451,18 @@ private fun MacSwitcherHeader(
     val activeName = activePairing?.hostName ?: stringResource(R.string.app_name)
     val switchCd = stringResource(R.string.cd_switch_mac, activeName)
 
-    Column(Modifier.fillMaxWidth()) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(colors.sidebarBg)
+            .statusBarsPadding(),
+    ) {
         Row(
             Modifier
                 .fillMaxWidth()
                 .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Row(
                 Modifier
@@ -235,7 +481,7 @@ private fun MacSwitcherHeader(
                     name = activeName,
                     connection = activeConnection ?: ConnectionState.NotPaired,
                     size = 32.dp,
-                    cutoutBg = colors.appBg,
+                    cutoutBg = colors.sidebarBg,
                 )
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
                     Row(
@@ -283,12 +529,32 @@ private fun MacSwitcherHeader(
                     }
                 }
             }
+            if (hasPanelCommands) {
+                IconButton(onClick = onOpenPanelCommands, modifier = Modifier.size(44.dp)) {
+                    Icon(
+                        Icons.Outlined.MoreVert,
+                        contentDescription = stringResource(R.string.action_panel_commands),
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
+            }
+            if (canCustomize) {
+                IconButton(onClick = onCustomize, modifier = Modifier.size(44.dp)) {
+                    Icon(
+                        Icons.Outlined.Tune,
+                        contentDescription = stringResource(R.string.hub_customize_tabs),
+                        tint = colors.textMuted,
+                        modifier = Modifier.size(21.dp),
+                    )
+                }
+            }
             IconButton(
                 onClick = {
                     HalHaptics.click(view)
                     onOpenSettings()
                 },
-                modifier = Modifier.size(40.dp),
+                modifier = Modifier.size(44.dp),
             ) {
                 Icon(
                     Icons.Outlined.Settings,
@@ -336,7 +602,7 @@ private fun MacSwitcherHeader(
                                 expanded = false
                                 onAddMac()
                             }
-                            .heightIn(min = 40.dp)
+                            .heightIn(min = 44.dp)
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -507,20 +773,19 @@ internal fun AttentionCountPill(count: Int, color: Color) {
 private fun MachineProjectsBody(
     machine: Machine,
     currentProject: String?,
-    currentPanelShow: String?,
+    bottomRoom: Dp,
     onOpenProject: (String) -> Unit,
     onOpenThread: (thread: String, project: String) -> Unit,
-    onOpenPanel: (PanelInfo) -> Unit,
 ) {
     val colors = HalTheme.colors
     val connection by machine.connection.collectAsStateWithLifecycle()
-    val appPanels by machine.appPanels.collectAsStateWithLifecycle()
     val projects by machine.projects.collectAsStateWithLifecycle()
     val threads by machine.threads.collectAsStateWithLifecycle()
     val pending by machine.pending.collectAsStateWithLifecycle()
     val heldOps by machine.heldOps.collectAsStateWithLifecycle()
     val rows = remember(projects, threads) { projects.associate { it.path to threadRows(it, threads) } }
     val waiting = remember(projects, threads) { needsInputThreads(projects, threads) }
+    val navBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     Column(Modifier.fillMaxSize()) {
         ConnectionBanner(machine)
         if (pending.isNotEmpty()) {
@@ -553,14 +818,14 @@ private fun MachineProjectsBody(
             HorizontalDivider(color = colors.border)
         }
         when {
-            projects.isEmpty() && appPanels.isEmpty() && connection !is ConnectionState.Connected -> Box(
+            projects.isEmpty() && connection !is ConnectionState.Connected -> Box(
                 Modifier.fillMaxSize(),
                 contentAlignment = Alignment.Center,
             ) { PulsingDot(size = 10.dp) }
-            projects.isEmpty() && appPanels.isEmpty() -> EmptyState(stringResource(R.string.projects_empty))
+            projects.isEmpty() -> EmptyState(stringResource(R.string.projects_empty))
             else -> LazyColumn(
                 Modifier.fillMaxSize(),
-                contentPadding = WindowInsets.navigationBars.asPaddingValues(),
+                contentPadding = PaddingValues(bottom = navBottom + bottomRoom),
             ) {
                 // Gone entirely (no heading, divider or padding) once nothing waits.
                 if (waiting.isNotEmpty()) {
@@ -575,42 +840,16 @@ private fun MachineProjectsBody(
                     }
                     item(key = "waiting-divider", contentType = "divider") { DrawerDivider() }
                 }
-                if (appPanels.isNotEmpty()) {
-                    item(key = "panels-heading", contentType = "heading") {
-                        DrawerHeading(stringResource(R.string.drawer_panels).uppercase())
-                    }
-                    items(appPanels, key = { "panel:${it.show}" }, contentType = { "app-panel" }) { panel ->
-                        DrawerPanelRow(
-                            machine = machine,
-                            panel = panel,
-                            iconName = panel.icon,
-                            selected = panel.show == currentPanelShow,
-                            onClick = { onOpenPanel(panel) },
-                        )
-                    }
-                    item(key = "panels-divider", contentType = "divider") { DrawerDivider() }
+                item(key = "heading", contentType = "heading") {
+                    DrawerHeading(stringResource(R.string.drawer_projects).uppercase())
                 }
-                if (projects.isNotEmpty()) {
-                    item(key = "heading", contentType = "heading") {
-                        DrawerHeading(stringResource(R.string.drawer_projects).uppercase())
-                    }
-                    items(projects, key = { "p:${it.path}" }, contentType = { "project" }) { project ->
-                        DrawerProjectRow(
-                            project = project,
-                            rows = rows[project.path].orEmpty(),
-                            selected = project.path == currentProject,
-                            onClick = { onOpenProject(project.path) },
-                        )
-                    }
-                } else if (connection is ConnectionState.Connected) {
-                    item(key = "projects-empty", contentType = "empty") {
-                        Text(
-                            stringResource(R.string.projects_empty),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.textFaint,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                        )
-                    }
+                items(projects, key = { "p:${it.path}" }, contentType = { "project" }) { project ->
+                    DrawerProjectRow(
+                        project = project,
+                        rows = rows[project.path].orEmpty(),
+                        selected = project.path == currentProject,
+                        onClick = { onOpenProject(project.path) },
+                    )
                 }
             }
         }
@@ -688,45 +927,6 @@ private fun NeedsInputRow(thread: ThreadInfo, project: ProjectInfo, onClick: () 
     }
 }
 
-@Composable
-private fun DrawerPanelRow(
-    machine: Machine,
-    panel: PanelInfo,
-    iconName: String?,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    val colors = HalTheme.colors
-    val view = LocalView.current
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 1.dp)
-            .clip(HalTheme.shapes.control)
-            .background(if (selected) colors.selection else Color.Transparent)
-            .clickable(role = Role.Button) {
-                HalHaptics.click(view)
-                onClick()
-            }
-            .heightIn(min = 46.dp)
-            .padding(horizontal = 10.dp, vertical = 6.dp)
-            .semantics { this.selected = selected },
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        PanelIconBadge(machine = machine, iconName = iconName, selected = selected)
-        Text(
-            panel.title,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (selected) colors.text else colors.text.copy(alpha = 0.92f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-    }
-}
-
 /**
  * A plugin panel's icon from the Mac (its built-in `icon` name), drawn in
  * [tint]; [fallback] (the grid icon) when it has none or it hasn't arrived.
@@ -761,24 +961,6 @@ internal fun PanelIcon(
             tint = tint,
             modifier = Modifier.size(size),
         )
-    }
-}
-
-@Composable
-private fun PanelIconBadge(
-    machine: Machine,
-    iconName: String?,
-    selected: Boolean,
-) {
-    val colors = HalTheme.colors
-    Box(
-        Modifier
-            .size(32.dp)
-            .clip(HalTheme.shapes.item)
-            .background(if (selected) colors.accentSoft else colors.surfaceHover),
-        contentAlignment = Alignment.Center,
-    ) {
-        PanelIcon(machine, iconName, tint = if (selected) colors.accent else colors.textMuted, size = 17.dp)
     }
 }
 
@@ -849,39 +1031,6 @@ private fun DrawerProjectRow(
                     modifier = Modifier.size(13.dp),
                 )
             }
-        }
-    }
-}
-
-/** The Project Hub's place with no project chosen yet: a calm pointer to the drawer. */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun NoProjectPane(onOpenDrawer: () -> Unit) {
-    val colors = HalTheme.colors
-    Box(Modifier.fillMaxSize().halCanvasBackground(colors)) {
-        Scaffold(
-            containerColor = Color.Transparent,
-            contentColor = colors.text,
-            topBar = {
-                Column {
-                    TopAppBar(
-                        colors = halTopAppBarColors(),
-                        title = {},
-                        navigationIcon = {
-                            IconButton(onClick = onOpenDrawer, modifier = Modifier.size(48.dp)) {
-                                Icon(Icons.Filled.Menu, stringResource(R.string.action_open_navigation))
-                            }
-                        },
-                    )
-                    HorizontalDivider(color = colors.border)
-                }
-            },
-        ) { padding ->
-            EmptyState(
-                stringResource(R.string.hub_no_project),
-                modifier = Modifier.padding(padding),
-                body = stringResource(R.string.hub_no_project_body),
-            )
         }
     }
 }

@@ -1,46 +1,46 @@
 package com.halicarnassus.android.ui
 
+import android.view.HapticFeedbackConstants
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
@@ -52,15 +52,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.selected
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -299,21 +295,27 @@ class PanelsViewModel(machine: Machine, project: String? = null) : ViewModel() {
 }
 
 /**
- * Right-hand project panels pane: shows the current project's opted-in phone
- * panels as tabs (or a single clean header when there is only one panel), and
- * draws the selected panel below through the shared [PluginViewTree] interpreter.
+ * Conversation panels screen (full-page on compact phones, docked side-by-side
+ * on wide screens): shows the active thread panel with a clean top bar and
+ * switches panels via a floating capsule tab bar at the bottom (hidden when
+ * there is only one panel), matching the Project Hub and Projects screens.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PanelsPane(
     machine: Machine,
+    projectPath: String,
     projectName: String,
     projectInfo: ProjectInfo?,
     threadId: String?,
     panels: List<PanelInfo>,
     catalogLoaded: Boolean,
+    tabPrefs: ProjectTabPrefs,
     host: PanelsHost,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Docked beside the conversation on wide screens (top-right X) vs full-page (top-left Back). */
+    docked: Boolean = false,
     /** Whether Android system Back should step back inside a detail view of this pane. */
     handleBack: Boolean = false,
     /** Whether this pane is currently visible on screen (used to pause off-screen terminal polling). */
@@ -323,12 +325,46 @@ fun PanelsPane(
     val density = LocalDensity.current
     val view = LocalView.current
     val connection by machine.connection.collectAsStateWithLifecycle()
-    val selected = remember(panels, host.selectedShow) { resolveSelectedPanel(panels, host.selectedShow) }
+    val prefValues by tabPrefs.values.collectAsStateWithLifecycle()
+    val panelsByKey = remember(panels) { panels.associateBy { it.show } }
+    val defaultOrder = remember(panels) { panels.map { it.show } }
+    val order = remember(prefValues, defaultOrder, machine.hostId, projectPath) {
+        resolveTabOrder(tabPrefs.threadOrder(prefValues, machine.hostId, projectPath), defaultOrder)
+    }
+    val orderedPanels = remember(order, panelsByKey) { order.mapNotNull { panelsByKey[it] } }
+    val split = remember(order) { splitTabs(order) }
+    val barVisible = orderedPanels.size > 1
+    val selected = remember(orderedPanels, host.selectedShow) { resolveSelectedPanel(orderedPanels, host.selectedShow) }
     val selectedMountKey = selected?.let { panelMountKey(it.show, it.scope, threadId) }
     val selectedHandle = selectedMountKey?.let { host.liveHandle(it) }
     val commandsFlow = remember(machine, selectedHandle) { selectedHandle?.let { machine.commandsFor(it) } }
     val commands = commandsFlow?.collectAsStateWithLifecycle()?.value.orEmpty()
     var showCommands by rememberSaveable { mutableStateOf(false) }
+    var showMore by rememberSaveable { mutableStateOf(false) }
+    var showCustomize by rememberSaveable { mutableStateOf(false) }
+    val imeInsets = WindowInsets.ime
+    val imeVisible by remember(density, imeInsets) { derivedStateOf { imeInsets.getBottom(density) > 0 } }
+    val selectTab: (String) -> Unit = { show ->
+        HalHaptics.click(view)
+        host.selectedShow = show
+    }
+    val openCustomize = {
+        showMore = false
+        showCustomize = true
+    }
+
+    val tabItemsByKey: Map<String, FloatingTabItem> = remember(order, panelsByKey, machine) {
+        order.associateWith { show ->
+            val panel = panelsByKey[show]
+            FloatingTabItem(
+                key = show,
+                label = panel?.title ?: show,
+                icon = { tint, size -> PanelIcon(machine, panel?.icon, tint = tint, size = size) },
+            )
+        }
+    }
+    val barTabs = remember(split, tabItemsByKey) { split.bar.mapNotNull { tabItemsByKey[it] } }
+    val overflowTabs = remember(split, tabItemsByKey) { split.overflow.mapNotNull { tabItemsByKey[it] } }
 
     // Keep host.selectedShow synced when the catalog drops the previously selected panel.
     LaunchedEffect(selected?.show) {
@@ -336,7 +372,13 @@ fun PanelsPane(
             host.selectedShow = selected.show
         }
     }
-    LaunchedEffect(selectedHandle) { showCommands = false }
+    var lastCommandHandle by remember { mutableStateOf(selectedHandle) }
+    LaunchedEffect(selectedHandle) {
+        if (selectedHandle != lastCommandHandle) {
+            lastCommandHandle = selectedHandle
+            showCommands = false
+        }
+    }
     LaunchedEffect(commands.isEmpty()) {
         if (commands.isEmpty()) showCommands = false
     }
@@ -344,120 +386,153 @@ fun PanelsPane(
     var widthDp by remember { mutableFloatStateOf(0f) }
     var heightDp by remember { mutableFloatStateOf(0f) }
 
-    Column(
-        modifier
-            .fillMaxSize()
-            .halCanvasBackground(colors),
-    ) {
-        // Top chrome
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .background(colors.sidebarBg)
-                .statusBarsPadding(),
-        ) {
-            if (panels.size <= 1) {
-                SinglePanelHeader(
+    Box(modifier.fillMaxSize().halCanvasBackground(colors)) {
+        Scaffold(
+            containerColor = Color.Transparent,
+            contentColor = colors.text,
+            topBar = {
+                PanelsTopBar(
                     title = selected?.title ?: stringResource(R.string.panels_title),
                     projectName = projectName,
-                    hasCommands = commands.isNotEmpty(),
-                    onOpenCommands = {
-                        HalHaptics.click(view)
-                        showCommands = true
-                    },
-                    onClose = {
-                        HalHaptics.click(view)
-                        onClose()
-                    },
-                )
-            } else {
-                MultiPanelHeader(
-                    projectName = projectName,
                     projectInfo = projectInfo,
-                    panels = panels,
-                    selectedShow = selected?.show,
+                    docked = docked,
+                    canCustomize = barVisible,
                     hasCommands = commands.isNotEmpty(),
-                    onSelect = { panel ->
-                        HalHaptics.click(view)
-                        host.selectedShow = panel.show
-                    },
                     onOpenCommands = {
                         HalHaptics.click(view)
                         showCommands = true
+                    },
+                    onCustomize = {
+                        HalHaptics.click(view)
+                        showCustomize = true
                     },
                     onClose = {
                         HalHaptics.click(view)
                         onClose()
                     },
                 )
-            }
-            HorizontalDivider(color = colors.border)
-        }
-
-        // Panel body: measure outside IME insets so keyboard animations don't spam ResizeView.
-        Box(
-            Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .onSizeChanged { sz ->
-                    if (sz.width > 0 && sz.height > 0) {
-                        val w = (sz.width / density.density).roundToInt().toFloat()
-                        val h = (sz.height / density.density).roundToInt().toFloat()
-                        if (w != widthDp) widthDp = w
-                        if (h != heightDp) heightDp = h
-                    }
-                }
-                .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
-        ) {
-            when {
-                selected == null -> {
-                    val selectedKey = host.selectedShow?.let { show ->
-                        host.liveState(show) ?: threadId?.let { host.liveState("$show@$it") }
-                    }
-                    val waitingView = selectedKey
-                        ?.collectAsStateWithLifecycle()
-                        ?.value
-                        ?.let { it is MountedViewState.Gone && it.waiting }
-                        ?: host.anyWaiting()
+            },
+            contentWindowInsets = WindowInsets(0),
+        ) { padding ->
+            Box(Modifier.fillMaxSize().padding(padding)) {
+                // Panel body: measure outside IME insets so keyboard animations don't spam ResizeView.
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .onSizeChanged { sz ->
+                            if (sz.width > 0 && sz.height > 0) {
+                                val w = (sz.width / density.density).roundToInt().toFloat()
+                                val h = (sz.height / density.density).roundToInt().toFloat()
+                                if (w != widthDp) widthDp = w
+                                if (h != heightDp) heightDp = h
+                            }
+                        }
+                        .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
+                ) {
                     when {
-                        waitingView -> {
-                            PanelsLoadingState(label = stringResource(R.string.panels_loading))
+                        selected == null -> {
+                            val selectedKey = host.selectedShow?.let { show ->
+                                host.liveState(show) ?: threadId?.let { host.liveState("$show@$it") }
+                            }
+                            val waitingView = selectedKey
+                                ?.collectAsStateWithLifecycle()
+                                ?.value
+                                ?.let { it is MountedViewState.Gone && it.waiting }
+                                ?: host.anyWaiting()
+                            when {
+                                waitingView -> {
+                                    PanelsLoadingState(label = stringResource(R.string.panels_loading))
+                                }
+                                !catalogLoaded && connection !is ConnectionState.Connected -> {
+                                    PanelsOfflineState(
+                                        body = stringResource(R.string.panels_offline_body),
+                                        onRetry = machine::retry,
+                                    )
+                                }
+                                !catalogLoaded -> {
+                                    PanelsLoadingState(label = stringResource(R.string.panels_loading))
+                                }
+                                else -> {
+                                    EmptyState(
+                                        title = stringResource(R.string.panels_empty, projectName),
+                                        body = stringResource(R.string.panels_empty_body),
+                                    )
+                                }
+                            }
                         }
-                        !catalogLoaded && connection !is ConnectionState.Connected -> {
-                            PanelsOfflineState(
-                                body = stringResource(R.string.panels_offline_body),
-                                onRetry = machine::retry,
-                            )
-                        }
-                        !catalogLoaded -> {
-                            PanelsLoadingState(label = stringResource(R.string.panels_loading))
-                        }
-                        else -> {
-                            EmptyState(
-                                title = stringResource(R.string.panels_empty, projectName),
-                                body = stringResource(R.string.panels_empty_body),
+                        else -> CompositionLocalProvider(LocalPanelVisible provides visible) {
+                            MountedPanelView(
+                                show = selected.show,
+                                scope = selected.scope,
+                                threadId = threadId,
+                                title = selected.title,
+                                widthDp = widthDp,
+                                heightDp = heightDp,
+                                machine = machine,
+                                host = host,
+                                connection = connection,
+                                bottomContentPadding = if (barVisible && !imeVisible) FloatingBarPanelRoom else 0.dp,
+                                handleBack = handleBack,
                             )
                         }
                     }
                 }
-                else -> CompositionLocalProvider(LocalPanelVisible provides visible) {
-                    MountedPanelView(
-                        show = selected.show,
-                        scope = selected.scope,
-                        threadId = threadId,
-                        title = selected.title,
-                        widthDp = widthDp,
-                        heightDp = heightDp,
-                        machine = machine,
-                        host = host,
-                        connection = connection,
-                        handleBack = handleBack,
-                    )
+
+                if (barVisible && !imeVisible && selected != null) {
+                    BottomFade(Modifier.align(Alignment.BottomCenter))
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .padding(bottom = FloatingBarGap),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        FloatingTabBar(
+                            tabs = barTabs,
+                            hasMore = split.overflow.isNotEmpty(),
+                            selectedKey = selected.show,
+                            moreSelected = selected.show in split.overflow,
+                            tabsLabel = stringResource(R.string.thread_panels_tabs),
+                            onSelect = selectTab,
+                            onMore = {
+                                HalHaptics.click(view)
+                                showMore = true
+                            },
+                            onCustomize = {
+                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                showCustomize = true
+                            },
+                            horizontalPadding = if (docked) 10.dp else 16.dp,
+                        )
+                    }
                 }
             }
         }
     }
 
+    if (showMore && selected != null) {
+        MoreTabsSheet(
+            title = stringResource(R.string.thread_panels_more_title),
+            tabs = overflowTabs,
+            selectedKey = selected.show,
+            onSelect = { show ->
+                selectTab(show)
+                showMore = false
+            },
+            onCustomize = openCustomize,
+            onDismiss = { showMore = false },
+        )
+    }
+    if (showCustomize) {
+        CustomizeTabsSheet(
+            order = order,
+            defaultOrder = defaultOrder,
+            itemsByKey = tabItemsByKey,
+            onChange = { tabPrefs.setThreadOrder(machine.hostId, projectPath, it, defaultOrder) },
+            onDismiss = { showCustomize = false },
+        )
+    }
     if (showCommands && selected != null && selectedHandle != null && commands.isNotEmpty()) {
         PanelCommandsSheet(
             title = selected.title,
@@ -585,172 +660,90 @@ internal fun MountedPanelView(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SinglePanelHeader(
+private fun PanelsTopBar(
     title: String,
     projectName: String,
-    hasCommands: Boolean,
-    onOpenCommands: () -> Unit,
-    onClose: () -> Unit,
-) {
-    val colors = HalTheme.colors
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .height(64.dp)
-            .padding(start = 16.dp, end = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text(
-                title,
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.text,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (projectName.isNotBlank()) {
-                Text(
-                    projectName,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.textFaint,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        if (hasCommands) {
-            IconButton(onClick = onOpenCommands, modifier = Modifier.size(44.dp)) {
-                Icon(
-                    Icons.Outlined.MoreVert,
-                    contentDescription = stringResource(R.string.action_panel_commands),
-                    tint = colors.textMuted,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-        }
-        IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
-            Icon(
-                Icons.Outlined.Close,
-                contentDescription = stringResource(R.string.action_close_panels),
-                tint = colors.textMuted,
-                modifier = Modifier.size(20.dp),
-            )
-        }
-    }
-}
-
-@Composable
-private fun MultiPanelHeader(
-    projectName: String,
     projectInfo: ProjectInfo?,
-    panels: List<PanelInfo>,
-    selectedShow: String?,
+    docked: Boolean,
+    canCustomize: Boolean,
     hasCommands: Boolean,
-    onSelect: (PanelInfo) -> Unit,
     onOpenCommands: () -> Unit,
+    onCustomize: () -> Unit,
     onClose: () -> Unit,
 ) {
     val colors = HalTheme.colors
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .height(64.dp),
-        verticalArrangement = Arrangement.Bottom,
-    ) {
-        if (projectName.isNotBlank()) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = 14.dp, end = 12.dp, top = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                projectInfo?.let { ProjectAvatar(it, size = 14.dp) }
-                Text(
-                    projectName,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.textFaint,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .height(44.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(
-                Modifier
-                    .weight(1f)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(start = 8.dp, end = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                for (panel in panels) {
-                    // Keyed by panel: the Subthreads tab comes and goes, shifting positions.
-                    key(panel.show) {
-                        val isSelected = panel.show == selectedShow
-                        // A tab picked from elsewhere (the header's Subthreads pill) may sit past
-                        // the strip's edge: scroll it into view.
-                        val bringIntoView = remember { BringIntoViewRequester() }
-                        LaunchedEffect(isSelected) { if (isSelected) bringIntoView.bringIntoView() }
-                        Box(
-                            Modifier
-                                .bringIntoViewRequester(bringIntoView)
-                                .width(IntrinsicSize.Max)
-                                .heightIn(min = 44.dp)
-                                .clip(HalTheme.shapes.tabTop)
-                                .clickable(role = Role.Tab) { onSelect(panel) }
-                                .semantics { selected = isSelected },
-                            contentAlignment = Alignment.Center,
+    Column {
+        TopAppBar(
+            colors = halTopAppBarColors(),
+            navigationIcon = {
+                if (!docked) {
+                    IconButton(onClick = onClose, modifier = Modifier.size(48.dp)) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.action_back_to_thread),
+                        )
+                    }
+                }
+            },
+            title = {
+                Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                    Text(
+                        title,
+                        style = MaterialTheme.typography.titleLarge,
+                        color = colors.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (projectName.isNotBlank()) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
                         ) {
+                            projectInfo?.let { ProjectAvatar(it, size = 14.dp) }
                             Text(
-                                text = panel.title,
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (isSelected) colors.text else colors.textMuted,
+                                projectName,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.textFaint,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                             )
-                            if (isSelected) {
-                                Box(
-                                    Modifier
-                                        .align(Alignment.BottomCenter)
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 10.dp)
-                                        .height(2.dp)
-                                        .clip(HalTheme.shapes.pill)
-                                        .background(colors.accent),
-                                )
-                            }
                         }
                     }
                 }
-            }
-            if (hasCommands) {
-                IconButton(onClick = onOpenCommands, modifier = Modifier.size(44.dp)) {
-                    Icon(
-                        Icons.Outlined.MoreVert,
-                        contentDescription = stringResource(R.string.action_panel_commands),
-                        tint = colors.textMuted,
-                        modifier = Modifier.size(20.dp),
-                    )
+            },
+            actions = {
+                if (hasCommands) {
+                    IconButton(onClick = onOpenCommands) {
+                        Icon(
+                            Icons.Outlined.MoreVert,
+                            contentDescription = stringResource(R.string.action_panel_commands),
+                            tint = colors.textMuted,
+                        )
+                    }
                 }
-            }
-            IconButton(onClick = onClose, modifier = Modifier.size(44.dp)) {
-                Icon(
-                    Icons.Outlined.Close,
-                    contentDescription = stringResource(R.string.action_close_panels),
-                    tint = colors.textMuted,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-        }
+                if (canCustomize) {
+                    IconButton(onClick = onCustomize) {
+                        Icon(
+                            Icons.Outlined.Tune,
+                            contentDescription = stringResource(R.string.hub_customize_tabs),
+                            tint = colors.textMuted,
+                        )
+                    }
+                }
+                if (docked) {
+                    IconButton(onClick = onClose) {
+                        Icon(
+                            Icons.Outlined.Close,
+                            contentDescription = stringResource(R.string.action_close_panels),
+                            tint = colors.textMuted,
+                        )
+                    }
+                }
+            },
+        )
+        HorizontalDivider(color = colors.border)
     }
 }
 

@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -58,15 +57,9 @@ internal fun resolveAppPanelTitle(
     ?: show
 
 /**
- * Full-screen host for an app-wide plugin panel (e.g. Token usage, Schedules)
- * opened from the drawer's Panels section. Occupies the conversation slot of
- * [SlidingPane] so swipe-right and Back open the drawer, rotation and Fold
- * unfold/fold keep the view mounted and resize smoothly, and there is no
- * right-hand project Panels pane.
- *
- * Also hosts the panel a tapped web link opens in (a pull request, say): mounted
- * with [props] (`{"link": …}`) and, for a project panel, [project]; [onClose]
- * puts a Back arrow where the drawer's menu button is.
+ * Full-screen host for a plugin panel opened by a tapped web link (e.g. a pull
+ * request): mounted with [props] (`{"link": …}`) and, for a project panel,
+ * [project], with a Back arrow calling [onClose].
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -75,11 +68,10 @@ fun AppPanelScreen(
     show: String,
     fallbackTitle: String,
     showMacName: Boolean,
-    onOpenDrawer: () -> Unit,
     showNotices: Boolean = true,
     props: String = "{}",
     project: String? = null,
-    onClose: (() -> Unit)? = null,
+    onClose: () -> Unit,
 ) {
     val scope = if (project != null) PanelScope.PROJECT else PanelScope.APP
     val colors = HalTheme.colors
@@ -140,14 +132,8 @@ fun AppPanelScreen(
                             }
                         },
                         navigationIcon = {
-                            if (onClose != null) {
-                                IconButton(onClick = onClose) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.action_back))
-                                }
-                            } else {
-                                IconButton(onClick = onOpenDrawer) {
-                                    Icon(Icons.Filled.Menu, stringResource(R.string.action_open_navigation))
-                                }
+                            IconButton(onClick = onClose) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.action_back))
                             }
                         },
                         actions = {

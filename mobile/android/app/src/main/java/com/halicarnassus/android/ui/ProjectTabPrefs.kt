@@ -10,6 +10,9 @@ import kotlinx.coroutines.flow.asStateFlow
 /** The Project Hub's Threads tab's key; a project panel's is its `show` (`panel:<plugin>/<panel>`). */
 const val THREADS_TAB = "threads"
 
+/** The Projects screen's Projects tab's key; an app panel's is its `show`. */
+const val PROJECTS_TAB = "projects"
+
 /** How many slots the Project Hub's bottom bar has, `More` included when it shows. */
 const val TAB_BAR_SLOTS = 4
 
@@ -81,6 +84,24 @@ class ProjectTabPrefs(
         put(orderKey(hostId, project), order?.takeIf { it != default }?.joinToString("\n"))
     }
 
+    /** The saved bottom-bar tab order for the Projects screen on [hostId] (empty: the default). */
+    fun appOrder(values: Map<String, String>, hostId: String): List<String> =
+        values[appOrderKey(hostId)]?.split('\n')?.filter { it.isNotEmpty() }.orEmpty()
+
+    /** Save [order] for the Projects screen on [hostId]; the default order (or `null`) forgets it. */
+    fun setAppOrder(hostId: String, order: List<String>?, default: List<String>) {
+        put(appOrderKey(hostId), order?.takeIf { it != default }?.joinToString("\n"))
+    }
+
+    /** The saved bottom-bar tab order for Thread Panels in [project] on [hostId] (empty: the default). */
+    fun threadOrder(values: Map<String, String>, hostId: String, project: String): List<String> =
+        values[threadOrderKey(hostId, project)]?.split('\n')?.filter { it.isNotEmpty() }.orEmpty()
+
+    /** Save [order] for Thread Panels in [project] on [hostId]; the default order (or `null`) forgets it. */
+    fun setThreadOrder(hostId: String, project: String, order: List<String>?, default: List<String>) {
+        put(threadOrderKey(hostId, project), order?.takeIf { it != default }?.joinToString("\n"))
+    }
+
     fun sort(values: Map<String, String>): ThreadSort = ThreadSort.of(values[KEY_SORT])
 
     fun setSort(sort: ThreadSort) = put(KEY_SORT, sort.key.takeIf { sort != ThreadSort.RECENT })
@@ -123,17 +144,23 @@ class ProjectTabPrefs(
         private const val PREFS = "hal_project_tabs"
         private const val KEY_SORT = "thread_sort"
         private const val ORDER = "order:"
+        private const val APP_ORDER = "app_order:"
+        private const val THREAD_ORDER = "thread_order:"
         private const val LAST = "last:"
         private const val EXPANDED = "expanded:"
         private const val OLD_FOLDED = "folded:"
 
         private fun orderKey(hostId: String, project: String) = "$ORDER$hostId:$project"
+        private fun appOrderKey(hostId: String) = "$APP_ORDER$hostId"
+        private fun threadOrderKey(hostId: String, project: String) = "$THREAD_ORDER$hostId:$project"
         private fun lastKey(hostId: String) = "$LAST$hostId"
         private fun expandedKey(hostId: String) = "$EXPANDED$hostId"
 
         /** The Mac a per-Mac key belongs to; `null` for an app-wide one. */
         private fun hostOf(key: String): String? = when {
             key.startsWith(ORDER) -> key.removePrefix(ORDER).substringBefore(':')
+            key.startsWith(APP_ORDER) -> key.removePrefix(APP_ORDER)
+            key.startsWith(THREAD_ORDER) -> key.removePrefix(THREAD_ORDER).substringBefore(':')
             key.startsWith(LAST) -> key.removePrefix(LAST)
             key.startsWith(EXPANDED) -> key.removePrefix(EXPANDED)
             else -> null
