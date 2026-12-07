@@ -305,6 +305,16 @@ fn remote_thread(server: &Server, s: &proto::ThreadSummary) -> h::RemoteThread {
     }
 }
 
+/// How long `s`'s running turn has run at `now_ms`, counted on this
+/// computer's clock from the host's: skew between the two shows as an
+/// offset, and a start "in the future" as 0. `None` while idle, and from a
+/// host too old to say when the turn started.
+pub(super) fn turn_elapsed_ms(s: &proto::ThreadSummary, now_ms: u64) -> Option<u64> {
+    s.turn_started_at
+        .filter(|_| s.status == proto::ThreadStatus::Running)
+        .map(|at| now_ms.saturating_sub(at))
+}
+
 fn status(status: proto::ThreadStatus) -> t::ThreadStatus {
     match status {
         proto::ThreadStatus::Running => t::ThreadStatus::Running,
@@ -357,7 +367,7 @@ pub fn info(thread: Remote, cx: &App) -> Option<t::ThreadInfo> {
             }
         },
         total_cost: 0.0,
-        turn_elapsed_ms: None,
+        turn_elapsed_ms: turn_elapsed_ms(s, crate::log::now_ms()),
         context: s.context.as_ref().map(|c| t::ContextUsage {
             slices: c
                 .slices

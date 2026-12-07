@@ -1399,6 +1399,11 @@ pub struct ThreadSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_status: Option<WorktreeStatus>,
     pub status: ThreadStatus,
+    /// When the running turn started, in Unix milliseconds on the host's
+    /// clock: the app counts "Working for Ns" from it. `None` while idle,
+    /// and from an older host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_started_at: Option<u64>,
     /// A permission prompt or question waits on the user.
     pub needs_input: bool,
     /// True when the pending prompt is a question (`AskUserQuestion`) rather

@@ -182,6 +182,7 @@ mod tests {
             branch: None,
             worktree_status: None,
             status: proto::ThreadStatus::Idle,
+            turn_started_at: None,
             needs_input,
             pending_question: false,
             bg_agents: 0,

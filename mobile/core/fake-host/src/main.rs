@@ -640,6 +640,7 @@ impl World {
                 branch: branch.map(str::to_owned),
                 worktree_status: None,
                 status: ThreadStatus::Idle,
+                turn_started_at: None,
                 needs_input: false,
                 pending_question: false,
                 bg_agents: 0,

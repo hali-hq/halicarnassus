@@ -744,3 +744,23 @@ fn a_remote_divider_notice_is_marked_as_one() {
         assert!(host.item_meta(SHARED_ID.into(), 8).is_empty());
     });
 }
+
+#[test]
+fn a_remote_turn_counts_from_the_hosts_start() {
+    let idle = summary("t1", "/p");
+    assert_eq!(turn_elapsed_ms(&idle, 10_000), None);
+    let running = proto::ThreadSummary {
+        status: proto::ThreadStatus::Running,
+        turn_started_at: Some(4_000),
+        ..idle
+    };
+    assert_eq!(turn_elapsed_ms(&running, 10_000), Some(6_000));
+    // The host's clock ahead of this one: 0s, not an underflow.
+    assert_eq!(turn_elapsed_ms(&running, 3_000), Some(0));
+    // An older host doesn't say when the turn started.
+    let old = proto::ThreadSummary { turn_started_at: None, ..running.clone() };
+    assert_eq!(turn_elapsed_ms(&old, 10_000), None);
+    // A start left over from a finished turn doesn't count.
+    let finished = proto::ThreadSummary { status: proto::ThreadStatus::Idle, ..running };
+    assert_eq!(turn_elapsed_ms(&finished, 10_000), None);
+}

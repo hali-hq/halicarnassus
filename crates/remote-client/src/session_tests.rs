@@ -99,6 +99,7 @@ fn summary(id: &str, status: ThreadStatus) -> ThreadSummary {
         branch: None,
         worktree_status: None,
         status,
+        turn_started_at: None,
         needs_input: false,
         pending_question: false,
         bg_agents: 0,

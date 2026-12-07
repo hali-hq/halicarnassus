@@ -722,6 +722,9 @@ pub struct Thread {
     /// The concrete model the CLI reported for the current session.
     pub resolved_model: Option<String>,
     pub turn_started: Option<Instant>,
+    /// `turn_started` in Unix milliseconds: what paired computers count
+    /// the running turn's time from.
+    pub turn_started_at: Option<u64>,
     pub total_cost: f64,
     /// Editing this plugin's source (a Customize thread): gets the plugin
     /// authoring system prompt.
@@ -1077,6 +1080,7 @@ impl Thread {
             session_id: None,
             resolved_model: None,
             turn_started: None,
+            turn_started_at: None,
             total_cost: 0.,
             plugin_source: None,
             parent: None,
@@ -4627,6 +4631,7 @@ impl Thread {
         if let Some(ms) = handoff.running_for_ms {
             self.set_running(true, cx);
             self.turn_started = Instant::now().checked_sub(Duration::from_millis(ms));
+            self.turn_started_at = Some(crate::log::now_ms().saturating_sub(ms));
         }
     }
 
@@ -4695,6 +4700,7 @@ impl Thread {
         if running {
             self.status = ThreadStatus::Running;
             self.turn_started = Some(Instant::now());
+            self.turn_started_at = Some(crate::log::now_ms());
             // Tick once a second so the elapsed-time indicator stays live.
             self._ticker = Some(cx.spawn(async move |this, cx| {
                 loop {
@@ -4707,6 +4713,7 @@ impl Thread {
         } else {
             self.status = ThreadStatus::Idle;
             self.turn_started = None;
+            self.turn_started_at = None;
             self._ticker = None;
         }
         cx.emit(ThreadEvent::MetadataChanged);
