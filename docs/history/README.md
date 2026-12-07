@@ -3,6 +3,9 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-06](2026-12-06.md): Restart curtain removed; projectless chats on Mac and phones;
+  remote file paging and find; closing remote terminals; multiple-accounts design, stage 0
+  fixes (#439–#445, #454, #455) and stage 1a, the Claude account list (#462).
 - [2026-12-05](2026-12-05.md): Interactive remote terminals (T-w0ki stage 1) and remote
   workspaces (#392 stages 1–3); GitHub Issues tracker cutover (#402); shared skills across
   Codex, Claude Code and Antigravity (#406–#408); provider handover and archived threads across
