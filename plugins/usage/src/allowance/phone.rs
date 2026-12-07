@@ -1163,6 +1163,9 @@ fn render_folded_not_applicable(emitted: &Emitted) -> El {
         .on_click(toggle)
         .child(icon("chevron-right").size(14.).text_color("text-faint").flex_none())
         .when(!origin.is_empty(), |d| d.child(ui::badge(origin).into_el()))
+        .when_some(emitted.source.account.clone(), |d, acct| {
+            d.child(text(acct).text_size(13.).medium().text_color("text-muted").flex_none())
+        })
         .child(
             text(reason.to_owned())
                 .flex_1()

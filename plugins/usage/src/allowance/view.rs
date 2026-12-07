@@ -671,6 +671,9 @@ fn folded_not_applicable_row(emitted: &Emitted, ctx: &RenderCtx<'_>) -> El {
         .on_click(toggle)
         .child(icon("chevron-right").size(12.).text_color("text-faint").flex_none())
         .when(!origin.is_empty(), |d| d.child(ui::badge(origin).into_el()))
+        .when_some(emitted.source.account.clone(), |d, acct| {
+            d.child(text(acct).text_xs().medium().text_color("text-muted").flex_none())
+        })
         .child(
             text(reason.to_owned())
                 .flex_1()

@@ -126,6 +126,7 @@ pub(crate) fn report(emitted: &[Emitted], names: &HashMap<String, String>, now: 
                     obj([
                         ("plugin", e.plugin.to_json()),
                         ("source", e.source.id.to_json()),
+                        ("account", e.source.account.to_json()),
                         ("origin", e.source.origin.to_json()),
                         (
                             "why",
@@ -348,7 +349,8 @@ pub(crate) fn text(emitted: &[Emitted], names: &HashMap<String, String>, now: u6
         }
         for e in &group.not_applicable {
             let why = state_parts(&e.source.state).1.map(|w| format!(": {w}")).unwrap_or_default();
-            let _ = writeln!(out, "  {} ({}): not applicable{why}", e.plugin, e.source.origin);
+            let label = e.source.account.as_deref().unwrap_or(&e.plugin);
+            let _ = writeln!(out, "  {label} ({}): not applicable{why}", e.source.origin);
         }
     }
     for (_, name) in &silent {
@@ -720,6 +722,19 @@ Antigravity: can't tell: no account could be read
     Couldn't read it: Couldn't reach the server (no earlier reading)
 Local models: publishes no quota";
         assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn a_not_applicable_account_goes_by_its_name() {
+        let (mut emitted, names) = fixture();
+        let direct = emitted.iter_mut().find(|e| e.source.id == "claude").unwrap();
+        direct.source.account = Some("Qwen".into());
+        let text = text(&emitted, &names, NOW);
+        assert!(text.contains("  Qwen (direct): not applicable: Using an API key"), "{text}");
+        let report = report(&emitted, &names, NOW);
+        let claude = &report.get("providers").and_then(Value::as_array).unwrap()[0];
+        let na = &claude.get("not_applicable").and_then(Value::as_array).unwrap()[0];
+        assert_eq!(na.get("account").and_then(Value::as_str), Some("Qwen"));
     }
 
     #[test]
