@@ -40,12 +40,16 @@ impl Accounts {
     }
 
     /// [`for_remote`] of this list.
-    fn for_remote(&self) -> Vec<hal_remote_proto::Account> {
+    fn for_remote(&self, value: impl Fn(&str) -> String) -> Vec<hal_remote_proto::Account> {
         if self.list.len() < 2 {
             return Vec::new();
         }
         let first = self.resolve(None).map(|a| a.id.as_str());
-        let mut list: Vec<_> = self.list.iter().map(Account::to_proto).collect();
+        let with_models = |a: &Account| hal_remote_proto::Account {
+            models: a.models.iter().map(|m| value(m)).collect(),
+            ..a.to_proto()
+        };
+        let mut list: Vec<_> = self.list.iter().map(with_models).collect();
         list.sort_by_key(|a| Some(a.id.as_str()) != first);
         list
     }
@@ -64,14 +68,16 @@ impl Account {
             id: self.id.clone(),
             name: self.name.clone(),
             initials: self.initials.clone(),
+            models: Vec::new(),
         }
     }
 }
 
 /// The accounts to offer a remote client, the default first: none unless
-/// there's more than one.
-pub fn for_remote(cx: &App) -> Vec<hal_remote_proto::Account> {
-    published(cx).map(|a| a.for_remote()).unwrap_or_default()
+/// there's more than one. Each lists its models as `value` turns a bare id
+/// (`opus`) into the phone's [`hal_remote_proto::Model::value`].
+pub fn for_remote(cx: &App, value: impl Fn(&str) -> String) -> Vec<hal_remote_proto::Account> {
+    published(cx).map(|a| a.for_remote(value)).unwrap_or_default()
 }
 
 /// The account a thread naming `id` runs on, as a remote client sees it:
@@ -102,7 +108,8 @@ mod tests {
         let accounts: Accounts = serde_json::from_str(
             r#"{"default":"work","list":[
                 {"id":"main","name":"Main","initials":"M","dir":"/a"},
-                {"id":"work","name":"Work","initials":"W","dir":"/b","extra":1}]}"#,
+                {"id":"work","name":"Work","initials":"W","dir":"/b","extra":1,
+                 "models":["opus","qwen3:8b"]}]}"#,
         )
         .unwrap();
         assert_eq!(accounts.dir(Some("main")), PathBuf::from("/a"));
@@ -111,10 +118,13 @@ mod tests {
         let none = Accounts::default();
         assert_eq!(none.dir(Some("main")), config_dir::default_dir());
 
-        // A phone gets them the default first, with their initials.
-        let remote = accounts.for_remote();
+        // A phone gets them the default first, with their initials and
+        // their own models as it names them.
+        let remote = accounts.for_remote(|m| format!("hal.claude:{m}"));
         let ids: Vec<_> = remote.iter().map(|a| (a.id.as_str(), a.initials.as_str())).collect();
         assert_eq!(ids, [("work", "W"), ("main", "M")]);
-        assert!(none.for_remote().is_empty());
+        assert_eq!(remote[0].models, ["hal.claude:opus", "hal.claude:qwen3:8b"]);
+        assert!(remote[1].models.is_empty());
+        assert!(none.for_remote(|m| m.to_owned()).is_empty());
     }
 }

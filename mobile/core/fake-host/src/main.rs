@@ -1563,10 +1563,10 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             let mut list = models();
             if cwd.as_deref().is_some_and(|c| c.ends_with("/website")) {
                 for m in &mut list {
-                    m.default = m.value == "claude:sonnet";
+                    m.default = m.value == "hal.claude:sonnet";
                 }
             }
-            ok(Response::Models { models: list, accounts: Vec::new() })
+            ok(Response::Models { models: list, accounts: accounts() })
         }
         Request::Archived { query, project, limit, offset } => {
             ok(w.archived_page(query.as_deref(), project.as_deref(), limit, offset))
@@ -1836,7 +1836,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             w.uploads.insert(id.clone(), (media_type, bytes));
             ok(Response::Uploaded { upload: Upload(id) })
         }
-        Request::SetModel { thread, model, effort, handover, .. } => {
+        Request::SetModel { thread, model, effort, handover, account } => {
             let Some(m) = models().into_iter().find(|m| m.value == model) else {
                 return err("That model isn't on the Mac now");
             };
@@ -1865,6 +1865,9 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             }
             eprintln!("set model {thread}: {model} effort={effort:?} handover={hands_over}");
             set_model(t, &m, effort.as_deref());
+            if account.is_some() {
+                t.account = accounts().into_iter().find(|a| Some(&a.id) == account.as_ref());
+            }
             // The window's size depends on the model.
             if let Some(c) = &t.context {
                 t.context = Some(context(c.total_tokens));
@@ -2073,7 +2076,6 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
         | Request::TerminalText { .. }
         | Request::TerminalPaste { .. }
         | Request::TerminalClose { .. }
-        | Request::TerminalCloseStatus { .. }
         | Request::TerminalMouse { .. }
         | Request::ViewHover { .. }
         | Request::ViewSlide { .. }
@@ -2095,21 +2097,39 @@ fn models() -> Vec<Model> {
     };
     vec![
         model(
-            "claude:opus",
+            "hal.claude:opus",
             "Opus 5.5",
             "Claude Code",
             &["low", "medium", "high", "xhigh", "max"],
             true,
         ),
-        model("claude:sonnet", "Sonnet 5.5", "Claude Code", &["low", "medium", "high"], false),
-        model("claude:haiku", "Haiku 5.5", "Claude Code", &[], false),
-        model("codex:gpt", "GPT-5.5", "Codex", &["low", "medium", "high"], false),
+        model("hal.claude:sonnet", "Sonnet 5.5", "Claude Code", &["low", "medium", "high"], false),
+        model("hal.claude:haiku", "Haiku 5.5", "Claude Code", &[], false),
+        // Only the Local account offers it, and it goes by its id.
+        model("hal.claude:qwen3:8b", "qwen3:8b", "Claude Code", &[], false),
+        model("hal.codex:gpt", "GPT-5.5", "Codex", &["low", "medium", "high"], false),
+    ]
+}
+
+/// Claude's accounts: Personal, the default, with Anthropic's models, and
+/// Local, on a local endpoint with a model of its own.
+fn accounts() -> Vec<proto::Account> {
+    let account = |id: &str, name: &str, models: &[&str]| proto::Account {
+        id: id.into(),
+        name: name.into(),
+        initials: name[..1].into(),
+        models: models.iter().map(|m| format!("hal.claude:{m}")).collect(),
+    };
+    vec![
+        account("personal", "Personal", &["opus", "sonnet", "haiku"]),
+        account("local", "Local", &["qwen3:8b"]),
     ]
 }
 
 /// Put `thread` on model `m`, at `effort` if it takes it, else keeping its
 /// own if it takes that, else high (or the model's top level), as the Mac
-/// pins it.
+/// pins it. A Claude thread stays on its account, else the default; another
+/// provider's has none.
 fn set_model(thread: &mut ThreadSummary, m: &Model, effort: Option<&str>) {
     let levels = &m.effort_levels;
     let takes = |e: &&str| levels.iter().any(|l| l == e);
@@ -2125,6 +2145,9 @@ fn set_model(thread: &mut ThreadSummary, m: &Model, effort: Option<&str>) {
     thread.model_name = Some(m.display_name.clone());
     thread.effort_levels = levels.clone();
     thread.effort = effort;
+    let claude = m.value.starts_with("hal.claude:");
+    thread.account =
+        claude.then(|| thread.account.take().or(accounts().into_iter().next())).flatten();
 }
 
 /// A 200k context window `total` tokens full, split as Claude Code reports it.
@@ -2352,13 +2375,13 @@ mod tests {
             assert_eq!(t.provider.as_deref(), Some("Claude Code"));
         }
         // The same provider needs no handover.
-        assert_eq!(set("t-hal", "claude:sonnet", false), Ok(()));
+        assert_eq!(set("t-hal", "hal.claude:sonnet", false), Ok(()));
         // Another one: refused unconfirmed, and while it runs.
-        assert!(set("t-hal", "codex:gpt", false).unwrap_err().contains("Hand it over"));
+        assert!(set("t-hal", "hal.codex:gpt", false).unwrap_err().contains("Hand it over"));
         lock(&world).thread_mut("t-hal").status = ThreadStatus::Running;
-        assert!(set("t-hal", "codex:gpt", true).unwrap_err().contains("busy"));
+        assert!(set("t-hal", "hal.codex:gpt", true).unwrap_err().contains("busy"));
         lock(&world).thread_mut("t-hal").status = ThreadStatus::Idle;
-        assert_eq!(set("t-hal", "codex:gpt", true), Ok(()));
+        assert_eq!(set("t-hal", "hal.codex:gpt", true), Ok(()));
         let w = lock(&world);
         let t = &w.threads["t-hal"];
         assert_eq!(t.provider.as_deref(), Some("Codex"));

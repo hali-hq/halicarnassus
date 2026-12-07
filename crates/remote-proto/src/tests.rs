@@ -2519,3 +2519,12 @@ fn a_chat_with_no_project_is_a_flag_older_peers_never_see() {
     let read: Vec<Feature> = serde_json::from_value(json!(["projectless"])).unwrap();
     assert_eq!(read, [Feature::Projectless]);
 }
+
+#[test]
+fn an_account_without_its_models_reads_as_offering_all() {
+    let old: Account = serde_json::from_value(json!({"id": "w", "name": "Work", "initials": "W"}))
+        .unwrap();
+    assert!(old.models.is_empty());
+    let local = Account { models: vec!["hal.claude:qwen3:8b".into()], ..old };
+    assert_eq!(round_trip(&local)["models"], json!(["hal.claude:qwen3:8b"]));
+}

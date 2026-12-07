@@ -94,6 +94,12 @@ final class DesignShotsUITests: XCTestCase {
         app.buttons["composer.model"].tap()
         if app.buttons["model.option"].firstMatch.waitForExistence(timeout: 5) {
             shot("model-sheet")
+            // Pulled up: every section, the Local account's own model too.
+            let window = app.windows.firstMatch
+            window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.49))
+                .press(forDuration: 0.05, thenDragTo: window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.02)))
+            Thread.sleep(forTimeInterval: 1)
+            shot("model-sheet-full")
             // Another provider's model: the handover question, then back to the list.
             if openHandover(shots: true) {
                 shot("model-handover")

@@ -1108,6 +1108,11 @@ pub struct Account {
     pub name: String,
     /// Its badge ("W").
     pub initials: String,
+    /// The [`Model::value`]s it offers, when the Mac knows: an account on
+    /// another endpoint lists its own. Empty (or left out by an older Mac):
+    /// all of Claude's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
 }
 
 /// A stretch of a transcript, oldest first.

@@ -973,6 +973,19 @@ pub struct Listed {
     pub model: proto::Model,
 }
 
+/// What turns a Claude account's bare model id (`opus`) into the
+/// [`proto::Model::value`] the phone lists it under
+/// (`hal.claude:claude-opus-5-5`); one not in `listed` stays
+/// `hal.claude:<id>`.
+pub fn account_model_value(listed: &[Listed]) -> impl Fn(&str) -> String + use<> {
+    let values: HashMap<String, String> =
+        listed.iter().map(|l| (l.raw.clone(), l.model.value.clone())).collect();
+    move |bare| {
+        let raw = format!("{}:{bare}", crate::agent::CLAUDE);
+        values.get(&raw).cloned().unwrap_or(raw)
+    }
+}
+
 /// The models the desktop's picker shows (`hal_sdk::models::latest` less the
 /// models unticked in Settings), in order: one per exact id, the newest of each
 /// Claude family, without the CLI's "default" entry; dropping every model in
@@ -1277,6 +1290,16 @@ mod tests {
                 default: false,
             },
         }
+    }
+
+    #[test]
+    fn an_accounts_models_go_by_the_phones_ids() {
+        let listed =
+            [listed("hal.claude:opus", "Opus 5.5"), listed("hal.claude:qwen3:8b", "qwen3:8b")];
+        let value = account_model_value(&listed);
+        assert_eq!(value("opus"), "hal.claude:claude-opus-5-5");
+        assert_eq!(value("qwen3:8b"), "hal.claude:qwen3:8b");
+        assert_eq!(value("sonnet"), "hal.claude:sonnet");
     }
 
     #[test]

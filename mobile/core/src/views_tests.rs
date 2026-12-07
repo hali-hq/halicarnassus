@@ -693,6 +693,7 @@ fn claude_models_are_listed_once_per_account_the_default_first() {
         id: id.into(),
         name: name.into(),
         initials: name[..1].into(),
+        models: Vec::new(),
     };
     let models =
         vec![model("hal.claude:opus", "Claude Code", true), model("hal.codex:gpt", "Codex", false)];
@@ -711,7 +712,28 @@ fn claude_models_are_listed_once_per_account_the_default_first() {
         ]
     );
     // One account (or an older Mac): as listed.
-    assert!(models_by_account(models, Vec::new()).iter().all(|m| m.account.is_none()));
+    assert!(models_by_account(models.clone(), Vec::new()).iter().all(|m| m.account.is_none()));
+
+    // An account that lists its own models gets only those; one that
+    // doesn't (not probed yet) gets all of Claude's.
+    let mut models = models;
+    models.insert(1, model("hal.claude:qwen3:8b", "Claude Code", false));
+    let local =
+        proto::Account { models: vec!["hal.claude:qwen3:8b".into()], ..account("local", "Local") };
+    let listed = models_by_account(models, vec![account("work", "Work"), local]);
+    let rows: Vec<_> = listed
+        .iter()
+        .map(|m| (m.value.as_str(), m.account.as_ref().map(|a| a.name.as_str())))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("hal.claude:opus", Some("Work")),
+            ("hal.claude:qwen3:8b", Some("Work")),
+            ("hal.claude:qwen3:8b", Some("Local")),
+            ("hal.codex:gpt", None),
+        ]
+    );
 
     let info = ThreadInfo::from(proto::ThreadSummary {
         account: Some(account("home", "Personal")),

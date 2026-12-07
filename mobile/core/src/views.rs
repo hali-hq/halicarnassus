@@ -458,20 +458,25 @@ impl From<proto::Account> for AccountInfo {
     }
 }
 
-/// The models to offer: Claude's once per account (the default first, which
-/// alone keeps the default mark), the others as they are.
+/// The models to offer: Claude's once per account that offers them (the
+/// default first, which alone keeps the default mark), the others as they are.
 pub(crate) fn models_by_account(
     models: Vec<proto::Model>,
     accounts: Vec<proto::Account>,
 ) -> Vec<ModelInfo> {
-    let accounts: Vec<AccountInfo> = accounts.into_iter().map(Into::into).collect();
+    // Each with the models it offers: all of Claude's when the Mac didn't say.
+    let accounts: Vec<(Vec<String>, AccountInfo)> =
+        accounts.into_iter().map(|mut a| (std::mem::take(&mut a.models), a.into())).collect();
     let mut out = Vec::new();
     for m in models {
         if accounts.is_empty() || !m.value.starts_with("hal.claude:") {
             out.push(m.into());
             continue;
         }
-        for (ix, account) in accounts.iter().enumerate() {
+        for (ix, (offers, account)) in accounts.iter().enumerate() {
+            if !offers.is_empty() && !offers.contains(&m.value) {
+                continue;
+            }
             let mut info = ModelInfo::from(m.clone());
             info.default &= ix == 0;
             info.account = Some(account.clone());
