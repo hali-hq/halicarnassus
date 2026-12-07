@@ -585,6 +585,10 @@ pub struct Tiling {
     pick_scope: Option<(u32, String)>,
     /// How that tab was typed to (`f:`), for Backspace to go back.
     pick_typed: scopes::TypedTab,
+    /// The device chip that pane's picker shows, once one is picked while
+    /// it's open; the workspace's device otherwise
+    /// (`hal_sdk::remote::devices`).
+    pick_device: Option<(u32, hal_sdk::remote::devices::Device)>,
     /// The highlighted entry in that picker.
     picked: usize,
     /// A pane ⌘⇧N made, waiting for its new thread: the next thread to
@@ -696,6 +700,7 @@ impl Tiling {
             query: None,
             pick_scope: None,
             pick_typed: scopes::TypedTab::default(),
+            pick_device: None,
             picked: 0,
             awaiting_thread: None,
             split_for_thread: None,

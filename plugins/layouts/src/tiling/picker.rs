@@ -5,7 +5,8 @@
 //! project's. What you pick shows in that pane, even if another pane or
 //! workspace shows it too.
 
-use hal_sdk::host::{RemoteShare, RemoteThread};
+use hal_sdk::host::{RemoteServer, RemoteShare, RemoteThread};
+use hal_sdk::remote::devices::{self, ComputerOffer, Device, NewThread};
 use hal_sdk::scopes::{self, Tab};
 
 use super::*;
@@ -16,6 +17,7 @@ impl Tiling {
     pub(super) fn start_picking(&mut self, pane: u32) {
         self.query = Some((pane, String::new()));
         self.pick_scope = None;
+        self.pick_device = None;
         self.picked = 0;
         host::set_input_text(&filter_id(pane), "");
         focus_soon(pane);
@@ -23,7 +25,7 @@ impl Tiling {
 
     /// ⌘N: the pane the commands act on shows its picker instead, in place,
     /// with "New thread" ready for Enter. What it showed goes in its history,
-    /// so ⌘[ or Escape brings it back.
+    /// so Escape (or ⌘[, while no computer is paired) brings it back.
     pub fn pick_here(&mut self) {
         let pane = self.command_pane();
         if self.show_picker(pane) {
@@ -112,12 +114,14 @@ impl Tiling {
         // another pane's) starts it on All.
         if self.query.as_ref().is_none_or(|(p, _)| *p != pane) {
             self.pick_scope = None;
+            self.pick_device = None;
             self.pick_typed.forget();
         }
         let mut typed = std::mem::take(&mut self.pick_typed);
         let scope = typed.input(text, || {
-            let remote = self.remote_project_share();
-            self.offer(pane, host::catalog(), &host::recent(), remote.as_ref()).tabs
+            let servers = host::remote_servers();
+            let shares = self.remote_shares(pane, &servers);
+            self.offer(pane, host::catalog(), &host::recent(), &shares, &servers).tabs
         });
         self.pick_typed = typed;
         if let Some(scope) = scope {
@@ -132,16 +136,18 @@ impl Tiling {
     }
 
     /// What pane `pane`'s picker offers from `catalog` (everything a pane can
-    /// show) in the tab it shows: in the Files tab, the files. `remote`:
-    /// [`Tiling::remote_project_share`], read once by the caller.
+    /// show) in the tab it shows: in the Files tab, the files. `shares`:
+    /// [`Tiling::remote_shares`], and `servers`, the paired computers
+    /// (`host::remote_servers`), read once by the caller.
     pub(super) fn offer(
         &self,
         pane: u32,
         catalog: Vec<CatalogItem>,
         recent: &[String],
-        remote: Option<&RemoteProjectShare>,
+        shares: &[RemoteShareOf],
+        servers: &[RemoteServer],
     ) -> Offer {
-        let catalog = self.pickable(catalog, remote);
+        let (catalog, note) = self.pickable(pane, catalog, shares, servers);
         let tabs = scopes::tabs(
             (catalog.iter())
                 .filter(|i| usable(i))
@@ -155,11 +161,12 @@ impl Tiling {
                 tabs,
                 folder: None,
                 no_project: true,
+                note,
             };
         }
         let folder = self.workspace_folder();
         let (items, recent) = file_items(&catalog, self.query_for(pane), folder.as_deref(), recent);
-        Offer { items, recent_files: Some(recent), tabs, folder, no_project: false }
+        Offer { items, recent_files: Some(recent), tabs, folder, no_project: false, note }
     }
 
     /// Whether pane `pane`'s picker offers "New chat without a project"
@@ -167,7 +174,9 @@ impl Tiling {
     /// computer's (else it starts such a chat itself, or the workspace is
     /// another computer's). `projects`: this computer's projects.
     pub(super) fn offers_new_chat(&self, pane: u32, projects: &[Project]) -> bool {
-        !projects.is_empty()
+        self.chip_new_thread(pane, || self.workspace_device(&host::remote_servers()), |_| None)
+            .is_none()
+            && !projects.is_empty()
             && matches!(
                 self.new_thread_target_in(None, pane, || projects),
                 open::NewThreadTarget::Project(p) if !hal_sdk::is_remote(&p)
@@ -231,51 +240,121 @@ impl Tiling {
     }
 
     /// What a picker offers: the sidebar only while this layout doesn't
-    /// show it (it's one view, drawn in one pane). In a workspace on another
-    /// computer that lets this Mac use its panels, that computer's panels in
-    /// place of this Mac's.
+    /// show it (it's one view, drawn in one pane), and what its device chip
+    /// lists ([`devices::device_catalog`]): on a paired computer's, its
+    /// threads (this workspace's project's first) and its panels in place of
+    /// this Mac's. Also why a computer's panels aren't listed, if they
+    /// aren't (`host.computer-panels`' error).
     pub(super) fn pickable(
         &self,
+        pane: u32,
         mut catalog: Vec<CatalogItem>,
-        remote: Option<&RemoteProjectShare>,
-    ) -> Vec<CatalogItem> {
+        shares: &[RemoteShareOf],
+        servers: &[RemoteServer],
+    ) -> (Vec<CatalogItem>, Option<String>) {
         if self.sidebar_here() {
             catalog.retain(|i| i.entry.reference != SIDEBAR);
         }
-        if let Some((project, share)) = remote {
-            with_remote_threads(&mut catalog, share, project);
-        }
-        if let Some(place) = self.computer_place()
-            && let Ok(panels) = host::computer_panels(&place, "")
-        {
-            with_computer_panels(&mut catalog, panels);
-            if let Ok(entries) = host::computer_entries(&place) {
-                with_computer_entries(&mut catalog, entries);
-            }
-        }
-        catalog
+        let device = self.device_for(pane, servers);
+        let place = self.computer_place();
+        let mut note = None;
+        let offers = (shares.iter())
+            .map(|(server, share)| {
+                let place = devices::place_on(server, place.as_deref());
+                let panels = host::computer_panels(&place, "");
+                if let Err(why) = &panels {
+                    note.get_or_insert_with(|| why.clone());
+                }
+                ComputerOffer {
+                    server: server.clone(),
+                    threads: remote_thread_items(share, self.project.as_deref()),
+                    panels,
+                    entries: host::computer_entries(&place).unwrap_or_default(),
+                }
+            })
+            .collect();
+        (devices::device_catalog(catalog, &device, offers), note)
     }
 
-    /// This workspace's project on another computer (its qualified id) and
-    /// what that computer shares, as last heard: none for a local project,
-    /// no project, or a computer that isn't paired.
-    pub(super) fn remote_project_share(&self) -> Option<RemoteProjectShare> {
-        let project = self.project.as_deref().filter(|p| hal_sdk::is_remote(p))?;
-        let share = host::remote_threads(hal_sdk::remote::server_id(project)?)?;
-        Some((project.to_owned(), share))
+    /// What the paired computers pane `pane`'s picker lists share (each
+    /// server's id and share), as last heard: none on This Mac's chip.
+    pub(super) fn remote_shares(&self, pane: u32, servers: &[RemoteServer]) -> Vec<RemoteShareOf> {
+        let device = self.device_for(pane, servers);
+        (servers.iter())
+            .filter(|s| device.lists(&s.id))
+            .filter_map(|s| Some((s.id.clone(), host::remote_threads(&s.id)?)))
+            .collect()
+    }
+
+    /// The device this workspace is about: its thread's or project's
+    /// computer while it's paired, else This Mac.
+    pub(super) fn workspace_device(&self, servers: &[RemoteServer]) -> Device {
+        Device::of_place(self.computer_place().as_deref(), |id| servers.iter().any(|s| s.id == id))
+    }
+
+    /// The device chip pane `pane`'s picker shows: the one picked while it's
+    /// open, else the workspace's; All while no computer is paired (there
+    /// are no chips).
+    pub(super) fn device_for(&self, pane: u32, servers: &[RemoteServer]) -> Device {
+        let chips = devices::devices(servers);
+        let selected =
+            self.picked_device(pane).cloned().unwrap_or_else(|| self.workspace_device(servers));
+        devices::effective(&chips, &selected)
+    }
+
+    /// The chip picked in pane `pane`'s open picker, if one was.
+    pub(super) fn picked_device(&self, pane: u32) -> Option<&Device> {
+        match (&self.query, &self.pick_device) {
+            (Some((q, _)), Some((p, device))) if *q == pane && *p == pane => Some(device),
+            _ => None,
+        }
+    }
+
+    /// Pane `pane`'s picker shows chip `device`, keeping what's typed and
+    /// the tab, its list scrolled to the top and its field focused.
+    pub(super) fn pick_device(&mut self, pane: u32, device: Device) {
+        self.set_device(pane, device);
+        host::scroll_to_child(&picker_list_id(pane), 0);
+        focus_soon(pane);
+    }
+
+    /// [`Tiling::pick_device`]'s change to the state.
+    pub(super) fn set_device(&mut self, pane: u32, device: Device) {
+        let query = self.query_for(pane).to_owned();
+        self.query = Some((pane, query));
+        self.pick_device = Some((pane, device));
+        self.picked = 0;
+    }
+
+    /// Where "New thread" goes on the chip picked in pane `pane`'s picker
+    /// ([`devices::new_thread_on`]); None when it goes where it always has
+    /// ([`Tiling::new_thread_target`]). `workspace`:
+    /// [`Tiling::workspace_device`], asked for only when a chip was picked.
+    pub(super) fn chip_new_thread(
+        &self,
+        pane: u32,
+        workspace: impl FnOnce() -> Device,
+        project_on: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<open::NewThreadTarget> {
+        let device = self.picked_device(pane)?;
+        let target =
+            devices::new_thread_on(device, workspace, self.project.as_deref(), project_on)?;
+        Some(match target {
+            NewThread::Project(p) => open::NewThreadTarget::Project(p),
+            NewThread::Projectless => open::NewThreadTarget::Projectless,
+            NewThread::Unshared => open::NewThreadTarget::None,
+        })
     }
 
     /// Threads being worked on now (`util::live_threads`) among this
-    /// device's `threads` and, in a workspace about another computer's
-    /// project (`remote`), that project's threads.
+    /// device's `threads` and the paired computers' a picker lists
+    /// (`shares`).
     pub(super) fn live_threads(
         threads: &[ThreadSummary],
-        remote: Option<&RemoteProjectShare>,
+        shares: &[RemoteShareOf],
         now: u64,
     ) -> Vec<String> {
-        let theirs = remote.into_iter().flat_map(|(project, share)| {
-            remote_project_threads(share, project).map(|t| &t.summary)
-        });
+        let theirs = shares.iter().flat_map(|(_, share)| share.threads.iter().map(|t| &t.summary));
         util::live_threads_in(threads.iter().chain(theirs), now)
     }
 
@@ -284,12 +363,6 @@ impl Tiling {
     fn computer_place(&self) -> Option<String> {
         (self.workspace_thread().filter(|t| hal_sdk::is_remote(t)))
             .or_else(|| self.project.clone().filter(|p| hal_sdk::is_remote(p)))
-    }
-
-    /// Why a workspace on another computer lists this Mac's panels, not that
-    /// computer's (`host.computer-panels`' error), if it does.
-    fn computer_panels_note(&self) -> Option<String> {
-        host::computer_panels(&self.computer_place()?, "").err()
     }
 
     /// [`Tiling::show_in`]'s change to the tree: `pane` shows `reference`,
@@ -328,7 +401,12 @@ impl Tiling {
     /// open project, else a chat with no project. It arrives as the active
     /// thread (`thread_activated`).
     pub(super) fn new_thread_in(&mut self, pane: u32) -> bool {
-        let target = self.new_thread_target(None, pane);
+        let target = (self.chip_new_thread(
+            pane,
+            || self.workspace_device(&host::remote_servers()),
+            devices::computer_project,
+        ))
+        .unwrap_or_else(|| self.new_thread_target(None, pane));
         self.start_new_thread_in(pane, target)
     }
 
@@ -380,10 +458,11 @@ impl Tiling {
     /// Shift+Tab go to the next and previous tab.
     pub(super) fn picker_key(&mut self, pane: u32, key: &str) -> bool {
         let query = self.query_for(pane).to_owned();
-        let remote = self.remote_project_share();
+        let servers = host::remote_servers();
+        let shares = self.remote_shares(pane, &servers);
         let (recent, active, open) = (host::recent(), active_ref(), self.open_references());
-        let live = Self::live_threads(&host::threads(), remote.as_ref(), host::now());
-        let mut offer = self.offer(pane, host::catalog(), &recent, remote.as_ref());
+        let live = Self::live_threads(&host::threads(), &shares, host::now());
+        let mut offer = self.offer(pane, host::catalog(), &recent, &shares, &servers);
         offer.no_project = offer.no_project && self.offers_new_chat(pane, &host::projects());
         let ranking =
             Ranking { recent: &recent, active: active.as_deref(), live: &live, open: &open };
@@ -398,6 +477,11 @@ impl Tiling {
                     host::set_input_text(&filter_id(pane), &word);
                 }
             }
+            _ if let Some(back) = scopes::device_step(key) => {
+                let chips = devices::devices(&servers);
+                let device = devices::step(&chips, &self.device_for(pane, &servers), back);
+                self.pick_device(pane, device);
+            }
             _ if scopes::tab_step(key).is_some() => {
                 let back = scopes::tab_step(key).unwrap_or_default();
                 let scope = scopes::step(&offer.tabs, self.scope_for(pane), back);
@@ -410,7 +494,7 @@ impl Tiling {
                 };
                 let searching = !self.query_for(pane).trim().is_empty();
                 // The note on top, when there is one, is the list's first child.
-                let note = u32::from(self.computer_panels_note().is_some());
+                let note = u32::from(offer.note.is_some());
                 host::scroll_to_child(
                     &picker_list_id(pane),
                     picker_row(&rows, self.picked, searching) + note,
@@ -450,10 +534,11 @@ impl Tiling {
         let id = pane.id;
         let query = self.query_for(id);
         let scope = self.scope_for(id);
-        let remote = self.remote_project_share();
-        let mut offer = self.offer(id, cx.catalog.clone(), cx.recent(), remote.as_ref());
+        let servers = cx.computers().servers();
+        let shares = self.remote_shares(id, servers);
+        let mut offer = self.offer(id, cx.catalog.clone(), cx.recent(), &shares, servers);
         offer.no_project = offer.no_project && self.offers_new_chat(id, cx.projects());
-        let live = Self::live_threads(cx.threads(), remote.as_ref(), cx.now());
+        let live = Self::live_threads(cx.threads(), &shares, cx.now());
         let ranking =
             Ranking { recent: cx.recent(), active: cx.active(), live: &live, open: &cx.open };
         let rows = offer.rows(query, &ranking, scope);
@@ -468,7 +553,7 @@ impl Tiling {
             // items: short enough that the menu fits the window.
             .when(!fill, |d| d.max_h(240.));
         // Why a workspace on another computer lists this Mac's panels.
-        if let Some(note) = self.computer_panels_note() {
+        if let Some(note) = offer.note.clone() {
             list = list.child(note_banner(note));
         }
         // A section all from one computer: its chip once, beside the
@@ -594,6 +679,14 @@ impl Tiling {
         let tab_keys = scopes::tab_keys();
         let mut keys = vec!["up", "down", "enter", "escape"];
         keys.extend(tab_keys.iter().map(String::as_str));
+        // The device chips, while a computer is paired: ⌘[ and ⌘] step
+        // through them here (else they're Pane back and forward).
+        let device = self.device_for(id, servers);
+        let chips = hal_sdk::remote::devices::chips(cx.computers(), &device, |d| {
+            format!("tile-device:{id}:{}", d.key())
+        });
+        let device_keys = if chips.is_some() { scopes::device_keys() } else { Vec::new() };
+        keys.extend(device_keys.iter().map(String::as_str));
         if query.is_empty() && self.can_go_back(id) {
             keys.push("backspace");
         }
@@ -622,6 +715,7 @@ impl Tiling {
                     .text_sm()
                     .child(text_input(filter_id(id), &placeholder).max_lines(1).intercept(&keys)),
             )
+            .when_some(chips, |d, chips| d.child(div().px(2.).child(chips)))
             .child(div().pt(2.).pb(6.).border_b(1.).border_color("border").child(scopes::strip(
                 &offer.tabs,
                 scope,
@@ -725,6 +819,9 @@ pub(super) struct Offer {
     /// Whether to offer "New chat without a project" beside "New thread"
     /// (which starts one itself when there's no project to start it in).
     pub(super) no_project: bool,
+    /// Why a paired computer's panels aren't listed, if they aren't: this
+    /// Mac's are, in their place.
+    pub(super) note: Option<String>,
 }
 
 impl Offer {
@@ -907,40 +1004,29 @@ pub(super) fn last_active(threads: &[ThreadSummary], reference: &str, now: u64) 
     (thread.status != ThreadStatus::Running).then(|| util::ago(thread.updated_at, now))
 }
 
-/// A paired computer's project (its qualified id) and what that computer
-/// shares ([`Tiling::remote_project_share`]).
-pub(super) type RemoteProjectShare = (String, RemoteShare);
+/// A paired computer's server id and what it shares
+/// ([`Tiling::remote_shares`]).
+pub(super) type RemoteShareOf = (String, RemoteShare);
 
-/// `project`'s threads (a paired computer's project, qualified) in what its
-/// computer shares.
-fn remote_project_threads<'a>(
-    share: &'a RemoteShare,
-    project: &'a str,
-) -> impl Iterator<Item = &'a RemoteThread> {
-    share.threads.iter().filter(move |t| t.project == project)
-}
-
-/// `catalog` with the threads of `project` (a paired computer's project,
-/// qualified) from its computer's `share`, which the host's catalog (this
-/// device's threads) doesn't list. They go first, most recently updated
-/// first, since the workspace is about them.
-pub(super) fn with_remote_threads(
-    catalog: &mut Vec<CatalogItem>,
-    share: &RemoteShare,
-    project: &str,
-) {
-    let name = (share.projects.iter())
-        .find(|p| p.id == project)
-        .map(|p| p.name.clone())
-        .unwrap_or_else(|| project.rsplit('/').next().unwrap_or(project).to_owned());
-    let mut threads: Vec<&RemoteThread> = remote_project_threads(share, project).collect();
-    threads.sort_by_key(|t| std::cmp::Reverse(t.summary.updated_at));
-    let items: Vec<CatalogItem> = threads
-        .into_iter()
-        .map(|t| remote_thread_item(&t.summary, &name))
-        .filter(|item| !catalog.iter().any(|i| i.entry.reference == item.entry.reference))
-        .collect();
-    catalog.splice(0..0, items);
+/// The threads a paired computer shares (`share`) as catalog entries, which
+/// the host's catalog (this device's threads) doesn't list: those of
+/// `project` (the workspace's, when it's that computer's) first, since the
+/// workspace is about them, then the rest, each most recently updated
+/// first.
+pub(super) fn remote_thread_items(share: &RemoteShare, project: Option<&str>) -> Vec<CatalogItem> {
+    let mut threads: Vec<&RemoteThread> = share.threads.iter().collect();
+    threads.sort_by_key(|t| {
+        (Some(t.project.as_str()) != project, std::cmp::Reverse(t.summary.updated_at))
+    });
+    (threads.into_iter())
+        .map(|t| {
+            let name = (share.projects.iter())
+                .find(|p| p.id == t.project)
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| hal_sdk::remote::project_name(&t.project).to_owned());
+            remote_thread_item(&t.summary, &name)
+        })
+        .collect()
 }
 
 /// A catalog entry for a paired computer's thread, as the host lists its own.
@@ -1112,8 +1198,6 @@ pub(super) fn picker_items<'a>(
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     scored.into_iter().take(30).map(|(_, row)| row).collect()
 }
-
-pub(super) use hal_sdk::remote::{with_computer_entries, with_computer_panels};
 
 /// Whether `reference` is another computer's panel (`remote:<server>:panel:…`).
 fn is_computer_panel(reference: &str) -> bool {

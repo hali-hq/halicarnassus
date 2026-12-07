@@ -192,36 +192,46 @@ impl TypedTab {
 pub const NEXT_TAB_KEY: &str = "search-next-tab";
 /// The key that goes to the previous tab (Shift+Tab).
 pub const PREVIOUS_TAB_KEY: &str = "search-previous-tab";
+/// The key that goes to the next device chip (⌘], until rebound), while a
+/// computer is paired (`remote::devices`).
+pub const NEXT_DEVICE_KEY: &str = "search-next-device";
+/// The key that goes to the previous device chip (⌘[).
+pub const PREVIOUS_DEVICE_KEY: &str = "search-previous-device";
 
-/// Declare the keys that step through the tabs, so they can be rebound.
+/// Declare the keys that step through the tabs and the device chips, so
+/// they can be rebound.
 pub fn declare_tab_keys(builder: ManifestBuilder) -> ManifestBuilder {
-    builder.key(NEXT_TAB_KEY, "Search: Next tab", &["tab"]).key(
-        PREVIOUS_TAB_KEY,
-        "Search: Previous tab",
-        &["shift-tab"],
-    )
+    builder
+        .key(NEXT_TAB_KEY, "Search: Next tab", &["tab"])
+        .key(PREVIOUS_TAB_KEY, "Search: Previous tab", &["shift-tab"])
+        .key(NEXT_DEVICE_KEY, "Search: Next device", &["cmd-]"])
+        .key(PREVIOUS_DEVICE_KEY, "Search: Previous device", &["cmd-["])
 }
+
+/// What the search keys are bound to: next and previous tab, next and
+/// previous device.
+type SearchKeys = [Vec<String>; 4];
 
 thread_local! {
-    /// What the tab keys are bound to (next, previous), read once and again
-    /// after [`forget_tab_keys`].
-    static TAB_KEYS: RefCell<Option<(Vec<String>, Vec<String>)>> = const { RefCell::new(None) };
+    /// What the search keys are bound to, read once and again after
+    /// [`forget_tab_keys`].
+    static TAB_KEYS: RefCell<Option<SearchKeys>> = const { RefCell::new(None) };
 }
 
-fn with_tab_keys<R>(f: impl FnOnce(&(Vec<String>, Vec<String>)) -> R) -> R {
+fn with_tab_keys<R>(f: impl FnOnce(&SearchKeys) -> R) -> R {
     TAB_KEYS.with_borrow_mut(|keys| f(keys.get_or_insert_with(bound_tab_keys)))
 }
 
-/// What the host has the tab keys bound to.
+/// What the host has the search keys bound to.
 #[cfg(target_arch = "wasm32")]
-fn bound_tab_keys() -> (Vec<String>, Vec<String>) {
-    (host::keys_for(NEXT_TAB_KEY), host::keys_for(PREVIOUS_TAB_KEY))
+fn bound_tab_keys() -> SearchKeys {
+    [NEXT_TAB_KEY, PREVIOUS_TAB_KEY, NEXT_DEVICE_KEY, PREVIOUS_DEVICE_KEY].map(host::keys_for)
 }
 
 /// Natively (plugins' unit tests) there's no host: the defaults.
 #[cfg(not(target_arch = "wasm32"))]
-fn bound_tab_keys() -> (Vec<String>, Vec<String>) {
-    (vec!["tab".into()], vec!["shift-tab".into()])
+fn bound_tab_keys() -> SearchKeys {
+    [vec!["tab".into()], vec!["shift-tab".into()], vec!["cmd-]".into()], vec!["cmd-[".into()]]
 }
 
 /// The keystrokes a search field intercepts to step through the tabs.
@@ -231,21 +241,36 @@ fn bound_tab_keys() -> (Vec<String>, Vec<String>) {
 /// `HostEvent::KeybindingsChanged`; without them nothing is bound and the
 /// tab keys silently stop stepping.
 pub fn tab_keys() -> Vec<String> {
-    with_tab_keys(|(next, previous)| next.iter().chain(previous).cloned().collect())
+    with_tab_keys(|[next, previous, ..]| next.iter().chain(previous).cloned().collect())
+}
+
+/// The keystrokes a search field intercepts to step through the device
+/// chips, while it shows them (else they keep doing what they do, Pane
+/// back and forward). Needs what [`tab_keys`] needs.
+pub fn device_keys() -> Vec<String> {
+    with_tab_keys(|[.., next, previous]| next.iter().chain(previous).cloned().collect())
+}
+
+/// Whether `key` steps through the device chips: `Some(true)` back,
+/// `Some(false)` forward.
+pub fn device_step(key: &str) -> Option<bool> {
+    with_tab_keys(|[.., next, previous]| step_of(next, previous, key))
+}
+
+fn step_of(next: &[String], previous: &[String], key: &str) -> Option<bool> {
+    if next.iter().any(|k| k == key) {
+        Some(false)
+    } else if previous.iter().any(|k| k == key) {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 /// Whether `key` steps through the tabs: `Some(true)` back, `Some(false)`
 /// forward.
 pub fn tab_step(key: &str) -> Option<bool> {
-    with_tab_keys(|(next, previous)| {
-        if next.iter().any(|k| k == key) {
-            Some(false)
-        } else if previous.iter().any(|k| k == key) {
-            Some(true)
-        } else {
-            None
-        }
-    })
+    with_tab_keys(|[next, previous, ..]| step_of(next, previous, key))
 }
 
 /// The tab keys were rebound (`HostEvent::KeybindingsChanged`): read them
@@ -532,7 +557,9 @@ mod tests {
 
     #[test]
     fn rebound_tab_keys_step_and_are_intercepted() {
-        TAB_KEYS.with_borrow_mut(|k| *k = Some((vec!["ctrl-]".into()], vec!["ctrl-[".into()])));
+        TAB_KEYS.with_borrow_mut(|k| {
+            *k = Some([vec!["ctrl-]".into()], vec!["ctrl-[".into()], vec![], vec![]])
+        });
         assert_eq!(tab_keys(), ["ctrl-]", "ctrl-["]);
         assert_eq!(tab_step("ctrl-]"), Some(false));
         assert_eq!(tab_step("ctrl-["), Some(true));

@@ -212,6 +212,7 @@ impl Persist for Tiling {
             query: None,
             pick_scope: None,
             pick_typed: scopes::TypedTab::default(),
+            pick_device: None,
             picked: 0,
             awaiting_thread: None,
             split_for_thread: None,

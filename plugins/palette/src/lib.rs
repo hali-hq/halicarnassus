@@ -14,7 +14,10 @@ use std::borrow::Cow;
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
-    remote::{self, Computers},
+    remote::{
+        self, Computers,
+        devices::{self, ComputerOffer, Device, NewThread},
+    },
     scopes::{self, Tab},
     workspace, *,
 };
@@ -78,6 +81,11 @@ struct Palette {
     /// the workspace on screen changes behind the modal, the rows are
     /// listed again before one runs.
     workspace_project: Option<String>,
+    /// The device the workspace is about (snapshotted with `tag`): a paired
+    /// computer's, else This Mac. The device chips open on it.
+    home: Device,
+    /// The device chip picked since ⌘K opened, if one was: else `home`.
+    device: Option<Device>,
     /// The current workspace's local folder snapshotted in `open_with`, which
     /// the Files tab searches, so `render` doesn't re-query workspace
     /// context or need `Topic::Views`.
@@ -355,7 +363,12 @@ impl Palette {
                 Some((id, i.entry.status?))
             })
             .collect();
+        // Only the device chip's threads and panels (commands, layouts and
+        // settings are listed on every chip).
+        let servers = host::remote_servers();
+        let device = self.device_now(&servers);
         let mut threads = host::threads();
+        threads.retain(|t| device.holds(&t.id));
         threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
         let live = util::live_threads(&threads, host::now());
         // Chats with no project work in a folder the app made: no name.
@@ -373,11 +386,11 @@ impl Palette {
         }
         // Remote threads from paired computers: findable by title, project,
         // or computer name, and openable in a pane (or placed with ⌘Enter).
-        let servers = host::remote_servers();
-        if !servers.is_empty() {
+        if servers.iter().any(|s| device.lists(&s.id)) {
             let computers = host::remote_computers();
             let shares: Vec<(String, host::RemoteShare)> = servers
                 .iter()
+                .filter(|s| device.lists(&s.id))
                 .filter_map(|s| Some((s.id.clone(), host::remote_threads(&s.id)?)))
                 .collect();
             // What each needing input waits on: the thread's queue says
@@ -387,12 +400,12 @@ impl Palette {
             }));
             all.extend(remote_project_entries(&servers, &computers, &shares));
         }
-        // Everything else a pane can show: in a workspace about a paired
-        // computer's project, as its pane picker lists it.
-        let mut others = others;
-        if let Some(tag) = &self.tag {
-            with_computer_lists(&mut others, tag);
-        }
+        // Everything else a pane can show, on the device chip: as the pane
+        // picker lists it.
+        let offers = (servers.iter().filter(|s| device.lists(&s.id)))
+            .map(|s| computer_offer(&s.id, self.tag.as_deref()))
+            .collect();
+        let others = devices::device_catalog(others, &device, offers);
         add_catalog_entries(&mut all, others, current, recent);
         // Panels that open as windows. One with a "<Title>…" command
         // already has its row.
@@ -542,6 +555,7 @@ impl Palette {
         // switch the workspace behind the modal, which `workspace_moved`
         // catches on the next render or activation.
         self.snapshot_workspace();
+        self.device = None;
         scope.clone_into(&mut self.scope);
         self.typed.forget();
         self.query.clear();
@@ -561,6 +575,36 @@ impl Palette {
         self.cwd = resolve_active_cwd(&here, workspace::Here::folder);
         self.workspace_project = host::current_workspace().and_then(|w| w.project);
         self.tag = workspace::tagged_project();
+        let place = match &here {
+            workspace::Here::Thread(id) | workspace::Here::Project(id) => Some(id.as_str()),
+            workspace::Here::Nothing | workspace::Here::Unknown => None,
+        };
+        let servers = host::remote_servers();
+        self.home = Device::of_place(place, |id| servers.iter().any(|s| s.id == id));
+    }
+
+    /// The device chip shown: the one picked, else the workspace's; All
+    /// while no computer is paired (there are no chips).
+    fn device_now(&self, servers: &[host::RemoteServer]) -> Device {
+        let selected = self.device.as_ref().unwrap_or(&self.home);
+        devices::effective(&devices::devices(servers), selected)
+    }
+
+    /// Where New thread goes on the chip picked, when it isn't the
+    /// workspace's device or All ([`devices::new_thread_on`]).
+    fn chip_new_thread(&self) -> Option<NewThread> {
+        let device = self.device.as_ref()?;
+        let project = self.workspace_project.as_deref();
+        devices::new_thread_on(device, || self.home.clone(), project, devices::computer_project)
+    }
+
+    /// Show chip `device`, keeping what's typed and the tab.
+    fn show_device(&mut self, device: Device) {
+        self.device = Some(device);
+        self.selected = 0;
+        self.stale = true;
+        host::scroll_to_child(ROWS, 0);
+        host::focus_input(INPUT);
     }
 
     /// Whether the workspace on screen changed since the rows were listed
@@ -643,6 +687,13 @@ impl Palette {
                 if let Some(reference) = choose.then(|| target.pane_reference()).flatten() {
                     host::open_choosing(&reference);
                     return;
+                }
+                // New thread on a chip other than the workspace's device
+                // (or All) starts there, as the pane picker's does.
+                if matches!(&target, Target::Command(id) if id == NEW_THREAD_COMMAND)
+                    && let Some(new) = self.chip_new_thread()
+                {
+                    return start_new_thread(new);
                 }
                 match &target {
                     Target::Command(id) | Target::Launch { command: Some(id), .. } => {
@@ -733,8 +784,13 @@ impl Plugin for Palette {
         self.workspace_moved();
         let cwd = self.cwd.clone();
         let looks = self.fill(cwd.as_deref());
-        // The paired computers, read once for the rows' marks.
-        let computers = self.tag.as_ref().map(|_| Computers::read());
+        // The paired computers, read once for the rows' marks and the
+        // device chips.
+        let computers = Computers::read();
+        let chips = devices::chips(&computers, &self.device_now(computers.servers()), |d| {
+            format!("device:{}", d.key())
+        });
+        let computers = self.tag.as_ref().map(|_| computers);
         self.selected = self.selected.min(looks.len().saturating_sub(1));
         let files = self.scope == scopes::FILES;
         let label = (self.tabs.iter().find(|t| t.scope == self.scope))
@@ -785,6 +841,9 @@ impl Plugin for Palette {
         if self.typed.can_go_back() && self.query.is_empty() {
             intercept.push("backspace");
         }
+        // ⌘[ and ⌘] step through the device chips while there are some.
+        let device_keys = if chips.is_some() { scopes::device_keys() } else { Vec::new() };
+        intercept.extend(device_keys.iter().map(String::as_str));
         // The host draws the card (a compact window); this caps its height.
         div()
             .w_full()
@@ -804,6 +863,7 @@ impl Plugin for Palette {
                         ),
                     ),
             )
+            .when_some(chips, |d, chips| d.child(div().px(12.).pb(6.).child(chips)))
             .child(div().px(10.).pb(8.).border_b(1.).border_color("border").child(scopes::strip(
                 &self.tabs,
                 &self.scope,
@@ -831,6 +891,12 @@ impl Plugin for Palette {
                     self.stale = true;
                     host::scroll_to_child(ROWS, 0);
                 }
+            }
+            UiEvent::InputKey((_, key)) if let Some(back) = scopes::device_step(&key) => {
+                let servers = host::remote_servers();
+                let device =
+                    devices::step(&devices::devices(&servers), &self.device_now(&servers), back);
+                self.show_device(device);
             }
             UiEvent::InputKey((_, key)) if scopes::tab_step(&key).is_some() => {
                 let back = scopes::tab_step(&key).unwrap_or_default();
@@ -860,6 +926,9 @@ impl Plugin for Palette {
                 _ => {}
             },
             UiEvent::InputSubmit(_) => self.run(self.selected, false),
+            UiEvent::Action(a) if a.starts_with("device:") => {
+                self.show_device(Device::from_key(a.strip_prefix("device:").unwrap_or_default()));
+            }
             UiEvent::Action(a) if a.starts_with("scope:") => {
                 let scope = a.strip_prefix("scope:").unwrap_or_default().to_owned();
                 self.typed.forget();
@@ -1069,15 +1138,29 @@ fn remote_project_entries(
     out
 }
 
-/// `catalog` as the pane picker lists it in a workspace about `tag`, a
-/// paired computer's project: that computer's panels in place of this
-/// device's, its entries beside this device's open items. Unchanged when it
-/// offers none (offline before its first list, older).
-fn with_computer_lists(catalog: &mut Vec<CatalogItem>, tag: &str) {
-    let Ok(panels) = host::computer_panels(tag, "") else { return };
-    remote::with_computer_panels(catalog, panels);
-    if let Ok(entries) = host::computer_entries(tag) {
-        remote::with_computer_entries(catalog, entries);
+/// Start New thread where a device chip says ([`Palette::chip_new_thread`]):
+/// in a new pane in the tiling layout, as its picker and ⌘⇧N do.
+fn start_new_thread(new: NewThread) {
+    match new {
+        NewThread::Project(project) if host::current_layout() == "hal.layouts/tiling" => {
+            host::call_plugin("hal.layouts", "new-thread-pane", &[project]);
+        }
+        NewThread::Project(project) => host::new_thread(Some(&project)),
+        NewThread::Projectless => host::new_projectless_thread(true),
+        NewThread::Unshared => devices::notify_unshared(),
+    }
+}
+
+/// What paired computer `server` offers ⌘K besides its threads (listed
+/// apart): its panels and its plugins' entries for the workspace's project
+/// there (`tag`), else for the computer itself (its app-wide panels).
+fn computer_offer(server: &str, tag: Option<&str>) -> ComputerOffer {
+    let place = devices::place_on(server, tag);
+    ComputerOffer {
+        server: server.to_owned(),
+        threads: Vec::new(),
+        panels: host::computer_panels(&place, ""),
+        entries: host::computer_entries(&place).unwrap_or_default(),
     }
 }
 
@@ -1643,6 +1726,32 @@ mod tests {
         } else {
             hal_sdk::InputNeed::Permission
         }
+    }
+
+    #[test]
+    fn device_chips_open_on_the_workspaces_device_until_one_is_picked() {
+        const MAC_BOOK: &str = "0123456789abcdef";
+        let servers = vec![host::RemoteServer {
+            id: MAC_BOOK.into(),
+            name: "Ada's MacBook Pro".into(),
+            state: host::RemoteServerState::Connected,
+            initials: None,
+            synced: true,
+        }];
+        let mut palette = Palette::default();
+        // A workspace here: This Mac.
+        assert_eq!(palette.device_now(&servers), Device::ThisMac);
+        // One about the computer's project: that computer.
+        palette.home = Device::Computer(MAC_BOOK.into());
+        assert_eq!(palette.device_now(&servers), Device::Computer(MAC_BOOK.into()));
+        // A chip picked wins, and ⌘] goes on from it.
+        palette.device = Some(Device::All);
+        assert_eq!(palette.device_now(&servers), Device::All);
+        let chips = devices::devices(&servers);
+        assert_eq!(devices::step(&chips, &palette.device_now(&servers), false), Device::ThisMac);
+        // No computer paired: no chips, everything listed as before.
+        palette.device = Some(Device::ThisMac);
+        assert_eq!(palette.device_now(&[]), Device::All);
     }
 
     #[test]

@@ -283,7 +283,7 @@ fn while_something_is_dragged_the_panes_take_no_drops_of_their_own() {
         threads: OnceCell::new(),
         projects: OnceCell::new(),
         now: OnceCell::new(),
-        computers: OnceCell::new(),
+        computers: OnceCell::from(hal_sdk::remote::Computers::default()),
         computer_titles: OnceCell::new(),
         own: None,
         incoming_reference: None,

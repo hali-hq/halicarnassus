@@ -1,4 +1,5 @@
 use super::*;
+use hal_sdk::remote::devices::{self, ComputerOffer, Device};
 
 fn item(reference: &str, title: &str) -> CatalogItem {
     CatalogItem {
@@ -200,7 +201,7 @@ fn titles_never_show_bare_ids() {
         threads: OnceCell::new(),
         projects: OnceCell::new(),
         now: OnceCell::new(),
-        computers: OnceCell::new(),
+        computers: OnceCell::from(hal_sdk::remote::Computers::default()),
         computer_titles: OnceCell::new(),
         own: None,
         incoming_reference: None,
@@ -475,40 +476,14 @@ fn searches_files_tracks_the_open_pickers_files_tab() {
     assert!(t.searches_files());
 }
 
-/// In a workspace on another computer, what its plugins published for its
-/// picker replaces this device's launchers of the same kinds; what's open
-/// here (a local repository's history), this device's other entries and the
-/// host's own items stay. A launcher there is an action.
+/// Another computer's launcher is an action in its picker, not a place;
+/// what else it published is a place.
 #[test]
-fn a_computers_published_entries_replace_this_devices_launchers_of_their_kinds() {
-    let mine = |plugin: &str, reference: &str| CatalogItem {
-        plugin: plugin.into(),
-        ..item(reference, "x")
-    };
-    let mut catalog = vec![
-        item("thread:t1", "A thread"),
-        mine("hal.changes", "hal.changes.pane:new"),
-        mine("hal.git-history", "hal.git-history:/here/repo"),
-        mine("hal.browser", "browser:new"),
-    ];
-    let theirs = vec![
-        mine("hal.changes", "remote:b1:hal.changes.pane:new#ctx={\"project\":\"/p\"}"),
-        mine("hal.git-history", "remote:b1:hal.git-history:/there/repo#ctx={\"project\":\"/p\"}"),
-    ];
-    with_computer_entries(&mut catalog, theirs);
-    let shown: Vec<&str> = catalog.iter().map(|i| i.entry.reference.as_str()).collect();
-    assert_eq!(
-        shown,
-        [
-            "thread:t1",
-            "hal.git-history:/here/repo",
-            "browser:new",
-            "remote:b1:hal.changes.pane:new#ctx={\"project\":\"/p\"}",
-            "remote:b1:hal.git-history:/there/repo#ctx={\"project\":\"/p\"}",
-        ]
-    );
-    assert!(is_launcher(shown[3]) && !is_place(shown[3]));
-    assert!(!is_launcher(shown[4]));
+fn a_computers_launcher_is_an_action() {
+    let launcher = "remote:b1:hal.changes.pane:new#ctx={\"project\":\"/p\"}";
+    let history = "remote:b1:hal.git-history:/there/repo#ctx={\"project\":\"/p\"}";
+    assert!(is_launcher(launcher) && !is_place(launcher));
+    assert!(!is_launcher(history));
 }
 
 /// Marks come from the workspace's explicit tag: its own computer's
@@ -537,7 +512,7 @@ fn marks_follow_the_workspaces_tagged_computer() {
 }
 
 #[test]
-fn remote_project_threads_go_first_in_the_catalog() {
+fn a_computers_chip_lists_its_threads_its_projects_first() {
     const APP: &str = "remote:0123456789abcdef:/Users/me/app";
     let thread = |id: &str, project: &str, updated_at: u64, status| hal_sdk::host::RemoteThread {
         summary: ThreadSummary {
@@ -579,22 +554,109 @@ fn remote_project_threads_go_first_in_the_catalog() {
             thread("remote:0123456789abcdef:new", APP, 20, ThreadStatus::Running),
         ],
     };
-    let mut catalog =
+    let catalog =
         vec![item("thread:local", "Local"), item("thread:remote:0123456789abcdef:old", "Seen")];
-    with_remote_threads(&mut catalog, &share, APP);
-    let refs: Vec<&str> = catalog.iter().map(|i| i.entry.reference.as_str()).collect();
-    // Newest first, ahead of this device's; another project's left out; one
-    // the catalog lists already isn't listed twice.
+    let theirs = remote_thread_items(&share, Some(APP));
+    let offer = |panels| ComputerOffer {
+        server: "0123456789abcdef".into(),
+        threads: theirs.clone(),
+        panels,
+        entries: Vec::new(),
+    };
+    // On that computer's chip: its threads, the workspace's project's first
+    // (newest first), then the rest; one the catalog lists already isn't
+    // listed twice; this Mac's are left out.
+    let on_it = Device::Computer("0123456789abcdef".into());
+    let listed = devices::device_catalog(catalog.clone(), &on_it, vec![offer(Ok(Vec::new()))]);
+    let refs: Vec<&str> = listed.iter().map(|i| i.entry.reference.as_str()).collect();
     assert_eq!(
         refs,
         [
             "thread:remote:0123456789abcdef:new",
+            "thread:remote:0123456789abcdef:other",
+            "thread:remote:0123456789abcdef:old"
+        ]
+    );
+    let new = &listed[0].entry;
+    assert_eq!(new.detail.as_deref(), Some("app"));
+    assert!(new.busy);
+    assert_eq!(new.status.as_ref().map(|s| s.kind), Some(StatusKind::Working));
+    assert_eq!(listed[1].entry.detail.as_deref(), Some("x"));
+    // On This Mac's: only this Mac's.
+    let listed = devices::device_catalog(catalog.clone(), &Device::ThisMac, vec![]);
+    assert_eq!(
+        listed.iter().map(|i| i.entry.reference.as_str()).collect::<Vec<_>>(),
+        ["thread:local"]
+    );
+    // On All: theirs first, then this Mac's.
+    let listed = devices::device_catalog(catalog, &Device::All, vec![offer(Ok(Vec::new()))]);
+    assert_eq!(
+        listed.iter().map(|i| i.entry.reference.as_str()).collect::<Vec<_>>(),
+        [
+            "thread:remote:0123456789abcdef:new",
+            "thread:remote:0123456789abcdef:other",
             "thread:local",
             "thread:remote:0123456789abcdef:old"
         ]
     );
-    let new = &catalog[0].entry;
-    assert_eq!(new.detail.as_deref(), Some("app"));
-    assert!(new.busy);
-    assert_eq!(new.status.as_ref().map(|s| s.kind), Some(StatusKind::Working));
+}
+
+#[test]
+fn a_device_chip_lasts_while_its_picker_is_open() {
+    const MAC_BOOK: &str = "0123456789abcdef";
+    let mut t = Tiling::default();
+    t.root.pane_mut(3).unwrap().show = String::new();
+    // Nothing picked: the workspace's device (asked of the host).
+    assert_eq!(t.picked_device(3), None);
+    t.query = Some((3, "notes".into()));
+    t.set_device(3, Device::Computer(MAC_BOOK.into()));
+    assert_eq!(t.picked_device(3), Some(&Device::Computer(MAC_BOOK.into())));
+    // What's typed stays.
+    assert_eq!(t.query_for(3), "notes");
+    // Another pane's picker, or this one closed: back to the workspace's.
+    assert_eq!(t.picked_device(4), None);
+    t.query = None;
+    assert_eq!(t.picked_device(3), None);
+}
+
+#[test]
+fn new_thread_goes_to_the_chip_picked() {
+    const MAC_BOOK: &str = "0123456789abcdef";
+    const APP: &str = "remote:0123456789abcdef:/Users/me/app";
+    const SITE: &str = "remote:0123456789abcdef:/Users/me/site";
+    let on_it = || Device::Computer(MAC_BOOK.into());
+    let mut t = Tiling::default();
+    t.root.pane_mut(3).unwrap().show = String::new();
+    t.project = Some(APP.into());
+    t.query = Some((3, String::new()));
+    // The workspace's own chip, or none picked: where it always went.
+    assert_eq!(t.chip_new_thread(3, on_it, |_| unreachable!()), None);
+    t.set_device(3, on_it());
+    assert_eq!(t.chip_new_thread(3, on_it, |_| unreachable!()), None);
+    t.set_device(3, Device::All);
+    assert_eq!(t.chip_new_thread(3, on_it, |_| unreachable!()), None);
+    // This Mac's, in a workspace about another computer's project: a chat
+    // with no project, and no "New chat without a project" beside it.
+    t.set_device(3, Device::ThisMac);
+    assert_eq!(
+        t.chip_new_thread(3, on_it, |_| unreachable!()),
+        Some(crate::tiling::open::NewThreadTarget::Projectless)
+    );
+    // This Mac's in a workspace about a project here: that project.
+    t.project = Some("/Users/me/notes".into());
+    assert_eq!(
+        t.chip_new_thread(3, || Device::Computer("fedcba9876543210".into()), |_| unreachable!()),
+        Some(crate::tiling::open::NewThreadTarget::Project("/Users/me/notes".into()))
+    );
+    // A computer's, from a workspace here: the project it picks there, or
+    // none (it hasn't shared one).
+    t.set_device(3, on_it());
+    assert_eq!(
+        t.chip_new_thread(3, || Device::ThisMac, |s| Some(format!("remote:{s}:/Users/me/site"))),
+        Some(crate::tiling::open::NewThreadTarget::Project(SITE.into()))
+    );
+    assert_eq!(
+        t.chip_new_thread(3, || Device::ThisMac, |_| None),
+        Some(crate::tiling::open::NewThreadTarget::None)
+    );
 }

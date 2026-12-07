@@ -929,16 +929,7 @@ pub(super) enum NewThreadTarget {
 }
 
 pub(super) fn notify_remote_project_unknown() {
-    let spec = NotificationSpec {
-        key: "new-thread:remote-project-unknown".into(),
-        kind: "info".into(),
-        title: "Can't start a thread here".into(),
-        body: Some("That computer hasn't shared its projects yet.".into()),
-        ..Default::default()
-    };
-    if let Err(err) = host::notify(&spec) {
-        host::log(&format!("couldn't notify about remote project: {err}"));
-    }
+    hal_sdk::remote::devices::notify_unshared();
 }
 
 /// Qualified project ids of reachable (`Connected` or `Connecting`) paired

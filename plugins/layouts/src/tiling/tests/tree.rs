@@ -56,7 +56,7 @@ fn narrow_panes_are_cramped() {
         threads: OnceCell::new(),
         projects: OnceCell::new(),
         now: OnceCell::new(),
-        computers: OnceCell::new(),
+        computers: OnceCell::from(hal_sdk::remote::Computers::default()),
         computer_titles: OnceCell::new(),
         own: None,
         incoming_reference: None,

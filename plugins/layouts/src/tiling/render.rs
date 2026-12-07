@@ -241,7 +241,7 @@ pub(super) fn mark_of<'a>(reference: &'a str, own: Option<&str>) -> Mark<'a> {
 }
 
 impl Ctx {
-    fn computers(&self) -> &hal_sdk::remote::Computers {
+    pub(super) fn computers(&self) -> &hal_sdk::remote::Computers {
         self.computers.get_or_init(hal_sdk::remote::Computers::read)
     }
 
