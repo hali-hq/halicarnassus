@@ -57,15 +57,6 @@ impl Device {
     pub fn is_computer(&self) -> bool {
         self.computer == Some(true)
     }
-
-    /// Whether it positively paired as a phone. Not the opposite of
-    /// [`Device::is_computer`]: a pairing of unknown kind (`None`) may be an
-    /// older computer, so it gets neither a computer's panels nor what only
-    /// a phone may do (hand a thread over without a `transition`, see
-    /// `remote::handover_allowed`).
-    pub fn is_phone(&self) -> bool {
-        self.computer == Some(false)
-    }
 }
 
 impl std::fmt::Debug for Device {
@@ -237,11 +228,6 @@ impl Devices {
     /// Whether device `id` paired as a computer ([`Device::is_computer`]).
     pub fn is_computer(&self, id: &str) -> bool {
         self.list.iter().any(|d| d.id == id && d.is_computer())
-    }
-
-    /// Whether device `id` positively paired as a phone ([`Device::is_phone`]).
-    pub fn is_phone(&self, id: &str) -> bool {
-        self.list.iter().any(|d| d.id == id && d.is_phone())
     }
 
     /// Forget a device. Whether there was one.
@@ -489,11 +475,6 @@ mod tests {
         let phone = devices.add("Pixel", 5, Kind::Phone);
         assert!(devices.is_computer(&mac.id) && !devices.is_computer(&phone.id));
         assert!(Devices::parse(&devices.to_json()).unwrap().is_computer(&mac.id));
-        // Only one that paired as a phone is a phone's: the unknown kind
-        // may be an older computer (#440).
-        assert!(devices.is_phone(&phone.id));
-        assert!(!devices.is_phone("a") && !devices.is_phone(&mac.id));
-        assert!(Devices::parse(&devices.to_json()).unwrap().is_phone(&phone.id));
     }
 
     #[test]

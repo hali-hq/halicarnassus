@@ -205,13 +205,13 @@ pub fn activate(id: u64, action: Option<String>, cx: &mut App) {
     {
         open(reference, &notification.source, cx);
     }
-    // The click's whole delegation goes with it.
-    let delegation = super::drive::capture_delegation();
+    // Whoever's click this is (see `drive::for_plugin`) goes with it.
+    let principal = super::drive::for_plugin();
     if notification.source == HAL {
         // The app's own: a window a thread asked for, the update toast's buttons.
         let (key, action) = (notification.key, action);
         super::provenance::defer_local(cx, move |cx| {
-            super::drive::restore_delegation(delegation, || {
+            super::drive::as_plugin(principal, || {
                 if super::held::activated(&key, action.as_deref(), cx) {
                     return;
                 }
@@ -241,7 +241,7 @@ pub fn activate(id: u64, action: Option<String>, cx: &mut App) {
         // Not from inside the effects of the call that asked: the sender
         // may be the plugin that drew the click. Still for whoever asked.
         super::provenance::defer_local(cx, move |cx| {
-            super::drive::restore_delegation(delegation, || {
+            super::drive::as_plugin(principal, || {
                 registry::dispatch(&notification.source, None, event, cx);
             });
         });

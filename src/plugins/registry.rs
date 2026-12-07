@@ -742,7 +742,7 @@ impl PluginRegistry {
     /// [`Self::installed`], by the serial its instance loaded with: the
     /// same entry (both are set together), found without an instance, so
     /// tests can stand one up.
-    pub(crate) fn serving(&self, id: &str) -> Option<&PluginEntry> {
+    pub(super) fn serving(&self, id: &str) -> Option<&PluginEntry> {
         self.installed_by(id, |e| e.serial.is_some())
     }
 
@@ -1958,7 +1958,7 @@ fn timer_origin() -> Option<RemoteOrigin> {
     if PHONE_RENDER.get() || RENDER_EFFECTS.get() { None } else { remote_origin() }
 }
 
-/// A timer fires for the same delegation, remote view and provenance that
+/// A timer fires for the same plugin, remote view and provenance that
 /// armed it: one a remote view's event set fires as that view's (its
 /// effects go there, or nowhere if it's gone), even from its render, which a
 /// poll's timer isn't delivered for. `reaper` is the built-in terminal's own
@@ -1970,7 +1970,7 @@ fn schedule_plugin_timer(
     cx: &mut App,
     fire: impl FnOnce(&mut App) + 'static,
 ) {
-    let delegation = super::drive::capture_delegation();
+    let principal = super::drive::for_plugin();
     let remote = timer_origin();
     let provenance = super::provenance::capture();
     cx.spawn(async move |cx| {
@@ -1982,7 +1982,7 @@ fn schedule_plugin_timer(
                 if own { (None, super::provenance::Captured::LOCAL) } else { (remote, provenance) };
             // Not joined with anything: nothing's set between callbacks.
             let _provenance = provenance.enter();
-            as_remote(remote, || super::drive::restore_delegation(delegation, || fire(cx)));
+            as_remote(remote, || super::drive::as_plugin(principal, || fire(cx)));
         });
     })
     .detach();
@@ -2241,28 +2241,6 @@ pub fn instance(plugin_id: &str, cx: &App) -> Option<Rc<RefCell<Instance>>> {
     registry.active(plugin_id, cx.global::<UiConfig>())?.instance.clone()
 }
 
-/// Whether the plugin serving `id` now is the trusted built-in.
-pub fn serves_trusted_builtin(id: &str, cx: &App) -> bool {
-    let (Some(registry), Some(config)) =
-        (cx.try_global::<PluginRegistry>(), cx.try_global::<UiConfig>())
-    else {
-        return false;
-    };
-    // The entry serving it (its instance and serial are set together).
-    registry
-        .serving(id)
-        .filter(|entry| !config.disabled.contains(id) && entry.setup.ready())
-        .is_some_and(|entry| {
-            crate::processes::grants::trusted_builtin(id, entry.origin, &entry.key, cx)
-        })
-}
-
-/// The serial (`HostState::serial`) of the instance [`call`] reaches for
-/// `plugin_id` now: another one after a reload or a swap.
-pub fn serving_serial(plugin_id: &str, cx: &App) -> Option<u64> {
-    cx.try_global::<PluginRegistry>()?.active(plugin_id, cx.try_global::<UiConfig>()?)?.serial
-}
-
 /// The generation of the instance serving `plugin_id` (changes on reload).
 pub fn generation(plugin_id: &str, cx: &App) -> u64 {
     cx.try_global::<PluginRegistry>()
@@ -2369,7 +2347,7 @@ pub(super) fn after_call(plugin_id: &str, crashed: bool, effects: Vec<Effect>, c
 fn defer_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
     let id = plugin_id.to_owned();
     let thread = CALLING_THREAD.with_borrow(Clone::clone);
-    let delegation = super::drive::capture_delegation();
+    let principal = super::drive::for_plugin();
     let remote = remote_origin();
     let rendering = PHONE_RENDER.get();
     let provenance = super::provenance::capture();
@@ -2384,7 +2362,7 @@ fn defer_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
         // timer an event of theirs set fires as theirs ([`timer_origin`]).
         let _rendering = set_flag(&RENDER_EFFECTS, rendering);
         as_remote(remote, || {
-            super::drive::restore_delegation(delegation, || {
+            super::drive::as_plugin(principal, || {
                 apply_effects_for(&id, effects, thread.as_deref(), cx);
             });
         });
@@ -2479,10 +2457,8 @@ const SHELL_PENDING: &str = "shell-pending";
 /// terminals stage 2): the terminal plugin's records of which computer
 /// showed a terminal and may close it, its close decisions and this
 /// computer's own trusted closes, and the layout's record drop and its
-/// read-only membership query. And asking the user whether to hand a
-/// thread over ([`super::host_api::ask_handover`]), which only the host may
-/// start.
-const HOST_ONLY_METHODS: [&str; 12] = [
+/// read-only membership query.
+const HOST_ONLY_METHODS: [&str; 11] = [
     "computer-create",
     TERMINAL_CREATED,
     SHELL_PENDING,
@@ -2494,28 +2470,18 @@ const HOST_ONLY_METHODS: [&str; 12] = [
     "resume-kills",
     "terminal-closed",
     "has-terminals",
-    super::host_api::ASK_HANDOVER,
 ];
 
 /// Provider lifecycle and control calls are delivered directly by the host.
 /// Detection, enablement and allowance calls also serve public callers.
-const HOST_ONLY_PROVIDER_METHODS: [&str; 10] = [
+const HOST_ONLY_PROVIDER_METHODS: [&str; 7] = [
     "agent.start",
     "agent.command",
     "agent.stop",
     "agent.session-ids",
     "agent.utility",
     "provider.probe-project",
-    // Retired (the host never sends it now), but still reserved: an older
-    // copy of the Claude plugin answers it by moving main to the legacy
-    // folder setting, which no other caller may trigger.
     "provider.config-changed",
-    "provider.accounts-ack",
-    // Account changes: the host makes them for the user's own click or
-    // key in Settings (docs/design/provider-accounts.md §8), and says how
-    // they went.
-    "provider.accounts-change",
-    "provider.accounts-done",
 ];
 
 /// Whether `plugin_id`'s active entry is the one that ships with the app
@@ -2601,31 +2567,6 @@ pub fn call_method(
 
 /// Deliver a UI event, then re-render.
 pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, cx: &mut App) {
-    // A click, a key or a command: the user's own, unless `drive` says not.
-    let input = matches!(
-        event,
-        t::UiEvent::Action(_)
-            | t::UiEvent::InputSubmit(_)
-            | t::UiEvent::InputKey(_)
-            | t::UiEvent::Command(_)
-    );
-    dispatch_as(plugin_id, view, &event, input, cx);
-}
-
-/// Deliver an event the host raised itself (a web page's change, as an
-/// `action`), then re-render. Whatever its shape, it isn't the user's input
-/// ([`super::drive::user_event_for`]).
-pub fn dispatch_from_host(plugin_id: &str, event: &t::UiEvent, cx: &mut App) {
-    dispatch_as(plugin_id, None, event, false, cx);
-}
-
-fn dispatch_as(
-    plugin_id: &str,
-    view: Option<&t::ViewInfo>,
-    event: &t::UiEvent,
-    input: bool,
-    cx: &mut App,
-) {
     #[cfg(test)]
     {
         super::drive::probe::saw("dispatch");
@@ -2635,7 +2576,7 @@ fn dispatch_as(
         tests::DISPATCHED_EVENTS
             .with_borrow_mut(|seen| seen.push((plugin_id.to_owned(), event.clone())));
         if let Some(mut handle) = tests::HANDLER.with_borrow_mut(Option::take) {
-            let effects = handle(plugin_id, event, cx);
+            let effects = handle(plugin_id, &event, cx);
             tests::HANDLER.with_borrow_mut(|h| *h = Some(handle));
             after_call(plugin_id, false, effects, cx);
             return;
@@ -2644,18 +2585,7 @@ fn dispatch_as(
     if trace_epoch() {
         eprintln!("[epoch] event for {plugin_id}: {event:?}");
     }
-    let deliver = || {
-        #[cfg(test)]
-        tests::DELIVERED_AS.with_borrow_mut(|seen| seen.push(super::drive::user_event_for()));
-        call(plugin_id, cx, |p, s| p.call_handle(s, view, event))
-    };
-    // The user's input carries what it was and the view it came in.
-    let handled = if input {
-        super::drive::delivering_in(plugin_id, view.map(|v| v.id), event, deliver)
-    } else {
-        super::drive::delivering(None, deliver)
-    };
-    if let Err(err) = handled {
+    if let Err(err) = call(plugin_id, cx, |p, s| p.call_handle(s, view, &event)) {
         plugin_log!(plugin_id, "[plugins] {plugin_id} failed handling an event: {err}");
     }
     // What it changed elsewhere comes with its effects.
@@ -3204,7 +3134,7 @@ fn reach(effect: &Effect) -> Reach {
         // a new epoch it rendered Files again, which asked again, ~30
         // times a second for as long as a Files pane was open.
         | Effect::EnsureProject(_)
-        | Effect::ProbeCommands(..)
+        | Effect::ProbeCommands(_, _)
         | Effect::ProjectCommands(..)
         // Read when a drag starts, never drawn: a layout sets its cards
         // as panes resize, every frame of a window resize.
@@ -3281,11 +3211,6 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::Visit(_) => Reach::Own,
         Effect::Changed(topics) => Reach::Topics(*topics),
         Effect::ProvidersChanged { .. } => Reach::Topics(Topics::of(Topic::Models)),
-        // Its handler calls `providers_changed` once the ack is in.
-        Effect::AccountsAck(_) => Reach::Nothing,
-        // The provider republishes, and hears how it went
-        // (`provider.accounts-done`): its own redraw.
-        Effect::ChangeAccounts(..) => Reach::Nothing,
         // No `_` arm: a new effect must be placed in one of these by hand.
         Effect::ActivateNotification(..)
         | Effect::AnswerPermission { .. }
@@ -3341,6 +3266,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::SetBlur(..)
         | Effect::SetCommandState(..)
         | Effect::SetEffort(..)
+        | Effect::SetAccount(..)
         | Effect::SetKeybinding(..)
         | Effect::SetLayout(..)
         | Effect::SetMode(..)
@@ -3447,20 +3373,11 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             continue;
         }
         match effect {
-            Effect::ProbeCommands(path, id, account) => {
-                crate::project::probe_commands(path, id, account.as_deref(), cx);
-            }
-            Effect::ProjectCommands(path, reported_generation, account, commands, skills) => {
+            Effect::ProbeCommands(path, id) => crate::project::probe_commands(path, id, cx),
+            Effect::ProjectCommands(path, reported_generation, commands, skills) => {
                 if reported_generation == generation(plugin_id, cx)
                     && crate::agent::plugins::available(plugin_id, cx)
-                    && crate::project::reported_commands(
-                        &path,
-                        plugin_id,
-                        account.as_deref(),
-                        commands,
-                        skills,
-                        cx,
-                    )
+                    && crate::project::reported_commands(&path, plugin_id, commands, skills, cx)
                 {
                     change.topics = change.topics.with(Topic::Models);
                     change.plugin = Some(plugin_id.to_owned());
@@ -3561,33 +3478,21 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     plugin_log!(plugin_id, "[plugins] fork-thread-at: {err}");
                 }
             }
-            Effect::SetModel(id, model, account, handover) => {
-                let mut asks = None;
-                with_thread(&id, cx, |t, cx| {
-                    match t.set_model_account(model, account, handover, cx) {
-                        Ok(crate::thread::ModelChange::Asks(model, account)) => {
-                            asks = Some((model, account))
-                        }
-                        Ok(crate::thread::ModelChange::Done) => {}
-                        Err(err) => {
-                            t.notice(err, true);
-                            cx.notify();
-                        }
-                    }
-                });
-                // A question the user can't see can't be answered.
-                if let Some((model, account)) = asks
-                    && !super::host_api::ask_handover(&id, &model, account.as_deref(), cx)
-                {
-                    with_thread(&id, cx, |t, _| t.withdraw_handover());
+            Effect::SetModel(id, model) => with_thread(&id, cx, |t, cx| {
+                if let Err(err) = t.set_model(model, cx) {
+                    t.notice(err, true);
+                    cx.notify();
                 }
-            }
+            }),
             Effect::SetEffort(id, effort) => with_thread(&id, cx, |t, cx| {
                 if let Err(err) = t.set_effort(effort, cx) {
                     t.notice(err, true);
                     cx.notify();
                 }
             }),
+            Effect::SetAccount(id, account) => {
+                with_thread(&id, cx, |t, cx| t.set_account(account, cx));
+            }
             Effect::RenameThread(id, title) => with_thread(&id, cx, |t, cx| t.rename(&title, cx)),
             Effect::SetThreadBackground(id, background) => {
                 with_thread(&id, cx, |t, cx| t.set_background(background, cx))
@@ -3934,10 +3839,6 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     }
                 });
                 bump_epoch(cx);
-            }
-            Effect::AccountsAck(ack) => crate::agent::accounts::send_ack(ack, cx),
-            Effect::ChangeAccounts(provider, change) => {
-                crate::agent::accounts::settings::apply(provider, change, cx);
             }
             Effect::ProvidersChanged { readiness_changed } => {
                 if readiness_changed {
@@ -4327,9 +4228,6 @@ pub(crate) mod tests {
                         "agent.utility",
                         "provider.probe-project",
                         "provider.config-changed",
-                        "provider.accounts-ack",
-                        "provider.accounts-change",
-                        "provider.accounts-done",
                     ] {
                         assert_eq!(
                             call_method(provider, method, &[], &caller, cx).unwrap_err(),
@@ -4472,24 +4370,6 @@ pub(crate) mod tests {
         pub(crate) static LAYOUT_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// Which dispatches ran authorized (`dispatch_authorized`).
         pub(crate) static AUTHORIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        /// Whose input each delivery counted as (`drive::user_event_for`).
-        pub(crate) static DELIVERED_AS: std::cell::RefCell<Vec<Option<String>>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    /// A click is the user's input to its plugin; a web page's change, though
-    /// shaped as the same `action`, isn't anyone's.
-    #[test]
-    fn only_the_users_events_are_delivered_as_input() {
-        let app = bare_app();
-        DELIVERED_AS.take();
-        app.update(|cx| {
-            let action = || t::UiEvent::Action("downloads".into());
-            dispatch("hal.browser", None, action(), cx);
-            dispatch_from_host("hal.browser", &action(), cx);
-            dispatch("hal.browser", None, t::UiEvent::Timer("tick".into()), cx);
-        });
-        assert_eq!(DELIVERED_AS.take(), [Some("hal.browser".to_owned()), None, None]);
     }
 
     /// The app with no plugins loaded (so nothing answers), but what applying
@@ -4729,112 +4609,6 @@ pub(crate) mod tests {
         app.executor().advance_clock(Duration::from_millis(10));
         app.run_until_parked();
         assert_eq!(probe::take(), [("dispatch", evil)]);
-    }
-
-    #[test]
-    fn forwarded_plugin_chains_survive_deferred_commands_and_timers() {
-        use super::super::drive::{as_plugin, probe, with_delegation};
-
-        let app = bare_app();
-        let origin = "user.origin".to_owned();
-        let relay = "user.relay".to_owned();
-        let chain = vec![origin.clone(), relay.clone()];
-        app.update(|cx| {
-            probe::take();
-            as_plugin(Some(origin), || {
-                defer_effects(
-                    &relay,
-                    vec![
-                        Effect::RunCommand("hal.palette/anything".into()),
-                        Effect::CallPlugin("hal.palette".into(), "anything".into(), vec![]),
-                    ],
-                    cx,
-                );
-            });
-        });
-        let seen = probe::take_delegations();
-        assert_eq!(
-            seen,
-            [
-                ("run-command", chain.clone()),
-                ("dispatch", chain.clone()),
-                ("call-plugin", chain.clone()),
-            ]
-        );
-
-        for _ in 0..2 {
-            app.update(|cx| {
-                with_delegation(chain.clone(), || {
-                    apply_effects(
-                        "hal.palette",
-                        vec![Effect::SetTimer(0, 1, "follow-up".into())],
-                        cx,
-                    )
-                });
-            });
-            app.executor().advance_clock(Duration::from_millis(10));
-            app.run_until_parked();
-            assert_eq!(probe::take_delegations(), [("dispatch", chain.clone())]);
-        }
-    }
-
-    #[test]
-    fn delegated_composer_and_timer_messages_name_the_plugin_that_sent_them() {
-        use std::cell::Cell;
-
-        use super::super::{drive, runtime::wit::hal::plugin::host::Host};
-        use crate::{processes::grants::THREADS, thread::Sender};
-
-        let app = bare_app();
-        let fired = Rc::new(Cell::new(false));
-        let send = |cx: &mut App, id: &str, origin, key: &str| {
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            host.plugin_id = id.into();
-            host.plugin_name = key.into();
-            host.source = Some((origin, key.into()));
-            host.capabilities = vec![THREADS.into()];
-            Host::send(&mut host, "thread".into(), "Message".into(), vec![]);
-            let expected = Sender::Plugin { id: "user.relay".into(), name: "relay".into() };
-            assert!(matches!(
-                host.effects.as_slice(),
-                [Effect::Send { envelope, .. }] if envelope.sender.as_ref() == Some(&expected)
-            ));
-        };
-        app.update(|cx| {
-            let mut config = UiConfig::default();
-            let mut callers: Vec<_> = ["origin", "relay"]
-                .into_iter()
-                .map(|key| {
-                    let mut entry = entry(key, Origin::User, &format!("user.{key}"));
-                    let manifest = entry.manifest.as_mut().unwrap();
-                    manifest.name = key.into();
-                    manifest.capabilities = vec![THREADS.into()];
-                    entry.serial = Some(1);
-                    config.grants.insert(format!("user:{key}"), [(THREADS.into(), true)].into());
-                    entry
-                })
-                .collect();
-            callers.push(entry("composer", Origin::Builtin, "hal.composer"));
-            cx.set_global(registry(callers));
-            cx.set_global(config);
-            let fired = fired.clone();
-            drive::as_plugin(Some("user.origin".into()), || {
-                drive::as_plugin(Some("user.relay".into()), || {
-                    send(cx, "hal.composer", Origin::Builtin, "composer");
-                });
-                // The relay arms a timer while serving the origin. The
-                // relay's callback should still speak on its own behalf.
-                schedule_plugin_timer(1, None, cx, move |cx| {
-                    assert_eq!(drive::for_plugin().as_deref(), Some("user.origin"));
-                    send(cx, "user.relay", Origin::User, "relay");
-                    fired.set(true);
-                });
-            });
-        });
-        assert!(!fired.get());
-        app.executor().advance_clock(Duration::from_millis(10));
-        app.run_until_parked();
-        assert!(fired.get());
     }
 
     #[test]

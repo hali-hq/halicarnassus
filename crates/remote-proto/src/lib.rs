@@ -191,9 +191,6 @@
 //!   it scoped to a project, an archived thread's transcript read without
 //!   restoring it, archiving, restoring and deleting from the client, and
 //!   [`Event::ArchivedChanged`]. Granted to phones and computers alike.
-//! - [`Feature::Transitions`]: a confirmed handover carries
-//!   [`Request::SetModel::transition`], which the host checks against the
-//!   thread and the model. Granted to any client that asks.
 //! - [`Feature::Projectless`]: conversations with no project. The "No
 //!   project" group comes in [`Event::Projects`] as a [`Project`] with
 //!   [`Project::projectless`] set and [`PROJECTLESS_KEY`] for a path, its
@@ -528,18 +525,10 @@ pub enum Request {
     /// A thread that has started ([`ThreadSummary::started`]) and goes to
     /// another provider's model is handed over: its session ends there and
     /// the new provider gets a recap with the next message. `handover` says
-    /// the client may do that: it asked the user. Without it, such a switch
-    /// is an error (as it is from an older app, which never sends it), and
-    /// so is one while the thread is busy.
-    ///
-    /// `transition` ([`Feature::Transitions`]) says what the user confirmed
-    /// handing it over from and to. A host that knows it refuses
-    /// `handover` without one unless the device paired as a phone (an
-    /// older computer set `handover` for every change, its plugins'
-    /// included), and refuses one whose `from` isn't the thread's provider
-    /// now (the question was stale) or whose `to` isn't `model`'s. A client
-    /// sends it only after its own user's confirm, with `handover`, so an
-    /// older host still takes the handover.
+    /// the client may do that: it asked the user, or (a paired computer)
+    /// acts for them as its own model change would. Without it, such a
+    /// switch is an error (as it is from an older app, which never sends
+    /// it), and so is one while the thread is busy.
     SetModel {
         thread: String,
         model: String,
@@ -547,8 +536,6 @@ pub enum Request {
         effort: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         handover: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        transition: Option<Transition>,
     },
     /// Change a thread's effort: one of its model's
     /// [`ThreadSummary::effort_levels`]. Answered with [`Response::Done`].
@@ -1118,29 +1105,6 @@ impl std::fmt::Debug for Welcome {
     }
 }
 
-/// A change of what runs a thread that the client's user confirmed
-/// ([`Request::SetModel::transition`]): the host checks `from` and
-/// `generation` against the thread and `to` against the model asked for.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Transition {
-    pub from: Binding,
-    pub to: Binding,
-    /// The thread's [`ThreadSummary::binding`] when the user was asked: a
-    /// question from before its provider last changed (even back to
-    /// `from`) is refused.
-    #[serde(default)]
-    pub generation: u64,
-}
-
-/// What runs a thread, as a [`Transition`] names it. Accounts will add one
-/// (#438); a host that doesn't know a field refuses nothing for it, so
-/// they come with a feature of their own.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Binding {
-    /// The provider's id (`hal.claude`), as [`Model::value`]s start.
-    pub provider: String,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Model {
     /// What [`NewThread::model`] takes: `<provider>:<model>`.
@@ -1487,22 +1451,10 @@ pub struct ThreadSummary {
     /// carries it ("Claude Code"). Left out by an older Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
-    /// It's bound to its provider: it holds conversation (a session, a
-    /// recap waiting, past sessions, held messages or a message of the
-    /// user's), so switching it to another provider's model is a handover
-    /// (see [`Request::SetModel`]). An older Mac says only whether it has
-    /// had a session; false from one older still.
+    /// It has had a session, so switching it to another provider's model is
+    /// a handover (see [`Request::SetModel`]). False from an older Mac.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub started: bool,
-    /// Moves on each time the provider it runs on changes: what a
-    /// [`Transition::generation`] names. 0 from an older Mac.
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub binding: u64,
-    /// The id of the provider it runs on (`hal.claude`), what a
-    /// [`Transition::from`] names; [`ThreadSummary::provider`] is its name
-    /// to show. Left out by an older Mac.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_id: Option<String>,
     /// What it may do unasked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<PermissionMode>,
@@ -1559,10 +1511,6 @@ pub enum OutgoingState {
 }
 
 fn is_zero_u32(value: &u32) -> bool {
-    *value == 0
-}
-
-fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 

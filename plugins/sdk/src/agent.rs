@@ -110,10 +110,6 @@ pub struct ProviderInfo {
     /// `cwd` and resumes the conversation by its session id. With a reason,
     /// a thread that has started is refused with it.
     pub cant_move: Option<String>,
-    /// Your accounts, if you keep several (Claude Code and Codex only; see
-    /// [`Accounts`]). Private to the host: it's never shown to other
-    /// plugins.
-    pub accounts: Option<Accounts>,
 }
 persist!(ProviderInfo {
     name,
@@ -128,193 +124,8 @@ persist!(ProviderInfo {
     off,
     installed,
     imports_skills,
-    cant_move,
-    accounts
+    cant_move
 });
-
-/// The accounts format this SDK knows ([`Accounts::api`]).
-pub const ACCOUNTS_API: u32 = 1;
-
-/// `call` method the host acks your [`Accounts`] with: `[challenge,
-/// revision]`. Only the host ever calls it (a plugin's or thread's call is
-/// refused before it reaches you), and only with the challenge of your
-/// current load, which you check: an older host never sends it.
-pub const ACCOUNTS_ACK: &str = "provider.accounts-ack";
-
-/// Answer a message with this, as its error, while your account list waits
-/// to be on your disk: nothing ran, so the app puts it back in its thread's
-/// queue, quietly, and sends it again once your accounts have settled.
-/// Never keep it to write later.
-pub const ACCOUNTS_SAVING: &str = "Accounts are being saved";
-
-/// `call` method the host changes your [`Accounts`] with, for the user's
-/// own click or key in Settings: `["add", name, folder]`, `["rename", id,
-/// name]` or `["default", id]`. Only the host ever calls it (a plugin's,
-/// thread's or `hal`'s call is refused before it reaches you), so check
-/// that the caller names no plugin and no thread, and change nothing on
-/// any other path.
-pub const ACCOUNTS_CHANGE: &str = "provider.accounts-change";
-
-/// `call` method the host tells you how a change your Settings panel asked
-/// for went (`host::change_accounts`): `[op, error]`, an empty error when
-/// it's done. Only the host ever calls it.
-pub const ACCOUNTS_DONE: &str = "provider.accounts-done";
-
-/// A provider's Accounts form in its Settings panel, as the host reads it
-/// (`host::change_accounts`): the host takes a change only from the user's
-/// own click or key in the provider's section of the app's Settings, and
-/// reads what it confirms itself, from the clicked element's action and
-/// the text it holds in that view's own fields. So the form uses these
-/// names, and each field's id is [`account_form::field`] (its name, `@`,
-/// the view's id): two views of the section never share a field.
-pub mod account_form {
-    /// `accounts-default:<id>`: Make default.
-    pub const DEFAULT: &str = "accounts-default";
-    /// `accounts-restore:<revision>`: Restore this list.
-    pub const RESTORE: &str = "accounts-restore";
-    /// `accounts-rename-save:<id>`, with field `accounts-rename:<id>`.
-    pub const RENAME_SAVE: &str = "accounts-rename-save";
-    /// See [`RENAME_SAVE`].
-    pub const RENAME_FIELD: &str = "accounts-rename";
-    /// `accounts-add-save`, with fields [`ADD_NAME_FIELD`] and
-    /// [`ADD_FOLDER_FIELD`].
-    pub const ADD_SAVE: &str = "accounts-add-save";
-    /// See [`ADD_SAVE`].
-    pub const ADD_NAME_FIELD: &str = "accounts-add-name";
-    /// See [`ADD_SAVE`].
-    pub const ADD_FOLDER_FIELD: &str = "accounts-add-folder";
-    /// `accounts-reset-confirm`, with field [`RESET_FIELD`]: start over
-    /// with Main on that folder.
-    pub const RESET_CONFIRM: &str = "accounts-reset-confirm";
-    /// See [`RESET_CONFIRM`].
-    pub const RESET_FIELD: &str = "accounts-reset-folder";
-    /// `accounts-main-folder-save`, with field [`MAIN_FOLDER_FIELD`]: Main,
-    /// the only account, on that folder.
-    pub const MAIN_FOLDER_SAVE: &str = "accounts-main-folder-save";
-    /// See [`MAIN_FOLDER_SAVE`].
-    pub const MAIN_FOLDER_FIELD: &str = "accounts-main-folder";
-
-    /// Field `name`'s id in view `view` (`ViewInfo::id`).
-    pub fn field(name: &str, view: u64) -> String {
-        format!("{name}@{view}")
-    }
-}
-
-/// The account a `provider.probe-project` is for: its third argument,
-/// private JSON `{"account", "revision"}`, from a host that keeps accounts.
-/// Probe on that account's folder, as a helper for a thread on it would run
-/// (at that acked revision), and report with `host::agent_account_commands`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ProbeAccount {
-    /// The account's id.
-    pub account: String,
-    /// The revision of your list the host acked it at.
-    pub revision: u64,
-}
-persist!(ProbeAccount { account, revision });
-
-impl ProbeAccount {
-    /// From `provider.probe-project`'s arguments (`[cwd, skills, json]`).
-    /// `None` from a host that names no account.
-    pub fn from_probe(args: &[String]) -> Option<Self> {
-        Self::from_json(&Value::parse(args.get(2)?)?).filter(|a| !a.account.is_empty())
-    }
-}
-
-/// Your accounts: the live handshake with the host
-/// (docs/design/provider-accounts.md §7). Each account is one CLI config
-/// folder. The host binds threads to an account by `id` and starts them
-/// with it in [`StartRequest::account`]; you resolve the folder from your
-/// own list, never from the request.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Accounts {
-    /// [`ACCOUNTS_API`].
-    pub api: u32,
-    /// Moves on with every change to the list or the default.
-    pub revision: u64,
-    /// The account a model without one runs on, where the app asks for the
-    /// current default.
-    pub default: String,
-    /// Made fresh on each load: the host's ack names it
-    /// ([`ACCOUNTS_ACK`]).
-    pub challenge: String,
-    /// More than one account has ever existed (never cleared).
-    pub used: bool,
-    /// Every account there is now, `main` included.
-    pub list: Vec<Account>,
-    /// Accounts that were removed: their ids are never used again.
-    pub removed: Vec<RemovedAccount>,
-    /// In a handshake only: you had accounts but can't read your list now.
-    /// List none and run nothing; the app holds your threads' starts and
-    /// keeps what it knew of your list.
-    pub unusable: bool,
-    /// In a handshake only: your storage couldn't be read at this load
-    /// ([`crate::KV_UNREADABLE`]), so this list is one rebuilt from
-    /// nothing. The app takes it only where it knows main's folder is
-    /// unchanged.
-    pub lost: bool,
-}
-persist!(Accounts { api, revision, default, challenge, used, list, removed, unusable, lost });
-
-/// One of your [`Accounts`].
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Account {
-    /// `[a-z0-9][a-z0-9-]{0,31}`; never changes, never reused.
-    pub id: String,
-    /// Display only, unique within the provider.
-    pub name: String,
-    /// Its badge: up to two letters.
-    pub initials: String,
-    /// Its config folder: absolute, or empty for the folder the app's
-    /// environment names (only `main`'s can be).
-    pub dir: String,
-    /// Its processes keep auth variables from the app's environment.
-    pub env_auth: bool,
-}
-persist!(Account { id, name, initials, dir, env_auth });
-
-/// An account that was removed ([`Accounts::removed`]).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct RemovedAccount {
-    /// Never given to another account.
-    pub id: String,
-    /// What threads still bound to it call it.
-    pub name: String,
-}
-persist!(RemovedAccount { id, name });
-
-/// The channel ([`crate::channels`]) each provider with accounts publishes
-/// its accounts on, keyed by its own id: names and badges for menus,
-/// headers and Settings ([`AccountsView`]). Display only: it never names a
-/// folder, and nothing reads authority from it.
-pub const ACCOUNTS_CHANNEL: &str = "hal.accounts/v1";
-
-/// What [`ACCOUNTS_CHANNEL`] carries for one provider.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AccountsView {
-    /// The provider's plugin id.
-    pub provider: String,
-    /// Its accounts, in its order.
-    pub accounts: Vec<AccountEntry>,
-}
-persist!(AccountsView { provider, accounts });
-
-/// One account in an [`AccountsView`].
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AccountEntry {
-    /// The id threads bind to.
-    pub id: String,
-    /// Its name.
-    pub name: String,
-    /// Its badge.
-    pub initials: String,
-    /// The account a model without one runs on.
-    pub default: bool,
-    /// `ready`, or `unconfirmed` while the app hasn't taken the list in
-    /// yet (nothing starts on it then).
-    pub state: String,
-}
-persist!(AccountEntry { id, name, initials, default, state });
 
 /// A model you offer.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -431,13 +242,8 @@ pub struct StartRequest {
     pub env: BTreeMap<String, String>,
     /// The app's own tools, for the agent.
     pub hal: HalTools,
-    /// The account to run on (an id of your [`Accounts`]), for a provider
-    /// with accounts. Refuse an id you don't have, and take nothing else
-    /// about the account (its folder, its auth) from the request. `None`
-    /// from an app that doesn't send one: your `main`.
+    /// The thread's account, if it names one (Claude: see its accounts).
     pub account: Option<String>,
-    /// The [`Accounts::revision`] the host bound it at.
-    pub revision: Option<u64>,
 }
 
 impl Default for StartRequest {
@@ -455,7 +261,6 @@ impl Default for StartRequest {
             env: BTreeMap::new(),
             hal: HalTools::default(),
             account: None,
-            revision: None,
         }
     }
 }
@@ -471,8 +276,7 @@ persist!(StartRequest {
     append_system_prompt,
     env,
     hal,
-    account,
-    revision
+    account
 });
 
 /// The app's own tools: give the agent what it can take.
@@ -568,15 +372,6 @@ pub struct ImportedSkill {
 persist!(ImportedSkill { name, description, path, kind, scope, manual_only });
 
 impl ImportedSkills {
-    /// The skills for a session or probe on an account that isn't `main`:
-    /// without the home ones a CLI keeps in its own folder (`~/.claude`,
-    /// `~/.codex`), which are an account's (main's) own, not another's. The
-    /// repository's, and the shared home `~/.agents` ones, stay.
-    pub fn for_other_account(mut self) -> Self {
-        self.skills.retain(|s| s.scope != "home" || s.kind == "agents");
-        self
-    }
-
     /// From `provider.probe-project`'s arguments (`[cwd, json]`). `None`
     /// from an app that sends no skills, or a list that won't read.
     pub fn from_probe(args: &[String]) -> Option<Self> {
@@ -1400,40 +1195,6 @@ persist!(PeerMessage { pid, from, name, body, handback });
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn another_account_gets_no_clis_home_skills() {
-        let skill = |name: &str, kind: &str, scope: &str| ImportedSkill {
-            name: name.into(),
-            kind: kind.into(),
-            scope: scope.into(),
-            path: format!("/Users/me/{name}"),
-            ..ImportedSkill::default()
-        };
-        let all = ImportedSkills {
-            skills: vec![
-                skill("repo-claude", "claude", "repo"),
-                skill("home-claude", "claude", "home"),
-                skill("home-codex", "codex", "home"),
-                skill("home-agents", "agents", "home"),
-            ],
-            ..ImportedSkills::default()
-        };
-        let names: Vec<String> =
-            all.for_other_account().skills.into_iter().map(|s| s.name).collect();
-        assert_eq!(names, ["repo-claude", "home-agents"]);
-    }
-
-    #[test]
-    fn a_probe_names_its_account_third() {
-        let args = |third: &str| vec!["/Users/me/app".to_owned(), String::new(), third.to_owned()];
-        let got = ProbeAccount::from_probe(&args(r#"{"account":"work","revision":3}"#));
-        assert_eq!(got, Some(ProbeAccount { account: "work".into(), revision: 3 }));
-        // No third argument, an empty account, or not JSON: none.
-        assert_eq!(ProbeAccount::from_probe(&args("")[..2]), None);
-        assert_eq!(ProbeAccount::from_probe(&args(r#"{"account":"","revision":3}"#)), None);
-        assert_eq!(ProbeAccount::from_probe(&args("work")), None);
-    }
-
     use super::*;
 
     #[test]

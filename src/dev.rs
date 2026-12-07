@@ -92,11 +92,6 @@
 //!   each waiting for its echo (2 s at most); p50, p95 and max go to the log
 //! - `HAL_DROP_REPLY="terminal_create:1"` (a host) close the connection instead of sending
 //!   the nth reply to that kind of request: a lost reply, for retries
-//! - `HAL_ADD_ACCOUNT="5:hal.claude|Personal|/tmp/x/personal"` add an account to a provider
-//!   then, on that existing folder, as Settings' Add account does (`agent::accounts::add_account`)
-//! - `HAL_DEV_ACCOUNTS=1`             (exactly `1`) let `hal thread move-account <id> <account>` move a thread
-//!   to another account of its provider, as if the user had picked it in its model menu and
-//!   confirmed (`thread::account_move`); its own account cancels a move under way
 //! - `HAL_GRANT_ALL=1`                 allow every capability a plugin asks for ("process", "read-files", "threads"…)
 //! - `HAL_DEV_COMPUTERS=1`            let `hal computers` pair, confirm, rename and forget computers
 //!   (Settings → Remote's actions), so two test instances pair without the UI:
@@ -240,7 +235,7 @@ pub fn install(window: Option<WindowHandle<Root>>, defer_reveal: bool, cx: &mut 
     }
     if let Ok(model) = std::env::var("HAL_MODEL") {
         with_active(cx, |t, cx| {
-            if let Err(err) = t.set_model(Some(model), crate::thread::Handover::Unconfirmed, cx) {
+            if let Err(err) = t.set_model(Some(model), cx) {
                 log!("[dev] HAL_MODEL: {err}");
             }
         });
@@ -292,11 +287,6 @@ pub fn install(window: Option<WindowHandle<Root>>, defer_reveal: bool, cx: &mut 
     timed("HAL_CRASH", &|id| Some(Step::Crash(id)));
     timed("HAL_RELOAD", &|id| Some(Step::Reload(id)));
     timed("HAL_CUSTOMIZE", &|id| Some(Step::Customize(id)));
-    timed("HAL_ADD_ACCOUNT", &|spec| {
-        let mut parts = spec.splitn(3, '|');
-        let (provider, name, dir) = (parts.next()?, parts.next()?, parts.next()?);
-        Some(Step::AddAccount(provider.to_owned(), name.to_owned(), dir.to_owned()))
-    });
     timed("HAL_CREATE", &|spec| {
         let (name, idea) = spec.split_once('|')?;
         Some(Step::Create(name.to_owned(), idea.to_owned()))
@@ -360,7 +350,6 @@ enum Step {
     Crash(String),
     Reload(String),
     Customize(String),
-    AddAccount(String, String, String),
     InstallToolchain,
     Create(String, String),
     Approve,
@@ -405,15 +394,6 @@ fn run_step(step: Step, window: Option<WindowHandle<Root>>, cx: &mut AsyncApp) {
         Step::Reload(id) => cx.update(|cx| plugins::manager::reload_by_id(&id, cx)),
         Step::InstallToolchain => cx.update(plugins::toolchain::install),
         Step::Customize(id) => cx.update(|cx| plugins::manager::customize(&id, cx)),
-        Step::AddAccount(provider, name, dir) => {
-            let added =
-                cx.update(|cx| crate::agent::accounts::add_account(&provider, name, dir, cx));
-            cx.spawn(async move |_| match added.await {
-                Ok(id) => log!("[dev] HAL_ADD_ACCOUNT: added {id} to {provider}"),
-                Err(err) => log!("[dev] HAL_ADD_ACCOUNT: {err}"),
-            })
-            .detach();
-        }
         Step::Create(name, idea) => cx.update(|cx| plugins::manager::create(&name, &idea, cx)),
         Step::Approve => cx.update(|cx| {
             let state = app_state::get(cx);

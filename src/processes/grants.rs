@@ -273,42 +273,20 @@ const WORKER_CAPABILITIES: [&str; 2] = [crate::textfiles::CAPABILITY, CAPABILITY
 /// Where `capability` stands for the calling plugin by its manifest and
 /// the user's answers.
 fn granted(host: &HostState, capability: &str) -> Standing {
-    declared_grant(&host.capabilities, capability, || (grantee_of_host(host), host.app()))
-}
-
-fn declared_grant<'a>(
-    capabilities: &[String],
-    capability: &str,
-    subject: impl FnOnce() -> (Option<Grantee>, &'a App),
-) -> Standing {
-    if !capabilities.iter().any(|c| c == capability) {
+    if !host.capabilities.iter().any(|c| c == capability) {
         return Standing::Undeclared;
     }
     if grant_all() {
         return Standing::Allowed;
     }
-    let (grantee, cx) = subject();
-    let Some(grantee) = grantee else {
+    let Some(grantee) = grantee_of_host(host) else {
         return Standing::NoSource;
     };
-    match is_allowed(&grantee, capability, cx) {
+    match is_allowed(&grantee, capability, host.app()) {
         Some(true) => Standing::Allowed,
         Some(false) => Standing::Declined(grantee),
         None => Standing::Unanswered(grantee),
     }
-}
-
-/// The explicit grant of the serving plugin that originated a request.
-pub fn allowed_for(plugin: &str, capability: &str, cx: &App) -> bool {
-    let Some(registry) = cx.try_global::<PluginRegistry>() else { return false };
-    let Some(entry) = registry.serving(plugin) else { return false };
-    let (Some(manifest), Some(grantee)) = (&entry.manifest, grantee_of(entry, registry)) else {
-        return false;
-    };
-    matches!(
-        declared_grant(&manifest.capabilities, capability, || (Some(grantee), cx)),
-        Standing::Allowed
-    )
 }
 
 /// `host.capability`: where `capability` stands for the calling plugin,

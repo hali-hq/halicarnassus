@@ -27,8 +27,7 @@ pub fn is_local(model: Option<&str>) -> bool {
 /// One question, as asked.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Asked {
-    /// The provider whose thread it went to (`hal.local`, `hal.claude`…),
-    /// with the account chosen for it if any ([`slot`]).
+    /// The provider whose thread it went to (`hal.local`, `hal.claude`…).
     /// Saved before providers as `claude` (true or false), which
     /// [`restore`] reads.
     pub provider: String,
@@ -49,7 +48,7 @@ persist!(Asked { provider, escalated, question, index, files });
 /// A day's threads, and its questions in order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Day {
-    /// Its threads, by provider and account ([`slot`]). Saved before providers as `local` and
+    /// Its threads, by provider. Saved before providers as `local` and
     /// `claude`, which [`restore`] reads.
     pub threads: BTreeMap<String, String>,
     pub asked: Vec<Asked>,
@@ -57,50 +56,6 @@ pub struct Day {
     pub forwarded: Vec<String>,
 }
 persist!(Day { threads, asked, forwarded });
-
-/// Where a day keeps the thread for `provider` on `account` ([`Day::threads`],
-/// [`Asked::provider`]): the provider alone for no account or `main` (as days
-/// from before accounts have it), else `provider#account`, so a question on
-/// one account never goes to the thread of another.
-pub fn slot(provider: &str, account: Option<&str>) -> String {
-    match account {
-        Some(account) if account != MAIN => format!("{provider}#{account}"),
-        _ => provider.to_owned(),
-    }
-}
-
-/// The account a saved omission means ([`slot`]).
-const MAIN: &str = "main";
-
-/// What a thread is bound to, as `thread-info` says: its model's provider
-/// and, for a provider with accounts, (its account's provider, id,
-/// removed).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Bound<'a> {
-    pub provider: Option<&'a str>,
-    pub account: Option<(&'a str, &'a str, bool)>,
-}
-
-/// Whether a question for `provider` on `account` may go to a day's
-/// thread bound as `bound` (`None`: nothing known of it): only when it's
-/// on that very provider and, for one that keeps accounts, that very
-/// account. Anything unknown starts a new thread instead.
-pub fn reusable(
-    bound: Option<&Bound<'_>>,
-    provider: &str,
-    keeps_accounts: bool,
-    account: Option<&str>,
-) -> bool {
-    let Some(bound) = bound else { return false };
-    if bound.provider != Some(provider) {
-        return false;
-    }
-    match (keeps_accounts, bound.account, account) {
-        (false, None, _) => true,
-        (true, Some((p, id, false)), Some(account)) => p == provider && id == account,
-        _ => false,
-    }
-}
 
 impl Day {
     /// A provider's thread.
@@ -199,52 +154,6 @@ mod tests {
         assert_eq!(day.next_index(LOCAL), 4);
         assert_eq!(day.next_index(CLAUDE), 1);
         assert_eq!(Day::default().next_index(CLAUDE), 0);
-    }
-
-    /// Two accounts of one provider on one day are two threads: a
-    /// question on Personal never counts as (or goes to) Work's.
-    #[test]
-    fn each_account_has_its_own_thread_in_a_day() {
-        let (work, personal) = (slot(CLAUDE, Some("work")), slot(CLAUDE, Some("personal")));
-        assert_ne!(work, personal);
-        assert_eq!(slot(CLAUDE, None), CLAUDE, "days from before accounts");
-        assert_eq!(slot(CLAUDE, Some("main")), CLAUDE, "main's is the day's thread from before");
-        let mut day = Day::default();
-        day.threads.insert(work.clone(), "t-work".into());
-        day.asked.push(Asked { index: Some(0), ..asked(&work) });
-        assert_eq!(day.thread(&personal), None);
-        assert_eq!(day.next_index(&personal), 0);
-        assert_eq!(day.next_index(&work), 1);
-    }
-
-    /// A day's thread takes a question only on the very provider and
-    /// account the question resolves to: not after it was handed over to
-    /// another provider, not after the default moved to another account,
-    /// and not when nothing is known of it.
-    #[test]
-    fn a_days_thread_takes_only_its_own_providers_and_accounts_questions() {
-        let on = |provider, account| Bound { provider: Some(provider), account };
-        let work = on(CLAUDE, Some((CLAUDE, "work", false)));
-        assert!(reusable(Some(&work), CLAUDE, true, Some("work")));
-        // The default moved to Main since the morning.
-        assert!(!reusable(Some(&work), CLAUDE, true, Some("main")));
-        // Not resolved: a new thread, never a guess.
-        assert!(!reusable(Some(&work), CLAUDE, true, None));
-        // Handed over to a provider without accounts.
-        let handed = on(LOCAL, None);
-        assert!(!reusable(Some(&handed), CLAUDE, true, Some("work")));
-        assert!(!reusable(Some(&handed), CLAUDE, false, None));
-        assert!(reusable(Some(&handed), LOCAL, false, None));
-        // Not bound yet, removed, or nothing known.
-        assert!(!reusable(Some(&on(CLAUDE, None)), CLAUDE, true, Some("work")));
-        let removed = on(CLAUDE, Some((CLAUDE, "work", true)));
-        assert!(!reusable(Some(&removed), CLAUDE, true, Some("work")));
-        assert!(!reusable(Some(&Bound::default()), CLAUDE, true, Some("work")));
-        assert!(!reusable(None, LOCAL, false, None));
-        // Codex, which shows no accounts: the host binds its threads to
-        // main, and main is what the host resolves the question to.
-        let codex = on("hal.codex", Some(("hal.codex", "main", false)));
-        assert!(reusable(Some(&codex), "hal.codex", true, Some("main")));
     }
 
     #[test]

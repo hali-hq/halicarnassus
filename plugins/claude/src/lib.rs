@@ -10,7 +10,6 @@
 //! control request's number. A fresh instance carries on from there.
 
 mod accounts;
-mod accounts_ui;
 mod imports;
 mod protocol;
 mod provider;
@@ -70,16 +69,6 @@ impl UsageRun {
     }
 }
 
-/// Whether a session with record `sess` (none, or one from before sessions
-/// kept their account, names none) may take a turn on `accounts` as they
-/// are now: fail closed once accounts were used.
-fn session_may_run(sess: Option<&Sess>, accounts: &accounts::Registry) -> bool {
-    match sess.and_then(|s| s.account.as_deref()) {
-        Some(account) => accounts.is_live(account),
-        None => !accounts.used() && accounts.is_live(accounts::MAIN),
-    }
-}
-
 /// One agent: the `claude` process whose id is the session id.
 #[derive(Clone, Debug, Default)]
 struct Sess {
@@ -98,16 +87,12 @@ struct Sess {
     relaunch: Option<setup::Relaunch>,
     /// Its process is being replaced by one without imports.
     restarting: bool,
-    /// The account it was started on (`None`: before accounts).
-    account: Option<String>,
 }
-persist!(Sess { offset, next_request, prep, held, deferred, relaunch, restarting, account });
+persist!(Sess { offset, next_request, prep, held, deferred, relaunch, restarting });
 
 #[derive(Default)]
 struct Claude {
     enabled: bool,
-    /// The accounts, and what the host has acked of them.
-    accounts: accounts::Registry,
     discovery: provider::Discovery,
     settings: settings::Settings,
     sessions: BTreeMap<String, Sess>,
@@ -131,7 +116,6 @@ struct Claude {
     /// Where generated plugins for imported skills go
     /// (`<data>/claude-imports`).
     imports_base: Option<String>,
-
     /// Helper processes for imported skills, and whose they are.
     helpers: BTreeMap<String, (Option<Owner>, Op)>,
     /// The last helper's number.
@@ -264,28 +248,18 @@ impl Claude {
         {
             host::kv_set(SKILLS_DIR, Some(dir));
         }
-        // Another account doesn't get main's home skills (`~/.claude`'s).
-        let other_account = config.account.as_deref().is_some_and(|a| a != accounts::MAIN);
-        let imported = config
-            .hal
-            .imported_skills
-            .clone()
-            .map(|i| if other_account { i.for_other_account() } else { i });
-        let prep = imported.filter(|i| !i.skills.is_empty()).and_then(|imports| {
-            let (dir, token) = self.imports_dir('s')?;
-            let (mut prep, ask) = imports::Prep::new(dir, imports);
-            prep.token = token;
-            Some((prep, ask))
-        });
-        // The thread's account, from this plugin's own list: never a folder
-        // from the request, and never another account in its place.
-        let launch = self.accounts.session(config.account.as_deref(), config.revision)?;
+        let prep = config.hal.imported_skills.clone().filter(|i| !i.skills.is_empty()).and_then(
+            |imports| {
+                let (dir, token) = self.imports_dir('s')?;
+                let (mut prep, ask) = imports::Prep::new(dir, imports);
+                prep.token = token;
+                Some((prep, ask))
+            },
+        );
         let args = command(config);
         // Kept for a replacement: a setting changed meanwhile applies to new sessions.
-        let prefs = provider::Prefs::of(&launch);
-        // The account decides the folder: the thread's environment doesn't.
-        let mut env: Vec<(String, String)> =
-            config.env.clone().into_iter().filter(|(k, _)| k != "CLAUDE_CONFIG_DIR").collect();
+        let prefs = provider::Prefs::for_account(config.account.as_deref());
+        let mut env: Vec<(String, String)> = config.env.clone().into_iter().collect();
         // A size in the thread's own environment wins over the setting.
         if let Some(window) = self.settings.compact.value()
             && !config.env.iter().any(|(k, _)| k == AUTO_COMPACT_WINDOW_ENV)
@@ -313,12 +287,7 @@ impl Claude {
             cwd: config.cwd.clone(),
             env: env.clone(),
         });
-        let sess = Sess {
-            prep: prep.map(|(prep, _)| prep),
-            relaunch,
-            account: config.account.clone(),
-            ..Sess::default()
-        };
+        let sess = Sess { prep: prep.map(|(prep, _)| prep), relaunch, ..Sess::default() };
         let old = self.sessions.insert(id.to_owned(), sess);
         if old.is_some_and(|s| s.prep.is_some()) {
             self.sweep_imports();
@@ -347,31 +316,11 @@ impl Claude {
         write(id, &protocol::control_request(&format!("{label}_{n}"), request))
     }
 
-    /// Whether session `id` may take a turn: its account is in the list
-    /// now. One that says none (an older build's, or none known) only while
-    /// there's never been a second account, when it can only be main's.
-    fn session_on_live_account(&self, id: &str) -> bool {
-        session_may_run(self.sessions.get(id), &self.accounts)
-    }
-
     fn command(&mut self, id: &str, command: Command) -> Result<(), String> {
         let s = |text: &str| Value::String(text.to_owned());
         match command {
             Command::Send { content } => {
-                // A process on an account removed since takes no more turns,
-                // nor one whose account isn't known (started by an older
-                // build) once there's been more than one: the host holds
-                // the thread's messages, or starts it again on its account.
-                // While the list is being saved nothing runs: the host puts
-                // the message back in its queue, quietly, and sends it again
-                // once the list is settled. Nothing is kept here.
-                if self.accounts.staging() {
-                    return Err(agent::ACCOUNTS_SAVING.into());
-                }
                 let message = protocol::user_message(content);
-                if !self.session_on_live_account(id) {
-                    return Err(accounts::NOT_LIVE.into());
-                }
                 // The first messages wait for the imported skills.
                 let Some(sess) = self.sessions.get_mut(id) else { return write(id, &message) };
                 match sess.hold(message) {
@@ -551,29 +500,21 @@ impl Claude {
     }
 
     /// Ask a short-lived `claude` for `get_usage` (falling back to `/usage`)
-    /// in the chosen config folder (`provider::claude_command` sets
-    /// `CLAUDE_CONFIG_DIR`).
+    /// in the default account's folder, [`Self::usage_dir`]
+    /// (`provider::claude_command` sets `CLAUDE_CONFIG_DIR`).
     fn fetch_usage(&mut self) {
         self.stop_usage();
         self.usage_error = None;
         if self.enabled {
-            self.usage_account = Some(host::claude_config().current);
+            self.usage_account = Some(self.usage_dir.clone());
             self.start_get_usage();
         }
         self.publish_allowance();
     }
 
     fn start_get_usage(&mut self) {
-        let launch = match self.accounts.background() {
-            Ok(launch) => launch,
-            Err(err) => {
-                self.usage_error = Some(err);
-                return;
-            }
-        };
         let id = self.next_usage_id();
-        let cmd = provider::claude_command_with(
-            &provider::Prefs::of(&launch),
+        let cmd = provider::claude_command(
             [
                 "-p",
                 "--input-format",
@@ -614,16 +555,8 @@ impl Claude {
     /// --no-session-persistence`, parsed as text.
     fn start_usage_text(&mut self) {
         self.stop_usage();
-        let launch = match self.accounts.background() {
-            Ok(launch) => launch,
-            Err(err) => {
-                self.usage_error = Some(err);
-                return;
-            }
-        };
         let id = self.next_usage_id();
-        let cmd = provider::claude_command_with(
-            &provider::Prefs::of(&launch),
+        let cmd = provider::claude_command(
             ["-p", "/usage", "--output-format", "json", "--no-session-persistence"]
                 .map(str::to_owned)
                 .into(),
@@ -778,10 +711,9 @@ impl Claude {
                 if !offered.is_some_and(|o| o.kind == OfferKind::External && o.usable_now) {
                     return Err("There's no such offer now.".to_owned());
                 }
-                // The allowance read is `main`'s ([`accounts::Registry::background`]).
-                let launch = self.accounts.background()?;
+                let folder = provider::Prefs::current().config_dir;
                 let mut args = vec![LIMIT_RESET_TITLE.to_owned()];
-                args.extend(limit_reset_args(&launch, &host::home_dir()));
+                args.extend(limit_reset_args(&folder, &host::home_dir()));
                 host::call_plugin("hal.terminal", "run", &args);
                 Ok(())
             }
@@ -789,25 +721,15 @@ impl Claude {
     }
 }
 
-/// `/usr/bin/env` and its arguments to run `claude /limit-reset` as
-/// `launch` says, as `provider::claude_command_with` reads it: the folder
-/// empty is the app's own environment, any other is passed as
-/// `CLAUDE_CONFIG_DIR` with `~/` as the home folder `home`; an account
-/// without `env_auth` loses the auth variables (by name only).
-fn limit_reset_args(launch: &accounts::Launch, home: &str) -> Vec<String> {
+/// `/usr/bin/env` and its arguments to run `claude /limit-reset` in the
+/// config folder `chosen`, as `provider::claude_command` reads it: empty is
+/// the app's own environment, `~/` the home folder `home`.
+fn limit_reset_args(chosen: &str, home: &str) -> Vec<String> {
     let mut args = vec!["/usr/bin/env".to_owned()];
-    if !launch.env_auth {
-        for var in accounts::AUTH_VARS {
-            args.extend(["-u".to_owned(), var.to_owned()]);
-        }
-    }
-    match launch.dir.as_str() {
-        "" => {}
-        dir => {
-            let dir =
-                dir.strip_prefix("~/").map_or_else(|| dir.to_owned(), |r| format!("{home}/{r}"));
-            args.push(format!("CLAUDE_CONFIG_DIR={dir}"));
-        }
+    if !chosen.is_empty() {
+        let dir =
+            chosen.strip_prefix("~/").map_or_else(|| chosen.to_owned(), |r| format!("{home}/{r}"));
+        args.push(format!("CLAUDE_CONFIG_DIR={dir}"));
     }
     args.extend(["claude".to_owned(), "/limit-reset".to_owned()]);
     args
@@ -842,7 +764,8 @@ impl Plugin for Claude {
         self.settings.compact.load();
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         self.allowance = Emitter::load();
-        self.usage_dir = host::claude_config().current;
+        self.usage_dir = provider::Prefs::current().config_dir;
+        accounts::Accounts::load().publish();
         self.imports_base = Some(format!("{}/claude-imports", host::app_info().data_dir))
             .filter(|base| base.starts_with('/') && !base.contains("/../"));
         self.init_provider();
@@ -876,18 +799,13 @@ impl Plugin for Claude {
         match view.surface.as_str() {
             "settings" => {
                 self.settings.compact.seen(view.id);
-                self.settings.render(
-                    highlighted_setting(view).as_deref(),
-                    self.enabled,
-                    &self.accounts,
-                    view.id,
-                )
+                self.settings.render(highlighted_setting(view).as_deref(), self.enabled)
             }
             _ => div(),
         }
     }
 
-    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         if let UiEvent::Timer(token) = &event {
             if token.starts_with("provider-probe-") {
                 return self.finish_probe(token);
@@ -905,33 +823,12 @@ impl Plugin for Claude {
             self.settings.claude_off_error = self.set_enabled(value == "on").err();
             return;
         }
-        // A list handed over whole is on disk, or couldn't be kept
-        // (`accounts::Registry::replaced`): its storage commit's answer,
-        // which comes with no view.
-        if let UiEvent::Action(action) = &event
-            && view.is_none()
-            && action.starts_with(accounts::REPLACED)
-        {
-            let main_before = self.accounts.main_identity();
-            if let Some(result) = self.accounts.replaced(action) {
-                if result.is_ok() && self.accounts.main_identity() != main_before {
-                    self.main_moved();
-                }
-                // Taken or not, the host hears the list as it is now: it
-                // was held while the list waited.
-                self.accounts.store();
-                self.accounts.publish_view();
-                self.publish();
-                self.settings.accounts.replaced(&result);
-            }
-            return;
-        }
-        if self.settings.handle(&event, view.map(|v| v.id)) {
-            let current = host::claude_config().current;
+        if self.settings.handle(&event) {
+            // Another default account: its models and allowance.
+            let current = provider::Prefs::current().config_dir;
             if self.usage_dir != current {
                 self.usage_dir = current;
-                self.usage = None;
-                self.usage_error = None;
+                self.config_changed();
                 self.fetch_usage();
             }
         }
@@ -987,8 +884,6 @@ impl Plugin for Claude {
                 return Err("Claude Code is off.".into());
             }
             let request = hal_sdk::utility::Request::parse(&args)?;
-            // On the thread's account, as its session runs.
-            let launch = self.accounts.helper(request.account, request.revision)?;
             let mut args = vec![
                 "-p",
                 "--output-format",
@@ -1005,49 +900,10 @@ impl Plugin for Claude {
                 args.extend(["--model", request.model]);
             }
             request.spawn(
-                provider::claude_command_with(
-                    &provider::Prefs::of(&launch),
-                    args.into_iter().map(str::to_owned).collect(),
-                    None,
-                ),
+                provider::claude_command(args.into_iter().map(str::to_owned).collect(), None),
                 &caller.cwd,
                 request.input,
             )?;
-            return Ok(String::new());
-        }
-        if method == agent::ACCOUNTS_CHANGE {
-            // Only the host's own call, which it makes for the user's click
-            // or key in Settings: never a plugin's, a thread's or `hal`'s.
-            let event = accounts::UserEvent::from_host(caller)?;
-            let answer = self.accounts.change(&event, &args)?;
-            self.accounts.publish_view();
-            self.publish();
-            return Ok(answer);
-        }
-        if method == agent::ACCOUNTS_DONE {
-            // How a change asked for in Settings went: the host's word only.
-            accounts::UserEvent::from_host(caller)?;
-            self.settings.accounts.done(&args);
-            return Ok(String::new());
-        }
-        if method == agent::ACCOUNTS_ACK {
-            // The host reserves the method; the challenge and the caller
-            // are checked here too, for a host that doesn't.
-            self.accounts.ack(&args, caller)?;
-            // A list rebuilt from lost storage is the list once taken.
-            self.accounts.store();
-            self.accounts.publish_view();
-            // What waited for the ack (`accounts::Registry::background`).
-            if self.enabled
-                && self.discovery.installed == Some(true)
-                && !self.discovery.probed
-                && let Err(err) = self.probe(None, None)
-            {
-                host::log(&err);
-            }
-            if self.enabled && self.usage.is_none() && self.usage_proc.is_none() {
-                self.fetch_usage();
-            }
             return Ok(String::new());
         }
         match Request::parse(method, &args) {
@@ -1061,10 +917,9 @@ impl Plugin for Claude {
                 Some("off") => self.set_enabled(false)?,
                 _ => return Err("Expected on or off.".into()),
             },
-            None if method == "provider.probe-project" => self.probe_for(
+            None if method == "provider.probe-project" => self.probe(
                 Some(args.first().ok_or("Missing cwd")?.clone()),
                 agent::ImportedSkills::from_probe(&args),
-                agent::ProbeAccount::from_probe(&args).as_ref(),
             )?,
             None => return Err(format!("There's no method `{method}`.")),
         }
@@ -1077,42 +932,6 @@ export_plugin!(Claude);
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A message to a live session while the list is being saved is
-    /// refused as saving, which the host requeues quietly: nothing is kept
-    /// here to write later, so nothing stopped meanwhile runs after the save.
-    #[test]
-    fn a_message_while_the_list_saves_is_handed_back() {
-        let mut claude =
-            Claude { accounts: accounts::Registry::saving_for_test(), ..Claude::default() };
-        claude
-            .sessions
-            .insert("s1".into(), Sess { account: Some("main".into()), ..Sess::default() });
-        let content = vec![Value::parse(r#"{"type":"text","text":"hi"}"#).unwrap()];
-        let refused = claude.command("s1", Command::Send { content });
-        assert_eq!(refused, Err(agent::ACCOUNTS_SAVING.to_owned()));
-        assert!(claude.sessions["s1"].held.is_empty(), "nothing kept to write later");
-    }
-
-    /// A session saved before sessions kept their account (an older build's
-    /// process, carried over a reload) takes no turn once accounts were
-    /// used: whose login it's on isn't known. One that says its account
-    /// takes turns while that account is listed.
-    #[test]
-    fn a_session_with_no_known_account_fails_closed_once_accounts_are_used() {
-        let old = Value::parse(r#"{"offset":10,"next_request":2,"held":[],"deferred":[]}"#)
-            .and_then(|v| Sess::from_json(&v))
-            .unwrap();
-        assert_eq!(old.account, None, "the previous format");
-        let used = accounts::Registry::listed_for_test(true);
-        let alone = accounts::Registry::listed_for_test(false);
-        assert!(!session_may_run(Some(&old), &used));
-        assert!(!session_may_run(None, &used), "no record at all");
-        assert!(session_may_run(Some(&old), &alone), "main's, before accounts");
-        let on = |account: &str| Sess { account: Some(account.into()), ..Sess::default() };
-        assert!(session_may_run(Some(&on("work")), &used));
-        assert!(!session_may_run(Some(&on("gone")), &used), "removed");
-    }
 
     #[test]
     fn utility_completion_reads_only_successful_cli_results() {
@@ -1132,41 +951,17 @@ mod tests {
 
     #[test]
     fn limit_reset_runs_in_the_chosen_config_folder() {
-        let args = |chosen: &str| {
-            let launch = accounts::Launch { dir: chosen.to_owned(), env_auth: true };
-            limit_reset_args(&launch, "/Users/me").join(" ")
-        };
-        let work = accounts::Launch { dir: "/Users/me/.claude-work".into(), env_auth: false };
-        assert_eq!(
-            limit_reset_args(&work, "/Users/me").join(" "),
-            "/usr/bin/env -u ANTHROPIC_AUTH_TOKEN -u ANTHROPIC_API_KEY -u ANTHROPIC_BASE_URL \
-             -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR=/Users/me/.claude-work claude /limit-reset"
-        );
+        let args = |chosen: &str| limit_reset_args(chosen, "/Users/me").join(" ");
         assert_eq!(args(""), "/usr/bin/env claude /limit-reset");
-        // The account's folder is always passed, ~/.claude included: the CLI
-        // keeps a separate login per CLAUDE_CONFIG_DIR, and the one the user
-        // signed in with names the folder.
         assert_eq!(
             args("~/.claude"),
-            "/usr/bin/env CLAUDE_CONFIG_DIR=/Users/me/.claude claude /limit-reset"
-        );
-        assert_eq!(
-            args("/Users/me/.claude"),
             "/usr/bin/env CLAUDE_CONFIG_DIR=/Users/me/.claude claude /limit-reset"
         );
         assert_eq!(
             args("~/.claude work"),
             "/usr/bin/env CLAUDE_CONFIG_DIR=/Users/me/.claude work claude /limit-reset"
         );
-        assert_eq!(
-            limit_reset_args(
-                &accounts::Launch { dir: "~/.claude work".into(), env_auth: true },
-                "/Users/me"
-            )
-            .len(),
-            4,
-            "one argument"
-        );
+        assert_eq!(limit_reset_args("~/.claude work", "/Users/me").len(), 4, "one argument");
     }
 
     #[test]

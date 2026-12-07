@@ -28,43 +28,6 @@ use crate::{
 
 impl t::Host for HostState {}
 
-/// The plugin whose model menu asks before a thread is handed over to
-/// another provider (see `HostState::picks_for_the_user`).
-pub(crate) const COMPOSER: &str = "hal.composer";
-
-/// The composer's method that asks the user whether to hand a thread over
-/// to a model (`ask-handover <thread> <model>`). Only the host calls it
-/// (`registry::HOST_ONLY_METHODS`), when a thread answers a pick with
-/// [`thread::ModelChange::Asks`].
-pub(crate) const ASK_HANDOVER: &str = "ask-handover";
-
-/// What the composer's `set-model` carries to answer the question
-/// ("Hand over"): this, then the model it asked about. An ordinary pick
-/// never has it, so only the question's answer can hand a thread over.
-/// (No WIT change: the composer and the host agree on the string.)
-pub(crate) const HANDOVER_ANSWER: &str = "\nhandover-answer\n";
-
-/// What the composer's `set-model` carries, alone, when the user dismisses
-/// the question: it ends there, and the model stays.
-pub(crate) const HANDOVER_WITHDRAW: &str = "\nhandover-withdraw\n";
-
-/// Have the composer ask the user whether to hand `thread` over to
-/// `model` (#440). Whether it could: if not, the caller ends the question,
-/// so nothing can answer one the user never saw.
-pub(crate) fn ask_handover(thread: &str, model: &str, account: Option<&str>, cx: &mut App) -> bool {
-    // The account goes third, and only when there is one: a composer that
-    // predates accounts reads two arguments.
-    let mut args = vec![thread.to_owned(), model.to_owned()];
-    args.extend(account.map(str::to_owned));
-    match registry::call_as_host(COMPOSER, ASK_HANDOVER, &args, cx) {
-        Ok(_) => true,
-        Err(err) => {
-            log!("[plugins] couldn't ask about handing {thread} over: {err}");
-            false
-        }
-    }
-}
-
 impl HostState {
     /// The calling plugin declared the `agent-provider` capability. It needs
     /// no approval: what a provider can do to the system, it does through
@@ -521,12 +484,8 @@ impl Host for HostState {
 
     fn agent_provide(&mut self, info: String) -> Result<(), String> {
         self.is_provider()?;
-        let provided = agent::plugins::provide(&self.plugin_id, Some(self.serial), &info)?;
-        if let Some(readiness_changed) = provided.changed {
+        if let Some(readiness_changed) = agent::plugins::provide(&self.plugin_id, &info)? {
             self.effects.push(Effect::ProvidersChanged { readiness_changed });
-        }
-        if let Some(ack) = provided.ack {
-            self.effects.push(Effect::AccountsAck(ack));
         }
         Ok(())
     }
@@ -600,16 +559,14 @@ impl Host for HostState {
         if ids::is_remote(&cwd) {
             return Vec::new();
         }
-        let (provider, account) = self.active_binding();
-        self.project_commands(PathBuf::from(cwd), provider, account, false)
+        self.project_commands(PathBuf::from(cwd), self.active_provider(), false)
     }
 
     fn skills(&mut self, cwd: String) -> Vec<t::SlashCommand> {
         if ids::is_remote(&cwd) {
             return Vec::new();
         }
-        let (provider, account) = self.active_binding();
-        self.project_commands(PathBuf::from(cwd), provider, account, true)
+        self.project_commands(PathBuf::from(cwd), self.active_provider(), true)
     }
 
     fn thread_commands(&mut self, thread: String, skills: bool) -> Vec<t::SlashCommand> {
@@ -618,24 +575,22 @@ impl Host for HostState {
         let t = t.read(cx);
         let own = t.session_skills().map(<[String]>::to_vec);
         let (cwd, provider) = (t.cwd.clone(), t.effective_provider(cx));
-        let account = t.account().map(str::to_owned);
         match own {
             // The thread's own process's skills, not whatever another one in
             // the same folder last reported: as its skills, and in place of
             // the folder's among its commands.
             Some(names) => {
                 // Still counts as a read, and asks for a probe when one is due.
-                self.project_commands(cwd.clone(), provider.clone(), account.clone(), false);
+                self.project_commands(cwd.clone(), provider.clone(), false);
                 let Some(id) = provider else { return vec![] };
-                let account = project::account_key(&id, account.as_deref());
                 let commands = if skills {
-                    project::skill_commands(&cwd, &id, account.as_deref(), &names, self.app())
+                    project::skill_commands(&cwd, &id, &names, self.app())
                 } else {
-                    project::own_commands(&cwd, &id, account.as_deref(), &names, self.app())
+                    project::own_commands(&cwd, &id, &names, self.app())
                 };
                 commands.iter().map(slash_command).collect()
             }
-            None => self.project_commands(cwd, provider, account, skills),
+            None => self.project_commands(cwd, provider, skills),
         }
     }
 
@@ -645,26 +600,23 @@ impl Host for HostState {
         commands: Vec<t::SlashCommand>,
         skills: Vec<String>,
     ) -> Result<(), String> {
-        // A provider that keeps accounts but names none runs main.
-        let account =
-            agent::accounts::keeps_accounts(&self.plugin_id).then(|| agent::accounts::MAIN.into());
-        self.project_commands_for(cwd, account, commands, skills)
-    }
-
-    fn agent_account_commands(
-        &mut self,
-        cwd: String,
-        account: String,
-        commands: Vec<t::SlashCommand>,
-        skills: Vec<String>,
-    ) -> Result<(), String> {
-        if !agent::accounts::keeps_accounts(&self.plugin_id) {
-            return Err(format!("{} doesn't keep accounts.", self.plugin_id));
-        }
-        if !agent::accounts::valid_id(&account) {
-            return Err(format!("“{account}” isn't an account."));
-        }
-        self.project_commands_for(cwd, Some(account), commands, skills)
+        self.is_provider()?;
+        ids::refuse_path(&cwd)?;
+        let generation = registry::generation(&self.plugin_id, self.app());
+        self.effects.push(Effect::ProjectCommands(
+            PathBuf::from(cwd),
+            generation,
+            commands
+                .into_iter()
+                .map(|c| agent::CommandInfo {
+                    name: c.name,
+                    description: c.description,
+                    argument_hint: c.argument_hint,
+                })
+                .collect(),
+            skills,
+        ));
+        Ok(())
     }
 
     fn search_files(&mut self, cwd: String, query: String, limit: u32) -> Vec<String> {
@@ -709,15 +661,9 @@ impl Host for HostState {
         self.effects.push(Effect::SelectThread(id));
     }
     fn new_thread(&mut self, cwd: Option<String>) {
-        if self.authorize_new_thread_folder(cwd.as_deref()).is_err() {
-            return;
-        }
         self.effects.push(Effect::NewThread(cwd));
     }
     fn new_pane_thread(&mut self, cwd: Option<String>) {
-        if self.authorize_new_thread_folder(cwd.as_deref()).is_err() {
-            return;
-        }
         self.effects.push(Effect::NewPaneThread(cwd));
     }
     fn new_projectless_thread(&mut self, own_pane: bool) {
@@ -730,9 +676,6 @@ impl Host for HostState {
         self.effects.push(Effect::DeleteThread(id));
     }
     fn archive_thread(&mut self, id: String) {
-        if self.drive_threads("archive threads").is_err() {
-            return;
-        }
         self.effects.push(Effect::ArchiveThread(id));
     }
     fn unarchive_thread(&mut self, id: String) {
@@ -742,9 +685,6 @@ impl Host for HostState {
         self.effects.push(Effect::MoveProject(PathBuf::from(path), to as usize));
     }
     fn remove_project(&mut self, path: String) {
-        if self.drive_threads("remove projects and archive their threads").is_err() {
-            return;
-        }
         self.effects.push(Effect::RemoveProject(PathBuf::from(path)));
     }
     fn set_project_icon(&mut self, path: String, image: Option<String>) {
@@ -827,7 +767,9 @@ impl Host for HostState {
         name: String,
         prompt: String,
     ) -> Result<String, String> {
-        self.drive_threads("create threads in new worktrees")?;
+        if !prompt.trim().is_empty() {
+            self.drive_threads("send messages to threads")?;
+        }
         ids::refuse_path(&cwd)?;
         let worktree = git::new_worktree(Path::new(&cwd), &name)?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -931,53 +873,25 @@ impl Host for HostState {
         Ok(fork)
     }
     fn interrupt(&mut self, thread: String) {
-        if self.drive_threads("interrupt threads").is_err() {
-            return;
-        }
         self.effects.push(Effect::Interrupt(thread));
     }
     fn stop_task(&mut self, thread: String, task: String) {
-        if self.drive_threads("stop tasks in threads").is_err() {
-            return;
-        }
         self.effects.push(Effect::StopTask(thread, task));
     }
     fn set_model(&mut self, thread: String, model: Option<String>) {
-        self.set_model_account(thread, model, None);
+        self.effects.push(Effect::SetModel(thread, model));
     }
-    /// `set-model` with the account (§3): one authorizer behind both. A
-    /// change of account is a handover like a change of provider, so the
-    /// user's pick or answer is what confirms it.
-    fn set_model_account(
-        &mut self,
-        thread: String,
-        model: Option<String>,
-        account: Option<String>,
-    ) {
-        let account = account.map(|a| a.trim().to_owned()).filter(|a| !a.is_empty());
-        let users = self.picks_for_the_user();
-        let (model, handover) = match model {
-            Some(ref m) if m == HANDOVER_WITHDRAW => (None, thread::Handover::Withdraw),
-            // An answer naming no model (or something that isn't one)
-            // answers nothing: it only ends the question.
-            Some(ref m)
-                if m.strip_prefix(HANDOVER_ANSWER)
-                    .is_some_and(|model| model.is_empty() || model.contains('\n')) =>
-            {
-                (None, thread::Handover::Withdraw)
-            }
-            Some(ref m) if let Some(model) = m.strip_prefix(HANDOVER_ANSWER) => {
-                let handover =
-                    if users { thread::Handover::Answer } else { thread::Handover::Unconfirmed };
-                (Some(model.to_owned()), handover)
-            }
-            model => {
-                let handover =
-                    if users { thread::Handover::UserPick } else { thread::Handover::Unconfirmed };
-                (model, handover)
-            }
-        };
-        self.effects.push(Effect::SetModel(thread, model, account, handover));
+    fn set_account(&mut self, thread: String, account: Option<String>) {
+        if self.drive_threads("move threads to another Claude account").is_err() {
+            return;
+        }
+        self.effects.push(Effect::SetAccount(thread, account));
+    }
+    fn thread_account(&mut self, thread: String) -> Option<String> {
+        self.reads("thread-account", &[Topic::Threads], Read::Thread(&thread));
+        let cx = self.app();
+        let thread = app_state::get(cx).read(cx).thread(&thread, cx)?;
+        thread.read(cx).account.clone()
     }
     fn rename_thread(&mut self, thread: String, title: String) {
         self.effects.push(Effect::RenameThread(thread, title));
@@ -1682,13 +1596,10 @@ impl Host for HostState {
         use crate::claude::config_dir;
         let show = |p: &Path| config_dir::tidy(p);
         t::ClaudeConfigInfo {
-            current: show(&config_dir::current()),
-            chosen: config_dir::chosen().as_deref().map(show),
+            current: show(&config_dir::default_dir()),
+            chosen: None,
             default_dir: show(&config_dir::default_dir()),
-            // No folder picker shows the home scan's folders any more (its
-            // Accounts list replaced it, §4): none are scanned for, and no
-            // plugin learns which folders hold logins.
-            found: Vec::new(),
+            found: config_dir::cached_found(self.app()).to_vec(),
         }
     }
     fn legacy_claude_settings(&mut self) -> (bool, Option<String>) {
@@ -1696,65 +1607,6 @@ impl Host for HostState {
             (!s.claude_off, s.claude_config_dir.as_ref().map(|p| p.display().to_string()))
         })
     }
-    fn set_claude_config_dir(&mut self, _: Option<String>) -> Result<(), String> {
-        // Kept for linking (§4): the folder is `main`'s account now, and an
-        // account's folder changes only in Settings' accounts, confirmed
-        // there, so neither the Settings-only rule nor the fixed-folder one
-        // can be bypassed.
-        Err("Claude Code keeps accounts now: use Settings → Claude Code → Accounts.".into())
-    }
-
-    /// A change to the calling provider's own accounts, for the user's own
-    /// click or key in its Settings panel (docs/design/provider-accounts.md
-    /// §4, §8): `provider.accounts-change` runs as the host, which vets
-    /// nothing after this, so this is where it's checked. Exactly the
-    /// parsed change goes on.
-    fn change_accounts(&mut self, op: Vec<String>) -> Result<(), String> {
-        let provider = self.plugin_id.clone();
-        if !agent::accounts::keeps_accounts(&provider) {
-            return Err(format!("{provider} doesn't keep accounts."));
-        }
-        self.is_provider()?;
-        // Giving up a recovery only lowers what the provider may do.
-        if op == ["unkept"] {
-            if agent::accounts::recovery_unkept(&provider) {
-                // Its threads' messages waited for that save.
-                self.effects.push(Effect::ProvidersChanged { readiness_changed: false });
-            }
-            return Ok(());
-        }
-        if !self.local_user_gesture() {
-            plugin_log!(provider, "[accounts] {provider}'s account change refused: not the user's");
-            return Err(
-                "Only you can change accounts, with a click or key in Settings in this window."
-                    .into(),
-            );
-        }
-        let change = agent::accounts::settings::Change::parse(&op)?;
-        // What the user confirmed, read from what the host holds: the click
-        // or key, the view it was in, and that view's own fields.
-        let confirmed = self.confirmed_in_settings()?;
-        if confirmed != change {
-            plugin_log!(
-                provider,
-                "[accounts] {provider}'s account change refused: not what was shown"
-            );
-            return Err("That isn't what Settings shows: look again, then try again.".into());
-        }
-        self.effects.push(Effect::ChangeAccounts(provider, change));
-        Ok(())
-    }
-
-    /// What the calling provider's Settings shows to recover its held
-    /// accounts (#466): only ever its own.
-    fn account_recovery(&mut self) -> Option<String> {
-        self.reads("account-recovery", &[Topic::Models], Read::List);
-        if self.is_provider().is_err() {
-            return None;
-        }
-        agent::accounts::settings::recovery(&self.plugin_id).map(|v| v.to_string())
-    }
-
     fn prompt_cache_1h(&mut self) -> bool {
         self.reads("prompt-cache-1h", &[Topic::Settings], Read::List);
         let pref = if self.plugin_id == agent::CLAUDE {
@@ -1800,50 +1652,16 @@ impl Host for HostState {
     }
     fn mini_agent_model(&mut self, provider: Option<String>) -> (Option<String>, Option<String>) {
         self.reads("mini-agent-model", &[Topic::Models, Topic::Settings], Read::List);
-        let (choice, account) =
-            crate::settings::get(|s| (s.mini_agent_model.clone(), s.mini_agent_account.clone()));
-        let selected = agent::utility::select(
-            choice.as_deref(),
-            account.as_deref(),
-            provider.as_deref(),
-            None,
-            self.app(),
-        );
+        let choice = crate::settings::get(|s| s.mini_agent_model.clone());
+        let selected = agent::utility::select(choice.as_deref(), provider.as_deref(), self.app());
         (choice, selected.map(|m| format!("{}:{}", m.provider, m.model)))
     }
 
     fn set_mini_agent_model(&mut self, choice: Option<String>) -> Result<(), String> {
-        self.set_mini_agent_model_account(choice, None)
-    }
-
-    fn mini_agent_model_account(&mut self, provider: Option<String>) -> Option<String> {
-        self.reads("mini-agent-model-account", &[Topic::Settings], Read::List);
-        let (choice, account) =
-            crate::settings::get(|s| (s.mini_agent_model.clone(), s.mini_agent_account.clone()));
-        mini_agent_account(choice.as_deref(), account, provider.as_deref())
-    }
-
-    fn set_mini_agent_model_account(
-        &mut self,
-        choice: Option<String>,
-        account: Option<String>,
-    ) -> Result<(), String> {
         if self.plugin_id != "hal.mini-agent" {
             return Err("The mini-agent owns this setting.".into());
         }
-        let (old_choice, old_account) =
-            crate::settings::get(|s| (s.mini_agent_model.clone(), s.mini_agent_account.clone()));
-        let before = utility_pair(old_choice.as_deref(), old_account.as_deref());
-        let provider = provider_of_saved(choice.as_deref(), None);
-        let account = saved_account(provider.as_deref(), account, before.as_ref())?;
-        let after = utility_pair(choice.as_deref(), account.as_deref());
-        if !self.moves_mini_agent_model(old_choice.as_deref(), account.as_deref()) {
-            self.saved_pair_change(before.as_ref(), after.as_ref(), "the mini-agent")?;
-        }
-        crate::settings::update(|s| {
-            s.mini_agent_model = choice;
-            s.mini_agent_account = account;
-        })?;
+        crate::settings::update(|s| s.mini_agent_model = choice)?;
         self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
         Ok(())
     }
@@ -1854,7 +1672,6 @@ impl Host for HostState {
             model: s.new_thread_model.clone().map(agent::plugins::qualify_model),
             effort: s.new_thread_effort.clone(),
             mode: s.new_thread_mode.map(to_wit_mode),
-            account: s.new_thread_account.clone(),
         })
     }
     fn set_new_thread_defaults(&mut self, defaults: t::ThreadDefaults) -> Result<(), String> {
@@ -1865,17 +1682,8 @@ impl Host for HostState {
             self.drive_threads("change what new threads may do unasked")?;
         }
         let blank = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
-        let model = blank(defaults.model);
-        let before = crate::settings::get(|s| {
-            saved_pair(s.new_thread_model.as_deref(), None, s.new_thread_account.as_deref())
-        });
-        let provider = provider_of_saved(model.as_deref(), None);
-        let account = saved_account(provider.as_deref(), blank(defaults.account), before.as_ref())?;
-        let after = saved_pair(model.as_deref(), None, account.as_deref());
-        self.saved_pair_change(before.as_ref(), after.as_ref(), "new threads")?;
         crate::settings::update(|s| {
-            s.new_thread_model = model;
-            s.new_thread_account = account;
+            s.new_thread_model = blank(defaults.model);
             s.new_thread_effort = blank(defaults.effort);
             s.new_thread_mode = defaults.mode.map(from_wit_mode);
         })
@@ -1923,14 +1731,6 @@ impl Host for HostState {
         settings: t::ProjectSettings,
     ) -> Result<(), String> {
         let path_buf = PathBuf::from(&path);
-        let old = crate::settings::project_settings(&path_buf);
-        let before =
-            saved_pair(old.model.as_deref(), old.provider.as_deref(), old.account.as_deref());
-        let provider = provider_of_saved(settings.model.as_deref(), settings.provider.as_deref());
-        let account = saved_account(provider.as_deref(), settings.account, before.as_ref())?;
-        let after =
-            saved_pair(settings.model.as_deref(), settings.provider.as_deref(), account.as_deref());
-        self.saved_pair_change(before.as_ref(), after.as_ref(), "this project's new threads")?;
         let next = crate::settings::ProjectSettings {
             name: settings.name,
             initials: settings.initials,
@@ -1938,7 +1738,6 @@ impl Host for HostState {
             model: settings.model,
             effort: settings.effort,
             auto_archive_hours: settings.auto_archive_hours,
-            account,
         };
         crate::settings::set_project_settings(&path_buf, next)?;
         self.effects.push(Effect::Changed(Topics::of(Topic::Settings)));
@@ -1983,18 +1782,8 @@ impl Host for HostState {
     // ---- Capabilities (src/processes/grants.rs) ------------------------------------
 
     fn capability(&mut self, name: String) -> t::CapabilityState {
-        use crate::processes::grants::{self, THREADS};
-
         self.reads("capability", &[Topic::Plugins], Read::List);
-        // Schedules checks the caller before saving work it will run later.
-        if name == THREADS {
-            match self.thread_delegation() {
-                Some(Err(_)) => return t::CapabilityState::Declined,
-                Some(Ok(())) if self.is_builtin() => return t::CapabilityState::Allowed,
-                _ => {}
-            }
-        }
-        grants::state(self, &name)
+        crate::processes::grants::state(self, &name)
     }
 
     fn refuse_hal_input(&mut self, doing: String) -> bool {
@@ -2685,7 +2474,6 @@ impl Host for HostState {
             rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
             parent: None,
             background: false,
-            account: None,
         };
         self.start_thread_with(cwd, prompt, options).unwrap_or_default()
     }
@@ -2741,24 +2529,6 @@ impl HostState {
             }
             None => None,
         };
-        let account = match options.account.filter(|a| !a.trim().is_empty()) {
-            Some(account) => {
-                let cx = self.app();
-                let parent_id = match &parent {
-                    thread::ThreadParent::Thread(id) => Some(id.as_str()),
-                    thread::ThreadParent::Plugin(_) => None,
-                };
-                app_state::get(cx).read(cx).check_new_account(
-                    cwd.as_deref(),
-                    parent_id,
-                    model.as_deref(),
-                    &account,
-                    cx,
-                )?;
-                Some(account)
-            }
-            None => legacy_schedule_account(&self.plugin_id),
-        };
         let id = uuid::Uuid::new_v4().to_string();
         let sender = self.sender();
         self.effects.push(Effect::StartThread {
@@ -2778,7 +2548,6 @@ impl HostState {
                 // its own instructions for being unattended).
                 reports_to: None,
                 background: options.background,
-                account,
             }),
         });
         Ok(id)
@@ -2814,7 +2583,9 @@ impl HostState {
         );
     }
 
-    /// A trusted built-in can send user text. Other sends have a plugin sender.
+    /// Who the messages this plugin sends are from: itself, unless it's a
+    /// built-in (or the user's copy of one), like the composer, which sends
+    /// what the user wrote.
     fn sender(&self) -> Option<thread::Sender> {
         (!self.is_trusted_builtin()).then(|| self.plugin_sender())
     }
@@ -2828,96 +2599,6 @@ impl HostState {
         !crate::processes::grants::builtins_withheld() && self.is_builtin()
     }
 
-    /// Whether this call comes from the user's own click or key in this
-    /// plugin, in this window: a trusted built-in handling an input event
-    /// delivered to it, not acting for another plugin or `hal` input, and
-    /// not in a view a phone or paired computer mounted. What changing a
-    /// saved default's provider or account, or the legacy Claude folder,
-    /// takes (docs/design/provider-accounts.md §8).
-    fn local_user_gesture(&self) -> bool {
-        self.is_trusted_builtin()
-            && super::drive::user_event_for().as_deref() == Some(self.plugin_id.as_str())
-            && registry::remote_origin().is_none()
-    }
-
-    /// The account change the input event being delivered confirms, in
-    /// the calling provider's own Settings section, mounted by the app's
-    /// own Settings (and only trusted built-ins around that): its click
-    /// and its view's fields, as the host holds them
-    /// (`agent::accounts::settings::confirmed`).
-    fn confirmed_in_settings(&self) -> Result<agent::accounts::settings::Change, String> {
-        const SETTINGS: &str = "hal.settings";
-        let refused = || -> Result<agent::accounts::settings::Change, String> {
-            plugin_log!(
-                self.plugin_id,
-                "[accounts] {}'s account change refused: not in Settings",
-                self.plugin_id
-            );
-            Err("Change accounts in Settings → Claude Code → Accounts.".into())
-        };
-        let cx = self.app();
-        let Some(delivered) = super::drive::delivered() else { return refused() };
-        let Some(view) = delivered.view else { return refused() };
-        let ancestry = super::screen::ancestry(view, cx);
-        let own = (self.plugin_id.clone(), "settings".to_owned());
-        let in_settings = ancestry.first() == Some(&own)
-            && ancestry.get(1).is_some_and(|(p, s)| p == SETTINGS && s == "settings")
-            && ancestry[1..].iter().all(|(plugin, _)| registry::serves_trusted_builtin(plugin, cx));
-        if !in_settings {
-            return refused();
-        }
-        let home = std::env::var("HOME").unwrap_or_default();
-        let text = |id: &str| super::inputs::text_in_view(&self.plugin_id, id, view, cx);
-        agent::accounts::settings::confirmed(&delivered.event, view, text, &home)
-            .map_or_else(refused, Ok)
-    }
-
-    /// Whether this save is the mini-agent's own move of the model it kept
-    /// before the host did (its `init`, while its old `model` key is still
-    /// there) to a setting that has none yet (`old_choice`), naming no
-    /// account: the one save of that setting that needs no user gesture.
-    fn moves_mini_agent_model(&self, old_choice: Option<&str>, account: Option<&str>) -> bool {
-        old_choice.is_none()
-            && account.is_none()
-            && self.is_trusted_builtin()
-            && self.kv.contains_key(MINI_AGENT_LEGACY_MODEL)
-    }
-
-    /// A saved default's (provider, account) going from `before` to
-    /// `after` (for `whose` new threads): only the user may change it.
-    /// Other edits to the same settings (effort, mode, a name) go ahead.
-    fn saved_pair_change(
-        &self,
-        before: Option<&(String, Option<String>)>,
-        after: Option<&(String, Option<String>)>,
-        whose: &str,
-    ) -> Result<(), String> {
-        if before == after || self.local_user_gesture() {
-            return Ok(());
-        }
-        let err = format!(
-            "Only you can change which provider and account {whose} use, in Settings or the \
-             model menu."
-        );
-        plugin_log!(self.plugin_id, "[plugin {}] {err}", self.plugin_id);
-        Err(err)
-    }
-
-    /// Whether a model change asked for now is the user's own, which may
-    /// hand a bound thread over to another provider once it has asked and
-    /// they answered (docs/design/provider-accounts.md §8): only the
-    /// composer's, while it handles the user's own click or key in this
-    /// window ([`thread::Handover::UserPick`], [`thread::Handover::Answer`]).
-    /// Never another plugin's, an agent's, `hal` input's, a built-in's acting
-    /// for a plugin, nor one from a view a phone or paired computer mounted
-    /// (they confirm with their own `transition`).
-    fn picks_for_the_user(&self) -> bool {
-        self.plugin_id == COMPOSER
-            && self.is_trusted_builtin()
-            && super::drive::user_event_for().as_deref() == Some(COMPOSER)
-            && registry::remote_origin().is_none()
-    }
-
     /// A built-in (or the user's copy of one), by where this instance came
     /// from, never by its id alone.
     fn is_builtin(&self) -> bool {
@@ -2926,19 +2607,8 @@ impl HostState {
         })
     }
 
-    /// The executing plugin, or the nearest caller when a built-in acts for it.
+    /// This plugin, as the sender of a message on its own behalf.
     fn plugin_sender(&self) -> thread::Sender {
-        if let Some(id) = super::drive::nearest_plugin()
-            && self.is_builtin()
-        {
-            let name = self
-                .app()
-                .try_global::<PluginRegistry>()
-                .and_then(|registry| registry.serving(&id))
-                .and_then(|entry| entry.manifest.as_ref())
-                .map_or_else(|| id.clone(), |manifest| manifest.name.clone());
-            return thread::Sender::Plugin { id, name };
-        }
         thread::Sender::Plugin { id: self.plugin_id.clone(), name: self.plugin_name.clone() }
     }
 
@@ -2957,47 +2627,20 @@ impl HostState {
         } else {
             let mut kv = super::config::load_kv(agent::CLAUDE);
             kv.insert(key.to_owned(), value);
-            super::config::save_kv_or_refuse(agent::CLAUDE, &kv)
-                .map_err(|err| format!("{err:#}"))?;
+            super::config::save_kv(agent::CLAUDE, &kv).map_err(|err| err.to_string())?;
         }
         Ok(())
     }
 
-    /// A provider's report of a folder's completions, for `account`.
-    fn project_commands_for(
-        &mut self,
-        cwd: String,
-        account: Option<String>,
-        commands: Vec<t::SlashCommand>,
-        skills: Vec<String>,
-    ) -> Result<(), String> {
-        self.is_provider()?;
-        ids::refuse_path(&cwd)?;
-        let generation = registry::generation(&self.plugin_id, self.app());
-        self.effects.push(Effect::ProjectCommands(
-            PathBuf::from(cwd),
-            generation,
-            account,
-            commands
-                .into_iter()
-                .map(|c| agent::CommandInfo {
-                    name: c.name,
-                    description: c.description,
-                    argument_hint: c.argument_hint,
-                })
-                .collect(),
-            skills,
-        ));
-        Ok(())
+    fn active_provider(&self) -> Option<String> {
+        let cx = self.app();
+        app_state::get(cx).read(cx).active.as_ref()?.read(cx).effective_provider(cx)
     }
 
-    /// The folder's completions for `provider` on `account` (a thread's;
-    /// none: the provider's default), asking for a probe when one's due.
     fn project_commands(
         &mut self,
         path: PathBuf,
         provider: Option<String>,
-        account: Option<String>,
         skills: bool,
     ) -> Vec<t::SlashCommand> {
         self.reads("project-commands", &[Topic::Models], Read::List);
@@ -3005,77 +2648,19 @@ impl HostState {
         if !agent::plugins::available(&id, self.app()) {
             return vec![];
         }
-        let account = project::account_key(&id, account.as_deref());
-        let entries = project::commands(&path, &id, account.as_deref(), skills, self.app());
-        if project::needs_probe(&path, &id, account.as_deref(), self.app())
-            && project::known_probe_folder(&path, self.app())
-        {
-            self.effects.push(Effect::ProbeCommands(path, id, account));
+        let entries = project::commands(&path, &id, skills, self.app());
+        if project::needs_probe(&path, &id, self.app()) {
+            self.effects.push(Effect::ProbeCommands(path, id));
         }
         entries.iter().map(slash_command).collect()
     }
 
-    /// The active thread's provider and account.
-    fn active_binding(&self) -> (Option<String>, Option<String>) {
-        let cx = self.app();
-        let Some(active) = app_state::get(cx).read(cx).active.clone() else { return (None, None) };
-        let thread = active.read(cx);
-        (thread.effective_provider(cx), thread.account().map(str::to_owned))
-    }
-
-    /// Check the executing plugin's own thread capability.
-    fn drive_threads_as_callee(&mut self, doing: &str) -> Result<(), String> {
+    /// Check the threads capability and log declined actions.
+    fn drive_threads(&mut self, doing: &str) -> Result<(), String> {
         crate::processes::grants::gate(self, crate::processes::grants::THREADS, doing, true)
             .inspect_err(|err| {
                 plugin_log!(self.plugin_id, "[plugin {}] {err}", self.plugin_id);
             })
-    }
-
-    /// Grant check for every plugin that passed on a delegated thread action.
-    /// On refusal, return the first plugin without the grant.
-    fn thread_delegation(&self) -> Option<Result<(), String>> {
-        use crate::processes::grants::{THREADS, allowed_for};
-
-        let chain = super::drive::delegation();
-        if chain.is_empty() {
-            return None;
-        }
-        Some(
-            chain
-                .into_iter()
-                .find(|plugin| !allowed_for(plugin, THREADS, self.app()))
-                .map_or(Ok(()), Err),
-        )
-    }
-
-    /// Check thread authority for every delegator and any non-built-in callee.
-    fn drive_threads(&mut self, doing: &str) -> Result<(), String> {
-        use crate::processes::grants::THREADS;
-
-        match self.thread_delegation() {
-            Some(Err(plugin)) => {
-                let err = format!(
-                    "The plugin {plugin} needs the \"{THREADS}\" grant to {doing} (`hal grant {plugin} {THREADS}`)."
-                );
-                plugin_log!(plugin, "[plugin {plugin}] {err}");
-                Err(err)
-            }
-            Some(Ok(())) if self.is_builtin() => Ok(()),
-            _ => self.drive_threads_as_callee(doing),
-        }
-    }
-
-    /// A new folder becomes eligible for provider probes once registered.
-    /// Require the thread grant before a plugin can add one to that context.
-    fn authorize_new_thread_folder(&mut self, cwd: Option<&str>) -> Result<(), String> {
-        // Remote folder ids route to the owning computer instead.
-        if let Some(cwd) = cwd
-            && !ids::is_remote(cwd)
-            && !project::known_probe_folder(Path::new(cwd), self.app())
-        {
-            return self.drive_threads("open threads in new folders");
-        }
-        Ok(())
     }
 
     /// For calls that change how the app itself is set up (its plugins, its
@@ -3181,107 +2766,7 @@ fn to_wit_project_settings(s: crate::settings::ProjectSettings) -> t::ProjectSet
         model: s.model,
         effort: s.effort,
         auto_archive_hours: s.auto_archive_hours,
-        account: s.account,
     }
-}
-
-/// The account an old copy of the schedules plugin's launch runs on when it
-/// names none (docs/design/provider-accounts.md §7 "Launches from an old
-/// copy"): a launch from `hal.schedules` without one is a saved launch, so
-/// `main`, never the current default. The current plugin always names one.
-///
-/// It's `main` whatever `accounts_used` says, so a launch at
-/// app start, before any provider says what it has, never takes the current
-/// default (§2: a saved schedule never runs on it). With `main` the only
-/// account, that changes nothing; `Thread::with_account` drops it for a
-/// provider without accounts.
-fn legacy_schedule_account(plugin: &str) -> Option<String> {
-    (plugin == "hal.schedules").then(|| agent::accounts::MAIN.to_owned())
-}
-
-/// The provider a saved default runs on: its model's, else the one it
-/// names without a model (a project's).
-fn provider_of_saved(model: Option<&str>, provider: Option<&str>) -> Option<String> {
-    model
-        .map(|m| agent::plugins::qualify_model(m.to_owned()))
-        .as_deref()
-        .and_then(agent::plugins::provider_of)
-        .or_else(|| provider.map(str::to_owned))
-}
-
-/// What a saved default runs new threads on: (provider, account), the
-/// account as the resolution rule reads it (§2: a saved omission is
-/// `main`; none for a provider without accounts). `None`: no saved default.
-fn saved_pair(
-    model: Option<&str>,
-    provider: Option<&str>,
-    account: Option<&str>,
-) -> Option<(String, Option<String>)> {
-    let provider = provider_of_saved(model, provider)?;
-    let account = agent::accounts::keeps_accounts(&provider)
-        .then(|| account.unwrap_or(agent::accounts::MAIN).to_owned());
-    Some((provider, account))
-}
-
-/// The account the mini-agent's threads on `provider` run on, by the
-/// resolution rule (§2: a saved omission is `main`): the one saved with
-/// `choice` when that's `provider`'s, else `main` for a provider that
-/// keeps accounts (whether it's loaded or not), else none. With no
-/// `provider`: the saved one.
-fn mini_agent_account(
-    choice: Option<&str>,
-    saved: Option<String>,
-    provider: Option<&str>,
-) -> Option<String> {
-    let Some(provider) = provider else { return saved };
-    let chosen = choice.map(|c| agent::plugins::qualify_model(c.to_owned()));
-    let chosen = chosen.as_deref().and_then(agent::plugins::provider_of);
-    let keeps = agent::accounts::keeps_accounts(provider);
-    saved
-        .filter(|_| chosen.as_deref() == Some(provider))
-        .or_else(|| keeps.then(|| agent::accounts::MAIN.to_owned()))
-        .filter(|_| keeps)
-}
-
-/// The mini-agent's own key for the model it kept before the host did:
-/// while it's there, its first save is that model moving over.
-const MINI_AGENT_LEGACY_MODEL: &str = "model";
-
-/// What the utility-model setting runs helpers on: (provider, account as
-/// saved), `None` meaning "no model chosen". Unlike [`saved_pair`], no
-/// account isn't `main`: it's the thread's own account when the helper
-/// runs on the thread's provider (`agent::utility`), so an explicit `main`
-/// and none differ.
-fn utility_pair(model: Option<&str>, account: Option<&str>) -> Option<(String, Option<String>)> {
-    let provider = provider_of_saved(model, None)?;
-    let account = account.filter(|_| agent::accounts::keeps_accounts(&provider));
-    Some((provider, account.map(str::to_owned)))
-}
-
-/// The account to save next to a default on `provider` (a new-thread
-/// default, a project's, the utility model's): one of its provider's (§2
-/// "Naming an account"). Dropped for a provider without accounts or none:
-/// an account never crosses providers, so a model change that leaves an
-/// old account behind doesn't carry it over. One already saved for the
-/// same provider (`before`) is kept as it is, so an unrelated edit works
-/// while the provider is still starting.
-fn saved_account(
-    provider: Option<&str>,
-    account: Option<String>,
-    before: Option<&(String, Option<String>)>,
-) -> Result<Option<String>, String> {
-    let Some(account) = account.map(|a| a.trim().to_owned()).filter(|a| !a.is_empty()) else {
-        return Ok(None);
-    };
-    let Some(provider) = provider.filter(|p| agent::accounts::keeps_accounts(p)) else {
-        return Ok(None);
-    };
-    let unchanged =
-        before.is_some_and(|(p, a)| p == provider && a.as_deref() == Some(account.as_str()));
-    if !unchanged {
-        agent::accounts::check_named(provider, &account)?;
-    }
-    Ok(Some(account))
 }
 
 pub fn to_wit_mode(mode: PermissionMode) -> t::PermissionMode {
@@ -3469,12 +2954,6 @@ fn thread_info(t: &Thread, model: Option<String>) -> t::ThreadInfo {
         instructions: t.instructions.clone(),
         rules: to_wit_rules(&t.rules),
         background: t.background(),
-        account: t.account_ref().map(|(provider, id, name, removed)| t::AccountRef {
-            provider,
-            id,
-            name,
-            removed,
-        }),
     }
 }
 
@@ -3659,514 +3138,6 @@ mod tests {
     use super::*;
     use PermissionMode::*;
 
-    #[test]
-    fn delegated_builtin_messages_and_first_prompts_name_the_originating_plugin() {
-        use super::super::{config::UiConfig, drive, registry::Origin};
-        use crate::processes::grants::THREADS;
-
-        gpui::TestAppContext::single().update(|cx| {
-            let composer = registry::tests::entry("composer", Origin::Builtin, "hal.composer");
-            let mut origin = registry::tests::entry("origin", Origin::User, "user.origin");
-            let manifest = origin.manifest.as_mut().unwrap();
-            manifest.name = "Example plugin".into();
-            manifest.capabilities = vec![THREADS.into()];
-            origin.serial = Some(1);
-            cx.set_global(registry::tests::registry(vec![composer, origin]));
-            let mut config = UiConfig::default();
-            config.grants.insert("user:origin".into(), [(THREADS.into(), true)].into());
-            cx.set_global(config);
-
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            host.plugin_id = "hal.composer".into();
-            host.plugin_name = "Composer".into();
-            host.source = Some((Origin::Builtin, "composer".into()));
-
-            drive::as_plugin(Some("user.origin".into()), || {
-                Host::send(&mut host, "thread".into(), "Message".into(), vec![]);
-                Host::send_with(
-                    &mut host,
-                    "thread".into(),
-                    "Explicit plugin message".into(),
-                    vec![],
-                    t::SendOptions { as_plugin: true, meta: vec![], quiet: false },
-                );
-                let cwd = std::env::temp_dir().display().to_string();
-                assert!(!Host::start_thread(&mut host, cwd, "First prompt".into()).is_empty());
-            });
-            let expected =
-                thread::Sender::Plugin { id: "user.origin".into(), name: "Example plugin".into() };
-            assert!(matches!(
-                host.effects.as_slice(),
-                [Effect::Send { envelope: message, .. }, Effect::Send { envelope: explicit, .. },
-                    Effect::StartThread { sender: Some(sender), prompt, .. }]
-                if message.sender.as_ref() == Some(&expected)
-                    && explicit.sender.as_ref() == Some(&expected)
-                    && !explicit.trusted
-                    && sender == &expected
-                    && prompt == "First prompt"
-            ));
-        });
-    }
-
-    #[test]
-    fn delegated_custom_plugin_sends_as_itself() {
-        use super::super::{config::UiConfig, drive, registry::Origin};
-        use crate::processes::grants::THREADS;
-
-        gpui::TestAppContext::single().update(|cx| {
-            let mut config = UiConfig::default();
-            let entries = ["caller", "callee"]
-                .into_iter()
-                .map(|key| {
-                    let mut entry =
-                        registry::tests::entry(key, Origin::User, &format!("user.{key}"));
-                    entry.manifest.as_mut().unwrap().capabilities = vec![THREADS.into()];
-                    entry.serial = Some(1);
-                    config.grants.insert(format!("user:{key}"), [(THREADS.into(), true)].into());
-                    entry
-                })
-                .collect();
-            cx.set_global(registry::tests::registry(entries));
-            cx.set_global(config);
-
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            host.plugin_id = "user.callee".into();
-            host.plugin_name = "Callee".into();
-            host.source = Some((Origin::User, "callee".into()));
-            host.capabilities = vec![THREADS.into()];
-            drive::as_plugin(Some("user.caller".into()), || {
-                Host::send(&mut host, "thread".into(), "Message".into(), vec![]);
-            });
-            let expected =
-                thread::Sender::Plugin { id: "user.callee".into(), name: "Callee".into() };
-            assert!(matches!(
-                host.effects.as_slice(),
-                [Effect::Send { envelope, .. }] if envelope.sender.as_ref() == Some(&expected)
-            ));
-        });
-    }
-
-    #[test]
-    fn archive_and_remove_project_check_the_origin_before_detaching_live_threads() {
-        use super::super::{config::UiConfig, drive, registry::Origin};
-        use crate::processes::grants::THREADS;
-        use gpui::AppContext as _;
-
-        registry::tests::bare_app().update(|cx| {
-            let root = PathBuf::from("/tmp/example-project");
-            let state = app_state::get(cx);
-            let ids = state.update(cx, |state, cx| {
-                (0..3)
-                    .map(|_| {
-                        let thread = cx.new(|_| {
-                            let mut thread = Thread::new(root.clone(), None, None, Ask);
-                            thread.status = ThreadStatus::Running;
-                            thread
-                        });
-                        let id = thread.read(cx).id.clone();
-                        state.insert_for_test(thread, cx);
-                        id
-                    })
-                    .collect::<Vec<_>>()
-            });
-            let sidebar = registry::tests::entry("sidebar", Origin::Builtin, "hal.sidebar");
-            let mut caller = registry::tests::entry("caller", Origin::User, "user.caller");
-            caller.manifest.as_mut().unwrap().capabilities = vec![THREADS.into()];
-            caller.serial = Some(1);
-            cx.set_global(registry::tests::registry(vec![sidebar, caller]));
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            let archive_and_remove = |host: &mut HostState| {
-                Host::archive_thread(host, ids[0].clone());
-                Host::remove_project(host, root.display().to_string());
-            };
-
-            archive_and_remove(&mut host);
-            assert!(host.effects.is_empty());
-            host.plugin_id = "hal.sidebar".into();
-            host.source = Some((Origin::Builtin, "sidebar".into()));
-            drive::as_plugin(Some("user.unknown".into()), || archive_and_remove(&mut host));
-            assert!(host.effects.is_empty());
-            assert!(state.read(cx).archived.is_empty());
-            assert!(
-                ids.iter().all(|id| state.read(cx).thread(id, cx).unwrap().read(cx).is_running())
-            );
-            drop(state);
-
-            cx.global_mut::<UiConfig>()
-                .grants
-                .insert("user:caller".into(), [(THREADS.into(), true)].into());
-            drive::as_plugin(Some("user.caller".into()), || archive_and_remove(&mut host));
-            assert!(matches!(host.effects.as_slice(),
-                [Effect::ArchiveThread(thread), Effect::RemoveProject(path)]
-                if thread == &ids[0] && path == &root
-            ));
-            host.effects.clear();
-            archive_and_remove(&mut host);
-            assert!(matches!(
-                host.effects.as_slice(),
-                [Effect::ArchiveThread(..), Effect::RemoveProject(..)]
-            ));
-        });
-    }
-
-    #[test]
-    fn empty_worktree_thread_from_a_known_repo_requires_thread_control() {
-        use super::super::registry::Origin;
-        use crate::git::tests::{git, tmp};
-        use gpui::AppContext as _;
-
-        let tmp = tmp();
-        let root = &tmp.0;
-        git(root, &["init", "-q", "-b", "main"]);
-        git(root, &["commit", "-q", "--allow-empty", "-m", "Initial"]);
-        git(root, &["switch", "-q", "-c", "other-branch"]);
-        git(root, &["commit", "-q", "--allow-empty", "-m", "Other branch"]);
-        git(root, &["switch", "-q", "main"]);
-        registry::tests::bare_app().update(|cx| {
-            let thread = cx.new(|_| Thread::new(root.clone(), None, None, Ask));
-            app_state::get(cx).update(cx, |state, cx| state.insert_for_test(thread, cx));
-            assert!(project::known_probe_folder(root, cx));
-
-            let github = registry::tests::entry("github-pr", Origin::Builtin, "hal.github-pr");
-            cx.set_global(registry::tests::registry(vec![github]));
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            let create = |host: &mut HostState| {
-                Host::new_worktree_thread(
-                    host,
-                    root.display().to_string(),
-                    "other-branch".into(),
-                    String::new(),
-                )
-            };
-            assert!(create(&mut host).unwrap_err().contains("\"threads\""));
-            assert!(host.effects.is_empty());
-
-            host.plugin_id = "hal.github-pr".into();
-            host.source = Some((Origin::Builtin, "github-pr".into()));
-            assert!(create(&mut host).is_ok());
-            assert!(matches!(host.effects.as_slice(),
-                [Effect::WorktreeThread { worktree, prompt, .. }]
-                if &worktree.main == root && worktree.name == "other-branch" && prompt.is_empty()
-            ));
-        });
-    }
-
-    #[test]
-    fn completion_reads_only_probe_live_project_and_thread_folders() {
-        use super::super::{drive, registry::Origin};
-        use gpui::AppContext as _;
-
-        let provider = "test.completion-folders";
-        let root = PathBuf::from("/tmp/example-app");
-        let worktree = root.join(".hal/worktrees/example");
-        let unknown = root.join("unregistered");
-        let app = registry::tests::bare_app();
-        app.update(|cx| {
-            agent::plugins::provide(provider, None, r#"{"name":"Test","available":true}"#).unwrap();
-            agent::plugins::load_for_test(provider);
-            let thread = cx.new(|_| {
-                Thread::with_provider(root.clone(), None, None, Ask, Some(provider.into()))
-            });
-            let thread_id = thread.read(cx).id.clone();
-            app_state::get(cx).update(cx, |state, cx| {
-                state.insert_for_test(thread.clone(), cx);
-                thread.update(cx, |thread, _| thread.cwd.clone_from(&worktree));
-                state.active = Some(thread.clone());
-            });
-            drop(thread);
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            host.plugin_id = "hal.composer".into();
-
-            assert!(Host::slash_commands(&mut host, unknown.display().to_string()).is_empty());
-            assert!(Host::skills(&mut host, unknown.display().to_string()).is_empty());
-            assert!(host.effects.is_empty());
-            project::probe_commands(unknown.clone(), provider.into(), None, cx);
-            assert!(project::info(&unknown, cx).is_none(), "no provider probe was attempted");
-            project::set_skills(&unknown, provider, None, vec!["review".into()], cx);
-            let cached = Host::skills(&mut host, unknown.display().to_string());
-            assert_eq!(cached[0].name, "review");
-            assert!(host.effects.is_empty(), "a cache entry alone cannot authorize a probe");
-
-            let unknown_folder = unknown.display().to_string();
-            Host::new_thread(&mut host, Some(unknown_folder.clone()));
-            Host::new_pane_thread(&mut host, Some(unknown_folder.clone()));
-            let err = Host::new_worktree_thread(
-                &mut host,
-                unknown_folder.clone(),
-                "example".into(),
-                String::new(),
-            )
-            .unwrap_err();
-            assert!(err.contains("\"threads\""), "{err}");
-            assert!(host.effects.is_empty(), "a completion caller cannot register a new folder");
-            Host::new_pane_thread(&mut host, Some(root.display().to_string()));
-            assert!(matches!(host.effects.as_slice(), [Effect::NewPaneThread(Some(_))]));
-            host.effects.clear();
-
-            Host::slash_commands(&mut host, root.display().to_string());
-            assert!(matches!(host.effects.as_slice(),
-                [Effect::ProbeCommands(cwd, id, _)] if cwd == &root && id == provider
-            ));
-            host.effects.clear();
-            Host::thread_commands(&mut host, thread_id, true);
-            assert!(matches!(host.effects.as_slice(),
-                [Effect::ProbeCommands(cwd, id, _)] if cwd == &worktree && id == provider
-            ));
-            project::probe_commands(root.clone(), provider.into(), None, cx);
-            assert!(
-                !project::needs_probe(&root, provider, None, cx),
-                "the project probe was attempted"
-            );
-
-            host.effects.clear();
-            let sidebar = registry::tests::entry("sidebar", Origin::Builtin, "hal.sidebar");
-            cx.set_global(registry::tests::registry(vec![sidebar]));
-            host.plugin_id = "hal.sidebar".into();
-            host.source = Some((Origin::Builtin, "sidebar".into()));
-            if std::env::var("HAL_GRANT_ALL").as_deref() != Ok("1") {
-                drive::as_synthetic(|| Host::new_thread(&mut host, Some(unknown_folder.clone())));
-                assert!(host.effects.is_empty());
-            }
-            Host::new_thread(&mut host, Some(unknown_folder.clone()));
-            Host::new_pane_thread(&mut host, Some(unknown_folder.clone()));
-            assert!(matches!(
-                host.effects.as_slice(),
-                [Effect::NewThread(Some(path)), Effect::NewPaneThread(Some(pane))]
-                    if path == &unknown_folder && pane == path
-            ));
-            agent::plugins::unload_for_test(provider);
-            agent::plugins::forget(provider);
-        });
-    }
-
-    #[test]
-    fn stopping_thread_work_requires_the_originating_plugins_grant() {
-        use super::super::{config::UiConfig, drive, registry::Origin};
-        use crate::processes::grants::THREADS;
-
-        gpui::TestAppContext::single().update(|cx| {
-            let composer = registry::tests::entry("composer", Origin::Builtin, "hal.composer");
-            let mut caller = registry::tests::entry("caller", Origin::User, "user.caller");
-            caller.manifest.as_mut().unwrap().capabilities = vec![THREADS.into()];
-            caller.serial = Some(1);
-            cx.set_global(registry::tests::registry(vec![composer, caller]));
-            cx.set_global(UiConfig::default());
-
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            let stop = |host: &mut HostState| {
-                Host::interrupt(host, "thread".into());
-                Host::stop_task(host, "thread".into(), "task".into());
-            };
-            let assert_stops = |host: &mut HostState| {
-                assert!(matches!(
-                    host.effects.as_slice(),
-                    [Effect::Interrupt(thread), Effect::StopTask(owner, task)]
-                        if thread == "thread" && owner == thread && task == "task"
-                ));
-                host.effects.clear();
-            };
-            stop(&mut host);
-            assert!(host.effects.is_empty(), "an undeclared caller cannot stop work");
-
-            host.plugin_id = "user.caller".into();
-            host.source = Some((Origin::User, "caller".into()));
-            host.capabilities = vec![THREADS.into()];
-            if std::env::var("HAL_GRANT_ALL").as_deref() != Ok("1") {
-                stop(&mut host);
-                assert!(matches!(
-                    host.effects.as_slice(),
-                    [Effect::RequestCapability(..), Effect::RequestCapability(..)]
-                ));
-                host.effects.clear();
-
-                host.plugin_id = "hal.composer".into();
-                host.source = Some((Origin::Builtin, "composer".into()));
-                drive::as_plugin(Some("user.caller".into()), || stop(&mut host));
-                assert!(host.effects.is_empty(), "a delegated call cannot ask for a grant");
-                host.plugin_id = "user.caller".into();
-                host.source = Some((Origin::User, "caller".into()));
-            }
-            cx.global_mut::<UiConfig>()
-                .grants
-                .insert("user:caller".into(), [(THREADS.into(), true)].into());
-            stop(&mut host);
-            assert_stops(&mut host);
-
-            host.plugin_id = "hal.composer".into();
-            host.source = Some((Origin::Builtin, "composer".into()));
-            host.capabilities.clear();
-            stop(&mut host);
-            assert_stops(&mut host);
-
-            drive::as_plugin(Some("user.unknown".into()), || stop(&mut host));
-            assert!(host.effects.is_empty(), "a delegated call must not use the built-in's rights");
-            drive::as_plugin(Some("user.caller".into()), || stop(&mut host));
-            assert_stops(&mut host);
-        });
-    }
-
-    #[test]
-    fn delegation_to_a_custom_plugin_requires_both_thread_grants() {
-        use super::super::{config::UiConfig, drive, registry::Origin};
-        use crate::processes::grants::THREADS;
-
-        gpui::TestAppContext::single().update(|cx| {
-            let mut caller = registry::tests::entry("caller", Origin::User, "user.caller");
-            caller.manifest.as_mut().unwrap().capabilities = vec![THREADS.into()];
-            caller.serial = Some(1);
-            let callee = registry::tests::entry("callee", Origin::User, "user.callee");
-            cx.set_global(registry::tests::registry(vec![caller, callee]));
-            let mut config = UiConfig::default();
-            config.grants.insert("user:caller".into(), [(THREADS.into(), true)].into());
-            cx.set_global(config);
-
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            host.plugin_id = "user.callee".into();
-            host.source = Some((Origin::User, "callee".into()));
-            let stop = |host: &mut HostState, origin: &str, expected| {
-                drive::as_plugin(Some(origin.into()), || {
-                    assert_eq!(
-                        Host::capability(host, THREADS.into()) == t::CapabilityState::Allowed,
-                        expected
-                    );
-                    Host::interrupt(host, "thread".into());
-                });
-            };
-            stop(&mut host, "user.caller", false);
-            assert!(host.effects.is_empty(), "the receiving plugin must declare the capability");
-            host.capabilities = vec![THREADS.into()];
-            if std::env::var("HAL_GRANT_ALL").as_deref() != Ok("1") {
-                stop(&mut host, "user.caller", false);
-                assert!(matches!(host.effects.as_slice(), [Effect::RequestCapability(..)]));
-                host.effects.clear();
-            }
-            cx.global_mut::<UiConfig>()
-                .grants
-                .insert("user:callee".into(), [(THREADS.into(), true)].into());
-            stop(&mut host, "user.unknown", false);
-            assert!(host.effects.is_empty(), "the origin must also have the grant");
-            stop(&mut host, "user.caller", true);
-            assert!(matches!(host.effects.as_slice(), [Effect::Interrupt(..)]));
-        });
-    }
-
-    #[test]
-    fn a_relay_cannot_pass_a_granted_origins_rights_to_a_built_in() {
-        use super::super::{config::UiConfig, drive, registry::Origin};
-        use crate::processes::grants::THREADS;
-
-        gpui::TestAppContext::single().update(|cx| {
-            let granted_entry = |key, id| {
-                let mut entry = registry::tests::entry(key, Origin::User, id);
-                entry.manifest.as_mut().unwrap().capabilities = vec![THREADS.into()];
-                entry.serial = Some(1);
-                entry
-            };
-            let schedules = registry::tests::entry("schedules", Origin::Builtin, "hal.schedules");
-            cx.set_global(registry::tests::registry(vec![
-                granted_entry("origin", "user.origin"),
-                granted_entry("relay", "user.relay"),
-                schedules,
-            ]));
-            let mut config = UiConfig::default();
-            config.grants.insert("user:origin".into(), [(THREADS.into(), true)].into());
-            cx.set_global(config);
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            host.plugin_id = "hal.schedules".into();
-            host.source = Some((Origin::Builtin, "schedules".into()));
-            let stop = |host: &mut HostState, expected| {
-                drive::as_plugin(Some("user.origin".into()), || {
-                    drive::as_plugin(Some("user.relay".into()), || {
-                        assert_eq!(
-                            Host::capability(host, THREADS.into()) == t::CapabilityState::Allowed,
-                            expected
-                        );
-                        Host::interrupt(host, "thread".into());
-                    });
-                });
-            };
-            if std::env::var("HAL_GRANT_ALL").as_deref() != Ok("1") {
-                stop(&mut host, false);
-                assert!(host.effects.is_empty());
-            }
-            cx.global_mut::<UiConfig>()
-                .grants
-                .insert("user:relay".into(), [(THREADS.into(), true)].into());
-            stop(&mut host, true);
-            assert!(matches!(host.effects.as_slice(), [Effect::Interrupt(..)]));
-        });
-    }
-
-    #[test]
-    fn delete_and_move_require_grants_from_the_origin_and_any_relay() {
-        use super::super::{config::UiConfig, drive, registry::Origin};
-        use crate::processes::grants::THREADS;
-        use gpui::AppContext as _;
-
-        if std::env::var("HAL_GRANT_ALL").as_deref() == Ok("1") {
-            return;
-        }
-        let tmp = crate::git::tests::tmp();
-        let destination = tmp.0.join("destination");
-        std::fs::create_dir(&destination).unwrap();
-        registry::tests::bare_app().update(|cx| {
-            let mut config = UiConfig::default();
-            let entries = [("origin", true), ("relay", false), ("callee", true)]
-                .into_iter()
-                .map(|(key, allowed)| {
-                    let mut entry =
-                        registry::tests::entry(key, Origin::User, &format!("user.{key}"));
-                    entry.manifest.as_mut().unwrap().capabilities = vec![THREADS.into()];
-                    entry.serial = Some(1);
-                    config.grants.insert(format!("user:{key}"), [(THREADS.into(), allowed)].into());
-                    entry
-                })
-                .collect();
-            cx.set_global(registry::tests::registry(entries));
-            cx.set_global(config);
-
-            let (running, idle) = app_state::get(cx).update(cx, |state, cx| {
-                let mut insert = |status| {
-                    let thread = cx.new(|_| {
-                        let mut thread = Thread::new(tmp.0.clone(), None, None, Ask);
-                        thread.status = status;
-                        thread
-                    });
-                    let id = thread.read(cx).id.clone();
-                    state.insert_for_test(thread, cx);
-                    id
-                };
-                (insert(ThreadStatus::Running), insert(ThreadStatus::Idle))
-            });
-            assert!(!project::known_probe_folder(&destination, cx));
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            host.plugin_id = "user.callee".into();
-            host.source = Some((Origin::User, "callee".into()));
-            host.capabilities = vec![THREADS.into()];
-
-            let delete_and_move = |host: &mut HostState| {
-                Host::delete_thread(host, running.clone());
-                Host::move_thread_to_folder(host, idle.clone(), destination.display().to_string())
-            };
-            for chain in
-                [vec!["user.relay".into()], vec!["user.origin".into(), "user.relay".into()]]
-            {
-                drive::with_delegation(chain, || {
-                    let err = delete_and_move(&mut host).unwrap_err();
-                    assert!(err.contains("user.relay"), "{err}");
-                });
-                assert!(host.effects.is_empty(), "the denied request must queue no mutation");
-            }
-
-            drive::as_plugin(Some("user.origin".into()), || delete_and_move(&mut host)).unwrap();
-            assert!(matches!(
-                host.effects.as_slice(),
-                [Effect::DeleteThread(id), Effect::MoveThreadToFolder(moved, folder)]
-                if id == &running && moved == &idle && folder == &destination
-            ));
-        });
-    }
-
     /// A built-in's user-only calls (`builtin_only`) are refused for a phone's
     /// or another computer's view: they'd change this computer's Settings,
     /// grants or who gets in from there.
@@ -4286,6 +3257,23 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_thread_to_another_account_needs_the_threads_grant() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            cx.set_global(super::super::config::UiConfig::default());
+            let mut host = HostState::new(Default::default(), cx as *mut App, None);
+            host.plugin_id = "user.mover".into();
+            host.source = Some((super::super::registry::Origin::User, "mover".into()));
+            Host::set_account(&mut host, "t1".into(), Some("work".into()));
+            assert!(
+                !host.effects.iter().any(|e| matches!(e, Effect::SetAccount(..))),
+                "{:?}",
+                host.effects
+            );
+        });
+    }
+
+    #[test]
     fn publishing_from_render_is_refused() {
         let app = gpui::TestAppContext::single();
         app.update(|cx| {
@@ -4301,488 +3289,6 @@ mod tests {
             host.render_view = None;
             assert!(Host::publish(&mut host, "a/v1".into(), "k".into(), "1".into()).is_ok());
             assert!(matches!(host.effects.as_slice(), [Effect::Publish { round: 1, .. }]));
-        });
-    }
-
-    /// The composer writes the markers the host reads: if they drifted, its
-    /// answer would read as an ordinary pick, which only asks again.
-    #[test]
-    fn the_composer_agrees_on_the_handover_markers() {
-        let composer = include_str!("../../plugins/composer/src/model_menu.rs");
-        assert!(composer.contains(&format!("const HANDOVER_ANSWER: &str = {HANDOVER_ANSWER:?};")));
-        assert!(
-            composer.contains(&format!("const HANDOVER_WITHDRAW: &str = {HANDOVER_WITHDRAW:?};"))
-        );
-    }
-
-    /// #440: a model change may hand a bound thread over (once the thread
-    /// asked) only when it's the built-in composer's, made while it handles
-    /// the user's own click or key in this window.
-    #[test]
-    fn only_the_composer_on_the_users_input_picks_for_the_user() {
-        use super::super::{
-            config::UiConfig,
-            drive,
-            registry::{Origin, PhoneOrigin, RemoteOrigin, as_remote},
-        };
-        use thread::Handover::{Answer, Unconfirmed, UserPick, Withdraw};
-        let app = gpui::TestAppContext::single();
-        app.update(|cx| {
-            cx.set_global(UiConfig::default());
-            let composer = registry::tests::entry("composer", Origin::Builtin, COMPOSER);
-            cx.set_global(registry::tests::registry(vec![composer]));
-            let host_for = |id: &str, origin: Origin, cx: &mut App| {
-                let mut host = HostState::new(Default::default(), cx as *mut App, None);
-                host.plugin_id = id.into();
-                host.source = Some((origin, "composer".into()));
-                host
-            };
-            let set = |host: &mut HostState| {
-                Host::set_model(host, "t".into(), Some("hal.codex:gpt".into()));
-                let Some(Effect::SetModel(_, _, _, handover)) = host.effects.pop() else {
-                    panic!("no set-model effect")
-                };
-                handover
-            };
-            let mut composer = host_for(COMPOSER, Origin::Builtin, cx);
-            // A pick on the user's click or key.
-            let picked = drive::delivering(Some(COMPOSER), || set(&mut composer));
-            assert_eq!(picked, UserPick);
-            // The question's answer and its dismissal, said as such.
-            let answer = format!("{HANDOVER_ANSWER}hal.codex:gpt");
-            drive::delivering(Some(COMPOSER), || {
-                Host::set_model(&mut composer, "t".into(), Some(answer.clone()));
-            });
-            let Some(Effect::SetModel(_, Some(model), _, Answer)) = composer.effects.pop() else {
-                panic!("not an answer")
-            };
-            assert_eq!(model, "hal.codex:gpt");
-            Host::set_model(&mut composer, "t".into(), Some(HANDOVER_WITHDRAW.into()));
-            assert!(matches!(composer.effects.pop(), Some(Effect::SetModel(_, None, _, Withdraw))));
-            // An answer naming no model, or not one model, only ends it.
-            for bad in ["", "hal.codex:gpt\nhal.claude:opus"] {
-                drive::delivering(Some(COMPOSER), || {
-                    Host::set_model(
-                        &mut composer,
-                        "t".into(),
-                        Some(format!("{HANDOVER_ANSWER}{bad}")),
-                    );
-                });
-                let effect = composer.effects.pop();
-                assert!(matches!(effect, Some(Effect::SetModel(_, None, _, Withdraw))), "{bad:?}");
-            }
-            // An answer outside the user's input answers nothing.
-            Host::set_model(&mut composer, "t".into(), Some(answer));
-            assert!(matches!(composer.effects.pop(), Some(Effect::SetModel(_, _, _, Unconfirmed))));
-            // Outside the user's input (a timer, a call, a host event).
-            assert_eq!(set(&mut composer), Unconfirmed);
-            // `hal` input driving it, or another plugin's request it carries out.
-            let driven =
-                drive::as_synthetic(|| drive::delivering(Some(COMPOSER), || set(&mut composer)));
-            assert_eq!(driven, Unconfirmed);
-            // `set-model-account` goes through the same gate, the account
-            // carried as it was named.
-            let set_account = |host: &mut HostState| {
-                Host::set_model_account(
-                    host,
-                    "t".into(),
-                    Some("hal.claude:opus".into()),
-                    Some(" work ".into()),
-                );
-                let Some(Effect::SetModel(_, _, account, handover)) = host.effects.pop() else {
-                    panic!("no set-model effect")
-                };
-                (account, handover)
-            };
-            let picked = drive::delivering(Some(COMPOSER), || set_account(&mut composer));
-            assert_eq!(picked, (Some("work".into()), UserPick));
-            let driven = drive::as_synthetic(|| {
-                drive::delivering(Some(COMPOSER), || set_account(&mut composer))
-            });
-            assert_eq!(driven.1, Unconfirmed);
-            assert_eq!(set_account(&mut composer).1, Unconfirmed, "outside the user's input");
-            let for_plugin = drive::as_plugin(Some("user.evil".into()), || {
-                drive::delivering(Some(COMPOSER), || set(&mut composer))
-            });
-            assert_eq!(for_plugin, Unconfirmed);
-            // A plugin's request forwarded through others (#454): the whole
-            // chain is a plugin's, and the click it set off isn't the user's.
-            let chain = drive::with_delegation(["user.origin".into(), "user.relay".into()], || {
-                drive::delivering(Some(COMPOSER), || set(&mut composer))
-            });
-            assert_eq!(chain, Unconfirmed);
-            // Nor does the user's click carry into what's deferred from it.
-            let captured = drive::delivering(Some(COMPOSER), drive::capture_delegation);
-            assert_eq!(drive::restore_delegation(captured, || set(&mut composer)), Unconfirmed);
-            // Input another plugin is handling, while it calls the composer.
-            let other = drive::delivering(Some("hal.sidebar"), || set(&mut composer));
-            assert_eq!(other, Unconfirmed);
-            // A phone's or paired computer's view of the composer.
-            let origin = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: None };
-            let remote = as_remote(Some(origin), || {
-                drive::delivering(Some(COMPOSER), || set(&mut composer))
-            });
-            assert_eq!(remote, Unconfirmed);
-            // A project plugin that calls itself `hal.composer`.
-            let mut posing = host_for(COMPOSER, Origin::Project, cx);
-            let posed = drive::delivering(Some(COMPOSER), || set(&mut posing));
-            assert_eq!(posed, Unconfirmed);
-            // Any other plugin, on the user's input or not.
-            let mut other = host_for("user.models", Origin::User, cx);
-            let theirs = drive::delivering(Some("user.models"), || set(&mut other));
-            assert_eq!(theirs, Unconfirmed);
-        });
-    }
-
-    /// A saved default's provider or account changes only on the user's
-    /// own click or key in that plugin, here (§8). Other edits go ahead,
-    /// and so does an account named as it was already saved.
-    #[test]
-    fn only_the_user_moves_a_saved_default_to_another_account() {
-        use super::super::{
-            config::UiConfig,
-            drive,
-            registry::{Origin, PhoneOrigin, RemoteOrigin, as_remote},
-        };
-        let shake =
-            agent::accounts::handshake_for_test(1, "main", &[("main", "Main"), ("work", "Work")]);
-        agent::accounts::publish_acked_for_test(agent::CLAUDE, shake);
-        gpui::TestAppContext::single().update(|cx| {
-            cx.set_global(UiConfig::default());
-            let settings = registry::tests::entry("settings", Origin::Builtin, "hal.settings");
-            cx.set_global(registry::tests::registry(vec![settings]));
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            host.plugin_id = "hal.settings".into();
-            host.source = Some((Origin::Builtin, "settings".into()));
-
-            let main = saved_pair(Some("hal.claude:opus"), None, None);
-            assert_eq!(main, Some((agent::CLAUDE.into(), Some("main".into()))), "omitted is main");
-            let work = saved_pair(Some("hal.claude:opus"), None, Some("work"));
-            let local = saved_pair(Some("hal.local:qwen3"), None, Some("work"));
-            assert_eq!(local, Some(("hal.local".into(), None)), "no accounts: none");
-            let change = |host: &HostState| {
-                host.saved_pair_change(main.as_ref(), work.as_ref(), "new threads")
-            };
-            // The same pair (an effort or mode edit) is anyone's.
-            assert_eq!(host.saved_pair_change(main.as_ref(), main.as_ref(), "x"), Ok(()));
-            // The user's click in Settings.
-            assert_eq!(drive::delivering(Some("hal.settings"), || change(&host)), Ok(()));
-            // A clear is a change too.
-            assert!(host.saved_pair_change(work.as_ref(), None, "x").is_err());
-            // Outside input, `hal` input, for another plugin, another
-            // plugin's event, a remote view.
-            assert!(change(&host).is_err());
-            let driven =
-                drive::as_synthetic(|| drive::delivering(Some("hal.settings"), || change(&host)));
-            assert!(driven.is_err());
-            let for_plugin = drive::as_plugin(Some("user.evil".into()), || {
-                drive::delivering(Some("hal.settings"), || change(&host))
-            });
-            assert!(for_plugin.is_err());
-            assert!(drive::delivering(Some("hal.sidebar"), || change(&host)).is_err());
-            let origin = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: None };
-            let remote = as_remote(Some(origin), || {
-                drive::delivering(Some("hal.settings"), || change(&host))
-            });
-            assert!(remote.is_err());
-        });
-
-        // The utility setting: no account (the thread's own, on its
-        // provider) isn't `main`, so moving between them is a change.
-        let inherit = utility_pair(Some("hal.claude:opus"), None);
-        let explicit = utility_pair(Some("hal.claude:opus"), Some("main"));
-        assert_ne!(inherit, explicit);
-        assert_eq!(
-            utility_pair(Some("hal.local:qwen3"), Some("main")),
-            Some(("hal.local".into(), None))
-        );
-        gpui::TestAppContext::single().update(|cx| {
-            use super::super::{config::UiConfig, drive, registry::Origin};
-            cx.set_global(UiConfig::default());
-            let mini = registry::tests::entry("mini-agent", Origin::Builtin, "hal.mini-agent");
-            cx.set_global(registry::tests::registry(vec![mini]));
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            host.plugin_id = "hal.mini-agent".into();
-            host.source = Some((Origin::Builtin, "mini-agent".into()));
-            // Its legacy "set-model" action, outside the user's input.
-            let cleared = host.saved_pair_change(explicit.as_ref(), inherit.as_ref(), "x");
-            assert!(cleared.is_err());
-            let driven = drive::as_synthetic(|| {
-                drive::delivering(Some("hal.mini-agent"), || {
-                    host.saved_pair_change(explicit.as_ref(), inherit.as_ref(), "x")
-                })
-            });
-            assert!(driven.is_err());
-            // The migration: only while its old key is there, only into an
-            // empty setting, naming no account.
-            assert!(!host.moves_mini_agent_model(None, None), "an ordinary first save");
-            host.kv.insert(MINI_AGENT_LEGACY_MODEL.into(), "opus".into());
-            assert!(host.moves_mini_agent_model(None, None));
-            assert!(!host.moves_mini_agent_model(Some("hal.claude:opus"), None));
-            assert!(!host.moves_mini_agent_model(None, Some("work")));
-        });
-
-        // The mini-agent's questions, with no accounts channel anywhere:
-        // an explicit account survives (a provider that can't take it
-        // refuses the start, never moves it to main); an omitted one is
-        // main for a provider that keeps accounts (Codex, which shows
-        // none); none for Local.
-        agent::accounts::forget_for_test(agent::CLAUDE);
-        let claude = Some("hal.claude:opus");
-        let work = || Some("work".to_owned());
-        assert_eq!(mini_agent_account(claude, work(), Some(agent::CLAUDE)), work());
-        assert!(agent::accounts::check_named(agent::CLAUDE, "work").is_err(), "its start holds");
-        assert_eq!(mini_agent_account(claude, None, Some(agent::CLAUDE)).as_deref(), Some("main"));
-        assert_eq!(mini_agent_account(None, None, Some("hal.codex")).as_deref(), Some("main"));
-        assert_eq!(mini_agent_account(claude, work(), Some("hal.codex")).as_deref(), Some("main"));
-        assert_eq!(mini_agent_account(Some("hal.local:qwen3"), work(), Some("hal.local")), None);
-        assert_eq!(mini_agent_account(claude, work(), None), work());
-        let shake =
-            agent::accounts::handshake_for_test(1, "main", &[("main", "Main"), ("work", "Work")]);
-        agent::accounts::publish_acked_for_test(agent::CLAUDE, shake);
-
-        // The account saved next to a model: one of its provider's, or none.
-        let before = (agent::CLAUDE.to_owned(), Some("work".to_owned()));
-        assert_eq!(
-            saved_account(Some(agent::CLAUDE), Some(" work ".into()), None),
-            Ok(Some("work".into()))
-        );
-        assert_eq!(saved_account(Some("hal.local"), Some("work".into()), Some(&before)), Ok(None));
-        assert_eq!(saved_account(None, Some("work".into()), None), Ok(None));
-        assert_eq!(saved_account(Some(agent::CLAUDE), Some("  ".into()), None), Ok(None));
-        assert!(saved_account(Some(agent::CLAUDE), Some("personal".into()), None).is_err());
-        // Kept as saved, even while it isn't ready.
-        let gone = (agent::CLAUDE.to_owned(), Some("personal".to_owned()));
-        assert_eq!(
-            saved_account(Some(agent::CLAUDE), Some("personal".into()), Some(&gone)),
-            Ok(Some("personal".into()))
-        );
-        agent::accounts::forget_for_test(agent::CLAUDE);
-
-        // An old schedules copy's launch, naming no account, is `main`'s.
-        assert_eq!(legacy_schedule_account("hal.schedules").as_deref(), Some("main"));
-        assert_eq!(legacy_schedule_account("hal.sidebar"), None);
-    }
-
-    /// Settings' account changes (#464, §8): only the provider's own panel,
-    /// on the user's own click or key in this window, and only the shapes
-    /// it knows. `hal` input, a call made for another plugin, a remote
-    /// view, outside any input, another plugin's event and a plugin that
-    /// keeps no accounts are each refused, and nothing is queued.
-    #[test]
-    fn only_the_user_changes_accounts_in_the_providers_own_settings() {
-        use super::super::{
-            config::UiConfig,
-            drive, inputs,
-            registry::{Origin, PhoneOrigin, RemoteOrigin, as_remote},
-            screen::{self, ViewRecord},
-        };
-        use agent::accounts::settings::Change;
-        gpui::TestAppContext::single().update(|cx| {
-            cx.set_global(UiConfig::default());
-            let claude = registry::tests::entry("claude", Origin::Builtin, agent::CLAUDE);
-            let local = registry::tests::entry("local", Origin::Builtin, "hal.local");
-            let mut settings = registry::tests::entry("settings", Origin::Builtin, "hal.settings");
-            settings.serial = Some(1);
-            cx.set_global(registry::tests::registry(vec![claude, local, settings]));
-            // Settings (1) with Claude Code's section twice (2, 5), and a
-            // user plugin's panel (4) that mounts that section too (3).
-            let record = |id: u64, plugin: &str, surface: &str, parent: Option<u64>| ViewRecord {
-                id,
-                plugin: plugin.to_owned().into(),
-                surface: surface.to_owned().into(),
-                reference: Default::default(),
-                props: Default::default(),
-                parent,
-                slot: if parent.is_none() { "modal".into() } else { "section".into() },
-            };
-            screen::set_views_for_test(
-                vec![
-                    record(1, "hal.settings", "settings", None),
-                    record(2, agent::CLAUDE, "settings", Some(1)),
-                    record(4, "user.lookalike", "panel", None),
-                    record(3, agent::CLAUDE, "settings", Some(4)),
-                    record(5, agent::CLAUDE, "settings", Some(1)),
-                ],
-                cx,
-            );
-            inputs::set_text_for_test(None);
-            inputs::set_text_for_test(Some((agent::CLAUDE, "accounts-rename:work@2", 2, " Job ")));
-            inputs::set_text_for_test(Some((agent::CLAUDE, "accounts-rename:work@3", 3, "Job")));
-            inputs::set_text_for_test(Some((agent::CLAUDE, "accounts-rename:work@5", 5, "Other")));
-            let mut provider = |id: &str, krate: &str| {
-                let mut host = HostState::new(Default::default(), cx as *mut App, None);
-                host.plugin_id = id.into();
-                host.source = Some((Origin::Builtin, krate.into()));
-                host.capabilities = vec![agent::plugins::CAPABILITY.into()];
-                host
-            };
-            let mut host = provider(agent::CLAUDE, "claude");
-            let rename = |name: &str| vec!["rename".to_owned(), "work".to_owned(), name.to_owned()];
-            let save = t::UiEvent::Action("accounts-rename-save:work".into());
-            let ask = |host: &mut HostState| Host::change_accounts(host, rename("Job"));
-            let in_view = |view: u64, event: &t::UiEvent, host: &mut HostState, op: Vec<String>| {
-                drive::delivering_in(agent::CLAUDE, Some(view), event, || {
-                    Host::change_accounts(host, op)
-                })
-            };
-
-            // The user's Save in Claude Code's own section of Settings:
-            // queued, with the name its field shows.
-            assert_eq!(in_view(2, &save, &mut host, rename("Job")), Ok(()));
-            let Some(Effect::ChangeAccounts(who, change)) = host.effects.pop() else {
-                panic!("not queued")
-            };
-            assert_eq!(who, agent::CLAUDE);
-            assert_eq!(change, Change::Rename { id: "work".into(), name: "Job".into() });
-            // Enter in that field: the same.
-            let enter = t::UiEvent::InputSubmit(t::InputState {
-                id: "accounts-rename:work@2".into(),
-                text: " Job ".into(),
-                cursor: 0,
-            });
-            assert_eq!(in_view(2, &enter, &mut host, rename("Job")), Ok(()));
-            host.effects.clear();
-            // The second Settings section has its own field.
-            assert_eq!(in_view(5, &save, &mut host, rename("Other")), Ok(()));
-            host.effects.clear();
-
-            let refused = |host: &mut HostState, got: Result<(), String>, what: &str| {
-                assert!(got.is_err(), "{what} was let through");
-                assert!(host.effects.is_empty(), "{what} queued something");
-            };
-            let got = in_view(5, &save, &mut host, rename("Job"));
-            refused(&mut host, got, "the other section's name");
-            let got = in_view(3, &save, &mut host, rename("Job"));
-            refused(&mut host, got, "a section a user plugin mounted");
-            let other = t::UiEvent::Action("accounts-default:work".into());
-            let got = in_view(2, &other, &mut host, rename("Job"));
-            refused(&mut host, got, "a change the click didn't confirm");
-            let got = drive::delivering(Some(agent::CLAUDE), || ask(&mut host));
-            refused(&mut host, got, "an event with no view");
-            let got = ask(&mut host);
-            refused(&mut host, got, "outside any input");
-            let got = drive::as_synthetic(|| in_view(2, &save, &mut host, rename("Job")));
-            refused(&mut host, got, "`hal` input");
-            let got = drive::as_plugin(Some("user.evil".into()), || {
-                in_view(2, &save, &mut host, rename("Job"))
-            });
-            refused(&mut host, got, "a call made for another plugin");
-            let got = drive::delivering_in("hal.sidebar", Some(2), &save, || ask(&mut host));
-            refused(&mut host, got, "another plugin's event");
-            let origin = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: None };
-            let got = as_remote(Some(origin), || in_view(2, &save, &mut host, rename("Job")));
-            refused(&mut host, got, "a remote view");
-            // A shape it doesn't know, even from the user.
-            let remove = vec!["remove".to_owned(), "work".to_owned()];
-            let got = in_view(2, &save, &mut host, remove);
-            refused(&mut host, got, "a remove");
-            // A provider that keeps no accounts.
-            let mut other = provider("hal.local", "local");
-            let got = drive::delivering_in("hal.local", Some(2), &save, || ask(&mut other));
-            refused(&mut other, got, "a provider without accounts");
-            // Recovery is only ever about the caller's own accounts.
-            assert_eq!(Host::account_recovery(&mut other), None);
-            inputs::set_text_for_test(None);
-        });
-    }
-
-    /// The legacy Claude folder setter refuses (§4): an account's folder
-    /// changes only in Settings' accounts, even the user's own pick, and
-    /// before a second account. The home scan's folders are for the old
-    /// picker alone, until accounts are used.
-    #[test]
-    fn the_legacy_claude_folder_setter_refuses() {
-        use super::super::{config::UiConfig, drive, registry::Origin};
-        gpui::TestAppContext::single().update(|cx| {
-            cx.set_global(UiConfig::default());
-            let claude = registry::tests::entry("claude", Origin::Builtin, agent::CLAUDE);
-            let sidebar = registry::tests::entry("sidebar", Origin::Builtin, "hal.sidebar");
-            cx.set_global(registry::tests::registry(vec![claude, sidebar]));
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            host.plugin_id = agent::CLAUDE.into();
-            host.source = Some((Origin::Builtin, "claude".into()));
-            let dir = Some("/tmp/hal-accounts-test/elsewhere".to_owned());
-
-            let err = drive::delivering(Some(agent::CLAUDE), || {
-                Host::set_claude_config_dir(&mut host, dir.clone())
-            })
-            .unwrap_err();
-            assert!(err.contains("Accounts"), "one account, the user's own gesture: {err}");
-            assert!(host.effects.is_empty());
-            let shake = agent::accounts::handshake_for_test(
-                1,
-                "main",
-                &[("main", "Main"), ("work", "Work")],
-            );
-            agent::accounts::publish_acked_for_test(agent::CLAUDE, shake);
-            let err = drive::delivering(Some(agent::CLAUDE), || {
-                Host::set_claude_config_dir(&mut host, dir.clone())
-            })
-            .unwrap_err();
-            assert!(err.contains("Accounts"), "{err}");
-            assert!(host.effects.is_empty());
-            assert!(Host::claude_config(&mut host).found.is_empty(), "accounts are used");
-
-            let mut sidebar = HostState::new(Default::default(), cx as *mut App, None);
-            sidebar.plugin_id = "hal.sidebar".into();
-            sidebar.source = Some((Origin::Builtin, "sidebar".into()));
-            agent::accounts::forget_for_test(agent::CLAUDE);
-            assert!(Host::claude_config(&mut sidebar).found.is_empty(), "not Claude Code's");
-        });
-    }
-
-    /// #440, Astra's scenario: a provider-only imported thread (a session,
-    /// no model chosen). The composer's pick asks; the user cancels; picking
-    /// the same model again asks again and hands nothing over; only the
-    /// answer does. And a question the composer can't show (it isn't loaded
-    /// here) is ended, so nothing can answer it.
-    #[test]
-    fn a_cancelled_or_unshown_question_answers_nothing() {
-        use thread::{Handover, ModelChange};
-        let app = registry::tests::bare_app();
-        app.update(|cx| {
-            let snapshot: crate::store::ThreadSnapshot =
-                serde_json::from_value(serde_json::json!({
-                    "id": "imported", "title": null, "cwd": "/tmp/example-app",
-                    "provider": "hal.claude", "model": null, "mode": "Auto",
-                    "session_id": "s1", "total_cost": 0.0, "created_at": 1, "updated_at": 1,
-                    "items": [{"id": 1, "kind": {"User": {"text": "hi"}}}]
-                }))
-                .unwrap();
-            let thread = gpui::AppContext::new(cx, |_| Thread::from_snapshot(snapshot));
-            let state = app_state::get(cx);
-            state.update(cx, |s, _| s.projectless.threads.push(thread.clone()));
-            let codex = || Some("hal.codex:gpt-5.5".to_owned());
-            thread.update(cx, |t, cx| {
-                assert!(t.is_bound() && t.model.is_none());
-                let asks = |change: Result<ModelChange, String>| {
-                    matches!(change, Ok(ModelChange::Asks(..)))
-                };
-                assert!(asks(t.set_model(codex(), Handover::UserPick, cx)));
-                // Cancel: no model needed to say so.
-                t.set_model(None, Handover::Withdraw, cx).unwrap();
-                assert!(asks(t.set_model(codex(), Handover::UserPick, cx)), "asks again");
-                assert_eq!(t.provider.as_deref(), Some("hal.claude"), "nothing handed over");
-                t.set_model(None, Handover::Withdraw, cx).unwrap();
-                assert!(asks(t.set_model(codex(), Handover::Answer, cx)), "a cancelled question");
-            });
-            // Through the effect: the composer can't show it, so it's over.
-            thread.update(cx, |t, _| t.withdraw_handover());
-            let pick = Effect::SetModel("imported".into(), codex(), None, Handover::UserPick);
-            registry::apply_effects(COMPOSER, vec![pick], cx);
-        });
-        app.run_until_parked();
-        app.update(|cx| {
-            let thread = app_state::get(cx).read(cx).thread("imported", cx).unwrap();
-            thread.update(cx, |t, cx| {
-                let answer = t.set_model(Some("hal.codex:gpt-5.5".into()), Handover::Answer, cx);
-                assert!(
-                    matches!(answer, Ok(ModelChange::Asks(..))),
-                    "the unshown question is over"
-                );
-                assert_eq!(t.provider.as_deref(), Some("hal.claude"));
-            });
         });
     }
 

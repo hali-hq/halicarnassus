@@ -507,10 +507,6 @@ pub struct ProviderInfo {
     /// Why its sessions can't resume in another folder, if they can't: a
     /// started thread on it can't move (see `Thread::can_move_to`).
     pub cant_move: Option<String>,
-    /// Its accounts, if it keeps several (see [`super::accounts`]): taken out
-    /// before the description is kept, so nothing else ever reads it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub accounts: Option<super::accounts::Handshake>,
 }
 
 /// How a provider plugin is asked to start a thread's agent (`agent.start`).
@@ -544,13 +540,9 @@ pub struct StartRequest {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub hal: HalTools,
-    /// The provider account the thread is bound to (see
-    /// [`super::accounts`]); the provider resolves its folder itself.
+    /// The thread's account, if it names one (Claude's accounts).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    /// The account list's revision when it was bound.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revision: Option<u64>,
 }
 
 /// The app's own tools, for a provider to hand its agent as it can.
@@ -838,10 +830,9 @@ mod tests {
                 permission_mode: PermissionMode::Ask,
                 resume: None,
                 fork_session: false,
-                account: None,
-                revision: None,
                 resume_at: None,
                 worktree: None,
+                account: None,
                 append_system_prompt: Some("hi".into()),
                 env: BTreeMap::from([("HAL_THREAD".into(), "t".into())]),
                 hal: HalTools {
@@ -1062,10 +1053,9 @@ mod tests {
             permission_mode: PermissionMode::Ask,
             resume: Some("s".into()),
             fork_session: true,
-            account: Some("work".into()),
-            revision: Some(3),
             resume_at: Some("u".into()),
             worktree: None,
+            account: Some("work".into()),
             append_system_prompt: Some("hi".into()),
             env: BTreeMap::from([("HAL_THREAD".into(), "t".into())]),
             hal: HalTools {

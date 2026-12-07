@@ -88,13 +88,6 @@ pub enum Feature {
     /// Granted to any client that asks, phones included; an older host
     /// never grants it.
     ThreadArchive,
-    /// Confirmed provider changes as their own request: the client sends
-    /// [`crate::Request::SetModel::transition`] after its own user
-    /// confirmed handing a thread over, and the host checks both ends. A
-    /// host that grants it refuses a handover without one from any device
-    /// but a phone. Granted to any client that asks; an older host never
-    /// grants it (and ignores `transition`, taking `handover` alone).
-    Transitions,
     /// Conversations with no project: the "No project" group in
     /// [`crate::Event::Projects`] ([`crate::Project::projectless`], keyed
     /// [`crate::PROJECTLESS_KEY`]), its threads and their archive entries,
@@ -109,7 +102,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 13] = [
+    pub const ALL: [Feature; 12] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -121,7 +114,6 @@ impl Feature {
         Feature::TerminalClose,
         Feature::DesktopEvents,
         Feature::ThreadArchive,
-        Feature::Transitions,
         Feature::Projectless,
     ];
 

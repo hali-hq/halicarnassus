@@ -986,9 +986,6 @@ impl Plugin for Layouts {
             }
             // The sidebar's project-specific New thread action.
             ("new-thread-pane", [project]) if Self::showing() => {
-                if !tiling::Tiling::has_explicit_thread_project(project) {
-                    return Err("Choose a registered project to open a thread in a new pane.".into());
-                }
                 self.load();
                 self.command(|t| t.new_thread_pane(Some(project.clone())));
                 Ok(String::new())

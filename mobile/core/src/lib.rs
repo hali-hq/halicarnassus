@@ -548,7 +548,7 @@ impl HalClient {
         effort: Option<String>,
         handover: bool,
     ) -> Result<(), ClientError> {
-        self.done(Request::SetModel { thread, model, effort, handover, transition: None }).await
+        self.done(Request::SetModel { thread, model, effort, handover }).await
     }
 
     /// Change a thread's effort: one of [`ThreadInfo::effort_levels`].

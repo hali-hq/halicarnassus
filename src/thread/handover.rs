@@ -18,106 +18,6 @@ use serde_json::Value;
 
 use super::{Item, ItemKind, ToolCall};
 
-/// The preferred provider a thread's first message waits for, while it
-/// starts: the thread runs on it once it's ready, and on another only if it
-/// turns out to be unavailable (`agent::plugins::awaited_binding`, #440).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AwaitedBinding {
-    pub provider: String,
-    /// The preference's model, when it names one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    /// The account saved with the preference, for a provider with
-    /// accounts (docs/design/provider-accounts.md §2): `None` is a saved
-    /// omission, `main` ([`AwaitedBinding::account`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
-}
-
-impl AwaitedBinding {
-    /// The account its first message runs on: the saved one, else `main`
-    /// (a saved omission); none for a provider without accounts.
-    pub fn account(&self) -> Option<String> {
-        crate::agent::accounts::keeps_accounts(&self.provider).then(|| {
-            self.account.clone().unwrap_or_else(|| crate::agent::accounts::MAIN.to_owned())
-        })
-    }
-}
-
-/// Who asks for a model change, which decides whether it may hand a bound
-/// thread ([`Thread::is_bound`]) over to another provider. Only the user
-/// decides that (docs/design/provider-accounts.md §8).
-///
-/// [`Thread::is_bound`]: super::Thread::is_bound
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Handover {
-    /// Nobody the user answered: another provider's model is refused for a
-    /// bound thread (a plugin's change, an agent's, `hal` input's).
-    Unconfirmed,
-    /// The composer's ordinary pick, on the user's own click or key.
-    /// Another provider's model for a bound thread isn't taken: the thread
-    /// asks ([`ModelChange::Asks`]), every time.
-    UserPick,
-    /// The composer's answer to that question ("Hand over"), on the user's
-    /// own click or key: it hands over only if it names the model asked
-    /// about, while the thread is on the same binding and soon after.
-    /// Otherwise it asks again.
-    Answer,
-    /// The question was dismissed (or couldn't be shown): it's over, and
-    /// the model stays as it is. Anyone may end a question.
-    Withdraw,
-    /// Confirmed and checked elsewhere: a paired client's `transition`,
-    /// or a phone's `handover`, as the remote server admits them.
-    Confirmed,
-}
-
-/// What [`Thread::set_model`](super::Thread::set_model) did.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ModelChange {
-    /// Done (or nothing to do).
-    Done,
-    /// It would hand the thread over, or move it to another account: the
-    /// user is to be asked about this model on this account, the
-    /// composer's question ([`Handover::UserPick`]).
-    Asks(String, Option<String>),
-}
-
-/// How long a handover question stays answerable, in seconds.
-pub const QUESTION_LIFETIME: u64 = 120;
-
-/// A handover (or a move to another account) the thread asked the user
-/// about ([`ModelChange::Asks`]): the exact destination.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Asked {
-    /// The model, as the thread keeps it (qualified): it names the
-    /// provider.
-    pub model: String,
-    /// The account of that provider (`None`: a provider without accounts).
-    pub account: Option<String>,
-    /// [`Thread::binding_gen`](super::Thread::binding_gen) when it asked.
-    pub generation: u64,
-    /// Unix seconds.
-    pub at: u64,
-}
-
-impl Asked {
-    /// Whether picking `model` on `account` at `generation`, at `now`,
-    /// answers it: the same destination, on the same binding, soon after.
-    /// An answer about one account never answers a question about another.
-    pub fn answered_by(
-        &self,
-        model: &str,
-        account: Option<&str>,
-        generation: u64,
-        now: u64,
-    ) -> bool {
-        self.model == model
-            && self.account.as_deref() == account
-            && self.generation == generation
-            && now.saturating_sub(self.at) <= QUESTION_LIFETIME
-    }
-}
-
 /// A session the thread ran before it was handed over to another provider.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PastSession {
@@ -131,13 +31,6 @@ pub struct PastSession {
     pub effort: Option<String>,
     /// The provider's id for it (what it resumes by).
     pub session: String,
-    /// The provider account that ran it (`None`: the provider keeps none,
-    /// or it ran before accounts, on `main`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
-    /// The folder its newest copy is in (Claude Code's config folder).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_dir: Option<std::path::PathBuf>,
 }
 
 /// How much of the transcript a recap holds, in bytes of UTF-8 (about four

@@ -18,33 +18,13 @@ pub struct Request<'a> {
     pub input: &'a str,
     /// For providers that sample a completed turn, its source session id.
     pub source: Option<&'a str>,
-    /// The account to run on, for a provider with accounts (an id of yours;
-    /// see [`crate::agent::Accounts`]): the thread's, for a helper on its
-    /// content. `None` from an app that doesn't send one, or for a request
-    /// on no account: run it on your `main`.
-    pub account: Option<&'a str>,
-    /// The revision of your [`crate::agent::Accounts`] the host admitted
-    /// it at: refuse it unless that's the one it acked in this load.
-    pub revision: Option<u64>,
 }
 
 impl<'a> Request<'a> {
     /// Read the arguments to a host utility call.
     pub fn parse(args: &'a [String]) -> Result<Self, String> {
-        let (session, model, instructions, input, source, account, revision) = match args {
-            [session, model, instructions, input, source] => {
-                (session, model, instructions, input, source, None, None)
-            }
-            [session, model, instructions, input, source, account] => {
-                (session, model, instructions, input, source, Some(account), None)
-            }
-            [session, model, instructions, input, source, account, revision] => {
-                let revision = revision
-                    .parse()
-                    .map_err(|err| format!("The revision isn't a number: {err}"))?;
-                (session, model, instructions, input, source, Some(account), Some(revision))
-            }
-            _ => return Err("Expected session, model, instructions and input.".into()),
+        let [session, model, instructions, input, source] = args else {
+            return Err("Expected session, model, instructions and input.".into());
         };
         if !session.starts_with("utility-") {
             return Err("Expected a utility session.".into());
@@ -55,8 +35,6 @@ impl<'a> Request<'a> {
             instructions,
             input,
             source: (!source.is_empty()).then_some(source),
-            account: account.map(String::as_str).filter(|a| !a.is_empty()),
-            revision,
         })
     }
 

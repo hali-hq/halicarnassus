@@ -725,7 +725,7 @@ fn handle_events(batch: Vec<Event>, cx: &mut App) {
     targets.sort_unstable();
     targets.dedup();
     for (plugin, action) in targets {
-        crate::plugins::registry::dispatch_from_host(&plugin, &t::UiEvent::Action(action), cx);
+        crate::plugins::registry::dispatch(&plugin, None, t::UiEvent::Action(action), cx);
     }
 }
 

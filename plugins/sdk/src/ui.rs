@@ -77,6 +77,24 @@ pub fn menu_frame(anchor: OverlayAnchor, close_action: impl Into<String>) -> El 
         .text_sm()
 }
 
+/// An account's initials in a small chip (Claude's accounts: Settings and
+/// the composer's model chip draw the same one).
+pub fn account_badge(initials: impl Into<String>) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .min_w(22.)
+        .px(5.)
+        .py(1.)
+        .rounded(5.)
+        .bg("accent-soft")
+        .text_xs()
+        .text_color("accent")
+        .child(initials.into())
+}
+
 /// A 1px horizontal separator between groups of items in a menu.
 pub fn menu_separator() -> El {
     div().flex_none().h(1.).my(4.).bg("border")
@@ -778,7 +796,6 @@ pub fn menu_trigger(label: impl Into<String>) -> MenuTrigger {
 pub struct MenuTrigger {
     label: String,
     icon_name: Option<String>,
-    badge: Option<El>,
     suffix: Option<String>,
     color: Option<String>,
     font_family: Option<String>,
@@ -797,7 +814,6 @@ impl MenuTrigger {
         Self {
             label: label.into(),
             icon_name: None,
-            badge: None,
             suffix: None,
             color: None,
             font_family: None,
@@ -814,13 +830,6 @@ impl MenuTrigger {
     /// Leading icon (14px, colored with the trigger's color).
     pub fn icon(mut self, name: impl Into<String>) -> Self {
         self.icon_name = Some(name.into());
-        self
-    }
-
-    /// A small element drawn right after the leading icon (e.g. an
-    /// account's initials badge, [`crate::accounts::badge`]).
-    pub fn badge(mut self, badge: Option<El>) -> Self {
-        self.badge = badge;
         self
     }
 
@@ -955,9 +964,6 @@ impl MenuTrigger {
                 None => text_color.as_str(),
             };
             el = el.child(icon(&name).size(14.).text_color(icon_color).flex_none());
-        }
-        if let Some(badge) = self.badge {
-            el = el.child(badge);
         }
 
         if !self.label.is_empty() {

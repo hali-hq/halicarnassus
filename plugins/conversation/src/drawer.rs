@@ -304,30 +304,6 @@ pub fn session(info: &ThreadInfo) -> El {
                 .child(sel_text(model))
                 .when_some(model_id, |d, id| d.child(faint_mono(id))),
         ))
-        // The account, where its provider has several, or it was removed.
-        .when_some(
-            (!is_remote)
-                .then(|| {
-                    hal_sdk::accounts::shown(
-                        info.account.as_ref(),
-                        provider.as_deref(),
-                        &hal_sdk::accounts::views(),
-                    )
-                })
-                .flatten(),
-            |d, account| {
-                d.child(row(
-                    "Account",
-                    // A long name wraps beside its badge, like the rows below.
-                    div()
-                        .flex_row()
-                        .items_start()
-                        .gap(6.)
-                        .child(div().flex_none().mt(1.).child(hal_sdk::accounts::badge(&account)))
-                        .child(div().flex_1().min_w_0().child(sel_text(account.label()))),
-                ))
-            },
-        )
         .when(!is_remote, |d| {
             d.child(row(
                 "Session",

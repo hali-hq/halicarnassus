@@ -361,6 +361,14 @@ pub fn published(channel: &str, project: Option<&str>, cx: &App) -> Vec<ChannelV
     store.read(channel, project, |plugin| disabled.is_some_and(|d| d.contains(plugin)))
 }
 
+/// Publish `value` as `plugin`'s, as a running instance of it would.
+#[cfg(test)]
+pub fn publish_for_test(plugin: &str, channel: &str, key: &str, value: &str, cx: &mut App) {
+    let store = &mut cx.default_global::<Channels>().store;
+    store.adopt(plugin, 1, Visibility::App);
+    store.publish(plugin, 1, channel, key, value).unwrap();
+}
+
 /// Apply `plugin`'s `Effect::Publish`, made in `round`. A refusal goes to
 /// its log: it passed the checks when it called, so only another publish
 /// landing first, or a replaced instance, gets here.

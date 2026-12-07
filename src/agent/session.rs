@@ -50,6 +50,8 @@ pub struct StartConfig {
     /// agent (Claude Code's `--worktree`), and stays based in `cwd`. Ignored
     /// with `resume`: a resumed session goes back into its own worktree.
     pub worktree: Option<String>,
+    /// The thread's Claude account, if it names one (`claude::accounts`).
+    pub account: Option<String>,
     /// Added to the agent's system prompt.
     pub append_system_prompt: Option<String>,
     /// Extra environment for the agent (and so for its tools).
@@ -60,11 +62,6 @@ pub struct StartConfig {
     /// this start. `None`: that failed, so the agent gets the app's skills
     /// and its own only.
     pub skills: Option<Arc<crate::skills::Snapshot>>,
-    /// The provider account the thread is bound to (see
-    /// `crate::agent::accounts`); `None` for a provider without accounts.
-    pub account: Option<String>,
-    /// The account list's revision it was admitted at.
-    pub revision: Option<u64>,
 }
 
 /// The app's own tools for a thread's agent: the `hal` MCP server, the
@@ -114,6 +111,7 @@ impl StartConfig {
             worktree: self.worktree.clone().filter(|_| self.resume.is_none()),
             append_system_prompt: self.append_system_prompt.clone(),
             env: self.env.iter().cloned().collect(),
+            account: self.account.clone(),
             hal: HalTools {
                 thread: self.hal.thread.clone(),
                 mcp: crate::plugins::skill::hal_mcp_server(&self.hal.thread),
@@ -123,8 +121,6 @@ impl StartConfig {
                     .then(|| crate::claude::integration::session_settings(&self.hal.rules)),
                 imported_skills,
             },
-            account: self.account.clone(),
-            revision: self.revision.filter(|_| self.account.is_some()),
         }
     }
 }
@@ -284,7 +280,7 @@ mod tests {
     #[test]
     fn a_provider_that_imports_skills_always_gets_a_list() {
         let importing = "test.session-importing";
-        crate::agent::plugins::provide(importing, None, r#"{"name": "T", "imports_skills": true}"#)
+        crate::agent::plugins::provide(importing, r#"{"name": "T", "imports_skills": true}"#)
             .unwrap();
         let config = StartConfig {
             provider: importing.into(),
@@ -296,10 +292,9 @@ mod tests {
             fork_session: false,
             resume_at: None,
             worktree: None,
+            account: None,
             append_system_prompt: None,
             env: Vec::new(),
-            account: None,
-            revision: None,
             hal: HalIntegration { thread: "t".into(), rules: Default::default() },
             skills: None,
         };

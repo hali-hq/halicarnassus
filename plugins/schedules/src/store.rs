@@ -1,24 +1,9 @@
 //! What's kept on disk (`host::kv_*`): the schedules, their runs, and
 //! whether everything is paused.
-//!
-//! **`schedules-v2`** (docs/design/provider-accounts.md §7): schedules carry
-//! an account, and live under [`SCHEDULES_V2_KEY`]. The first load moves
-//! them there, each legacy one on its model's `main`, and leaves the old
-//! key an empty list, with [`MOVED_KEY`] saying where they went. A copy of
-//! this plugin from before accounts then finds nothing to run or overwrite.
-//! Schedules such a copy makes meanwhile move over on the next load, on
-//! `main` too.
 
 use hal_sdk::{json::Persist, *};
 
-/// Before accounts: the schedules, as a list.
 const SCHEDULES_KEY: &str = "schedules";
-/// Since accounts: [`Stored`].
-const SCHEDULES_V2_KEY: &str = "schedules-v2";
-/// Where [`SCHEDULES_KEY`]'s schedules went.
-const MOVED_KEY: &str = "schedules-moved";
-/// The account every provider has: the folder it used before accounts.
-pub const MAIN: &str = "main";
 const RUNS_KEY: &str = "runs";
 const PAUSED_KEY: &str = "paused";
 /// How a schedule whose runs are chats with no project shows its folder.
@@ -45,9 +30,6 @@ pub struct Schedule {
     pub prompt: String,
     /// A model alias or id; `<provider>:<model>` runs on another provider.
     pub model: Option<String>,
-    /// The account of the model's provider its runs start on (Claude Code
-    /// and Codex keep accounts). None: `main`, as for any saved choice.
-    pub account: Option<String>,
     pub effort: Option<String>,
     // No mode: runs always start in auto. A `mode` saved by older
     // versions is ignored on load and dropped on the next save.
@@ -83,7 +65,6 @@ persist!(Schedule {
     projectless,
     prompt,
     model,
-    account,
     effort,
     worktree,
     allow,
@@ -198,60 +179,12 @@ impl Status {
     }
 }
 
-/// What [`SCHEDULES_V2_KEY`] holds.
-#[derive(Clone, Debug, Default, PartialEq)]
-struct Stored {
-    version: u32,
-    schedules: Vec<Schedule>,
-}
-persist!(Stored { version, schedules });
-
-/// The schedules, moving any under the old key to `schedules-v2` first.
 pub fn load_schedules() -> Vec<Schedule> {
-    let stored: Option<Stored> = load(SCHEDULES_V2_KEY);
-    let old: Vec<Schedule> = load(SCHEDULES_KEY).unwrap_or_default();
-    let moving = stored.is_none() || !old.is_empty();
-    let list = merge(stored.map(|s| s.schedules), old);
-    if moving {
-        save_schedules(&list);
-    }
-    list
+    load(SCHEDULES_KEY).unwrap_or_default()
 }
 
-/// `old` (a legacy list, or what an older copy saved since) joined to the
-/// `v2` list, each on its model's `main`. One already there by id (a move
-/// cut short) isn't added twice.
-fn merge(v2: Option<Vec<Schedule>>, old: Vec<Schedule>) -> Vec<Schedule> {
-    let mut list = v2.unwrap_or_default();
-    for mut s in old {
-        if list.iter().any(|l| l.id == s.id) {
-            continue;
-        }
-        s.account = legacy_account(s.model.as_deref());
-        list.push(s);
-    }
-    list
-}
-
-/// A schedule saved without an account runs on `main` (§2): written down
-/// where the model names a provider that keeps accounts. For one with no
-/// model, or a bare one, the app takes `main` of whichever provider runs it
-/// when the schedule names no account.
-fn legacy_account(model: Option<&str>) -> Option<String> {
-    let provider = model?.split_once(':')?.0;
-    matches!(provider, "hal.claude" | "hal.codex").then(|| MAIN.to_owned())
-}
-
-/// Save to `schedules-v2`, then leave the old key empty, marked as moved.
 pub fn save_schedules(list: &[Schedule]) {
-    let stored = Stored { version: 2, schedules: list.to_vec() };
-    host::kv_set(SCHEDULES_V2_KEY, Some(&stored.to_json().to_string()));
-    if host::kv_get(SCHEDULES_KEY).as_deref() != Some("[]") {
-        host::kv_set(SCHEDULES_KEY, Some("[]"));
-    }
-    if host::kv_get(MOVED_KEY).is_none() {
-        host::kv_set(MOVED_KEY, Some(SCHEDULES_V2_KEY));
-    }
+    host::kv_set(SCHEDULES_KEY, Some(&list.to_vec().to_json().to_string()));
 }
 
 pub fn load_runs() -> Vec<Run> {
@@ -327,51 +260,6 @@ mod tests {
         let s = Schedule::from_json(&json::Value::parse(old).unwrap()).unwrap();
         assert_eq!((s.id.as_str(), s.enabled), ("s1", true));
         assert!(s.to_json().as_object().is_some_and(|m| !m.contains_key("mode")));
-    }
-
-    #[test]
-    fn legacy_schedules_move_on_main_and_keep_their_moved_twins_once() {
-        let legacy = |id: &str, model: Option<&str>| Schedule {
-            id: id.into(),
-            model: model.map(str::to_owned),
-            ..Default::default()
-        };
-        let moved = merge(
-            None,
-            vec![
-                legacy("a", Some("hal.claude:opus")),
-                legacy("b", Some("hal.codex:gpt-6.2-astra")),
-                legacy("c", Some("hal.local:qwen3")),
-                legacy("d", Some("opus")),
-                legacy("e", None),
-            ],
-        );
-        let accounts: Vec<_> = moved.iter().map(|s| s.account.as_deref()).collect();
-        // Main written down where the model names a provider with accounts;
-        // the app takes main for the rest (it names none).
-        assert_eq!(accounts, [Some(MAIN), Some(MAIN), None, None, None]);
-        // A Work schedule in v2 stays Work; an older copy's new schedule
-        // joins on main; the twin a cut-short move left isn't doubled.
-        let work =
-            Schedule { account: Some("work".into()), ..legacy("w", Some("hal.claude:opus")) };
-        let list = merge(
-            Some(vec![work.clone()]),
-            vec![legacy("w", Some("hal.claude:opus")), legacy("n", Some("hal.claude:sonnet"))],
-        );
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0], work);
-        assert_eq!(list[1].account.as_deref(), Some(MAIN));
-        // The v2 form round-trips, account included.
-        let stored = Stored { version: 2, schedules: list.clone() };
-        let back = Stored::from_json(&json::Value::parse(&stored.to_json().to_string()).unwrap());
-        assert_eq!(back.map(|s| s.schedules), Some(list));
-    }
-
-    #[test]
-    fn an_older_copy_reads_the_emptied_key_as_no_schedules() {
-        // What `save_schedules` leaves under the old key.
-        let old: Option<Vec<Schedule>> = Vec::from_json(&json::Value::parse("[]").unwrap());
-        assert_eq!(old, Some(Vec::new()));
     }
 
     #[test]

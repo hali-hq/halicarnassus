@@ -44,8 +44,6 @@ mod halo;
 mod held;
 pub mod hint;
 mod host_api;
-/// Asking the user about a handover the composer's pick would make (#440).
-pub(crate) use host_api::{COMPOSER, ask_handover};
 pub mod inputs;
 pub mod interests;
 pub mod keys;

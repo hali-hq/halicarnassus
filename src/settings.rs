@@ -37,10 +37,6 @@ pub struct ProjectSettings {
     /// `None`: the app-wide setting (see [`auto_archive_after`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_archive_hours: Option<u32>,
-    /// The account of `model`'s provider new threads run on, saved with it
-    /// (`None`: `main`; see `crate::agent::accounts`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
 }
 
 impl ProjectSettings {
@@ -51,7 +47,6 @@ impl ProjectSettings {
             && self.model.is_none()
             && self.effort.is_none()
             && self.auto_archive_hours.is_none()
-            && self.account.is_none()
     }
 
     pub fn has_thread_defaults(&self) -> bool {
@@ -74,13 +69,6 @@ impl ProjectSettings {
             self.provider = Some(provider);
         }
         self.effort = blank(self.effort);
-        // An account goes with a model of a provider that keeps them.
-        self.account = blank(self.account).filter(|_| {
-            self.model
-                .as_deref()
-                .and_then(crate::agent::plugins::provider_of)
-                .is_some_and(|p| crate::agent::accounts::keeps_accounts(&p))
-        });
         self.auto_archive_hours = self.auto_archive_hours.map(|h| h.min(MAX_AUTO_ARCHIVE_HOURS));
         self
     }
@@ -112,19 +100,10 @@ pub struct Settings {
     /// Shared selection for the mini-agent and background completions. None follows the thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mini_agent_model: Option<String>,
-    /// The account of the mini-agent model's provider, saved with it
-    /// (`None`: the thread's own for a helper on a thread of that provider,
-    /// else `main`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mini_agent_account: Option<String>,
     /// What new threads start with. `None`: carried over, i.e. the model and
     /// effort of the thread you're in and the mode you picked last.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_thread_model: Option<String>,
-    /// The account of the new-thread model's provider, saved with it
-    /// (`None`: `main`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub new_thread_account: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_thread_effort: Option<String>,
     /// One this build doesn't know (a newer build's) reads as `None`.
@@ -296,9 +275,7 @@ impl Default for Settings {
             auto_archive: false,
             auto_archive_hours: auto_archive_hours(),
             mini_agent_model: None,
-            mini_agent_account: None,
             new_thread_model: None,
-            new_thread_account: None,
             new_thread_effort: None,
             new_thread_mode: None,
             update_channel: None,
@@ -534,7 +511,6 @@ mod tests {
                 model: Some("hal.codex:gpt-5.4".into()),
                 effort: Some(" high ".into()),
                 auto_archive_hours: Some(u32::MAX),
-                account: None,
             },
         );
         let got = project_settings_in(&map, &path);

@@ -1818,7 +1818,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             w.uploads.insert(id.clone(), (media_type, bytes));
             ok(Response::Uploaded { upload: Upload(id) })
         }
-        Request::SetModel { thread, model, effort, handover, .. } => {
+        Request::SetModel { thread, model, effort, handover } => {
             let Some(m) = models().into_iter().find(|m| m.value == model) else {
                 return err("That model isn't on the Mac now");
             };
@@ -2322,7 +2322,6 @@ mod tests {
                 model: model.into(),
                 effort: None,
                 handover,
-                transition: None,
             };
             match request_ready(&world, 1, request).0 {
                 ReplyResult::Ok(_) => Ok(()),

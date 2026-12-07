@@ -398,7 +398,6 @@ mod tests {
             instructions: None,
             rules: PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
             background: false,
-            account: None,
         }
     }
 
@@ -440,8 +439,6 @@ mod tests {
                 provider: "Local models".into(),
                 effort_levels: Vec::new(),
                 default: true,
-                account: None,
-                account_name: None,
             },
             hal_sdk::host::RemoteModel {
                 value: "hal.claude:claude-opus-5-5".into(),
@@ -450,8 +447,6 @@ mod tests {
                 provider: "Claude Code".into(),
                 effort_levels: vec!["low".into(), "medium".into(), "high".into()],
                 default: false,
-                account: None,
-                account_name: None,
             },
         ];
 
@@ -491,8 +486,6 @@ mod tests {
             provider: "Local models".into(),
             effort_levels: Vec::new(),
             default: true,
-            account: None,
-            account_name: None,
         }];
         let choice = hal_sdk::remote::resolve_model(&draft, Some(&local_only));
         assert_eq!(choice.name, "Qwen3-coder-32b");

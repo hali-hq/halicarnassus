@@ -41,10 +41,9 @@ pub const HELP: &str = "\
                                     --model <m> (`<provider>:<model>`, or a model only one
                                     provider offers; checked before the thread starts;
                                     `hal models` lists them),
-                                    --account <id> with --model (one of that model's
-                                    provider's accounts, which `hal models` lists; without
-                                    it, the provider's current default),
                                     --effort <e> (it always starts in auto mode),
+                                    --account <id> (a Claude account, as `hal models`
+                                    lists them; default: the default account),
                                     --title <t>, --instructions <text> or --instructions-file
                                     <path> (added to its system prompt), --allow/--deny/--ask
                                     <rule> (repeatable, Claude Code rule syntax such as
@@ -220,28 +219,6 @@ pub async fn run(
                 })
             })
         }
-        // Test instances only (`HAL_DEV_ACCOUNTS=1`): move a thread to
-        // another account as if the user had picked it in its model menu and
-        // confirmed. Outside them, only the user moves a thread (§8).
-        Some("move-account") if dev_accounts(std::env::var("HAL_DEV_ACCOUNTS").ok().as_deref()) => {
-            let (Some(id), Some(account)) = (opts.take_id(), opts.take_id()) else {
-                return fail("Usage: hal thread move-account <id> <account>");
-            };
-            cx.update(|cx| {
-                let thread = match find(&id, cx) {
-                    Ok(thread) => thread,
-                    Err(err) => return fail(err),
-                };
-                thread.update(cx, |t, cx| {
-                    let model = t.model.clone();
-                    let confirmed = crate::thread::Handover::Confirmed;
-                    match t.set_model_account(model, Some(account), confirmed, cx) {
-                        Ok(_) => ok(t.move_status().unwrap_or_else(|| t.binding_label())),
-                        Err(err) => fail(err),
-                    }
-                })
-            })
-        }
         Some("fork") => {
             let Some(id) = opts.take_id() else {
                 return fail("Which thread? `hal thread fork <id>`");
@@ -391,22 +368,6 @@ pub async fn run(
     }
 }
 
-/// `--account` for `hal thread new` (§2 "Naming an account"): only with
-/// `--model`, and one of that model's provider's accounts (`model` is
-/// resolved and qualified already).
-/// Whether `HAL_DEV_ACCOUNTS` (its `value`) lets `hal thread move-account`
-/// run: exactly `1`, never just set.
-fn dev_accounts(value: Option<&str>) -> bool {
-    value == Some("1")
-}
-
-fn check_account(model: Option<&str>, account: &str) -> Result<(), String> {
-    let model = model.ok_or("`--account` goes with `--model`: name the model too.")?;
-    let provider = crate::agent::plugins::provider_of(model)
-        .ok_or_else(|| format!("{model} isn't a provider's model."))?;
-    crate::agent::accounts::check_named(&provider, account)
-}
-
 // ---- Options ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -415,9 +376,9 @@ struct Options {
     /// `--worktree <name>`: in a new git worktree of `cwd`'s repository.
     worktree: Option<String>,
     model: Option<String>,
-    /// `--account <id>`: with `--model`, one of its provider's accounts.
-    account: Option<String>,
     effort: Option<String>,
+    /// `--account <id>`: the Claude account it runs on.
+    account: Option<String>,
     focus: bool,
     background: bool,
     wait: bool,
@@ -454,8 +415,8 @@ impl Options {
                 "--cwd" => opts.cwd = Some(value("--cwd")?),
                 "--worktree" => opts.worktree = Some(value("--worktree")?),
                 "--model" => opts.model = Some(value("--model")?),
-                "--account" => opts.account = Some(value("--account")?.trim().to_owned()),
                 "--effort" => opts.effort = Some(value("--effort")?.trim().to_owned()),
+                "--account" => opts.account = Some(value("--account")?.trim().to_owned()),
                 // Gone: plan threads couldn't build or report back, and ask
                 // ones stalled on every read. Old briefs fail loudly.
                 "--mode" => {
@@ -645,7 +606,7 @@ fn status(thread: &Thread) -> &'static str {
 /// `hal models`: every provider's models as `hal thread new --model` takes
 /// them, with their effort levels, the default for a new thread in `cwd`
 /// marked. Run by a thread, it also names the model its subthreads inherit.
-pub async fn models(cwd: &Path, caller: Option<&str>, json: bool, cx: &mut AsyncApp) -> Reply {
+pub async fn models(cwd: &Path, caller: Option<&str>, cx: &mut AsyncApp) -> Reply {
     // Which project a new thread here goes to, found as `new` finds it (it
     // reads the disk: not on the main thread).
     let projects = cx.update(|cx| app_state::get(cx).read(cx).project_paths());
@@ -664,10 +625,17 @@ pub async fn models(cwd: &Path, caller: Option<&str>, json: bool, cx: &mut Async
     cx.update(|cx| {
         let default = app_state::get(cx).read(cx).new_thread_model(&project, cx);
         let providers = crate::agent::plugins::model_providers(cx);
-        if json {
-            return ok(crate::agent::model_check::json(&providers, default.as_deref()).to_string());
-        }
         let mut out = crate::agent::model_check::list(&providers, default.as_deref());
+        if let Some(accounts) = crate::claude::accounts::published(cx).filter(|a| a.list.len() > 1)
+        {
+            let ids: Vec<_> = accounts.list.iter().map(|a| a.id.as_str()).collect();
+            let _ = write!(
+                out,
+                "\nClaude accounts (`hal thread new --account`): {} (default: {}).",
+                ids.join(", "),
+                accounts.default
+            );
+        }
         let inherited = caller.and_then(|id| find(id, cx).ok()).map(|t| {
             let t = t.read(cx);
             (t.effective_model(cx).map(crate::agent::plugins::qualify_model), t.provider.clone())
@@ -824,12 +792,13 @@ async fn new(
             Err(err) => return fail(err),
         }
     }
-    // The account, against the provider of the model as resolved (a bare
-    // model name included), never falling back to another account.
-    if let Some(account) = opts.account.as_deref()
-        && let Err(err) = check_account(opts.model.as_deref(), account)
-    {
-        return fail(err);
+    if let Some(account) = &opts.account {
+        let accounts = cx.update(|cx| crate::claude::accounts::published(cx)).unwrap_or_default();
+        if !accounts.list.iter().any(|a| a.id == *account) {
+            return fail(format!(
+                "There's no Claude account `{account}` (`hal models` lists them)."
+            ));
+        }
     }
     // What the prompt is from: the thread running `hal` (see `caller_sender`).
     let sender = cx.update(|cx| caller_sender(caller, cx));
@@ -872,7 +841,6 @@ async fn new(
     let background = opts.background || caller_background || parent_background;
     let setup = app_state::NewThread {
         model: opts.model.take(),
-        account: opts.account.take(),
         effort: opts.effort.take(),
         // Always auto, not None: None takes the app's new-thread default,
         // which may be plan or ask, and those threads can't work unattended.
@@ -929,6 +897,9 @@ async fn new(
                 None => state
                     .update(cx, |state, cx| state.start_thread_with(dir.clone(), None, setup, cx)),
             };
+        if let Some(account) = opts.account.take() {
+            thread.update(cx, |t, cx| t.set_account(Some(account), cx));
+        }
         if !prompt.trim().is_empty() {
             thread.update(cx, |t, cx| t.send_initial(prompt.clone(), Vec::new(), sender, cx));
         }
@@ -1156,14 +1127,6 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
         t.model.as_deref().unwrap_or("default model"),
         if t.total_cost > 0. { format!("  ·  ${:.4}", t.total_cost) } else { String::new() },
     );
-    // The provider it's bound to, and its account (`Claude Code · Work`).
-    if t.account().is_some() {
-        out.push('\n');
-        out.push_str(&t.binding_label());
-        if let Some(moving) = t.move_status() {
-            let _ = write!(out, "  ·  {moving}");
-        }
-    }
     if let Some(checkout) = &t.checkout {
         let head = checkout.branch.as_deref().or(checkout.commit.as_deref()).unwrap_or("?");
         let kind = if checkout.is_linked() { "worktree, " } else { "" };
@@ -1375,36 +1338,7 @@ fn age(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn only_hal_dev_accounts_1_opens_move_account() {
-        assert!(super::dev_accounts(Some("1")));
-        for value in [None, Some(""), Some("0"), Some("true"), Some("1 "), Some("01")] {
-            assert!(!super::dev_accounts(value), "{value:?}");
-        }
-    }
-
     use super::*;
-
-    /// `hal thread new --account`: with `--model`, one of that model's
-    /// provider's accounts, never a fallback.
-    #[test]
-    fn an_account_goes_with_a_model_of_a_provider_that_has_it() {
-        let shake = crate::agent::accounts::handshake_for_test(
-            1,
-            "main",
-            &[("main", "Main"), ("work", "Work")],
-        );
-        crate::agent::accounts::publish_acked_for_test(crate::agent::CLAUDE, shake);
-        assert_eq!(check_account(Some("hal.claude:opus"), "work"), Ok(()));
-        let err = check_account(None, "work").unwrap_err();
-        assert!(err.contains("--model"), "{err}");
-        let err = check_account(Some("hal.claude:opus"), "personal").unwrap_err();
-        assert!(err.contains("Work (work)"), "{err}");
-        assert!(
-            check_account(Some("hal.local:qwen3"), "main").unwrap_err().contains("no accounts")
-        );
-        crate::agent::accounts::forget_for_test(crate::agent::CLAUDE);
-    }
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()

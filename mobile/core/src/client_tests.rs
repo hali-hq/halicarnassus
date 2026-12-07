@@ -292,7 +292,6 @@ fn pairs_then_answers_requests() {
             model: "m".into(),
             effort: Some("low".into()),
             handover: false,
-            transition: None,
         }
     );
     mac.reply(&client, request.id, Response::Done);
@@ -306,8 +305,7 @@ fn pairs_then_answers_requests() {
             thread: "t".into(),
             model: "codex:m".into(),
             effort: None,
-            handover: true,
-            transition: None,
+            handover: true
         }
     );
     let busy =

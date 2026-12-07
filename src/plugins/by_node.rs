@@ -58,15 +58,6 @@ impl<V> ByNode<V> {
         self.0.get(plugin).into_iter().flatten()
     }
 
-    /// Keep only `plugin`'s nodes whose id `keep` says.
-    pub fn retain_of(&mut self, plugin: &str, mut keep: impl FnMut(&str) -> bool) {
-        let Some(ids) = self.0.get_mut(plugin) else { return };
-        ids.retain(|id, _| keep(id));
-        if ids.is_empty() {
-            self.0.remove(plugin);
-        }
-    }
-
     /// Everything kept: (plugin, node id, value).
     pub fn iter(&self) -> impl Iterator<Item = (&String, &String, &V)> {
         self.0
@@ -87,10 +78,6 @@ mod tests {
         assert_eq!(kept.get("hal.sidebar", "rows"), Some(&3));
         assert_eq!(kept.get("hal.files", "rows"), None);
         assert_eq!(kept.take("hal.sidebar", "rows"), Some(3));
-        kept.retain_of("hal.sidebar", |id| id != "footer");
-        assert_eq!(kept.get("hal.sidebar", "footer"), None);
-        assert_eq!(kept.iter().count(), 0, "its last node gone, the plugin goes");
-        kept.set("hal.sidebar", "footer".into(), Some(4));
         assert_eq!(kept.of("hal.sidebar").count(), 1);
         kept.set("hal.sidebar", "footer".into(), None);
         assert!(kept.0.is_empty(), "a plugin with nothing kept is forgotten");

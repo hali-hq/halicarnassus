@@ -2953,6 +2953,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::ForkThreadAt { .. }
         | Effect::SetModel(..)
         | Effect::SetEffort(..)
+        | Effect::SetAccount(..)
         | Effect::RenameThread(..)
         | Effect::SetThreadBackground(..)
         | Effect::SetMode(..)
@@ -2994,8 +2995,6 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::RecheckRequirements
         | Effect::SetPluginLiveReload(..)
         | Effect::ProvidersChanged { .. }
-        | Effect::AccountsAck(_)
-        | Effect::ChangeAccounts(..)
         | Effect::ImportsChanged
         | Effect::ImportRefresh
         | Effect::ImportLoad(..)

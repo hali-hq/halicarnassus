@@ -1,0 +1,70 @@
+//! Claude's accounts, as the Claude plugin publishes them: the model menu
+//! lists Claude's models once per account, and the model chip wears the
+//! thread's account's initials, once there's more than one.
+
+use hal_sdk::{channels, json::Value};
+
+/// Where `hal.claude` publishes `{"default", "list": [{"id", "name",
+/// "initials", "dir"}]}`.
+pub(crate) const CHANNEL: &str = "hal.claude.accounts/v1";
+
+#[derive(Default)]
+pub(crate) struct Account {
+    pub id: String,
+    pub name: String,
+    pub initials: String,
+}
+
+#[derive(Default)]
+pub(crate) struct Accounts {
+    pub default: String,
+    pub list: Vec<Account>,
+}
+
+impl Accounts {
+    /// The published list (empty if Claude isn't running).
+    pub(crate) fn load() -> Self {
+        let value = channels::published(CHANNEL, None)
+            .into_iter()
+            .find(|v| v.plugin == "hal.claude")
+            .and_then(|v| Value::parse(&v.value));
+        let field = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+        let list = value
+            .as_ref()
+            .and_then(|v| v.get("list")?.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .map(|a| Account {
+                id: field(a, "id"),
+                name: field(a, "name"),
+                initials: field(a, "initials"),
+            })
+            .collect();
+        Self { default: value.as_ref().map(|v| field(v, "default")).unwrap_or_default(), list }
+    }
+
+    /// Whether there's a choice to make (more than one account).
+    pub(crate) fn several(&self) -> bool {
+        self.list.len() > 1
+    }
+
+    /// The account `id`, else the default, else the first: the one a thread
+    /// naming `id` runs on.
+    pub(crate) fn resolve(&self, id: Option<&str>) -> Option<&Account> {
+        let find = |id: &str| self.list.iter().find(|a| a.id == id);
+        id.and_then(find).or_else(|| find(&self.default)).or_else(|| self.list.first())
+    }
+}
+
+/// A model row's id for `account`: the model, then the account.
+pub(crate) fn row_id(model: &str, account: &str) -> String {
+    format!("{model}\t{account}")
+}
+
+/// A row id's model and account ([`row_id`]).
+pub(crate) fn split(id: &str) -> (&str, Option<&str>) {
+    match id.split_once('\t') {
+        Some((model, account)) => (model, Some(account)),
+        None => (id, None),
+    }
+}

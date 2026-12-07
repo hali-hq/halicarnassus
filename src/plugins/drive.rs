@@ -11,7 +11,7 @@
 //!   `input`, `focus`, `mouse` but its scroll) refuse, and the card ignores
 //!   what `hal` sends, so `hal keys {cmd-enter}` doesn't answer it.
 //! - Built-in plugins lose what they may do for the user: driving threads
-//!   (sending messages, stopping work, answering prompts, loosening a thread's mode) and the
+//!   (sending messages, answering prompts, loosening a thread's mode) and the
 //!   calls only built-ins may make. Clicking the composer's mode menu with
 //!   `hal click` can't put a thread in full access, nor `hal input` and
 //!   `{enter}` send a message as the user. Nor can `hal keys` record a
@@ -21,8 +21,8 @@
 //!   typed into a terminal, `touch x{enter}` would run a command the
 //!   thread's Bash rules may not allow. Keys, pastes, mouse reports and
 //!   scrolls a terminal would send its program are refused, and the command
-//!   fails with why ([`input`]). Provider lifecycle calls from the host
-//!   still start and write to the provider CLIs.
+//!   fails with why ([`input`]). Agent providers still start and write to
+//!   their CLIs (interrupting a turn with `{escape}`).
 //! - Plugins refuse changes that would let a thread get around its rules
 //!   later with `host.refuse-hal-input` ([`refused`]): the terminal's shell
 //!   setting, which names the program new terminals start.
@@ -59,93 +59,19 @@ thread_local! {
     /// The first refusal ([`refused`]) of what the `hal` input command
     /// being handled set off, for [`input`] to answer with.
     static REFUSED: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// The non-built-ins that requested or forwarded the operation.
-    static DELEGATION: RefCell<Delegation> = const { RefCell::new(Delegation {
-        callers: Vec::new(),
-        nearest: None,
-    }) };
-    /// The plugin a click, key or command is being delivered to, while it
-    /// is: see [`user_event_for`].
-    static USER_EVENT: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// The input event being delivered, and the view it came in: see
-    /// [`delivered`].
-    static DELIVERED: RefCell<Option<Rc<Delivered>>> = const { RefCell::new(None) };
+    /// The plugin whose request is being carried out, while it is: see
+    /// [`for_plugin`].
+    static FOR_PLUGIN: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// The plugin an input event (a click, a key, a command: not a timer, a
-/// file pick or a layout request) is being delivered to right now, if one
-/// is. Only that plugin's own handling counts: a plugin it calls meanwhile
-/// isn't handling it. Whether the user made the event is for
-/// [`synthetic`] and [`for_plugin`] to say (see
-/// `processes::grants::builtins_withheld`). A web page's changes, which
-/// reach its plugin as an `action`, aren't input
-/// (`registry::dispatch_from_host`).
-pub fn user_event_for() -> Option<String> {
-    USER_EVENT.with_borrow(Clone::clone)
-}
-
-/// An input event being delivered ([`delivering_in`]): what it was, and
-/// the view it came in (by id, as the screen has it), if any.
-#[derive(Debug)]
-pub struct Delivered {
-    pub view: Option<u64>,
-    pub event: t::UiEvent,
-}
-
-/// The input event being delivered to [`user_event_for`]'s plugin right
-/// now, with its view: host-owned evidence of what the user clicked or
-/// typed, and where.
-pub fn delivered() -> Option<Rc<Delivered>> {
-    DELIVERED.with_borrow(Clone::clone)
-}
-
-/// [`delivering`] `event`, an input event in `view`, to `plugin`
-/// ([`delivered`]). Only a click's action and a field's submit are kept:
-/// nothing reads the others, and a text change carries a whole draft.
-pub fn delivering_in<R>(
-    plugin: &str,
-    view: Option<u64>,
-    event: &t::UiEvent,
-    f: impl FnOnce() -> R,
-) -> R {
-    let kept = matches!(event, t::UiEvent::Action(_) | t::UiEvent::InputSubmit(_))
-        .then(|| Rc::new(Delivered { view, event: event.clone() }));
-    delivering(Some(plugin), || {
-        DELIVERED.set(kept);
-        f()
-    })
-}
-
-/// Run `f` delivering an input event to `plugin` ([`user_event_for`]), or
-/// some other event (`None`), as it was again afterwards.
-pub fn delivering<R>(plugin: Option<&str>, f: impl FnOnce() -> R) -> R {
-    /// Puts both back even if `f` unwinds.
-    struct Reset(Option<String>, Option<Rc<Delivered>>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            USER_EVENT.set(self.0.take());
-            DELIVERED.set(self.1.take());
-        }
-    }
-    // Only [`delivering_in`] says what the event was.
-    let _reset = Reset(USER_EVENT.replace(plugin.map(str::to_owned)), DELIVERED.take());
-    f()
-}
-
-#[derive(Clone)]
-pub(super) struct Delegation {
-    callers: Vec<String>,
-    // A plugin can forward more than once, even though it appears only once
-    // in the list used for grant checks.
-    nearest: Option<usize>,
-}
-
-/// The first non-built-in plugin in the current request: a command it ran,
-/// a plugin it called, or a notification it activated, including deferred
-/// effects and timers (see `registry`). Delegated thread-control calls check
-/// the whole chain's grants (see `HostState::drive_threads`). Built-in-only actions
-/// such as turning remote access on, pairing a phone, or installing an
-/// update still require the user's own input.
+/// The plugin, not one of the app's own acting for the user, whose request
+/// is being carried out now, if one's is: a command it ran (`run-command`),
+/// a plugin it called (`call-plugin`) or a notification it activated, and
+/// the effects and timers what handled that set off in turn (see
+/// `registry`). Built-ins act then with no more rights than any plugin, as
+/// for `hal` input (see `processes::grants::builtins_withheld`), so a
+/// plugin can't do through a built-in's command what only the user may:
+/// turn remote access on, pair a phone, install an update.
 ///
 /// That includes a chain of timers a built-in arms while serving it: each
 /// fires for that plugin too, for as long as the chain goes on.
@@ -154,66 +80,23 @@ pub(super) struct Delegation {
 /// worker's, a process's output, an HTTP response). Those arrive as the
 /// built-in's own.
 pub fn for_plugin() -> Option<String> {
-    DELEGATION.with_borrow(|scope| scope.callers.first().cloned())
+    FOR_PLUGIN.with_borrow(Clone::clone)
 }
 
-/// The last non-built-in plugin to forward this request.
-pub(super) fn nearest_plugin() -> Option<String> {
-    DELEGATION.with_borrow(|scope| scope.nearest.map(|index| scope.callers[index].clone()))
-}
-
-/// The delegated callers, starting with the originating plugin.
-pub(super) fn delegation() -> Vec<String> {
-    DELEGATION.with_borrow(|scope| scope.callers.clone())
-}
-
-pub(super) fn capture_delegation() -> Delegation {
-    DELEGATION.with_borrow(Clone::clone)
-}
-
-pub(super) fn restore_delegation<R>(scope: Delegation, f: impl FnOnce() -> R) -> R {
-    let nearest = scope.nearest.map(|index| scope.callers[index].clone());
-    with_delegation(scope.callers.into_iter().chain(nearest), f)
-}
-
-/// Add a non-built-in forwarding plugin for the duration of `f`.
+/// Run `f` on behalf of `plugin` ([`for_plugin`]), as it was again
+/// afterwards. `None`, or a plugin already set (the first one that isn't
+/// the user's is who it's for), leaves it as it is.
 pub fn as_plugin<R>(plugin: Option<String>, f: impl FnOnce() -> R) -> R {
-    with_delegation(plugin, f)
-}
-
-/// Carry the caller chain across a deferred effect or timer. Keep each
-/// plugin only once when nested dispatch or a re-armed timer passes it on.
-pub(super) fn with_delegation<R>(
-    plugins: impl IntoIterator<Item = String>,
-    f: impl FnOnce() -> R,
-) -> R {
-    struct Reset {
-        len: usize,
-        nearest: Option<usize>,
-    }
+    /// Clears it again even if `f` unwinds.
+    struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            DELEGATION.with_borrow_mut(|scope| {
-                scope.callers.truncate(self.len);
-                scope.nearest = self.nearest;
-            });
+            FOR_PLUGIN.set(None);
         }
     }
-    let _reset = DELEGATION.with_borrow_mut(|scope| {
-        let previous = Reset { len: scope.callers.len(), nearest: scope.nearest };
-        for plugin in plugins {
-            let index = match scope.callers.iter().position(|caller| caller == &plugin) {
-                Some(index) => index,
-                None => {
-                    let index = scope.callers.len();
-                    scope.callers.push(plugin);
-                    index
-                }
-            };
-            scope.nearest = Some(index);
-        }
-        previous
-    });
+    let Some(plugin) = plugin.filter(|_| for_plugin().is_none()) else { return f() };
+    FOR_PLUGIN.set(Some(plugin));
+    let _reset = Reset;
     f()
 }
 
@@ -225,23 +108,16 @@ pub mod probe {
     use std::cell::RefCell;
 
     thread_local! {
-        static SEEN: RefCell<Vec<(&'static str, Vec<String>)>> = const { RefCell::new(Vec::new()) };
+        static SEEN: RefCell<Vec<(&'static str, Option<String>)>> = const { RefCell::new(Vec::new()) };
     }
 
     /// `what` ran now.
     pub fn saw(what: &'static str) {
-        SEEN.with_borrow_mut(|seen| seen.push((what, super::delegation())));
+        SEEN.with_borrow_mut(|seen| seen.push((what, super::for_plugin())));
     }
 
     /// What ran since the last take.
     pub fn take() -> Vec<(&'static str, Option<String>)> {
-        take_delegations()
-            .into_iter()
-            .map(|(what, chain)| (what, chain.into_iter().next()))
-            .collect()
-    }
-
-    pub fn take_delegations() -> Vec<(&'static str, Vec<String>)> {
         SEEN.take()
     }
 }
@@ -837,37 +713,6 @@ mod tests {
         assert_eq!(for_plugin(), None);
         assert!(!crate::processes::grants::builtins_withheld());
         assert!(refusal("pair phones").starts_with("Input from `hal`"));
-    }
-
-    /// The plugin input is delivered to is known only while it handles
-    /// it: a timer or a call delivered within that is nobody's input.
-    #[test]
-    fn input_is_delivered_to_one_plugin_at_a_time() {
-        assert_eq!(user_event_for(), None);
-        delivering(Some("hal.composer"), || {
-            assert_eq!(user_event_for().as_deref(), Some("hal.composer"));
-            delivering(None, || assert_eq!(user_event_for(), None));
-            assert_eq!(user_event_for().as_deref(), Some("hal.composer"));
-        });
-        assert_eq!(user_event_for(), None);
-        let unwound = std::panic::catch_unwind(|| delivering(Some("x"), || panic!("boom")));
-        assert!(unwound.is_err());
-        assert_eq!(user_event_for(), None);
-    }
-
-    #[test]
-    fn a_forwarder_can_be_nearest_even_if_already_in_the_chain() {
-        let captured = with_delegation(["a".into(), "b".into(), "a".into()], || {
-            assert_eq!(delegation(), ["a", "b"]);
-            capture_delegation()
-        });
-        restore_delegation(captured, || {
-            assert_eq!(for_plugin().as_deref(), Some("a"));
-            assert_eq!(nearest_plugin().as_deref(), Some("a"));
-            as_plugin(Some("b".into()), || assert_eq!(nearest_plugin().as_deref(), Some("b")));
-            assert_eq!(nearest_plugin().as_deref(), Some("a"));
-        });
-        assert!(nearest_plugin().is_none());
     }
 
     /// What the input sets off runs inside the update, so it's `hal`'s: a

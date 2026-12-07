@@ -703,11 +703,7 @@ mod tests {
                 model: Some("opus".into()),
                 effort: None,
             },
-            prefs: provider::Prefs {
-                config_dir: "/tmp/example-profile".into(),
-                cache_1h: true,
-                strip_auth: true,
-            },
+            prefs: provider::Prefs { config_dir: "/tmp/example-profile".into(), cache_1h: true },
             rest: vec!["--resume".into(), "abc".into()],
             cwd: "/tmp/example-app".into(),
             env: vec![("A".into(), "b".into())],
@@ -793,8 +789,8 @@ mod tests {
         // the held message goes to the same account.
         let r = relaunch();
         let cmd = r.command();
-        assert_eq!(&cmd[4..7], ["/tmp/example-profile", "on", "off"]);
-        assert_eq!(cmd[7..10], ["", "", ""], "no generated plugin");
+        assert_eq!(&cmd[4..6], ["/tmp/example-profile", "on"]);
+        assert_eq!(cmd[6..9], ["", "", ""], "no generated plugin");
         assert_eq!(value_after(&cmd, "--model"), Some("opus"));
     }
 

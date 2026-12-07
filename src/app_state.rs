@@ -14,7 +14,7 @@ use gpui::{
 };
 
 use crate::{
-    agent::{PermissionMode, accounts},
+    agent::PermissionMode,
     git,
     import::{self, ImportOrigin},
     plugins::{notifications, runtime::t},
@@ -236,18 +236,6 @@ pub struct NewThread {
     pub reports_to: Option<String>,
     /// Start in background mode (mutes finished/error alerts and unseen badges).
     pub background: bool,
-    /// The account of the model's provider (checked by the caller: see
-    /// [`AppState::check_new_account`]).
-    pub account: Option<String>,
-}
-
-/// What a new thread's request names itself, ahead of any default.
-#[derive(Debug, Default)]
-pub(crate) struct Explicit {
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub mode: Option<PermissionMode>,
-    pub account: Option<String>,
 }
 
 /// Per-thread item revisions, so plugin list rows can be cached by key.
@@ -364,16 +352,8 @@ pub fn get(cx: &App) -> Entity<AppState> {
     cx.global::<AppStateHandle>().0.clone()
 }
 
-/// The app state, if there is one yet (tests without it).
-pub fn try_get(cx: &App) -> Option<Entity<AppState>> {
-    cx.try_global::<AppStateHandle>().map(|h| h.0.clone())
-}
-
 /// Notify threads waiting on provider readiness after plugins or providers change.
 pub fn providers_changed(cx: &mut App) {
-    // Whatever changed, a process may be on an old login now: worked out
-    // again from each process's own (after this, as threads update).
-    cx.defer(crate::agent::accounts::retire_stale);
     let Some(state) = cx.try_global::<AppStateHandle>().map(|h| h.0.clone()) else {
         return;
     };
@@ -397,12 +377,6 @@ impl AppState {
         // place, unless a project was asked for.
         let remote = explicit_project.is_none().then(crate::handoff::take_remote_active).flatten();
         Self::new_with(explicit_project, index, remote, cx)
-    }
-
-    /// An empty state, with nothing restored (tests).
-    #[cfg(test)]
-    pub fn empty_for_test(cx: &mut Context<Self>) -> Self {
-        Self::new_with(None, Index::default(), None, cx)
     }
 
     /// [`AppState::new`], with the remote thread the user was in before a
@@ -729,8 +703,6 @@ impl AppState {
             if let Some(handoff) = crate::handoff::take_thread(id) {
                 thread.adopt(handoff, cx);
             }
-            // A move to another account carries on from where it was.
-            thread.resume_account_move(cx);
             thread
         })))
     }
@@ -1266,7 +1238,7 @@ impl AppState {
         folder: PathBuf,
         cx: &mut Context<Self>,
     ) -> Entity<Thread> {
-        let resolved = self.resolve_parentless(None, Explicit::default(), cx);
+        let resolved = self.resolve_parentless(None, None, None, None, cx);
         let thread = cx.new(|_| {
             let mut t = Thread::with_provider(
                 folder,
@@ -1274,8 +1246,7 @@ impl AppState {
                 resolved.effort,
                 resolved.mode,
                 resolved.provider,
-            )
-            .with_account(resolved.account);
+            );
             t.scratch = Some(scratch);
             t.scratch_ready = true;
             t
@@ -1395,7 +1366,7 @@ impl AppState {
             return existing;
         }
         let resolved =
-            self.resolve_parentless(Some(&self.projects[project_ix].path), Explicit::default(), cx);
+            self.resolve_parentless(Some(&self.projects[project_ix].path), None, None, None, cx);
         let thread = cx.new(|_| {
             Thread::with_provider(
                 path,
@@ -1404,7 +1375,6 @@ impl AppState {
                 resolved.mode,
                 resolved.provider,
             )
-            .with_account(resolved.account)
         });
         self.register_thread(&thread, cx);
         self.projects[project_ix].threads.insert(0, thread.clone());
@@ -1424,47 +1394,38 @@ impl AppState {
     fn resolve_parentless(
         &self,
         project_path: Option<&Path>,
-        explicit: Explicit,
+        explicit_model: Option<String>,
+        explicit_effort: Option<String>,
+        explicit_mode: Option<PermissionMode>,
         cx: &App,
     ) -> ResolvedDefaults {
         let project = project_path.map(crate::settings::project_settings).unwrap_or_default();
-        let (active_model, active_effort, active_account) = self
+        let (active_model, active_effort) = self
             .active
             .as_ref()
             .map(|t| {
                 let t = t.read(cx);
-                // A row that never bound counts as `main`'s.
-                let account = if t.is_bound() {
-                    t.account().map(str::to_owned).or_else(|| Some(accounts::MAIN.to_owned()))
-                } else {
-                    Some(accounts::MAIN.to_owned())
-                };
-                (t.model.clone(), t.effort.clone(), account)
+                (t.model.clone(), t.effort.clone())
             })
             .unwrap_or_default();
-        let (global_model, global_effort, global_mode, global_account) =
-            crate::settings::get(|s| {
-                (
-                    s.new_thread_model.clone(),
-                    s.new_thread_effort.clone(),
-                    s.new_thread_mode.unwrap_or(self.last_mode),
-                    s.new_thread_account.clone(),
-                )
-            });
+        let (global_model, global_effort, global_mode) = crate::settings::get(|s| {
+            (
+                s.new_thread_model.clone(),
+                s.new_thread_effort.clone(),
+                s.new_thread_mode.unwrap_or(self.last_mode),
+            )
+        });
         resolve_parentless_thread(
             ParentlessInputs {
                 project: &project,
                 global_model,
                 global_effort,
                 global_mode,
-                global_account,
                 active_model,
                 active_effort,
-                active_account,
-                explicit_model: explicit.model,
-                explicit_effort: explicit.effort,
-                explicit_mode: explicit.mode,
-                explicit_account: explicit.account,
+                explicit_model,
+                explicit_effort,
+                explicit_mode,
             },
             |id| crate::agent::plugins::available(id, cx),
             |id| crate::agent::plugins::first_model_for(id, cx),
@@ -1478,39 +1439,7 @@ impl AppState {
     /// (`hal models` marks it). Adds no project.
     pub fn new_thread_model(&self, project: &Path, cx: &App) -> Option<String> {
         let project = Some(project).filter(|p| !crate::scratch::is_inside(p));
-        self.resolve_parentless(project, Explicit::default(), cx).model
-    }
-
-    /// Check `account` for a new thread in `cwd` (`None`: no project),
-    /// under thread `parent` if any, with `model` if given: an account of
-    /// the provider the thread's model resolves to (§2: "Explicit account,
-    /// no model": the model comes from the next source, and the account
-    /// must belong to its provider).
-    pub fn check_new_account(
-        &self,
-        cwd: Option<&Path>,
-        parent: Option<&str>,
-        model: Option<&str>,
-        account: &str,
-        cx: &App,
-    ) -> Result<(), String> {
-        let provider = match model {
-            Some(model) => crate::agent::plugins::provider_of(
-                &crate::agent::plugins::qualify_model(model.to_owned()),
-            ),
-            None => match parent.and_then(|id| self.thread(id, cx)) {
-                Some(parent) => parent.read(cx).effective_provider(cx),
-                None => {
-                    // In memory only: this runs on the main thread.
-                    let project = cwd
-                        .filter(|p| !crate::scratch::is_inside(p))
-                        .map(|cwd| project_root_in_memory(cwd, cx));
-                    self.resolve_parentless(project.as_deref(), Explicit::default(), cx).provider
-                }
-            },
-        };
-        let provider = provider.ok_or("There's no model to run it on: name one.")?;
-        accounts::check_named(&provider, account)
+        self.resolve_parentless(project, None, None, None, cx).model
     }
 
     /// A new thread in `cwd`'s project (added if needed), created in the
@@ -1606,30 +1535,17 @@ impl AppState {
             // A provider can be pinned with its default model (no model id).
             // An explicit model chooses its own provider.
             let provider = if setup.model.is_none() { parent.provider.clone() } else { None };
-            let explicit_model = setup.model.is_some();
             let model = setup.model.or_else(|| parent.effective_model(cx));
             let effort = setup.effort.or_else(|| parent.effort.clone());
             let mode = setup.mode.unwrap_or_else(|| self.default_mode());
-            let thread = Thread::with_provider(cwd, model, effort, mode, provider);
-            // The parent's account, for the parent's provider; with a model
-            // of the request's own, the current default (§2).
-            let account = setup.account.clone().or_else(|| {
-                let same = thread.provider.is_some() && thread.provider == parent.provider;
-                (same && !explicit_model).then(|| parent.account().map(str::to_owned)).flatten()
-            });
-            thread.with_account(account)
+            Thread::with_provider(cwd, model, effort, mode, provider)
         } else {
             let project = match group {
                 Group::Project(ix) => Some(self.projects[ix].path.as_path()),
                 Group::Projectless => None,
             };
-            let explicit = Explicit {
-                model: setup.model,
-                effort: setup.effort,
-                mode: setup.mode,
-                account: setup.account.clone(),
-            };
-            let resolved = self.resolve_parentless(project, explicit, cx);
+            let resolved =
+                self.resolve_parentless(project, setup.model, setup.effort, setup.mode, cx);
             Thread::with_provider(
                 cwd,
                 resolved.model,
@@ -1637,7 +1553,6 @@ impl AppState {
                 resolved.mode,
                 resolved.provider,
             )
-            .with_account(resolved.account)
         };
         if let Some(id) = id {
             new.id = id;
@@ -1793,8 +1708,6 @@ impl AppState {
                 mode,
                 provider: conversation.provider.filter(|p| !p.is_empty()),
                 session: conversation.session.filter(|s| !s.is_empty()),
-                // Imports come from `main`'s folders: it binds there.
-                account: None,
                 claude_config_dir: conversation.claude_config_dir,
                 created_at,
                 updated_at,
@@ -1973,11 +1886,7 @@ impl AppState {
         self.auto_archive_spared.insert(id.to_owned());
         let entry = self.archived.remove(ix);
         self.archive_rev += 1;
-        let thread = cx.new(|cx| {
-            let mut thread = Thread::from_snapshot(snapshot);
-            thread.resume_account_move(cx);
-            thread
-        });
+        let thread = cx.new(|_| Thread::from_snapshot(snapshot));
         self.register_thread(&thread, cx);
         let project = (!entry.projectless).then(|| self.ensure_project(entry.project.clone()));
         let group = if let Some(Some(ix)) = project {
@@ -2185,16 +2094,13 @@ impl AppState {
                 && let Some(first) = movers.first()
                 && first.read(cx).is_untouched()
             {
-                let (global_model, global_effort, global_mode, global_account) =
-                    crate::settings::get(|s| {
-                        (
-                            s.new_thread_model.clone(),
-                            s.new_thread_effort.clone(),
-                            s.new_thread_mode.unwrap_or(self.last_mode),
-                            s.new_thread_account.clone(),
-                        )
-                    });
-                let current_account = first.read(cx).account().map(str::to_owned);
+                let (global_model, global_effort, global_mode) = crate::settings::get(|s| {
+                    (
+                        s.new_thread_model.clone(),
+                        s.new_thread_effort.clone(),
+                        s.new_thread_mode.unwrap_or(self.last_mode),
+                    )
+                });
                 let current_model = first.read(cx).model.clone();
                 let current_effort = first.read(cx).effort.clone();
                 let (update_model, update_effort, active_model, active_effort, explicit_model) =
@@ -2221,13 +2127,8 @@ impl AppState {
                             global_model,
                             global_effort,
                             global_mode,
-                            global_account,
-                            active_account: current_account
-                                .clone()
-                                .filter(|_| active_model.is_some()),
                             active_model,
                             active_effort,
-                            explicit_account: current_account.filter(|_| explicit_model.is_some()),
                             explicit_model,
                             explicit_effort: None,
                             explicit_mode: None,
@@ -2241,7 +2142,6 @@ impl AppState {
                         t.apply_project_defaults(
                             resolved.provider,
                             resolved.model,
-                            resolved.account,
                             resolved.effort,
                             update_model,
                             update_effort,
@@ -2344,16 +2244,9 @@ impl AppState {
     fn detach_thread(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Group> {
         let thread = self.thread(id, cx)?;
         let pix = self.group_of(&thread)?;
-        // A copy its move runs doesn't publish for an entity that's going,
-        // and one that has is undone: a thread brought back from the archive
-        // starts its copy again.
-        thread.update(cx, |t, _| t.detach_moves());
         self.group_mut(pix).threads.retain(|t| t != &thread);
         self.group_mut(pix).pinned.retain(|p| p != id);
         thread.update(cx, |t, cx| t.interrupt(cx)).ok();
-        // Its process no longer holds its provider's starts back.
-        let gone = id.to_owned();
-        cx.defer(move |cx| crate::agent::accounts::forget_stale_thread(&gone, cx));
         self.revs.remove(id);
         cx.emit(AppEvent::ThreadDeleted(id.to_owned()));
         if self.active.as_ref() == Some(&thread) {
@@ -2555,7 +2448,7 @@ impl AppState {
         let now = store::now_unix();
         let mut ended = false;
         for thread in self.all_threads() {
-            ended |= thread.update(cx, |thread, cx| thread.end_if_idle(timeout, now, cx));
+            ended |= thread.update(cx, |thread, _| thread.end_if_idle(timeout, now));
         }
         if ended {
             self.schedule_save(cx);
@@ -3108,11 +3001,6 @@ pub(crate) struct ResolvedDefaults {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub mode: PermissionMode,
-    /// The account, from the same source as the model (see
-    /// [`resolve_parentless_thread`]). `None`: the provider's current
-    /// default, read when the thread binds (or a provider without
-    /// accounts).
-    pub account: Option<String>,
 }
 
 pub(crate) struct ParentlessInputs<'a> {
@@ -3120,17 +3008,11 @@ pub(crate) struct ParentlessInputs<'a> {
     pub global_model: Option<String>,
     pub global_effort: Option<String>,
     pub global_mode: PermissionMode,
-    /// Saved with `global_model` (`None`: `main`).
-    pub global_account: Option<String>,
     pub active_model: Option<String>,
     pub active_effort: Option<String>,
-    /// The focused thread's bound account (`main` for one never bound).
-    pub active_account: Option<String>,
     pub explicit_model: Option<String>,
     pub explicit_effort: Option<String>,
     pub explicit_mode: Option<PermissionMode>,
-    /// Checked by the caller against the resolved model's provider.
-    pub explicit_account: Option<String>,
 }
 
 /// Pure resolver for parentless new-thread defaults:
@@ -3145,12 +3027,6 @@ pub(crate) struct ParentlessInputs<'a> {
 /// 4. Effort picks explicit > project > global (> focused thread only when the
 ///    project has no provider/model override and did not fall back across
 ///    providers), skipping levels the resolved model's catalog rejects.
-/// 5. The account comes from the source the model came from, never
-///    defaulted on its own (docs/design/provider-accounts.md §2): an
-///    explicit one as given; an explicit model without one, and the
-///    fallback, the provider's current default (`None`, read when it
-///    binds); a saved default its saved account, else `main`; the focused
-///    thread its own. Only for a provider that keeps accounts.
 pub(crate) fn resolve_parentless_thread(
     inputs: ParentlessInputs<'_>,
     is_available: impl Fn(&str) -> bool,
@@ -3174,57 +3050,40 @@ pub(crate) fn resolve_parentless_thread(
         proj_model.as_deref().and_then(provider_of).or_else(|| inputs.project.provider.clone());
     let proj_sets_provider_or_model = proj_provider.is_some();
 
-    let main = || Some(crate::agent::accounts::MAIN.to_owned());
-    let saved_global = || inputs.global_account.clone().or_else(main);
-    let (provider, model, carry_active_effort, account) = if let Some(explicit) =
-        inputs.explicit_model
-    {
+    let (provider, model, carry_active_effort) = if let Some(explicit) = inputs.explicit_model {
         let qualified = qualify_model(explicit);
         let provider = provider_of(&qualified);
-        (provider, Some(qualified), !proj_sets_provider_or_model, inputs.explicit_account.clone())
+        (provider, Some(qualified), !proj_sets_provider_or_model)
     } else if let Some(ref p) = proj_provider {
         if is_available(p) {
             let model = proj_model.or_else(|| first_for(p));
-            (Some(p.clone()), model, false, inputs.project.account.clone().or_else(main))
+            (Some(p.clone()), model, false)
         } else {
             let fallback_global = inputs
                 .global_model
                 .clone()
                 .map(qualify_model)
                 .filter(|m| provider_of(m).is_some_and(|id| is_available(&id)));
-            let account = if fallback_global.is_some() { saved_global() } else { None };
             let model = fallback_global.or_else(&first_any);
             let provider = model.as_deref().and_then(provider_of);
-            (provider, model, false, account)
+            (provider, model, false)
         }
     } else {
-        let (candidate, account) = match (&inputs.global_model, &inputs.active_model) {
-            (Some(global), _) => (Some(global.clone()), saved_global()),
-            (None, Some(active)) => (Some(active.clone()), inputs.active_account.clone()),
-            (None, None) => (None, None),
-        };
-        let candidate = candidate.map(qualify_model);
+        let candidate =
+            inputs.global_model.clone().or_else(|| inputs.active_model.clone()).map(qualify_model);
         if candidate.as_deref().and_then(provider_of).is_some_and(|id| is_available(&id)) {
             let provider = candidate.as_deref().and_then(provider_of);
-            (provider, candidate, true, account)
+            (provider, candidate, true)
         } else {
             match first_any() {
                 Some(other) => {
                     let provider = provider_of(&other);
-                    (provider, Some(other), false, None)
+                    (provider, Some(other), false)
                 }
-                None => (None, None, true, None),
+                None => (None, None, true),
             }
         }
     };
-    // An explicit account goes with whatever model the next source gave;
-    // the caller checks it's that provider's. Never across providers
-    // otherwise: only one that keeps accounts gets one.
-    let account = match inputs.explicit_account {
-        Some(explicit) => Some(explicit),
-        None => account,
-    }
-    .filter(|_| provider.as_deref().is_some_and(crate::agent::accounts::keeps_accounts));
 
     let effort = if let Some(explicit) = inputs.explicit_effort {
         Some(explicit)
@@ -3242,7 +3101,7 @@ pub(crate) fn resolve_parentless_thread(
         candidates.into_iter().find(|e| effort_ok(model.as_deref(), e)).map(str::to_owned)
     };
 
-    ResolvedDefaults { provider, model, effort, mode, account }
+    ResolvedDefaults { provider, model, effort, mode }
 }
 
 /// Add the parent's rules a child doesn't already have, after its own.
@@ -3444,9 +3303,6 @@ fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
     }
     snapshot.outbox.clear();
     snapshot.in_flight.clear();
-    // Its own thread, on the account the original is bound to: a move the
-    // original is making stays the original's.
-    snapshot.account_move = None;
     snapshot.fork_pending = true;
     // The original stands for the import; a fork is a thread of its own.
     snapshot.imported = None;
@@ -3493,15 +3349,6 @@ fn cut_at(snapshot: &mut store::ThreadSnapshot, item: u64) -> Result<(), String>
             if let Some(ix) = snapshot.past_sessions.iter().position(|p| p.session == *session) {
                 let past = snapshot.past_sessions.drain(ix..).next();
                 if let Some(past) = past {
-                    // The account and folder that ran that part (§2): one
-                    // recorded before accounts ran on `main`.
-                    snapshot.account = past.account.or_else(|| {
-                        crate::agent::accounts::keeps_accounts(&past.provider)
-                            .then(|| crate::agent::accounts::MAIN.to_owned())
-                    });
-                    snapshot.account_revision = None;
-                    snapshot.knows_accounts = true;
-                    snapshot.session_dir = past.session_dir;
                     snapshot.provider = Some(past.provider);
                     snapshot.model = past.model;
                     snapshot.effort = past.effort;
@@ -3648,17 +3495,11 @@ mod tests {
         original.model = Some("hal.codex:gpt-5.5".into());
         original.session_id = Some("c1".into());
         original.effort = Some("ultra".into());
-        // Claude Code's Work account ran its first part; Codex's Main runs
-        // it now, in another folder.
-        let work_dir = std::path::PathBuf::from("/Users/me/.claude-work");
-        let mut original = original.with_account(Some("main".into()));
         original.past_sessions = vec![PastSession {
             provider: "hal.claude".into(),
             model: Some("hal.claude:opus".into()),
             effort: Some("high".into()),
             session: "s1".into(),
-            account: Some("work".into()),
-            session_dir: Some(work_dir.clone()),
         }];
         let bytes = store::encode_thread(&original.snapshot().unwrap()).unwrap();
         let mut original: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
@@ -3673,147 +3514,24 @@ mod tests {
                 turn_id: None,
             });
         }
-        let fork = |original: &store::ThreadSnapshot, item: u64| {
-            let bytes = serde_json::to_vec(original).unwrap();
+        let fork = |item: u64| {
+            let bytes = serde_json::to_vec(&original).unwrap();
             let mut fork: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
             as_fork(&mut fork, "T", 20);
             cut_at(&mut fork, item).map(|()| fork).unwrap()
         };
         // Claude's part goes back to Claude, with no handover in its past.
-        let before = fork(&original, 0);
+        let before = fork(0);
         assert_eq!(before.provider.as_deref(), Some("hal.claude"));
         assert_eq!(before.model.as_deref(), Some("hal.claude:opus"));
         assert_eq!(before.effort.as_deref(), Some("high"));
         assert_eq!(before.session_id.as_deref(), Some("s1"));
         assert!(before.past_sessions.is_empty());
-        // On the account and folder that ran it, not Codex's Main.
-        assert_eq!(before.account.as_deref(), Some("work"));
-        assert_eq!(before.session_dir.as_deref(), Some(work_dir.as_path()));
-        assert_eq!(before.account_revision, None);
-        let loaded = Thread::from_snapshot(before);
-        assert_eq!(loaded.account(), Some("work"));
-        // Codex's stays on Codex, on its account.
-        let after = fork(&original, 1);
+        // Codex's stays on Codex.
+        let after = fork(1);
         assert_eq!(after.provider.as_deref(), Some("hal.codex"));
         assert_eq!(after.session_id.as_deref(), Some("c1"));
         assert_eq!(after.past_sessions.len(), 1);
-        assert_eq!(after.account.as_deref(), Some("main"));
-        // A past session recorded before accounts ran on Main, folder
-        // unknown: never the account the thread is on now.
-        original.past_sessions[0].account = None;
-        original.past_sessions[0].session_dir = None;
-        original.account = Some("personal".into());
-        let old = fork(&original, 0);
-        assert_eq!(old.account.as_deref(), Some("main"));
-        assert_eq!(old.session_dir, None);
-    }
-
-    /// A fork made while its original moves to another account runs on the
-    /// account and folder the original is still bound to (the move commits
-    /// only once the destination resumes the session), and the move stays
-    /// the original's: whether it's under way, failed or being cancelled.
-    #[test]
-    fn a_fork_during_a_move_stays_on_the_source() {
-        use crate::thread::Item;
-        // Under way, failed, and cancelled (back to its own account).
-        let moves = [
-            serde_json::json!({"to": "work", "stage": "copying"}),
-            serde_json::json!({"to": "work", "stage": "copying", "failed": "its source is gone"}),
-            serde_json::json!({"to": "main", "stage": "retiring", "retiring": ["p-1"]}),
-        ];
-        for shape in moves {
-            let mut original = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
-            original.provider = Some("hal.claude".into());
-            original.model = Some("hal.claude:opus".into());
-            original.session_id = Some("s1".into());
-            let original = original.with_account(Some("main".into()));
-            let bytes = store::encode_thread(&original.snapshot().unwrap()).unwrap();
-            let mut original: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
-            let main_dir = std::path::PathBuf::from("/Users/me/.claude");
-            original.session_dir = Some(main_dir.clone());
-            original.move_op = 4;
-            let mut m = serde_json::json!({
-                "op": 4, "from": "main", "from_dir": main_dir, "revision": 2, "kind": "resume",
-            });
-            m.as_object_mut().unwrap().extend(shape.as_object().unwrap().clone());
-            original.account_move = Some(serde_json::from_value(m).unwrap());
-            original.items.push(Item {
-                id: 0,
-                kind: ItemKind::TurnEnd { result: Default::default(), turn_cost: None },
-                at: None,
-                fork_from: Some(ResumePoint::At { session: "s1".into(), at: "a1".into() }),
-                message: None,
-                git: None,
-                turn_id: None,
-            });
-            as_fork(&mut original, "T", 20);
-            cut_at(&mut original, 0).unwrap();
-            assert!(original.account_move.is_none(), "{shape}");
-            assert_eq!(original.account.as_deref(), Some("main"));
-            assert_eq!(original.session_dir.as_deref(), Some(main_dir.as_path()));
-            let loaded = Thread::from_snapshot(original);
-            assert_eq!(loaded.account(), Some("main"));
-            assert!(loaded.account_move().is_none());
-        }
-    }
-
-    /// §2: a sub-thread takes its parent's account for the parent's
-    /// provider; with a model of its own, the provider's current default
-    /// (left to bind); an account it names wins.
-    #[test]
-    fn a_child_takes_its_parents_account_unless_it_names_its_own() {
-        let app = gpui::TestAppContext::single();
-        crate::agent::accounts::publish_acked_for_test(
-            crate::agent::CLAUDE,
-            crate::agent::accounts::handshake_for_test(
-                1,
-                "main",
-                &[("main", "Main"), ("work", "Work"), ("personal", "Personal")],
-            ),
-        );
-        let dir = std::env::temp_dir().join(format!("hal-children-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        app.update(|cx| {
-            let state = cx.new(|cx| AppState::new(None, Index::default(), cx));
-            let start = |setup: NewThread, cx: &mut App| {
-                state.update(cx, |s, cx| s.start_thread_with(dir.clone(), None, setup, cx))
-            };
-            let parent = start(
-                NewThread {
-                    model: Some("hal.claude:opus".into()),
-                    account: Some("work".into()),
-                    ..Default::default()
-                },
-                cx,
-            );
-            assert_eq!(parent.read(cx).account(), Some("work"));
-            let of = |id: &str| Some(ThreadParent::Thread(id.to_owned()));
-            let parent_id = parent.read(cx).id.clone();
-            let child = start(NewThread { parent: of(&parent_id), ..Default::default() }, cx);
-            assert_eq!(child.read(cx).account(), Some("work"), "the parent's");
-            let own_model = start(
-                NewThread {
-                    parent: of(&parent_id),
-                    model: Some("hal.claude:sonnet".into()),
-                    ..Default::default()
-                },
-                cx,
-            );
-            assert_eq!(own_model.read(cx).account(), None, "the default, when it binds");
-            let named = start(
-                NewThread {
-                    parent: of(&parent_id),
-                    account: Some("personal".into()),
-                    ..Default::default()
-                },
-                cx,
-            );
-            assert_eq!(named.read(cx).account(), Some("personal"));
-            // The parent's binding doesn't move for any of them.
-            assert_eq!(parent.read(cx).account(), Some("work"));
-        });
-        crate::agent::accounts::forget_for_test(crate::agent::CLAUDE);
-        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -4210,126 +3928,12 @@ mod tests {
             global_model: None,
             global_effort: None,
             global_mode: PermissionMode::Auto,
-            global_account: None,
             active_model: None,
             active_effort: None,
-            active_account: None,
             explicit_model: None,
             explicit_effort: None,
             explicit_mode: None,
-            explicit_account: None,
         }
-    }
-
-    /// §2: the account comes from the source the model came from, one
-    /// test per winning source.
-    #[test]
-    fn the_account_comes_from_the_models_source() {
-        let both = ["hal.claude", "hal.codex"];
-        let none = crate::settings::ProjectSettings::default();
-        let work = || Some("work".to_owned());
-        // Explicit model and account: as given.
-        let r = test_resolve(
-            ParentlessInputs {
-                explicit_model: Some("hal.claude:claude-opus-5-5".into()),
-                explicit_account: work(),
-                ..inputs(&none)
-            },
-            &both,
-        );
-        assert_eq!(r.account, work());
-        // Explicit model without one: none yet, so it binds to the
-        // provider's current default when it binds.
-        let r = test_resolve(
-            ParentlessInputs {
-                explicit_model: Some("hal.claude:claude-opus-5-5".into()),
-                ..inputs(&none)
-            },
-            &both,
-        );
-        assert_eq!(r.account, None);
-        // A project saved as Claude · Work, and a request with no model:
-        // Work, whatever the default is.
-        let proj = crate::settings::ProjectSettings {
-            model: Some("hal.claude:claude-opus-5-5".into()),
-            account: work(),
-            ..Default::default()
-        };
-        let r = test_resolve(inputs(&proj), &both);
-        assert_eq!((r.model.as_deref(), r.account.clone()), (proj.model.as_deref(), work()));
-        // A saved default without an account is main (a saved omission).
-        let proj_main = crate::settings::ProjectSettings { account: None, ..proj };
-        assert_eq!(test_resolve(inputs(&proj_main), &both).account.as_deref(), Some("main"));
-        let r = test_resolve(
-            ParentlessInputs {
-                global_model: Some("hal.claude:claude-opus-5-5".into()),
-                ..inputs(&none)
-            },
-            &both,
-        );
-        assert_eq!(r.account.as_deref(), Some("main"));
-        let r = test_resolve(
-            ParentlessInputs {
-                global_model: Some("hal.claude:claude-opus-5-5".into()),
-                global_account: work(),
-                ..inputs(&none)
-            },
-            &both,
-        );
-        assert_eq!(r.account, work());
-        // The focused thread: its bound account.
-        let r = test_resolve(
-            ParentlessInputs {
-                active_model: Some("hal.claude:claude-opus-5-5".into()),
-                active_account: work(),
-                ..inputs(&none)
-            },
-            &both,
-        );
-        assert_eq!(r.account, work());
-        // The fallback: the current default, at binding.
-        let r = test_resolve(inputs(&none), &both);
-        assert_eq!((r.provider.as_deref(), r.account), (Some("hal.claude"), None));
-    }
-
-    /// An account is never carried to another provider: when the source's
-    /// provider is off, the account is resolved again for the one that
-    /// runs it, even where the same id exists there.
-    #[test]
-    fn an_account_never_crosses_providers() {
-        let proj = crate::settings::ProjectSettings {
-            model: Some("hal.claude:claude-opus-5-5".into()),
-            account: Some("work".into()),
-            ..Default::default()
-        };
-        // Claude is off: the first available provider, on its default.
-        let r = test_resolve(inputs(&proj), &["hal.codex"]);
-        assert_eq!((r.provider.as_deref(), r.account), (Some("hal.codex"), None));
-        // Off, with a saved global Codex default: that one's saved account.
-        let r = test_resolve(
-            ParentlessInputs { global_model: Some("hal.codex:gpt-5.4".into()), ..inputs(&proj) },
-            &["hal.codex"],
-        );
-        assert_eq!(r.account.as_deref(), Some("main"));
-        // A provider without accounts gets none, named or not.
-        let r = test_resolve(
-            ParentlessInputs {
-                explicit_model: Some("hal.local:qwen3".into()),
-                explicit_account: Some("work".into()),
-                ..inputs(&crate::settings::ProjectSettings::default())
-            },
-            &["hal.local"],
-        );
-        assert_eq!(r.account, None);
-        let r = test_resolve(
-            ParentlessInputs {
-                active_model: Some("hal.antigravity:gemini-pro".into()),
-                active_account: Some("main".into()),
-                ..inputs(&crate::settings::ProjectSettings::default())
-            },
-            &["hal.antigravity"],
-        );
-        assert_eq!(r.account, None);
     }
 
     #[test]
@@ -4615,7 +4219,6 @@ mod tests {
                 t.apply_project_defaults(
                     Some("hal.codex".into()),
                     Some("hal.codex:gpt-5.4".into()),
-                    None,
                     Some("high".into()),
                     true,
                     true,
@@ -4635,7 +4238,6 @@ mod tests {
                 t.apply_project_defaults(
                     Some("hal.claude".into()),
                     Some("hal.claude:claude-sonnet-4-6".into()),
-                    None,
                     Some("low".into()),
                     true,
                     true,
@@ -5266,122 +4868,7 @@ mod scratch_tests {
             let t = imported.read(cx);
             assert_ne!(t.cwd, theirs);
             assert!(t.scratch.is_some() && t.may_start_here());
-            // Bound to the account whose folder holds it, never the default.
-            assert_eq!(t.account(), Some(crate::agent::accounts::MAIN));
         });
-    }
-
-    /// An ordinary import (a store not marked for accounts, a provider
-    /// built before accounts) binds to main at once, end to end through
-    /// `import::create`, and marks nothing: neither the store nor the row.
-    #[test]
-    fn an_ordinary_import_binds_main_and_marks_nothing() {
-        use crate::agent::{self, accounts};
-        accounts::forget_for_test(agent::CLAUDE);
-        let project = std::env::temp_dir().join(format!("hal-import-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&project).unwrap();
-        let app = gpui::TestAppContext::single();
-        let state = fresh(&app);
-        app.update(|cx| cx.set_global(AppStateHandle(state.clone())));
-        let conversation: import::Conversation = serde_json::from_value(serde_json::json!({
-            "cwd": project, "items": [], "session": "abc",
-            "claude_config_dir": "/Users/me/.claude",
-        }))
-        .unwrap();
-        app.update(|cx| import::create("hal.import", "x", conversation, cx));
-        app.run_until_parked();
-        app.update(|cx| {
-            let imported = state
-                .read(cx)
-                .all_threads()
-                .find(|t| t.read(cx).imported.is_some())
-                .cloned()
-                .unwrap();
-            imported.update(cx, |t, _| {
-                assert_eq!(t.account(), Some(accounts::MAIN));
-                let write = t.encode_changes(true).unwrap();
-                let doc: serde_json::Value = serde_json::from_slice(&write.bytes).unwrap();
-                assert_ne!(doc["account_from_folder"], serde_json::json!(true));
-            });
-        });
-        assert!(!accounts::guarded(), "the store isn't marked");
-        drop(std::fs::remove_dir_all(&project));
-    }
-
-    /// An imported Claude session binds to the account whose folder holds
-    /// it, and resuming it never brings it over from another account's
-    /// folder (through a link too) or, once accounts were used, from a
-    /// folder that's no account's.
-    #[cfg(unix)]
-    #[test]
-    fn an_imported_session_stays_on_its_accounts_login() {
-        use crate::{
-            agent::{self, accounts},
-            claude::config_dir::{self, Resume, Sources},
-        };
-        let base = std::env::temp_dir().join(format!("hal-import-{}", uuid::Uuid::new_v4()));
-        let (main, work, alias, stray) =
-            (base.join("main"), base.join("work"), base.join("alias"), base.join("stray"));
-        for dir in [&main, &work, &stray] {
-            std::fs::create_dir_all(dir.join("projects/-x")).unwrap();
-        }
-        std::os::unix::fs::symlink(&work, &alias).unwrap();
-        std::fs::write(work.join("projects/-x/abc.jsonl"), "work's").unwrap();
-        std::fs::write(stray.join("projects/-x/abc.jsonl"), "another login's").unwrap();
-        let mut shake = accounts::handshake_for_test(
-            1,
-            accounts::MAIN,
-            &[(accounts::MAIN, "Main"), ("work", "Work")],
-        );
-        shake.list[0].dir = main.display().to_string();
-        shake.list[1].dir = work.display().to_string();
-        accounts::publish_acked_for_test(agent::CLAUDE, shake);
-
-        let app = gpui::TestAppContext::single();
-        let state = fresh(&app);
-        let import = |dir: &std::path::Path| {
-            let conversation: import::Conversation = serde_json::from_value(serde_json::json!({
-                "cwd": base, "items": [], "provider": agent::CLAUDE, "session": "abc",
-                "claude_config_dir": dir,
-            }))
-            .unwrap();
-            let origin =
-                ImportOrigin { plugin: "hal.import".into(), id: "x".into(), session: None };
-            let folder = ImportFolder { cwd: None, note: None };
-            let id = app.update(|cx| {
-                state.update(cx, |s, cx| s.import_thread(origin, conversation, folder, cx))
-            });
-            app.update(|cx| {
-                let thread = state.read(cx).thread(&id, cx).unwrap();
-                let t = thread.read(cx);
-                (t.account().map(str::to_owned), t.session_dir().map(Path::to_path_buf))
-            })
-        };
-        // What the thread's resume does, with its binding.
-        let resume = |account: &str, recorded: Option<PathBuf>| {
-            let target = accounts::folder_of(agent::CLAUDE, account).unwrap();
-            let others = accounts::other_folders(agent::CLAUDE, account);
-            let sources =
-                Sources { others: &others, strict: accounts::accounts_used(agent::CLAUDE) };
-            config_dir::prepare_resume("abc", recorded.as_deref(), &target, &sources).unwrap()
-        };
-
-        // From Work's folder: on Work, resumed in place.
-        let (account, recorded) = import(&work);
-        assert_eq!(account.as_deref(), Some("work"));
-        assert_eq!(resume("work", recorded), Resume::Ready);
-        // From Work's folder through a link: not matched, so main's, and
-        // its resume refuses Work's folder.
-        let (account, recorded) = import(&alias);
-        assert_eq!(account.as_deref(), Some(accounts::MAIN));
-        assert_eq!(resume(accounts::MAIN, recorded), Resume::OtherAccount(alias));
-        // From a folder that's no account's: held, nothing read.
-        let (account, recorded) = import(&stray);
-        assert_eq!(account.as_deref(), Some(accounts::MAIN));
-        assert_eq!(resume(accounts::MAIN, recorded), Resume::NoAccount(stray));
-        assert!(!main.join("projects/-x/abc.jsonl").exists(), "nothing came over to main");
-        accounts::forget_for_test(agent::CLAUDE);
-        drop(std::fs::remove_dir_all(&base));
     }
 
     #[test]

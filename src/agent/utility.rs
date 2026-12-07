@@ -17,53 +17,14 @@ pub struct Model {
     pub provider: String,
     pub model: String,
     pub utility: Option<super::protocol::Utility>,
-    /// The provider account it runs on (`None`: a provider without
-    /// accounts).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub account: Option<String>,
 }
 
-/// The saved choice (with its saved account), else the thread's provider.
-/// For a helper on a thread's content: an explicit pair wins, account
-/// included; a choice of the thread's provider without an account takes the
-/// thread's (`thread_account`), so the content stays on its account; one of
-/// another provider without an account, that provider's `main`; following
-/// the thread, the thread's (docs/design/provider-accounts.md §2).
-pub fn select(
-    choice: Option<&str>,
-    choice_account: Option<&str>,
-    provider: Option<&str>,
-    thread_account: Option<&str>,
-    cx: &App,
-) -> Option<Model> {
-    let account_for =
-        |p: &str, saved: Option<&str>| helper_account(p, saved, provider, thread_account);
-    let chosen = choice.and_then(|c| c.split_once(':')).and_then(|(p, m)| {
-        let model = plugins::utility_model(p, Some(m), cx)?;
-        Some(Model { account: account_for(p, choice_account), ..model })
-    });
-    chosen.or_else(|| {
-        let p = provider?;
-        let model = plugins::utility_model(p, None, cx)?;
-        Some(Model { account: account_for(p, None), ..model })
-    })
-}
-
-/// The account a helper on provider `p` runs on (§2 "The utility-model
-/// setting"): the one saved with the choice wins; with none, the thread's
-/// own when the helper runs on the thread's `provider`; else `p`'s main.
-/// None for a provider without accounts.
-fn helper_account(
-    p: &str,
-    saved: Option<&str>,
-    provider: Option<&str>,
-    thread_account: Option<&str>,
-) -> Option<String> {
-    if !super::accounts::keeps_accounts(p) {
-        return None;
-    }
-    let account = saved.or_else(|| thread_account.filter(|_| Some(p) == provider));
-    Some(account.unwrap_or(super::accounts::MAIN).to_owned())
+/// An available explicit choice wins. Automatic follows the thread’s provider.
+pub fn select(choice: Option<&str>, provider: Option<&str>, cx: &App) -> Option<Model> {
+    choice
+        .and_then(|c| c.split_once(':'))
+        .and_then(|(p, m)| plugins::utility_model(p, Some(m), cx))
+        .or_else(|| plugins::utility_model(provider?, None, cx))
 }
 
 pub fn title(
@@ -80,7 +41,6 @@ pub fn title(
             TITLE_PROMPT,
             excerpt,
             source,
-            model.account.clone(),
         )
         .ok()?;
         let result =
@@ -122,27 +82,7 @@ fn clean_title(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod title_tests {
-    use super::{clean_title, helper_account};
-
-    #[test]
-    fn helpers_run_on_the_threads_account_unless_one_was_chosen() {
-        let claude = Some("hal.claude");
-        // A Work thread, the setting naming Claude Code with Personal: Personal.
-        let chosen = helper_account("hal.claude", Some("personal"), claude, Some("work"));
-        assert_eq!(chosen.as_deref(), Some("personal"));
-        // With the setting's account left out: the thread's, Work.
-        assert_eq!(
-            helper_account("hal.claude", None, claude, Some("work")).as_deref(),
-            Some("work")
-        );
-        // Another provider's helper with none chosen: that provider's main.
-        assert_eq!(
-            helper_account("hal.codex", None, claude, Some("work")).as_deref(),
-            Some("main")
-        );
-        // Providers without accounts: none.
-        assert_eq!(helper_account("hal.local", Some("work"), claude, Some("work")), None);
-    }
+    use super::clean_title;
 
     #[test]
     fn cleans_model_output() {

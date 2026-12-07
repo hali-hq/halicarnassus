@@ -32,20 +32,9 @@ const REACHES_PLUGINS: [&str; 9] = [
 /// Files (or folders, ending in `/`) whose queues reach plugins only as
 /// host events, or not at all, with why.
 const HOST_EVENTS_ONLY: &[(&str, &str)] = &[
-    (
-        "src/agent/accounts.rs",
-        "the host's own account checks: the launch folder check, acks and their retries \
-         reach the provider only by call_as_host (Local), and redraw through \
-         providers_changed; Settings' add goes as the host's reserved call",
-    ),
-    (
-        "src/agent/accounts/settings.rs",
-        "Settings' account changes: the user's own gesture is checked when the provider's panel \
-         asks, before the effect; the change and its outcome reach that provider only by \
-         call_as_host",
-    ),
     ("src/agent/utility.rs", "titling a thread: no plugin decision"),
     ("src/app_state.rs", "the app's own state: reaches plugins as host events"),
+    ("src/claude/config_dir.rs", "Claude's config folders found: a Settings redraw only"),
     ("src/data_folder.rs", "the profile reset prompt: the host's own"),
     ("src/dev.rs", "test hooks"),
     ("src/dev_terminals.rs", "the app's own terminal windows: no plugin decision"),
@@ -59,11 +48,6 @@ const HOST_EVENTS_ONLY: &[(&str, &str)] = &[
     ("src/skills.rs", "the skills index: no plugin call"),
     ("src/stall.rs", "the stall watchdog: no plugin call"),
     ("src/thread.rs", "an agent thread's own work: reaches plugins as host events"),
-    (
-        "src/thread/account_move.rs",
-        "a thread's move to another account: its copy, retries and process exits are the \
-         host's own, and its new session starts through the thread's start",
-    ),
     ("src/ui/", "drawing and loading images, files and pages (webview aside): no plugin decision"),
     ("src/updater.rs", "updates: the host's own"),
 ];

@@ -47,12 +47,8 @@ const MAX_MEMORY: u64 = 1 << 30;
 #[derive(Debug)]
 pub enum Effect {
     EnsureProject(PathBuf),
-    /// (folder, provider, account: none for what `project::account_key`
-    /// resolves).
-    ProbeCommands(PathBuf, String, Option<String>),
-    /// (folder, provider generation, account, commands, skills): a probe's
-    /// report, for the account it named.
-    ProjectCommands(PathBuf, u64, Option<String>, Vec<crate::agent::CommandInfo>, Vec<String>),
+    ProbeCommands(PathBuf, String),
+    ProjectCommands(PathBuf, u64, Vec<crate::agent::CommandInfo>, Vec<String>),
     SelectThread(String),
     NewThread(Option<String>),
     /// A new thread for a pane of its own (never one already on screen).
@@ -105,15 +101,9 @@ pub enum Effect {
         item: u64,
         fork: String,
     },
-    /// (thread, model, account, whether it may hand a bound thread over or
-    /// move it to another account: see `HostState::picks_for_the_user`).
-    SetModel(String, Option<String>, Option<String>, crate::thread::Handover),
-    /// Ack a provider's accounts (`agent::accounts::send_ack`).
-    AccountsAck(crate::agent::accounts::Ack),
-    /// A change to a provider's own accounts the user asked for in its
-    /// Settings panel, checked as theirs: (provider, change).
-    ChangeAccounts(String, crate::agent::accounts::settings::Change),
+    SetModel(String, Option<String>),
     SetEffort(String, Option<String>),
+    SetAccount(String, Option<String>),
     RenameThread(String, String),
     SetThreadBackground(String, bool),
     SetMode(String, t::PermissionMode),
@@ -911,9 +901,7 @@ mod tests {
     /// A plugin built against the WIT of 2026-12-01, before remote threads
     /// (rebuilt 2026-12-02 when `surface-info` gained `computers`, T-tekg,
     /// and again when `style` gained `line-clamp`, T-xob0, and on 2026-12-04
-    /// when `surface-info` gained `listed`, and on 2026-12-06 when
-    /// `thread-info`, `thread-options`, `thread-defaults`,
-    /// `project-settings` and `remote-model` gained `account`, #438)
+    /// when `surface-info` gained `listed`)
     /// (`fixtures/compat_probe/`, kept compiled): the host must still link
     /// it, hand it events and take its calls. Additions to the WIT that
     /// change an existing record, variant or function break this.

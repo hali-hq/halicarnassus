@@ -311,7 +311,16 @@ fn commit_frame(window: &mut Window, cx: &mut App) {
     if frame.views == screen.views && !layout_said_changed {
         return;
     }
+    // Claude Settings shows its folder picker inline. Refresh its quick picks
+    // when the section appears, including a return to a cached Settings view.
+    let claude_settings =
+        |v: &ViewRecord| v.plugin == crate::agent::CLAUDE && v.surface == "settings";
+    let opened_folder_picker =
+        frame.views.iter().any(claude_settings) && !screen.views.iter().any(claude_settings);
     screen.views = frame.views;
+    if opened_folder_picker {
+        crate::claude::config_dir::refresh_found(cx);
+    }
     // Remote threads are followed while a view shows them.
     let shown = view_references(cx);
     crate::computers::views_shown(shown.iter().map(String::as_str), cx);
@@ -591,23 +600,6 @@ fn lineage(views: &[ViewRecord], mut id: u64) -> Vec<u64> {
         id = parent;
     }
     out
-}
-
-/// View `id` and the views around it, innermost first, as of the last
-/// finished frame: (plugin, surface) each. Empty for a view not drawn.
-pub fn ancestry(id: u64, cx: &App) -> Vec<(String, String)> {
-    let Some(screen) = cx.try_global::<Screen>() else { return Vec::new() };
-    lineage(&screen.views, id)
-        .into_iter()
-        .filter_map(|id| screen.views.iter().find(|v| v.id == id))
-        .map(|v| (v.plugin.to_string(), v.surface.to_string()))
-        .collect()
-}
-
-/// Set the last frame's views (tests).
-#[cfg(test)]
-pub fn set_views_for_test(views: Vec<ViewRecord>, cx: &mut App) {
-    cx.default_global::<Screen>().views = views;
 }
 
 /// The thread a view shows, or the nearest ancestor that shows one.

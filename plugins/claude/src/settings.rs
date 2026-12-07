@@ -5,8 +5,11 @@ use hal_sdk::{
     *,
 };
 
-use super::{accounts::Registry, accounts_ui::AccountsUi};
+use super::accounts::Accounts;
 
+const NAME_INPUT: &str = "account-name";
+const DIR_INPUT: &str = "account-dir";
+const RENAME_INPUT: &str = "account-rename";
 /// Compacting idle threads before Claude's cache expires: its own plugin,
 /// whose panel the Claude section shows under Prompt cache.
 const IDLE_COMPACT: &str = "hal.idle-compact";
@@ -31,8 +34,13 @@ pub(super) const AUTO_COMPACT: token_setting::Spec = token_setting::Spec {
 pub(super) struct Settings {
     /// The auto-compact window, applied to sessions started after it changes.
     pub(super) compact: TokenSetting,
-    /// The Accounts section.
-    pub(super) accounts: AccountsUi,
+    /// What's typed for a new account: its name and folder.
+    new_name: String,
+    new_dir: String,
+    /// Why the last account couldn't be added.
+    add_error: Option<String>,
+    /// The account being renamed, and its name as typed.
+    renaming: Option<(String, String)>,
     /// Why the last prompt cache change wasn't saved.
     cache_error: Option<String>,
     /// Why turning Claude Code off was refused (the last provider on).
@@ -43,7 +51,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             compact: TokenSetting::new(AUTO_COMPACT),
-            accounts: AccountsUi::default(),
+            new_name: String::new(),
+            new_dir: String::new(),
+            add_error: None,
+            renaming: None,
             cache_error: None,
             claude_off_error: None,
         }
@@ -59,11 +70,7 @@ pub(super) fn manifest(builder: ManifestBuilder) -> ManifestBuilder {
             "Usage allowance",
             "claude quota limit allowance remaining session week reset",
         )
-        .setting(
-            "accounts",
-            "Claude accounts",
-            "account accounts login sign in profile CLAUDE_CONFIG_DIR config folder work personal",
-        )
+        .setting("accounts", "Accounts", "account login profile config folder CLAUDE_CONFIG_DIR")
         .setting(
             "auto-compact",
             "Auto-compact",
@@ -84,25 +91,165 @@ pub(super) fn manifest(builder: ManifestBuilder) -> ManifestBuilder {
 }
 
 impl Settings {
-    pub(super) fn handle(&mut self, event: &UiEvent, view: Option<u64>) -> bool {
-        if self.compact.handle(event) != Handled::No || self.accounts.handle(event, view) {
+    pub(super) fn handle(&mut self, event: &UiEvent) -> bool {
+        if self.compact.handle(event) != Handled::No {
             return true;
         }
-        let UiEvent::Action(a) = event else { return false };
+        let a = match event {
+            UiEvent::InputChanged(state) => {
+                match state.id.as_str() {
+                    NAME_INPUT => self.new_name.clone_from(&state.text),
+                    DIR_INPUT => self.new_dir.clone_from(&state.text),
+                    RENAME_INPUT => {
+                        if let Some((_, name)) = &mut self.renaming {
+                            name.clone_from(&state.text);
+                        }
+                    }
+                    _ => return false,
+                }
+                self.add_error = None;
+                return true;
+            }
+            UiEvent::InputSubmit(state) => {
+                match state.id.as_str() {
+                    NAME_INPUT | DIR_INPUT => self.add_account(),
+                    RENAME_INPUT => self.finish_rename(),
+                    _ => return false,
+                }
+                return true;
+            }
+            UiEvent::Action(a) => a,
+            _ => return false,
+        };
         let (name, arg) = a.split_once(':').unwrap_or((a.as_str(), ""));
         match name {
             "prompt-cache" => self.cache_error = host::set_prompt_cache_1h(arg == "1h").err(),
+            "account-add" => self.add_account(),
+            "account-default" => {
+                let mut accounts = Accounts::load();
+                arg.clone_into(&mut accounts.default);
+                accounts.save();
+            }
+            "account-remove" => {
+                let mut accounts = Accounts::load();
+                accounts.remove(arg);
+                accounts.save();
+            }
+            "account-rename" => {
+                let accounts = Accounts::load();
+                let name = accounts.resolve(Some(arg)).map(|a| a.name.clone()).unwrap_or_default();
+                self.renaming = Some((arg.to_owned(), name.clone()));
+                host::set_input_text(RENAME_INPUT, &name);
+            }
+            "account-rename-save" => self.finish_rename(),
+            "account-rename-cancel" => self.renaming = None,
             _ => return false,
         }
         true
     }
-    pub(super) fn render(
-        &self,
-        hl: Option<&str>,
-        claude_on: bool,
-        accounts: &Registry,
-        view: u64,
-    ) -> El {
+
+    fn add_account(&mut self) {
+        let mut accounts = Accounts::load();
+        match accounts.add(&self.new_name, &self.new_dir) {
+            Ok(()) => {
+                accounts.save();
+                self.new_name.clear();
+                self.new_dir.clear();
+                host::set_input_text(NAME_INPUT, "");
+                host::set_input_text(DIR_INPUT, "");
+            }
+            Err(err) => self.add_error = Some(err),
+        }
+    }
+
+    fn finish_rename(&mut self) {
+        if let Some((id, name)) = self.renaming.take() {
+            let mut accounts = Accounts::load();
+            accounts.rename(&id, &name);
+            accounts.save();
+        }
+    }
+
+    /// Each account: its initials, name and folder, and what can be done
+    /// with it; then a row to add one.
+    fn accounts(&self) -> El {
+        let accounts = Accounts::load();
+        let rows = accounts.list.iter().map(|a| {
+            let is_default = a.id == accounts.default;
+            let renaming = self.renaming.as_ref().is_some_and(|(id, _)| *id == a.id);
+            let label = if renaming {
+                div().flex_1().min_w_0().child(field(text_input(RENAME_INPUT, "Name").max_lines(1)))
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_row()
+                            .gap(6.)
+                            .items_center()
+                            .child(text(a.name.clone()).text_sm().truncate())
+                            .when(is_default, |d| {
+                                d.child(text("default").text_xs().text_color("text-faint"))
+                            }),
+                    )
+                    .child(text(a.dir.clone()).text_xs().mono().text_color("text-muted").truncate())
+            };
+            let buttons = if renaming {
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .child(primary_button("Save").on_click("account-rename-save"))
+                    .child(button("Cancel").on_click("account-rename-cancel"))
+            } else {
+                div()
+                    .flex_row()
+                    .gap(6.)
+                    .when(!is_default, |d| {
+                        d.child(button("Make default").on_click(action("account-default", &a.id)))
+                    })
+                    .child(button("Rename").on_click(action("account-rename", &a.id)))
+                    .child(button("Remove").on_click(action("account-remove", &a.id)))
+            };
+            div()
+                .flex_row()
+                .items_center()
+                .gap(10.)
+                .px(10.)
+                .py(8.)
+                .rounded(8.)
+                .border_1()
+                .border_color("border")
+                .child(ui::account_badge(a.initials.clone()))
+                .child(label)
+                .child(buttons)
+        });
+        let can_add = !self.new_name.trim().is_empty() && !self.new_dir.trim().is_empty();
+        div()
+            .flex_col()
+            .gap(6.)
+            .children(rows)
+            .child(
+                div()
+                    .flex_row()
+                    .items_center()
+                    .gap(8.)
+                    .child(div().w(140.).child(field(text_input(NAME_INPUT, "Name").max_lines(1))))
+                    .child(div().flex_1().min_w_0().child(field(
+                        text_input(DIR_INPUT, "Folder, e.g. ~/.claude-work").max_lines(1),
+                    )))
+                    .child(
+                        primary_button("Add")
+                            .when(!can_add, |d| d.opacity(0.5))
+                            .on_click("account-add"),
+                    ),
+            )
+            .when_some(self.add_error.clone(), |d, err| {
+                d.child(text(err).text_xs().text_color("danger"))
+            })
+    }
+    pub(super) fn render(&self, hl: Option<&str>, claude_on: bool) -> El {
         let one_hour = host::kv_get("cache-1h").as_deref() == Some("on");
         div()
             .size_full()
@@ -152,7 +299,14 @@ impl Settings {
                 let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
                 d.child(mount(panel, "models", props).h_auto().flex_none()).child(div().h(6.))
             })
-            .child(self.accounts.render(accounts, hl == Some("accounts"), view))
+            .child(settings_heading("Accounts", hl == Some("accounts")))
+            .child(note(
+                "Each account is a Claude Code config folder (CLAUDE_CONFIG_DIR) with its own \
+                 login, settings and sessions. New threads start on the default; pick another \
+                 in the model menu. To log in to a new folder, run \
+                 `CLAUDE_CONFIG_DIR=<folder> claude` in a terminal.",
+            ))
+            .child(self.accounts())
             .child(div().h(6.))
             .child(settings_heading("Auto-compact", hl == Some("auto-compact")))
             .child(note(
@@ -218,4 +372,16 @@ fn choice(on: bool, act: String) -> El {
 
 fn note(body: &str) -> El {
     text(body).text_xs().text_color("text-muted")
+}
+
+fn field(input: El) -> El {
+    div()
+        .px(10.)
+        .py(8.)
+        .rounded(8.)
+        .bg("surface")
+        .border_1()
+        .border_color("border-strong")
+        .text_sm()
+        .child(input)
 }

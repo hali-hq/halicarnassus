@@ -169,9 +169,6 @@ fn main() {
         highlight::warm_up();
         ui::fonts::register(cx);
         watcher::init(cx);
-        // Before threads adopt their processes: one handed over with no
-        // login is pinned to one only if no save was in flight.
-        handoff::restore_accounts_settling();
         let state = cx.new(|cx| app_state::AppState::new(explicit, index, cx));
         handoff::mark("threads loaded");
         cx.set_global(app_state::AppStateHandle(state.clone()));
@@ -182,7 +179,6 @@ fn main() {
             project::ensure(&path, cx);
         }
         agent::plugins::init(cx);
-        agent::accounts::init(cx);
         plugins::init(cx);
         if headless {
             handoff::dismiss_legacy_curtain();

@@ -21,6 +21,7 @@ use hal_sdk::{
     *,
 };
 
+mod accounts;
 mod model_menu;
 mod project;
 mod remote;
@@ -90,6 +91,8 @@ const MODES: [(PermissionMode, &str, &str); 5] = [
 
 #[derive(Default)]
 struct Composer {
+    /// Claude's accounts as last published (read again when they change).
+    accounts: accounts::Accounts,
     threads: HashMap<String, ThreadState>,
     /// The open toolbar menu, and the thread whose composer it belongs to.
     menu: Option<(String, Menu)>,
@@ -123,8 +126,8 @@ struct Composer {
     /// Open model menu filter state (see `model_menu`).
     model_menu: FilterMenu,
     /// The model menu is asking whether to hand a thread over to another
-    /// provider's model (see `model_menu`).
-    handover: Option<model_menu::HandoverQuestion>,
+    /// provider's model: the thread and the model (see `model_menu`).
+    handover: Option<(String, String)>,
     /// The id of the next `import-attachments` call (see [`Imports`]).
     next_import: u64,
     /// Setup threads start in the background and may first be opened on a later launch.
@@ -469,6 +472,7 @@ impl Plugin for Composer {
         {
             *self = saved;
         }
+        self.accounts = accounts::Accounts::load();
         self.worktree.default_new = worktree::load_default();
         self.setup_drafts = util::restore(host::kv_get("setup-drafts")).unwrap_or_default();
         worktree::cleanup_old_jobs();
@@ -498,17 +502,6 @@ impl Plugin for Composer {
         if method == "show-model" || method == "hide-model" {
             let [id] = args.as_slice() else { return Err(format!("Usage: {method} <model id>")) };
             set_model_shown(id, method == "show-model");
-            return Ok(String::new());
-        }
-        // The host asks whether to hand a thread over (`ask-handover
-        // <thread> <model> [<account>]`, which only the host may call).
-        if method == "ask-handover" {
-            let (thread, model, account) = match args.as_slice() {
-                [thread, model] => (thread, model, None),
-                [thread, model, account] => (thread, model, Some(account.as_str())),
-                _ => return Err("Usage: ask-handover <thread> <model> [<account>]".into()),
-            };
-            self.ask_handover(thread, model, account);
             return Ok(String::new());
         }
         // The greeting's project name was clicked (`conversation`).
@@ -759,6 +752,9 @@ impl Plugin for Composer {
 
     fn on_host_event(&mut self, event: HostEvent) {
         match event {
+            HostEvent::ChannelChanged(name) if name == accounts::CHANNEL => {
+                self.accounts = accounts::Accounts::load();
+            }
             HostEvent::KeybindingsChanged | HostEvent::PluginsChanged => self.keys.loaded = false,
             HostEvent::FocusChanged(Some(view)) => {
                 if let Some(pane) = pane_of(view) {
@@ -902,10 +898,7 @@ impl Composer {
             // What new threads start with (Settings).
             Interest::all(Topic::Settings),
             // Paired computers' names/states for the read-only remote composer.
-            Interest::channels([
-                hal_sdk::remote::SERVERS_CHANNEL,
-                hal_sdk::agent::ACCOUNTS_CHANNEL,
-            ]),
+            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, accounts::CHANNEL]),
         ]);
     }
 
@@ -1042,9 +1035,7 @@ impl Composer {
     /// Close any open toolbar or greeting menu and reset filter states.
     pub(crate) fn close_menus(&mut self) {
         self.menu = None;
-        if let Some(question) = self.handover.take() {
-            model_menu::withdraw_handover(&question);
-        }
+        self.handover = None;
         self.model_menu.close();
         self.project_menu.close();
         self.worktree.menu.close();
@@ -1257,14 +1248,7 @@ impl Composer {
                 let mut d = host::new_thread_defaults();
                 let value = Some(arg.to_owned()).filter(|v| !v.is_empty());
                 match name {
-                    "default-model" => {
-                        // The account went with the old model: never carried
-                        // to another (the model menu sets the pair).
-                        if d.model != value {
-                            d.account = None;
-                        }
-                        d.model = value;
-                    }
+                    "default-model" => d.model = value,
                     "default-effort" => d.effort = value,
                     _ => {
                         d.mode = value.and_then(|v| {
@@ -1416,25 +1400,7 @@ impl Composer {
                     && let Some(info) = host::thread(&thread)
                     && !arg.is_empty()
                 {
-                    self.pick_model(&thread, &info, arg, None);
-                }
-            }
-            // "model-account:<account> <model>": a row of a provider with
-            // several accounts.
-            "model-account" => {
-                if let Some((thread, _)) = self.menu.clone()
-                    && let Some(info) = host::thread(&thread)
-                    && let Some((account, model)) = arg.split_once(' ')
-                    && !account.is_empty()
-                    && !model.is_empty()
-                {
-                    self.pick_model(&thread, &info, model, Some(account));
-                }
-            }
-            // "Hand over": the question's answer.
-            "handover-answer" => {
-                if let Some((thread, _)) = self.menu.clone() {
-                    self.answer_handover(&thread);
+                    self.pick_model(&thread, &info, arg);
                 }
             }
             // Back from the handover question to the models.
@@ -2424,30 +2390,19 @@ impl Composer {
             let eff = pinned_effort(info, &models).map(|e| effort_label(&e));
             (id, label, eff)
         };
-        // The account, where its provider has several (or it was removed):
-        // "Opus 5.5 · Work", its badge beside the provider's icon. This
-        // computer's accounts only: a remote thread's are that computer's.
-        let account = if is_remote {
-            None
-        } else {
-            let provider = selected_model
-                .as_deref()
-                .and_then(|id| PROVIDERS.with(|p| p.borrow().provider_id(id).map(str::to_owned)))
-                .or_else(|| host::thread_provider(thread));
-            hal_sdk::accounts::shown(
-                info.account.as_ref(),
-                provider.as_deref(),
-                &hal_sdk::accounts::views(),
-            )
-        };
-        let model_label = match &account {
-            Some(account) => format!("{model_label} · {}", account.label()),
-            None => model_label,
-        };
         let model = match &effort {
             Some(effort) => format!("{model_label} · {effort}"),
             None => model_label.clone(),
         };
+        // The Claude account it runs on, once there's more than one.
+        let account = (!is_remote
+            && selected_model.as_deref().is_none_or(|m| provider_of(m) == CLAUDE))
+        .then_some(&self.accounts)
+        .filter(|a| a.several())
+        .and_then(|a| {
+            let named = host::thread_account(thread);
+            a.resolve(named.as_deref()).map(|a| (a.initials.clone(), a.name.clone()))
+        });
         let model_glyph = if is_remote {
             // The server's model, by the provider its id names; nothing of
             // this computer's providers.
@@ -2552,7 +2507,6 @@ impl Composer {
                 d.child(
                     ui::menu_trigger(if icons_only { String::new() } else { model_label })
                         .icon(model_glyph)
-                        .badge(account.as_ref().map(hal_sdk::accounts::badge))
                         .suffix(
                             effort
                                 .map(|e| if icons_only { e } else { format!("· {e}") })
@@ -2568,6 +2522,13 @@ impl Composer {
                         .when(icons_only, |d| d.flex_none())
                         .when(!icons_only, |d| d.min_w(84.)),
                 )
+                .when_some(account, |d, (initials, name)| {
+                    d.child(
+                        ui::account_badge(initials)
+                            .tooltip(format!("Claude account: {name}"))
+                            .on_click(format!("menu:model:{thread}")),
+                    )
+                })
                 .child(
                     ui::menu_trigger(if tight { String::new() } else { (*mode_label).to_owned() })
                         .icon("shield")

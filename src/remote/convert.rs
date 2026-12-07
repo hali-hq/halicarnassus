@@ -295,12 +295,11 @@ fn summary(
         None => (None, None, Vec::new()),
     };
     // As `effective_provider`, from the model already looked up.
-    let provider_id = t
+    let provider = t
         .provider
         .clone()
-        .or_else(|| t.awaited_provider().map(str::to_owned))
-        .or_else(|| model.as_deref().and_then(crate::agent::plugins::provider_of));
-    let provider = provider_id.as_deref().map(|id| crate::agent::plugins::name(Some(id)));
+        .or_else(|| model.as_deref().and_then(crate::agent::plugins::provider_of))
+        .map(|id| crate::agent::plugins::name(Some(&id)));
     proto::ThreadSummary {
         id: t.id.clone(),
         title: t.title.as_ref().map(ToString::to_string),
@@ -329,9 +328,7 @@ fn summary(
         effort: t.effort.clone(),
         effort_levels,
         provider,
-        started: t.is_bound(),
-        binding: t.binding_gen(),
-        provider_id,
+        started: t.has_started(),
         mode: Some(mode(t.mode)),
         context: t.context.as_ref().map(context),
         outbox: t.outbox.iter().map(outgoing).collect(),
@@ -551,8 +548,6 @@ pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
         effort_levels: Vec::new(),
         provider: None,
         started: false,
-        binding: 0,
-        provider_id: None,
         mode: None,
         context: None,
         outbox: Vec::new(),

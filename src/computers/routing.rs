@@ -386,10 +386,8 @@ pub fn info(thread: Remote, cx: &App) -> Option<t::ThreadInfo> {
         pending_question: s.pending_question,
         plugin_source: None,
         // Its session lives on that computer, which doesn't name it. An
-        // empty one says it's bound there (it holds conversation: a
-        // session, a recap waiting, past sessions, held messages or a
-        // message of the user's), so another provider's model is a
-        // handover.
+        // empty one says it has one: the composer then asks before handing
+        // it over to another provider.
         session_id: s.started.then(String::new),
         outbox: s
             .outbox
@@ -412,8 +410,6 @@ pub fn info(thread: Remote, cx: &App) -> Option<t::ThreadInfo> {
         instructions: None,
         rules: t::PermissionRules { allow: Vec::new(), deny: Vec::new(), ask: Vec::new() },
         background: s.background,
-        // Its owner's account, by name, once it says (#450).
-        account: None,
     })
 }
 
@@ -616,7 +612,7 @@ fn effect_thread(effect: &Effect) -> Option<&str> {
         | Effect::Unqueue(id, _)
         | Effect::SendQueued(id, _)
         | Effect::ForkThread(id)
-        | Effect::SetModel(id, ..)
+        | Effect::SetModel(id, _)
         | Effect::SetEffort(id, _)
         | Effect::RenameThread(id, _)
         | Effect::SetThreadBackground(id, _)
@@ -672,7 +668,7 @@ fn effect_paths(effect: &Effect) -> Vec<&str> {
     }
     match effect {
         Effect::EnsureProject(p)
-        | Effect::ProbeCommands(p, ..)
+        | Effect::ProbeCommands(p, _)
         | Effect::ProjectCommands(p, ..)
         | Effect::MoveProject(p, _)
         | Effect::RemoveProject(p)
@@ -772,17 +768,8 @@ pub fn apply(plugin: &str, effect: &Effect, cx: &mut App) {
         }
         Effect::Interrupt(_) => actions::interrupt(remote, cx),
         Effect::Unqueue(_, message) => actions::unqueue(remote, *message, cx),
-        // Naming an account there needs that computer to say it takes one
-        // (#450): until then, no account choice is sent without it.
-        Effect::SetModel(_, _, Some(account), _) => {
-            plugin_log!(
-                plugin,
-                "[remote] picking the account {account} isn't available for threads on other \
-                 computers yet: dropped ({qualified})"
-            );
-        }
-        Effect::SetModel(_, model, None, handover) => {
-            actions::set(plugin, remote, Setting::Model(model.clone(), *handover), cx);
+        Effect::SetModel(_, model) => {
+            actions::set(plugin, remote, Setting::Model(model.clone()), cx)
         }
         Effect::SetEffort(_, effort) => {
             actions::set(plugin, remote, Setting::Effort(effort.clone()), cx);

@@ -712,9 +712,7 @@ impl MiniAgent {
     }
 
     /// Send `message` (`question` is what the user typed) to today's thread
-    /// for `model`'s provider and the account saved with it, starting it if
-    /// need be, and note the order. A question never goes to a thread on
-    /// another account than the one chosen for it.
+    /// for `model`'s provider, starting it if need be, and note the order.
     /// `escalated`: a local model's escalation, sent to the hand-over model.
     fn ask(
         &mut self,
@@ -732,50 +730,24 @@ impl MiniAgent {
             .and_then(|m| models::Providers::load().provider_id(m))
             .ok_or("The selected model has no provider.")?
             .to_owned();
-        // The account it goes to, as the host resolves it: the one saved
-        // with the mini-agent's model (whatever state its provider is in:
-        // a start the provider can't take is refused, never moved to
-        // `main`), else `main` for a provider that keeps accounts, else
-        // none.
-        let account = host::mini_agent_model_account(Some(&provider));
-        let keeps_accounts = account.is_some();
-        let slot = flow::slot(&provider, account.as_deref());
         let mut day = self.day_for_sending(&key);
-        // The day's thread for that pair, if it's still on that very
-        // provider and account (it may have been handed over since).
-        let existing = day.thread(&slot).cloned().filter(|thread| {
-            let info = host::thread(thread);
-            let bound = info.as_ref().map(|info| flow::Bound {
-                provider: info
-                    .model
-                    .as_deref()
-                    .and_then(|m| models::Providers::load().provider_id(m)),
-                account: info
-                    .account
-                    .as_ref()
-                    .map(|a| (a.provider.as_str(), a.id.as_str(), a.removed)),
-            });
-            flow::reusable(bound.as_ref(), &provider, keeps_accounts, account.as_deref())
-        });
         // Which of its thread's exchanges this question will be: past every
         // one there, and every one asked (the newest may not be in yet).
-        let index = match existing.clone() {
+        let index = match day.thread(&provider).cloned() {
             Some(thread) => {
                 let there = self.exchanges(&thread, usize::MAX).0;
                 let there = there.iter().filter(|e| e.is_question()).count();
-                there.max(day.next_index(&slot))
+                there.max(day.next_index(&provider))
             }
             None => 0,
         };
-        let thread = match existing {
+        let thread = match day.thread(&provider).cloned() {
             Some(thread) => {
                 // The setting may have changed since, or ⌥M picked another
                 // model for the last question only.
                 if let Some(info) = host::thread(&thread) {
-                    // With its own account, on its own provider: never a
-                    // handover, so nothing to confirm or refuse.
                     if info.model != model {
-                        host::set_model_account(&thread, model.as_deref(), account.as_deref());
+                        host::set_model(&thread, model.as_deref());
                     }
                     if info.effort != effort {
                         host::set_effort(&thread, effort.as_deref());
@@ -794,8 +766,8 @@ impl MiniAgent {
                 thread
             }
             None => {
-                let id = self.start_thread(today, &provider, account, message, model, effort)?;
-                day.threads.insert(slot.clone(), id.clone());
+                let id = self.start_thread(today, &provider, message, model, effort)?;
+                day.threads.insert(provider.clone(), id.clone());
                 // The sidebar lists each day's first thread.
                 if !self.days.contains_key(&key) {
                     self.days.insert(key.clone(), id.clone());
@@ -812,7 +784,7 @@ impl MiniAgent {
         }
         let index = Some(u64::try_from(index).unwrap_or(u64::MAX));
         day.asked.push(flow::Asked {
-            provider: slot,
+            provider,
             escalated,
             question: question.to_owned(),
             index,
@@ -822,13 +794,11 @@ impl MiniAgent {
         Ok(())
     }
 
-    /// Start today's thread on `provider` (on `account`, if one was
-    /// resolved) with its first message.
+    /// Start today's thread on `provider` with its first message.
     fn start_thread(
         &self,
         today: i64,
         provider: &str,
-        account: Option<String>,
         message: &str,
         model: Option<String>,
         effort: Option<String>,
@@ -841,7 +811,6 @@ impl MiniAgent {
         };
         let suffix = format!(" · {}", models::Providers::load().name(provider).unwrap_or(provider));
         let options = ThreadOptions {
-            account,
             model,
             effort,
             mode: Some(PermissionMode::Ask),

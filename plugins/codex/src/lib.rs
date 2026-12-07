@@ -532,8 +532,6 @@ fn provide(
 ) {
     let info = ProviderInfo {
         model_prefixes: Vec::new(),
-        // No accounts here yet (#438 stage 1 is Claude Code's).
-        accounts: None,
         loading,
         utility: Some(agent::Utility::AfterTurn),
         fast_model: models

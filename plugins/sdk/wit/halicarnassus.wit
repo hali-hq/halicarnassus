@@ -1391,13 +1391,6 @@ interface types {
         /// Start in background mode (mutes finished/error alerts and unseen
         /// badges; inherited from a background parent thread).
         background: bool,
-        /// The account of the model's provider to run on (an id `models`
-        /// lists, Claude Code and Codex only), set with the model so it
-        /// can't race the first prompt. A start naming an account the
-        /// provider doesn't have is refused. None: the provider's current
-        /// default with an explicit `model`, otherwise whatever the model
-        /// came from says (a parent's account, a saved default's).
-        account: option<string>,
     }
 
     /// A thread put away with `archive-thread`: out of its project's list,
@@ -1596,23 +1589,6 @@ interface types {
         rules: permission-rules,
         /// Running in the background (see `thread-summary.background`).
         background: bool,
-        /// The provider account it's bound to (Claude Code and Codex only),
-        /// or the one a draft was set to. None for other providers, and for
-        /// a draft that named none (it starts on the provider's default).
-        account: option<account-ref>,
-    }
-
-    /// A provider account a thread is bound to (`thread-info.account`).
-    record account-ref {
-        /// The provider plugin, e.g. `hal.claude`.
-        provider: string,
-        /// The account's id there (`main`, `work`): never reused.
-        id: string,
-        /// Its name, for display; the id when it's not known.
-        name: string,
-        /// The account was removed: the thread asks which account to go
-        /// on with before its next message.
-        removed: bool,
     }
 
     /// Where a thread is working now (`thread-location`).
@@ -2148,8 +2124,6 @@ interface types {
         model: option<string>,
         effort: option<string>,
         mode: option<permission-mode>,
-        /// The account of `model`'s provider, saved with it. None: `main`.
-        account: option<string>,
     }
 
     /// Per-project overrides (Settings → Projects). Unset fields inherit
@@ -2169,8 +2143,6 @@ interface types {
         /// whatever `get-auto-archive` says. 0: never. None: follow
         /// `get-auto-archive`. Saved clamped to 8760 (a year).
         auto-archive-hours: option<u32>,
-        /// The account of `model`'s provider, saved with it. None: `main`.
-        account: option<string>,
     }
 
     /// Archiving threads nothing has happened in for a while (Settings →
@@ -2560,25 +2532,15 @@ interface host {
     /// The provider a thread runs on (`hal.claude`: Claude Code).
     thread-provider: func(thread: string) -> option<string>;
     cli-version: func() -> option<string>;
-    /// The provider's slash commands. May probe a registered project or live
-    /// thread folder. For other folders, returns cached commands if available.
     slash-commands: func(cwd: string) -> list<slash-command>;
     /// The slash commands that are skills (user, project, plugin and bundled
     /// ones), in the CLI's order. Claude Code runs a skill as `/name`.
-    /// Uses the same folder and cache rules as `slash-commands`.
     skills: func(cwd: string) -> list<slash-command>;
     /// Commands or skills of the provider running this thread, in its project.
     thread-commands: func(thread: string, skills: bool) -> list<slash-command>;
-    /// Publish this provider's project-local completions. A read may call the
-    /// optional `provider.probe-project` method for a registered project or
-    /// live thread folder.
+    /// Publish this provider's project-local completions. The host calls the
+    /// optional provider.probe-project method with cwd when first requested.
     agent-project-commands: func(cwd: string, commands: list<slash-command>, skills: list<string>) -> result<_, string>;
-    /// `agent-project-commands` for one of your accounts: the one a
-    /// `provider.probe-project` named (its third argument, JSON
-    /// `{"account", "revision"}`), so each account's threads in a folder see
-    /// that account's list. A provider that keeps accounts reports with
-    /// this; plain `agent-project-commands` counts as `main`'s.
-    agent-account-commands: func(cwd: string, account: string, commands: list<slash-command>, skills: list<string>) -> result<_, string>;
     /// Fuzzy file search in a project (respects .gitignore). Relative paths.
     search-files: func(cwd: string, query: string, limit: u32) -> list<string>;
     /// Unix seconds.
@@ -2589,13 +2551,10 @@ interface host {
     // ---- Acting on threads (applied right after your call returns) -----------
     select-thread: func(id: string);
     /// In the given project (or the active thread's), reusing an empty thread.
-    /// Needs "threads" for an explicit local folder that no registered
-    /// project or live thread uses.
     new-thread: func(cwd: option<string>);
     /// Like `new-thread`, for a pane of its own: it never reuses an empty
     /// thread that a view already shows. The thread becomes the active one
-    /// (`host-event::active-thread-changed`). The same "threads" requirement
-    /// applies to an explicit local folder.
+    /// (`host-event::active-thread-changed`).
     new-pane-thread: func(cwd: option<string>);
     /// A new conversation with no project (`projectless`), in a folder the
     /// app makes for it first; it shows once that's there. Reuses an
@@ -2607,7 +2566,6 @@ interface host {
     delete-thread: func(id: string);
     /// Put a thread away: it leaves `projects`/`threads` (its turn stops, and
     /// plugins get `thread-deleted`) but is kept, listed by `archived-threads`.
-    /// Needs the "threads" capability.
     archive-thread: func(id: string);
     /// Put an archived thread back in its project and make it the active one
     /// (plugins get `thread-created`).
@@ -2620,7 +2578,7 @@ interface host {
     /// Take the project at `path` out of `projects`, archiving its threads
     /// (their turns stop; see `archive-thread`). Restoring one of them puts
     /// the project back. If it held the active thread, the next project's
-    /// first thread becomes active. Needs the "threads" capability.
+    /// first thread becomes active.
     remove-project: func(path: string);
     /// Give the project at `path` the image file at `image` as its icon:
     /// the app copies it into its own storage (in the background; `projects`
@@ -2657,7 +2615,7 @@ interface host {
     /// background on branch `name` (or the existing branch of that name);
     /// if git fails, the thread says why. The thread joins the main
     /// checkout's project and shows at once. `prompt`, unless empty, is its
-    /// first message. Always needs "threads". Returns the thread's
+    /// first message (needs "threads", as `send` does). Returns the thread's
     /// id. Errors if `cwd` isn't in a git repository, the name won't do as
     /// a branch, or the folder exists.
     new-worktree-thread: func(cwd: string, name: string, prompt: string) -> result<string, string>;
@@ -2720,20 +2678,21 @@ interface host {
     /// thread may be running. Switches to the new thread, nested under this
     /// one, and returns its id.
     fork-thread-at: func(thread: string, item: u64) -> result<string, string>;
-    /// Interrupt the thread's turn. Needs the "threads" capability.
     interrupt: func(thread: string);
     /// Stop one of a thread's running tasks (`background-task.id`), as
-    /// Claude's TaskStop does. Claude is told it was stopped. Needs the
-    /// "threads" capability.
+    /// Claude's TaskStop does. Claude is told it was stopped.
     stop-task: func(thread: string, task: string);
     set-model: func(thread: string, model: option<string>);
-    /// `set-model` with the account of the model's provider to run on (an
-    /// id `models` lists; none: the thread's own, or the provider's only
-    /// one). A started thread moves between accounts only when the user
-    /// confirms it in its model menu: anyone else's change of account on
-    /// a bound thread is refused, as a handover to another provider is.
-    set-model-account: func(thread: string, model: option<string>, account: option<string>);
     set-effort: func(thread: string, effort: option<string>);
+    /// Run a local thread on Claude account `account` (an id from
+    /// `hal.claude.accounts/v1`; none: the default). A started thread moves
+    /// at once: its process (and any running turn) stops and its session is
+    /// copied into the account's folder; if that fails it says so in the
+    /// thread and stays where it was.
+    set-account: func(thread: string, account: option<string>);
+    /// The Claude account local thread `thread` names (`set-account`);
+    /// none: the default (or no such thread).
+    thread-account: func(thread: string) -> option<string>;
     /// Retitle a thread. A blank title is ignored.
     rename-thread: func(thread: string, title: string);
     /// Move a thread into background mode (finished/error alerts and unseen
@@ -2772,10 +2731,6 @@ interface host {
 
     // ---- UI ------------------------------------------------------------------
     focus-input: func(id: string);
-    /// Set input `id`'s text. One not drawn yet (a form opened in the same
-    /// render) starts with it if it's drawn within 2 s; after that it's
-    /// dropped. An id ending in `@<view id>` belongs to that view: it goes
-    /// when the view does.
     set-input-text: func(id: string, text: string);
     /// Replace a byte range of an input's text; the cursor lands after it.
     replace-input-range: func(id: string, start: u32, end: u32, text: string);
@@ -3322,32 +3277,6 @@ interface host {
     /// Compatibility for hal.claude. The old enable switch and validated config
     /// folder (for resuming sessions across a config change), without discovery.
     legacy-claude-settings: func() -> tuple<bool, option<string>>;
-    /// Retired: always refuses. Claude Code keeps accounts, and an
-    /// account's folder changes only in Settings → Claude Code → Accounts.
-    /// Kept so older plugins still link.
-    set-claude-config-dir: func(dir: option<string>) -> result<_, string>;
-    /// Change your own accounts (a provider that keeps accounts: Claude Code
-    /// and Codex), as the user asked in your Settings panel: only for their
-    /// own click or key there, in this window (never `hal` input, a call made
-    /// for another plugin, or a phone's or paired computer's view), and only
-    /// exactly what they confirmed. `op`: `["add", name, folder]`,
-    /// `["rename", id, name]`, `["default", id]`, or, to recover a held list
-    /// (`account-recovery`), `["restore", revision]` or `["reset",
-    /// main-folder]`, or, while main is the only account, `["main-folder",
-    /// folder]`. Carried out after your call returns (a folder is
-    /// checked off the main thread first); the outcome comes back as your
-    /// `provider.accounts-done` method, `[op, error]` (no error: done),
-    /// which only the host calls. A list the host hands over to recover
-    /// lifts your hold only once you publish it, after your storage commit
-    /// answered; `["unkept"]` (no gesture needed: it only gives up) says the
-    /// commit failed, so the recovery waits for nothing more.
-    change-accounts: func(op: list<string>) -> result<_, string>;
-    /// Why the app holds your accounts, if it does (it can't tell whose login
-    /// a folder is), with what it last knew of them: JSON `{"reason",
-    /// "known": {revision, default, list, removed} or null, "main"}`, `main`
-    /// being the folder an empty `dir` names. None when nothing is held.
-    /// Only for a provider that keeps accounts, about its own.
-    account-recovery: func() -> option<string>;
     /// Whether sessions write the prompt cache with the 1-hour lifetime
     /// instead of 5 minutes (on by default). 1-hour writes cost 2x input
     /// instead of 1.25x, but an idle thread stays cheap to come back to.
@@ -3377,14 +3306,6 @@ interface host {
     mini-agent-model: func(provider: option<string>) -> tuple<option<string>, option<string>>;
     /// Save the model choice shared by the mini-agent and background jobs.
     set-mini-agent-model: func(choice: option<string>) -> result<_, string>;
-    /// The account the mini-agent's own threads on `provider` run on: the
-    /// one saved with the mini-agent model choice, if `provider`'s, else
-    /// `main` for a provider that keeps accounts (a saved omission is
-    /// `main`), else none. With no `provider`, the saved one. (Helpers on a
-    /// thread follow the host's own rule: none saved means the thread's.)
-    mini-agent-model-account: func(provider: option<string>) -> option<string>;
-    /// Save the mini-agent model choice with an account of its provider.
-    set-mini-agent-model-account: func(choice: option<string>, account: option<string>) -> result<_, string>;
     /// What new threads start with.
     new-thread-defaults: func() -> thread-defaults;
     /// Change what new threads start with. Threads already open keep theirs.
@@ -4848,11 +4769,6 @@ interface host {
         effort-levels: list<string>,
         /// What a new thread gets there when it doesn't say.
         default: bool,
-        /// The account of that computer's provider it runs on, and its
-        /// name there (none: one row for the model). Never this
-        /// computer's accounts: two machines' "Work" are unrelated.
-        account: option<string>,
-        account-name: option<string>,
     }
 
     /// How fetching the rest of a remote item stands (`remote-item-detail`).
