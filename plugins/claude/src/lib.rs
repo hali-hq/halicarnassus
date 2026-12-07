@@ -791,9 +791,9 @@ impl Claude {
 
 /// `/usr/bin/env` and its arguments to run `claude /limit-reset` as
 /// `launch` says, as `provider::claude_command_with` reads it: the folder
-/// empty is the app's own environment, `~/.claude` the default folder, `~/`
-/// the home folder `home`; an account without `env_auth` loses the auth
-/// variables (by name only).
+/// empty is the app's own environment, any other is passed as
+/// `CLAUDE_CONFIG_DIR` with `~/` as the home folder `home`; an account
+/// without `env_auth` loses the auth variables (by name only).
 fn limit_reset_args(launch: &accounts::Launch, home: &str) -> Vec<String> {
     let mut args = vec!["/usr/bin/env".to_owned()];
     if !launch.env_auth {
@@ -801,13 +801,8 @@ fn limit_reset_args(launch: &accounts::Launch, home: &str) -> Vec<String> {
             args.extend(["-u".to_owned(), var.to_owned()]);
         }
     }
-    let default = format!("{home}/.claude");
     match launch.dir.as_str() {
         "" => {}
-        "~/.claude" => args.extend(["-u".to_owned(), "CLAUDE_CONFIG_DIR".to_owned()]),
-        dir if dir == default => {
-            args.extend(["-u".to_owned(), "CLAUDE_CONFIG_DIR".to_owned()]);
-        }
         dir => {
             let dir =
                 dir.strip_prefix("~/").map_or_else(|| dir.to_owned(), |r| format!("{home}/{r}"));
@@ -1148,10 +1143,16 @@ mod tests {
              -u CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CONFIG_DIR=/Users/me/.claude-work claude /limit-reset"
         );
         assert_eq!(args(""), "/usr/bin/env claude /limit-reset");
-        assert_eq!(args("~/.claude"), "/usr/bin/env -u CLAUDE_CONFIG_DIR claude /limit-reset");
+        // The account's folder is always passed, ~/.claude included: the CLI
+        // keeps a separate login per CLAUDE_CONFIG_DIR, and the one the user
+        // signed in with names the folder.
+        assert_eq!(
+            args("~/.claude"),
+            "/usr/bin/env CLAUDE_CONFIG_DIR=/Users/me/.claude claude /limit-reset"
+        );
         assert_eq!(
             args("/Users/me/.claude"),
-            "/usr/bin/env -u CLAUDE_CONFIG_DIR claude /limit-reset"
+            "/usr/bin/env CLAUDE_CONFIG_DIR=/Users/me/.claude claude /limit-reset"
         );
         assert_eq!(
             args("~/.claude work"),

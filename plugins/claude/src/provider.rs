@@ -64,7 +64,6 @@ pub(super) fn claude_command_with(
 /// ([`accounts::AUTH_VARS`], by name), then drops the three arguments.
 const PROFILE: &str = r#"case "$1" in
   "") ;;
-  "~/.claude"|"$HOME/.claude") unset CLAUDE_CONFIG_DIR ;;
   "~/"*) export CLAUDE_CONFIG_DIR="$HOME/${1#\~/}" ;;
   *) export CLAUDE_CONFIG_DIR="$1" ;;
 esac
@@ -645,7 +644,8 @@ mod tests {
             assert!(result.status.success());
             String::from_utf8(result.stdout).unwrap()
         };
-        assert_eq!(run("~/.claude", false), "unset|unset|$HOME/test ; x");
+        // ~/.claude is passed like any other folder, never left unset.
+        assert_eq!(run("~/.claude", false), "/test home/.claude|unset|$HOME/test ; x");
         assert_eq!(run("~/other dir", true), "/test home/other dir|1|$HOME/test ; x");
         assert_eq!(run("", true), "/old|1|$HOME/test ; x");
     }
@@ -778,6 +778,10 @@ mod tests {
             imports::decide_trust(&String::from_utf8(out.stdout).unwrap(), &sub).0.is_some()
         };
         assert!(check("", &[]));
+        // ~/.claude is passed as CLAUDE_CONFIG_DIR, so the CLI reads the
+        // `.claude.json` inside it, not the home folder's.
+        assert!(!check("~/.claude", &[]));
+        std::fs::write(home.join(".claude/.claude.json"), &trusting).unwrap();
         assert!(check("~/.claude", &[]));
         // Another profile reads its own folder's `.claude.json`.
         let profile = home.join("work");
