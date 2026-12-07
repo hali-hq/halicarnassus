@@ -137,14 +137,20 @@ echo "@@WORKTREES"
 "#;
 
 /// One file's diff: `$1` the base, `$2` the path (from the top), `$3`
-/// "new" for an untracked file.
+/// "new" for an untracked file, `$4` the most bytes to read ([`DIFF_BYTES`]).
 pub const DIFF: &str = r#"
-if [ "$3" = new ]; then
-  git -c core.quotePath=false diff --no-index -- /dev/null "$2"
-  exit 0
-fi
-git -c core.quotePath=false diff --no-renames "$1" -- "$2"
+{
+  if [ "$3" = new ]; then
+    git -c core.quotePath=false diff --no-index -- /dev/null "$2"
+  else
+    git -c core.quotePath=false diff --no-renames "$1" -- "$2"
+  fi
+} | head -c "$4"
 "#;
+
+/// The most of one diff read: the host keeps only a process's last 4 MB, so
+/// past that the start (with the first `@@`) would be gone.
+pub const DIFF_BYTES: usize = 3_500_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -701,6 +707,37 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(wt.join("secret.txt"), std::fs::Permissions::from_mode(0o644))
                 .unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_big_diff_is_cut_to_what_the_app_can_read() {
+        let root = std::env::temp_dir().join(format!("hal-changes-big-{}", std::process::id()));
+        if root.exists() {
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        std::fs::create_dir_all(&root).unwrap();
+        run_git(&root, &["init", "-q"]);
+        std::fs::write(root.join("gen.txt"), "old\n").unwrap();
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "-qm", "init"]);
+        // About 5 MB of new lines, tracked and untracked: more than the host keeps.
+        let big = "generated line of text\n".repeat(220_000);
+        std::fs::write(root.join("gen.txt"), &big).unwrap();
+        std::fs::write(root.join("new.txt"), &big).unwrap();
+        for (path, new) in [("gen.txt", ""), ("new.txt", "new")] {
+            let out = std::process::Command::new("sh")
+                .args(["-c", DIFF, "sh", "HEAD", path, new, &DIFF_BYTES.to_string()])
+                .current_dir(&root)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert_eq!(out.stdout.len(), DIFF_BYTES, "{path}");
+            let lines = parse_diff(&String::from_utf8_lossy(&out.stdout));
+            assert!(lines.len() > 1000, "{path}: {} lines", lines.len());
+            assert_eq!(lines[0].kind, LineKind::Hunk, "{path}");
         }
         std::fs::remove_dir_all(&root).unwrap();
     }

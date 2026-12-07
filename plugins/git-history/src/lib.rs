@@ -1176,7 +1176,8 @@ impl History {
             Job::Diff { dir, hash, file } => {
                 let Some(repo) = self.repos.get_mut(&dir) else { return };
                 let mut lines = git::parse_diff(&out);
-                let cut = lines.len() > MAX_DIFF_LINES || out.len() >= git::DIFF_BYTES;
+                // Count the bytes read, not `out`: it leaves out a character `head` split.
+                let cut = lines.len() > MAX_DIFF_LINES || output.offset >= git::DIFF_BYTES as u64;
                 lines.truncate(MAX_DIFF_LINES);
                 // The script's status is `head`'s: git's failure shows only in what it said.
                 let ok = ok && !(lines.is_empty() && out.contains("fatal:"));

@@ -722,6 +722,7 @@ impl Changes {
             scan.base.clone(),
             path.to_owned(),
             if new { "new" } else { "" }.to_owned(),
+            git::DIFF_BYTES.to_string(),
         ];
         let top = scan.top.clone();
         let key = (thread.to_owned(), path.to_owned());
@@ -735,7 +736,8 @@ impl Changes {
     /// One of our processes exited: read what it said.
     fn finished(&mut self, id: &str) {
         let Some(job) = self.jobs.remove(id) else { return };
-        let out = Output::new(id).read_string();
+        let mut output = Output::new(id);
+        let out = output.read_string();
         process::forget(id);
         match job {
             Job::Scan(thread) => {
@@ -781,7 +783,11 @@ impl Changes {
             Job::Diff(thread, _) if !self.subjects.contains_key(&thread) => {}
             Job::Diff(thread, path) => {
                 let mut lines = git::parse_diff(&out);
-                let cut = lines.len() > MAX_DIFF_LINES;
+                // Past `DIFF_BYTES` git was cut off; past the host's 4 MB its start is gone.
+                // Count the bytes read, not `out`: it leaves out a character `head` split.
+                let cut = lines.len() > MAX_DIFF_LINES
+                    || output.offset >= git::DIFF_BYTES as u64
+                    || output.missed > 0;
                 lines.truncate(MAX_DIFF_LINES);
                 self.next += 1;
                 let rev = self.next;
@@ -1659,11 +1665,11 @@ impl Changes {
                     .flex_col()
                     .child(div().flex_1().min_h_0().child(list(list_id, keys, false)))
                     .when(*cut, |d| {
-                        d.child(message(
-                            &format!("Only the first {MAX_DIFF_LINES} lines are shown."),
-                            None,
-                        ))
+                        d.child(message("The diff is too big: only its start is shown.", None))
                     })
+            }
+            Some(DiffState::Ready { cut: true, .. }) => {
+                message("The diff is too big to show.", None)
             }
             Some(DiffState::Ready { .. }) => {
                 message("No differences.", Some("The file is as it was."))
