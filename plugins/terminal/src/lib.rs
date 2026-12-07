@@ -700,8 +700,12 @@ impl Terminal {
             "new-terminal" => match remote_tag() {
                 Some(tag) => {
                     let entries = host::computer_entries(&tag).unwrap_or_default();
+                    // Beside, with the keyboard, as a local new terminal
+                    // takes it: its pane hands it on to the terminal once
+                    // that opens. A plain `host::open` leaves it where it is.
                     if let Some(launcher) = hal_sdk::remote::terminal_launcher(&tag, &entries) {
-                        host::open(&launcher, Placement::Beside);
+                        let args = [launcher, "--beside".into(), "--focus".into()];
+                        host::call_plugin("hal.layouts", "open-at", &args);
                     }
                 }
                 None => self.new_terminal(),

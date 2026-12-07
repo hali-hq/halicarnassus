@@ -272,6 +272,18 @@ struct Frame {
     popups: Vec<Popup>,
 }
 
+impl Frame {
+    /// A pane the host draws in a view's slot itself (`record` names it):
+    /// a view of its own, whose one widget is `handle`, so `focus_view`
+    /// reaches it.
+    fn add_host_pane(&mut self, record: &ViewRecord, handle: &FocusHandle) {
+        let drawn = DrawnView { record: record.clone(), size: (0., 0.) };
+        self.views.push(record.clone());
+        self.own.insert(record.id, (handle.clone(), drawn));
+        self.focusables.insert(record.id, vec![handle.clone()]);
+    }
+}
+
 /// What the views drawn this frame registered when each last rendered.
 fn collect_frame(cx: &App) -> Frame {
     let mut frame = Frame::default();
@@ -284,6 +296,9 @@ fn collect_frame(cx: &App) -> Frame {
         let focusables = view.drawn_focusables();
         if !focusables.is_empty() {
             frame.focusables.insert(id, focusables.to_vec());
+        }
+        for (record, handle) in view.drawn_host_panes() {
+            frame.add_host_pane(record, handle);
         }
         frame.popups.extend(view.drawn_popups().iter().cloned());
     }
@@ -1168,6 +1183,28 @@ mod tests {
         assert_eq!(thread_at(&views, 4), None);
         assert_eq!(thread_at(&views, 5), None);
         assert_eq!(thread_at(&views, 99), None);
+    }
+
+    /// A pane the host draws in the layout's slot (a paired computer's
+    /// terminal create) is a view there: the layout's request to focus that
+    /// pane finds it by its slot, and gives the keyboard to its own handle.
+    #[gpui::test]
+    fn a_host_drawn_pane_is_found_and_focused_like_a_view(cx: &mut gpui::TestAppContext) {
+        let (layout, other, pane) =
+            cx.update(|cx| (cx.focus_handle(), cx.focus_handle(), cx.focus_handle()));
+        let mut frame = Frame::default();
+        frame.views.push(ViewRecord { slot: "layout".into(), ..view(1, None, "") });
+        frame.focusables.insert(1, vec![layout.clone(), other]);
+        let record = ViewRecord { slot: "pane-3".into(), ..view(7, Some(1), "") };
+        frame.add_host_pane(&record, &pane);
+        // As the layout's `pane_view` looks for it.
+        let found = frame.views.iter().find(|v| v.parent == Some(1) && v.slot == "pane-3");
+        assert_eq!(found.map(|v| v.id), Some(7));
+        assert_eq!(pick_focus(&frame.views, &frame.focusables, None, 7), Some(Some((7, pane))));
+        // The layout's own widgets aren't the pane's.
+        assert_eq!(pick_focus(&frame.views, &frame.focusables, None, 1), Some(Some((1, layout))));
+        // Focusing it is no place to go back to: nothing for Recent.
+        assert_eq!(place_at(&frame.views, 7), None);
     }
 
     #[test]

@@ -377,6 +377,9 @@ impl Tiling {
         self.focus(pane);
         let Some(p) = self.root.pane_mut(pane) else { return false };
         p.navigate(reference);
+        if computer_terminal_launcher(reference) {
+            focus_view_soon(pane);
+        }
         true
     }
 

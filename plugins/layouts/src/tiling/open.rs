@@ -43,6 +43,11 @@ impl Tiling {
     pub fn open(&mut self, reference: &str, placement: Placement) -> bool {
         let changed = self.place(reference, placement);
         select_thread_of(reference);
+        if computer_terminal_launcher(reference)
+            && let Some(pane) = self.showing(reference)
+        {
+            focus_view_soon(pane);
+        }
         changed
     }
 

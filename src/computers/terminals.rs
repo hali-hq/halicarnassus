@@ -429,6 +429,9 @@ pub struct CreatePane {
     last_focus: Option<gpui::FocusHandle>,
     /// When it was last drawn: a pane gone from the layout isn't.
     drawn: std::time::Instant,
+    /// Its id among the views (`host::views`), as the view drawing it
+    /// records it: a layout's request to focus its pane finds it by this.
+    view_id: u64,
 }
 
 /// How many create panes are kept before idle ones are dropped.
@@ -586,13 +589,13 @@ fn opened(server: &str, cx: &App) -> CreateState {
 /// What a pane showing `remote` (a computer's `terminal:new`) draws in
 /// the layout's slot `slot`: a create started here goes on (and is
 /// retried); a new one starts. With its focus handle, for the view's focus
-/// cycle.
+/// cycle, and its view id, which the view drawing it records it under.
 pub fn create_pane(
     remote: &panels::RemoteRef,
     slot: Option<&str>,
     layout: Option<&str>,
     cx: &mut App,
-) -> (gpui::AnyElement, gpui::FocusHandle) {
+) -> (gpui::AnyElement, gpui::FocusHandle, u64) {
     use gpui::{AppContext as _, IntoElement as _};
     let reference = remote.qualified();
     let op = match cx.default_global::<Creates>().0.get(&reference).cloned() {
@@ -646,8 +649,8 @@ pub fn create_pane(
             pane
         }
     };
-    let focus = pane.read(cx).focus.clone();
-    (pane.into_any_element(), focus)
+    let (focus, id) = (pane.read(cx).focus.clone(), pane.read(cx).view_id);
+    (pane.into_any_element(), focus, id)
 }
 
 /// Past [`MAX_CREATE_PANES`], drop the entries `idle` picks.
@@ -1038,6 +1041,11 @@ impl CreatePane {
     ) -> gpui::Entity<Self> {
         use gpui::AppContext as _;
         let server = op.read(cx).server.clone();
+        let view_id = {
+            let registry = cx.default_global::<crate::plugins::registry::PluginRegistry>();
+            registry.next_view_id += 1;
+            registry.next_view_id
+        };
         cx.new(|cx| CreatePane {
             follow: cx.observe(op, |_, _, cx| cx.notify()),
             server,
@@ -1048,6 +1056,7 @@ impl CreatePane {
             inherit_focus,
             last_focus: None,
             drawn: std::time::Instant::now(),
+            view_id,
         })
     }
 

@@ -509,6 +509,11 @@ pub struct PluginView {
     /// last render drew, in tree order, for `screen`. Kept while the view is
     /// reused from the frame before without rendering.
     focusables: Vec<FocusHandle>,
+    /// Panes the host draws in its slots itself (a paired computer's
+    /// terminal create), each as a child view with its own focus handle, so
+    /// the layout finds and focuses it as it does its other panes. Kept as
+    /// `focusables` are.
+    host_panes: Vec<(ViewRecord, FocusHandle)>,
     /// The popups (overlays with `click-outside`) its last render drew.
     popups: Vec<screen::Popup>,
     /// The frame (`screen::frame`) it last rendered in. A view drawn in a
@@ -776,6 +781,7 @@ impl PluginView {
             selection: Rc::new(RefCell::new(SelectionState::owned_by(cx.entity_id()))),
             focus_handle: cx.focus_handle(),
             focusables: Vec::new(),
+            host_panes: Vec::new(),
             popups: Vec::new(),
             rendered_in: 0,
             vectors: HashMap::new(),
@@ -863,6 +869,12 @@ impl PluginView {
     /// The focusable widgets its last render drew, in tree order.
     pub(super) fn drawn_focusables(&self) -> &[FocusHandle] {
         &self.focusables
+    }
+
+    /// The panes the host drew in its slots at its last render
+    /// ([`PluginView::host_panes`]).
+    pub(super) fn drawn_host_panes(&self) -> &[(ViewRecord, FocusHandle)] {
+        &self.host_panes
     }
 
     /// The popups its last render drew, in drawing order.
@@ -2508,9 +2520,20 @@ impl PluginView {
             let slot = layout_pane_slot(&self.record, &spec.id);
             // The layout drawing it: a create starts only while it's shown.
             let layout = slot.map(|_| format!("{}/{}", self.record.plugin, self.record.surface));
-            let (pane, focus) =
+            let (pane, focus, id) =
                 crate::computers::terminals::create_pane(&remote, slot, layout.as_deref(), cx);
-            self.focusables.push(focus);
+            let record = ViewRecord {
+                id,
+                plugin: crate::computers::ids::qualify(&remote.server, "hal.terminal").into(),
+                surface: SharedString::default(),
+                // None: the layout finds it by its slot, and its create id
+                // would be a place no one goes back to (Recent).
+                reference: SharedString::default(),
+                props: spec.props.clone().into(),
+                parent: Some(self.view_id),
+                slot: spec.id.clone().into(),
+            };
+            self.host_panes.push((record, focus));
             return Some(pane);
         }
         let qualified = remote.qualified();
@@ -3484,6 +3507,7 @@ impl Render for PluginView {
         }
         // List rows, built while laying out, add theirs after this.
         self.focusables.clear();
+        self.host_panes.clear();
         // Forget the scenes no node showed since the last render (rows
         // included): their changes needn't redraw this view.
         self.vectors.retain(|_, painted| painted.take_drawn());

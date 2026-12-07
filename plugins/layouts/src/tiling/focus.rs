@@ -374,6 +374,14 @@ impl Tiling {
     }
 }
 
+/// Whether `reference` is a paired computer's "New terminal": the pane it
+/// lands in takes the keyboard, which it hands on to the terminal once that
+/// opens, as a local new terminal takes it.
+pub(super) fn computer_terminal_launcher(reference: &str) -> bool {
+    hal_sdk::remote::computer_reference(reference)
+        .is_some_and(|(_, inner)| inner == hal_sdk::remote::NEW_TERMINAL)
+}
+
 /// Give the keyboard to what pane `pane` shows, once it's mounted.
 pub(super) fn focus_view_soon(pane: u32) {
     host::set_timer(30, &format!("tile-focus-view:{pane}"));
@@ -427,4 +435,21 @@ pub(super) fn neighbor(
             gap.then(overlap).then(back).then(a.3.total_cmp(&b.3))
         })
         .map(|(id, ..)| id)
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::computer_terminal_launcher;
+
+    /// Only a paired computer's "New terminal" takes the keyboard when put
+    /// in a pane: not its other panels, nor this Mac's launcher.
+    #[test]
+    fn only_a_computers_new_terminal_takes_the_keyboard() {
+        let ctx = r##"#ctx={"project":"/Users/me/app","props":"{\"create\":\"ab12\"}"}"##;
+        assert!(computer_terminal_launcher(&format!("remote:0123456789abcdef:terminal:new{ctx}")));
+        assert!(computer_terminal_launcher("remote:0123456789abcdef:terminal:new"));
+        assert!(!computer_terminal_launcher("remote:0123456789abcdef:terminal:term-1-2"));
+        assert!(!computer_terminal_launcher("remote:0123456789abcdef:panel:hal.changes/changes"));
+        assert!(!computer_terminal_launcher("terminal:new"));
+    }
 }
