@@ -57,7 +57,7 @@
 #![expect(clippy::map_err_ignore, reason = "constant refusal reasons, by design")]
 
 use std::{
-    ffi::{CStr, CString, OsStr},
+    ffi::{CStr, CString},
     fs::File,
     io::{self, Read as _, Write as _},
     os::{
@@ -557,7 +557,7 @@ fn real_path(fd: BorrowedFd<'_>) -> io::Result<std::path::PathBuf> {
     // `PATH_MAX` bytes into `buf`, which has that room.
     cvt(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) })?;
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    Ok(OsStr::from_bytes(&buf[..end]).into())
+    Ok(std::ffi::OsStr::from_bytes(&buf[..end]).into())
 }
 
 #[cfg(not(target_os = "macos"))]
