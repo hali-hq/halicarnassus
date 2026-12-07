@@ -8,9 +8,9 @@
 //! recap of the conversation), so the menu asks first: Enter hands over,
 //! Escape goes back to the models.
 //!
-//! With more than one Claude account, Claude's models are listed once per
-//! account ("Opus 5.5 · Work"). Picking another account for a thread that
-//! has started moves it there, so that asks first too.
+//! The models are grouped under a heading per provider and account
+//! ("Claude Code · Work", "Claude Code · Personal", "Codex"). Picking another account
+//! for a thread that has started moves it there, so that asks first too.
 
 use hal_sdk::ui::{self, FilterAction};
 
@@ -42,6 +42,9 @@ struct MenuModel {
     display_name: String,
     provider_id: String,
     provider_name: String,
+    /// The heading it's listed under: the provider, and the account if
+    /// it names one ("Claude Code · Work").
+    section: String,
 }
 
 /// Models offered in `info`'s model menu, whether local or remote, plus
@@ -70,6 +73,7 @@ fn menu_models(
                     account: None,
                     display_name: m.display_name,
                     provider_id,
+                    section: provider_name.clone(),
                     provider_name,
                 }
             })
@@ -92,12 +96,13 @@ fn menu_models(
                 id: account.map_or_else(|| id.clone(), |a| accounts::row_id(&id, &a.id)),
                 model: id.clone(),
                 account: account.map(|a| a.id.clone()),
-                display_name: match account {
-                    Some(a) => format!("{} · {}", m.display_name, a.name),
-                    None => m.display_name.clone(),
-                },
+                display_name: m.display_name.clone(),
                 provider_id: provider_id.clone(),
                 provider_name: provider_name.clone(),
+                section: match account {
+                    Some(a) => format!("{provider_name} · {}", a.name),
+                    None => provider_name.clone(),
+                },
             };
             if provider_id == CLAUDE && accounts.several() {
                 accounts.list.iter().map(|a| row(Some(a))).collect()
@@ -132,12 +137,58 @@ fn matching_menu(models: &[MenuModel], query: &str) -> Vec<usize> {
         .filter_map(|(i, m)| {
             let score = util::fuzzy_score(query, &m.display_name)
                 .map(|s| s + 1000)
-                .or_else(|| util::fuzzy_score(query, &m.id))?;
+                .or_else(|| util::fuzzy_score(query, &m.model))?;
             Some((score, i))
         })
         .collect();
     scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     scored.into_iter().map(|(_, i)| i).collect()
+}
+
+/// A heading in the menu and the rows under it (indices into its models).
+#[derive(Debug, PartialEq)]
+struct Section<'a> {
+    heading: &'a str,
+    rows: Vec<usize>,
+}
+
+/// The models matching `query`, under their headings: each section where
+/// its best match ranks, so Enter after typing takes the best match overall
+/// (with nothing typed, the order they come in `models`), and its rows in
+/// match order. Sections with no match aren't there.
+fn sections<'a>(models: &'a [MenuModel], query: &str) -> Vec<Section<'a>> {
+    let mut out: Vec<Section<'a>> = Vec::new();
+    for i in matching_menu(models, query) {
+        let heading = models[i].section.as_str();
+        match out.iter_mut().find(|s| s.heading == heading) {
+            Some(s) => s.rows.push(i),
+            None => out.push(Section { heading, rows: vec![i] }),
+        }
+    }
+    out
+}
+
+/// The rows in the order they're drawn: the arrow keys move through these,
+/// so they never land on a heading.
+fn flat(sections: &[Section]) -> Vec<usize> {
+    sections.iter().flat_map(|s| s.rows.iter().copied()).collect()
+}
+
+/// The list's child that shows drawn row `row`, counting the headings
+/// before it. With `heading`, a section's first row gives its heading, so
+/// moving up shows the heading too.
+fn child_of(sections: &[Section], row: usize, heading: bool) -> u32 {
+    let mut child = 0;
+    let mut left = row;
+    for s in sections {
+        if left < s.rows.len() {
+            let at = if heading && left == 0 { child } else { child + 1 + left };
+            return u32::try_from(at).unwrap_or(0);
+        }
+        left -= s.rows.len();
+        child += 1 + s.rows.len();
+    }
+    0
 }
 
 /// Indices into `models` of those matching `query`, best first (all of them,
@@ -175,14 +226,18 @@ impl Composer {
             return;
         }
         let Some(info) = host::thread(thread) else { return };
-        let (current, rows, _, _, _) = menu_models(&info, &self.accounts);
+        let (current, listed, _, _, _) = menu_models(&info, &self.accounts);
         let account = current_account(&info, &self.accounts);
-        let initial = rows
+        let sections = sections(&listed, "");
+        let initial = flat(&sections)
             .iter()
-            .position(|m| is_current(m, current.as_deref(), account.as_deref()))
+            .position(|&i| is_current(&listed[i], current.as_deref(), account.as_deref()))
             .unwrap_or(0);
         self.close_menus();
         self.model_menu.open(filter_id(thread), initial);
+        // `open` counts rows only; the headings are children too. `true`:
+        // show the row's heading too if it's first in its section.
+        host::scroll_to_child(&self.model_menu.list_id(), child_of(&sections, initial, true));
         self.menu = Some((thread.to_owned(), Menu::Model));
     }
 
@@ -208,7 +263,8 @@ impl Composer {
             return;
         }
         let (_, listed, levels, current_effort, _) = menu_models(&info, &self.accounts);
-        let rows = matching_menu(&listed, self.model_menu.query());
+        let sections = sections(&listed, self.model_menu.query());
+        let rows = flat(&sections);
         match self.model_menu.on_key(state, key, rows.len()) {
             FilterAction::Submit(ix) => {
                 if let Some(m) = rows.get(ix).and_then(|&i| listed.get(i)) {
@@ -216,6 +272,11 @@ impl Composer {
                 } else {
                     self.close_model_menu(thread);
                 }
+            }
+            FilterAction::Moved(ix) => {
+                // `on_key` counts rows only; the headings are children too.
+                let child = child_of(&sections, ix, key == "up");
+                host::scroll_to_child(&self.model_menu.list_id(), child);
             }
             FilterAction::SubmitEmpty | FilterAction::Close => self.close_model_menu(thread),
             FilterAction::Extra if matches!(key, "left" | "right") => {
@@ -230,7 +291,7 @@ impl Composer {
                 };
                 host::set_effort(thread, Some(&levels[next]));
             }
-            FilterAction::Moved(_) | FilterAction::Extra | FilterAction::Ignored => {}
+            FilterAction::Extra | FilterAction::Ignored => {}
         }
     }
 
@@ -293,11 +354,7 @@ impl Composer {
         if let Some(model) = self.handover_for(&info.id) {
             return self.handover_question(info, &listed, model);
         }
-        let rows = matching_menu(&listed, self.model_menu.query());
-        // With more than one provider, each model says whose it is.
-        let mixed = listed.iter().any(|m| {
-            Some(m.provider_name.as_str()) != listed.first().map(|f| f.provider_name.as_str())
-        });
+        let sections = sections(&listed, self.model_menu.query());
         let picked = self.model_menu.picked();
 
         let empty = if loading {
@@ -309,20 +366,24 @@ impl Composer {
         };
 
         let account = current_account(info, &self.accounts);
-        let items =
-            rows.iter().enumerate().filter_map(|(ix, &i)| listed.get(i).map(|m| (ix, m))).map(
-                |(ix, m)| {
-                    let selected = is_current(m, current.as_deref(), account.as_deref());
-                    let whose = if mixed { m.provider_name.clone() } else { String::new() };
-                    let glyph = models::provider_icon(&m.provider_id);
+        let mut items = Vec::new();
+        let mut ix = 0;
+        for section in &sections {
+            items.push(ui::menu_heading(section.heading));
+            for &i in &section.rows {
+                let m = &listed[i];
+                let selected = is_current(m, current.as_deref(), account.as_deref());
+                items.push(
                     ui::menu_item(m.display_name.clone())
-                        .icon(glyph)
-                        .hint(whose)
+                        .icon(models::provider_icon(&m.provider_id))
                         .selected(selected)
                         .highlighted(ix == picked)
                         .on_click(action("model", &m.id))
-                },
-            );
+                        .into_el(),
+                );
+                ix += 1;
+            }
+        }
 
         self.model_menu
             .view_ref(OverlayAnchor::AboveLeft, "close-menu", "Find a model · ←→ effort")
@@ -481,5 +542,86 @@ mod tests {
         // Matches no name, but one id.
         assert_eq!(matching(&models, "claude-hai"), [2]);
         assert!(matching(&models, "zzz").is_empty());
+    }
+
+    fn row(model: &str, name: &str, section: &str) -> MenuModel {
+        MenuModel {
+            id: model.into(),
+            model: model.into(),
+            account: None,
+            display_name: name.into(),
+            provider_id: String::new(),
+            provider_name: String::new(),
+            section: section.into(),
+        }
+    }
+
+    /// Two Claude accounts and Codex, as `menu_models` lists them: Claude's
+    /// models once per account, interleaved.
+    fn menu() -> Vec<MenuModel> {
+        vec![
+            row("claude-opus-5-5", "Opus 5.5", "Claude Code · Work"),
+            row("claude-opus-5-5", "Opus 5.5", "Claude Code · Personal"),
+            row("claude-sonnet-5-5", "Sonnet 5.5", "Claude Code · Work"),
+            row("claude-sonnet-5-5", "Sonnet 5.5", "Claude Code · Personal"),
+            row("gpt-6", "GPT-6", "Codex"),
+        ]
+    }
+
+    #[test]
+    fn models_are_grouped_under_their_heading() {
+        let models = menu();
+        let got = sections(&models, "");
+        let want = [
+            Section { heading: "Claude Code · Work", rows: vec![0, 2] },
+            Section { heading: "Claude Code · Personal", rows: vec![1, 3] },
+            Section { heading: "Codex", rows: vec![4] },
+        ];
+        assert_eq!(got, want);
+        assert_eq!(flat(&got), [0, 2, 1, 3, 4]);
+    }
+
+    #[test]
+    fn filtering_hides_empty_sections() {
+        let models = menu();
+        let got = sections(&models, "son");
+        assert_eq!(
+            got,
+            [
+                Section { heading: "Claude Code · Work", rows: vec![2] },
+                Section { heading: "Claude Code · Personal", rows: vec![3] },
+            ]
+        );
+        assert_eq!(sections(&models, "gpt"), [Section { heading: "Codex", rows: vec![4] }]);
+        assert!(sections(&models, "zzz").is_empty());
+    }
+
+    #[test]
+    fn rows_map_to_children_past_the_headings() {
+        let models = menu();
+        let got = sections(&models, "");
+        // Children: 0 Work, 1 Opus, 2 Sonnet, 3 Personal, 4 Opus, 5 Sonnet,
+        // 6 Codex, 7 GPT-6.
+        let children: Vec<u32> = (0..5).map(|row| child_of(&got, row, false)).collect();
+        assert_eq!(children, [1, 2, 4, 5, 7]);
+        // Moving up onto a section's first row shows its heading.
+        assert_eq!(child_of(&got, 2, true), 3);
+        assert_eq!(child_of(&got, 3, true), 5);
+    }
+
+    #[test]
+    fn the_best_match_comes_first_whatever_its_section() {
+        // "mini" is only in the Claude row's id, but in the Codex row's name.
+        let models = [
+            row("claude-mini-test", "Alpha", "Claude Code · Work"),
+            row("gpt-6.2-mini", "GPT-6.2 Mini", "Codex"),
+        ];
+        assert_eq!(
+            sections(&models, "mini"),
+            [
+                Section { heading: "Codex", rows: vec![1] },
+                Section { heading: "Claude Code · Work", rows: vec![0] },
+            ]
+        );
     }
 }
