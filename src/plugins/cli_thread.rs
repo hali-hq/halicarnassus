@@ -1111,7 +1111,7 @@ fn finished(thread: &Entity<Thread>, cx: &App) -> String {
             ItemKind::TurnEnd { result, .. } if result.is_error => {
                 out.push_str(&format!("\n\nThe turn ended with an error ({}).", result.subtype));
             }
-            ItemKind::Notice { text, error: true } => {
+            ItemKind::Notice { text, error: true, .. } => {
                 out.push_str("\n\n");
                 out.push_str(text.trim());
             }
@@ -1286,7 +1286,7 @@ fn entry(item: &Item) -> Option<String> {
             result.subtype,
             turn_cost.map(|c| format!(", ${c:.4}")).unwrap_or_default()
         ),
-        ItemKind::Notice { text, error } => {
+        ItemKind::Notice { text, error, .. } => {
             format!("{} {}", if *error { "! " } else { "· " }, truncate(text.trim(), 500))
         }
         _ => return None,
@@ -1313,7 +1313,7 @@ fn tool_summary(name: &str, input: &serde_json::Value) -> String {
 /// An error notice the last action added (e.g. the CLI couldn't start).
 fn last_notice_error(thread: &Thread) -> Option<String> {
     match thread.history().ok()?.last().map(|i| &i.kind) {
-        Some(ItemKind::Notice { text, error: true }) => Some(text.clone()),
+        Some(ItemKind::Notice { text, error: true, .. }) => Some(text.clone()),
         _ => None,
     }
 }

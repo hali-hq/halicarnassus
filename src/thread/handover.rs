@@ -238,7 +238,7 @@ mod tests {
             item(1, ItemKind::Thinking { text: "hmm".into(), streaming: false, expanded: false }),
             tool(2, "Bash", serde_json::json!({"command": "cargo build"}), "error[E0425]"),
             reply(3, "Fixed the missing import."),
-            item(4, ItemKind::Notice { text: "Moved here".into(), error: false }),
+            item(4, ItemKind::Notice { text: "Moved here".into(), error: false, divider: false }),
         ];
         let recap = recap(&items, 10_000, |_| None).unwrap();
         assert!(recap.starts_with("<handover>"), "{recap}");
@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn nothing_said_is_no_recap() {
-        let notice = item(0, ItemKind::Notice { text: "hi".into(), error: false });
+        let notice = item(0, ItemKind::Notice { text: "hi".into(), error: false, divider: false });
         assert_eq!(recap(&[notice], 10_000, |_| None), None);
     }
 

@@ -81,7 +81,11 @@ impl Setup {
                 s.start_projectless_with(None, app_state::NewThread::default(), cx)
             });
             thread.update(cx, |t, cx| {
-                t.push_for_test(ItemKind::Notice { text: "hello".into(), error: false });
+                t.push_for_test(ItemKind::Notice {
+                    text: "hello".into(),
+                    error: false,
+                    divider: false,
+                });
                 cx.notify();
             });
             (thread.read(cx).id.clone(), thread)
@@ -370,7 +374,7 @@ fn alerts_and_withdrawals_reach_only_a_connection_that_asked() {
             s.start_thread_with(dir, None, app_state::NewThread::default(), cx)
         });
         thread.update(cx, |t, _| {
-            t.push_for_test(ItemKind::Notice { text: "done".into(), error: false });
+            t.push_for_test(ItemKind::Notice { text: "done".into(), error: false, divider: false });
         });
         thread.read(cx).id.clone()
     });

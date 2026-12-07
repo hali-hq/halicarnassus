@@ -466,6 +466,18 @@ pub fn sender(thread: Remote, item: u64, cx: &App) -> Option<t::MessageSender> {
     Some(t::MessageSender { reference, name: sender.name.clone() })
 }
 
+/// What the app keeps with item `item` of remote thread `thread` for
+/// whoever draws it (see the local `item-meta`): a divider notice's mark.
+pub fn meta(thread: Remote, item: u64, cx: &App) -> Vec<(String, String)> {
+    let held = mirror(cx).and_then(|m| m.transcript(thread));
+    match held.and_then(|h| h.item(item)).map(|i| &i.kind) {
+        Some(proto::ItemKind::Notice { divider: true, .. }) => {
+            vec![(crate::thread::DIVIDER_META.to_owned(), String::new())]
+        }
+        _ => Vec::new(),
+    }
+}
+
 pub fn transcript_state(thread: Remote, cx: &App) -> Option<h::RemoteTranscriptState> {
     let held = mirror(cx)?.transcript(thread)?;
     Some(h::RemoteTranscriptState {
@@ -551,7 +563,7 @@ fn convert(thread: Remote, item: &proto::Item, held: &super::mirror::Held) -> Op
                 output_tokens: end.and_then(|e| e.output_tokens),
             })
         }
-        K::Notice { text, error } => t::Item::Notice((text.clone(), *error)),
+        K::Notice { text, error, .. } => t::Item::Notice((text.clone(), *error)),
         K::Unknown => return None,
     })
 }

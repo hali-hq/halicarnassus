@@ -80,7 +80,9 @@ struct TranscriptItemView: View {
                     at: item.at, stoppedByUser: actions.stoppedTurnEnd == item.id
                 )
                 .padding(.vertical, 4)
-            case .notice(let text, let error):
+            case .notice(let text, _, true):
+                DividerRow(text: text).padding(.vertical, 4)
+            case .notice(let text, let error, false):
                 NoticeRow(text: text, error: error)
             case .unknown:
                 EmptyView()
@@ -832,6 +834,25 @@ func formatDuration(_ ms: Int64) -> String {
     if ms < 10_000 { return String(format: "%.1fs", Double(ms) / 1000) }
     let seconds = ms / 1000
     return seconds < 60 ? "\(seconds)s" : "\(seconds / 60)m \(seconds % 60)s"
+}
+
+/// Where the thread moved to another account or provider, as a line
+/// across the transcript like a turn's end.
+private struct DividerRow: View {
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Rectangle().fill(HalColors.borderStrong).frame(width: 16, height: 1)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(HalColors.textFaint)
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
+                .accessibilityIdentifier("transcript.divider")
+            Rectangle().fill(HalColors.border).frame(height: 1)
+        }
+    }
 }
 
 private struct NoticeRow: View {

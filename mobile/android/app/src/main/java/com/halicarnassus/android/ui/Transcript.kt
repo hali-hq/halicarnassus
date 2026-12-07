@@ -112,6 +112,7 @@ interface TranscriptActions {
 
 const val CONTENT_TYPE_GROUP_HEADER = 7
 private const val CONTENT_TYPE_PREVIEW = 8
+private const val CONTENT_TYPE_DIVIDER = 9
 
 /** Lazy list content types, so rows of a kind reuse each other's layout. */
 fun contentType(item: ItemView): Int = when (val body = item.body) {
@@ -120,7 +121,7 @@ fun contentType(item: ItemView): Int = when (val body = item.body) {
     is ItemBody.Thinking -> 2
     is ItemBody.Tool -> if (body.tool.preview != null) CONTENT_TYPE_PREVIEW else 3
     is ItemBody.TurnEnd -> 4
-    is ItemBody.Notice -> 5
+    is ItemBody.Notice -> if (body.divider) CONTENT_TYPE_DIVIDER else 5
     ItemBody.Unknown -> 6
 }
 
@@ -293,7 +294,11 @@ fun TranscriptItem(
             else -> PreviewCard(card, padded.padding(vertical = 2.dp))
         }
         is ItemBody.TurnEnd -> TurnEnd(body, item.at, actions.stoppedByUser(item), padded.padding(vertical = 4.dp))
-        is ItemBody.Notice -> Notice(body, padded)
+        is ItemBody.Notice -> if (body.divider) {
+            MoveDivider(body.text, padded.padding(vertical = 4.dp))
+        } else {
+            Notice(body, padded)
+        }
         ItemBody.Unknown -> Unit
     }
 }
@@ -1129,6 +1134,19 @@ private fun duration(ms: Long): String {
     }
     val seconds = ms / 1000
     return if (seconds < 60) "${seconds}s" else "${seconds / 60}m ${seconds % 60}s"
+}
+
+/** Where the thread moved to another account or provider, a line like a turn's end. */
+@Composable
+private fun MoveDivider(text: String, modifier: Modifier) {
+    val colors = HalTheme.colors
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.width(16.dp).height(1.dp).background(colors.borderStrong))
+        Spacer(Modifier.width(10.dp))
+        Text(text, style = MaterialTheme.typography.labelSmall, color = colors.textFaint)
+        Spacer(Modifier.width(10.dp))
+        Box(Modifier.weight(1f).height(1.dp).background(colors.border))
+    }
 }
 
 @Composable

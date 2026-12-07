@@ -77,7 +77,11 @@ impl Setup {
             });
             thread.update(cx, |t, cx| {
                 for n in 0..notes {
-                    t.push_for_test(ItemKind::Notice { text: format!("note {n}"), error: false });
+                    t.push_for_test(ItemKind::Notice {
+                        text: format!("note {n}"),
+                        error: false,
+                        divider: false,
+                    });
                 }
                 cx.notify();
             });
@@ -208,7 +212,11 @@ fn an_old_generation_touches_nothing() {
     assert_ne!(thread_now, thread, "restored as a new entity");
     s.app.update(|cx| {
         thread_now.update(cx, |t, cx| {
-            t.push_for_test(ItemKind::Notice { text: "later".into(), error: false });
+            t.push_for_test(ItemKind::Notice {
+                text: "later".into(),
+                error: false,
+                divider: false,
+            });
             cx.notify();
         });
     });
@@ -422,7 +430,7 @@ fn the_list_pages_and_scopes_to_a_project() {
             st.start_thread_with(other.0.clone(), None, app_state::NewThread::default(), cx)
         });
         thread.update(cx, |t, _| {
-            t.push_for_test(ItemKind::Notice { text: "x".into(), error: false });
+            t.push_for_test(ItemKind::Notice { text: "x".into(), error: false, divider: false });
         });
         thread.read(cx).id.clone()
     });

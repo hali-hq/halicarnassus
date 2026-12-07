@@ -1699,7 +1699,7 @@ impl AppState {
         let created_at = conversation.created.filter(|t| *t > 0).unwrap_or(now);
         let updated_at = conversation.updated.filter(|t| *t > 0).unwrap_or(created_at);
         let mut items = import::items(conversation.items, &cwd);
-        items.extend(note.map(|text| ItemKind::Notice { text, error: false }));
+        items.extend(note.map(|text| ItemKind::Notice { text, error: false, divider: false }));
         let thread = cx.new(|_| {
             Thread::imported(ImportedThread {
                 title: conversation.title.filter(|t| !t.trim().is_empty()),
@@ -3432,7 +3432,7 @@ mod tests {
             (user("one"), Some(ResumePoint::Start)),
             (end(), at("a1")),
             (user("two"), at("a1")),
-            (ItemKind::Notice { text: "n".into(), error: false }, None),
+            (ItemKind::Notice { text: "n".into(), error: false, divider: false }, None),
             (ItemKind::Assistant { text: "r".into(), streaming: false }, at("r2")),
             (end(), at("a2")),
         ];
@@ -3631,7 +3631,11 @@ mod tests {
                     s.start_thread_with(dir.clone(), None, NewThread::default(), cx)
                 });
                 thread.update(cx, |t, _| {
-                    t.push_for_test(ItemKind::Notice { text: "hi".into(), error: false });
+                    t.push_for_test(ItemKind::Notice {
+                        text: "hi".into(),
+                        error: false,
+                        divider: false,
+                    });
                 });
                 thread.read(cx).id.clone()
             };
@@ -4465,7 +4469,11 @@ mod scratch_tests {
     fn touch(thread: &Entity<Thread>, app: &gpui::TestAppContext) {
         app.update(|cx| {
             thread.update(cx, |t, _| {
-                t.push_for_test(ItemKind::Notice { text: "hi".into(), error: false });
+                t.push_for_test(ItemKind::Notice {
+                    text: "hi".into(),
+                    error: false,
+                    divider: false,
+                });
                 t.session_id = Some("sess".into());
             });
         });
@@ -4910,7 +4918,11 @@ mod scratch_tests {
         let first = app.update(|cx| state.read(cx).projectless.threads[0].clone());
         app.update(|cx| {
             first.update(cx, |t, _| {
-                t.push_for_test(ItemKind::Notice { text: "hi".into(), error: false })
+                t.push_for_test(ItemKind::Notice {
+                    text: "hi".into(),
+                    error: false,
+                    divider: false,
+                })
             })
         });
         // Asked for, then into a thread on another computer before the

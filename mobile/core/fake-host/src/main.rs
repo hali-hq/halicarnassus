@@ -577,6 +577,15 @@ impl World {
         );
         self.thread_mut("t-backoff").worktree_status = Some(WorktreeStatus::Merged);
         self.seed_long("t-backoff", 70);
+        // Moved to another account, as the Mac marks it: a divider.
+        self.push(
+            "t-backoff",
+            ItemKind::Notice {
+                text: "Moved to Claude Code · Personal".into(),
+                error: false,
+                divider: true,
+            },
+        );
         self.add_thread("t-auth", hal, "Pick an auth method", Some("auth-method"), None);
         self.thread_mut("t-auth").worktree_status = Some(WorktreeStatus::Fresh);
         self.seed_question("t-auth");
@@ -716,7 +725,10 @@ impl World {
         let mut shot = tool("Screenshot", "the settings window", "{}", "Captured 2560×1680");
         shot.images = vec![ImageRef("screenshot".into())];
         self.push(thread, ItemKind::Tool(shot));
-        self.push(thread, ItemKind::Notice { text: "Switched to Opus".into(), error: false });
+        self.push(
+            thread,
+            ItemKind::Notice { text: "Switched to Opus".into(), error: false, divider: false },
+        );
     }
 
     /// Pictures as the Mac sends them: back-to-back `Read`s of screenshots
@@ -1729,7 +1741,10 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 t.needs_input = false;
                 t.pending_question = false;
                 w.tell_thread(&thread);
-                w.push_and_tell(&thread, ItemKind::Notice { text: "Stopped".into(), error: false });
+                w.push_and_tell(
+                    &thread,
+                    ItemKind::Notice { text: "Stopped".into(), error: false, divider: false },
+                );
                 ok(Response::Done)
             }
             None => err("Nothing is running"),
@@ -1859,12 +1874,8 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                 // new provider.
                 t.started = false;
                 t.context = None;
-                let notice = format!(
-                    "Handed over from {from} to {to}. {to} gets a recap of this conversation \
-                     with your next message.",
-                    to = m.provider,
-                );
-                w.push_and_tell(&thread, ItemKind::Notice { text: notice, error: false });
+                let text = format!("Handed over to {}", m.provider);
+                w.push_and_tell(&thread, ItemKind::Notice { text, error: false, divider: true });
             }
             w.tell_thread(&thread);
             ok(Response::Done)
@@ -2354,7 +2365,7 @@ mod tests {
         assert!(!t.started, "the next message starts a new session");
         let notice = w.items["t-hal"].last().unwrap();
         assert!(
-            matches!(&notice.kind, ItemKind::Notice { text, .. } if text.starts_with("Handed over")),
+            matches!(&notice.kind, ItemKind::Notice { text, divider: true, .. } if text.starts_with("Handed over")),
             "{notice:?}"
         );
     }

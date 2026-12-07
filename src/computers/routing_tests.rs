@@ -45,7 +45,11 @@ fn colliding_app() -> gpui::TestAppContext {
             let mut t = Thread::new(SHARED_PATH.into(), None, None, PermissionMode::Auto);
             t.id = SHARED_ID.into();
             t.title = Some("local".into());
-            t.push_for_test(ItemKind::Notice { text: "local only".into(), error: false });
+            t.push_for_test(ItemKind::Notice {
+                text: "local only".into(),
+                error: false,
+                divider: false,
+            });
             t
         });
         let state = app_state::get(cx);
@@ -713,5 +717,29 @@ fn self_sent_messages_omit_sender_while_other_devices_keep_theirs() {
         assert_eq!(phone.name, "Pixel 9");
         let peer = host.item_sender(remote_id(), 12).expect("peer thread keeps sender");
         assert_eq!(peer.reference, format!("thread:{}", qualify(A, "other-thread")));
+    });
+}
+
+/// A mirrored thread's divider notice (a move to another account or
+/// provider) is marked for the conversation as a local one is; its other
+/// notices, and the local thread with the same id, aren't.
+#[test]
+fn a_remote_divider_notice_is_marked_as_one() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let mut moved = notice(8, 1, "Moved to Claude Code · Work");
+        moved.kind = proto::ItemKind::Notice {
+            text: "Moved to Claude Code · Work".into(),
+            error: false,
+            divider: true,
+        };
+        let remotes = cx.global_mut::<Remotes>();
+        let changes = vec![patch(SHARED_ID, false, vec![moved], 2)];
+        remotes.mirror.apply(A, Changes { transcripts: changes, ..Default::default() });
+        let mut host = host(cx);
+        let divider = vec![(crate::thread::DIVIDER_META.to_owned(), String::new())];
+        assert_eq!(host.item_meta(remote_id(), 8), divider);
+        assert!(host.item_meta(remote_id(), 7).is_empty());
+        assert!(host.item_meta(SHARED_ID.into(), 8).is_empty());
     });
 }

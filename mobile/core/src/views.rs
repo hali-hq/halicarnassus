@@ -701,6 +701,9 @@ pub enum ItemBody {
     Notice {
         text: String,
         error: bool,
+        /// A line across the transcript (a move to another account or
+        /// provider), not a box.
+        divider: bool,
     },
     /// A kind this app doesn't know: draw nothing.
     Unknown,
@@ -841,8 +844,8 @@ pub(crate) fn item_view(
             duration_ms: duration_ms.map(to_i64),
             cost_usd: *cost_usd,
         },
-        proto::ItemKind::Notice { text, error } => {
-            ItemBody::Notice { text: text.clone(), error: *error }
+        proto::ItemKind::Notice { text, error, divider } => {
+            ItemBody::Notice { text: text.clone(), error: *error, divider: *divider }
         }
         proto::ItemKind::Unknown => ItemBody::Unknown,
     };

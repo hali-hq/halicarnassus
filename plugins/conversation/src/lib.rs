@@ -481,6 +481,7 @@ impl Plugin for Conversation {
                 host::item_time(thread, id),
                 host::item_forkable(thread, id),
             ),
+            Item::Notice((text, false)) if is_divider(thread, id) => divider(&text),
             Item::Notice((text, error)) => notice(text, error),
         };
         div()
@@ -2955,6 +2956,25 @@ fn auto_compact(thread: &str, item: u64) -> El {
         .child(div().flex_none().h(1.).w(16.).bg("border-strong"))
         .child(icon("refresh").size(12.).flex_none().text_color(color))
         .child(div().flex_none().child(parts.join("  ·  ")))
+        .child(div().flex_1().h(1.).bg("border"))
+}
+
+/// The app marks a notice where the thread moved to another account or
+/// provider (`hal.divider`): drawn as a divider, like an automatic compact.
+fn is_divider(thread: &str, item: u64) -> bool {
+    host::item_meta(thread, item).iter().any(|(key, _)| key == "hal.divider")
+}
+
+fn divider(text: &str) -> El {
+    div()
+        .flex_row()
+        .items_center()
+        .gap(12.)
+        .py(8.)
+        .text_xs()
+        .text_color("text-faint")
+        .child(div().flex_none().h(1.).w(16.).bg("border-strong"))
+        .child(div().flex_none().child(sel_text(text.to_owned())))
         .child(div().flex_1().h(1.).bg("border"))
 }
 

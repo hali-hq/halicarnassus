@@ -719,3 +719,17 @@ fn claude_models_are_listed_once_per_account_the_default_first() {
     });
     assert_eq!(info.account.map(|a| a.initials), Some("P".into()));
 }
+
+/// A divider notice (a move to another account or provider) keeps its flag,
+/// and one from an older Mac, without the field, is a plain notice.
+#[test]
+fn a_divider_notice_reaches_the_app_as_one() {
+    let item = |json: &str| -> proto::Item {
+        serde_json::from_str(&format!(r#"{{"id":1,"ix":0,"kind":"notice",{json}}}"#)).unwrap()
+    };
+    let moved = item(r#""text":"Moved to Claude Code · Work","error":false,"divider":true"#);
+    assert!(matches!(item_view(&moved, 0, &[], &[]).body,
+        ItemBody::Notice { divider: true, ref text, .. } if text == "Moved to Claude Code · Work"));
+    let old = item(r#""text":"Stopped","error":false"#);
+    assert!(matches!(item_view(&old, 0, &[], &[]).body, ItemBody::Notice { divider: false, .. }));
+}

@@ -4411,7 +4411,11 @@ mod tests {
                 s.start_thread_with(dir.clone(), None, app_state::NewThread::default(), cx)
             });
             thread.update(cx, |t, cx| {
-                t.push_for_test(ItemKind::Notice { text: "Started".into(), error: false });
+                t.push_for_test(ItemKind::Notice {
+                    text: "Started".into(),
+                    error: false,
+                    divider: false,
+                });
                 t.push_for_test(ItemKind::Tool(Box::new(ToolCall {
                     id: "toolu_1".into(),
                     name: "Bash".into(),
@@ -4478,7 +4482,11 @@ mod tests {
         // A live delta: each connection gets it as it asked.
         app.update(|cx| {
             thread.update(cx, |t, cx| {
-                t.push_for_test(ItemKind::Notice { text: "Done".into(), error: false });
+                t.push_for_test(ItemKind::Notice {
+                    text: "Done".into(),
+                    error: false,
+                    divider: false,
+                });
                 cx.notify();
             });
         });

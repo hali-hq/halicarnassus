@@ -19025,7 +19025,9 @@ pub mod hal {
             #[allow(unused_unsafe, clippy::all)]
             /// What was kept with a `user` item (`send-options.meta`), plus what the
             /// app notes itself: `hal.compact.pre-tokens` and `hal.compact.post-tokens`
-            /// on a `/compact` once it's done (the context's size before and after).
+            /// on a `/compact` once it's done (the context's size before and after),
+            /// and `hal.divider` on a `notice` that marks where the thread moved to
+            /// another account or provider (draw it as a divider).
             #[allow(async_fn_in_trait)]
             pub fn item_meta(
                 thread: &str,

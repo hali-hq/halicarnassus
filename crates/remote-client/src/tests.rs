@@ -143,7 +143,7 @@ fn item(id: u64, ix: u64, rev: Option<u64>) -> Item {
         id,
         ix,
         at: None,
-        kind: ItemKind::Notice { text: format!("item {id}"), error: false },
+        kind: ItemKind::Notice { text: format!("item {id}"), error: false, divider: false },
         meta: rev.map(|rev| Box::new(ItemMeta { rev, ..ItemMeta::default() })),
     }
 }

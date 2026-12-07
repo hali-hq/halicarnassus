@@ -62,7 +62,7 @@ pub(crate) fn notice(id: u64, ix: u64, text: &str) -> proto::Item {
         id,
         ix,
         at: None,
-        kind: proto::ItemKind::Notice { text: text.into(), error: false },
+        kind: proto::ItemKind::Notice { text: text.into(), error: false, divider: false },
         meta: None,
     }
 }

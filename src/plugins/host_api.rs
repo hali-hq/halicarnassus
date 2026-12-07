@@ -232,6 +232,9 @@ impl Host for HostState {
     fn item_meta(&mut self, thread: String, item: u64) -> Vec<(String, String)> {
         self.reads("item-meta", &[Topic::ThreadItems], Read::Thread(&thread));
         let cx = self.app();
+        if ids::is_remote(&thread) {
+            return ids::remote(&thread).map(|t| routing::meta(t, item, cx)).unwrap_or_default();
+        }
         let Some(entity) = app_state::get(cx).read(cx).thread(&thread, cx) else {
             return Vec::new();
         };
@@ -239,6 +242,10 @@ impl Host for HostState {
         match thread.item(item).map(|item| &item.kind) {
             Some(ItemKind::User { meta, .. }) => {
                 meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+            // Drawn as a divider (a move to another account or provider).
+            Some(ItemKind::Notice { divider: true, .. }) => {
+                vec![(crate::thread::DIVIDER_META.to_owned(), String::new())]
             }
             _ => Vec::new(),
         }
@@ -3115,7 +3122,7 @@ fn convert_item(kind: &ItemKind, cwd: &Path) -> t::Item {
             cost: *turn_cost,
             output_tokens: result.output_tokens,
         }),
-        ItemKind::Notice { text, error } => t::Item::Notice((text.clone(), *error)),
+        ItemKind::Notice { text, error, .. } => t::Item::Notice((text.clone(), *error)),
     }
 }
 

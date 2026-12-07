@@ -680,8 +680,8 @@ fn converted(item: &Item, ix: usize, cwd: &Path, images: &mut Images) -> (proto:
                 cost_usd: *turn_cost,
             }
         }
-        ItemKind::Notice { text, error } => {
-            proto::ItemKind::Notice { text: text.clone(), error: *error }
+        ItemKind::Notice { text, error, divider } => {
+            proto::ItemKind::Notice { text: text.clone(), error: *error, divider: *divider }
         }
     };
     (proto::Item { id: item.id, ix: ix as u64, at: item.at, kind, meta: None }, input_bytes)
@@ -763,7 +763,7 @@ fn item_meta(item: &Item, out: &proto::Item, input_bytes: usize, rev: u64) -> pr
                 output_tokens: result.output_tokens,
             });
         }
-        ItemKind::Notice { text, error } => {
+        ItemKind::Notice { text, error, .. } => {
             meta.label = first_line(text);
             meta.preview = proto::preview(text);
             meta.status = if *error { S::Failed } else { S::Done };
@@ -1165,7 +1165,7 @@ pub fn turn_finished(thread: &Thread, project: &str) -> Option<proto::Notificati
         ItemKind::TurnEnd { result, .. } if turn_outcome(result.is_error, &result.subtype).0 => {
             Some(result.result.clone().unwrap_or_else(|| result.subtype.clone()))
         }
-        ItemKind::Notice { text, error: true } => Some(text.clone()),
+        ItemKind::Notice { text, error: true, .. } => Some(text.clone()),
         _ => None,
     });
     let reply = turn.iter().rev().find_map(|i| match &i.kind {

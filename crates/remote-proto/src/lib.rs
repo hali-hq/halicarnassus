@@ -1658,6 +1658,10 @@ pub enum ItemKind {
     Notice {
         text: String,
         error: bool,
+        /// Drawn as a divider, not a box: the thread moved to another
+        /// account or provider. Older apps ignore it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        divider: bool,
     },
     /// A kind this app doesn't know yet (from a newer host): skip it.
     #[serde(other)]

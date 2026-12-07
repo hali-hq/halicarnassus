@@ -222,7 +222,7 @@ pub fn items(values: Vec<Value>, cwd: &Path) -> Vec<ItemKind> {
                     expanded: false,
                 }))
             }
-            ImportItem::Notice { text, error } => ItemKind::Notice { text, error },
+            ImportItem::Notice { text, error } => ItemKind::Notice { text, error, divider: false },
             ImportItem::TurnEnd { error, subtype, duration_ms, cost_usd, output_tokens } => {
                 ItemKind::TurnEnd {
                     result: TurnResult {

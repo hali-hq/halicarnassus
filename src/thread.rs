@@ -136,6 +136,10 @@ pub enum ItemKind {
     Notice {
         text: String,
         error: bool,
+        /// Drawn as a divider across the transcript, not a box: a move to
+        /// another account or provider. Older builds ignore it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        divider: bool,
     },
 }
 
@@ -298,6 +302,10 @@ impl From<Outgoing> for Message {
 /// Labels kept with a message in the app's own transcript, never sent to
 /// Claude: (key, value). Keys starting `hal.` are the app's own.
 pub type Meta = BTreeMap<String, String>;
+
+/// The `item-meta` key that marks a divider notice (a move to another
+/// account or provider), for a local thread's or a mirrored one's.
+pub const DIVIDER_META: &str = "hal.divider";
 
 /// How a message goes out, beside its text: who it's from and what the app
 /// keeps with it. Only the sender's header (if any) reaches Claude.
@@ -2161,7 +2169,17 @@ impl Thread {
             log!("[thread] {err}");
             return;
         }
-        self.push(ItemKind::Notice { text: text.into(), error });
+        self.push(ItemKind::Notice { text: text.into(), error, divider: false });
+    }
+
+    /// A line across the transcript where it moved to another account or
+    /// provider (`text` says where to).
+    fn divider(&mut self, text: String) {
+        if let Err(err) = self.prepare_history() {
+            log!("[thread] {err}");
+            return;
+        }
+        self.push(ItemKind::Notice { text, error: false, divider: true });
     }
 
     // ---- User actions -----------------------------------------------------
@@ -3973,11 +3991,18 @@ impl Thread {
         folder: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        self.account = account;
         if let Some(folder) = folder {
             self.claude_config_dir = Some(folder.clone());
             self.resume_prepared = Some(folder);
+            let name = accounts::published(cx)
+                .and_then(|a| a.resolve(account.as_deref()).map(|a| a.name.clone()));
+            let provider = agent::plugins::name(Some(agent::CLAUDE));
+            self.divider(match name {
+                Some(name) => format!("Moved to {provider} · {name}"),
+                None => format!("Moved to {provider}"),
+            });
         }
+        self.account = account;
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
@@ -4248,13 +4273,7 @@ impl Thread {
         self.provider = Some(to);
         self.handover_pending = true;
         self.persist_dirty = true;
-        self.notice(
-            format!(
-                "Handed over from {from} to {name}. {name} gets a recap of this conversation \
-                 with your next message."
-            ),
-            false,
-        );
+        self.divider(format!("Handed over to {name}"));
         Ok(())
     }
 
@@ -5937,6 +5956,9 @@ mod tests {
             assert_eq!(t.claude_config_dir.as_deref(), Some(work.as_path()));
             assert!(work.join("projects/-repo/s1.jsonl").is_file());
             assert!(t.resume_to_prepare(cx).is_none(), "the next message resumes there");
+            let last = t.history().unwrap().last().map(|i| &i.kind);
+            assert!(matches!(last, Some(ItemKind::Notice { text, divider: true, .. })
+                    if text.starts_with("Moved to ") && text.ends_with(" · Work")));
         });
         // The session is gone from where it last ran: it stays on Work.
         std::fs::remove_dir_all(&work).unwrap();
@@ -5946,8 +5968,12 @@ mod tests {
             let t = thread.read(cx);
             assert_eq!(t.account.as_deref(), Some("work"));
             let last = t.history().unwrap().last().map(|i| &i.kind);
-            assert!(matches!(last, Some(ItemKind::Notice { text, error: true })
+            assert!(matches!(last, Some(ItemKind::Notice { text, error: true, .. })
                     if text.contains("Couldn't move this thread")),);
+            let dividers = t.history().unwrap().iter();
+            let dividers =
+                dividers.filter(|i| matches!(i.kind, ItemKind::Notice { divider: true, .. }));
+            assert_eq!(dividers.count(), 1, "only the move that happened");
         });
         std::fs::remove_dir_all(&root).unwrap();
     }
@@ -5964,6 +5990,9 @@ mod tests {
                 assert_eq!(t.model.as_deref(), Some("hal.codex:gpt-5.5"));
                 assert_eq!(t.session_id, None);
                 assert!(t.handover_pending && !t.has_started());
+                let last = t.history().unwrap().last().map(|i| &i.kind);
+                assert!(matches!(last, Some(ItemKind::Notice { text, divider: true, .. })
+                        if text.starts_with("Handed over to ")));
                 assert_eq!(t.cwd, PathBuf::from("/repo/.hal/worktrees/w"));
                 assert_eq!(
                     t.past_sessions,
@@ -8348,7 +8377,7 @@ mod tests {
                 assert_eq!(t.outbox.len(), 1);
                 assert!(matches!(
                     t.items.last().map(|i| &i.kind),
-                    Some(ItemKind::Notice { text, error: true }) if text.contains(provider)
+                    Some(ItemKind::Notice { text, error: true, .. }) if text.contains(provider)
                 ));
             });
 
@@ -8873,7 +8902,7 @@ mod tests {
                     assert!(users(t).is_empty());
                     assert!(matches!(
                         t.items.last().map(|i| &i.kind),
-                        Some(ItemKind::Notice { error: true, text }) if text.contains("still queued")
+                        Some(ItemKind::Notice { error: true, text, .. }) if text.contains("still queued")
                     ));
                     // It would be brought over again before it's sent.
                     assert_eq!(t.resume_to_prepare(cx).as_deref(), Some("s1"));

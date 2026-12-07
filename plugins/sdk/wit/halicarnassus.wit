@@ -2484,7 +2484,9 @@ interface host {
     item-sender: func(thread: string, item: u64) -> option<message-sender>;
     /// What was kept with a `user` item (`send-options.meta`), plus what the
     /// app notes itself: `hal.compact.pre-tokens` and `hal.compact.post-tokens`
-    /// on a `/compact` once it's done (the context's size before and after).
+    /// on a `/compact` once it's done (the context's size before and after),
+    /// and `hal.divider` on a `notice` that marks where the thread moved to
+    /// another account or provider (draw it as a divider).
     item-meta: func(thread: string, item: u64) -> list<tuple<string, string>>;
     /// When an item entered the transcript (unix seconds): a message when
     /// Claude read it, a turn's end when the turn ended. None for items from
