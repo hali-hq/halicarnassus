@@ -176,7 +176,7 @@ final class NewThreadModel {
             let options = NewThreadOptions(
                 cwd: project, prompt: prompt.trimmingCharacters(in: .whitespacesAndNewlines),
                 images: attachments.refs, worktree: nil, newWorktree: git && useWorktree, model: model?.value,
-                effort: effort, mode: mode, op: "", projectless: projectless)
+                effort: effort, mode: mode, op: "", projectless: projectless, account: model?.account?.id)
             // It's a thread now (or held by the Machine): no longer a draft.
             drafts.deleteNewThreadDraft(draftId)
             do {
@@ -331,7 +331,8 @@ private struct NewThreadContent: View {
             switch sheet {
             case .model:
                 ModelSheet(
-                    selected: { $0.value == model.model?.value }, modelName: model.model?.displayName,
+                    selected: { $0.value == model.model?.value && $0.account?.id == model.model?.account?.id },
+                    modelName: model.model?.displayName,
                     effortLevels: model.model?.effortLevels ?? [], effort: model.effort, models: model.models,
                     error: model.modelsError, onRetry: model.loadModels, onModel: model.chooseModel,
                     onEffort: model.chooseEffort)
@@ -526,7 +527,10 @@ private struct NewThreadContent: View {
             .padding(.leading, 8)
         } else {
             // Never "Default": the models are coming, or (failed) the chip just says Model.
-            ModelChip(name: model.model?.displayName ?? Strings.modelTitle, effort: model.effort) {
+            ModelChip(
+                name: model.model?.displayName ?? Strings.modelTitle, effort: model.effort,
+                account: model.model?.account
+            ) {
                 Haptics.click()
                 model.sheet = .model
                 model.loadModels()

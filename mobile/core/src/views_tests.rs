@@ -260,6 +260,7 @@ fn wire_summary() -> proto::ThreadSummary {
         effort_levels: Vec::new(),
         provider: None,
         started: false,
+        account: None,
         mode: None,
         context: None,
         outbox: Vec::new(),
@@ -586,7 +587,9 @@ fn new_thread_options_carry_auto_worktree_and_project_git() {
         mode: Some(PermissionMode::Auto),
         op: "op-1".into(),
         projectless: false,
+        account: Some("work".into()),
     });
+    assert_eq!(wire.account.as_deref(), Some("work"));
     assert!(wire.new_worktree);
     assert_eq!(wire.worktree, None);
 
@@ -627,6 +630,7 @@ fn a_chat_with_no_project_goes_by_the_key_and_never_has_git() {
         mode: None,
         op: "op-2".into(),
         projectless: true,
+        account: None,
     });
     assert!(wire.projectless);
     assert_eq!(wire.cwd, "");
@@ -673,4 +677,45 @@ fn threads_carry_their_worktree_status() {
     // A state from a newer Mac, or none from an older one: unknown.
     assert_eq!(status(Some(proto::WorktreeStatus::Unknown)), None);
     assert_eq!(status(None), None);
+}
+
+#[test]
+fn claude_models_are_listed_once_per_account_the_default_first() {
+    let model = |value: &str, provider: &str, default: bool| proto::Model {
+        value: value.into(),
+        display_name: value.into(),
+        description: String::new(),
+        provider: provider.into(),
+        effort_levels: Vec::new(),
+        default,
+    };
+    let account = |id: &str, name: &str| proto::Account {
+        id: id.into(),
+        name: name.into(),
+        initials: name[..1].into(),
+    };
+    let models =
+        vec![model("hal.claude:opus", "Claude Code", true), model("hal.codex:gpt", "Codex", false)];
+    let accounts = vec![account("work", "Work"), account("home", "Personal")];
+    let listed = models_by_account(models.clone(), accounts);
+    let rows: Vec<_> = listed
+        .iter()
+        .map(|m| (m.value.as_str(), m.account.as_ref().map(|a| a.name.as_str()), m.default))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("hal.claude:opus", Some("Work"), true),
+            ("hal.claude:opus", Some("Personal"), false),
+            ("hal.codex:gpt", None, false),
+        ]
+    );
+    // One account (or an older Mac): as listed.
+    assert!(models_by_account(models, Vec::new()).iter().all(|m| m.account.is_none()));
+
+    let info = ThreadInfo::from(proto::ThreadSummary {
+        account: Some(account("home", "Personal")),
+        ..wire_summary()
+    });
+    assert_eq!(info.account.map(|a| a.initials), Some("P".into()));
 }

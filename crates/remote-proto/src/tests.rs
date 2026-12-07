@@ -504,6 +504,7 @@ fn plain_summary() -> ThreadSummary {
         effort_levels: vec![],
         provider: None,
         started: false,
+        account: None,
         mode: None,
         context: None,
         outbox: vec![],
@@ -645,12 +646,13 @@ fn model_effort_and_mode_changes_are_requests() {
             model: "hal.claude:claude-sonnet-5-5".into(),
             effort: Some("high".into()),
             handover: false,
+            account: Some("work".into()),
         },
     };
     assert_eq!(
         round_trip(&set_model),
         json!({"id": 1, "request": "set_model", "thread": "t",
-               "model": "hal.claude:claude-sonnet-5-5", "effort": "high"})
+               "model": "hal.claude:claude-sonnet-5-5", "effort": "high", "account": "work"})
     );
     let bare = ClientMessage {
         id: 2,
@@ -659,6 +661,7 @@ fn model_effort_and_mode_changes_are_requests() {
             model: "m".into(),
             effort: None,
             handover: false,
+            account: None,
         },
     };
     assert_eq!(
@@ -672,6 +675,7 @@ fn model_effort_and_mode_changes_are_requests() {
             model: "hal.codex:gpt".into(),
             effort: None,
             handover: true,
+            account: None,
         },
     };
     assert_eq!(
@@ -1788,7 +1792,8 @@ fn desktop_view_events_round_trip() {
 
 #[test]
 fn a_file_view_scroll_is_skipped_by_an_older_client() {
-    let event = ServerMessage::Event(Event::FileViewScroll { view: 2, file: 3, line: 41, reveal: true });
+    let event =
+        ServerMessage::Event(Event::FileViewScroll { view: 2, file: 3, line: 41, reveal: true });
     let wire = serde_json::to_value(&event).unwrap();
     assert_eq!(
         wire,
@@ -2128,7 +2133,8 @@ fn terminal_close_is_compatible_both_ways() {
         #[serde(other)]
         Unknown,
     }
-    let wire = serde_json::to_value(Response::TerminalAttached { handle: 7, hold: Some(2) }).unwrap();
+    let wire =
+        serde_json::to_value(Response::TerminalAttached { handle: 7, hold: Some(2) }).unwrap();
     assert_eq!(
         serde_json::from_value::<OlderResponse>(wire).unwrap(),
         OlderResponse::TerminalAttached { handle: 7 }
@@ -2141,10 +2147,9 @@ fn terminal_close_is_compatible_both_ways() {
     assert_eq!(serde_json::from_value::<OlderResponse>(closed).unwrap(), OlderResponse::Unknown);
     // An older host reads the close requests as Unknown, which it answers
     // with an error and keeps the connection.
-    let request: ClientMessage = serde_json::from_value(
-        json!({"id": 1, "request": "terminal_close_ish", "close": "x"}),
-    )
-    .unwrap();
+    let request: ClientMessage =
+        serde_json::from_value(json!({"id": 1, "request": "terminal_close_ish", "close": "x"}))
+            .unwrap();
     assert_eq!(request.request, Request::Unknown);
     // A newer outcome or reason reads as Unknown here: unconfirmed.
     let newer: Response = serde_json::from_value(
@@ -2276,8 +2281,10 @@ fn terminal_features_need_desktop_views_even_when_a_phone_asks_for_everything() 
         [Feature::DesktopViews]
     );
     // Close needs input too, and goes with it.
-    assert!(Feature::granted(&[Feature::DesktopViews, Feature::TerminalClose], &Feature::ALL)
-        == [Feature::DesktopViews]);
+    assert!(
+        Feature::granted(&[Feature::DesktopViews, Feature::TerminalClose], &Feature::ALL)
+            == [Feature::DesktopViews]
+    );
     let mut close = Feature::granted(
         &[Feature::DesktopViews, Feature::TerminalInput, Feature::TerminalClose],
         &Feature::ALL,

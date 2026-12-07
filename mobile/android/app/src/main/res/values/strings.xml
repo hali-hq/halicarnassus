@@ -262,6 +262,11 @@
     <string name="handover_title">Hand over to %1$s?</string>
     <string name="handover_confirm">Hand over to %1$s</string>
     <string name="handover_busy">Handing over</string>
+    <string name="move_title">Move to %1$s?</string>
+    <string name="move_title_running">Move to %1$s? This stops the reply that\'s running.</string>
+    <string name="move_busy">Moving</string>
+    <string name="move_confirm">Move to %1$s</string>
+    <string name="account_cd">Claude account: %1$s</string>
     <string name="model_default">Default</string>
     <string name="context_sheet_title">Context window</string>
     <string name="context_sheet_used">%1$s / %2$s</string>

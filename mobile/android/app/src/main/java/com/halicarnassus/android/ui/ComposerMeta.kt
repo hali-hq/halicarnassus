@@ -24,6 +24,8 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -72,6 +74,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.halicarnassus.android.R
 import com.halicarnassus.core.ContextInfo
+import com.halicarnassus.core.AccountInfo
 import com.halicarnassus.core.ContextLevel
 import com.halicarnassus.core.ModelInfo
 import com.halicarnassus.core.ThreadInfo
@@ -113,9 +116,26 @@ fun shareLabel(tokens: Long, max: Long): String {
     return if (tokens > 0 && p < 1) "<1%" else "${p.roundToInt()}%"
 }
 
-/** Whether `model` is the one the thread runs (by the id the Mac lists it under). */
+/** Whether `model` is the one the thread runs (by the id the Mac lists it under), on its account. */
 fun isCurrentModel(thread: ThreadInfo, model: ModelInfo): Boolean =
-    model.value == (thread.modelId ?: thread.model)
+    model.value == (thread.modelId ?: thread.model) &&
+        (model.account == null || model.account?.id == thread.account?.id)
+
+/** The account choosing `model` moves the thread to, if another than its own. */
+fun accountChange(thread: ThreadInfo, model: ModelInfo): String? =
+    model.account?.id?.takeIf { it != thread.account?.id }
+
+/**
+ * Whether choosing `model` moves a started thread to another Claude account, so the
+ * user is asked first, as on the desktop.
+ */
+fun movesAccount(thread: ThreadInfo, model: ModelInfo): Boolean =
+    thread.started && thread.account != null && model.provider == thread.provider &&
+        accountChange(thread, model) != null
+
+/** Whether choosing `model` asks first: a handover, or a move to another account. */
+fun asksFirst(thread: ThreadInfo, model: ModelInfo): Boolean =
+    needsHandover(thread, model) || movesAccount(thread, model)
 
 /**
  * Whether choosing `model` hands the thread over to another provider, so the user is
@@ -128,9 +148,9 @@ fun needsHandover(thread: ThreadInfo, model: ModelInfo): Boolean {
     return thread.started && model.provider != from
 }
 
-/** The models by provider, keeping the Mac's order. */
+/** The models by provider (and Claude's by account: "Claude Code · Work"), keeping the Mac's order. */
 fun byProvider(models: List<ModelInfo>): List<Pair<String, List<ModelInfo>>> =
-    models.groupBy { it.provider }.toList()
+    models.groupBy { m -> m.account?.let { "${m.provider} · ${it.name}" } ?: m.provider }.toList()
 
 // ---- Colors -----------------------------------------------------------------------
 
@@ -174,24 +194,35 @@ private fun categoryColor(id: String, ix: Int): Color {
  */
 @Composable
 fun ModelChip(thread: ThreadInfo, onClick: () -> Unit, modifier: Modifier = Modifier) =
-    ModelChip(thread.modelName, thread.effort, onClick, modifier)
+    ModelChip(thread.modelName, thread.effort, onClick, modifier, thread.account)
 
-/** [ModelChip] for a model by name and effort (a new thread's, before it has one). */
+/**
+ * [ModelChip] for a model by name and effort (a new thread's, before it has one).
+ * `account`: the Claude account it runs on, whose initials follow the arrow.
+ */
 @Composable
-fun ModelChip(name: String?, effort: String?, onClick: () -> Unit, modifier: Modifier = Modifier) {
+fun ModelChip(
+    name: String?,
+    effort: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    account: AccountInfo? = null,
+) {
     val colors = HalTheme.colors
     val fallback = stringResource(R.string.model_default)
     val full = modelChipLabel(name, effort, fallback)
     val short = modelChipLabel(name, null, fallback)
-    val cd = stringResource(R.string.composer_model_cd, full)
+    val cd = stringResource(R.string.composer_model_cd, full) +
+        (account?.let { ". " + stringResource(R.string.account_cd, it.name) } ?: "")
     val shape = HalTheme.shapes.item
     val style = MaterialTheme.typography.labelLarge
     val measurer = rememberTextMeasurer()
     BoxWithConstraints(modifier) {
-        // Padding and the arrow: 6 + 2 + 2 + 16.
-        val room = constraints.maxWidth - with(LocalDensity.current) { 26.dp.roundToPx() }
+        // Padding and the arrow: 6 + 2 + 2 + 16, and the badge's 2 + 22 (or more) + 4.
+        val badge = if (account == null) 0.dp else (28 + 6 * (account.initials.length - 1).coerceAtLeast(0)).dp
+        val room = constraints.maxWidth - with(LocalDensity.current) { (26.dp + badge).roundToPx() }
         val label = if (full == short || measurer.measure(full, style).size.width <= room) full else short
-        ModelChipBody(label, cd, shape, style, colors.textMuted, colors.textFaint, onClick)
+        ModelChipBody(label, cd, shape, style, colors.textMuted, colors.textFaint, onClick, account)
     }
 }
 
@@ -204,6 +235,7 @@ private fun ModelChipBody(
     textColor: Color,
     arrowColor: Color,
     onClick: () -> Unit,
+    account: AccountInfo?,
 ) {
     Row(
         Modifier
@@ -229,6 +261,23 @@ private fun ModelChipBody(
             modifier = Modifier.size(16.dp),
             tint = arrowColor,
         )
+        account?.let { AccountBadge(it.initials, Modifier.padding(start = 2.dp, end = 4.dp)) }
+    }
+}
+
+/** A Claude account's initials in a small chip, as the desktop's composer draws them. */
+@Composable
+fun AccountBadge(initials: String, modifier: Modifier = Modifier) {
+    val colors = HalTheme.colors
+    Box(
+        modifier
+            .widthIn(min = 22.dp)
+            .clip(RoundedCornerShape(5.dp))
+            .background(colors.accentSoft)
+            .padding(horizontal = 5.dp, vertical = 1.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(initials, style = MaterialTheme.typography.labelSmall, color = colors.accent, maxLines = 1)
     }
 }
 
@@ -367,6 +416,7 @@ fun ModelSheet(
     onCancelHandover: () -> Unit = {},
 ) = ModelSheet(
     selected = { isCurrentModel(thread, it) },
+    moving = handover?.takeIf { movesAccount(thread, it.model) }?.let { if (thread.running) Moving.Running else Moving.Idle },
     modelName = thread.modelName,
     effortLevels = thread.effortLevels,
     effort = thread.effort,
@@ -405,6 +455,7 @@ fun ModelSheet(
     handingOver: Boolean = false,
     onHandover: () -> Unit = {},
     onCancelHandover: () -> Unit = {},
+    moving: Moving? = null,
 ) {
     val colors = HalTheme.colors
     val view = LocalView.current
@@ -417,8 +468,11 @@ fun ModelSheet(
     HalSheet(
         onDismiss,
         pinned = {
+            val to = handover?.model?.account?.name.orEmpty()
             SheetHeading(
-                if (handover != null) {
+                if (handover != null && moving != null) {
+                    stringResource(if (moving == Moving.Running) R.string.move_title_running else R.string.move_title, to)
+                } else if (handover != null) {
                     stringResource(R.string.handover_title, handover.model.provider)
                 } else {
                     stringResource(R.string.model_sheet_title)
@@ -475,7 +529,7 @@ fun ModelSheet(
         scrollState = scroll,
     ) {
         when {
-            handover != null -> HandoverQuestion(handover, handingOver, onHandover, onCancelHandover)
+            handover != null -> HandoverQuestion(handover, moving != null, handingOver, onHandover, onCancelHandover)
             models == null && error != null -> TextButton(onClick = onRetry) {
                 Text(stringResource(R.string.model_sheet_retry), color = colors.accent)
             }
@@ -518,10 +572,14 @@ fun ModelSheet(
     }
 }
 
-/** Asks before handing the thread over: Hand over or Cancel. */
+/** A move to another account the model sheet asks about, and whether it stops a reply. */
+enum class Moving { Idle, Running }
+
+/** Asks before handing the thread over (or moving it to another account): Hand over or Cancel. */
 @Composable
 private fun HandoverQuestion(
     handover: Handover,
+    move: Boolean,
     busy: Boolean,
     onHandover: () -> Unit,
     onCancel: () -> Unit,
@@ -533,7 +591,7 @@ private fun HandoverQuestion(
     // handover is out it does nothing: back must neither close the sheet nor return to
     // the list, or the handover lands behind it with its refusal unseen.
     BackHandler { if (!busy) onCancel() }
-    val busyLabel = stringResource(R.string.handover_busy)
+    val busyLabel = stringResource(if (move) R.string.move_busy else R.string.handover_busy)
     Button(
         onClick = {
             HalHaptics.confirm(view)
@@ -557,7 +615,14 @@ private fun HandoverQuestion(
             PulsingDot(size = 8.dp)
             Spacer(Modifier.width(10.dp))
         }
-        Text(stringResource(R.string.handover_confirm, handover.model.displayName), textAlign = TextAlign.Center)
+        Text(
+            if (move) {
+                stringResource(R.string.move_confirm, handover.model.account?.name.orEmpty())
+            } else {
+                stringResource(R.string.handover_confirm, handover.model.displayName)
+            },
+            textAlign = TextAlign.Center,
+        )
     }
     TextButton(
         onClick = onCancel,
@@ -571,7 +636,7 @@ private fun HandoverQuestion(
 
 @Composable
 private fun ModelRow(model: ModelInfo, selected: Boolean, onClick: () -> Unit) =
-    SheetOptionRow(model.displayName, model.description, selected, onClick)
+    SheetOptionRow(model.displayName, "", selected, onClick)
 
 /** A choice in a sheet: its name, a line or two on what it does, and a check when chosen. */
 @Composable

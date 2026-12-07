@@ -77,6 +77,7 @@ extension Strings {
     static let modelsRetry = String(localized: "Try again")
     static let modelDefault = String(localized: "Default")
     static let handingOver = String(localized: "Handing over")
+    static let moving = String(localized: "Moving")
     static let contextTitle = String(localized: "Context window")
     static let contextBuffer = String(localized: "Autocompact buffer")
     static let contextFree = String(localized: "Free space")
@@ -115,6 +116,12 @@ extension Strings {
     static func modelsFailed(_ why: String) -> String { String(localized: "Couldn't read the models: \(why)") }
     static func handoverTitle(_ provider: String) -> String { String(localized: "Hand over to \(provider)?") }
     static func handoverConfirm(_ model: String) -> String { String(localized: "Hand over to \(model)") }
+    static func moveTitle(_ account: String) -> String { String(localized: "Move to \(account)?") }
+    static func moveTitleRunning(_ account: String) -> String {
+        String(localized: "Move to \(account)? This stops the reply that's running.")
+    }
+    static func moveConfirm(_ account: String) -> String { String(localized: "Move to \(account)") }
+    static func accountHint(_ account: String) -> String { String(localized: "Claude account: \(account)") }
     static func contextUsed(_ used: String, _ max: String) -> String { "\(used) / \(max)" }
     static func contextCompactsAt(_ percent: String, _ at: String) -> String {
         String(localized: "\(percent) used · auto-compacts at \(at)")

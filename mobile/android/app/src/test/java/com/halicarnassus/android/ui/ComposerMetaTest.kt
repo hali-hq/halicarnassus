@@ -1,5 +1,6 @@
 package com.halicarnassus.android.ui
 
+import com.halicarnassus.core.AccountInfo
 import com.halicarnassus.core.ModelInfo
 import com.halicarnassus.core.ThreadInfo
 import org.junit.Assert.assertEquals
@@ -49,7 +50,7 @@ class ComposerMetaTest {
     }
 
     private fun model(value: String, provider: String = "Claude Code") =
-        ModelInfo(value, value, "", provider, emptyList(), false)
+        ModelInfo(value, value, provider, emptyList(), false)
 
     private fun thread(model: String?, modelId: String?) = ThreadInfo(
         id = "t", title = null, project = "/p", cwd = "/p", branch = null, running = false,
@@ -98,5 +99,27 @@ class ComposerMetaTest {
     fun anOlderMacNamingNoProviderIsNotAsked() {
         // Its refusal shows in the sheet instead.
         assertFalse(needsHandover(started(null), model("hal.codex:gpt-6.2", "Codex")))
+    }
+
+    private val work = AccountInfo("work", "Work", "W")
+    private val home = AccountInfo("home", "Personal", "P")
+
+    @Test
+    fun anotherAccountMovesAStartedThreadAfterAsking() {
+        val opus = "hal.claude:claude-opus-5-5"
+        val onWork = started("Claude Code").copy(account = work)
+        val opusHome = model(opus).copy(account = home)
+        val opusWork = model(opus).copy(account = work)
+        assertTrue(isCurrentModel(onWork, opusWork))
+        assertFalse(isCurrentModel(onWork, opusHome))
+        assertTrue(movesAccount(onWork, opusHome))
+        assertTrue(asksFirst(onWork, opusHome))
+        assertEquals("home", accountChange(onWork, opusHome))
+        assertEquals(null, accountChange(onWork, opusWork))
+        // A thread that hasn't started just takes the account.
+        assertFalse(asksFirst(onWork.copy(started = false), opusHome))
+        // Grouped by account, in the Mac's order.
+        val groups = byProvider(listOf(opusWork, opusHome, model("x", "Codex")))
+        assertEquals(listOf("Claude Code · Work", "Claude Code · Personal", "Codex"), groups.map { it.first })
     }
 }

@@ -329,6 +329,9 @@ fn summary(
         effort_levels,
         provider,
         started: t.has_started(),
+        account: (t.effective_provider(cx).as_deref() == Some(crate::agent::CLAUDE))
+            .then(|| crate::claude::accounts::remote_account(t.account.as_deref(), cx))
+            .flatten(),
         mode: Some(mode(t.mode)),
         context: t.context.as_ref().map(context),
         outbox: t.outbox.iter().map(outgoing).collect(),
@@ -548,6 +551,7 @@ pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
         effort_levels: Vec::new(),
         provider: None,
         started: false,
+        account: None,
         mode: None,
         context: None,
         outbox: Vec::new(),

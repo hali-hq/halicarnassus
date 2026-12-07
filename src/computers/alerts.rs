@@ -197,6 +197,7 @@ mod tests {
             effort_levels: Vec::new(),
             provider: None,
             started: false,
+            account: None,
             mode: None,
             context: None,
             outbox: Vec::new(),

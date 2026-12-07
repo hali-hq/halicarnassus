@@ -536,6 +536,11 @@ pub enum Request {
         effort: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         handover: bool,
+        /// Move it to this Claude account ([`Account::id`]) too. A started
+        /// thread's session moves with it, stopping a reply that's running:
+        /// the client asks its user first. An older host ignores it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
     },
     /// Change a thread's effort: one of its model's
     /// [`ThreadSummary::effort_levels`]. Answered with [`Response::Done`].
@@ -864,6 +869,10 @@ pub struct NewThread {
     /// A [`Model::value`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The Claude account ([`Account::id`]) it runs on; left out, the
+    /// default. An older host ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
     /// One of the model's [`Model::effort_levels`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -935,6 +944,11 @@ pub enum Response {
     Welcome(Welcome),
     Models {
         models: Vec<Model>,
+        /// Claude's accounts, the default first, when there's more than one
+        /// to choose from: Claude's models run on any of them. Empty from an
+        /// older host.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        accounts: Vec<Account>,
     },
     Archived {
         threads: Vec<ThreadSummary>,
@@ -1117,6 +1131,16 @@ pub struct Model {
     pub effort_levels: Vec<String>,
     /// What a new thread gets when it doesn't say.
     pub default: bool,
+}
+
+/// One of Claude's accounts ([`Response::Models::accounts`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    pub id: String,
+    /// What the user called it ("Work").
+    pub name: String,
+    /// Its badge ("W").
+    pub initials: String,
 }
 
 /// A stretch of a transcript, oldest first.
@@ -1455,6 +1479,10 @@ pub struct ThreadSummary {
     /// a handover (see [`Request::SetModel`]). False from an older Mac.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub started: bool,
+    /// The Claude account it runs on, when it runs on Claude and there's
+    /// more than one account. Left out by an older Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<Account>,
     /// What it may do unasked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<PermissionMode>,

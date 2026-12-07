@@ -895,8 +895,13 @@ class Machine internal constructor(
      * Switch a thread's model (a [ModelInfo.value] for its folder), and its effort with it.
      * `handover`: the user confirmed handing a started thread to another provider.
      */
-    suspend fun setModel(thread: String, model: String, effort: String?, handover: Boolean = false) =
-        live { client.setModel(thread, model, effort, handover) }
+    suspend fun setModel(
+        thread: String,
+        model: String,
+        effort: String?,
+        handover: Boolean = false,
+        account: String? = null,
+    ) = live { client.setModel(thread, model, effort, handover, account) }
 
     suspend fun setEffort(thread: String, effort: String) = live { client.setEffort(thread, effort) }
 

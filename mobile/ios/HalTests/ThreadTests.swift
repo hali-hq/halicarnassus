@@ -334,7 +334,7 @@ final class ThreadTests: XCTestCase {
         _ value: String, efforts: [String] = [], isDefault: Bool = false, provider: String = "p"
     ) -> ModelInfo {
         ModelInfo(
-            value: value, displayName: value, description: "", provider: provider, effortLevels: efforts,
+            value: value, displayName: value, provider: provider, effortLevels: efforts,
             default: isDefault)
     }
 
@@ -384,9 +384,9 @@ final class ThreadTests: XCTestCase {
         XCTAssertEqual(formatDuration(42_000), "42s")
         XCTAssertEqual(formatDuration(125_000), "2m 5s")
         let grouped = byProvider([
-            ModelInfo(value: "a", displayName: "", description: "", provider: "x", effortLevels: [], default: false),
-            ModelInfo(value: "b", displayName: "", description: "", provider: "y", effortLevels: [], default: false),
-            ModelInfo(value: "c", displayName: "", description: "", provider: "x", effortLevels: [], default: false),
+            ModelInfo(value: "a", displayName: "", provider: "x", effortLevels: [], default: false),
+            ModelInfo(value: "b", displayName: "", provider: "y", effortLevels: [], default: false),
+            ModelInfo(value: "c", displayName: "", provider: "x", effortLevels: [], default: false),
         ])
         XCTAssertEqual(grouped.map(\.provider), ["x", "y"])
         XCTAssertEqual(grouped[0].models.map(\.value), ["a", "c"])
@@ -535,6 +535,32 @@ final class ThreadTests: XCTestCase {
         XCTAssertFalse(needsHandover(fresh, codex), "no session yet: nothing to hand over")
         let older = makeThread("t", nil, 1, provider: nil, started: true)
         XCTAssertFalse(needsHandover(older, codex), "an older Mac names no provider: its refusal shows")
+    }
+
+    func testAnotherAccountMovesAStartedThreadAfterAsking() {
+        let work = AccountInfo(id: "work", name: "Work", initials: "W")
+        let home = AccountInfo(id: "home", name: "Personal", initials: "P")
+        func thread(started: Bool) -> ThreadInfo {
+            ThreadInfo(
+                id: "t", title: nil, project: "/p", cwd: "/p", branch: nil, running: false, needsInput: false,
+                pendingQuestion: false, bgAgents: 0, bgCommands: 0, unseen: false, background: false, updatedAt: 1,
+                parent: nil, model: nil, modelId: "claude:opus", modelName: nil, effort: nil, effortLevels: [],
+                provider: "Claude Code", started: started, account: work, mode: nil, context: nil, outbox: [])
+        }
+        func opus(_ account: AccountInfo) -> ModelInfo {
+            ModelInfo(
+                value: "claude:opus", displayName: "Opus", provider: "Claude Code", effortLevels: [],
+                default: false, account: account)
+        }
+        let onWork = thread(started: true)
+        XCTAssertTrue(isCurrentModel(onWork, opus(work)))
+        XCTAssertFalse(isCurrentModel(onWork, opus(home)))
+        XCTAssertTrue(asksFirst(onWork, opus(home)))
+        XCTAssertEqual(accountChange(onWork, opus(home)), "home")
+        XCTAssertNil(accountChange(onWork, opus(work)))
+        XCTAssertFalse(asksFirst(thread(started: false), opus(home)), "a thread that hasn't started just takes the account")
+        let groups = byProvider([opus(work), opus(home), model("codex:gpt", provider: "Codex")])
+        XCTAssertEqual(groups.map(\.provider), ["Claude Code · Work", "Claude Code · Personal", "Codex"])
     }
 
     func testTheSheetAsksThenCancelsOrHandsOver() async {

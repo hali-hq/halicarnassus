@@ -15,7 +15,7 @@ class NewThreadPrefsTest {
     )
 
     private fun model(value: String, efforts: List<String> = emptyList(), default: Boolean = false) =
-        ModelInfo(value, value, "", "Claude Code", efforts, default)
+        ModelInfo(value, value, "Claude Code", efforts, default)
 
     private val opus = model("claude:opus", listOf("low", "medium", "high", "xhigh", "max"), default = true)
     private val sonnet = model("claude:sonnet", listOf("low", "medium", "high"))

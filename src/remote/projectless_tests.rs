@@ -170,6 +170,19 @@ fn a_phone_that_asked_starts_a_chat_with_no_project() {
 }
 
 #[test]
+fn a_chat_with_no_project_starts_on_the_account_the_phone_chose() {
+    let setup = Setup::new();
+    let request = projectless(|n| n.account = Some("work".into()));
+    let Ok(Response::ThreadStarted { thread }) = setup.ask(NEW, request) else {
+        panic!("not started");
+    };
+    setup.app.update(|cx| {
+        let thread = setup.state.read(cx).thread(&thread, cx).unwrap();
+        assert_eq!(thread.read(cx).account.as_deref(), Some("work"));
+    });
+}
+
+#[test]
 fn the_grant_is_checked_again_when_the_chat_starts() {
     let setup = Setup::new();
     assert!(super::SHARED.devices.peek().as_mut().unwrap().revoke(&setup.pairing.0));

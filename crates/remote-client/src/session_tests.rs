@@ -114,6 +114,7 @@ fn summary(id: &str, status: ThreadStatus) -> ThreadSummary {
         effort_levels: Vec::new(),
         provider: None,
         started: false,
+        account: None,
         mode: None,
         context: None,
         outbox: Vec::new(),
@@ -1016,12 +1017,15 @@ fn requests_need_a_connection_and_resolve_with_their_reply() {
     s.call(Request::Stop { thread: "v".into() }, Some(tx)).unwrap();
     let ids: Vec<_> = mac.read(&s.take_effects()).into_iter().map(|(id, _)| id).collect();
 
-    mac.reply(&mut s, ids[0], Response::Models { models: vec![] });
+    mac.reply(&mut s, ids[0], Response::Models { models: vec![], accounts: vec![] });
     mac.error(&mut s, ids[1], "No turn is running");
     // A reply this app doesn't know yet (from a newer Mac) still answers.
     let newer_reply = json!({"message": "reply", "id": ids[2], "ok": {"response": "hologram"}});
     mac.say(&mut s, &serde_json::from_value(newer_reply).unwrap());
-    assert_eq!(models.try_recv().unwrap(), Some(Ok(Response::Models { models: vec![] })));
+    assert_eq!(
+        models.try_recv().unwrap(),
+        Some(Ok(Response::Models { models: vec![], accounts: vec![] }))
+    );
     assert_eq!(
         stop.try_recv().unwrap(),
         Some(Err(Error::Host { reason: "No turn is running".into() }))

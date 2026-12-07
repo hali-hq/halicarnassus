@@ -16,6 +16,8 @@ const CHANNEL: &str = "hal.claude.accounts/v1";
 pub struct Account {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub initials: String,
     pub dir: String,
 }
 
@@ -34,11 +36,46 @@ impl Accounts {
         id.and_then(find).or_else(|| find(&self.default)).or_else(|| self.list.first())
     }
 
+    /// [`for_remote`] of this list.
+    fn for_remote(&self) -> Vec<hal_remote_proto::Account> {
+        if self.list.len() < 2 {
+            return Vec::new();
+        }
+        let first = self.resolve(None).map(|a| a.id.as_str());
+        let mut list: Vec<_> = self.list.iter().map(Account::to_proto).collect();
+        list.sort_by_key(|a| Some(a.id.as_str()) != first);
+        list
+    }
+
     /// The config folder for account `id` ([`Self::resolve`]); with no
     /// accounts, the one Claude uses with no `CLAUDE_CONFIG_DIR`.
     pub fn dir(&self, id: Option<&str>) -> PathBuf {
         self.resolve(id).map(|a| config_dir::expand(&a.dir)).unwrap_or_else(config_dir::default_dir)
     }
+}
+
+impl Account {
+    /// As a remote client sees it.
+    pub fn to_proto(&self) -> hal_remote_proto::Account {
+        hal_remote_proto::Account {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            initials: self.initials.clone(),
+        }
+    }
+}
+
+/// The accounts to offer a remote client, the default first: none unless
+/// there's more than one.
+pub fn for_remote(cx: &App) -> Vec<hal_remote_proto::Account> {
+    published(cx).map(|a| a.for_remote()).unwrap_or_default()
+}
+
+/// The account a thread naming `id` runs on, as a remote client sees it:
+/// none unless there's more than one.
+pub fn remote_account(id: Option<&str>, cx: &App) -> Option<hal_remote_proto::Account> {
+    let accounts = published(cx).filter(|a| a.list.len() > 1)?;
+    accounts.resolve(id).map(Account::to_proto)
 }
 
 /// The list the Claude plugin published, if it's running.
@@ -70,5 +107,11 @@ mod tests {
         assert_eq!(accounts.dir(Some("removed")), PathBuf::from("/b"));
         let none = Accounts::default();
         assert_eq!(none.dir(Some("main")), config_dir::default_dir());
+
+        // A phone gets them the default first, with their initials.
+        let remote = accounts.for_remote();
+        let ids: Vec<_> = remote.iter().map(|a| (a.id.as_str(), a.initials.as_str())).collect();
+        assert_eq!(ids, [("work", "W"), ("main", "M")]);
+        assert!(none.for_remote().is_empty());
     }
 }

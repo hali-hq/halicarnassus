@@ -260,7 +260,7 @@ fn pairs_then_answers_requests() {
     let models = start(client.models(None));
     let request = mac.last(&fake.take());
     assert_eq!(request.request, Request::Models { cwd: None });
-    mac.reply(&client, request.id, Response::Models { models: vec![] });
+    mac.reply(&client, request.id, Response::Models { models: vec![], accounts: vec![] });
     assert_eq!(futures_executor::block_on(models).unwrap(), vec![]);
 
     let image = start(client.image("img".into()));
@@ -283,7 +283,8 @@ fn pairs_then_answers_requests() {
     futures_executor::block_on(send).unwrap();
 
     // Switching model, effort and mode are plain requests the Mac answers.
-    let set_model = start(client.set_model("t".into(), "m".into(), Some("low".into()), false));
+    let set_model =
+        start(client.set_model("t".into(), "m".into(), Some("low".into()), false, None));
     let request = mac.last(&fake.take());
     assert_eq!(
         request.request,
@@ -292,12 +293,13 @@ fn pairs_then_answers_requests() {
             model: "m".into(),
             effort: Some("low".into()),
             handover: false,
+            account: None,
         }
     );
     mac.reply(&client, request.id, Response::Done);
     futures_executor::block_on(set_model).unwrap();
     // A confirmed handover says so; the Mac's refusal comes back as an error.
-    let hand_over = start(client.set_model("t".into(), "codex:m".into(), None, true));
+    let hand_over = start(client.set_model("t".into(), "codex:m".into(), None, true, None));
     let request = mac.last(&fake.take());
     assert_eq!(
         request.request,
@@ -305,7 +307,8 @@ fn pairs_then_answers_requests() {
             thread: "t".into(),
             model: "codex:m".into(),
             effort: None,
-            handover: true
+            handover: true,
+            account: None,
         }
     );
     let busy =
@@ -771,6 +774,7 @@ fn a_mac_that_grants_it_takes_chats_with_no_project() {
         mode: None,
         op: "op-pl".into(),
         projectless: true,
+        account: None,
     };
     let started = start(client.new_thread(options));
     let request = mac.last(&fake.take());

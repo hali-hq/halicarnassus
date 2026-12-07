@@ -181,6 +181,7 @@ fn run() -> Result<(), String> {
                 worktree: args.worktree.clone(),
                 new_worktree: false,
                 model: args.model.clone(),
+                account: None,
                 effort: None,
                 mode,
                 title: None,

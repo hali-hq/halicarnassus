@@ -174,12 +174,12 @@ final class ThreadModel: TranscriptSource {
     /// A model tapped in the sheet: another provider's on a started thread
     /// asks first (`handover`), any other switches straight away.
     func chooseModel(_ model: ModelInfo, in info: ThreadInfo) {
-        if needsHandover(info, model) {
+        if asksFirst(info, model) {
             sheetSeq += 1
             modelError = nil
             handover = model
         } else {
-            setModel(model, effort: keptEffort(info, model))
+            setModel(model, effort: keptEffort(info, model), account: accountChange(info, model))
         }
     }
 
@@ -191,7 +191,8 @@ final class ThreadModel: TranscriptSource {
         sheetCall(
             { [self] in
                 try await machine.setModel(
-                    thread: thread, model: model.value, effort: keptEffort(info, model), handover: true)
+                    thread: thread, model: model.value, effort: keptEffort(info, model), handover: true,
+                    account: accountChange(info, model))
             },
             done: { [self] ok in
                 handingOver = false
@@ -223,12 +224,14 @@ final class ThreadModel: TranscriptSource {
     /// The thread changed while the sheet asked: the question goes once it
     /// no longer applies (handed over elsewhere, or a new session not yet started).
     func threadChanged(_ info: ThreadInfo) {
-        guard let model = handover, !handingOver, !needsHandover(info, model) else { return }
+        guard let model = handover, !handingOver, !asksFirst(info, model) else { return }
         cancelHandover()
     }
 
-    func setModel(_ model: ModelInfo, effort: String?) {
-        sheetCall { [self] in try await machine.setModel(thread: thread, model: model.value, effort: effort) }
+    func setModel(_ model: ModelInfo, effort: String?, account: String? = nil) {
+        sheetCall { [self] in
+            try await machine.setModel(thread: thread, model: model.value, effort: effort, account: account)
+        }
     }
 
     func setEffort(_ effort: String) {
@@ -491,12 +494,14 @@ private struct ComposerSheetView: View {
                     onEffort: model.setEffort,
                     handover: model.handover.map { target in
                         HandoverQuestion(
-                            to: target, busy: model.handingOver,
+                            to: target, move: movesAccount(thread, target), running: thread.running,
+                            busy: model.handingOver,
                             onConfirm: { model.confirmHandover(in: thread) }, onCancel: model.cancelHandover)
                     }
                 )
                 .onChange(of: thread.provider) { _, _ in model.threadChanged(thread) }
                 .onChange(of: thread.started) { _, _ in model.threadChanged(thread) }
+                .onChange(of: thread.account) { _, _ in model.threadChanged(thread) }
             case .context:
                 if let context = thread.context { ContextSheet(context: context) }
             }
@@ -933,7 +938,7 @@ private struct Composer: View {
                     .accessibilityIdentifier("composer.attach")
                     Group {
                         if let thread {
-                            ModelChip(name: thread.modelName, effort: thread.effort) {
+                            ModelChip(name: thread.modelName, effort: thread.effort, account: thread.account) {
                                 Haptics.click()
                                 model.openModelSheet(cwd: thread.cwd)
                             }

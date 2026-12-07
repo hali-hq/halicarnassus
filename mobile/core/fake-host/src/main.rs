@@ -239,6 +239,7 @@ fn main() {
                 state: OutgoingState::Steering,
                 attachments: 0,
                 sender: None,
+                unconfirmed: false,
             },
             Outgoing {
                 id: 2,
@@ -246,6 +247,7 @@ fn main() {
                 state: OutgoingState::Queued,
                 attachments: 1,
                 sender: None,
+                unconfirmed: false,
             },
         ];
     }
@@ -644,6 +646,7 @@ impl World {
                 effort_levels: vec![],
                 provider: None,
                 started: false,
+                account: None,
                 mode: Some(PermissionMode::Auto),
                 context: None,
                 outbox: Vec::new(),
@@ -1551,7 +1554,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
                     m.default = m.value == "claude:sonnet";
                 }
             }
-            ok(Response::Models { models: list })
+            ok(Response::Models { models: list, accounts: Vec::new() })
         }
         Request::Archived { query, project, limit, offset } => {
             ok(w.archived_page(query.as_deref(), project.as_deref(), limit, offset))
@@ -1818,7 +1821,7 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
             w.uploads.insert(id.clone(), (media_type, bytes));
             ok(Response::Uploaded { upload: Upload(id) })
         }
-        Request::SetModel { thread, model, effort, handover } => {
+        Request::SetModel { thread, model, effort, handover, .. } => {
             let Some(m) = models().into_iter().find(|m| m.value == model) else {
                 return err("That model isn't on the Mac now");
             };
@@ -2058,6 +2061,8 @@ fn request_ready(world: &Shared, conn: u64, request: Request) -> (ReplyResult, b
         | Request::TerminalKey { .. }
         | Request::TerminalText { .. }
         | Request::TerminalPaste { .. }
+        | Request::TerminalClose { .. }
+        | Request::TerminalCloseStatus { .. }
         | Request::TerminalMouse { .. }
         | Request::ViewHover { .. }
         | Request::ViewSlide { .. }
@@ -2322,6 +2327,7 @@ mod tests {
                 model: model.into(),
                 effort: None,
                 handover,
+                account: None,
             };
             match request_ready(&world, 1, request).0 {
                 ReplyResult::Ok(_) => Ok(()),

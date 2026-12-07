@@ -484,7 +484,7 @@ impl HalClient {
     /// may have its own default, marked [`ModelInfo::default`]).
     pub async fn models(&self, cwd: Option<String>) -> Result<Vec<ModelInfo>, ClientError> {
         match self.call(Request::Models { cwd }).await? {
-            Response::Models { models } => Ok(models.into_iter().map(Into::into).collect()),
+            Response::Models { models, accounts } => Ok(views::models_by_account(models, accounts)),
             _ => Err(ClientError::Unexpected),
         }
     }
@@ -540,15 +540,20 @@ impl HalClient {
     /// provider gets a recap with the next message. Ask the user first, then
     /// send `handover`; without it the Mac refuses such a switch, and it
     /// refuses one while the thread is busy.
-    #[uniffi::method(default(effort = None, handover = false))]
+    ///
+    /// `account` ([`ModelInfo::account`]) moves it to that Claude account
+    /// too; a started thread's session moves with it, stopping a reply that's
+    /// running, so ask the user first.
+    #[uniffi::method(default(effort = None, handover = false, account = None))]
     pub async fn set_model(
         &self,
         thread: String,
         model: String,
         effort: Option<String>,
         handover: bool,
+        account: Option<String>,
     ) -> Result<(), ClientError> {
-        self.done(Request::SetModel { thread, model, effort, handover }).await
+        self.done(Request::SetModel { thread, model, effort, handover, account }).await
     }
 
     /// Change a thread's effort: one of [`ThreadInfo::effort_levels`].

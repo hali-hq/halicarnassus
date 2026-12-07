@@ -278,12 +278,12 @@ class ThreadViewModel(
      * when the new model takes it.
      */
     fun chooseModel(current: ThreadInfo, model: ModelInfo, effort: String?) {
-        if (needsHandover(current, model)) {
+        if (asksFirst(current, model)) {
             sheetSeq++
             modelError = null
-            handover = Handover(model, effort)
+            handover = Handover(model, effort, accountChange(current, model))
         } else {
-            sheetCall { machine.setModel(thread, model.value, effort) }
+            sheetCall { machine.setModel(thread, model.value, effort, account = accountChange(current, model)) }
         }
     }
 
@@ -301,7 +301,7 @@ class ThreadViewModel(
         if (handingOver) return
         handingOver = true
         sheetCall(onDone = { handingOver = false }) {
-            machine.setModel(thread, ask.model.value, ask.effort, handover = true)
+            machine.setModel(thread, ask.model.value, ask.effort, handover = true, account = ask.account)
             if (handover === ask) handover = null
         }
     }
@@ -313,7 +313,7 @@ class ThreadViewModel(
     fun threadChanged(current: ThreadInfo) {
         val ask = handover ?: return
         if (handingOver) return
-        if (!needsHandover(current, ask.model)) cancelHandover()
+        if (!asksFirst(current, ask.model)) cancelHandover()
     }
 
     /** Back to the list without handing over (Cancel, or system back). */
@@ -377,8 +377,11 @@ internal const val DRAFT_SAVE_MS = 250L
 
 enum class ComposerSheet { Model, Context }
 
-/** A handover the model sheet asks about: to `model`'s provider, at `effort`. */
-data class Handover(val model: ModelInfo, val effort: String?)
+/**
+ * A handover the model sheet asks about: to `model`'s provider, at `effort`, or (with
+ * `account`) a move to another Claude account.
+ */
+data class Handover(val model: ModelInfo, val effort: String?, val account: String? = null)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

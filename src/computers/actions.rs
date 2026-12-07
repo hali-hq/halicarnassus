@@ -742,7 +742,7 @@ pub fn set(plugin: &str, thread: Remote, setting: Setting, cx: &mut App) {
         // The composer asks before a started thread goes to another
         // provider, so a provider change here is a confirmed handover.
         Setting::Model(Some(model)) => (
-            Request::SetModel { thread: id, model, effort: None, handover: true },
+            Request::SetModel { thread: id, model, effort: None, handover: true, account: None },
             "change the model",
         ),
         Setting::Effort(Some(effort)) => {
@@ -900,7 +900,7 @@ pub fn want_models(server: &str, cwd: &str, cx: &mut App) {
         None,
         move |result, cx| {
             let models = match result {
-                Ok(Response::Models { models }) => Models::Ready(models),
+                Ok(Response::Models { models, .. }) => Models::Ready(models),
                 _ => Models::Failed,
             };
             if let Some(acting) = acting_of(cx) {

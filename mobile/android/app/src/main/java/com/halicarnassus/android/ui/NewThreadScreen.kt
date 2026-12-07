@@ -275,6 +275,7 @@ class NewThreadViewModel(
                     worktree = null,
                     newWorktree = git && useWorktree,
                     model = model?.value,
+                    account = model?.account?.id,
                     effort = effort,
                     mode = mode,
                     op = "",
@@ -374,7 +375,7 @@ fun NewThreadScreen(
 
     when (vm.sheet) {
         NewThreadSheet.Model -> ModelSheet(
-            selected = { it.value == vm.model?.value },
+            selected = { it.value == vm.model?.value && it.account?.id == vm.model?.account?.id },
             modelName = vm.model?.displayName,
             effortLevels = vm.model?.effortLevels.orEmpty(),
             effort = vm.effort,
@@ -709,7 +710,7 @@ private fun NewThreadComposer(
                                     )
                                 }
                             } else {
-                                ModelChip(modelLabel, vm.effort, onClick = { onSheet(NewThreadSheet.Model) })
+                                ModelChip(modelLabel, vm.effort, onClick = { onSheet(NewThreadSheet.Model) }, account = vm.model?.account)
                             }
                         }
                         ModeChip(vm.mode, compact = compact, onClick = { onSheet(NewThreadSheet.Mode) })

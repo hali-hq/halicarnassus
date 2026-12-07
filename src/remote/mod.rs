@@ -3279,7 +3279,7 @@ async fn answer(
             });
             Ok(Response::Done)
         }),
-        Request::SetModel { thread, model, effort, handover } => cx.update(|cx| {
+        Request::SetModel { thread, model, effort, handover, account } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
             let entity = find(conn, &thread, cx)?;
             let t = entity.read(cx);
@@ -3293,6 +3293,9 @@ async fn answer(
                 &switchable(cx),
             )?;
             entity.update(cx, |t, cx| {
+                if account.is_some() {
+                    t.set_account(account, cx);
+                }
                 t.set_model(Some(model), cx)?;
                 t.set_effort(switch.effort, cx)
             })?;
@@ -3725,7 +3728,7 @@ fn models(dir: Option<&std::path::Path>, hidden: &[String], cx: &mut App) -> Res
         })
         .collect();
     let models = convert::picker_models(listed, default.as_deref(), hidden);
-    Response::Models { models }
+    Response::Models { models, accounts: crate::claude::accounts::for_remote(cx) }
 }
 
 const PROJECTS_CHANGED: &str =
@@ -3900,7 +3903,8 @@ fn start_new_thread(
     Ok(send_first(new, &thread, attachments, conn, device, cx))
 }
 
-/// Sends a new thread's first message, if it has one.
+/// Puts a new thread on its Claude account, then sends its first message,
+/// if it has one.
 fn send_first(
     new: &mut proto::NewThread,
     thread: &gpui::Entity<crate::thread::Thread>,
@@ -3909,6 +3913,9 @@ fn send_first(
     device: &str,
     cx: &mut App,
 ) -> Response {
+    if let Some(account) = new.account.take() {
+        thread.update(cx, |t, cx| t.set_account(Some(account), cx));
+    }
     if !new.prompt.trim().is_empty() || !attachments.is_empty() {
         let envelope = from_device(device, granted(conn, cx).computer);
         let prompt = std::mem::take(&mut new.prompt);

@@ -136,6 +136,11 @@ pub struct ThreadInfo {
     /// Defaults to false in Kotlin and Swift.
     #[uniffi(default = false)]
     pub started: bool,
+    /// The Claude account it runs on, when it runs on Claude and the Mac
+    /// has more than one: its initials go beside the model. Defaults to
+    /// `None` in Kotlin and Swift.
+    #[uniffi(default = None)]
+    pub account: Option<AccountInfo>,
     pub mode: Option<PermissionMode>,
     /// How full its context window is, once its agent has said.
     pub context: Option<ContextInfo>,
@@ -261,6 +266,7 @@ impl From<proto::ThreadSummary> for ThreadInfo {
             effort_levels: t.effort_levels,
             provider: t.provider,
             started: t.started,
+            account: t.account.map(Into::into),
             mode: t.mode.and_then(PermissionMode::from_wire),
             context: t.context.map(Into::into),
             outbox: t.outbox.into_iter().filter_map(OutgoingMessage::from_wire).collect(),
@@ -413,10 +419,14 @@ pub struct ModelInfo {
     /// What [`NewThreadOptions::model`] takes.
     pub value: String,
     pub display_name: String,
-    pub description: String,
     pub provider: String,
     pub effort_levels: Vec<String>,
     pub default: bool,
+    /// The Claude account it runs on: with more than one, each of Claude's
+    /// models is listed once per account. Defaults to `None` in Kotlin and
+    /// Swift.
+    #[uniffi(default = None)]
+    pub account: Option<AccountInfo>,
 }
 
 impl From<proto::Model> for ModelInfo {
@@ -424,12 +434,51 @@ impl From<proto::Model> for ModelInfo {
         ModelInfo {
             value: m.value,
             display_name: m.display_name,
-            description: m.description,
             provider: m.provider,
             effort_levels: m.effort_levels,
             default: m.default,
+            account: None,
         }
     }
+}
+
+/// One of Claude's accounts on the Mac.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct AccountInfo {
+    pub id: String,
+    /// What the user called it ("Work").
+    pub name: String,
+    /// Its badge ("W").
+    pub initials: String,
+}
+
+impl From<proto::Account> for AccountInfo {
+    fn from(a: proto::Account) -> Self {
+        AccountInfo { id: a.id, name: a.name, initials: a.initials }
+    }
+}
+
+/// The models to offer: Claude's once per account (the default first, which
+/// alone keeps the default mark), the others as they are.
+pub(crate) fn models_by_account(
+    models: Vec<proto::Model>,
+    accounts: Vec<proto::Account>,
+) -> Vec<ModelInfo> {
+    let accounts: Vec<AccountInfo> = accounts.into_iter().map(Into::into).collect();
+    let mut out = Vec::new();
+    for m in models {
+        if accounts.is_empty() || !m.value.starts_with("hal.claude:") {
+            out.push(m.into());
+            continue;
+        }
+        for (ix, account) in accounts.iter().enumerate() {
+            let mut info = ModelInfo::from(m.clone());
+            info.default &= ix == 0;
+            info.account = Some(account.clone());
+            out.push(info);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -492,6 +541,11 @@ pub struct NewThreadOptions {
     /// `new_worktree` are left out of the request.
     #[uniffi(default = false)]
     pub projectless: bool,
+    /// The Claude account to run on ([`AccountInfo::id`], from the chosen
+    /// [`ModelInfo::account`]); `None`: the default. Defaults to `None` in
+    /// Kotlin and Swift.
+    #[uniffi(default = None)]
+    pub account: Option<String>,
 }
 
 impl From<NewThreadOptions> for proto::NewThread {
@@ -504,6 +558,7 @@ impl From<NewThreadOptions> for proto::NewThread {
             worktree: o.worktree.filter(|w| !projectless && !w.trim().is_empty()),
             new_worktree: o.new_worktree && !projectless,
             model: o.model,
+            account: o.account,
             effort: o.effort,
             mode: o.mode.map(Into::into),
             title: None,

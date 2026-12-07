@@ -46,8 +46,27 @@ func shareLabel(_ tokens: Int64, max: Int64) -> String {
 }
 
 /// Whether `model` is the one the thread runs (by the id the Mac lists it under).
+/// On its account, when Claude's models are listed per account.
 func isCurrentModel(_ thread: ThreadInfo, _ model: ModelInfo) -> Bool {
-    model.value == (thread.modelId ?? thread.model)
+    model.value == (thread.modelId ?? thread.model) && (model.account == nil || model.account?.id == thread.account?.id)
+}
+
+/// The account choosing `model` moves the thread to, if another than its own.
+func accountChange(_ thread: ThreadInfo, _ model: ModelInfo) -> String? {
+    guard let id = model.account?.id, id != thread.account?.id else { return nil }
+    return id
+}
+
+/// Whether choosing `model` moves a started thread to another Claude
+/// account, so the sheet asks first, as on the desktop.
+func movesAccount(_ thread: ThreadInfo, _ model: ModelInfo) -> Bool {
+    thread.started && thread.account != nil && model.provider == thread.provider
+        && accountChange(thread, model) != nil
+}
+
+/// Whether choosing `model` asks first: a handover, or a move to another account.
+func asksFirst(_ thread: ThreadInfo, _ model: ModelInfo) -> Bool {
+    needsHandover(thread, model) || movesAccount(thread, model)
 }
 
 /// Whether switching `thread` to `model` hands it over to another provider,
@@ -67,20 +86,25 @@ func keptEffort(_ thread: ThreadInfo, _ model: ModelInfo) -> String? {
 /// The model sheet's question before handing a thread to another provider.
 struct HandoverQuestion {
     let to: ModelInfo
+    /// Not a handover but a move to `to`'s account; `running`: it stops the reply.
+    var move = false
+    var running = false
     /// The Mac hasn't answered the handover yet.
     let busy: Bool
     let onConfirm: () -> Void
     let onCancel: () -> Void
 }
 
-/// The models by provider, in the Mac's order.
+/// The models by provider (and Claude's by account: "Claude Code · Work"),
+/// in the Mac's order.
 func byProvider(_ models: [ModelInfo]) -> [(provider: String, models: [ModelInfo])] {
     var out: [(provider: String, models: [ModelInfo])] = []
     for model in models {
-        if let at = out.firstIndex(where: { $0.provider == model.provider }) {
+        let key = model.account.map { "\(model.provider) · \($0.name)" } ?? model.provider
+        if let at = out.firstIndex(where: { $0.provider == key }) {
             out[at].models.append(model)
         } else {
-            out.append((model.provider, [model]))
+            out.append((key, [model]))
         }
     }
     return out
@@ -120,12 +144,15 @@ private func categoryColor(_ id: String, _ ix: Int) -> Color {
 struct ModelChip: View {
     let name: String?
     let effort: String?
+    /// The Claude account it runs on, whose initials follow the arrow.
+    var account: AccountInfo?
     let action: () -> Void
 
     var body: some View {
         let full = modelChipLabel(name, effort: effort, fallback: Strings.modelDefault)
         let short = modelChipLabel(name, effort: nil, fallback: Strings.modelDefault)
-        ToolbarChip(hint: Strings.modelHint(full), action: action) {
+        let hint = Strings.modelHint(full) + (account.map { ". " + Strings.accountHint($0.name) } ?? "")
+        ToolbarChip(hint: hint, action: action) {
             ViewThatFits(in: .horizontal) {
                 label(full)
                 label(short)
@@ -133,6 +160,7 @@ struct ModelChip: View {
             Image(systemName: "chevron.down")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(HalColors.textFaint)
+            if let account { AccountBadge(initials: account.initials).padding(.leading, 2) }
         }
         .accessibilityIdentifier("composer.model")
     }
@@ -143,6 +171,23 @@ struct ModelChip: View {
             .foregroundStyle(HalColors.textMuted)
             .lineLimit(1)
             .truncationMode(.tail)
+    }
+}
+
+/// A Claude account's initials in a small chip, as the desktop's composer draws them.
+struct AccountBadge: View {
+    let initials: String
+
+    var body: some View {
+        Text(initials)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(HalColors.accent)
+            .lineLimit(1)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .frame(minWidth: 22)
+            .background(HalColors.accentSoft, in: RoundedRectangle(cornerRadius: 5))
+            .fixedSize()
     }
 }
 
@@ -340,7 +385,7 @@ struct ModelSheet: View {
                             ForEach(group.models, id: \.value) { model in
                                 let isSelected = selected(model)
                                 SheetOptionRow(
-                                    title: model.displayName, description: model.description, selected: isSelected
+                                    title: model.displayName, description: "", selected: isSelected
                                 ) {
                                     // Already on it: nothing to ask the Mac.
                                     if !isSelected { onModel(model) }
@@ -453,7 +498,12 @@ private struct HandoverView: View {
 
     /// The heading; `focus` for the one VoiceOver goes to, not the measuring copy.
     @ViewBuilder private func heading(focus: Bool) -> some View {
-        let heading = SheetHeading(text: Strings.handoverTitle(question.to.provider)).padding(.top, 20)
+        let to = question.to.account?.name ?? ""
+        let title =
+            !question.move
+            ? Strings.handoverTitle(question.to.provider)
+            : question.running ? Strings.moveTitleRunning(to) : Strings.moveTitle(to)
+        let heading = SheetHeading(text: title).padding(.top, 20)
         if focus { heading.accessibilityFocused($headingFocused) } else { heading }
     }
 
@@ -483,12 +533,17 @@ private struct HandoverView: View {
                             .frame(width: 8, height: 8)
                             .accessibilityHidden(true)
                     }
-                    Text(Strings.handoverConfirm(question.to.displayName)).multilineTextAlignment(.center)
+                    Text(
+                        question.move
+                            ? Strings.moveConfirm(question.to.account?.name ?? "")
+                            : Strings.handoverConfirm(question.to.displayName)
+                    )
+                    .multilineTextAlignment(.center)
                 }
             }
             .buttonStyle(.halPrimary)
             .disabled(question.busy)
-            .accessibilityValue(question.busy ? Strings.handingOver : "")
+            .accessibilityValue(question.busy ? (question.move ? Strings.moving : Strings.handingOver) : "")
             .accessibilityIdentifier("handover.confirm")
             // Quiet, as Android's text button: the choice that changes nothing.
             Button {
