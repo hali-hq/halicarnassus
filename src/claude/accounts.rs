@@ -19,6 +19,9 @@ pub struct Account {
     #[serde(default)]
     pub initials: String,
     pub dir: String,
+    /// The model ids its folder's CLI lists (bare: `opus`).
+    #[serde(default)]
+    pub models: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize, PartialEq)]

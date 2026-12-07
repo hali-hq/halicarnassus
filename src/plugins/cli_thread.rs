@@ -635,6 +635,11 @@ pub async fn models(cwd: &Path, caller: Option<&str>, cx: &mut AsyncApp) -> Repl
                 ids.join(", "),
                 accounts.default
             );
+            for account in accounts.list.iter().filter(|a| !a.models.is_empty()) {
+                let ids: Vec<_> =
+                    account.models.iter().map(|m| format!("hal.claude:{m}")).collect();
+                let _ = write!(out, "\n  {}: {}", account.id, ids.join(", "));
+            }
         }
         let inherited = caller.and_then(|id| find(id, cx).ok()).map(|t| {
             let t = t.read(cx);

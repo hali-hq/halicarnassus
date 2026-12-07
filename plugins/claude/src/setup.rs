@@ -420,9 +420,10 @@ impl Claude {
         let held = std::mem::take(&mut sess.held);
         let events = sess.prep.as_ref().map(|p| released(&deferred, p)).unwrap_or_default();
         sess.released(events.iter().any(|e| matches!(e, Event::Initialized { .. })));
+        let account = sess.account.clone();
         for event in &events {
             if let Event::Initialized { models, version, .. } = event {
-                self.remember_catalog(models.clone(), version.clone());
+                self.remember_catalog(&account, models.clone(), version.clone());
             }
         }
         emit(id, &events);

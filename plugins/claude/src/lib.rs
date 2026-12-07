@@ -88,8 +88,10 @@ struct Sess {
     relaunch: Option<setup::Relaunch>,
     /// Its process is being replaced by one without imports.
     restarting: bool,
+    /// The account it runs on (its models are that account's).
+    account: String,
 }
-persist!(Sess { offset, next_request, prep, held, deferred, relaunch, restarting });
+persist!(Sess { offset, next_request, prep, held, deferred, relaunch, restarting, account });
 
 /// One account's usage: the check running now, the last report and when it
 /// was read (Unix seconds), and why the last check failed.
@@ -98,6 +100,11 @@ struct AccountUsage {
     run: Option<UsageRun>,
     report: Option<(usage::Report, u64)>,
     error: Option<String>,
+}
+
+/// Each account's id and folder: models are probed again when they change.
+fn account_dirs() -> Vec<(String, String)> {
+    accounts::Accounts::load().list.into_iter().map(|a| (a.id, a.dir)).collect()
 }
 
 /// The allowance source id for account `id`.
@@ -142,8 +149,8 @@ struct Claude {
     allowance: Emitter,
     /// Each account's usage, by account id.
     usage: BTreeMap<String, AccountUsage>,
-    /// The default account's folder, which models are probed in.
-    default_dir: String,
+    /// Each account's folder, as models were last probed for.
+    account_dirs: Vec<(String, String)>,
     /// Where generated plugins for imported skills go
     /// (`<data>/claude-imports`).
     imports_base: Option<String>,
@@ -318,7 +325,11 @@ impl Claude {
             cwd: config.cwd.clone(),
             env: env.clone(),
         });
-        let sess = Sess { prep: prep.map(|(prep, _)| prep), relaunch, ..Sess::default() };
+        let account = accounts::Accounts::load()
+            .resolve(config.account.as_deref())
+            .map(|a| a.id.clone())
+            .unwrap_or_default();
+        let sess = Sess { prep: prep.map(|(prep, _)| prep), relaunch, account, ..Sess::default() };
         let old = self.sessions.insert(id.to_owned(), sess);
         if old.is_some_and(|s| s.prep.is_some()) {
             self.sweep_imports();
@@ -494,9 +505,10 @@ impl Claude {
         {
             prep.trim(true);
         }
+        let account = sess.account.clone();
         for event in &events {
             if let Event::Initialized { models, version, .. } = event {
-                self.remember_catalog(models.clone(), version.clone());
+                self.remember_catalog(&account, models.clone(), version.clone());
             }
         }
         emit(id, &events);
@@ -799,7 +811,7 @@ impl Plugin for Claude {
         self.settings.compact.load();
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         self.allowance = Emitter::load();
-        self.default_dir = provider::Prefs::current().config_dir;
+        self.account_dirs = account_dirs();
         accounts::Accounts::load().publish();
         self.imports_base = Some(format!("{}/claude-imports", host::app_info().data_dir))
             .filter(|base| base.starts_with('/') && !base.contains("/../"));
@@ -859,10 +871,10 @@ impl Plugin for Claude {
             return;
         }
         if self.settings.handle(&event) {
-            // Another default account: its models.
-            let current = provider::Prefs::current().config_dir;
-            if self.default_dir != current {
-                self.default_dir = current;
+            // Accounts added or removed, or on another folder: their models.
+            let current = account_dirs();
+            if self.account_dirs != current {
+                self.account_dirs = current;
                 self.config_changed();
             }
             // Accounts added, renamed or removed: their sources.
@@ -956,6 +968,7 @@ impl Plugin for Claude {
             None if method == "provider.probe-project" => self.probe(
                 Some(args.first().ok_or("Missing cwd")?.clone()),
                 agent::ImportedSkills::from_probe(&args),
+                None,
             )?,
             None => return Err(format!("There's no method `{method}`.")),
         }

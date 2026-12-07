@@ -9,7 +9,8 @@
 //! Escape goes back to the models.
 //!
 //! The models are grouped under a heading per provider and account
-//! ("Claude Code · Work", "Claude Code · Personal", "Codex"). Picking another account
+//! ("Claude Code · Work", "Claude Code · Personal", "Codex"), each account's
+//! section with the models its own folder lists. Picking another account
 //! for a thread that has started moves it there, so that asks first too.
 
 use hal_sdk::ui::{self, FilterAction};
@@ -105,7 +106,8 @@ fn menu_models(
                 },
             };
             if provider_id == CLAUDE && accounts.several() {
-                accounts.list.iter().map(|a| row(Some(a))).collect()
+                // Each account's section lists its own folder's models.
+                accounts.list.iter().filter(|a| a.offers(&m.value)).map(|a| row(Some(a))).collect()
             } else {
                 vec![row(None)]
             }

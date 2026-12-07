@@ -4,16 +4,22 @@
 //!
 //! Kept in storage under `accounts` as `{"default": id, "list": [{"id",
 //! "name", "initials", "dir"}]}`, and published on [`CHANNEL`] for the host
-//! and the composer. With nothing stored yet there's one account, `main`,
+//! and the composer, each with the `models` its folder's CLI lists (ids,
+//! from [`MODELS`]). With nothing stored yet there's one account, `main`,
 //! on the folder Claude used before accounts.
 
+use std::collections::BTreeMap;
+
 use hal_sdk::{
+    agent::Model,
     channels,
     json::{Persist, Value},
     *,
 };
 
 const KEY: &str = "accounts";
+/// Storage: each account's models, `{account id: [Model]}`.
+pub(super) const MODELS: &str = "models";
 /// The list, for the host (which account folder a thread runs in) and the
 /// composer (the model menu and badge).
 pub(super) const CHANNEL: &str = "hal.claude.accounts/v1";
@@ -47,7 +53,7 @@ impl Accounts {
         Self::from_json(&Value::parse(stored?)?)
     }
 
-    fn first(dir: String) -> Self {
+    pub(super) fn first(dir: String) -> Self {
         let main = Account { id: "main".into(), name: "Main".into(), initials: "M".into(), dir };
         Self { default: main.id.clone(), list: vec![main] }
     }
@@ -59,9 +65,27 @@ impl Accounts {
     }
 
     pub(super) fn publish(&self) {
-        if let Err(err) = channels::publish(CHANNEL, "list", &self.to_json().to_string()) {
+        let json = self.with_models(&stored_models()).to_string();
+        if let Err(err) = channels::publish(CHANNEL, "list", &json) {
             host::log(&format!("[claude] couldn't publish the accounts: {err}"));
         }
+    }
+
+    /// The list as published: each account with its models' ids.
+    fn with_models(&self, catalogs: &BTreeMap<String, Vec<Model>>) -> Value {
+        let mut json = self.to_json();
+        if let Value::Object(fields) = &mut json
+            && let Some(Value::Array(list)) = fields.get_mut("list")
+        {
+            for (entry, account) in list.iter_mut().zip(&self.list) {
+                let ids = catalogs.get(&account.id).into_iter().flatten();
+                let ids = ids.map(|m| Value::String(m.value.clone())).collect();
+                if let Value::Object(entry) = entry {
+                    entry.insert("models".into(), Value::Array(ids));
+                }
+            }
+        }
+        json
     }
 
     /// The account `id`, else the default, else the first.
@@ -125,6 +149,13 @@ impl Accounts {
     }
 }
 
+/// Each account's models, as last listed ([`MODELS`]).
+pub(super) fn stored_models() -> BTreeMap<String, Vec<Model>> {
+    host::kv_get(MODELS)
+        .and_then(|json| Persist::from_json(&Value::parse(&json)?))
+        .unwrap_or_default()
+}
+
 /// Up to two letters: the first of the first two words.
 fn initials(name: &str) -> String {
     let letters: String =
@@ -152,6 +183,30 @@ mod tests {
         // Written back in the same shape, without the extras.
         let again = Accounts::parse(Some(&accounts.to_json().to_string())).unwrap();
         assert_eq!(again, accounts);
+    }
+
+    #[test]
+    fn each_account_is_published_with_its_own_models() {
+        let model = |value: &str| Model { value: value.into(), ..Model::default() };
+        let mut accounts = Accounts::first("~/.claude".into());
+        accounts.add("Local", "~/.claude-local").unwrap();
+        accounts.add("Fresh", "~/.claude-fresh").unwrap();
+        let catalogs = BTreeMap::from([
+            ("main".to_owned(), vec![model("opus"), model("sonnet")]),
+            ("local".to_owned(), vec![model("opus"), model("qwen3-coder:30b")]),
+        ]);
+        let json = accounts.with_models(&catalogs);
+        let ids = |i: usize| -> Vec<String> {
+            let list = json.get("list").and_then(Value::as_array).unwrap();
+            let models = list[i].get("models").and_then(Value::as_array).unwrap();
+            models.iter().filter_map(Value::as_str).map(str::to_owned).collect()
+        };
+        assert_eq!(ids(0), ["opus", "sonnet"]);
+        // A model that isn't Anthropic's is kept as the folder lists it.
+        assert_eq!(ids(1), ["opus", "qwen3-coder:30b"]);
+        assert!(ids(2).is_empty(), "not asked yet");
+        // Still the stored shape for readers that don't know `models`.
+        assert_eq!(Accounts::from_json(&json).unwrap(), accounts);
     }
 
     #[test]

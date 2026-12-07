@@ -5,7 +5,7 @@
 use hal_sdk::{channels, json::Value};
 
 /// Where `hal.claude` publishes `{"default", "list": [{"id", "name",
-/// "initials", "dir"}]}`.
+/// "initials", "dir", "models"}]}`.
 pub(crate) const CHANNEL: &str = "hal.claude.accounts/v1";
 
 #[derive(Default)]
@@ -13,6 +13,17 @@ pub(crate) struct Account {
     pub id: String,
     pub name: String,
     pub initials: String,
+    /// The model ids its folder's CLI lists (bare, `opus`); empty until
+    /// it's been asked.
+    pub models: Vec<String>,
+}
+
+impl Account {
+    /// Whether it lists `model` (`hal.claude:<id>`): all do until asked.
+    pub(crate) fn offers(&self, model: &str) -> bool {
+        let bare = model.strip_prefix("hal.claude:").unwrap_or(model);
+        self.models.is_empty() || self.models.iter().any(|m| m == bare)
+    }
 }
 
 #[derive(Default)]
@@ -38,6 +49,11 @@ impl Accounts {
                 id: field(a, "id"),
                 name: field(a, "name"),
                 initials: field(a, "initials"),
+                models: a
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                    .unwrap_or_default(),
             })
             .collect();
         Self { default: value.as_ref().map(|v| field(v, "default")).unwrap_or_default(), list }
@@ -66,5 +82,20 @@ pub(crate) fn split(id: &str) -> (&str, Option<&str>) {
     match id.split_once('\t') {
         Some((model, account)) => (model, Some(account)),
         None => (id, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_account_offers_what_its_folder_lists_or_everything_until_asked() {
+        let local =
+            Account { models: vec!["opus".into(), "qwen3:8b".into()], ..Account::default() };
+        assert!(local.offers("hal.claude:qwen3:8b"));
+        assert!(local.offers("hal.claude:opus"));
+        assert!(!local.offers("hal.claude:sonnet"));
+        assert!(Account::default().offers("hal.claude:sonnet"));
     }
 }

@@ -130,11 +130,29 @@ const MODEL_PREFIXES: &[&str] = &[
     "global.anthropic.",
 ];
 
+/// What the provider offers: every account's models, the default
+/// account's first, each id once. The picker lists each account's own
+/// (the accounts channel); this list is what the host checks ids against.
+fn all_models(
+    catalogs: &BTreeMap<String, Vec<Model>>,
+    accounts: &accounts::Accounts,
+) -> Vec<Model> {
+    let default = catalogs.get(&accounts.default);
+    let mut out: Vec<Model> = Vec::new();
+    for m in default.into_iter().chain(catalogs.values()).flatten() {
+        if !out.iter().any(|o| o.value == m.value) {
+            out.push(m.clone());
+        }
+    }
+    out
+}
+
 #[derive(Default)]
 pub(super) struct Discovery {
     pub(super) installed: Option<bool>,
     enable_after_detect: bool,
-    catalog: Vec<Model>,
+    /// Each account's models, by account id, as its folder's CLI lists them.
+    catalogs: BTreeMap<String, Vec<Model>>,
     version: Option<String>,
     pub(super) probes: BTreeMap<String, Probe>,
     next: u64,
@@ -145,6 +163,8 @@ pub(super) struct Discovery {
 
 pub(super) struct Probe {
     cwd: Option<String>,
+    /// The account it runs on: its folder is `CLAUDE_CONFIG_DIR`.
+    account: String,
     lines: process::Lines,
     commands: Option<Vec<CommandInfo>>,
     skills: Option<Vec<String>>,
@@ -194,9 +214,7 @@ impl Claude {
             host::kv_set("cache-1h", Some(if host::prompt_cache_1h() { "on" } else { "off" }));
         }
         self.enabled = host::kv_get("enabled").as_deref() == Some("on");
-        self.discovery.catalog = host::kv_get("models")
-            .and_then(|json| Vec::from_json(&Value::parse(&json)?))
-            .unwrap_or_default();
+        self.discovery.catalogs = accounts::stored_models();
         self.discovery.version = host::kv_get("version");
         // Probes can't be adopted without the matching cwd. Their ids must
         // stay unique until the old process-exit notifications arrive.
@@ -215,7 +233,11 @@ impl Claude {
 
     fn publish(&self) {
         let available = self.enabled && self.discovery.installed == Some(true);
-        let models = if available { self.discovery.catalog.clone() } else { Vec::new() };
+        let models = if available {
+            all_models(&self.discovery.catalogs, &accounts::Accounts::load())
+        } else {
+            Vec::new()
+        };
         let fast_model = models
             .iter()
             .find(|m| m.value == "haiku" || m.display_name.to_ascii_lowercase().contains("haiku"))
@@ -233,9 +255,7 @@ impl Claude {
             loading: self.enabled
                 && match self.discovery.installed {
                     None => true,
-                    Some(installed) => {
-                        installed && self.discovery.catalog.is_empty() && !self.discovery.probed
-                    }
+                    Some(installed) => installed && models.is_empty() && !self.discovery.probed,
                 },
             utility: Some(agent::Utility::Standalone),
             name: "Claude Code".into(),
@@ -281,17 +301,24 @@ impl Claude {
         for id in std::mem::take(&mut self.discovery.probes).into_keys() {
             process::kill(&id);
         }
-        self.discovery.catalog.clear();
+        self.discovery.catalogs.clear();
         self.discovery.version = None;
         self.discovery.probed = false;
-        host::kv_set("models", None);
+        host::kv_set(accounts::MODELS, None);
         host::kv_set("version", None);
+        accounts::Accounts::load().publish();
         self.publish();
-        if self.enabled
-            && self.discovery.installed == Some(true)
-            && let Err(err) = self.probe(None, None)
-        {
-            host::log(&err);
+        if self.discovery.installed == Some(true) {
+            self.probe_models();
+        }
+    }
+
+    /// Probe every account's model list, each in its own folder.
+    pub(super) fn probe_models(&mut self) {
+        for account in accounts::Accounts::load().list {
+            if let Err(err) = self.probe(None, None, Some(account.id)) {
+                host::log(&err);
+            }
         }
     }
 
@@ -309,12 +336,17 @@ impl Claude {
         &mut self,
         cwd: Option<String>,
         imports: Option<ImportedSkills>,
+        account: Option<String>,
     ) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
         }
+        let accounts = accounts::Accounts::load();
+        let account =
+            accounts.resolve(account.as_deref()).map(|a| a.id.clone()).unwrap_or_default();
         let generation = imports.as_ref().map(|i| i.generation);
-        let running = self.discovery.probes.iter().find(|(_, p)| p.cwd == cwd);
+        let running =
+            self.discovery.probes.iter().find(|(_, p)| p.cwd == cwd && p.account == account);
         match running.map(|(id, p)| (id.clone(), p.generation)) {
             // A probe given other skills is replaced by this one.
             Some((id, given)) if generation.is_some() && given != generation => {
@@ -341,7 +373,7 @@ impl Claude {
             prep.token = token;
             Some((prep, ask))
         });
-        let prefs = Prefs::current();
+        let prefs = Prefs::for_account(Some(&account));
         let spawn =
             Spawn::new(claude_command_with(&prefs, args, prep.as_ref().map(|(prep, _)| prep)))
                 .cwd(cwd.as_deref().unwrap_or("/tmp"));
@@ -357,6 +389,7 @@ impl Claude {
             id.clone(),
             Probe {
                 cwd,
+                account,
                 lines: process::Lines::from_offset(&id, 0),
                 commands: None,
                 skills: None,
@@ -386,7 +419,14 @@ impl Claude {
         Ok(())
     }
 
-    pub(super) fn remember_catalog(&mut self, mut models: Vec<Model>, version: Option<String>) {
+    /// Account `account`'s catalog, as a session or probe in its folder
+    /// listed it.
+    pub(super) fn remember_catalog(
+        &mut self,
+        account: &str,
+        mut models: Vec<Model>,
+        version: Option<String>,
+    ) {
         if models.is_empty() {
             return;
         }
@@ -402,13 +442,16 @@ impl Claude {
                 m.description = desc.to_owned();
             }
         }
-        if self.discovery.catalog == models && self.discovery.version == version {
+        if self.discovery.catalogs.get(account) == Some(&models)
+            && self.discovery.version == version
+        {
             return;
         }
-        host::kv_set("models", Some(&models.to_json().to_string()));
-        host::kv_set("version", version.as_deref());
-        self.discovery.catalog = models;
+        self.discovery.catalogs.insert(account.to_owned(), models);
         self.discovery.version = version;
+        host::kv_set(accounts::MODELS, Some(&self.discovery.catalogs.to_json().to_string()));
+        host::kv_set("version", self.discovery.version.as_deref());
+        accounts::Accounts::load().publish();
         self.publish();
     }
 
@@ -444,7 +487,8 @@ impl Claude {
             }
         }
         if let Some((models, version)) = catalog {
-            self.remember_catalog(models, version);
+            let account = probe.account.clone();
+            self.remember_catalog(&account, models, version);
         }
         let owner = Owner::Probe(id.to_owned());
         for (label, response) in answers {
@@ -516,11 +560,8 @@ impl Claude {
                     }
                 }
                 self.publish();
-                if self.enabled
-                    && *code == Some(0)
-                    && let Err(err) = self.probe(None, None)
-                {
-                    host::log(&err);
+                if *code == Some(0) {
+                    self.probe_models();
                 }
             }
             HostEvent::ProcessOutput((id, _)) if id.starts_with(PROBE) => self.probe_output(id),
@@ -538,6 +579,22 @@ impl Claude {
 #[cfg(test)]
 mod tests {
     use super::{PROFILE, command_with_prefs, imports, with_prefs};
+
+    #[test]
+    fn the_provider_offers_every_accounts_models_once_default_first() {
+        use super::{BTreeMap, Model, accounts::Accounts, all_models};
+        let model = |value: &str| Model { value: value.into(), ..Model::default() };
+        let mut accounts = Accounts::first("~/.claude".into());
+        accounts.add("Local", "~/.claude-local").unwrap();
+        accounts.default = "local".into();
+        let catalogs = BTreeMap::from([
+            ("main".to_owned(), vec![model("opus"), model("sonnet")]),
+            ("local".to_owned(), vec![model("opus"), model("my-local-model")]),
+        ]);
+        let values: Vec<_> =
+            all_models(&catalogs, &accounts).into_iter().map(|m| m.value).collect();
+        assert_eq!(values, ["opus", "my-local-model", "sonnet"]);
+    }
 
     #[test]
     fn launch_passes_config_and_arguments_literally() {
