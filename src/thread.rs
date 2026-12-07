@@ -3000,7 +3000,7 @@ impl Thread {
             self.notice_unconfirmed();
         }
         self.finish_streaming();
-        self.resolve_pending_permissions(false);
+        self.deny_pending_permissions();
         self.set_running(false, cx);
     }
 
@@ -3858,8 +3858,9 @@ impl Thread {
             turn.interrupted = true;
             self.persist_dirty = true;
         }
-        // Withdraw any prompt the user hasn't answered; the CLI cancels it too.
-        self.resolve_pending_permissions(false);
+        // Deny any prompt the user hasn't answered, before the interrupt, so
+        // the agent isn't left waiting on one the transcript shows answered.
+        self.deny_pending_permissions();
         if let Some(session) = &self.session
             && let Err(err) = session.send(AgentCommand::Interrupt)
         {
@@ -4914,7 +4915,7 @@ impl Thread {
                             self.finish_active_turn(None, store::now_unix_ms(), TurnStatus::Error);
                             self.tokens.turn_ended();
                             self.tokens_touched();
-                            self.resolve_pending_permissions(false);
+                            self.deny_pending_permissions();
                             back = self.withdraw_in_flight(Some(&turn_id), false);
                             // The session is dropped: steers written since
                             // may have been read.
@@ -5048,7 +5049,9 @@ impl Thread {
                 self.finish_active_turn(Some(end_item_id), now_ms, turn_status);
                 self.tokens.turn_ended();
                 self.tokens_touched();
-                self.resolve_pending_permissions(false);
+                // Prompts still open belong to work that outlives the turn
+                // (a background subagent): the agent still waits on them, so
+                // they stay for the user to answer.
                 let succeeded = !result_failed;
                 self.set_running(false, cx);
                 // Without echoes, take steered messages as read during the turn.
@@ -5128,7 +5131,7 @@ impl Thread {
                 }
                 let held = self.hold_unacknowledged();
                 self.finish_streaming();
-                self.resolve_pending_permissions(false);
+                self.deny_pending_permissions();
                 let was_running = self.is_running();
                 if was_running || code.is_some_and(|c| c != 0) {
                     let mut text = format!(
@@ -5494,15 +5497,33 @@ impl Thread {
         self.mark_dirty(ix);
     }
 
-    fn resolve_pending_permissions(&mut self, allowed: bool) {
+    /// Mark every prompt still waiting as denied, returning their requests.
+    fn settle_pending_permissions(&mut self) -> Vec<PermissionRequest> {
+        let mut settled = Vec::new();
         for ix in 0..self.items.len() {
             if let ItemKind::Tool(tool) = &mut self.items[ix].kind
                 && matches!(tool.permission, Some(PermissionState::Pending(_)))
+                && let Some(PermissionState::Pending(request)) =
+                    tool.permission.replace(PermissionState::Denied)
             {
-                tool.permission =
-                    Some(if allowed { PermissionState::Allowed } else { PermissionState::Denied });
+                settled.push(request);
                 self.mark_dirty(ix);
             }
+        }
+        settled
+    }
+
+    /// Deny every prompt still waiting, and tell the agent if it's still
+    /// there: otherwise it waits on an answer the transcript says it got.
+    fn deny_pending_permissions(&mut self) {
+        let settled = self.settle_pending_permissions();
+        let Some(session) = &self.session else { return };
+        let failed = settled
+            .into_iter()
+            .filter_map(|request| session.send(AgentCommand::Deny { request }).err())
+            .last();
+        if let Some(err) = failed {
+            self.notice(format!("Couldn't deliver permission answer: {err:#}"), true);
         }
     }
 
@@ -7408,6 +7429,40 @@ mod tests {
             answers: None,
             expanded: false,
         }))
+    }
+
+    /// A prompt still open when the turn ends belongs to work that outlives
+    /// it (a background subagent), which still waits on the answer: it stays
+    /// open rather than showing an answer the agent never got (#356).
+    #[test]
+    fn a_prompt_open_at_turn_end_stays_open() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, cx| {
+                t.push(pending_question("q1"));
+                t.handle_event(0, AgentEvent::Result(TurnResult::default()), cx);
+                assert!(t.has_pending_permission());
+            });
+        });
+    }
+
+    /// Settling hands back the requests it denied, so an interrupt can tell
+    /// the agent about each one.
+    #[test]
+    fn settling_prompts_returns_what_it_denied() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            thread.update(cx, |t, _| {
+                t.push(pending_question("q1"));
+                let ids: Vec<_> =
+                    t.settle_pending_permissions().into_iter().map(|r| r.request_id).collect();
+                assert_eq!(ids, ["q1"]);
+                assert!(!t.has_pending_permission());
+                assert!(t.settle_pending_permissions().is_empty());
+            });
+        });
     }
 
     fn users(t: &Thread) -> Vec<&str> {
