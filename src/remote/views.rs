@@ -2435,6 +2435,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::SetModel(..)
         | Effect::SetEffort(..)
         | Effect::SetAccount(..)
+        | Effect::SetThreadEnv(..)
         | Effect::RenameThread(..)
         | Effect::SetThreadBackground(..)
         | Effect::SetMode(..)

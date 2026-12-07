@@ -128,6 +128,9 @@ struct Composer {
     /// The model menu is asking whether to hand a thread over to another
     /// provider's model: the thread and the model (see `model_menu`).
     handover: Option<(String, String)>,
+    /// The model menu is editing this new thread's environment (see
+    /// `model_menu`).
+    env_edit: Option<String>,
     /// The id of the next `import-attachments` call (see [`Imports`]).
     next_import: u64,
     /// Setup threads start in the background and may first be opened on a later launch.
@@ -1036,6 +1039,7 @@ impl Composer {
     pub(crate) fn close_menus(&mut self) {
         self.menu = None;
         self.handover = None;
+        self.env_edit = None;
         self.model_menu.close();
         self.project_menu.close();
         self.worktree.menu.close();
@@ -1403,10 +1407,20 @@ impl Composer {
                     self.pick_model(&thread, &info, arg);
                 }
             }
+            "env-edit" => {
+                if let Some((thread, _)) = self.menu.clone() {
+                    self.edit_env(&thread);
+                }
+            }
+            "env-save" => {
+                if let Some((thread, _)) = self.menu.clone() {
+                    self.save_env(&thread);
+                }
+            }
             // Back from the handover question to the models.
             "handover-cancel" => {
                 if let Some((thread, _)) = self.menu.clone() {
-                    self.cancel_handover(&thread);
+                    self.back_to_models(&thread);
                 }
             }
             // The menu stays open: the model may be picked next.

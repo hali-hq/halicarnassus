@@ -900,6 +900,20 @@ impl Host for HostState {
         let thread = app_state::get(cx).read(cx).thread(&thread, cx)?;
         thread.read(cx).account_id(cx)
     }
+    fn set_thread_env(&mut self, thread: String, env: Vec<(String, String)>) {
+        if self.drive_threads("change threads' environment").is_err() {
+            return;
+        }
+        self.effects.push(Effect::SetThreadEnv(thread, env.into_iter().collect()));
+    }
+    fn thread_env(&mut self, thread: String) -> Vec<(String, String)> {
+        self.reads("thread-env", &[Topic::Threads], Read::Thread(&thread));
+        let cx = self.app();
+        let Some(thread) = app_state::get(cx).read(cx).thread(&thread, cx) else {
+            return Vec::new();
+        };
+        thread.read(cx).env.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
     fn rename_thread(&mut self, thread: String, title: String) {
         self.effects.push(Effect::RenameThread(thread, title));
     }
@@ -2546,6 +2560,7 @@ impl HostState {
                 mode: options.mode.map(from_wit_mode),
                 title: options.title,
                 instructions: options.instructions,
+                env: Default::default(),
                 rules: from_wit_rules(options.rules),
                 parent: Some(parent),
                 // A plugin's thread works for no thread (a scheduled run has

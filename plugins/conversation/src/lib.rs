@@ -3032,6 +3032,21 @@ fn first_message_unconfirmed() -> El {
     )
 }
 
+/// The header's mark for a thread with extra environment: "env", the
+/// variables in its tooltip.
+fn env_badge(env: &[(String, String)]) -> El {
+    let vars: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    div()
+        .flex_none()
+        .px(4.)
+        .rounded(4.)
+        .bg("surface-hover")
+        .text_xs()
+        .text_color("text-muted")
+        .tooltip(format!("Runs with extra environment:\n{}", vars.join("\n")))
+        .child("env")
+}
+
 /// The app icon, "Let's build", and where: a new thread's folder and git
 /// worktree, which clicks open in the composer's project / worktree menus.
 /// (The icon has a transparent margin, so it's drawn a little larger than it
@@ -3257,6 +3272,9 @@ impl Conversation {
         } else {
             count_background_tasks(&host::thread_tasks(&info.id))
         };
+        // Extra environment it runs with (`hal thread env`).
+        let env =
+            if hal_sdk::is_remote(&info.id) { Vec::new() } else { host::thread_env(&info.id) };
         let (parent_btn, live_parent) = self.subthreads.parent_button(&info);
         if let Some(pid) = live_parent {
             header_threads.insert(pid);
@@ -3304,6 +3322,7 @@ impl Conversation {
                         .child(icon("bell-off").size(12.).text_color("text-faint")),
                 )
             })
+            .when(!env.is_empty() && !tiny, |d| d.child(env_badge(&env)))
             .when_some(parent_btn, |d, btn| d.child(btn))
             // Narrow header (drawer summaries hidden): quiet background chips.
             .when(bg_agents > 0, |d| d.child(background_agent_chip(bg_agents)))

@@ -4,6 +4,7 @@
 //! with the thread that sent them (see [`crate::thread::Sender`]).
 
 use std::{
+    collections::BTreeMap,
     fmt::Write as _,
     path::Path,
     time::{Duration, Instant},
@@ -45,7 +46,9 @@ pub const HELP: &str = "\
                                     --account <id> (a Claude account, as `hal models`
                                     lists them; default: the default account),
                                     --title <t>, --instructions <text> or --instructions-file
-                                    <path> (added to its system prompt), --allow/--deny/--ask
+                                    <path> (added to its system prompt), --env KEY=VALUE
+                                    (repeatable; set for every process it starts, resumes and
+                                    forks included, not for subthreads), --allow/--deny/--ask
                                     <rule> (repeatable, Claude Code rule syntax such as
                                     'Bash(git push:*)'), --parent <id>|none (default: the
                                     thread running `hal`, which it nests under). Omitted model
@@ -67,6 +70,11 @@ pub const HELP: &str = "\
                                     `stop`); `send` then starts a new one
   hal thread fork <id> [--focus]    a new thread from its conversation so far (it must be idle)
   hal thread rename <id> <title…>   give it a new title
+  hal thread env <id> [KEY=VALUE…] [--clear]  show its extra environment, or replace it with
+                                    these variables (--clear: none). Its process must not be
+                                    busy (a turn, background task, queued message, question
+                                    or wakeup); a process that's up stops, and the next message
+                                    resumes the conversation with the new environment
   hal thread effort <id> <level>    change its effort to one its model takes (`hal models`
                                     lists each model's levels), as the composer's picker does: from
                                     its next request, without restarting it or stopping a turn
@@ -337,6 +345,48 @@ pub async fn run(
                 })
             })
         }
+        Some("env") => {
+            let Some(id) = opts.take_id() else {
+                return fail("Which thread? `hal thread env <id> [KEY=VALUE…] [--clear]`");
+            };
+            let mut given = std::mem::take(&mut opts.words);
+            given.append(&mut opts.env);
+            let env = match (opts.clear, given.is_empty()) {
+                (true, false) => return fail("Give variables or --clear, not both."),
+                (true, true) => Some(BTreeMap::new()),
+                (false, false) => match parse_env(&given) {
+                    Ok(env) => Some(env),
+                    Err(err) => return fail(err),
+                },
+                (false, true) => None,
+            };
+            cx.update(|cx| {
+                let thread = match find(&id, cx) {
+                    Ok(thread) => thread,
+                    Err(err) => return fail(err),
+                };
+                thread.update(cx, |t, cx| {
+                    let Some(env) = env else {
+                        return ok(if t.env.is_empty() {
+                            format!("{} has no extra environment.", t.id)
+                        } else {
+                            env_list(&t.env, "\n")
+                        });
+                    };
+                    match t.set_env(env, cx) {
+                        Ok(()) if t.env.is_empty() => {
+                            ok(format!("{} has no extra environment now.", t.id))
+                        }
+                        Ok(()) => ok(format!(
+                            "{} runs with this from its next message:\n{}",
+                            t.id,
+                            env_list(&t.env, "\n")
+                        )),
+                        Err(err) => fail(err),
+                    }
+                })
+            })
+        }
         Some("show") => {
             let Some(id) = opts.take_id() else {
                 return fail("Which thread? `hal thread show <id>`");
@@ -389,6 +439,10 @@ struct Options {
     title: Option<String>,
     instructions: Option<String>,
     instructions_file: Option<String>,
+    /// `--env KEY=VALUE`, repeatable.
+    env: Vec<String>,
+    /// `--clear`: `thread env` with no variables.
+    clear: bool,
     allow: Vec<String>,
     deny: Vec<String>,
     ask: Vec<String>,
@@ -429,6 +483,8 @@ impl Options {
                 "--instructions-file" => {
                     opts.instructions_file = Some(value("--instructions-file")?)
                 }
+                "--env" => opts.env.push(value("--env")?),
+                "--clear" => opts.clear = true,
                 "--allow" => opts.allow.push(value("--allow")?),
                 "--deny" => opts.deny.push(value("--deny")?),
                 "--ask" => opts.ask.push(value("--ask")?),
@@ -789,6 +845,10 @@ async fn new(
         Ok(read) => read,
         Err(err) => return fail(err),
     };
+    let env = match parse_env(&std::mem::take(&mut opts.env)) {
+        Ok(env) => env,
+        Err(err) => return fail(err),
+    };
     // The model, checked before there's a thread on the wrong provider.
     if let Some(model) = opts.model.take().filter(|m| !m.trim().is_empty()) {
         let effort = opts.effort.as_deref();
@@ -852,6 +912,7 @@ async fn new(
         mode: Some(PermissionMode::Auto),
         title: opts.title.take(),
         instructions,
+        env,
         rules,
         parent: parent.map(ThreadParent::Thread),
         // The thread running `hal` delegated it, whatever its sidebar parent.
@@ -1121,6 +1182,26 @@ fn finished(thread: &Entity<Thread>, cx: &App) -> String {
     out
 }
 
+/// `KEY=VALUE` words as a thread's environment ([`Thread::env`]).
+fn parse_env(words: &[String]) -> Result<BTreeMap<String, String>, String> {
+    words
+        .iter()
+        .map(|word| {
+            let (key, value) =
+                word.split_once('=').ok_or_else(|| format!("`{word}` isn't KEY=VALUE."))?;
+            if !crate::thread::env_var_ok(key, value) {
+                return Err(format!("`{word}` isn't a usable variable."));
+            }
+            Ok((key.to_owned(), value.to_owned()))
+        })
+        .collect()
+}
+
+/// Its `KEY=VALUE`s, joined by `sep`.
+fn env_list(env: &BTreeMap<String, String>, sep: &str) -> String {
+    env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(sep)
+}
+
 fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
     let t = thread.read(cx);
     let mut out = format!(
@@ -1159,6 +1240,9 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
         if !rules.is_empty() {
             out.push_str(&format!("\n{kind}: {}", rules.join(", ")));
         }
+    }
+    if !t.env.is_empty() {
+        let _ = write!(out, "\nenv: {}", env_list(&t.env, " "));
     }
     let running: Vec<_> =
         t.tasks.all().iter().filter(|task| task.background && task.is_running()).collect();
@@ -1485,6 +1569,15 @@ mod tests {
         assert!(Options::parse(&args("--background go")).unwrap().background);
         assert!(Options::parse(&args("--silent go")).unwrap().background);
         assert!(Options::parse(&args("--model")).is_err());
+        let opts = Options::parse(&args("new --env A=1 --env B=x=y hi")).unwrap();
+        assert_eq!(opts.env, ["A=1", "B=x=y"]);
+        assert_eq!(
+            parse_env(&opts.env).unwrap(),
+            BTreeMap::from([("A".into(), "1".into()), ("B".into(), "x=y".into())])
+        );
+        assert_eq!(parse_env(&["C=".into()]).unwrap()["C"], "");
+        assert!(parse_env(&["NOVALUE".into()]).is_err());
+        assert!(parse_env(&["=1".into()]).is_err());
     }
 
     #[test]

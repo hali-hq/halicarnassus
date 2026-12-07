@@ -154,6 +154,7 @@ pub enum Effect {
     SetModel(String, Option<String>),
     SetEffort(String, Option<String>),
     SetAccount(String, Option<String>),
+    SetThreadEnv(String, std::collections::BTreeMap<String, String>),
     RenameThread(String, String),
     SetThreadBackground(String, bool),
     SetMode(String, t::PermissionMode),

@@ -2990,6 +2990,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::SetCommandState(..)
         | Effect::SetEffort(..)
         | Effect::SetAccount(..)
+        | Effect::SetThreadEnv(..)
         | Effect::SetKeybinding(..)
         | Effect::SetLayout(..)
         | Effect::SetMode(..)
@@ -3192,6 +3193,12 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::SetAccount(id, account) => {
                 with_thread(&id, cx, |t, cx| t.set_account(account, cx));
             }
+            Effect::SetThreadEnv(id, env) => with_thread(&id, cx, |t, cx| {
+                if let Err(err) = t.set_env(env, cx) {
+                    t.notice(err, true);
+                    cx.notify();
+                }
+            }),
             Effect::RenameThread(id, title) => with_thread(&id, cx, |t, cx| t.rename(&title, cx)),
             Effect::SetThreadBackground(id, background) => {
                 with_thread(&id, cx, |t, cx| t.set_background(background, cx))

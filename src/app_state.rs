@@ -230,6 +230,8 @@ pub struct NewThread {
     pub mode: Option<PermissionMode>,
     pub title: Option<String>,
     pub instructions: Option<String>,
+    /// Extra environment for its processes ([`Thread::env`]).
+    pub env: BTreeMap<String, String>,
     pub rules: PermissionRules,
     pub parent: Option<ThreadParent>,
     /// The thread it works for ([`Thread::reports_to`]).
@@ -1560,6 +1562,7 @@ impl AppState {
         new.title =
             setup.title.filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_owned().into());
         new.instructions = setup.instructions.filter(|i| !i.trim().is_empty());
+        new.env = setup.env;
         new.rules = rules;
         new.parent = setup.parent;
         new.reports_to = setup.reports_to;
@@ -4383,6 +4386,47 @@ mod tests {
             assert_eq!(restored.read(cx).title.as_deref(), Some("Standby worker"));
             assert_eq!(restored.read(cx).instructions.as_deref(), Some("Stay quiet"));
             assert!(restored.read(cx).background());
+        });
+
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn thread_env_is_kept_and_forks_take_it() {
+        let tmp = std::env::temp_dir().join(format!("hal-thread-env-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let env = BTreeMap::from([("EXAMPLE_FLAG".to_owned(), "1".to_owned())]);
+
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let state = cx.new(|cx| AppState::new(None, Index::default(), cx));
+            let parent = state.update(cx, |s, cx| {
+                s.start_thread_with(
+                    tmp.clone(),
+                    None,
+                    NewThread { env: env.clone(), ..Default::default() },
+                    cx,
+                )
+            });
+            assert_eq!(parent.read(cx).env, env);
+            parent.update(cx, |t, _| t.session_id = Some("sess-parent".into()));
+
+            // Saved and restored with the thread.
+            let bytes = store::encode_thread(&parent.read(cx).snapshot().unwrap()).unwrap();
+            let snapshot: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(snapshot.env, env);
+            assert_eq!(Thread::from_snapshot(snapshot).env, env);
+
+            // A fork resumes the same conversation, so it keeps the flags.
+            let parent_id = parent.read(cx).id.clone();
+            let fork = state.update(cx, |s, cx| s.fork_thread(&parent_id, false, cx)).unwrap();
+            assert_eq!(fork.read(cx).env, env);
+
+            // Cleared, it's saved without one.
+            parent.update(cx, |t, cx| t.set_env(BTreeMap::new(), cx)).unwrap();
+            let bytes = store::encode_thread(&parent.read(cx).snapshot().unwrap()).unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(json.get("env").is_none());
         });
 
         std::fs::remove_dir_all(&tmp).unwrap();

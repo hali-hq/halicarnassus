@@ -169,6 +169,9 @@ pub struct ThreadSnapshot {
     /// Appended to every session's system prompt.
     #[serde(default)]
     pub instructions: Option<String>,
+    /// Extra environment for its processes (`Thread::env`).
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     /// The thread's own permission rules.
     #[serde(default)]
     pub rules: PermissionRules,
@@ -299,6 +302,8 @@ pub struct ThreadSnapshotRef<'a> {
     pub reports_to: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<&'a str>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: &'a BTreeMap<String, String>,
     #[serde(skip_serializing_if = "PermissionRules::is_empty")]
     pub rules: &'a PermissionRules,
     pub context: Option<&'a ContextUsage>,

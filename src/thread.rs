@@ -46,6 +46,11 @@ pub fn model_label(value: Option<&str>) -> SharedString {
         .unwrap_or_else(|| value.to_owned().into())
 }
 
+/// Whether `name=value` can go in a process's environment ([`Thread::env`]).
+pub fn env_var_ok(name: &str, value: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0']) && !value.contains('\0')
+}
+
 /// Effort levels the given model accepts, per the CLI's model list.
 /// `None` means the catalog hasn't loaded or doesn't know the model.
 pub fn effort_levels(model: Option<&str>) -> Option<Vec<String>> {
@@ -730,6 +735,9 @@ pub struct Thread {
     pub reports_to: Option<String>,
     /// Appended to the system prompt of every session it starts.
     pub instructions: Option<String>,
+    /// Extra environment for every process it starts, resumes included (so
+    /// a flag a conversation needs stays on it). Forks keep it.
+    pub env: BTreeMap<String, String>,
     /// Its own permission rules, passed to every session it starts.
     pub rules: PermissionRules,
     pub created_at: u64,
@@ -1074,6 +1082,7 @@ impl Thread {
             parent: None,
             reports_to: None,
             instructions: None,
+            env: BTreeMap::new(),
             rules: PermissionRules::default(),
             created_at: now,
             updated_at: now,
@@ -1424,6 +1433,7 @@ impl Thread {
         thread.parent = snapshot.parent;
         thread.reports_to = snapshot.reports_to;
         thread.instructions = snapshot.instructions;
+        thread.env = snapshot.env;
         thread.rules = snapshot.rules;
         thread.updated_at = snapshot.updated_at;
         thread.context = snapshot.context;
@@ -1577,6 +1587,7 @@ impl Thread {
             parent: self.parent.as_ref(),
             reports_to: self.reports_to.as_deref(),
             instructions: self.instructions.as_deref(),
+            env: &self.env,
             rules: &self.rules,
             context: self.context.as_ref(),
             compactions: self.compactions,
@@ -4072,6 +4083,46 @@ impl Thread {
         Ok(())
     }
 
+    /// The environment its processes start with: its own variables, then
+    /// the app's (which win, as they come later).
+    fn launch_env(&self) -> Vec<(String, String)> {
+        let mut env: Vec<_> = self.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        env.extend(crate::instance::env());
+        // So `hal call` can tell plugins which thread is calling.
+        env.push(("HAL_THREAD".into(), self.id.clone()));
+        env
+    }
+
+    /// Replace its extra environment ([`Thread::env`]). A process that's
+    /// already up ends, so the next message starts one with it (resuming the
+    /// conversation); while that process is busy (a turn, a background task,
+    /// a queued message, a question or a scheduled wakeup), it can't change.
+    pub fn set_env(
+        &mut self,
+        env: BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.env == env {
+            return Ok(());
+        }
+        if let Some(name) = env.iter().find_map(|(k, v)| (!env_var_ok(k, v)).then_some(k)) {
+            return Err(format!("\"{name}\" can't be an environment variable."));
+        }
+        if self.session.is_some() && self.busy(store::now_unix()).is_some() {
+            return Err("It's busy (a turn, background task, queued message, question or \
+                        scheduled wakeup): change its environment once that's done."
+                .into());
+        }
+        self.env = env;
+        self.persist_dirty = true;
+        if self.session.is_some() {
+            self.end_process();
+        }
+        cx.emit(ThreadEvent::MetadataChanged);
+        cx.notify();
+        Ok(())
+    }
+
     pub fn set_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) -> Result<(), String> {
         if self.mode == mode {
             return Ok(());
@@ -4407,12 +4458,7 @@ impl Thread {
                     .collect::<Vec<_>>()
                     .join("\n\n"),
             ),
-            env: {
-                let mut env = crate::instance::env();
-                // So `hal call` can tell plugins which thread is calling.
-                env.push(("HAL_THREAD".into(), self.id.clone()));
-                env
-            },
+            env: self.launch_env(),
             hal: HalIntegration { thread: self.id.clone(), rules: self.rules.clone() },
             skills,
         };
@@ -5960,6 +6006,20 @@ mod tests {
             meta: Default::default(),
         });
         t
+    }
+
+    /// Its own variables reach the process, and can't stand in for the
+    /// app's: those come later, so they win.
+    #[test]
+    fn launch_env_has_the_threads_variables_under_the_apps() {
+        let mut t = started_on_claude();
+        t.env = BTreeMap::from([
+            ("EXAMPLE_FLAG".to_owned(), "1".to_owned()),
+            ("HAL_THREAD".to_owned(), "someone-else".to_owned()),
+        ]);
+        let env: BTreeMap<_, _> = t.launch_env().into_iter().collect();
+        assert_eq!(env["EXAMPLE_FLAG"], "1");
+        assert_eq!(env["HAL_THREAD"], t.id);
     }
 
     /// A thread with no account stays where its session last ran when the

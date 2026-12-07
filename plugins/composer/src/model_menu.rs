@@ -12,6 +12,11 @@
 //! ("Claude Code · Work", "Claude Code · Personal", "Codex"), each account's
 //! section with the models its own folder lists. Picking another account
 //! for a thread that has started moves it there, so that asks first too.
+//!
+//! A new local thread's menu ends with Environment…: variables for every
+//! process the thread starts (`set-thread-env`), typed as `KEY=VALUE`
+//! words in the filter field. Enter saves and closes the menu, Escape goes
+//! back to the models.
 
 use hal_sdk::ui::{self, FilterAction};
 
@@ -253,12 +258,23 @@ impl Composer {
     /// effort, Escape closes.
     pub(crate) fn model_key(&mut self, state: &InputState, thread: &str, key: &str) {
         let Some(info) = host::thread(thread) else { return };
+        if self.env_edit.as_deref() == Some(thread) {
+            // Two rows: save, cancel.
+            match self.model_menu.on_key(state, key, 2) {
+                FilterAction::Submit(0) => self.save_env(thread),
+                FilterAction::Submit(_) | FilterAction::SubmitEmpty | FilterAction::Close => {
+                    self.back_to_models(thread);
+                }
+                FilterAction::Moved(_) | FilterAction::Extra | FilterAction::Ignored => {}
+            }
+            return;
+        }
         if let Some(model) = self.handover_for(thread).map(str::to_owned) {
             // Two rows: hand over, cancel.
             match self.model_menu.on_key(state, key, 2) {
                 FilterAction::Submit(0) => self.pick_model(thread, &info, &model),
                 FilterAction::Submit(_) | FilterAction::SubmitEmpty | FilterAction::Close => {
-                    self.cancel_handover(thread);
+                    self.back_to_models(thread);
                 }
                 FilterAction::Moved(_) | FilterAction::Extra | FilterAction::Ignored => {}
             }
@@ -267,14 +283,21 @@ impl Composer {
         let (_, listed, levels, current_effort, _) = menu_models(&info, &self.accounts);
         let sections = sections(&listed, self.model_menu.query());
         let rows = flat(&sections);
-        match self.model_menu.on_key(state, key, rows.len()) {
+        // Environment… is a row after the models.
+        let env_row = offers_env(&info) && editable(&host::thread_env(thread));
+        let count = rows.len() + usize::from(env_row);
+        match self.model_menu.on_key(state, key, count) {
             FilterAction::Submit(ix) => {
                 if let Some(m) = rows.get(ix).and_then(|&i| listed.get(i)) {
                     self.pick_model(thread, &info, &m.id);
+                } else if ix == rows.len() && env_row {
+                    self.edit_env(thread);
                 } else {
                     self.close_model_menu(thread);
                 }
             }
+            // The Environment… row is below the list, always in view.
+            FilterAction::Moved(ix) if ix >= rows.len() => {}
             FilterAction::Moved(ix) => {
                 // `on_key` counts rows only; the headings are children too.
                 let child = child_of(&sections, ix, key == "up");
@@ -297,10 +320,27 @@ impl Composer {
         }
     }
 
-    /// Back from the handover question to the models.
-    pub(crate) fn cancel_handover(&mut self, thread: &str) {
+    /// Back from the handover question (or the environment) to the models.
+    pub(crate) fn back_to_models(&mut self, thread: &str) {
         self.handover = None;
+        self.env_edit = None;
         self.model_menu.open(filter_id(thread), 0);
+    }
+
+    /// Edit `thread`'s environment in the menu, its variables in the field.
+    pub(crate) fn edit_env(&mut self, thread: &str) {
+        self.handover = None;
+        self.env_edit = Some(thread.to_owned());
+        self.model_menu.open(filter_id(thread), 0);
+        host::set_input_text(&filter_id(thread), &env_text(&host::thread_env(thread)));
+    }
+
+    /// Give `thread` the environment typed in the menu and close it; with a
+    /// word that isn't `KEY=VALUE`, stay open (the menu says why).
+    pub(crate) fn save_env(&mut self, thread: &str) {
+        let Ok(env) = parse_env(self.model_menu.query()) else { return };
+        host::set_thread_env(thread, &env);
+        self.close_model_menu(thread);
     }
 
     /// The model the menu is asking to hand `thread` over to, if it is.
@@ -352,6 +392,9 @@ impl Composer {
     /// The menu, drawn above the model chip: the filter, the effort levels
     /// (always in view), then the matching models, one compact line each.
     pub(crate) fn model_menu(&self, info: &ThreadInfo) -> El {
+        if self.env_edit.as_deref() == Some(info.id.as_str()) {
+            return self.env_menu();
+        }
         let (current, listed, levels, effort, loading) = menu_models(info, &self.accounts);
         if let Some(model) = self.handover_for(&info.id) {
             return self.handover_question(info, &listed, model);
@@ -387,7 +430,8 @@ impl Composer {
             }
         }
 
-        self.model_menu
+        let mut view = self
+            .model_menu
             .view_ref(OverlayAnchor::AboveLeft, "close-menu", "Find a model · ←→ effort")
             .width(320.)
             .max_height(280.)
@@ -395,8 +439,85 @@ impl Composer {
             .header(effort_row(&levels, effort.as_deref()))
             .header(ui::menu_separator())
             .empty(empty)
-            .rows(items)
+            .rows(items);
+        let env = if offers_env(info) { host::thread_env(&info.id) } else { Vec::new() };
+        if offers_env(info) && editable(&env) {
+            let mut row = ui::menu_item("Environment…")
+                .icon("terminal")
+                .highlighted(picked == ix)
+                .on_click(action("env-edit", ""));
+            if !env.is_empty() {
+                row = row.detail(env_summary(&env)).tooltip(env_text(&env));
+            }
+            view = view.footer(ui::menu_separator()).footer(row);
+        }
+        view.into_el()
+    }
+
+    /// The menu editing a new thread's environment: what the field holds
+    /// (or why it can't be saved), then Save (Enter) and Cancel.
+    fn env_menu(&self) -> El {
+        let picked = self.model_menu.picked();
+        let (note, color) = match parse_env(self.model_menu.query()) {
+            Ok(env) if env.is_empty() => ("No extra variables".to_owned(), "text-muted"),
+            Ok(_) => ("Set for every process this thread starts".to_owned(), "text-muted"),
+            Err(word) => (format!("\"{word}\" isn't KEY=VALUE"), "danger"),
+        };
+        self.model_menu
+            .view_ref(OverlayAnchor::AboveLeft, "close-menu", "KEY=VALUE KEY2=VALUE2")
+            .width(320.)
+            .max_height(280.)
+            .header(div().px(6.).pb(4.).text_xs().text_color(color).child(note))
+            .header(ui::menu_separator())
+            .row(
+                ui::menu_item("Save")
+                    .hint("↵")
+                    .highlighted(picked == 0)
+                    .on_click(action("env-save", "")),
+            )
+            .row(
+                ui::menu_item("Cancel")
+                    .hint("esc")
+                    .highlighted(picked == 1)
+                    .on_click(action("handover-cancel", "")),
+            )
             .into_el()
+    }
+}
+
+/// Whether `info`'s menu offers Environment…: a local thread that hasn't
+/// started (after that, `hal thread env` changes it).
+fn offers_env(info: &ThreadInfo) -> bool {
+    !hal_sdk::is_remote(&info.id) && info.session_id.is_none()
+}
+
+/// Whether the menu's field can show `env` and give it back unchanged: no
+/// value has whitespace (one set with `hal thread env` may).
+fn editable(env: &[(String, String)]) -> bool {
+    env.iter().all(|(_, v)| !v.contains(char::is_whitespace))
+}
+
+/// Space-separated `KEY=VALUE` words as variables; the first word that
+/// isn't one is the error.
+fn parse_env(text: &str) -> Result<Vec<(String, String)>, String> {
+    text.split_whitespace()
+        .map(|word| match word.split_once('=') {
+            Some((key, value)) if !key.is_empty() => Ok((key.to_owned(), value.to_owned())),
+            _ => Err(word.to_owned()),
+        })
+        .collect()
+}
+
+/// Variables as the field shows them.
+fn env_text(env: &[(String, String)]) -> String {
+    env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
+}
+
+/// The Environment… row's detail: its one variable's name, or how many.
+fn env_summary(env: &[(String, String)]) -> String {
+    match env {
+        [(key, _)] => key.clone(),
+        _ => format!("{} variables", env.len()),
     }
 }
 
@@ -530,6 +651,23 @@ mod tests {
             description: String::new(),
             effort_levels: Vec::new(),
         }
+    }
+
+    #[test]
+    fn env_is_typed_as_key_value_words() {
+        let env = parse_env("  A=1 B=x=y  C= ").unwrap();
+        let want = [("A", "1"), ("B", "x=y"), ("C", "")]
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .to_vec();
+        assert_eq!(env, want);
+        assert_eq!(env_text(&env), "A=1 B=x=y C=");
+        assert!(parse_env("").unwrap().is_empty());
+        assert_eq!(parse_env("A=1 oops"), Err("oops".to_owned()));
+        assert_eq!(parse_env("=1"), Err("=1".to_owned()));
+        assert_eq!(env_summary(&env[..1]), "A");
+        assert_eq!(env_summary(&env), "3 variables");
+        assert!(editable(&env));
+        assert!(!editable(&[("A".into(), "x y".into())]));
     }
 
     #[test]

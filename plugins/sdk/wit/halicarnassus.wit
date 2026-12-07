@@ -2699,6 +2699,16 @@ interface host {
     /// The Claude account local thread `thread` names (`set-account`);
     /// none: the default (or no such thread).
     thread-account: func(thread: string) -> option<string>;
+    /// Replace local thread `thread`'s extra environment: variables set for
+    /// every process it starts, resumes and forks included (`hal thread
+    /// env`). A process that's up stops, so its next message starts one
+    /// with them. Refused, with a notice in the thread, while that process
+    /// is busy (a turn, background task, queued message, question or
+    /// scheduled wakeup) or for a name that's empty or has `=` in it.
+    set-thread-env: func(thread: string, env: list<tuple<string, string>>);
+    /// Local thread `thread`'s extra environment (`set-thread-env`), by
+    /// name; empty for none (or no such thread).
+    thread-env: func(thread: string) -> list<tuple<string, string>>;
     /// Retitle a thread. A blank title is ignored.
     rename-thread: func(thread: string, title: string);
     /// Move a thread into background mode (finished/error alerts and unseen
