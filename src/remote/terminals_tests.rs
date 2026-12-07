@@ -651,17 +651,6 @@ fn a_device_opens_at_most_ten_a_minute_retries_aside() {
     });
 }
 
-#[test]
-fn hal_call_cant_create_a_terminal_for_a_computer() {
-    let app = app();
-    app.update(|cx| {
-        let caller = t::Caller { plugin: None, thread: None, cwd: String::new() };
-        let args = ["dev".into(), "c1".into(), "/".into(), String::new()];
-        let refused = registry::call_method("hal.terminal", "computer-create", &args, &caller, cx);
-        assert!(refused.unwrap_err().contains("the host's own"));
-    });
-}
-
 fn plan_create_now(
     conn: u64,
     create: String,

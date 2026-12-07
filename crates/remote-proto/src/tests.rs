@@ -2033,92 +2033,36 @@ fn terminal_requests_round_trip() {
     );
     let attached = ServerMessage::Reply {
         id: 2,
-        result: ReplyResult::Ok(Response::TerminalAttached { handle: 7, hold: None }),
+        result: ReplyResult::Ok(Response::TerminalAttached { handle: 7 }),
     };
     assert_eq!(
         round_trip(&attached),
         json!({"message": "reply", "id": 2,
-               "ok": {"response": "terminal_attached", "handle": 7}}),
-        "no hold: the stage-1 shape"
+               "ok": {"response": "terminal_attached", "handle": 7}})
     );
 }
 
 #[test]
 fn terminal_close_round_trips() {
-    let close = Request::TerminalClose {
-        close: "0123456789abcdef0123456789ABCDEF".into(),
-        process: "term-4".into(),
-        generation: 3,
-        boot: "b00t".into(),
-    };
+    let close = Request::TerminalClose { process: "term-4".into() };
     assert_eq!(
         round_trip(&ClientMessage { id: 1, request: close }),
-        json!({"id": 1, "request": "terminal_close", "close": "0123456789abcdef0123456789ABCDEF",
-               "process": "term-4", "gen": 3, "boot": "b00t"})
-    );
-    let status = Request::TerminalCloseStatus { close: "ab".repeat(16) };
-    assert_eq!(
-        round_trip(&ClientMessage { id: 2, request: status }),
-        json!({"id": 2, "request": "terminal_close_status", "close": "ab".repeat(16)})
-    );
-    let attached = ServerMessage::Reply {
-        id: 3,
-        result: ReplyResult::Ok(Response::TerminalAttached { handle: 7, hold: Some(12) }),
-    };
-    assert_eq!(
-        round_trip(&attached),
-        json!({"message": "reply", "id": 3,
-               "ok": {"response": "terminal_attached", "handle": 7, "hold": 12}})
+        json!({"id": 1, "request": "terminal_close", "process": "term-4"})
     );
     let cases = [
-        (
-            Response::TerminalClosed { outcome: term::CloseOutcome::Closed, why: None },
-            json!({"response": "terminal_closed", "outcome": "closed"}),
-        ),
-        (
-            Response::TerminalClosed {
-                outcome: term::CloseOutcome::Retained,
-                why: Some(term::RetainedWhy::Shown),
-            },
-            json!({"response": "terminal_closed", "outcome": "retained", "why": "shown"}),
-        ),
-        (
-            Response::TerminalClosed {
-                outcome: term::CloseOutcome::Retained,
-                why: Some(term::RetainedWhy::Held),
-            },
-            json!({"response": "terminal_closed", "outcome": "retained", "why": "held"}),
-        ),
-        (
-            Response::TerminalClosed {
-                outcome: term::CloseOutcome::Retained,
-                why: Some(term::RetainedWhy::Unsure),
-            },
-            json!({"response": "terminal_closed", "outcome": "retained", "why": "unsure"}),
-        ),
-        (
-            Response::TerminalClosed { outcome: term::CloseOutcome::NotOffered, why: None },
-            json!({"response": "terminal_closed", "outcome": "not_offered"}),
-        ),
-        (
-            Response::TerminalClosed { outcome: term::CloseOutcome::Stale, why: None },
-            json!({"response": "terminal_closed", "outcome": "stale"}),
-        ),
+        (term::CloseOutcome::Closed, json!({"response": "terminal_closed", "outcome": "closed"})),
+        (term::CloseOutcome::Kept, json!({"response": "terminal_closed", "outcome": "kept"})),
     ];
-    for (response, ok) in cases {
-        let reply = ServerMessage::Reply { id: 4, result: ReplyResult::Ok(response) };
+    for (outcome, ok) in cases {
+        let reply =
+            ServerMessage::Reply { id: 4, result: ReplyResult::Ok(Response::TerminalClosed { outcome }) };
         assert_eq!(round_trip(&reply), json!({"message": "reply", "id": 4, "ok": ok}));
     }
 }
 
 #[test]
 fn terminal_close_is_compatible_both_ways() {
-    // An older host's attach reply has no hold: none.
-    let old: Response =
-        serde_json::from_value(json!({"response": "terminal_attached", "handle": 7})).unwrap();
-    assert_eq!(old, Response::TerminalAttached { handle: 7, hold: None });
-    // An older client reads a newer reply's hold away (serde ignores the
-    // field), and the requests and response it never knew as Unknown.
+    // An older client reads the response it never knew as Unknown.
     #[derive(Deserialize, Debug, PartialEq)]
     #[serde(tag = "response", rename_all = "snake_case")]
     enum OlderResponse {
@@ -2128,52 +2072,27 @@ fn terminal_close_is_compatible_both_ways() {
         #[serde(other)]
         Unknown,
     }
-    let wire =
-        serde_json::to_value(Response::TerminalAttached { handle: 7, hold: Some(2) }).unwrap();
-    assert_eq!(
-        serde_json::from_value::<OlderResponse>(wire).unwrap(),
-        OlderResponse::TerminalAttached { handle: 7 }
-    );
-    let closed = serde_json::to_value(Response::TerminalClosed {
-        outcome: term::CloseOutcome::Closed,
-        why: None,
-    })
-    .unwrap();
+    let closed =
+        serde_json::to_value(Response::TerminalClosed { outcome: term::CloseOutcome::Closed })
+            .unwrap();
     assert_eq!(serde_json::from_value::<OlderResponse>(closed).unwrap(), OlderResponse::Unknown);
-    // An older host reads the close requests as Unknown, which it answers
+    // An older host reads the close request as Unknown, which it answers
     // with an error and keeps the connection.
     let request: ClientMessage =
-        serde_json::from_value(json!({"id": 1, "request": "terminal_close_ish", "close": "x"}))
+        serde_json::from_value(json!({"id": 1, "request": "terminal_close_ish", "process": "x"}))
             .unwrap();
     assert_eq!(request.request, Request::Unknown);
-    // A newer outcome or reason reads as Unknown here: unconfirmed.
-    let newer: Response = serde_json::from_value(
-        json!({"response": "terminal_closed", "outcome": "vaporized", "why": "gremlins"}),
-    )
-    .unwrap();
-    assert_eq!(
-        newer,
-        Response::TerminalClosed {
-            outcome: term::CloseOutcome::Unknown,
-            why: Some(term::RetainedWhy::Unknown)
-        }
-    );
+    // A newer outcome reads as Unknown here: unconfirmed.
+    let newer: Response =
+        serde_json::from_value(json!({"response": "terminal_closed", "outcome": "vaporized"}))
+            .unwrap();
+    assert_eq!(newer, Response::TerminalClosed { outcome: term::CloseOutcome::Unknown });
     // An older host knows nothing of the feature: never granted.
     let old_host = [Feature::DesktopViews, Feature::TerminalInput, Feature::TerminalCreate];
     assert!(!Feature::granted(&Feature::ALL, &old_host).contains(&Feature::TerminalClose));
     // An unknown feature name from a newer peer is Unknown, never granted.
     let f: Feature = serde_json::from_value(json!("terminal_teleport")).unwrap();
     assert_eq!(f, Feature::Unknown);
-}
-
-#[test]
-fn close_ids_are_bounded() {
-    assert!(term::valid_close_id(&"aF".repeat(16)));
-    assert!(!term::valid_close_id(&"a".repeat(31)));
-    assert!(!term::valid_close_id(&"a".repeat(33)));
-    assert!(!term::valid_close_id(&"g".repeat(32)));
-    assert!(!term::valid_close_id(&format!("{}é", "a".repeat(30))));
-    assert!(!term::valid_close_id(""));
 }
 
 fn sample_frame() -> term::TermFrame {

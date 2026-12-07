@@ -144,8 +144,7 @@ pub fn init(cx: &mut App) {
     keep_known(crate::store::data_dir().join(KNOWN_FILE));
     cx.spawn(async move |cx| {
         while let Some(delivery) = rx.next().await {
-            // The host's own pipeline to its providers (`plugins::provenance`).
-            cx.update(|cx| crate::plugins::provenance::local(|| deliver(delivery, cx)));
+            cx.update(|cx| deliver(delivery, cx));
             PENDING.fetch_sub(1, Ordering::AcqRel);
         }
     })

@@ -61,8 +61,7 @@ pub enum Feature {
     TerminalCreate,
     /// Closing a terminal's last view on the client ends its shell on the
     /// host, unless something there still needs it
-    /// ([`crate::Request::TerminalClose`], [`crate::Request::TerminalCloseStatus`],
-    /// and [`crate::Response::TerminalAttached::hold`]).
+    /// ([`crate::Request::TerminalClose`]).
     /// **Granted only with [`Feature::TerminalInput`].** Without it, closing
     /// detaches and the shell parks, as before.
     TerminalClose,

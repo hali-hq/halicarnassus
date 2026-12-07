@@ -19,7 +19,6 @@ pub(crate) mod closing;
 mod convert;
 mod devices;
 mod lan;
-pub(crate) mod membership;
 mod netwatch;
 pub(crate) mod pairing;
 mod rich;
@@ -1288,7 +1287,7 @@ pub fn access(cx: &App) -> Access {
 fn forget(id: &str, cx: &mut App) {
     drop_connections_of(id, cx);
     save_devices(cx);
-    // Its pins and holds on this computer's terminals go.
+    // Its pins on this computer's terminals go.
     closing::devices_changed(cx);
 }
 
@@ -2267,7 +2266,7 @@ fn inbound(inbound: Inbound, cx: &mut App) {
             if mode == Mode::Full {
                 welcome(&out, granted, cx);
             }
-            if granted.create || granted.close {
+            if granted.create {
                 let boot = crate::handoff::boot_id().to_owned();
                 out.send(&ServerMessage::Event(proto::Event::TerminalBoot { boot }));
             }
@@ -2284,28 +2283,19 @@ fn inbound(inbound: Inbound, cx: &mut App) {
             let kind = crate::dev_terminals::dropping_replies().then_some(()).and_then(|()| {
                 serde_json::to_value(&request).ok()?.get("request")?.as_str().map(str::to_owned)
             });
-            // Another device asked: what it sets off is remote-caused,
-            // whatever it reaches (a thread action's host events included).
-            let remote = crate::plugins::provenance::Captured::REMOTE;
             cx.spawn(async move |cx| {
-                remote
-                    .within(async move {
-                        let result = handle(conn, request, &permit, cx).await;
-                        cx.update(|cx| {
-                            // Its place among the connection's requests under
-                            // way goes once the reply is written (or now, if
-                            // it's gone).
-                            if let Some(conn) = cx.global::<Remote>().conns.get(&conn) {
-                                if kind.is_some_and(|kind| crate::dev_terminals::drop_reply(&kind))
-                                {
-                                    conn.out.hang_up_now();
-                                    return;
-                                }
-                                conn.out.reply(id, result, Some(permit));
-                            }
-                        });
-                    })
-                    .await;
+                let result = handle(conn, request, &permit, cx).await;
+                cx.update(|cx| {
+                    // Its place among the connection's requests under way
+                    // goes once the reply is written (or now, if it's gone).
+                    if let Some(conn) = cx.global::<Remote>().conns.get(&conn) {
+                        if kind.is_some_and(|kind| crate::dev_terminals::drop_reply(&kind)) {
+                            conn.out.hang_up_now();
+                            return;
+                        }
+                        conn.out.reply(id, result, Some(permit));
+                    }
+                });
             })
             .detach();
         }
@@ -2941,7 +2931,8 @@ async fn answer(
         }
         Request::TerminalAttach { view, process } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
-            closing::attach(conn, view, &process, cx)
+            let handle = terminals::attach(conn, view, &process, cx)?;
+            Ok(Response::TerminalAttached { handle })
         }),
         Request::TerminalDetach { handle } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
@@ -2976,14 +2967,8 @@ async fn answer(
                 terminals::mouse(conn, handle, size_seq, kind, button, (row, col), modifiers, cx)
                     .map(|()| Response::Done)
             }),
-        // Decided on the main thread, in order with the connection's other
-        // requests (the unmounts A sent before it).
-        // `not granted` for a device unpaired meanwhile comes after the
-        // bounds check (`closing`), as the protocol words it.
-        Request::TerminalClose { close, process, generation, boot } => cx.update(|cx| {
-            closing::close(conn, &closing::Asked { close, process, generation, boot }, cx)
-        }),
-        Request::TerminalCloseStatus { close } => cx.update(|cx| closing::status(conn, &close, cx)),
+        // On the main thread, in order with the connection's other requests.
+        Request::TerminalClose { process } => cx.update(|cx| closing::close(conn, &process, cx)),
         Request::TerminalCreate { create, project, thread, boot } => {
             let plan = cx.update(|cx| {
                 allowed(conn, &device, cx)?;

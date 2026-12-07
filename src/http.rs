@@ -56,7 +56,6 @@ use ureq::{
 use crate::{
     plugins::{
         interests::{self, Change},
-        provenance::{self, Captured},
         registry as plugins,
         runtime::{
             HostState, t,
@@ -130,9 +129,6 @@ impl Drop for Live {
 struct Request {
     key: Key,
     on_change: String,
-    /// Where the call that started it came from: its `on-change` is
-    /// delivered with it (`plugins::provenance`).
-    provenance: Captured,
     state: Mutex<State>,
     /// The agent running it, once it's running: [`Request::cancel`] shuts it
     /// down.
@@ -224,10 +220,8 @@ impl Registry {
         lock(&self.requests).get(&(plugin.to_owned(), handle)).cloned()
     }
 
-    /// Start `spec` for `plugin` on a thread of its own. Called in the
-    /// plugin's call: where that came from goes with the request.
+    /// Start `spec` for `plugin` on a thread of its own.
     pub fn start(&self, plugin: &str, spec: HttpSpec, on_change: String) -> Result<u32, String> {
-        let provenance = provenance::capture();
         let request = build(spec.method, &spec.url, spec.headers, spec.body)?;
         let timeout = spec.timeout_ms.map(|ms| Duration::from_millis(ms.into()));
         let live = {
@@ -262,7 +256,6 @@ impl Registry {
             let req = Arc::new(Request {
                 key: key.clone(),
                 on_change,
-                provenance,
                 state: Mutex::new(State {
                     status: None,
                     headers: Vec::new(),
@@ -355,12 +348,12 @@ impl Registry {
     }
 
     /// For the pump: who to tell that `key` changed, (plugin, on-change),
-    /// with where the request came from, and let the request poke again.
-    fn take_poke(&self, key: &Key) -> Option<((String, String), Captured)> {
+    /// and let the request poke again.
+    fn take_poke(&self, key: &Key) -> Option<(String, String)> {
         let req = lock(&self.requests).get(key).cloned()?;
         // Before the plugin reads: anything after this pokes again.
         req.poked.store(false, Ordering::Release);
-        Some(((key.0.clone(), req.on_change.clone()), req.provenance))
+        Some((key.0.clone(), req.on_change.clone()))
     }
 }
 
@@ -718,17 +711,19 @@ pub fn init(cx: &mut App) {
 
 /// Tell each plugin whose requests changed, once per `on-change`.
 fn deliver(dirty: HashSet<Key>, cx: &mut App) {
-    let targets = targets(dirty.into_iter().filter_map(|key| global().take_poke(&key)));
+    let mut targets: Vec<(String, String)> =
+        dirty.into_iter().filter_map(|key| global().take_poke(&key)).collect();
+    targets.sort_unstable();
+    targets.dedup();
     if targets.is_empty() {
         return;
     }
     let mut told = HashSet::new();
-    for ((plugin, action), provenance) in targets {
+    for (plugin, action) in targets {
         let event = t::UiEvent::Action(action);
         // A crashed or unloaded plugin misses it (its requests carry on, and
         // it reads them again once it's back). A trap is reported where the
         // plugin's panel is; logging here would add a line a frame.
-        let _provenance = provenance.enter();
         let _ = plugins::call(&plugin, cx, |p, s| p.call_handle(s, None, &event));
         told.insert(plugin);
     }
@@ -736,21 +731,6 @@ fn deliver(dirty: HashSet<Key>, cx: &mut App) {
     for plugin in told {
         interests::bump(Change::plugin(plugin), cx);
     }
-}
-
-/// Each (plugin, on-change) once, with where its requests came from,
-/// joined: one a remote view started makes the callback a remote view's.
-fn targets(
-    pokes: impl Iterator<Item = ((String, String), Captured)>,
-) -> std::collections::BTreeMap<(String, String), Captured> {
-    let mut targets = std::collections::BTreeMap::new();
-    for (target, provenance) in pokes {
-        targets
-            .entry(target)
-            .and_modify(|p: &mut Captured| *p = p.join(provenance))
-            .or_insert(provenance);
-    }
-    targets
 }
 
 /// `http-request`: needs the capability; asks the user the first time.
@@ -934,35 +914,6 @@ mod tests {
         assert_eq!(server.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
     }
 
-    /// Astra round 5, MUST 2: a request started by what a remote view set
-    /// off calls back as a remote view's, and so does a callback it shares
-    /// with a local request.
-    #[test]
-    fn a_callback_keeps_where_its_request_came_from() {
-        use crate::plugins::provenance::Provenance;
-        // A lookup that fails uncounted: `LOOKUPS` is another test's.
-        let (reg, _pokes) = registry_with(
-            Arc::new(|_: &Uri, _: &Config, _: NextTimeout| Err(ureq::Error::HostNotFound)),
-            0,
-        );
-        let remote = provenance::remote(|| {
-            reg.start(PLUGIN, spec("GET", "http://hole.lan/"), "shared".into()).unwrap()
-        });
-        let local = provenance::local(|| {
-            reg.start(PLUGIN, spec("GET", "http://hole.lan/"), "shared".into()).unwrap()
-        });
-        let alone = provenance::local(|| {
-            reg.start(PLUGIN, spec("GET", "http://hole.lan/"), "alone".into()).unwrap()
-        });
-        let poke = |handle| reg.take_poke(&(PLUGIN.to_owned(), handle)).unwrap();
-        assert_eq!(poke(remote).1.provenance(), Provenance::Remote);
-        let targets = targets([poke(remote), poke(local), poke(alone)].into_iter());
-        let seen: Vec<_> =
-            targets.iter().map(|((_, action), p)| (action.as_str(), p.provenance())).collect();
-        assert_eq!(seen, [("alone", Provenance::Local), ("shared", Provenance::Remote)]);
-        reg.close_plugin(PLUGIN);
-    }
-
     #[test]
     fn a_plain_response_with_its_request_sent_whole() {
         let (tx, got) = std_mpsc::channel();
@@ -988,7 +939,7 @@ mod tests {
         // The head, the body and the end were one poke: the pump hadn't looked.
         assert_eq!(pokes.try_iter().count(), 1);
         let key = (PLUGIN.to_owned(), handle);
-        assert_eq!(reg.take_poke(&key).map(|(t, _)| t), Some((PLUGIN.into(), "chat".into())));
+        assert_eq!(reg.take_poke(&key), Some((PLUGIN.into(), "chat".into())));
         server.join().unwrap();
     }
 

@@ -18,7 +18,7 @@
 use gpui::{App, BorrowAppContext as _, Global, Menu, MenuItem, OsAction, SystemMenuType};
 
 use super::{
-    RunMenuCommand,
+    RunMenuCommand, RunPluginCommand,
     config::UiConfig,
     keys,
     registry::PluginRegistry,
@@ -42,9 +42,6 @@ enum Line {
         /// scoped command, which gets an action nothing is bound to.
         keys: Option<String>,
         scoped: bool,
-        /// The built-in menu bar's serial, on its closes of the trusted
-        /// layout's (`layout_close::menu_closes`).
-        from: Option<u64>,
     },
     Separator,
     System(System),
@@ -132,12 +129,8 @@ struct Shown {
 
 impl Global for Shown {}
 
-/// Keep the menus `plugin_id`'s instance with serial `serial` set
-/// (`set-menus`) and update the bar. They're that instance's alone: a copy
-/// and the built-in it hides share the id, and the built-in menu bar's
-/// items can run as the user's key (`layout_close::run_menu_item`). Menus
-/// from an instance that's no longer loaded are dropped.
-pub fn set(plugin_id: &str, serial: u64, mut menus: Vec<h::Menu>, cx: &mut App) {
+/// Keep the menus `plugin_id` set (`set-menus`) and update the bar.
+pub fn set(plugin_id: &str, mut menus: Vec<h::Menu>, cx: &mut App) {
     menus.truncate(MAX_MENUS);
     for menu in &mut menus {
         menu.title = clip(&menu.title);
@@ -154,20 +147,11 @@ pub fn set(plugin_id: &str, serial: u64, mut menus: Vec<h::Menu>, cx: &mut App) 
             }
         }
     }
-    let kept = cx.update_global::<PluginRegistry, _>(|registry, _| {
-        let entry = registry
-            .entries
-            .iter_mut()
-            .find(|e| e.id() == Some(plugin_id) && e.serial == Some(serial));
-        entry.map(|entry| {
-            entry.menus = menus;
-            entry.menus_from = Some(serial);
-        })
+    cx.update_global::<PluginRegistry, _>(|registry, _| {
+        for entry in registry.entries.iter_mut().filter(|e| e.id() == Some(plugin_id)) {
+            entry.menus.clone_from(&menus);
+        }
     });
-    if kept.is_none() {
-        plugin_log!(plugin_id, "[menus] {plugin_id}: menus from an instance that's gone, dropped");
-        return;
-    }
     refresh_soon(cx);
 }
 
@@ -179,7 +163,7 @@ pub fn refresh_soon(cx: &mut App) {
         return;
     }
     shown.pending = true;
-    super::provenance::defer(cx, |cx| {
+    cx.defer(|cx| {
         cx.default_global::<Shown>().pending = false;
         refresh(cx);
     });
@@ -201,8 +185,7 @@ pub fn refresh(cx: &mut App) {
             host_keys,
         )
     };
-    let menu_bar = super::layout_close::trusted_menu_bar(cx);
-    let bar = resolve(&plugin_menus, &commands, &scoped, menu_bar);
+    let bar = resolve(&plugin_menus, &commands, &scoped);
     let shown = cx.default_global::<Shown>();
     if shown.bar.as_ref() == Some(&bar) && shown.host_keys == host_keys {
         return;
@@ -218,50 +201,34 @@ pub fn refresh(cx: &mut App) {
     if shown.bar.as_deref().map(outline).as_ref() != Some(&outline_now) {
         log!("[menus] menu bar: {outline_now}");
     }
-    cx.set_menus(
-        bar.iter().map(|menu| Menu::new(menu.title.clone()).items(menu.lines.iter().map(item))),
-    );
+    cx.set_menus(bar.iter().map(|menu| {
+        Menu::new(menu.title.clone()).items(menu.lines.iter().map(|line| match line {
+            Line::Command { id, title, on, scoped: false, .. } => {
+                MenuItem::action(title.clone(), RunPluginCommand { id: id.clone() }).checked(*on)
+            }
+            Line::Command { id, title, on, scoped: true, .. } => {
+                MenuItem::action(title.clone(), RunMenuCommand { id: id.clone() }).checked(*on)
+            }
+            Line::Separator => MenuItem::separator(),
+            Line::System(system) => system.item(),
+        }))
+    }));
     let shown = cx.default_global::<Shown>();
     shown.bar = Some(bar);
     shown.host_keys = host_keys;
 }
 
-/// The native item for `line`. A command runs as [`RunMenuCommand`], a
-/// plain dispatch: any plugin can put any command in the bar under a title
-/// of its choosing, so choosing it is never the user's own key
-/// ([`RunPluginCommand`], which can authorize a close of a terminal on
-/// another computer, `layout_close::run_key_command`), but for the built-in
-/// menu bar's closes of the trusted layout's, checked again when chosen
-/// (`layout_close::run_menu_item`). The shortcut it shows is bound to
-/// `RunMenuCommand` only where no key reaches (`registry::rebind_keys`).
-fn item(line: &Line) -> MenuItem {
-    match line {
-        Line::Command { id, title, on, from, .. } => command_item(id, title, *on, *from),
-        Line::Separator => MenuItem::separator(),
-        Line::System(system) => system.item(),
-    }
-}
-
-/// The native item for command `id`, titled `title`, ticked when `on`,
-/// put there by the built-in menu bar with serial `from`, if it was.
-pub(crate) fn command_item(id: &str, title: &str, on: bool, from: Option<u64>) -> MenuItem {
-    MenuItem::action(title.to_owned(), RunMenuCommand { id: id.to_owned(), from }).checked(on)
-}
-
 /// The bar from every plugin's menus (in load order)
 /// and the commands there are now. Commands nobody has and system items
 /// this build doesn't know are left out. With no menus at all, the app's
-/// own bare bar. The closes of the trusted layout's that the built-in
-/// menu bar (serial `menu_bar`) puts there carry that serial.
+/// own bare bar.
 fn resolve(
-    plugin_menus: &[(Option<u64>, Vec<h::Menu>)],
+    plugin_menus: &[Vec<h::Menu>],
     commands: &[t::CommandRef],
     scoped: &[String],
-    menu_bar: Option<u64>,
 ) -> Vec<Resolved> {
     let mut bar: Vec<Resolved> = Vec::new();
-    for (serial, menus) in plugin_menus {
-        let trusted = menu_bar.is_some() && *serial == menu_bar;
+    for menus in plugin_menus {
         for menu in menus {
             let title = clip(&menu.title);
             if title.is_empty() {
@@ -285,10 +252,6 @@ fn resolve(
                             on: command.on == Some(true),
                             keys: if scoped { None } else { command.keys.clone() },
                             scoped,
-                            from: trusted
-                                .then_some(*serial)
-                                .flatten()
-                                .filter(|_| super::layout_close::menu_closes(&c.id)),
                         }
                     }
                     h::MenuItem::Separator => Line::Separator,
@@ -400,49 +363,13 @@ mod tests {
         h::Menu { title: title.into(), items }
     }
 
-    /// Menus from plugins with no serial.
-    fn from(menus: Vec<Vec<h::Menu>>) -> Vec<(Option<u64>, Vec<h::Menu>)> {
-        menus.into_iter().map(|m| (None, m)).collect()
-    }
-
     fn titles(bar: &[Resolved]) -> Vec<&str> {
         bar.iter().map(|m| m.title.as_str()).collect()
     }
 
     #[test]
-    fn only_the_trusted_menu_bars_closes_carry_its_serial() {
-        let commands = [
-            command("hal.layouts/close-pane", "Pane: Close", None),
-            command("hal.layouts/new-workspace", "Workspace: New", None),
-        ];
-        let file = || {
-            vec![menu(
-                "File",
-                vec![run("hal.layouts/close-pane", None), run("hal.layouts/new-workspace", None)],
-            )]
-        };
-        let froms = |bar: &[Resolved]| -> Vec<Option<u64>> {
-            bar[0]
-                .lines
-                .iter()
-                .filter_map(|l| match l {
-                    Line::Command { from, .. } => Some(*from),
-                    _ => None,
-                })
-                .collect()
-        };
-        // The menu bar (serial 7) and another plugin (serial 9).
-        let menus = vec![(Some(7), file()), (Some(9), file())];
-        let bar = resolve(&menus, &commands, &[], Some(7));
-        assert_eq!(froms(&bar), [Some(7), None, None, None]);
-        // No trusted menu bar running: nobody's.
-        let bar = resolve(&menus, &commands, &[], None);
-        assert_eq!(froms(&bar), [None, None, None, None]);
-    }
-
-    #[test]
     fn no_menus_shows_the_apps_own() {
-        let bar = resolve(&[], &[], &[], None);
+        let bar = resolve(&[], &[], &[]);
         assert_eq!(titles(&bar), [crate::locations::APP_NAME, "Edit", "Window"]);
     }
 
@@ -451,7 +378,7 @@ mod tests {
         let commands =
             [command("a/one", "A: One", None), command("a/focus", "Exit focus mode", Some(true))];
         let menus = vec![vec![menu("View", vec![run("a/one", Some("One")), run("a/focus", None)])]];
-        let bar = resolve(&from(menus), &commands, &[], None);
+        let bar = resolve(&menus, &commands, &[]);
         assert_eq!(
             bar[0].lines,
             [
@@ -460,16 +387,14 @@ mod tests {
                     title: "One".into(),
                     on: false,
                     keys: None,
-                    scoped: false,
-                    from: None
+                    scoped: false
                 },
                 Line::Command {
                     id: "a/focus".into(),
                     title: "Exit focus mode".into(),
                     on: true,
                     keys: None,
-                    scoped: false,
-                    from: None
+                    scoped: false
                 },
             ]
         );
@@ -489,7 +414,7 @@ mod tests {
                 h::MenuItem::Separator,
             ],
         )]];
-        let bar = resolve(&from(menus), &commands, &[], None);
+        let bar = resolve(&menus, &commands, &[]);
         assert_eq!(
             bar[0].lines,
             [Line::Command {
@@ -497,8 +422,7 @@ mod tests {
                 title: "One".into(),
                 on: false,
                 keys: None,
-                scoped: false,
-                from: None
+                scoped: false
             }]
         );
     }
@@ -514,7 +438,7 @@ mod tests {
             ],
             vec![menu("Tools", vec![run("b/two", None)]), menu("Extra", vec![run("b/two", None)])],
         ];
-        let bar = resolve(&from(menus), &commands, &[], None);
+        let bar = resolve(&menus, &commands, &[]);
         assert_eq!(titles(&bar), ["App", "Tools", "Extra", "Help"]);
         assert_eq!(bar[1].lines.len(), 3, "joined with a separator: {:?}", bar[1].lines);
         assert_eq!(bar[1].lines[1], Line::Separator);
@@ -527,7 +451,7 @@ mod tests {
             menu("Empty", vec![run("gone/x", None), h::MenuItem::Separator]),
             menu("  ", vec![h::MenuItem::System("copy".into())]),
         ]];
-        let bar = resolve(&from(menus), &[], &[], None);
+        let bar = resolve(&menus, &[], &[]);
         assert_eq!(titles(&bar), ["App"]);
     }
 
@@ -545,7 +469,7 @@ mod tests {
         let mut two = command("a/two", "Two", None);
         two.keys = Some("cmd-g".into());
         let menus = vec![vec![menu("Edit", vec![run("a/one", None), run("a/two", None)])]];
-        let bar = resolve(&from(menus), &[one, two], &["a/one".to_owned()], None);
+        let bar = resolve(&menus, &[one, two], &["a/one".to_owned()]);
         assert_eq!(
             bar[0].lines,
             [
@@ -554,16 +478,14 @@ mod tests {
                     title: "One".into(),
                     on: false,
                     keys: None,
-                    scoped: true,
-                    from: None
+                    scoped: true
                 },
                 Line::Command {
                     id: "a/two".into(),
                     title: "Two".into(),
                     on: false,
                     keys: Some("cmd-g".into()),
-                    scoped: false,
-                    from: None
+                    scoped: false
                 },
             ]
         );

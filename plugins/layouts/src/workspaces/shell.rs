@@ -2,10 +2,10 @@
 //! created on that computer: its own shell, which ctrl-` hides and brings
 //! back (`docs/design/remote-workspaces.md`, section 4).
 //!
-//! Only the host records one, through `terminal-created`, once a create the
-//! user confirmed in one of this workspace's panes has opened its terminal
-//! there. The host says which creates those are (`shell-pending`) right
-//! after the click: a pane showing a create isn't enough, since its id may
+//! Only the host records one, through `terminal-created`, once a create
+//! started in one of this workspace's panes has opened its terminal there.
+//! The host says which creates those are (`shell-pending`) right after it
+//! starts: a pane showing a create isn't enough, since its id may
 //! have been carried from another workspace, or this one closed and another
 //! took its pane ids while it waited.
 //!
@@ -48,7 +48,7 @@ impl Persist for Shell {
 }
 
 /// Whether terminal `terminal`, which a paired computer opened for the
-/// confirmed create `create`, is a shell for a workspace tagged `tag`:
+/// create `create`, is a shell for a workspace tagged `tag`:
 /// `create` is that computer's launcher for that very project, and
 /// `terminal` names one of its terminals (`terminal:<id>`, not `new`).
 pub fn recordable(tag: &str, create: &str, terminal: &str) -> bool {
@@ -70,12 +70,12 @@ fn launches_for(reference: &str, tag: &str) -> bool {
 }
 
 /// Whether launcher `reference` carries a create id (its context's
-/// `props`): one the user confirmed somewhere, or that was recovered.
+/// `props`): one started somewhere, or that was recovered.
 fn carries_create(reference: &str) -> bool {
     context_str(reference, "props").is_some_and(|props| !props.is_empty())
 }
 
-/// How many confirmed creates a workspace keeps waiting at once.
+/// How many creates a workspace keeps waiting at once.
 const MAX_PENDING: usize = 8;
 
 /// What [`Workspaces::toggle_shell`] did.
@@ -102,7 +102,7 @@ impl Workspaces {
         self.list.iter().position(|ws| ws.tiling.has_pane(pane))
     }
 
-    /// `shell-pending`: the user just confirmed create `create` in pane
+    /// `shell-pending`: create `create` just started in pane
     /// `pane`, which shows it in front. The workspace holding that pane,
     /// tagged with that computer's project, waits for its terminal: only
     /// then may [`Workspaces::terminal_created`] record it. Whether it did.

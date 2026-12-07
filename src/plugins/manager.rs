@@ -940,124 +940,108 @@ pub fn start(cx: &mut App) {
         })
     });
 
-    let provenance = super::provenance::capture_host_event();
     cx.spawn(async move |cx| {
-        provenance
-            .within(async move {
-                let prepared = prepare.await;
+        let prepared = prepare.await;
 
-                let StartupPrepared {
-                    found,
-                    blocking_stale,
-                    deferred_stale,
-                    ready_keys,
-                    tail_keys,
-                    mut precompiled,
-                } = match prepared {
-                    Ok(prepared) => prepared,
-                    Err(err) => {
-                        set_startup_fatal(err, cx);
-                        return;
-                    }
-                };
-                crate::handoff::mark("plugins prepared");
+        let StartupPrepared {
+            found,
+            blocking_stale,
+            deferred_stale,
+            ready_keys,
+            tail_keys,
+            mut precompiled,
+        } = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                set_startup_fatal(err, cx);
+                return;
+            }
+        };
+        crate::handoff::mark("plugins prepared");
 
-                let mut entries: Vec<PluginEntry> = found
-                    .into_iter()
-                    .map(|(key, origin, dir, wasm)| PluginEntry::new(key, origin, dir, wasm))
-                    .collect();
+        let mut entries: Vec<PluginEntry> = found
+            .into_iter()
+            .map(|(key, origin, dir, wasm)| PluginEntry::new(key, origin, dir, wasm))
+            .collect();
 
-                // Record `loaded_mtime` for precompiled entries and claim deferred builds
-                // before publishing `entries` to `PluginRegistry`, so `watch`/`publish`
-                // can never race against them.
-                for (key, (wasm_mtime, _)) in &precompiled {
-                    if let Some(entry) =
-                        entries.iter_mut().find(|e| e.key == key.0 && e.origin == key.1)
-                    {
-                        entry.loaded_mtime = Some(*wasm_mtime);
-                    }
+        // Record `loaded_mtime` for precompiled entries and claim deferred builds
+        // before publishing `entries` to `PluginRegistry`, so `watch`/`publish`
+        // can never race against them.
+        for (key, (wasm_mtime, _)) in &precompiled {
+            if let Some(entry) = entries.iter_mut().find(|e| e.key == key.0 && e.origin == key.1) {
+                entry.loaded_mtime = Some(*wasm_mtime);
+            }
+        }
+        let mut deferred_jobs = Vec::with_capacity(deferred_stale.len());
+        for (job, newest) in deferred_stale {
+            if let Some(entry) =
+                entries.iter_mut().find(|e| e.key == job.key && e.origin == job.origin)
+                && !entry.building
+            {
+                entry.building = true;
+                if entry.quiet_builds == 0 {
+                    entry.quiet_error = None;
                 }
-                let mut deferred_jobs = Vec::with_capacity(deferred_stale.len());
-                for (job, newest) in deferred_stale {
-                    if let Some(entry) =
-                        entries.iter_mut().find(|e| e.key == job.key && e.origin == job.origin)
-                        && !entry.building
-                    {
-                        entry.building = true;
-                        if entry.quiet_builds == 0 {
-                            entry.quiet_error = None;
-                        }
-                        deferred_jobs.push((job, newest));
-                    }
-                }
+                deferred_jobs.push((job, newest));
+            }
+        }
+        cx.update(|cx| {
+            cx.update_global::<PluginRegistry, _>(|r, _| r.entries = entries);
+            registry::update_active_cwd(cx);
+            if !deferred_jobs.is_empty() {
+                registry::bump_epoch(cx);
+            }
+        });
+        cx.spawn(async move |cx| probe_sources(probe_rx, cx).await).detach();
+
+        if !blocking_stale.is_empty() {
+            let blocking_keys: Vec<PluginKey> =
+                blocking_stale.iter().map(|(j, _)| (j.key.clone(), j.origin)).collect();
+            run_stale_builds(blocking_stale, cx).await;
+            for (key, origin, wasm_mtime, task) in prepare_compile_tasks(blocking_keys, cx).await {
+                precompiled.insert((key, origin), (wasm_mtime, task));
+            }
+        }
+
+        for key in ready_keys {
+            if let Some((_, task)) = precompiled.remove(&key) {
+                let (wasm_mtime, compiled) = task.await;
+                commit_loaded(&key.0, key.1, wasm_mtime, compiled, cx);
+            }
+        }
+
+        cx.update(|cx| {
+            release_held_effects(cx);
+            cx.update_global::<PluginRegistry, _>(|r, _| {
+                r.startup_pending = tail_keys.iter().cloned().collect();
+                r.ready = true;
+            });
+            if tail_keys.is_empty() {
+                crate::processes::grants::drop_legacy(cx);
+                clear_handed_over_state();
+            }
+            registry::plugins_changed(cx);
+        });
+
+        if tail_keys.is_empty() {
+            prune_compile_cache(cx);
+        } else {
+            cx.spawn(async move |cx| {
+                run_deferred_startup_builds(deferred_jobs, tail_keys, cx).await;
                 cx.update(|cx| {
-                    cx.update_global::<PluginRegistry, _>(|r, _| r.entries = entries);
-                    registry::update_active_cwd(cx);
-                    if !deferred_jobs.is_empty() {
-                        registry::bump_epoch(cx);
-                    }
-                });
-                cx.spawn(async move |cx| probe_sources(probe_rx, cx).await).detach();
-
-                if !blocking_stale.is_empty() {
-                    let blocking_keys: Vec<PluginKey> =
-                        blocking_stale.iter().map(|(j, _)| (j.key.clone(), j.origin)).collect();
-                    run_stale_builds(blocking_stale, cx).await;
-                    for (key, origin, wasm_mtime, task) in
-                        prepare_compile_tasks(blocking_keys, cx).await
-                    {
-                        precompiled.insert((key, origin), (wasm_mtime, task));
-                    }
-                }
-
-                for key in ready_keys {
-                    if let Some((_, task)) = precompiled.remove(&key) {
-                        let (wasm_mtime, compiled) = task.await;
-                        commit_loaded(&key.0, key.1, wasm_mtime, compiled, cx);
-                    }
-                }
-
-                cx.update(|cx| {
-                    release_held_effects(cx);
-                    cx.update_global::<PluginRegistry, _>(|r, _| {
-                        r.startup_pending = tail_keys.iter().cloned().collect();
-                        r.ready = true;
-                    });
-                    if tail_keys.is_empty() {
-                        crate::processes::grants::drop_legacy(cx);
-                        clear_handed_over_state();
-                    }
+                    cx.update_global::<PluginRegistry, _>(|r, _| r.startup_pending.clear());
+                    crate::processes::grants::drop_legacy(cx);
+                    clear_handed_over_state();
                     registry::plugins_changed(cx);
                 });
-
-                if tail_keys.is_empty() {
-                    prune_compile_cache(cx);
-                } else {
-                    let provenance = super::provenance::capture_host_event();
-                    cx.spawn(async move |cx| {
-                        provenance
-                            .within(async move {
-                                run_deferred_startup_builds(deferred_jobs, tail_keys, cx).await;
-                                cx.update(|cx| {
-                                    cx.update_global::<PluginRegistry, _>(|r, _| {
-                                        r.startup_pending.clear()
-                                    });
-                                    crate::processes::grants::drop_legacy(cx);
-                                    clear_handed_over_state();
-                                    registry::plugins_changed(cx);
-                                });
-                                prune_compile_cache(cx);
-                            })
-                            .await
-                    })
-                    .detach();
-                }
-
-                check_updates(cx).await;
-                let wakes = Wakes { pass: pass_tx, probe: probe_tx };
-                watch(projects, pass_rx, wakes, cx).await;
+                prune_compile_cache(cx);
             })
-            .await
+            .detach();
+        }
+
+        check_updates(cx).await;
+        let wakes = Wakes { pass: pass_tx, probe: probe_tx };
+        watch(projects, pass_rx, wakes, cx).await;
     })
     .detach();
 }
@@ -1561,9 +1545,6 @@ fn swap_in(
     build: LoadedBuild,
     cx: &mut App,
 ) {
-    // A load is the host's own, unless what asked for it was set
-    // (`provenance`): its `init` and the effects that asks for.
-    let _provenance = super::provenance::enter_local_unless_set();
     let (old, previous_serving_id) = {
         let registry = cx.global::<PluginRegistry>();
         let entry = registry.entries.iter().find(|e| e.key == key && e.origin == origin);
@@ -1702,7 +1683,6 @@ fn swap_in(
             entry.mentions.clear();
             entry.extensions.clear();
             entry.menus.clear();
-            entry.menus_from = None;
             entry.held_effects = held;
         }
     });
@@ -1714,7 +1694,6 @@ fn swap_in(
     if let Some(id) = previous_serving_id.as_deref().filter(|id| *id != plugin_id) {
         reload_resuming_builtin(id, cx);
     }
-    crate::remote::closing::terminal_loaded(&plugin_id, cx);
     if !cx.global::<config::UiConfig>().disabled.contains(&plugin_id)
         && cx.global::<PluginRegistry>().installed(&plugin_id).is_some_and(|e| !e.setup.ready())
     {
@@ -1785,8 +1764,6 @@ fn release_held_effects(cx: &mut App) {
             })
             .collect::<Vec<_>>()
     });
-    // Loads' `init` effects: the host's own (`provenance`).
-    let _provenance = super::provenance::enter_local_unless_set();
     for (id, effects) in released {
         registry::apply_effects(&id, effects, cx);
     }
@@ -2285,28 +2262,21 @@ fn reload(key: String, origin: Origin, cx: &mut App) {
             entry.quiet_error = None;
         }
     });
-    // A reload is the host's own news, unless what asked for it was set.
-    let provenance = super::provenance::capture_host_event();
-    cx.spawn(async move |cx| provenance.within(publish(&key, origin, true, cx)).await).detach();
+    cx.spawn(async move |cx| publish(&key, origin, true, cx).await).detach();
 }
 
 pub fn reload_all(cx: &mut App) {
-    let provenance = super::provenance::capture_host_event();
     cx.spawn(async move |cx| {
-        provenance
-            .within(async move {
-                let keys: Vec<(String, Origin)> = cx.update(|cx| {
-                    cx.update_global::<PluginRegistry, _>(|r, _| r.fatal = None);
-                    cx.global::<PluginRegistry>()
-                        .entries
-                        .iter()
-                        .map(|e| (e.key.clone(), e.origin))
-                        .collect()
-                });
-                rebuild_stale(cx, Which::All).await;
-                load_batch(keys, cx).await;
-            })
-            .await
+        let keys: Vec<(String, Origin)> = cx.update(|cx| {
+            cx.update_global::<PluginRegistry, _>(|r, _| r.fatal = None);
+            cx.global::<PluginRegistry>()
+                .entries
+                .iter()
+                .map(|e| (e.key.clone(), e.origin))
+                .collect()
+        });
+        rebuild_stale(cx, Which::All).await;
+        load_batch(keys, cx).await;
     })
     .detach();
 }
@@ -2625,8 +2595,7 @@ async fn set_aside_stale_bases(cx: &mut AsyncApp) {
 
 /// Check for updates again (e.g. once a toolchain is there to verify merges).
 pub fn recheck_updates(cx: &mut App) {
-    let provenance = super::provenance::capture_host_event();
-    cx.spawn(async move |cx| provenance.within(check_updates(cx)).await).detach();
+    cx.spawn(async move |cx| check_updates(cx).await).detach();
 }
 
 /// *Merge with agent*: write the pending merge into the user's copy (with
@@ -2835,9 +2804,7 @@ fn claim_folder(parent: &Path, slug: &str) -> anyhow::Result<PathBuf> {
 /// Scaffold a new plugin, open its panel in a pane, and ask the agent to build it.
 pub fn create(name: &str, idea: &str, cx: &mut App) {
     let (name, idea) = (name.to_owned(), idea.to_owned());
-    let provenance = super::provenance::capture_host_event();
     cx.spawn(async move |cx| {
-        provenance.within(async move {
         let (id, dir) = match create_files(&name, &idea, true, cx).await {
             Ok(created) => created,
             Err(err) => {
@@ -2854,7 +2821,6 @@ pub fn create(name: &str, idea: &str, cx: &mut App) {
             let state = app_state::get(cx);
             state.update(cx, |s, cx| s.open_plugin_thread(&id, dir, title, Some(message), cx));
         });
-    }).await
     })
     .detach();
 }

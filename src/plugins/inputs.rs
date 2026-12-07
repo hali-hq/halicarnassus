@@ -150,7 +150,7 @@ pub fn get_or_create(
     // The window is being drawn: focus it once that's done.
     if let Some(still) = focus_now {
         let (plugin, id) = (plugin_id.to_owned(), spec.id.clone());
-        super::provenance::defer_local(cx, move |cx| {
+        cx.defer(move |cx| {
             if still(cx) {
                 focus(&plugin, &id, cx);
             }
@@ -193,9 +193,7 @@ fn on_input_event(
             let drew =
                 inputs.map.get(plugin, input_id).and_then(|e| e.view.as_ref()).map(|v| v.record.id);
             let handle = entity.focus_handle(cx);
-            super::provenance::defer_local(cx, move |cx| {
-                super::screen::focus_widget(&handle, drew, cx)
-            });
+            cx.defer(move |cx| super::screen::focus_widget(&handle, drew, cx));
             t::UiEvent::InputFocus((input_id.to_owned(), true))
         }
         TextInputEvent::Blurred => t::UiEvent::InputFocus((input_id.to_owned(), false)),
@@ -260,22 +258,17 @@ fn on_input_event(
 /// Send `plugin` an event about its input `input_id`, with the view that
 /// last drew it (none if no view did).
 fn dispatch_to_input(plugin: &str, input_id: &str, event: t::UiEvent, cx: &mut App) {
-    // This computer's own input, unless a queue set where it came from (`provenance`).
-    let _provenance = super::provenance::enter_local_unless_set();
     // A remote view's input (keyed by its mount, never a plugin id): to
     // its computer, never to a local plugin.
     if crate::computers::ids::is_remote(plugin) {
         return crate::computers::panels::input(plugin, event, cx);
     }
-    let drawn =
-        cx.default_global::<Inputs>().map.get(plugin, input_id).and_then(|e| e.view.clone());
-    // Typed in an input of the layout's own root view: the trusted
-    // layout's one invocation may report a close (`layout_close`).
-    if let Some(drawn) = drawn.as_ref().filter(|d| d.record.parent.is_none()) {
-        let info = drawn.info();
-        return super::layout_close::root_view_input(plugin, drawn.record.id, &info, event, cx);
-    }
-    registry::dispatch(plugin, drawn.as_ref().map(DrawnView::info).as_ref(), event, cx);
+    let view = cx
+        .default_global::<Inputs>()
+        .map
+        .get(plugin, input_id)
+        .and_then(|e| e.view.as_ref().map(DrawnView::info));
+    registry::dispatch(plugin, view.as_ref(), event, cx);
 }
 
 /// A text change of input `input_id` of `plugin` (a plugin, or a remote
@@ -335,20 +328,15 @@ pub fn import_in_background(
     });
     let always = called.is_some();
     let plugin_id = plugin.to_owned();
-    let provenance = super::provenance::capture();
     let task = cx.spawn(async move |cx| {
-        provenance
-            .within(async move {
-                let (imported, failed) = task.await;
-                if let Some(name) = called
-                    && let Some(spec) = failure_notice(&failed)
-                {
-                    let id = super::notifications::next_id();
-                    cx.update(|cx| super::notifications::notify(id, &plugin_id, &name, spec, cx));
-                }
-                imported
-            })
-            .await
+        let (imported, failed) = task.await;
+        if let Some(name) = called
+            && let Some(spec) = failure_notice(&failed)
+        {
+            let id = super::notifications::next_id();
+            cx.update(|cx| super::notifications::notify(id, &plugin_id, &name, spec, cx));
+        }
+        imported
     });
     deliver_attachments(plugin, input_id, task, always, cx);
 }
@@ -412,27 +400,20 @@ fn deliver_attachments(
     cx: &mut App,
 ) {
     let (plugin, input_id) = (plugin.to_owned(), input_id.to_owned());
-    let provenance = super::provenance::capture();
     cx.spawn(async move |cx| {
-        provenance
-            .within(async move {
-                let imported = task.await;
-                cx.update(|cx| {
-                    let imported = match imported {
-                        Imported::Stored(stored) => stored,
-                        Imported::Held(prepared) => {
-                            crate::computers::outgoing::hold_all(prepared, cx)
-                        }
-                    };
-                    if imported.is_empty() && !always {
-                        return;
-                    }
-                    let imported = imported.iter().map(to_wit_attachment).collect();
-                    let event = t::UiEvent::InputAttachments((input_id.clone(), imported));
-                    dispatch_to_input(&plugin, &input_id, event, cx);
-                });
-            })
-            .await
+        let imported = task.await;
+        cx.update(|cx| {
+            let imported = match imported {
+                Imported::Stored(stored) => stored,
+                Imported::Held(prepared) => crate::computers::outgoing::hold_all(prepared, cx),
+            };
+            if imported.is_empty() && !always {
+                return;
+            }
+            let imported = imported.iter().map(to_wit_attachment).collect();
+            let event = t::UiEvent::InputAttachments((input_id.clone(), imported));
+            dispatch_to_input(&plugin, &input_id, event, cx);
+        });
     })
     .detach();
 }

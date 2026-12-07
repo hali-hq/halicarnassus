@@ -4,8 +4,8 @@
 //! once per event (stage 2 of `docs/design/desktop-remote-terminals.md`,
 //! "The close signal").
 //!
-//! The host reads that only from an invocation it authorized for the
-//! user's own input, and never keeps it as channel state. Navigation,
+//! The host takes that as the signal, and never keeps it as channel
+//! state. Navigation,
 //! evicting history, clearing Forward and `close` requests (another
 //! plugin's, ctrl-`) publish nothing, so what they let go of parks.
 
@@ -48,8 +48,7 @@ pub fn publish() {
         return;
     }
     let json = Value::Array(closed.into_iter().map(Value::String).collect()).to_string();
-    // Never refused: outside an authorized close the host drops it, and
-    // logs that.
+    // Never refused: the host takes it as the close signal.
     channels::publish(CHANNEL, KEY, &json).ok();
 }
 

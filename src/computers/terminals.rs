@@ -148,13 +148,10 @@ pub fn news(server: &str, news: Vec<TermNews>, cx: &mut App) {
                     });
                 }
             }
-            TermNews::Hold { process, hold, boot } => {
-                super::term_close::hold(server, &process, hold, boot.as_deref(), cx);
+            TermNews::CloseSent { process } => super::term_close::went(server, &process, cx),
+            TermNews::CloseAnswer { process, result } => {
+                super::term_close::answered(server, &process, &result, cx);
             }
-            TermNews::CloseAnswer { close, status, result } => {
-                super::term_close::answered(server, &close, status, &result, cx);
-            }
-            TermNews::CloseRefused { close } => super::term_close::refused_here(server, &close, cx),
             TermNews::Refused { handle, reason } => {
                 let Some(pane) = remote::by_handle(server, handle, cx) else { continue };
                 let words = match reason.as_str() {
@@ -1072,7 +1069,7 @@ impl CreatePane {
 /// `server`'s terminal access (its grants, its run) changed: the panes
 /// opening one there look again.
 pub fn access_changed(server: &str, cx: &mut App) {
-    super::term_close::access_changed(server, cx);
+    super::term_close::access_changed(cx);
     let ops: Vec<_> = cx
         .try_global::<Creates>()
         .map(|c| c.0.values().filter(|op| op.read(cx).server == server).cloned().collect())

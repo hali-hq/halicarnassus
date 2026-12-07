@@ -151,8 +151,7 @@ pub enum Effect {
     ScopeCommands(Vec<String>),
     /// What one of the plugin's commands says now (`set-command-state`).
     SetCommandState(String, t::CommandState),
-    /// The menus the instance with this serial set (`set-menus`).
-    SetMenus(u64, Vec<wit::hal::plugin::host::Menu>),
+    SetMenus(Vec<wit::hal::plugin::host::Menu>),
     /// Ask git again for `app-info`'s `host-changes`.
     RefreshHostChanges,
     /// Aggregate cross-thread usage off the main thread for `usage-overview`.
@@ -190,9 +189,7 @@ pub enum Effect {
     VectorScene(String),
     /// `vector-zoom`: move about this scene where it's shown with `pan-zoom`.
     VectorZoom(String, t::VectorZoomOp),
-    /// `set-timer`: the serial of the instance that set it, the delay and
-    /// the token.
-    SetTimer(u64, u32, String),
+    SetTimer(u32, String),
     OpenModal(String, String),
     /// `open-fullscreen`: (panel, props).
     OpenFullscreen(String, String),
@@ -421,13 +418,6 @@ pub struct HostState {
     pub workers: super::worker::Workers,
     /// Set when this is a worker's instance, not a plugin's.
     pub worker: Option<super::worker::WorkerSide>,
-    /// The single-use right of the invocation running now to report a
-    /// close (`layout_close`): set just before it by
-    /// `registry::dispatch_authorized`, taken right after.
-    pub close_auth: Option<super::layout_close::Authorization>,
-    /// What it published on the reserved close channel meanwhile. Never an
-    /// effect: read only under `close_auth`, dropped otherwise.
-    pub close_marker: super::layout_close::Marker,
 }
 
 /// What one plugin instance has cost: its WebAssembly memory and the time
@@ -522,8 +512,6 @@ impl HostState {
             component,
             workers: Default::default(),
             worker: None,
-            close_auth: None,
-            close_marker: Default::default(),
         }
     }
 
@@ -798,8 +786,6 @@ impl Instance {
         if let Some(err) = &self.poisoned {
             return Err(err.clone());
         }
-        // A marker from an earlier call is never this one's.
-        self.store.data_mut().close_marker = Default::default();
         self.store.data_mut().app = AppPtr(cx as *mut App);
         self.store.set_epoch_deadline(ticks);
         let started = Instant::now();
@@ -817,10 +803,6 @@ impl Instance {
                 Ok(value)
             }
             Err(err) => {
-                // A trap reports no close.
-                let state = self.store.data_mut();
-                state.close_auth = None;
-                state.close_marker = Default::default();
                 let trap = describe_trap(&err, ticks);
                 let printed = self.store.data().output.crash_tail();
                 self.flush_output(true);

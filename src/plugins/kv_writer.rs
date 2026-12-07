@@ -55,7 +55,6 @@ use gpui::App;
 use crate::{
     plugins::{
         interests::{self, Change},
-        provenance::{self, Captured},
         registry,
         runtime::t,
     },
@@ -91,9 +90,8 @@ struct Queue {
     /// The last copy number given out (for any plugin).
     seq: u64,
     /// Commits waiting for a write, by plugin id: the number of the copy
-    /// that covers each, its `on-saved` action, and where the call that
-    /// committed it came from (its answer is delivered with it).
-    waiting: HashMap<String, Vec<(u64, String, Captured)>>,
+    /// that covers each, and its `on-saved` action.
+    waiting: HashMap<String, Vec<(u64, String)>>,
     /// Commits answered, by plugin id, oldest first: (`on-saved`, answer).
     answers: HashMap<String, VecDeque<(String, Answer)>>,
 }
@@ -114,15 +112,14 @@ impl Queue {
         if let Some(answers) = self.answers.get_mut(plugin_id) {
             answers.retain(|(a, _)| !commits.contains(a));
         }
-        let provenance = provenance::capture();
         let waiting = self.waiting.entry(plugin_id.to_owned()).or_default();
-        waiting.retain(|(_, a, _)| !commits.contains(a));
-        waiting.extend(commits.into_iter().map(|action| (seq, action, provenance)));
+        waiting.retain(|(_, a)| !commits.contains(a));
+        waiting.extend(commits.into_iter().map(|action| (seq, action)));
     }
 
     /// Commits of `plugin_id`'s are waiting for copy `seq` (or an older one).
     fn awaits(&self, plugin_id: &str, seq: u64) -> bool {
-        self.waiting.get(plugin_id).is_some_and(|w| w.iter().any(|(s, ..)| *s <= seq))
+        self.waiting.get(plugin_id).is_some_and(|w| w.iter().any(|(s, _)| *s <= seq))
     }
 
     /// Wake the writer for a new copy. `false`: there's no writer, so the
@@ -143,17 +140,16 @@ impl Queue {
     }
 
     /// Answer `plugin_id`'s commits that copy `seq` covers. Returns the
-    /// actions to send it, each with where its commit came from.
-    fn settle(&mut self, plugin_id: &str, seq: u64, answer: &Answer) -> Vec<(String, Captured)> {
+    /// actions to send it.
+    fn settle(&mut self, plugin_id: &str, seq: u64, answer: &Answer) -> Vec<String> {
         let Some(waiting) = self.waiting.get_mut(plugin_id) else { return Vec::new() };
-        let (done, still): (Vec<_>, Vec<_>) = waiting.drain(..).partition(|(s, ..)| *s <= seq);
+        let (done, still): (Vec<_>, Vec<_>) = waiting.drain(..).partition(|(s, _)| *s <= seq);
         *waiting = still;
         if waiting.is_empty() {
             self.waiting.remove(plugin_id);
         }
-        let actions: Vec<(String, Captured)> =
-            done.into_iter().map(|(_, action, provenance)| (action, provenance)).collect();
-        for (action, _) in &actions {
+        let actions: Vec<String> = done.into_iter().map(|(_, action)| action).collect();
+        for action in &actions {
             self.record(plugin_id, action, answer.clone());
         }
         actions
@@ -185,11 +181,7 @@ static QUEUE: LazyLock<Mutex<Queue>> = LazyLock::new(Mutex::default);
 /// Held while a copy is taken off the queue and written (see the module doc).
 static WRITING: Mutex<()> = Mutex::new(());
 /// Where answered commits go to be sent to their plugins ([`init`]).
-static ANSWERED: Mutex<Option<async_mpsc::UnboundedSender<Answered>>> = Mutex::new(None);
-
-/// An answered commit for the main thread: (plugin, `on-saved`, where the
-/// commit came from).
-type Answered = (String, String, Captured);
+static ANSWERED: Mutex<Option<async_mpsc::UnboundedSender<(String, String)>>> = Mutex::new(None);
 
 fn queue_lock() -> MutexGuard<'static, Queue> {
     // Every change to the queue is a single map operation: nothing is left
@@ -204,7 +196,7 @@ fn writing() -> MutexGuard<'static, ()> {
 /// Start sending plugins their `on-saved` actions, on the main thread. Call
 /// once at startup.
 pub fn init(cx: &mut App) {
-    let (tx, mut rx) = async_mpsc::unbounded::<Answered>();
+    let (tx, mut rx) = async_mpsc::unbounded::<(String, String)>();
     *ANSWERED.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
     cx.spawn(async move |cx| {
         while let Some(first) = rx.next().await {
@@ -219,15 +211,12 @@ pub fn init(cx: &mut App) {
 }
 
 /// Send each plugin its answered commits' actions.
-fn deliver(answered: Vec<Answered>, cx: &mut App) {
+fn deliver(answered: Vec<(String, String)>, cx: &mut App) {
     let mut told = HashSet::new();
-    for (plugin, action, provenance) in answered {
+    for (plugin, action) in answered {
         let event = t::UiEvent::Action(action);
         // A plugin that isn't loaded (or crashed) misses it, and asks with
         // `kv-commit-result` once it's back. A trap shows where its panel is.
-        let _provenance = provenance.enter();
-        #[cfg(test)]
-        tests::DELIVERED.with_borrow_mut(|d| d.push(provenance::current()));
         if let Err(err) = registry::call(&plugin, cx, |p, s| p.call_handle(s, None, &event)) {
             plugin_log!(plugin, "[plugins] couldn't tell it its storage was saved: {err}");
         }
@@ -240,12 +229,12 @@ fn deliver(answered: Vec<Answered>, cx: &mut App) {
 
 /// Tell the main thread about answered commits (after the queue's lock is
 /// released). Without [`init`] (unit tests) they're only kept.
-fn send(plugin_id: &str, actions: Vec<(String, Captured)>) {
+fn send(plugin_id: &str, actions: Vec<String>) {
     let sender = ANSWERED.lock().unwrap_or_else(PoisonError::into_inner).clone();
     let Some(tx) = sender else { return };
-    for (action, provenance) in actions {
+    for action in actions {
         // Gone only when the app is: nobody's left to tell.
-        if tx.unbounded_send((plugin_id.to_owned(), action, provenance)).is_err() {
+        if tx.unbounded_send((plugin_id.to_owned(), action)).is_err() {
             return;
         }
     }
@@ -292,8 +281,7 @@ pub fn refuse(plugin_id: &str, commits: Vec<String>, why: &str) {
         queue.record(plugin_id, action, Err(why.to_owned()));
     }
     drop(queue);
-    let provenance = provenance::capture();
-    send(plugin_id, commits.into_iter().map(|action| (action, provenance)).collect());
+    send(plugin_id, commits);
 }
 
 /// How the commit with action `on_saved` went, if it's been answered (and
@@ -482,41 +470,8 @@ fn write_due(now: Instant, on_writer: bool) {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use std::cell::RefCell;
-
+mod tests {
     use super::*;
-    use crate::plugins::provenance::Provenance;
-
-    thread_local! {
-        /// The provenance each answer was delivered with.
-        pub static DELIVERED: RefCell<Vec<Provenance>> = const { RefCell::new(Vec::new()) };
-    }
-
-    fn actions(settled: Vec<(String, Captured)>) -> Vec<String> {
-        settled.into_iter().map(|(action, _)| action).collect()
-    }
-
-    /// Astra round 5: a commit a remote view's work made is answered as
-    /// that view's, each commit with its own.
-    #[test]
-    fn an_answer_keeps_where_its_commit_came_from() {
-        let id = plugin("provenance");
-        let mut queue = queue_lock();
-        let seq = queue.next_seq();
-        provenance::remote(|| queue.wait(&id, seq, commits(&["remote"])));
-        provenance::local(|| queue.wait(&id, seq, commits(&["local"])));
-        let settled: Vec<_> = queue
-            .settle(&id, seq, &Ok(()))
-            .into_iter()
-            .map(|(action, p)| (action, p.provenance()))
-            .collect();
-        drop(queue);
-        assert_eq!(
-            settled,
-            [("remote".to_owned(), Provenance::Remote), ("local".to_owned(), Provenance::Local)]
-        );
-    }
 
     fn kv(pairs: &[(&str, &str)]) -> Kv {
         pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
@@ -589,7 +544,7 @@ pub(crate) mod tests {
         let newer = queue.next_seq();
         queue.wait(&id, older, commits(&["older"]));
         queue.wait(&id, newer, commits(&["newer"]));
-        assert_eq!(actions(queue.settle(&id, older, &Ok(()))), ["older"]);
+        assert_eq!(queue.settle(&id, older, &Ok(())), ["older"]);
         assert!(queue.awaits(&id, newer));
         drop(queue);
         assert_eq!(answer(&id, "older"), Some(Ok(())));
@@ -612,7 +567,7 @@ pub(crate) mod tests {
         let newer = queue.next_seq();
         queue.wait(&id, newer, commits(&["saved"]));
         assert!(queue.settle(&id, older, &Ok(())).is_empty());
-        assert_eq!(actions(queue.settle(&id, newer, &Ok(()))), ["saved"]);
+        assert_eq!(queue.settle(&id, newer, &Ok(())), ["saved"]);
     }
 
     #[test]
@@ -670,12 +625,8 @@ pub(crate) mod tests {
             init(cx);
         });
         let after = crate::log::last_seq();
-        DELIVERED.with_borrow_mut(Vec::clear);
-        provenance::remote(|| refuse(&id, commits(&["saved"]), "no"));
+        refuse(&id, commits(&["saved"]), "no");
         app.run_until_parked();
-        // Delivered as the call that committed it, and nothing left set.
-        assert_eq!(DELIVERED.with_borrow(Clone::clone), [Provenance::Remote]);
-        assert!(!provenance::is_set());
         // It isn't loaded, so delivering it is logged against it.
         let lines = crate::log::lines(Some(&id), after, 100);
         assert!(lines.iter().any(|l| l.text.contains("couldn't tell it")), "{}", lines.len());

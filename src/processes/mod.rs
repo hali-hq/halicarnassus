@@ -118,7 +118,7 @@ pub fn init(cx: &mut App) {
             while let Ok(key) = rx.try_recv() {
                 dirty.insert(key);
             }
-            cx.update(|cx| deliver_local(dirty, &mut delivered, cx));
+            cx.update(|cx| deliver(dirty, &mut delivered, cx));
             cx.background_executor().timer(FRAME).await;
         }
     })
@@ -140,12 +140,6 @@ struct Delivered {
     end: u64,
     title: String,
     exited: bool,
-}
-
-/// [`deliver`] as host events: this computer's own, as nothing remote
-/// enqueues them (`plugins::provenance`).
-fn deliver_local(dirty: HashSet<Key>, delivered: &mut HashMap<Key, Delivered>, cx: &mut App) {
-    crate::plugins::provenance::local(|| deliver(dirty, delivered, cx));
 }
 
 fn deliver(dirty: HashSet<Key>, delivered: &mut HashMap<Key, Delivered>, cx: &mut App) {
@@ -250,14 +244,6 @@ pub fn prefer_local(
 /// key): its size wins, and it gets the program's clipboard writes.
 pub fn claim_local(plugin: &str, id: &str) {
     global().size_claim(plugin, id, size::Side::Local);
-}
-
-/// What a remote view is told when it asks to end a process here.
-pub const REMOTE_END: &str = "Processes on this computer can only be ended from it.";
-
-/// Whether `plugin` has a process still running.
-pub fn has_running(plugin: &str) -> bool {
-    global().list(plugin).iter().any(|p| p.running)
 }
 
 /// Stop every process `plugin` owns (it was disabled, reset or removed).
@@ -365,56 +351,18 @@ pub fn resize(host: &mut HostState, id: &str, rows: u16, cols: u16) {
 }
 
 pub fn kill(host: &mut HostState, id: &str, signal: Option<i32>) {
-    // No gate: stopping your own processes is always allowed, except a
-    // shell, for a remote view.
-    if shell_kept_remotely(host, id) {
-        return;
-    }
+    // No gate: stopping your own processes is always allowed.
     global().kill(&host.plugin_id, id, signal);
 }
 
 pub fn forget(host: &mut HostState, id: &str) {
-    // Forgetting a running process kills it.
-    if shell_kept_remotely(host, id) {
-        return;
-    }
     global().forget(&host.plugin_id, id);
-}
-
-/// Whether ending the terminal plugin's process `id` now is for a remote
-/// view (a paired computer's or a phone's input or render, or what either
-/// set off, timers included, or from where nobody knows:
-/// `plugins::provenance`): a
-/// shell here never ends that way, only by this computer's own close or a
-/// close the terminal plugin decided (`docs/design/desktop-remote-terminals.md`,
-/// "Security"). Other plugins may stop their own processes from their
-/// panels, as those offer it. No path of the built-in terminal's reaches
-/// this: its lifecycle actions are refused for remote views, and its reaper
-/// rounds run as this computer's (`remote::closing::reaper_timer`). A
-/// customized terminal plugin's could, and its shell then keeps running,
-/// unlisted: the careful side.
-fn shell_kept_remotely(host: &HostState, id: &str) -> bool {
-    let kept = host.plugin_id == crate::remote::closing::TERMINAL_PLUGIN
-        && crate::plugins::provenance::restricted()
-        && global().list(&host.plugin_id).iter().any(|p| p.id == id && p.running)
-        && crate::plugins::provenance::refused(&host.plugin_id, "ending a shell");
-    if kept {
-        log!("[processes] a remote view can't end the terminal {id}: kept running");
-    }
-    kept
 }
 
 /// `end-process`: end any process under the app (the task manager's "End
 /// process"). A process a plugin started is ended through its owner's entry,
 /// which signals its whole group, as `process-kill` would.
 pub fn end(host: &mut HostState, pid: u32, force: bool) -> Result<(), String> {
-    // Nothing a paired computer's or a phone's view set off ends a
-    // process here, even delivered as this computer's own (a render's
-    // timer): the task manager's on another computer can't end a shell
-    // this one runs (`docs/design/desktop-remote-terminals.md`).
-    if crate::plugins::provenance::refused(&host.plugin_id, "ending a process") {
-        return Err(REMOTE_END.into());
-    }
     grants::gate(host, CAPABILITY, "end processes", true)?;
     if !crate::usage::is_descendant(pid) {
         return Err(format!("Process {pid} isn't one of the app's."));
@@ -512,40 +460,4 @@ pub fn on_output(cx: &mut App, listener: impl Fn(&str, &str, u64, &mut App) + 's
         cx.set_global(Listeners::default());
     }
     cx.global_mut::<Listeners>().0.push(Rc::new(listener));
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::plugins::provenance::{self, Provenance};
-
-    /// Host events are Local by construction: a process's output and exit
-    /// reach their listeners as this computer's own, whoever started it.
-    #[test]
-    fn process_events_are_this_computers_own() {
-        let app = gpui::TestAppContext::single();
-        let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
-        let heard = seen.clone();
-        app.update(|cx| {
-            on_output(cx, move |plugin, _, _, _| {
-                if plugin == "t-provenance" {
-                    heard.borrow_mut().push(provenance::current());
-                }
-            });
-        });
-        let opts = t::SpawnOptions {
-            command: vec!["echo".into(), "hi".into()],
-            cwd: std::env::temp_dir().display().to_string(),
-            env: Vec::new(),
-            pty: None,
-        };
-        global().spawn("t-provenance", "echo", opts).unwrap();
-        let key: Key = ("t-provenance".into(), "echo".into());
-        eventually("it exits", || global().list("t-provenance").iter().all(|p| !p.running));
-        let mut delivered = HashMap::new();
-        app.update(|cx| deliver_local(HashSet::from([key]), &mut delivered, cx));
-        assert!(!seen.borrow().is_empty(), "heard");
-        assert!(seen.borrow().iter().all(|p| *p == Provenance::Local), "{:?}", seen.borrow());
-        global().forget("t-provenance", "echo");
-    }
 }

@@ -63,16 +63,7 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut UiConfig)) {
     if let Err(err) = save_json(&path(), &config) {
         log!("[config] couldn't save the UI config: {err:#}");
     }
-    // Which layout runs (the selected one, or the copy of it that's
-    // active): this computer's own terminal closes settling under the one
-    // before don't go on, even if it's selected again before they settle.
-    // Only asked while one is settling.
-    let before =
-        crate::remote::closing::settling(cx).then(|| crate::remote::closing::layout_identity(cx));
     cx.set_global(config);
-    if before.is_some_and(|before| crate::remote::closing::layout_identity(cx) != before) {
-        crate::remote::closing::layout_selection_changed(cx);
-    }
 }
 
 /// Per-plugin key-value storage (`kv-get`/`kv-set`). A file that won't parse

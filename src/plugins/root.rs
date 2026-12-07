@@ -40,7 +40,7 @@ fn give_back(
     cx: &mut App,
 ) {
     let handle = window.window_handle();
-    super::provenance::defer_local(cx, move |cx| {
+    cx.defer(move |cx| {
         handle
             .update(cx, |_, window, cx| {
                 super::screen::return_keyboard(
@@ -271,9 +271,7 @@ impl Root {
             if let Some(handle) = window.focus_lost_restore_target(cx) {
                 window.focus(&handle, cx);
                 // Not mid-draw: plugins hear about it.
-                super::provenance::defer_local(cx, move |cx| {
-                    super::screen::focus_owner(&handle, cx)
-                });
+                cx.defer(move |cx| super::screen::focus_owner(&handle, cx));
             }
         });
         motion::follow_system(cx);
@@ -759,7 +757,7 @@ struct ReturnFocus {
 fn refresh_later(window: &Window, cx: &mut App) {
     let handle = window.window_handle();
     // Not while drawing, when a refresh would be dropped.
-    super::provenance::defer(cx, move |cx| {
+    cx.defer(move |cx| {
         handle.update(cx, |_, window, _| window.refresh()).ok();
     });
 }
@@ -1146,11 +1144,11 @@ impl Render for Root {
             })
             .on_mouse_down(
                 gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
-                |_, _, cx| super::provenance::defer_local(cx, |cx| navigate_history(false, cx)),
+                |_, _, cx| cx.defer(|cx| navigate_history(false, cx)),
             )
             .on_mouse_down(
                 gpui::MouseButton::Navigate(gpui::NavigationDirection::Forward),
-                |_, _, cx| super::provenance::defer_local(cx, |cx| navigate_history(true, cx)),
+                |_, _, cx| cx.defer(|cx| navigate_history(true, cx)),
             )
             // The keyboard's fallback holder (see `keep_keyboard`): inside the
             // root, so key events reach its listeners, and without size, so

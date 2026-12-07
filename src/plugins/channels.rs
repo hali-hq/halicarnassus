@@ -319,9 +319,6 @@ struct Pending {
     round: u32,
     /// Who published them (none for the host's own: withdrawals).
     plugins: BTreeSet<String>,
-    /// Where the changes came from, joined: one a remote view set off
-    /// makes the news a remote view's (`provenance`).
-    provenance: Option<super::provenance::Captured>,
 }
 
 /// The store, and the names changed since plugins last heard (`None`: no
@@ -380,8 +377,9 @@ pub fn apply(
     value: &str,
     cx: &mut App,
 ) {
-    // The layout's close marker is never channel state (`layout_close`).
+    // The layout's close signal is never channel state (`layout_close`).
     if channel == super::layout_close::CHANNEL {
+        super::layout_close::closed(plugin, key, value, cx);
         return;
     }
     match cx.default_global::<Channels>().store.publish(plugin, serial, channel, key, value) {
@@ -440,12 +438,6 @@ fn changed(names: BTreeSet<String>, round: u32, plugin: Option<&str>, cx: &mut A
     if names.is_empty() {
         return;
     }
-    // A plugin's publish has its call's (Unknown, and warned, if nothing
-    // was set); only the host's own news (withdrawals) is Local by default.
-    let provenance = match plugin {
-        Some(_) => super::provenance::capture(),
-        None => super::provenance::capture_host_event(),
-    };
     let channels = cx.default_global::<Channels>();
     let first = channels.pending.is_none();
     let pending = channels.pending.get_or_insert_default();
@@ -453,10 +445,8 @@ fn changed(names: BTreeSet<String>, round: u32, plugin: Option<&str>, cx: &mut A
         let entry = pending.entry(name).or_default();
         entry.round = entry.round.max(round);
         entry.plugins.extend(plugin.map(str::to_owned));
-        entry.provenance = Some(entry.provenance.map_or(provenance, |p| p.join(provenance)));
     }
     if first {
-        // Host-internal: `flush` restores each name's own.
         cx.spawn(async move |cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
             cx.update(flush);
@@ -470,7 +460,7 @@ fn changed(names: BTreeSet<String>, round: u32, plugin: Option<&str>, cx: &mut A
 fn flush(cx: &mut App) {
     let channels = cx.default_global::<Channels>();
     let pending = channels.pending.take().unwrap_or_default();
-    for (name, Pending { round, plugins, provenance }) in pending {
+    for (name, Pending { round, plugins }) in pending {
         let looped = &mut cx.default_global::<Channels>().looped;
         if round > MAX_ROUNDS {
             if looped.insert(name.clone()) {
@@ -486,8 +476,7 @@ fn flush(cx: &mut App) {
         // Not looping (any more): a later loop is news again.
         looped.remove(&name);
         let outer = ANSWERING.replace(round);
-        let provenance = provenance.unwrap_or(super::provenance::Captured::LOCAL);
-        provenance.run(|| registry::broadcast(t::HostEvent::ChannelChanged(name), cx));
+        registry::broadcast(t::HostEvent::ChannelChanged(name), cx);
         ANSWERING.set(outer);
     }
 }
@@ -760,11 +749,11 @@ mod tests {
         let told = broadcasts(&mut app, |cx| {
             apply("p", (1, 1), A, "k", "1", cx);
             apply("p", (1, 1), A, "j", "2", cx);
-            apply("p", (1, 1), A, "k", "5", cx);
+            apply("p", (1, 1), A, "k", "3", cx);
             apply("p", (1, 1), "b/v1", "k", "1", cx);
         });
         assert_eq!(told, 2, "one per channel");
-        assert_eq!(broadcasts(&mut app, |cx| apply("p", (1, 1), A, "k", "5", cx)), 0, "the same");
+        assert_eq!(broadcasts(&mut app, |cx| apply("p", (1, 1), A, "k", "3", cx)), 0, "the same");
         assert_eq!(broadcasts(&mut app, |cx| apply("p", (7, 1), A, "k", "4", cx)), 0, "stale");
         assert_eq!(broadcasts(&mut app, |cx| revoke("p", cx)), 2, "crashed");
         assert_eq!(broadcasts(&mut app, |cx| revoke("p", cx)), 0, "nothing left");
@@ -832,69 +821,6 @@ mod tests {
             flush(cx);
         });
         assert_eq!(ANSWERING.get(), 0, "reset after the broadcast");
-    }
-
-    /// Astra round 5, MUST 2: a remote view's publication reaches its
-    /// subscribers as a remote view's, even coalesced with a local one: a
-    /// terminal plugin acting on the news can't end its shell. Local news
-    /// alone can.
-    #[test]
-    fn a_remote_publication_reaches_subscribers_as_a_remote_views() {
-        use crate::plugins::{
-            provenance::{self, Provenance},
-            registry::tests::{BROADCAST, HOST_HANDLER},
-            runtime::HostState,
-        };
-        let terminal = crate::remote::closing::TERMINAL_PLUGIN;
-        let opts = t::SpawnOptions {
-            command: vec!["sleep".into(), "30".into()],
-            cwd: std::env::temp_dir().display().to_string(),
-            env: Vec::new(),
-            pty: None,
-        };
-        crate::processes::global().spawn(terminal, "term-chan-1", opts).unwrap();
-        let running = || {
-            crate::processes::global()
-                .list(terminal)
-                .iter()
-                .any(|p| p.id == "term-chan-1" && p.running)
-        };
-        HOST_HANDLER.with_borrow_mut(|h| {
-            *h = Some(Box::new(move |event, cx| {
-                if let t::HostEvent::ChannelChanged(_) = event {
-                    let mut host = HostState::new(Default::default(), cx as *mut App, None);
-                    host.plugin_id = terminal.into();
-                    crate::processes::kill(&mut host, "term-chan-1", Some(libc::SIGKILL));
-                }
-            }));
-        });
-        let mut app = plain_app();
-        BROADCAST.with_borrow_mut(Vec::clear);
-        broadcasts(&mut app, |cx| {
-            provenance::local(|| apply("p", (1, 1), A, "k", "1", cx));
-            provenance::remote(|| apply("p", (1, 1), A, "k", "2", cx));
-        });
-        assert_eq!(
-            BROADCAST.with_borrow_mut(std::mem::take),
-            [("channel-changed", Provenance::Remote)]
-        );
-        assert!(running(), "the subscriber's kill was a remote view's");
-        // A publish nobody marked: its news is Unknown (refused, warned),
-        // never Local.
-        broadcasts(&mut app, |cx| apply("p", (1, 1), A, "k", "4", cx));
-        assert_eq!(
-            BROADCAST.with_borrow_mut(std::mem::take),
-            [("channel-changed", Provenance::Unknown)]
-        );
-        assert!(running(), "an unknown subscriber's kill");
-        broadcasts(&mut app, |cx| provenance::local(|| apply("p", (1, 1), A, "k", "5", cx)));
-        assert_eq!(
-            BROADCAST.with_borrow_mut(std::mem::take),
-            [("channel-changed", Provenance::Local)]
-        );
-        crate::processes::eventually("the local news's kill", || !running());
-        HOST_HANDLER.with_borrow_mut(|h| *h = None);
-        crate::processes::global().forget(terminal, "term-chan-1");
     }
 
     /// `plugin`'s entry in the registry, by crate key and origin.

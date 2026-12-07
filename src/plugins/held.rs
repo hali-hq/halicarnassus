@@ -146,14 +146,9 @@ pub fn activated(key: &str, action: Option<&str>, cx: &mut App) -> bool {
     // The layout gives the thread's pane the keyboard once it's drawn, on
     // timers (the last at 250 ms): the window opens after, so it has the
     // keyboard, and gives it back to the thread when it closes.
-    let provenance = super::provenance::capture();
     cx.spawn(async move |cx| {
-        provenance
-            .within(async move {
-                cx.background_executor().timer(SETTLE).await;
-                cx.update(|cx| super::registry::apply_effects(&plugin_id, vec![window.effect], cx));
-            })
-            .await
+        cx.background_executor().timer(SETTLE).await;
+        cx.update(|cx| super::registry::apply_effects(&plugin_id, vec![window.effect], cx));
     })
     .detach();
     true

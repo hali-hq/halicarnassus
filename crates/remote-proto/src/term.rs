@@ -117,63 +117,22 @@ pub mod errors {
     /// client made the request (or the client didn't say): nothing was
     /// started.
     pub const RESTARTED: &str = "restarted";
-    /// [`crate::Request::TerminalClose`]: a close id that isn't
-    /// [`super::CLOSE_ID_LEN`] hex characters, or a process name past
-    /// [`super::MAX_PROCESS`].
-    pub const MALFORMED: &str = "malformed";
-    /// [`crate::Request::TerminalClose`]: this connection may not close
-    /// terminals (unpaired, or not granted the feature).
-    pub const NOT_GRANTED: &str = "not granted";
-    /// [`crate::Request::TerminalCloseStatus`]: no decision is recorded for
-    /// that close.
-    pub const UNKNOWN: &str = "unknown";
 }
-
-/// A [`crate::Request::TerminalClose`] id: this many lowercase or uppercase
-/// hex characters (128 random bits).
-pub const CLOSE_ID_LEN: usize = 32;
 
 /// The longest process name [`crate::Request::TerminalClose`] takes, in
 /// bytes.
 pub const MAX_PROCESS: usize = 128;
 
-/// Whether `close` is a well-formed [`crate::Request::TerminalClose`] id.
-pub fn valid_close_id(close: &str) -> bool {
-    close.len() == CLOSE_ID_LEN && close.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// What the host decided about a [`crate::Request::TerminalClose`].
+/// What the host did with a [`crate::Request::TerminalClose`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseOutcome {
-    /// The shell is ending.
+    /// The shell is ending (or had ended already).
     Closed,
-    /// The shell keeps running, parked: see [`RetainedWhy`].
-    Retained,
-    /// The device no longer has access to that terminal's pane (the
-    /// terminal restarted with a new id, the panel isn't offered, access
-    /// was revoked): the shell keeps running.
-    NotOffered,
-    /// The hold was no longer the device's current one when the host
-    /// decided: the shell keeps running.
-    Stale,
+    /// Something on the host still shows it (another view, the host's own
+    /// layout or history, a computer that's offline): it keeps running.
+    Kept,
     /// One this peer doesn't know: whether it closed is unconfirmed.
-    #[serde(other)]
-    Unknown,
-}
-
-/// Why a [`CloseOutcome::Retained`] shell keeps running.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RetainedWhy {
-    /// It's open elsewhere: in the host's own window, or another view.
-    Shown,
-    /// Another device hasn't closed it, or the host's user kept it.
-    Held,
-    /// The host couldn't tell just now (its layout busy, reloading or not
-    /// the built-in one).
-    Unsure,
-    /// One this peer doesn't know.
     #[serde(other)]
     Unknown,
 }

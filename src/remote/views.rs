@@ -158,9 +158,8 @@ struct RemoteView {
     /// Whether this desktop view currently has keyboard focus on the client.
     focused: bool,
     /// The terminal it shows was pinned for its device (`closing::pin`),
-    /// so the shell parks rather than ends when the view goes: by the
-    /// terminal plugin's instance of this generation.
-    pinned: Option<u64>,
+    /// so the shell parks rather than ends when the view goes.
+    pinned: bool,
     /// The client's overridden keybindings for this view's declared keys
     /// (`Request::ViewKeybindings`), empty when it uses defaults.
     client_keys: std::sync::Arc<BTreeMap<String, Vec<String>>>,
@@ -768,7 +767,7 @@ fn insert(
         offered_order: std::collections::VecDeque::new(),
         behaviours: None,
         focused: false,
-        pinned: None,
+        pinned: false,
         client_keys: std::sync::Arc::default(),
         told: HashSet::new(),
         scenes: Vec::new(),
@@ -815,10 +814,7 @@ fn phone_views_changed(plugin: String, cx: &mut App) {
     if !first {
         return;
     }
-    // A host event: this computer's own, whatever mounted or unmounted the
-    // view (`plugins::provenance`, decision 2 of `docs/design/desktop-remote-terminals.md`).
     cx.defer(|cx| {
-        let _provenance = crate::plugins::provenance::enter_local();
         if !cx.has_global::<RemoteViews>() {
             return;
         }
@@ -883,33 +879,6 @@ pub(super) fn action(conn: u64, handle: u64, action: String, cx: &mut App) -> Re
         (view.plugin.clone(), view.info(), view.origin(conn, handle, seen_focus));
     dispatch(origin, &plugin, &info, t::UiEvent::Action(action), cx);
     Ok(())
-}
-
-/// The commands and actions that start or end a plugin's processes
-/// directly, by plugin. No remote view's event is checked against these any
-/// more (#473); they stay only for `plugins::registry`'s callers, which
-/// #476 removes (then these go too). Matched on the action's name, before
-/// any `:` argument.
-const REMOTE_LIFECYCLE: [(&str, &[&str]); 1] = [(
-    "hal.terminal",
-    &["new-terminal", "toggle", "close-hidden", "new-here", "close", "restart", "retry"],
-)];
-
-/// Plugin methods that start processes, by plugin: no remote view's
-/// handling may call them, through whichever plugin.
-const REMOTE_LIFECYCLE_CALLS: [(&str, &[&str]); 1] = [("hal.terminal", &["run"])];
-
-/// Whether `name` (a command, or an action with its `:argument`) of
-/// `plugin` starts or ends processes, which no remote view may do.
-pub(crate) fn remote_lifecycle(plugin: &str, name: &str) -> bool {
-    let name = name.split_once(':').map_or(name, |(name, _)| name);
-    REMOTE_LIFECYCLE.iter().any(|(p, names)| *p == plugin && names.contains(&name))
-}
-
-/// Whether calling `method` of `plugin` starts processes, which nothing a
-/// remote view led to may do.
-pub(crate) fn remote_lifecycle_call(plugin: &str, method: &str) -> bool {
-    REMOTE_LIFECYCLE_CALLS.iter().any(|(p, names)| *p == plugin && names.contains(&method))
 }
 
 /// What the phone did to a text input (`Request::ViewInput`).
@@ -1061,62 +1030,6 @@ pub(super) fn terminal_pane<'a>(
     let process = reference.strip_prefix("terminal:")?;
     let plain = !process.is_empty() && process != "new" && !process.contains('#');
     plain.then_some(process)
-}
-
-/// The mount a hold remembers (`closing`): what was shown, as what, and the
-/// project and thread this computer checked when it was mounted.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) struct HoldContext {
-    pub plugin: String,
-    pub surface: String,
-    pub reference: String,
-    pub project: Option<String>,
-    pub thread: Option<String>,
-}
-
-/// The context to hold `process` by, when connection `conn`'s view `handle`
-/// is a root desktop mount (not in a slot) of the terminal plugin's own
-/// pane showing it. None for anything else (a child slot, another plugin's
-/// panel): those count as live views, never as a right to close.
-pub(super) fn hold_context(conn: u64, handle: u64, process: &str, cx: &App) -> Option<HoldContext> {
-    let view = cx.global::<RemoteViews>().views.get(&(conn, handle))?;
-    let root = view.slot.is_none() && view.form_factor == t::FormFactor::Desktop;
-    let shown = terminal_pane(&view.plugin, &view.surface, &view.reference) == Some(process);
-    (root && shown).then(|| HoldContext {
-        plugin: view.plugin.clone(),
-        surface: view.surface.clone(),
-        reference: view.reference.clone(),
-        project: view.project.clone(),
-        thread: view.thread.clone(),
-    })
-}
-
-/// Whether connection `conn` could mount `context` again now, as a root
-/// desktop view, by every check a mount goes by, and it would be the same
-/// plugin's same pane.
-pub(super) fn may_mount_again(_conn: u64, context: &HoldContext, cx: &App) -> bool {
-    let mut m = Mount {
-        show: context.reference.clone(),
-        props: String::new(),
-        size: (0., 0.),
-        form_factor: proto::FormFactor::Desktop,
-        project: context.project.clone(),
-        thread: context.thread.clone(),
-        slot: None,
-    };
-    let child = match resolve_root(&mut m, cx) {
-        Ok(child) => child,
-        Err(why) => {
-            log!("[remote] a closed terminal's pane can't be mounted again: {why:?}");
-            return false;
-        }
-    };
-    // A thread gone since may have been dropped from the context: that
-    // isn't the mount it attached through.
-    child.plugin == context.plugin
-        && child.surface == context.surface
-        && m.project == context.project
-        && m.thread == context.thread
 }
 
 /// The connections whose views show terminal `process` (the terminal
@@ -1356,31 +1269,16 @@ fn encode(message: &ServerMessage) -> Result<String, String> {
 /// What to send for `view` (the phone's `handle`) now, as JSON; an error
 /// ends it, saying why.
 /// A computer showing a terminal in its own pane (root or in a slot) pins
-/// it: once per terminal plugin instance, before it draws; again at the
-/// next render if there was no such terminal yet. A pin that couldn't be
-/// saved (or asked for) fails the render, which ends the view: a computer
-/// never sees a live shell it doesn't protect.
-fn pin_shown(view: &mut RemoteView, conn: u64, cx: &mut App) -> Result<(), String> {
-    use super::closing::Pinned;
+/// it, before it draws; again at the next render if there was no such
+/// terminal yet.
+fn pin_shown(view: &mut RemoteView, conn: u64, cx: &mut App) {
     if view.form_factor == t::FormFactor::Desktop
+        && !view.pinned
         && let Some(process) = terminal_pane(&view.plugin, &view.surface, &view.reference)
-        && view.pinned.is_none_or(|g| g != super::closing::terminal_generation(cx))
     {
-        match super::closing::pin(conn, process, cx) {
-            Pinned::Saved(generation) => view.pinned = Some(generation),
-            Pinned::Missing => view.pinned = None,
-            Pinned::Unsaved => {
-                view.pinned = None;
-                return Err(PIN_UNSAVED.into());
-            }
-        }
+        view.pinned = super::closing::pin(conn, process, cx);
     }
-    Ok(())
 }
-
-/// What a view whose terminal couldn't be pinned shows.
-const PIN_UNSAVED: &str =
-    "This terminal can't be shown now: the other computer couldn't save that it's open here.";
 
 fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<String>, String> {
     let handle = key.1;
@@ -1395,7 +1293,7 @@ fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<St
     if registry::generation(&view.plugin, cx) == 0 {
         return Err(format!("The plugin “{}” isn't running.", view.plugin));
     }
-    pin_shown(view, key.0, cx)?;
+    pin_shown(view, key.0, cx);
     let size = (view.width, view.height);
     // Its `view-info` (props hold a fence's whole source) only if it renders.
     let mut last = view.rendered.take();
@@ -2950,7 +2848,7 @@ pub fn test_mount(conn: u64, handle: u64, desktop: bool, cx: &mut App) {
         offered_order: std::collections::VecDeque::new(),
         behaviours: None,
         focused: false,
-        pinned: None,
+        pinned: false,
         client_keys: std::sync::Arc::default(),
         told: HashSet::new(),
         scenes: Vec::new(),
@@ -2994,11 +2892,12 @@ pub fn test_terminal_pane(conn: u64, handle: u64, process: &str, slot: bool, cx:
 
 /// For tests elsewhere: what rendering view `handle` of `conn` pins first.
 #[cfg(test)]
-pub fn test_pin_shown(conn: u64, handle: u64, cx: &mut App) -> Result<(), String> {
+pub fn test_pin_shown(conn: u64, handle: u64, cx: &mut App) -> bool {
     let mut view = cx.global_mut::<RemoteViews>().views.remove(&(conn, handle)).unwrap();
-    let shown = pin_shown(&mut view, conn, cx);
+    pin_shown(&mut view, conn, cx);
+    let pinned = view.pinned;
     cx.global_mut::<RemoteViews>().views.insert((conn, handle), view);
-    shown
+    pinned
 }
 
 /// For tests elsewhere: view `handle` of `conn`'s tree now shows terminals

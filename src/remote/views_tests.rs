@@ -83,7 +83,7 @@ fn view(plugin: &str) -> RemoteView {
         offered_order: std::collections::VecDeque::new(),
         behaviours: None,
         focused: false,
-        pinned: None,
+        pinned: false,
         client_keys: std::sync::Arc::default(),
         told: HashSet::new(),
         scenes: Vec::new(),
@@ -283,7 +283,7 @@ fn a_phones_copy_reaches_the_phone_and_nothing_lands_on_the_macs_screen() {
                 ),
                 Effect::FocusView(3),
                 Effect::RequestRender,
-                Effect::SetTimer(0, 2000, "uncopy".into()),
+                Effect::SetTimer(2000, "uncopy".into()),
                 // A launcher asking the window's layout to swap it.
                 Effect::CallPlugin("hal.layouts".into(), "show-instead".into(), Vec::new()),
             ],

@@ -492,8 +492,8 @@ impl Layouts {
     }
 
     /// A workspace's shell on a paired computer:
-    /// - `shell-pending [slot, create]`, the host's, right after the user
-    ///   confirmed `create` in pane `slot`;
+    /// - `shell-pending [slot, create]`, the host's, right after
+    ///   `create` started in pane `slot`;
     /// - `terminal-created [slot, create, terminal]`, the host's, once the
     ///   computer opened that terminal;
     /// - `toggle-workspace-shell [slot, tag]`, ctrl-` in a workspace tagged
@@ -510,11 +510,11 @@ impl Layouts {
         }
         match (method, args) {
             ("terminal-created", [slot, create, terminal]) => {
-                self.terminal_created_call(caller, slot, create, terminal)
+                self.terminal_created_call(slot, create, terminal)
             }
             ("shell-pending", [slot, create]) => {
                 self.load();
-                self.shell_pending(caller, slot, create).map(|()| String::new())
+                self.shell_pending(slot, create).map(|()| String::new())
             }
             ("shell-pending", _) => {
                 Err("shell-pending takes a pane slot and the create's reference.".into())
@@ -537,36 +537,23 @@ impl Layouts {
         }
     }
 
-    /// `terminal-created [slot, create, terminal]`: only the host's own
-    /// call (no plugin, no thread) is taken; the registry refuses the method
-    /// to anyone else as well.
+    /// `terminal-created [slot, create, terminal]`, which the host calls.
     fn terminal_created_call(
         &mut self,
-        caller: &Caller,
         slot: &str,
         create: &str,
         terminal: &str,
     ) -> Result<String, String> {
         self.load();
-        self.place_created(caller, slot, create, terminal)?;
+        self.place_created(slot, create, terminal)?;
         self.save();
         Ok(String::new())
     }
 
-    /// [`Layouts::terminal_created_call`] without loading or saving: the
-    /// host's own call only, and an error when nothing was placed (the
-    /// slot is gone or moved on), so the host's answer says whether it
-    /// was.
-    fn place_created(
-        &mut self,
-        caller: &Caller,
-        slot: &str,
-        create: &str,
-        terminal: &str,
-    ) -> Result<(), String> {
-        if caller.plugin.is_some() || caller.thread.is_some() {
-            return Err("terminal-created is the host's own method.".into());
-        }
+    /// [`Layouts::terminal_created_call`] without loading or saving: an
+    /// error when nothing was placed (the slot is gone or moved on), so the
+    /// host's answer says whether it was.
+    fn place_created(&mut self, slot: &str, create: &str, terminal: &str) -> Result<(), String> {
         let pane = parse_pane_slot(slot)?;
         if !self.ws.terminal_created(pane, create, terminal) {
             return Err(format!("{slot} doesn't show that create any more."));
@@ -574,13 +561,9 @@ impl Layouts {
         Ok(())
     }
 
-    /// `shell-pending [slot, create]`: only the host's own call, as
-    /// [`Layouts::place_created`]. Never saved: a create waits only in the
+    /// `shell-pending [slot, create]`, which the host calls. Never saved: a create waits only in the
     /// workspace it was confirmed in, while that one lasts.
-    fn shell_pending(&mut self, caller: &Caller, slot: &str, create: &str) -> Result<(), String> {
-        if caller.plugin.is_some() || caller.thread.is_some() {
-            return Err("shell-pending is the host's own method.".into());
-        }
+    fn shell_pending(&mut self, slot: &str, create: &str) -> Result<(), String> {
         let pane = parse_pane_slot(slot)?;
         if !self.ws.shell_pending(pane, create) {
             return Err(format!("{slot} doesn't show that create in a tagged workspace."));
@@ -944,8 +927,6 @@ impl Plugin for Layouts {
     /// to `park-released` (`workspaces::released`).
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
         match (method, args.as_slice()) {
-            // Whether the layout still has these terminals (`membership`):
-            // the host's alone, read-only, and answered whatever is shown.
             // hal.terminal parked these (`workspaces::released`): they
             // leave the kept list. Its own call alone.
             (workspaces::PARKED_RELEASED, references) => {
@@ -957,10 +938,9 @@ impl Plugin for Layouts {
                 }
                 Ok(String::new())
             }
+            // Whether the layout still has these terminals (`membership`):
+            // read-only, and answered whatever is shown.
             ("has-terminals", _) => {
-                if caller.plugin.is_some() || caller.thread.is_some() {
-                    return Err("has-terminals is the host's own method.".into());
-                }
                 let asked = membership::parse_args(&args)?;
                 let answers = membership::has_terminals(&self.ws, &asked);
                 Ok(answers.iter().map(|m| m.word()).collect::<Vec<_>>().join(" "))
@@ -968,9 +948,6 @@ impl Plugin for Layouts {
             // A paired computer closed this terminal for good: no workspace
             // keeps it as its shell any more.
             ("terminal-closed", [server, process]) => {
-                if caller.plugin.is_some() || caller.thread.is_some() {
-                    return Err("terminal-closed is the host's own method.".into());
-                }
                 self.load();
                 if self.ws.forget_shell(server, process) {
                     self.save();
@@ -1475,10 +1452,10 @@ mod tests {
         assert!(parse_pane_slot("hal.layouts/sidebar").is_err());
     }
 
-    /// `shell-pending` and `terminal-created` take only the host's own
-    /// call: one naming a plugin or a thread places and records nothing.
+    /// `shell-pending` waits for a create, `terminal-created` places and
+    /// records it; again, nothing to place is an error the host sees.
     #[test]
-    fn terminal_created_is_the_hosts_alone() {
+    fn terminal_created_places_and_records_the_shell() {
         const TAG: &str = "remote:0123456789abcdef:/Users/me/app";
         const CREATE: &str = r#"remote:0123456789abcdef:terminal:new#ctx={"project":"/Users/me/app","props":"{\"create\":\"c1\"}"}"#;
         const TERMINAL: &str = "remote:0123456789abcdef:terminal:t1";
@@ -1486,23 +1463,11 @@ mod tests {
         layouts.ws.list[0].project = Some(TAG.into());
         let pane = layouts.ws.list[0].tiling.put(CREATE, tiling::How::Beside, None).unwrap();
         let slot = format!("pane-{pane}");
-        let host = Caller { plugin: None, thread: None, cwd: String::new() };
-        let plugin = Caller { plugin: Some("hal.terminal".into()), ..host.clone() };
-        let thread = Caller { thread: Some("t".into()), ..host.clone() };
-        for caller in [plugin, thread] {
-            assert!(layouts.shell_pending(&caller, &slot, CREATE).is_err());
-            assert!(layouts.ws.list[0].pending.is_empty());
-            assert!(layouts.terminal_created_call(&caller, &slot, CREATE, TERMINAL).is_err());
-            assert!(layouts.ws.list[0].tiling.shows(CREATE));
-            assert!(layouts.ws.list[0].shell.is_none());
-        }
-        // The host's own: waited for, placed and recorded; again, nothing
-        // to place is an error the host sees.
-        assert_eq!(layouts.shell_pending(&host, &slot, CREATE), Ok(()));
-        assert_eq!(layouts.place_created(&host, &slot, CREATE, TERMINAL), Ok(()));
+        assert_eq!(layouts.shell_pending(&slot, CREATE), Ok(()));
+        assert_eq!(layouts.place_created(&slot, CREATE, TERMINAL), Ok(()));
         assert!(layouts.ws.list[0].tiling.shows(TERMINAL));
         assert_eq!(layouts.ws.list[0].shell.as_ref().map(|s| s.reference.as_str()), Some(TERMINAL));
-        assert!(layouts.place_created(&host, &slot, CREATE, TERMINAL).is_err());
+        assert!(layouts.place_created(&slot, CREATE, TERMINAL).is_err());
     }
 
     /// `toggle-workspace-shell` takes only hal.terminal's own call.

@@ -96,9 +96,6 @@ pub struct PluginEntry {
     /// Its menus in the app's menu bar (`set-menus`). Cleared when it
     /// reloads.
     pub menus: Vec<wit::hal::plugin::host::Menu>,
-    /// The serial of the instance that set [`Self::menus`]: who put an
-    /// item in the bar, as the item says when it's chosen.
-    pub menus_from: Option<u64>,
     /// Modification time of the `.wasm` this app last built from source.
     pub fresh_mtime: Option<std::time::SystemTime>,
     /// The build the running instance came from.
@@ -208,7 +205,6 @@ impl PluginEntry {
             mentions: Vec::new(),
             extensions: Vec::new(),
             menus: Vec::new(),
-            menus_from: None,
             fresh_mtime: None,
             loaded: None,
             source_info: None,
@@ -1296,16 +1292,11 @@ impl PluginRegistry {
         self.active(plugin, config).map_or(&[], |entry| entry.sliders.as_slice())
     }
 
-    /// Every active plugin's menus (`set-menus`), in load order, each with
-    /// the serial of the instance that set them (not the one running now:
-    /// they're cleared when it reloads, but they're its predecessor's until then).
-    pub fn menus_with(
-        &self,
-        config: &UiConfig,
-    ) -> Vec<(Option<u64>, Vec<wit::hal::plugin::host::Menu>)> {
+    /// Every active plugin's menus (`set-menus`), in load order.
+    pub fn menus_with(&self, config: &UiConfig) -> Vec<Vec<wit::hal::plugin::host::Menu>> {
         self.active_entries(config)
             .filter(|e| self.in_scope(e) && !e.menus.is_empty())
-            .map(|e| (e.menus_from, e.menus.clone()))
+            .map(|e| e.menus.clone())
             .collect()
     }
 
@@ -1868,20 +1859,6 @@ pub struct RemoteOrigin {
     pub mount: Option<MountContext>,
 }
 
-/// Whether stopping plugin `id` (disabling or resetting it) now would end
-/// its running processes for a remote view: a paired computer or phone
-/// never ends a process here, a shell least of all
-/// (`docs/design/desktop-remote-terminals.md`, "Security").
-fn ends_processes_remotely(plugin_id: &str, id: &str) -> bool {
-    let refused = super::provenance::restricted()
-        && crate::processes::has_running(id)
-        && super::provenance::refused(plugin_id, "stopping a plugin with processes running");
-    if refused {
-        log!("[plugins] {plugin_id}: {id} has processes running, kept for a remote view");
-    }
-    refused
-}
-
 /// The remote view whose render or event is being handled now, if any.
 pub fn remote_origin() -> Option<RemoteOrigin> {
     PHONE_ORIGIN.get().map(|origin| RemoteOrigin { origin, mount: mount_context() })
@@ -1889,25 +1866,18 @@ pub fn remote_origin() -> Option<RemoteOrigin> {
 
 /// Run `f` on behalf of `origin` (or of nobody remote, `None`): what the
 /// plugin asks for meanwhile goes as that view's effects, and "where am I"
-/// answers from its mount. A remote origin is also its provenance
-/// ([`super::provenance`]); `None` leaves the provenance as it is (a
-/// render's timer is delivered as this computer's, but stays remote).
+/// answers from its mount.
 pub fn as_remote<R>(origin: Option<RemoteOrigin>, f: impl FnOnce() -> R) -> R {
-    /// Sets both back, even if `f` unwinds.
-    struct Reset(Option<PhoneOrigin>, Option<MountContext>);
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            MOUNT.set(self.1.take());
-            PHONE_ORIGIN.set(self.0);
-        }
-    }
     let (phone, mount) = match origin {
         Some(RemoteOrigin { origin, mount }) => (Some(origin), mount),
         None => (None, None),
     };
-    let _remote = phone.is_some().then(super::provenance::enter_remote);
-    let _reset = Reset(PHONE_ORIGIN.replace(phone), MOUNT.replace(mount));
-    f()
+    let outer_phone = PHONE_ORIGIN.replace(phone);
+    let outer_mount = MOUNT.replace(mount);
+    let result = f();
+    MOUNT.set(outer_mount);
+    PHONE_ORIGIN.set(outer_phone);
+    result
 }
 
 /// [`dispatch`] of an event of a remote view (`origin`): what the plugin
@@ -1927,25 +1897,12 @@ pub fn dispatch_remote(
 }
 
 /// Run `f`, which renders a view (or its rows) for the phone: what it reads
-/// is what the phone may see ([`for_phone`]), and what it sets off is a
-/// remote view's ([`super::provenance`]).
+/// is what the phone may see ([`for_phone`]).
 pub fn rendering_for_phone<R>(f: impl FnOnce() -> R) -> R {
-    let _remote = super::provenance::enter_remote();
-    let _rendering = set_flag(&PHONE_RENDER, true);
-    f()
-}
-
-/// Sets a flag back as it was when dropped, even on unwinding.
-struct FlagReset(&'static std::thread::LocalKey<std::cell::Cell<bool>>, bool);
-
-impl Drop for FlagReset {
-    fn drop(&mut self) {
-        self.0.set(self.1);
-    }
-}
-
-fn set_flag(flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>, value: bool) -> FlagReset {
-    FlagReset(flag, flag.replace(value))
+    let outer = PHONE_RENDER.replace(true);
+    let result = f();
+    PHONE_RENDER.set(outer);
+    result
 }
 
 /// Whose a timer set now is: the remote view whose event is being handled
@@ -1958,30 +1915,16 @@ fn timer_origin() -> Option<RemoteOrigin> {
     if PHONE_RENDER.get() || RENDER_EFFECTS.get() { None } else { remote_origin() }
 }
 
-/// A timer fires for the same plugin, remote view and provenance that
-/// armed it: one a remote view's event set fires as that view's (its
-/// effects go there, or nowhere if it's gone), even from its render, which a
-/// poll's timer isn't delivered for. `reaper` is the built-in terminal's own
-/// reaper (its `reap:` rounds, by plugin and serial): it runs as this
-/// computer's, only while that exact instance runs.
-fn schedule_plugin_timer(
-    ms: u32,
-    reaper: Option<(String, u64)>,
-    cx: &mut App,
-    fire: impl FnOnce(&mut App) + 'static,
-) {
+/// A timer fires for the same plugin and remote view that armed it: one a
+/// remote view's event set fires as that view's (its effects go there, or
+/// nowhere if it's gone), even from its render, which a poll's timer isn't
+/// delivered for.
+fn schedule_plugin_timer(ms: u32, cx: &mut App, fire: impl FnOnce(&mut App) + 'static) {
     let principal = super::drive::for_plugin();
     let remote = timer_origin();
-    let provenance = super::provenance::capture();
     cx.spawn(async move |cx| {
         cx.background_executor().timer(Duration::from_millis(u64::from(ms))).await;
         cx.update(|cx| {
-            let own = reaper
-                .is_some_and(|(id, serial)| crate::remote::closing::reaper_still(&id, serial, cx));
-            let (remote, provenance) =
-                if own { (None, super::provenance::Captured::LOCAL) } else { (remote, provenance) };
-            // Not joined with anything: nothing's set between callbacks.
-            let _provenance = provenance.enter();
             as_remote(remote, || super::drive::as_plugin(principal, || fire(cx)));
         });
     })
@@ -2144,9 +2087,8 @@ pub fn replace_in_pane(slot: &str, old: &str, new: &str, cx: &mut App) -> bool {
 }
 
 /// Terminal `new`, which a paired computer opened for the create `old`
-/// that the user confirmed in the layout's pane `slot`: placed as
-/// [`replace_in_pane`] would, through the layout's `terminal-created`, which
-/// only the host may call ([`HOST_ONLY_METHODS`]). The layout may also
+/// started in the layout's pane `slot`: placed as [`replace_in_pane`]
+/// would, through the layout's `terminal-created`. The layout may also
 /// record it as that workspace's own shell. Whether the layout took it.
 pub fn terminal_created(slot: &str, old: &str, new: &str, cx: &mut App) -> bool {
     let Some((plugin, _)) = layout_surface(cx) else { return false };
@@ -2162,9 +2104,9 @@ pub fn terminal_created(slot: &str, old: &str, new: &str, cx: &mut App) -> bool 
     done
 }
 
-/// The create `create` (a terminal launcher with its id) that the user
-/// confirmed in the layout's pane `slot`, just placed there, waits for its
-/// terminal: the layout's host-only `shell-pending`, which notes it in the
+/// The create `create` (a terminal launcher with its id) started in the
+/// layout's pane `slot`, just placed there, waits for its terminal: the
+/// layout's `shell-pending`, which notes it in the
 /// workspace holding that pane, so only that workspace may record what
 /// opens ([`terminal_created`]). The layout that took it
 /// ([`current_layout`]'s `<plugin>/<surface>`).
@@ -2267,62 +2209,22 @@ pub fn call<R>(
     cx: &mut App,
     f: impl FnOnce(&wit::Plugin, &mut wasmtime::Store<HostState>) -> wasmtime::Result<R>,
 ) -> Result<R, String> {
-    super::layout_close::before_invoking(plugin_id, cx);
-    let result = invoke(plugin_id, None, cx, f).map(|(result, _)| result);
-    super::layout_close::layout_invoked(plugin_id, cx);
-    result
-}
-
-/// [`call`] for a render (`render`, `render-item`): it doesn't count as an
-/// invocation (`layout_close::layout_invoked`), which would ask the layout
-/// again on every frame, but a check still owed runs before it.
-#[track_caller]
-pub fn call_to_render<R>(
-    plugin_id: &str,
-    cx: &mut App,
-    f: impl FnOnce(&wit::Plugin, &mut wasmtime::Store<HostState>) -> wasmtime::Result<R>,
-) -> Result<R, String> {
-    // A render can still change what the layout has (it drops a removed
-    // thread's tabs, history and all): a check owed for the state before
-    // it runs first.
-    super::layout_close::before_invoking(plugin_id, cx);
-    invoke(plugin_id, None, cx, f).map(|(result, _)| result)
-}
-
-/// One call into `plugin_id`, under `auth` if it's given and was issued
-/// for this instance, with its effects applied after: what it returned,
-/// and what an authorized call captured.
-#[track_caller]
-fn invoke<R>(
-    plugin_id: &str,
-    auth: Option<super::layout_close::Authorization>,
-    cx: &mut App,
-    f: impl FnOnce(&wit::Plugin, &mut wasmtime::Store<HostState>) -> wasmtime::Result<R>,
-) -> Result<(R, Option<super::layout_close::Captured>), String> {
     let Some(instance) = instance(plugin_id, cx) else {
         return Err(format!("The plugin “{plugin_id}” isn't loaded."));
     };
     let Ok(mut guard) = instance.try_borrow_mut() else {
         return Err(format!("The plugin “{plugin_id}” is busy."));
     };
-    // Only the instance it was issued for.
-    let serial = guard.state().serial;
-    guard.state().close_auth = auth.filter(|auth| auth.serial == serial);
     let was_poisoned = guard.poisoned().is_some();
     let started = std::time::Instant::now();
     let result = guard.call(cx, f);
     super::storm::slow(plugin_id, started.elapsed(), std::panic::Location::caller());
     // Its storage was handed to the writer as the call ended
     // (`Instance::call_with_budget`).
-    let state = guard.state();
-    let auth = state.close_auth.take();
-    let marker = std::mem::take(&mut state.close_marker);
-    let effects = std::mem::take(&mut state.effects);
+    let effects = std::mem::take(&mut guard.state().effects);
     drop(guard);
     after_call(plugin_id, result.is_err() && !was_poisoned, effects, cx);
-    let result = result?;
-    let captured = auth.map(|auth| super::layout_close::Captured { auth, marker });
-    Ok((result, captured))
+    result
 }
 
 /// After a call into `plugin_id`, which `crashed` just now or not: what it
@@ -2333,7 +2235,7 @@ pub(super) fn after_call(plugin_id: &str, crashed: bool, effects: Vec<Effect>, c
         // now, before the effects of the call it crashed in, which find
         // its instance no longer counts.
         super::channels::revoke(plugin_id, cx);
-        super::provenance::defer(cx, bump_epoch);
+        cx.defer(bump_epoch);
     }
     if !effects.is_empty() {
         defer_effects(plugin_id, effects, cx);
@@ -2350,9 +2252,7 @@ fn defer_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
     let principal = super::drive::for_plugin();
     let remote = remote_origin();
     let rendering = PHONE_RENDER.get();
-    let provenance = super::provenance::capture();
     cx.defer(move |cx| {
-        let _provenance = provenance.enter();
         let effects = match &remote {
             Some(remote) => crate::remote::views::phone_effects(&id, remote, effects, cx),
             None => effects,
@@ -2360,12 +2260,13 @@ fn defer_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
         // Still the phone's (or computer's view's) while they apply: a
         // command or a call to a plugin they run is filtered too, and a
         // timer an event of theirs set fires as theirs ([`timer_origin`]).
-        let _rendering = set_flag(&RENDER_EFFECTS, rendering);
+        let outer = RENDER_EFFECTS.replace(rendering);
         as_remote(remote, || {
             super::drive::as_plugin(principal, || {
                 apply_effects_for(&id, effects, thread.as_deref(), cx);
             });
         });
+        RENDER_EFFECTS.set(outer);
     });
 }
 
@@ -2441,36 +2342,12 @@ fn call_from_plugin(from: &str, target: &str, method: &str, args: &[String], cx:
 }
 
 /// The layout's method placing a terminal a paired computer opened for a
-/// confirmed create ([`terminal_created`]).
+/// create ([`terminal_created`]).
 const TERMINAL_CREATED: &str = "terminal-created";
 
-/// The layout's method noting a create the user just confirmed in one of
-/// its panes, so only that workspace may record what opens
-/// ([`shell_pending`]).
+/// The layout's method noting a create just started in one of its panes, so only
+/// that workspace may record what opens ([`shell_pending`]).
 const SHELL_PENDING: &str = "shell-pending";
-
-/// Methods only the host calls, never `hal call` or another plugin: opening
-/// a terminal for a paired computer, whose device id the host takes from its
-/// authenticated connection, and noting and placing one this device's user
-/// confirmed on a paired computer, which the layout may keep as a
-/// workspace's shell. And closing terminals across computers (remote
-/// terminals stage 2): the terminal plugin's records of which computer
-/// showed a terminal and may close it, its close decisions and this
-/// computer's own trusted closes, and the layout's record drop and its
-/// read-only membership query.
-const HOST_ONLY_METHODS: [&str; 11] = [
-    "computer-create",
-    TERMINAL_CREATED,
-    SHELL_PENDING,
-    "computer-pin",
-    "computer-hold",
-    "computer-close",
-    "computer-devices",
-    "local-closed",
-    "resume-kills",
-    "terminal-closed",
-    "has-terminals",
-];
 
 /// Provider lifecycle and control calls are delivered directly by the host.
 /// Detection, enablement and allowance calls also serve public callers.
@@ -2484,52 +2361,30 @@ const HOST_ONLY_PROVIDER_METHODS: [&str; 7] = [
     "provider.config-changed",
 ];
 
-/// Whether `plugin_id`'s active entry is the one that ships with the app
-/// ([`Origin::Builtin`] exactly: not a user's copy of it).
-pub fn is_active_builtin(plugin_id: &str, cx: &App) -> bool {
-    cx.try_global::<PluginRegistry>()
-        .and_then(|r| r.active(plugin_id, cx.global::<UiConfig>()))
-        .is_some_and(|e| e.origin == Origin::Builtin)
-}
-
 /// The host calling `plugin`'s `call` export itself (no thread, no plugin,
-/// no folder), for a method [`call_method`] refuses to anyone else. It's the
-/// host's own pipeline, which checked what a paired device asked for: what
-/// the call sets off in a built-in is this computer's
-/// ([`super::provenance`]). A user's copy isn't raised to Local: it keeps
-/// whatever was set (the user trusts what they installed, but the host
-/// vouches only for its own).
+/// no folder), for a method [`call_method`] refuses to anyone else.
 pub fn call_as_host(
     plugin: &str,
     method: &str,
     args: &[String],
     cx: &mut App,
 ) -> Result<String, String> {
-    let _provenance = host_call_provenance(plugin, cx);
     let caller = host_caller();
     let result = call(plugin, cx, |p, s| p.call_call(s, method, args, &caller))?;
     interests::bump(Change::plugin(plugin.to_owned()), cx);
     result
 }
 
-/// [`call_as_host`] for a call whose result nothing draws (a record kept
-/// for later): the plugin's interests aren't bumped, so nothing renders
-/// again for it. Its effects are applied as any call's.
+/// [`call_as_host`] for a call that changes nothing anyone draws (a
+/// query, a record that isn't shown): no plugin hears of it.
 pub fn call_as_host_quiet(
     plugin: &str,
     method: &str,
     args: &[String],
     cx: &mut App,
 ) -> Result<String, String> {
-    let _provenance = host_call_provenance(plugin, cx);
     let caller = host_caller();
     call(plugin, cx, |p, s| p.call_call(s, method, args, &caller))?
-}
-
-/// Local for a host call to a built-in ([`call_as_host`]); nothing changed
-/// for any other plugin.
-fn host_call_provenance(plugin: &str, cx: &App) -> Option<super::provenance::Scope> {
-    is_active_builtin(plugin, cx).then(super::provenance::enter_local)
 }
 
 /// `hal call <plugin> <method> [args…]`: the plugin's `call` export.
@@ -2540,10 +2395,6 @@ pub fn call_method(
     caller: &t::Caller,
     cx: &mut App,
 ) -> Result<String, String> {
-    // The host's own, for a paired computer's request (`call_as_host`).
-    if HOST_ONLY_METHODS.contains(&method) {
-        return Err(format!("{method} is the host's own method."));
-    }
     if HOST_ONLY_PROVIDER_METHODS.contains(&method) {
         return Err(format!("{method} is an internal agent provider method."));
     }
@@ -2571,16 +2422,8 @@ pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, 
     {
         super::drive::probe::saw("dispatch");
         tests::DISPATCHED.with_borrow_mut(|seen| seen.push(remote_origin()));
-        tests::DISPATCHED_PROVENANCE
-            .with_borrow_mut(|seen| seen.push(super::provenance::current()));
         tests::DISPATCHED_EVENTS
             .with_borrow_mut(|seen| seen.push((plugin_id.to_owned(), event.clone())));
-        if let Some(mut handle) = tests::HANDLER.with_borrow_mut(Option::take) {
-            let effects = handle(plugin_id, &event, cx);
-            tests::HANDLER.with_borrow_mut(|h| *h = Some(handle));
-            after_call(plugin_id, false, effects, cx);
-            return;
-        }
     }
     if trace_epoch() {
         eprintln!("[epoch] event for {plugin_id}: {event:?}");
@@ -2592,110 +2435,8 @@ pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, 
     interests::bump(Change::plugin(plugin_id), cx);
 }
 
-/// [`dispatch`] the user's own input to the trusted layout under `auth`
-/// (`layout_close`): the one invocation it covers may report a close, read
-/// from what it published before any of its effects are applied.
-pub(super) fn dispatch_authorized(
-    plugin_id: &str,
-    view: Option<&t::ViewInfo>,
-    event: &t::UiEvent,
-    auth: super::layout_close::Authorization,
-    cx: &mut App,
-) {
-    #[cfg(test)]
-    {
-        tests::DISPATCHED_EVENTS
-            .with_borrow_mut(|seen| seen.push((plugin_id.to_owned(), event.clone())));
-        tests::AUTHORIZED.with(|n| n.set(n.get() + 1));
-    }
-    // Only the view it was issued for.
-    let auth = view.is_none_or(|v| v.id == auth.view).then_some(auth);
-    super::layout_close::before_invoking(plugin_id, cx);
-    match invoke(plugin_id, auth, cx, |p, s| p.call_handle(s, view, event)) {
-        Ok(((), Some(captured))) => super::layout_close::accept(captured, cx),
-        Ok(((), None)) => {}
-        Err(err) => plugin_log!(plugin_id, "[plugins] {plugin_id} failed handling an event: {err}"),
-    }
-    interests::bump(Change::plugin(plugin_id), cx);
-    super::layout_close::layout_invoked(plugin_id, cx);
-}
-
-/// `has-terminals` on the selected layout, through the host's own quiet
-/// path (`docs/design/desktop-remote-terminals.md`, "Membership"): only
-/// the trusted built-in `hal.layouts`, called as the host, with whatever
-/// it asks for discarded unapplied, and no interests bumped. Each (server,
-/// process) gets its answer; anything amiss (no trusted layout, a busy or
-/// crashed instance, an effect, a malformed answer) makes them all
-/// `Unsure`. A headless run, which never has a layout, answers `No`.
-pub fn query_layout(
-    asked: &[(String, String)],
-    cx: &mut App,
-) -> Vec<super::layout_close::Membership> {
-    /// `HAL_TRACE_MEMBERSHIP=1` logs each query's time, read once.
-    static TRACE: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("HAL_TRACE_MEMBERSHIP").is_some());
-    use super::layout_close::Membership;
-    let unsure = vec![Membership::Unsure; asked.len()];
-    if asked.is_empty() {
-        return Vec::new();
-    }
-    #[cfg(test)]
-    tests::LAYOUT_QUERIES.with(|n| n.set(n.get() + 1));
-    if crate::headless() {
-        return vec![Membership::No; asked.len()];
-    }
-    if asked.len() > super::layout_close::MAX_ASKED || cx.windows().is_empty() {
-        return unsure;
-    }
-    let Some(serial) = super::layout_close::trusted_layout(cx) else { return unsure };
-    let Some(instance) = instance(super::layout_close::LAYOUTS, cx) else { return unsure };
-    let Ok(mut guard) = instance.try_borrow_mut() else { return unsure };
-    if guard.state().serial != serial {
-        return unsure;
-    }
-    let args: Vec<String> =
-        asked.iter().flat_map(|(server, process)| [server.clone(), process.clone()]).collect();
-    let caller = host_caller();
-    let was_poisoned = guard.poisoned().is_some();
-    let started = std::time::Instant::now();
-    let result = guard.call(cx, |p, s| p.call_call(s, "has-terminals", &args, &caller));
-    let took = started.elapsed();
-    super::storm::slow(super::layout_close::LAYOUTS, took, std::panic::Location::caller());
-    let effects = std::mem::take(&mut guard.state().effects);
-    drop(guard);
-    if *TRACE {
-        log!("[layout-close] has-terminals for {} took {} µs", asked.len(), took.as_micros());
-    }
-    let answer = match result {
-        Err(_) => {
-            if !was_poisoned {
-                // The usual crash handling, once; nothing it asked for.
-                after_call(super::layout_close::LAYOUTS, true, Vec::new(), cx);
-            }
-            return unsure;
-        }
-        Ok(Err(err)) => {
-            log!("[layout-close] has-terminals refused: {err}");
-            return unsure;
-        }
-        Ok(Ok(answer)) => answer,
-    };
-    if !effects.is_empty() {
-        log!("[layout-close] has-terminals asked for {} effects: none applied", effects.len());
-        return unsure;
-    }
-    super::layout_close::parse_answer(&answer, asked.len()).unwrap_or(unsure)
-}
-
 /// Tell the plugins that care (see `interests`) about a host event.
 pub fn broadcast(event: t::HostEvent, cx: &mut App) {
-    // The host's own event, unless a queue restored where it came from (a
-    // channel's flush, a held event): nothing remote enqueues the others.
-    let _provenance = super::provenance::enter_local_unless_set();
-    #[cfg(test)]
-    tests::BROADCAST.with_borrow_mut(|seen| {
-        seen.push((super::storm::name(&event), super::provenance::current()));
-    });
     // A loop of events waits for the run loop to turn (see `storm`).
     if super::storm::hold(&event, cx) {
         return;
@@ -2715,11 +2456,6 @@ pub fn broadcast(event: t::HostEvent, cx: &mut App) {
             .collect()
     };
     let _called_for = super::storm::CalledFor::new(super::storm::name(&event));
-    #[cfg(test)]
-    if let Some(mut handle) = tests::HOST_HANDLER.with_borrow_mut(Option::take) {
-        handle(&event, cx);
-        tests::HOST_HANDLER.with_borrow_mut(|h| *h = Some(handle));
-    }
     for id in ids {
         let _ = call(&id, cx, |p, s| p.call_on_host_event(s, &event));
     }
@@ -2756,19 +2492,14 @@ pub fn intercept_view_key(key: &str, window: &gpui::Window, cx: &mut App) -> boo
     }
     let state = t::InputState { id: String::new(), text: String::new(), cursor: 0 };
     let event = t::UiEvent::InputKey((state, key.to_owned()));
-    // Not from inside the keystroke: the plugin's effects may need the
-    // window. This window's own key.
-    let _provenance = super::provenance::enter_local_unless_set();
-    super::provenance::defer(cx, move |cx| dispatch(&plugin, Some(&info), event, cx));
+    // Not from inside the keystroke: the plugin's effects may need the window.
+    cx.defer(move |cx| dispatch(&plugin, Some(&info), event, cx));
     true
 }
 
 pub fn run_command(id: &str, cx: &mut App) {
     #[cfg(test)]
     super::drive::probe::saw("run-command");
-    // The palette's, a keybinding's or a menu's, unless a plugin's effect
-    // passed it on (its own provenance is set then).
-    let _provenance = super::provenance::enter_local_unless_set();
     if let Some((plugin, name)) = split_qualified(id) {
         dispatch(plugin, None, t::UiEvent::Command(name.to_owned()), cx);
     }
@@ -2823,14 +2554,6 @@ pub fn rebind_keys(cx: &mut App) {
                     RunPluginCommand { id: binding.id.clone() },
                     Some(context),
                 ));
-                // The menu bar's item shows it; the keystroke never runs it.
-                if context == super::keys::ROOT_CONTEXT {
-                    bindings.push(KeyBinding::new(
-                        keys,
-                        super::RunMenuCommand { id: binding.id.clone(), from: None },
-                        Some(super::MENU_ONLY),
-                    ));
-                }
                 if let Some(shifted) = super::keys::shifted_chord(keys) {
                     companions.push((context, intern(&shifted), binding.id.clone()));
                 }
@@ -2921,7 +2644,7 @@ fn set_mentionables(plugin_id: &str, mut source: t::MentionSource, cx: &mut App)
     });
     // Chips for these mentions in sent messages show them as they are now.
     if changed {
-        super::provenance::defer_local(cx, |cx| broadcast(t::HostEvent::MentionablesChanged, cx));
+        cx.defer(|cx| broadcast(t::HostEvent::MentionablesChanged, cx));
     }
 }
 
@@ -3060,7 +2783,7 @@ pub fn plugins_changed(cx: &mut App) {
     rebind_keys(cx);
     apply_theme(cx);
     broadcast(t::HostEvent::PluginsChanged, cx);
-    super::provenance::defer_local(cx, crate::app_state::providers_changed);
+    cx.defer(crate::app_state::providers_changed);
     cx.refresh_windows();
 }
 
@@ -3120,7 +2843,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::Watch(..)
         // The menu bar isn't in the window; `host-changes` draws views
         // again itself when the answer is new.
-        | Effect::SetMenus(..)
+        | Effect::SetMenus(_)
         | Effect::RefreshHostChanges
         | Effect::RefreshUsageOverview(..)
         // The updater draws views again itself when its state changes.
@@ -3290,21 +3013,6 @@ pub fn apply_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
     apply_effects_for(plugin_id, effects, None, cx);
 }
 
-/// Whether `effect` changes what this computer's layout shows: which
-/// layout, or what's open in it ([`apply_effects_for`] gates these by
-/// provenance).
-fn changes_local_layout(effect: &Effect) -> bool {
-    matches!(
-        effect,
-        Effect::SetLayout(_)
-            | Effect::Open(..)
-            | Effect::OpenChoosing(_)
-            | Effect::OpenNavigate(_)
-            | Effect::OpenInTab(_)
-            | Effect::Close(_)
-    )
-}
-
 /// [`apply_effects`] for a plugin's `call` that thread `thread` made (`hal
 /// call`): what it opens goes to that thread's workspace (see [`open_near`]).
 fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>, cx: &mut App) {
@@ -3350,15 +3058,6 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 plugin_log!(plugin_id, "[remote] dropped: {why}");
                 continue;
             }
-        }
-        // What changes this computer's layout: never from a remote view's
-        // work, even delivered here (a render's timer). A remote view's own
-        // opens went back to its device in `phone_effects` already.
-        if changes_local_layout(&effect)
-            && super::provenance::refused(plugin_id, "changing this computer's layout")
-        {
-            log!("[plugins] {plugin_id}: {effect:?} isn't for this computer's layout");
-            continue;
         }
         if !matches!(reach(&effect), Reach::Nothing) {
             super::storm::effect_applied(plugin_id, &effect, cx);
@@ -3540,23 +3239,18 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     }),
                 });
                 let id = plugin_id.to_owned();
-                let provenance = super::provenance::capture();
                 cx.spawn(async move |cx| {
-                    provenance
-                        .within(async move {
-                            let picked: Vec<String> = match paths.await {
-                                Ok(Ok(Some(paths))) => paths
-                                    .iter()
-                                    .filter(|p| !images_only || crate::attachments::is_image(p))
-                                    .map(|p| p.display().to_string())
-                                    .collect(),
-                                _ => Vec::new(),
-                            };
-                            cx.update(|cx| {
-                                dispatch(&id, None, t::UiEvent::FilesPicked((token, picked)), cx)
-                            });
-                        })
-                        .await
+                    let picked: Vec<String> = match paths.await {
+                        Ok(Ok(Some(paths))) => paths
+                            .iter()
+                            .filter(|p| !images_only || crate::attachments::is_image(p))
+                            .map(|p| p.display().to_string())
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    cx.update(|cx| {
+                        dispatch(&id, None, t::UiEvent::FilesPicked((token, picked)), cx)
+                    });
                 })
                 .detach();
             }
@@ -3573,21 +3267,16 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                     prompt: Some(prompt.into()),
                 });
                 let id = plugin_id.to_owned();
-                let provenance = super::provenance::capture();
                 cx.spawn(async move |cx| {
-                    provenance
-                        .within(async move {
-                            let picked: Vec<String> = match paths.await {
-                                Ok(Ok(Some(paths))) => {
-                                    paths.iter().map(|p| p.display().to_string()).collect()
-                                }
-                                _ => Vec::new(),
-                            };
-                            cx.update(|cx| {
-                                dispatch(&id, None, t::UiEvent::FilesPicked((token, picked)), cx)
-                            });
-                        })
-                        .await
+                    let picked: Vec<String> = match paths.await {
+                        Ok(Ok(Some(paths))) => {
+                            paths.iter().map(|p| p.display().to_string()).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    cx.update(|cx| {
+                        dispatch(&id, None, t::UiEvent::FilesPicked((token, picked)), cx)
+                    });
                 })
                 .detach();
             }
@@ -3631,17 +3320,15 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 // The menu bar shows commands' titles and ticks too.
                 super::menus::refresh_soon(cx);
             }
-            Effect::SetMenus(serial, menus) => super::menus::set(plugin_id, serial, menus, cx),
+            Effect::SetMenus(menus) => super::menus::set(plugin_id, menus, cx),
             Effect::RefreshHostChanges => crate::instance::refresh_host_changes(cx),
             Effect::RefreshUsageOverview(view_id, query) => {
                 super::usage_cache::refresh(plugin_id, view_id, query, cx);
             }
             Effect::Update(request) => crate::updater::handle(request, cx),
             // Not now: let the plugin's call finish first.
-            Effect::ConfirmProfileReset => {
-                super::provenance::defer(cx, crate::data_folder::confirm_reset)
-            }
-            Effect::Relaunch => super::provenance::defer(cx, crate::data_folder::relaunch),
+            Effect::ConfirmProfileReset => cx.defer(crate::data_folder::confirm_reset),
+            Effect::Relaunch => cx.defer(crate::data_folder::relaunch),
             Effect::SetAppIcon(icon) => {
                 match crate::settings::update(|s| s.app_icon = Some(icon)) {
                     Ok(()) => crate::ui::icons::sync_dock_icon(cx),
@@ -3733,11 +3420,9 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::RequestRender => {}
             Effect::VectorScene(name) => super::vector::scene_changed(plugin_id, &name, cx),
             Effect::VectorZoom(name, op) => super::vector::zoom(plugin_id, &name, op, cx),
-            Effect::SetTimer(serial, ms, token) => {
+            Effect::SetTimer(ms, token) => {
                 let id = plugin_id.to_owned();
-                let reaper = crate::remote::closing::reaper_timer(plugin_id, serial, &token, cx)
-                    .map(|serial| (id.clone(), serial));
-                schedule_plugin_timer(ms, reaper, cx, move |cx| {
+                schedule_plugin_timer(ms, cx, move |cx| {
                     dispatch(&id, None, t::UiEvent::Timer(token), cx);
                 });
             }
@@ -3774,27 +3459,13 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             // built-in whose command it is acts without a built-in's rights
             // (it can't turn remote access on, say, for another plugin).
             Effect::RunCommand(id) => {
-                let (target, name) = split_qualified(&id).unwrap_or(("", ""));
-                // Any plugin's view on another computer may pass a command
-                // on: one that starts or ends processes isn't run for it.
-                // Nor one of the layout's: closing a workspace or pane here
-                // can leave a shell of this computer's to the reaper.
-                if (crate::remote::views::remote_lifecycle(target, name)
-                    || crate::remote::views::layout_target(target, cx))
-                    && super::provenance::refused(plugin_id, "a forwarded layout command")
-                {
-                    log!("[plugins] {plugin_id}: {id} isn't run for a remote view");
-                    continue;
-                }
+                let (target, _) = split_qualified(&id).unwrap_or(("", ""));
                 let principal = principal(plugin_id, target, cx);
                 super::drive::as_plugin(principal, || run_command(&id, cx));
             }
             Effect::CallPlugin(target, method, args) => {
                 let resolved = resolve_id(&target, cx).unwrap_or_else(|_| target.clone());
-                if (crate::remote::views::remote_lifecycle_call(&resolved, &method)
-                    || crate::remote::views::layout_target(&resolved, cx))
-                    && super::provenance::refused(plugin_id, "a forwarded layout call")
-                {
+                if remote_origin().is_some() && crate::remote::views::layout_target(&resolved, cx) {
                     log!(
                         "[plugins] {plugin_id}: {resolved}'s {method} isn't called for a remote view"
                     );
@@ -3819,9 +3490,6 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 super::requirements::check(plugin_id, cx);
             }
             Effect::SetPluginEnabled(id, enabled) => {
-                if !enabled && ends_processes_remotely(plugin_id, &id) {
-                    continue;
-                }
                 if enabled && super::requirements::check(&id, cx) {
                     continue;
                 }
@@ -3846,7 +3514,7 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 }
                 // Phones name threads' models by the catalog.
                 crate::remote::providers_changed(cx);
-                super::provenance::defer_local(cx, crate::app_state::providers_changed);
+                cx.defer(crate::app_state::providers_changed);
             }
             Effect::ImportsChanged => bump_epoch(cx),
             Effect::ImportRefresh => crate::import::refresh(cx),
@@ -3864,29 +3532,17 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             Effect::RequestCapability(grantee, capability) => {
                 let id = plugin_id.to_owned();
                 // Not while a plugin call or render is on the stack.
-                super::provenance::defer(cx, move |cx| {
+                cx.defer(move |cx| {
                     crate::processes::request_approval(grantee, &id, &capability, cx)
                 });
             }
             Effect::SetCapability(grantee, capability, allow) => {
-                // Declining it ends every process the grantee's plugins run.
-                if !allow
-                    && capability == crate::processes::CAPABILITY
-                    && super::provenance::refused(plugin_id, "declining a process grant")
-                {
-                    log!(
-                        "[plugins] {plugin_id}: {grantee:?} keeps running processes for a remote view"
-                    );
-                    continue;
-                }
                 // Declining stops its processes: not while a plugin call or
                 // render is on the stack.
-                super::provenance::defer(cx, move |cx| {
-                    crate::processes::grant(&grantee, &capability, allow, cx)
-                });
+                cx.defer(move |cx| crate::processes::grant(&grantee, &capability, allow, cx));
             }
             Effect::SetProjectTrust(folder, trusted) => {
-                super::provenance::defer(cx, move |cx| {
+                cx.defer(move |cx| {
                     crate::processes::grants::set_project_trust(&folder, trusted, cx)
                 });
             }
@@ -3963,41 +3619,34 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 let plugin = plugin_id.to_owned();
                 // Next frame: what the plugin just changed is on screen, and
                 // no window is borrowed.
-                let provenance = super::provenance::capture();
                 cx.spawn(async move |cx| {
-                    provenance
-                        .within(async move {
-                            cx.background_executor()
-                                .timer(std::time::Duration::from_millis(16))
-                                .await;
-                            // Never with a pairing secret on screen: checked on the
-                            // main thread, as it renders, with nothing in between.
-                            let secret = cx.update(|cx| crate::remote::pairing_secret_live(cx));
-                            // Render here (main thread), encode in the background.
-                            let rendered = if secret {
-                                Err(crate::remote::PAIRING_ON_SCREEN.to_owned())
-                            } else {
-                                crate::dev::render_window(window, cx)
-                            };
-                            let saved = match rendered {
-                                Ok(image) => {
-                                    let target = path.clone();
-                                    gpui::AppContext::background_spawn(cx, async move {
-                                        crate::dev::save_png(image, &target, max_width)
-                                    })
-                                    .await
-                                }
-                                Err(err) => Err(err),
-                            };
-                            if let Err(err) = saved {
-                                plugin_log!(
-                                    plugin,
-                                    "[plugins] {plugin}: screenshot {}: {err}",
-                                    path.display()
-                                );
-                            }
-                        })
-                        .await
+                    cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                    // Never with a pairing secret on screen: checked on the
+                    // main thread, as it renders, with nothing in between.
+                    let secret = cx.update(|cx| crate::remote::pairing_secret_live(cx));
+                    // Render here (main thread), encode in the background.
+                    let rendered = if secret {
+                        Err(crate::remote::PAIRING_ON_SCREEN.to_owned())
+                    } else {
+                        crate::dev::render_window(window, cx)
+                    };
+                    let saved = match rendered {
+                        Ok(image) => {
+                            let target = path.clone();
+                            gpui::AppContext::background_spawn(cx, async move {
+                                crate::dev::save_png(image, &target, max_width)
+                            })
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    };
+                    if let Err(err) = saved {
+                        plugin_log!(
+                            plugin,
+                            "[plugins] {plugin}: screenshot {}: {err}",
+                            path.display()
+                        );
+                    }
                 })
                 .detach();
             }
@@ -4042,23 +3691,16 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                         (real, _) => real,
                     }
                 });
-                let provenance = super::provenance::capture();
                 cx.spawn(async move |cx| {
-                    provenance
-                        .within(async move {
-                            let cwd = resolved.await;
-                            cx.update(|cx| {
-                                let thread = state.update(cx, |s, cx| {
-                                    s.start_thread_with(cwd, Some(id), *setup, cx)
-                                });
-                                if !prompt.trim().is_empty() {
-                                    thread.update(cx, |t, cx| {
-                                        t.send_initial(prompt, Vec::new(), sender, cx)
-                                    });
-                                }
-                            });
-                        })
-                        .await
+                    let cwd = resolved.await;
+                    cx.update(|cx| {
+                        let thread = state
+                            .update(cx, |s, cx| s.start_thread_with(cwd, Some(id), *setup, cx));
+                        if !prompt.trim().is_empty() {
+                            thread
+                                .update(cx, |t, cx| t.send_initial(prompt, Vec::new(), sender, cx));
+                        }
+                    });
                 })
                 .detach();
             }
@@ -4085,9 +3727,6 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 }
             }
             Effect::ResetPlugin(id) => {
-                if ends_processes_remotely(plugin_id, &id) {
-                    continue;
-                }
                 if let Err(err) = manager::reset(&id, cx) {
                     plugin_log!(plugin_id, "[plugins] {err}");
                 }
@@ -4155,56 +3794,6 @@ pub(crate) mod tests {
         entry.source_info =
             Some(build_info::SourceInfo { modified: Some(at(modified)), git: None });
         entry
-    }
-
-    /// `terminal-created` records a workspace's shell: only the host's own
-    /// call reaches the layout, never `hal call` (no plugin) or another
-    /// plugin's `call-plugin`, whatever layout it names.
-    #[gpui::test]
-    fn only_the_host_may_place_a_created_terminal(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            let args =
-                ["pane-3".into(), "remote:b:terminal:new".into(), "remote:b:terminal:t1".into()];
-            let hal_call = t::Caller { plugin: None, thread: None, cwd: String::new() };
-            let plugin = t::Caller { plugin: Some("hal.terminal".into()), ..hal_call.clone() };
-            for caller in [hal_call, plugin] {
-                for layout in ["hal.layouts", "layouts"] {
-                    for method in [TERMINAL_CREATED, SHELL_PENDING] {
-                        let refused = call_method(layout, method, &args, &caller, cx);
-                        assert!(refused.unwrap_err().contains("the host's own"), "{caller:?}");
-                    }
-                }
-            }
-        });
-    }
-
-    /// Closing terminals across computers: the terminal plugin's records
-    /// and decisions and the layout's membership and record drop are the
-    /// host's alone, refused to `hal call` (with or without a thread) and to
-    /// another plugin's `call-plugin`.
-    #[gpui::test]
-    fn only_the_host_keeps_terminal_close_records(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            let args = ["dev-1".into(), "term-1".into()];
-            let hal_call = t::Caller { plugin: None, thread: None, cwd: String::new() };
-            let agent = t::Caller { thread: Some("t1".into()), ..hal_call.clone() };
-            let plugin = t::Caller { plugin: Some("hal.git".into()), ..hal_call.clone() };
-            let methods = [
-                ("hal.terminal", "computer-pin"),
-                ("hal.terminal", "computer-hold"),
-                ("hal.terminal", "computer-close"),
-                ("hal.terminal", "computer-devices"),
-                ("hal.terminal", "local-closed"),
-                ("hal.layouts", "terminal-closed"),
-                ("hal.layouts", "has-terminals"),
-            ];
-            for caller in [hal_call, agent, plugin] {
-                for (target, method) in methods {
-                    let refused = call_method(target, method, &args, &caller, cx);
-                    assert!(refused.unwrap_err().contains("the host's own"), "{method}");
-                }
-            }
-        });
     }
 
     #[gpui::test]
@@ -4328,17 +3917,6 @@ pub(crate) mod tests {
         entry
     }
 
-    /// Effects a render asked for, applied as after a render (deferred).
-    pub(crate) fn render_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
-        super::defer_effects(plugin_id, effects, cx);
-    }
-
-    /// [`HOST_HANDLER`]'s type.
-    pub(crate) type HostHandler = Box<dyn FnMut(&t::HostEvent, &mut App)>;
-
-    /// [`HANDLER`]'s type.
-    pub(crate) type Handler = Box<dyn FnMut(&str, &t::UiEvent, &mut App) -> Vec<Effect>>;
-
     pub(crate) fn registry(entries: Vec<PluginEntry>) -> PluginRegistry {
         PluginRegistry { entries, ..Default::default() }
     }
@@ -4349,27 +3927,6 @@ pub(crate) mod tests {
             const { std::cell::RefCell::new(Vec::new()) };
         pub(crate) static DISPATCHED_EVENTS: std::cell::RefCell<Vec<(String, t::UiEvent)>> =
             const { std::cell::RefCell::new(Vec::new()) };
-        /// The provenance each `dispatch` ran with.
-        pub(crate) static DISPATCHED_PROVENANCE: std::cell::RefCell<
-            Vec<super::super::provenance::Provenance>,
-        > = const { std::cell::RefCell::new(Vec::new()) };
-        /// A stand-in for every plugin's host-event handler, for tests: run
-        /// for each event `broadcast` (held ones once they go).
-        pub(crate) static HOST_HANDLER: std::cell::RefCell<Option<HostHandler>> =
-            const { std::cell::RefCell::new(None) };
-        /// Each host event `broadcast`, with the provenance it went with.
-        pub(crate) static BROADCAST: std::cell::RefCell<
-            Vec<(&'static str, super::super::provenance::Provenance)>,
-        > = const { std::cell::RefCell::new(Vec::new()) };
-        /// A stand-in for every plugin's event handler, for tests: what it
-        /// does runs as the plugin's handling would (under the same
-        /// origin), and the effects it returns are applied after it.
-        pub(crate) static HANDLER: std::cell::RefCell<Option<Handler>> =
-            const { std::cell::RefCell::new(None) };
-        /// How many times `query_layout` ran.
-        pub(crate) static LAYOUT_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        /// Which dispatches ran authorized (`dispatch_authorized`).
-        pub(crate) static AUTHORIZED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// The app with no plugins loaded (so nothing answers), but what applying
@@ -4390,17 +3947,15 @@ pub(crate) mod tests {
         app
     }
 
-    /// An ordinary plugin's view on another computer passes Terminal's
-    /// lifecycle commands on (from its own event): none runs, and nothing
-    /// starts processes through a plugin call either. The same from this
-    /// computer's own window still goes.
+    /// A remote view passing a plugin's lifecycle commands on (from its own
+    /// event) runs them like this computer's window does: a paired device
+    /// can do anything the user can.
     #[test]
-    fn a_remote_views_forwarded_lifecycle_commands_dont_run() {
+    fn a_remote_views_forwarded_lifecycle_commands_run() {
         use super::super::drive::probe;
         let app = bare_app();
         let effects = || {
             vec![
-                Effect::RunCommand("hal.terminal/close-hidden".into()),
                 Effect::RunCommand("hal.terminal/new-terminal".into()),
                 Effect::CallPlugin("hal.terminal".into(), "run".into(), vec!["x".into()]),
             ]
@@ -4408,151 +3963,11 @@ pub(crate) mod tests {
         let origin = RemoteOrigin { origin: PhoneOrigin { conn: 2, view: 5 }, mount: None };
         app.update(|cx| {
             probe::take();
-            as_remote(Some(origin.clone()), || apply_effects("user.evil", effects(), cx));
-            let seen = probe::take();
-            assert!(
-                !seen.iter().any(|(what, _)| matches!(*what, "run-command" | "call-plugin")),
-                "{seen:?}"
-            );
-            // Not a lifecycle command: it goes.
-            as_remote(Some(origin), || {
-                apply_effects("user.evil", vec![Effect::RunCommand("hal.remote/toggle".into())], cx)
-            });
-            assert!(probe::take().iter().any(|(what, _)| *what == "run-command"));
-            // From where nobody knows (a queue that captured nothing):
-            // refused as a remote view's, with a warning naming the plugin.
-            super::super::provenance::tests::warned();
-            apply_effects("user.evil", effects(), cx);
-            let seen = probe::take();
-            assert!(!seen.iter().any(|(w, _)| matches!(*w, "run-command" | "call-plugin")));
-            let warned = super::super::provenance::tests::warned();
-            assert_eq!(warned.len(), 3, "{warned:?}");
-            assert!(warned.iter().all(|(plugin, _)| plugin == "user.evil"));
-            // From this computer's window: as before.
-            super::super::provenance::local(|| apply_effects("user.evil", effects(), cx));
+            as_remote(Some(origin), || apply_effects("user.plugin", effects(), cx));
             let seen = probe::take();
             assert!(seen.iter().any(|(what, _)| *what == "run-command"), "{seen:?}");
             assert!(seen.iter().any(|(what, _)| *what == "call-plugin"), "{seen:?}");
         });
-    }
-
-    /// A remote view (a computer's or a phone's) never ends a process
-    /// here: not by disabling or resetting the plugin that runs it, not by
-    /// declining its process capability, not through `end-process`. A
-    /// plugin with nothing running can still be disabled from one.
-    #[test]
-    fn a_remote_view_never_ends_this_computers_processes() {
-        let plugin = "t-remote-stop";
-        let app = bare_app();
-        let opts = t::SpawnOptions {
-            command: vec!["sleep".into(), "30".into()],
-            cwd: std::env::temp_dir().display().to_string(),
-            env: Vec::new(),
-            pty: None,
-        };
-        crate::processes::global().spawn(plugin, "shell", opts).unwrap();
-        let origin = RemoteOrigin { origin: PhoneOrigin { conn: 2, view: 5 }, mount: None };
-        app.update(|cx| {
-            as_remote(Some(origin.clone()), || {
-                apply_effects(
-                    "user.evil",
-                    vec![
-                        Effect::SetPluginEnabled(plugin.into(), false),
-                        Effect::ResetPlugin(plugin.into()),
-                        Effect::SetCapability(
-                            crate::processes::grants::Grantee::User(plugin.into()),
-                            crate::processes::CAPABILITY.into(),
-                            false,
-                        ),
-                    ],
-                    cx,
-                );
-            });
-        });
-        app.run_until_parked();
-        assert!(crate::processes::has_running(plugin), "still running");
-        app.update(|cx| {
-            let listed = crate::processes::global().list_all();
-            let pid = listed.iter().find(|l| l.plugin == plugin).map(|l| l.pid).unwrap();
-            let pid = u32::try_from(pid).unwrap();
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            host.plugin_id = "hal.task-manager".into();
-            let ended =
-                as_remote(Some(origin.clone()), || crate::processes::end(&mut host, pid, true));
-            assert_eq!(ended, Err(crate::processes::REMOTE_END.to_owned()));
-            assert!(as_remote(Some(origin.clone()), || ends_processes_remotely("x", plugin)));
-            // From this computer's own window, or with nothing running: as before.
-            assert!(!super::super::provenance::local(|| ends_processes_remotely("x", plugin)));
-            assert!(!as_remote(Some(origin), || ends_processes_remotely("x", "t-idle")));
-        });
-        assert!(crate::processes::has_running(plugin), "still running");
-        crate::processes::global().kill_plugin(plugin);
-    }
-
-    /// Review M1: remote-origin input never ends a shell here: not by the
-    /// terminal plugin's own process-kill or process-forget while a remote
-    /// view's event (or what it set off) runs, not by passing a layout
-    /// command on. From this computer, all as before. (Its timers:
-    /// `remote::closing`'s tests.)
-    #[test]
-    fn remote_input_never_ends_a_shell_here() {
-        use super::super::drive::probe;
-        let terminal = crate::remote::closing::TERMINAL_PLUGIN;
-        let app = bare_app();
-        let opts = || t::SpawnOptions {
-            command: vec!["sleep".into(), "30".into()],
-            cwd: std::env::temp_dir().display().to_string(),
-            env: Vec::new(),
-            pty: None,
-        };
-        crate::processes::global().spawn(terminal, "term-remote-1", opts()).unwrap();
-        let origin = RemoteOrigin { origin: PhoneOrigin { conn: 2, view: 5 }, mount: None };
-        let running = |id: &str| {
-            crate::processes::global().list(terminal).iter().any(|p| p.id == id && p.running)
-        };
-        app.update(|cx| {
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            host.plugin_id = terminal.into();
-            as_remote(Some(origin.clone()), || {
-                crate::processes::kill(&mut host, "term-remote-1", None);
-                crate::processes::forget(&mut host, "term-remote-1");
-            });
-            assert!(running("term-remote-1"), "kept for a remote view");
-            // A layout command passed on by a remote view's plugin: not run.
-            probe::take();
-            as_remote(Some(origin.clone()), || {
-                apply_effects(
-                    "user.evil",
-                    vec![Effect::RunCommand("hal.layouts/close-workspace".into())],
-                    cx,
-                );
-            });
-            assert!(!probe::take().iter().any(|(what, _)| *what == "run-command"));
-        });
-        app.update(|cx| {
-            // From this computer: ended as before.
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            host.plugin_id = terminal.into();
-            super::super::provenance::local(|| {
-                crate::processes::kill(&mut host, "term-remote-1", Some(libc::SIGKILL));
-            });
-        });
-        crate::processes::eventually("the shell ends", || !running("term-remote-1"));
-        crate::processes::global().forget(terminal, "term-remote-1");
-        // Another plugin's own Stop, from its panel on another computer:
-        // still works (Local's model server, say).
-        crate::processes::global().spawn("user.server", "srv-1", opts()).unwrap();
-        app.update(|cx| {
-            let mut host = HostState::new(Default::default(), cx as *mut App, None);
-            host.plugin_id = "user.server".into();
-            as_remote(Some(origin.clone()), || {
-                crate::processes::kill(&mut host, "srv-1", Some(libc::SIGKILL));
-            });
-        });
-        crate::processes::eventually("another plugin's own stop", || {
-            !crate::processes::global().list("user.server").iter().any(|p| p.running)
-        });
-        crate::processes::global().forget("user.server", "srv-1");
     }
 
     #[test]
@@ -4602,7 +4017,7 @@ pub(crate) mod tests {
         // A timer it sets then fires for that plugin too.
         app.update(|cx| {
             as_plugin(evil.clone(), || {
-                apply_effects("hal.palette", vec![Effect::SetTimer(0, 1, "t".into())], cx)
+                apply_effects("hal.palette", vec![Effect::SetTimer(1, "t".into())], cx)
             });
         });
         assert!(probe::take().is_empty());
@@ -4654,9 +4069,9 @@ pub(crate) mod tests {
         };
         app.update(|cx| {
             as_remote(Some(origin.clone()), || {
-                apply_effects("hal.palette", vec![Effect::SetTimer(0, 1, "a".into())], cx);
+                apply_effects("hal.palette", vec![Effect::SetTimer(1, "a".into())], cx);
             });
-            apply_effects("hal.palette", vec![Effect::SetTimer(0, 1, "b".into())], cx);
+            apply_effects("hal.palette", vec![Effect::SetTimer(1, "b".into())], cx);
         });
         assert_eq!(remote_origin(), None, "nothing left behind");
         tests::DISPATCHED.take();
@@ -4686,13 +4101,13 @@ pub(crate) mod tests {
         app.update(|cx| {
             rendering_for_phone(|| {
                 as_remote(Some(origin.clone()), || {
-                    apply_effects("hal.palette", vec![Effect::SetTimer(0, 1, "a".into())], cx);
+                    apply_effects("hal.palette", vec![Effect::SetTimer(1, "a".into())], cx);
                     // As a render's effects go: deferred, applied after it.
-                    defer_effects("hal.palette", vec![Effect::SetTimer(0, 1, "b".into())], cx);
+                    defer_effects("hal.palette", vec![Effect::SetTimer(1, "b".into())], cx);
                 });
             });
             as_remote(Some(origin.clone()), || {
-                defer_effects("hal.palette", vec![Effect::SetTimer(0, 1, "c".into())], cx);
+                defer_effects("hal.palette", vec![Effect::SetTimer(1, "c".into())], cx);
             });
         });
         app.run_until_parked();
@@ -5235,7 +4650,7 @@ pub(crate) mod tests {
             // `set_view_keys` from the panes' `sync_keys`.
             Effect::SetViewKeys(Vec::new()),
             // Sidebar, settings, composer, agents, notifications: timers.
-            Effect::SetTimer(0, 1000, "tick".into()),
+            Effect::SetTimer(1000, "tick".into()),
             // Usage's charts: `set_vector_scene` / `clear_vector_scene`, and
             // `usage_overview`'s background refresh.
             Effect::VectorScene("chart".into()),

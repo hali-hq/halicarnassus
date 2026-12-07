@@ -751,30 +751,10 @@ pub enum Request {
     TerminalAttach { view: u64, process: String },
     /// The user closed the client's last view of terminal `process` (only
     /// with [`Feature::TerminalClose`]): end its shell unless the host still
-    /// needs it. `close`: a random id the client makes once
-    /// ([`term::CLOSE_ID_LEN`] hex characters) and sends again on every
-    /// retry. `generation` (`gen` on the wire): the hold this closes ([`Response::TerminalAttached`]'s
-    /// `hold`). `boot`: the host's run ([`Event::TerminalBoot`]) when the
-    /// client decided.
-    ///
-    /// Answered with [`Response::TerminalClosed`], a decision the host
-    /// recorded, which spends the hold; or with an error of [`term::errors`]
-    /// that changed nothing (`malformed`, `not granted`, `mismatch`: the id
-    /// was used with another body, `restarted`, `stale`: not the current
-    /// hold, `rate`).
-    TerminalClose {
-        close: String,
-        process: String,
-        #[serde(rename = "gen")]
-        generation: u64,
-        boot: String,
-    },
-    /// What became of [`Request::TerminalClose`] `close`, never deciding it
-    /// (only with [`Feature::TerminalClose`]): the recorded
-    /// [`Response::TerminalClosed`], or the error `unknown` when there's
-    /// none (never decided, or long ago). Also `malformed`, `not granted`
-    /// and `rate`.
-    TerminalCloseStatus { close: String },
+    /// shows it. Sent again while no answer comes, so ending a terminal
+    /// that's gone already answers `closed`. Answered with
+    /// [`Response::TerminalClosed`].
+    TerminalClose { process: String },
     /// Stop following a terminal. Answered with [`Response::Done`].
     TerminalDetach { handle: u64 },
     /// Every frame up to `rev` is applied. Answered with [`Response::Done`].
@@ -1019,23 +999,9 @@ pub enum Response {
     /// request and event names. Never reused on a connection.
     TerminalAttached {
         handle: u64,
-        /// With [`Feature::TerminalClose`]: the hold (a generation) that
-        /// lets this device close the terminal later
-        /// ([`Request::TerminalClose`]'s `gen`). It replaces the device's
-        /// earlier one on this terminal. None: this attach gave no right
-        /// to close (not the terminal's own pane, or the host's records are
-        /// full); forget any cached one.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        hold: Option<u64>,
     },
-    /// [`Request::TerminalClose`]'s recorded decision (or
-    /// [`Request::TerminalCloseStatus`]'s answer).
-    TerminalClosed {
-        outcome: term::CloseOutcome,
-        /// Why a [`term::CloseOutcome::Retained`] shell keeps running.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        why: Option<term::RetainedWhy>,
-    },
+    /// What became of [`Request::TerminalClose`]'s shell.
+    TerminalClosed { outcome: term::CloseOutcome },
     /// Done, nothing to say.
     Done,
     /// One this app doesn't know yet (from a newer host): the request it
@@ -1348,10 +1314,9 @@ pub enum Event {
     /// Only with [`Feature::TerminalInput`]: the handle stopped; attach
     /// again if the terminal is still shown.
     TerminalGone { handle: u64, reason: term::GoneReason },
-    /// Only with [`Feature::TerminalCreate`] or [`Feature::TerminalClose`],
-    /// right after the Welcome: the host's run, random, the same across its
-    /// restarts in place and new when it starts cold.
-    /// [`Request::TerminalCreate`] and [`Request::TerminalClose`] name it.
+    /// Only with [`Feature::TerminalCreate`], right after the Welcome: the
+    /// host's run, random, the same across its restarts in place and new
+    /// when it starts cold. [`Request::TerminalCreate`] names it.
     TerminalBoot { boot: String },
     /// One this app doesn't know yet (from a newer host): ignore it.
     #[serde(other)]

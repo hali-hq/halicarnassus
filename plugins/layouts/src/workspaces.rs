@@ -67,7 +67,7 @@ pub struct Workspace {
     /// back ([`shell`]). Only the host's `terminal-created` sets it, and a
     /// new tag drops it.
     pub shell: Option<shell::Shell>,
-    /// Creates the user confirmed in this workspace's panes, waiting for
+    /// Creates started in this workspace's panes, waiting for
     /// their terminals ([`shell`]): only these may become its shell. Never
     /// saved, and gone with the workspace or a new tag.
     pub pending: Vec<String>,

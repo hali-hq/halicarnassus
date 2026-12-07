@@ -22,7 +22,7 @@ use hal_sdk::{
 };
 
 mod closing;
-use closing::{Decided, Hold, Kill, Pin};
+use closing::{Kill, Pin};
 
 const ID: &str = "hal.terminal";
 /// "New terminal" in a new pane's picker and ⌘K: a pane asked to show it
@@ -246,17 +246,11 @@ struct Terminal {
     /// Computers that showed a terminal ([`closing::Pin`]): it parks rather
     /// than ends when nothing shows it.
     pins: Vec<Pin>,
-    /// Computers' rights to close a terminal ([`closing::Hold`]).
-    holds: Vec<Hold>,
     /// Terminals a close kept running: parked whenever nothing shows them,
     /// until they end.
     retained: Vec<String>,
-    /// Decided closes, kept for resends ([`closing::Decided`]).
-    decided: Vec<Decided>,
     /// Kills a close decided, until their process is seen to end.
     kills: Vec<Kill>,
-    /// The last hold generation minted.
-    next_generation: u64,
     /// Seen terminals no pane shows now, with the [`REAP`] round that ends
     /// them if they're still gone when it fires. Not saved.
     missing: BTreeMap<String, u64>,
@@ -297,11 +291,8 @@ persist!(Terminal {
     parked,
     computer_seen,
     pins,
-    holds,
     retained,
-    decided,
     kills,
-    next_generation,
     boot,
     pending_creates,
     tombstones,
@@ -444,11 +435,6 @@ impl Plugin for Terminal {
 
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
         if method == "computer-create" {
-            // Only the host calls it, for a paired computer's request: not
-            // another plugin, not a thread (and the host refuses `hal call`).
-            if caller.plugin.is_some() || caller.thread.is_some() {
-                return Err("Only the host opens terminals for paired computers.".into());
-            }
             let [device, create, cwd, project] = args.as_slice() else {
                 return Err("Expected device, create id, folder and project.".into());
             };
@@ -468,27 +454,18 @@ impl Plugin for Terminal {
                 return Err("park-released is the layout's own method.".into());
             }
             self.attach();
-            let acknowledged =
-                self.park_released_saved(&args, &Shown::read().here, &mut closing::HostStore);
-            // Only what's parked and stored (or needs no park): once the
-            // layout hears this, its kept list lets go of them. The rest
-            // stays released, and the layout asks again.
+            let acknowledged = self.park_released(&args, &Shown::read().here);
+            self.save_session();
+            // Once the layout hears this, its kept list lets go of them.
+            // The rest stays released, and the layout asks again.
             if !acknowledged.is_empty() {
                 host::call_plugin(LAYOUT_PLUGIN, PARKED_RELEASED, &acknowledged);
             }
             return Ok(acknowledged.join(" "));
         }
-        if [
-            closing::PIN,
-            closing::HOLD,
-            closing::CLOSE,
-            closing::DEVICES,
-            closing::LOCAL_CLOSED,
-            closing::RESUME_KILLS,
-        ]
-        .contains(&method)
+        if [closing::PIN, closing::CLOSE, closing::DEVICES, closing::LOCAL_CLOSED].contains(&method)
         {
-            return self.call_closing(method, &args, caller);
+            return self.call_closing(method, &args);
         }
         if method != "run" {
             return Err(format!("Unknown method {method}"));
@@ -1356,10 +1333,11 @@ impl Terminal {
                 self.closing.retain(|c| c != &kill.process);
             }
         }
-        // Kills a close decided before a reload or restart: hidden now, and
-        // ended by the host's own `resume-kills`, never by whatever call
-        // reaches this instance first (a remote view's render, say).
-        self.park_kills(&running, host::now());
+        // Kills a close decided before a reload or restart: hidden, and
+        // sent again.
+        for id in self.park_kills(&running, host::now()) {
+            host::process_kill(&id, None);
+        }
         self.reconcile_created(&ids, host::now());
         self.tabs.retain(|t| processes.iter().any(|p| p.id == t.id));
         let mut others: Vec<&ProcessInfo> = processes
@@ -1407,7 +1385,6 @@ impl Terminal {
         self.parked.retain(live);
         self.retained.retain(live);
         self.pins.retain(|p| live(&p.process));
-        self.holds.retain(|h| live(&h.process));
         if !self.active.as_ref().is_some_and(|a| self.tabs.iter().any(|t| &t.id == a)) {
             self.active =
                 self.recent.last().cloned().or_else(|| self.tabs.last().map(|t| t.id.clone()));
@@ -1453,11 +1430,8 @@ impl Terminal {
         self.parked = saved.parked;
         self.computer_seen = saved.computer_seen;
         self.pins = saved.pins;
-        self.holds = saved.holds;
         self.retained = saved.retained;
-        self.decided = saved.decided;
         self.kills = saved.kills;
-        self.next_generation = saved.next_generation;
         self.pending_creates = saved.pending_creates;
         self.tombstones = saved.tombstones;
         self.boot = saved.boot;
@@ -2870,19 +2844,6 @@ mod workspace_tests {
             create(&mut t, &created("c1", "/p"), &mut spawns, Some(SpawnError::Permission));
         assert_eq!(refused, Err(CREATE_NOT_ALLOWED.into()));
         assert!(t.tabs.is_empty() && t.pending_creates.is_empty() && t.tombstones.is_empty());
-    }
-
-    #[test]
-    fn only_the_host_may_create_for_a_computer() {
-        let mut t = Terminal::default();
-        let args = || ["dev-1", "c1", "/p", "/p"].map(String::from).to_vec();
-        let plugin = Caller { plugin: Some("hal.git".into()), thread: None, cwd: String::new() };
-        let thread = Caller { plugin: None, thread: Some("t1".into()), cwd: String::new() };
-        for caller in [plugin, thread] {
-            let refused = t.call("computer-create", args(), &caller);
-            assert!(refused.unwrap_err().starts_with("Only the host"));
-        }
-        assert!(t.tabs.is_empty());
     }
 
     #[test]
