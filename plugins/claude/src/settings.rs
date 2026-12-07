@@ -5,7 +5,8 @@ use hal_sdk::{
     *,
 };
 
-const CLAUDE_DIR_INPUT: &str = "claude-config-dir";
+use super::{accounts::Registry, accounts_ui::AccountsUi};
+
 /// Compacting idle threads before Claude's cache expires: its own plugin,
 /// whose panel the Claude section shows under Prompt cache.
 const IDLE_COMPACT: &str = "hal.idle-compact";
@@ -30,10 +31,8 @@ pub(super) const AUTO_COMPACT: token_setting::Spec = token_setting::Spec {
 pub(super) struct Settings {
     /// The auto-compact window, applied to sessions started after it changes.
     pub(super) compact: TokenSetting,
-    /// What's typed in the Claude folder field.
-    claude_dir: String,
-    /// Why the last folder change was refused.
-    claude_dir_error: Option<String>,
+    /// The Accounts section.
+    pub(super) accounts: AccountsUi,
     /// Why the last prompt cache change wasn't saved.
     cache_error: Option<String>,
     /// Why turning Claude Code off was refused (the last provider on).
@@ -44,8 +43,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             compact: TokenSetting::new(AUTO_COMPACT),
-            claude_dir: String::new(),
-            claude_dir_error: None,
+            accounts: AccountsUi::default(),
             cache_error: None,
             claude_off_error: None,
         }
@@ -61,7 +59,11 @@ pub(super) fn manifest(builder: ManifestBuilder) -> ManifestBuilder {
             "Usage allowance",
             "claude quota limit allowance remaining session week reset",
         )
-        .setting("config-dir", "Claude config folder", "account login profile CLAUDE_CONFIG_DIR")
+        .setting(
+            "accounts",
+            "Claude accounts",
+            "account accounts login sign in profile CLAUDE_CONFIG_DIR config folder work personal",
+        )
         .setting(
             "auto-compact",
             "Auto-compact",
@@ -82,52 +84,25 @@ pub(super) fn manifest(builder: ManifestBuilder) -> ManifestBuilder {
 }
 
 impl Settings {
-    pub(super) fn handle(&mut self, event: &UiEvent) -> bool {
-        if self.compact.handle(event) != Handled::No {
+    pub(super) fn handle(&mut self, event: &UiEvent, view: Option<u64>) -> bool {
+        if self.compact.handle(event) != Handled::No || self.accounts.handle(event, view) {
             return true;
         }
-        let a = match event {
-            UiEvent::InputChanged(state) if state.id == CLAUDE_DIR_INPUT => {
-                self.claude_dir.clone_from(&state.text);
-                self.claude_dir_error = None;
-                return true;
-            }
-            UiEvent::InputSubmit(state) if state.id == CLAUDE_DIR_INPUT => {
-                self.use_typed_claude_dir();
-                return true;
-            }
-            UiEvent::Action(a) => a,
-            _ => return false,
-        };
+        let UiEvent::Action(a) = event else { return false };
         let (name, arg) = a.split_once(':').unwrap_or((a.as_str(), ""));
         match name {
             "prompt-cache" => self.cache_error = host::set_prompt_cache_1h(arg == "1h").err(),
-            // "claude-dir:<path>"; an empty path is the default.
-            "claude-dir" => self.set_claude_dir(arg),
-            "use-claude-dir" => self.use_typed_claude_dir(),
             _ => return false,
         }
         true
     }
-    pub(super) fn render(&self, hl: Option<&str>, claude_on: bool) -> El {
-        let config = host::claude_config();
-        let mut choices = config.found;
-        if !choices.contains(&config.default_dir) {
-            choices.insert(0, config.default_dir.clone());
-        }
-        if let Some(chosen) = config.chosen
-            && !choices.contains(&chosen)
-        {
-            choices.push(chosen);
-        }
-        let options = choices.into_iter().map(|dir| {
-            let is_default = dir == config.default_dir;
-            // The default is stored as "nothing chosen", so it keeps following
-            // the environment the app was started in.
-            choice(dir == config.current, action("claude-dir", if is_default { "" } else { &dir }))
-                .child(text(dir).flex_1().min_w_0().truncate().text_sm().mono())
-                .when(is_default, |d| d.child(text("default").text_xs().text_color("text-faint")))
-        });
+    pub(super) fn render(
+        &self,
+        hl: Option<&str>,
+        claude_on: bool,
+        accounts: &Registry,
+        view: u64,
+    ) -> El {
         let one_hour = host::kv_get("cache-1h").as_deref() == Some("on");
         div()
             .size_full()
@@ -177,34 +152,7 @@ impl Settings {
                 let panel = Ref::panel(format!("{COMPOSER}/models")).as_string();
                 d.child(mount(panel, "models", props).h_auto().flex_none()).child(div().h(6.))
             })
-            .child(settings_heading("Claude config folder", hl == Some("config-dir")))
-            .child(note(
-                "The folder Claude Code keeps its login, settings, skills and sessions in \
-                 (CLAUDE_CONFIG_DIR). Pick another to use a different account or setup. Threads \
-                 carry over: when one continues, its session is copied into the new folder. \
-                 Turns already running finish in the old one.",
-            ))
-            .child(div().flex_col().gap(6.).children(options))
-            .child(
-                div()
-                    .flex_row()
-                    .items_center()
-                    .gap(8.)
-                    .child(
-                        div().flex_1().min_w_0().child(field(
-                            text_input(CLAUDE_DIR_INPUT, "Another folder, e.g. ~/.claude-work")
-                                .max_lines(1),
-                        )),
-                    )
-                    .child(
-                        primary_button("Use")
-                            .when(self.claude_dir.trim().is_empty(), |d| d.opacity(0.5))
-                            .on_click("use-claude-dir"),
-                    ),
-            )
-            .when_some(self.claude_dir_error.clone(), |d, err| {
-                d.child(text(err).text_xs().text_color("danger"))
-            })
+            .child(self.accounts.render(accounts, hl == Some("accounts"), view))
             .child(div().h(6.))
             .child(settings_heading("Auto-compact", hl == Some("auto-compact")))
             .child(note(
@@ -249,24 +197,6 @@ impl Settings {
                 d.child(div().h(6.)).child(mount(panel, "idle-compact", props).h_auto().flex_none())
             })
     }
-    /// The typed folder (empty does nothing; the default has its own row).
-    fn use_typed_claude_dir(&mut self) {
-        let dir = self.claude_dir.trim().to_owned();
-        if !dir.is_empty() {
-            self.set_claude_dir(&dir);
-        }
-    }
-
-    fn set_claude_dir(&mut self, dir: &str) {
-        match host::set_claude_config_dir(Some(dir)) {
-            Ok(()) => {
-                self.claude_dir_error = None;
-                self.claude_dir.clear();
-                host::set_input_text(CLAUDE_DIR_INPUT, "");
-            }
-            Err(err) => self.claude_dir_error = Some(err),
-        }
-    }
 }
 
 /// A selectable row: a check when picked. Add its label.
@@ -288,16 +218,4 @@ fn choice(on: bool, act: String) -> El {
 
 fn note(body: &str) -> El {
     text(body).text_xs().text_color("text-muted")
-}
-
-fn field(input: El) -> El {
-    div()
-        .px(10.)
-        .py(8.)
-        .rounded(8.)
-        .bg("surface")
-        .border_1()
-        .border_color("border-strong")
-        .text_sm()
-        .child(input)
 }

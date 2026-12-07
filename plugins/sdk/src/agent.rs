@@ -141,6 +141,12 @@ pub const ACCOUNTS_API: u32 = 1;
 /// current load, which you check: an older host never sends it.
 pub const ACCOUNTS_ACK: &str = "provider.accounts-ack";
 
+/// Answer a message with this, as its error, while your account list waits
+/// to be on your disk: nothing ran, so the app puts it back in its thread's
+/// queue, quietly, and sends it again once your accounts have settled.
+/// Never keep it to write later.
+pub const ACCOUNTS_SAVING: &str = "Accounts are being saved";
+
 /// `call` method the host changes your [`Accounts`] with, for the user's
 /// own click or key in Settings: `["add", name, folder]`, `["rename", id,
 /// name]` or `["default", id]`. Only the host ever calls it (a plugin's,
@@ -148,6 +154,72 @@ pub const ACCOUNTS_ACK: &str = "provider.accounts-ack";
 /// that the caller names no plugin and no thread, and change nothing on
 /// any other path.
 pub const ACCOUNTS_CHANGE: &str = "provider.accounts-change";
+
+/// `call` method the host tells you how a change your Settings panel asked
+/// for went (`host::change_accounts`): `[op, error]`, an empty error when
+/// it's done. Only the host ever calls it.
+pub const ACCOUNTS_DONE: &str = "provider.accounts-done";
+
+/// A provider's Accounts form in its Settings panel, as the host reads it
+/// (`host::change_accounts`): the host takes a change only from the user's
+/// own click or key in the provider's section of the app's Settings, and
+/// reads what it confirms itself, from the clicked element's action and
+/// the text it holds in that view's own fields. So the form uses these
+/// names, and each field's id is [`account_form::field`] (its name, `@`,
+/// the view's id): two views of the section never share a field.
+pub mod account_form {
+    /// `accounts-default:<id>`: Make default.
+    pub const DEFAULT: &str = "accounts-default";
+    /// `accounts-restore:<revision>`: Restore this list.
+    pub const RESTORE: &str = "accounts-restore";
+    /// `accounts-rename-save:<id>`, with field `accounts-rename:<id>`.
+    pub const RENAME_SAVE: &str = "accounts-rename-save";
+    /// See [`RENAME_SAVE`].
+    pub const RENAME_FIELD: &str = "accounts-rename";
+    /// `accounts-add-save`, with fields [`ADD_NAME_FIELD`] and
+    /// [`ADD_FOLDER_FIELD`].
+    pub const ADD_SAVE: &str = "accounts-add-save";
+    /// See [`ADD_SAVE`].
+    pub const ADD_NAME_FIELD: &str = "accounts-add-name";
+    /// See [`ADD_SAVE`].
+    pub const ADD_FOLDER_FIELD: &str = "accounts-add-folder";
+    /// `accounts-reset-confirm`, with field [`RESET_FIELD`]: start over
+    /// with Main on that folder.
+    pub const RESET_CONFIRM: &str = "accounts-reset-confirm";
+    /// See [`RESET_CONFIRM`].
+    pub const RESET_FIELD: &str = "accounts-reset-folder";
+    /// `accounts-main-folder-save`, with field [`MAIN_FOLDER_FIELD`]: Main,
+    /// the only account, on that folder.
+    pub const MAIN_FOLDER_SAVE: &str = "accounts-main-folder-save";
+    /// See [`MAIN_FOLDER_SAVE`].
+    pub const MAIN_FOLDER_FIELD: &str = "accounts-main-folder";
+
+    /// Field `name`'s id in view `view` (`ViewInfo::id`).
+    pub fn field(name: &str, view: u64) -> String {
+        format!("{name}@{view}")
+    }
+}
+
+/// The account a `provider.probe-project` is for: its third argument,
+/// private JSON `{"account", "revision"}`, from a host that keeps accounts.
+/// Probe on that account's folder, as a helper for a thread on it would run
+/// (at that acked revision), and report with `host::agent_account_commands`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProbeAccount {
+    /// The account's id.
+    pub account: String,
+    /// The revision of your list the host acked it at.
+    pub revision: u64,
+}
+persist!(ProbeAccount { account, revision });
+
+impl ProbeAccount {
+    /// From `provider.probe-project`'s arguments (`[cwd, skills, json]`).
+    /// `None` from a host that names no account.
+    pub fn from_probe(args: &[String]) -> Option<Self> {
+        Self::from_json(&Value::parse(args.get(2)?)?).filter(|a| !a.account.is_empty())
+    }
+}
 
 /// Your accounts: the live handshake with the host
 /// (docs/design/provider-accounts.md §7). Each account is one CLI config
@@ -496,6 +568,15 @@ pub struct ImportedSkill {
 persist!(ImportedSkill { name, description, path, kind, scope, manual_only });
 
 impl ImportedSkills {
+    /// The skills for a session or probe on an account that isn't `main`:
+    /// without the home ones a CLI keeps in its own folder (`~/.claude`,
+    /// `~/.codex`), which are an account's (main's) own, not another's. The
+    /// repository's, and the shared home `~/.agents` ones, stay.
+    pub fn for_other_account(mut self) -> Self {
+        self.skills.retain(|s| s.scope != "home" || s.kind == "agents");
+        self
+    }
+
     /// From `provider.probe-project`'s arguments (`[cwd, json]`). `None`
     /// from an app that sends no skills, or a list that won't read.
     pub fn from_probe(args: &[String]) -> Option<Self> {
@@ -1319,6 +1400,40 @@ persist!(PeerMessage { pid, from, name, body, handback });
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn another_account_gets_no_clis_home_skills() {
+        let skill = |name: &str, kind: &str, scope: &str| ImportedSkill {
+            name: name.into(),
+            kind: kind.into(),
+            scope: scope.into(),
+            path: format!("/Users/me/{name}"),
+            ..ImportedSkill::default()
+        };
+        let all = ImportedSkills {
+            skills: vec![
+                skill("repo-claude", "claude", "repo"),
+                skill("home-claude", "claude", "home"),
+                skill("home-codex", "codex", "home"),
+                skill("home-agents", "agents", "home"),
+            ],
+            ..ImportedSkills::default()
+        };
+        let names: Vec<String> =
+            all.for_other_account().skills.into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["repo-claude", "home-agents"]);
+    }
+
+    #[test]
+    fn a_probe_names_its_account_third() {
+        let args = |third: &str| vec!["/Users/me/app".to_owned(), String::new(), third.to_owned()];
+        let got = ProbeAccount::from_probe(&args(r#"{"account":"work","revision":3}"#));
+        assert_eq!(got, Some(ProbeAccount { account: "work".into(), revision: 3 }));
+        // No third argument, an empty account, or not JSON: none.
+        assert_eq!(ProbeAccount::from_probe(&args("")[..2]), None);
+        assert_eq!(ProbeAccount::from_probe(&args(r#"{"account":"","revision":3}"#)), None);
+        assert_eq!(ProbeAccount::from_probe(&args("work")), None);
+    }
+
     use super::*;
 
     #[test]

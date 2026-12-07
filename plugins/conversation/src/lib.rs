@@ -783,8 +783,12 @@ impl Conversation {
             Interest::all(Topic::Mentionables),
             // The Session section's model.
             Interest::all(Topic::Models),
-            // Paired computers' state and names (header badge, offline/sync banners).
-            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+            // Paired computers' state and names (header badge, offline/sync
+            // banners), and providers' accounts (the header's badge).
+            Interest::channels([
+                hal_sdk::remote::SERVERS_CHANNEL,
+                hal_sdk::agent::ACCOUNTS_CHANNEL,
+            ]),
         ];
         if has_remote {
             // `remote_computers()` (for the `unknown` / "Not recognised" flag),
@@ -807,7 +811,8 @@ fn subscribe_header_view(view: &ViewInfo, thread: Option<&str>, ids: &BTreeSet<S
         Interest::all(Topic::Views),
         Interest::all(Topic::Keybindings),
         Interest::all(Topic::Plugins),
-        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+        // The account badge.
+        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, hal_sdk::agent::ACCOUNTS_CHANNEL]),
     ];
     if is_remote {
         // The computer's state, and its drawer sections (`computer-panels`).
@@ -831,7 +836,8 @@ fn subscribe_view(view: &ViewInfo, thread: Option<&str>) {
         Interest::all(Topic::Plugins),
         Interest::all(Topic::Mentionables),
         Interest::all(Topic::Models),
-        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+        // The Session section's account.
+        Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, hal_sdk::agent::ACCOUNTS_CHANNEL]),
     ];
     if is_remote {
         // The computer's state, and its drawer sections (`computer-panels`).
@@ -3268,6 +3274,7 @@ impl Conversation {
                 )
             })
             .when_some(mark.filter(|_| !tiny), El::child)
+            .when_some(account_mark(&info).filter(|_| !tiny), El::child)
             .when(info.needs_input, |d| {
                 d.child(thread_need_mark(input_need(&info.id, info.pending_question)))
             })
@@ -3311,6 +3318,33 @@ impl Conversation {
             .when_some(floating, |d, floating| d.child(floating));
         row.child(controls)
     }
+}
+
+/// The header's account badge: the thread's account where its provider has
+/// several, or it was removed ("Claude Code · Work (removed)" on hover).
+/// This computer's accounts only.
+fn account_mark(info: &ThreadInfo) -> Option<El> {
+    if hal_sdk::is_remote(&info.id) {
+        return None;
+    }
+    let provider = host::thread_provider(&info.id);
+    let shown = hal_sdk::accounts::shown(
+        info.account.as_ref(),
+        provider.as_deref(),
+        &hal_sdk::accounts::views(),
+    )?;
+    let whose = provider
+        .as_deref()
+        .and_then(|p| host::providers().into_iter().find(|i| i.id == p))
+        .map_or_else(String::new, |p| format!("{} · ", p.name));
+    Some(
+        div()
+            .flex_none()
+            .flex_row()
+            .items_center()
+            .tooltip(format!("{whose}{}", shown.label()))
+            .child(hal_sdk::accounts::badge(&shown)),
+    )
 }
 
 // ---- Tool details -------------------------------------------------------------------

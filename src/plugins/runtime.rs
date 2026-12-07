@@ -47,8 +47,12 @@ const MAX_MEMORY: u64 = 1 << 30;
 #[derive(Debug)]
 pub enum Effect {
     EnsureProject(PathBuf),
-    ProbeCommands(PathBuf, String),
-    ProjectCommands(PathBuf, u64, Vec<crate::agent::CommandInfo>, Vec<String>),
+    /// (folder, provider, account: none for what `project::account_key`
+    /// resolves).
+    ProbeCommands(PathBuf, String, Option<String>),
+    /// (folder, provider generation, account, commands, skills): a probe's
+    /// report, for the account it named.
+    ProjectCommands(PathBuf, u64, Option<String>, Vec<crate::agent::CommandInfo>, Vec<String>),
     SelectThread(String),
     NewThread(Option<String>),
     /// A new thread for a pane of its own (never one already on screen).
@@ -106,6 +110,9 @@ pub enum Effect {
     SetModel(String, Option<String>, Option<String>, crate::thread::Handover),
     /// Ack a provider's accounts (`agent::accounts::send_ack`).
     AccountsAck(crate::agent::accounts::Ack),
+    /// A change to a provider's own accounts the user asked for in its
+    /// Settings panel, checked as theirs: (provider, change).
+    ChangeAccounts(String, crate::agent::accounts::settings::Change),
     SetEffort(String, Option<String>),
     RenameThread(String, String),
     SetThreadBackground(String, bool),
@@ -224,7 +231,6 @@ pub enum Effect {
     SetPluginEnabled(String, bool),
     RecheckRequirements,
     SetPluginLiveReload(String, bool),
-    ClaudeConfigChanged,
     /// A provider plugin said what it offers: models may have changed.
     ProvidersChanged {
         readiness_changed: bool,

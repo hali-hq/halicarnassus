@@ -364,8 +364,16 @@ pub fn get(cx: &App) -> Entity<AppState> {
     cx.global::<AppStateHandle>().0.clone()
 }
 
+/// The app state, if there is one yet (tests without it).
+pub fn try_get(cx: &App) -> Option<Entity<AppState>> {
+    cx.try_global::<AppStateHandle>().map(|h| h.0.clone())
+}
+
 /// Notify threads waiting on provider readiness after plugins or providers change.
 pub fn providers_changed(cx: &mut App) {
+    // Whatever changed, a process may be on an old login now: worked out
+    // again from each process's own (after this, as threads update).
+    cx.defer(crate::agent::accounts::retire_stale);
     let Some(state) = cx.try_global::<AppStateHandle>().map(|h| h.0.clone()) else {
         return;
     };
@@ -389,6 +397,12 @@ impl AppState {
         // place, unless a project was asked for.
         let remote = explicit_project.is_none().then(crate::handoff::take_remote_active).flatten();
         Self::new_with(explicit_project, index, remote, cx)
+    }
+
+    /// An empty state, with nothing restored (tests).
+    #[cfg(test)]
+    pub fn empty_for_test(cx: &mut Context<Self>) -> Self {
+        Self::new_with(None, Index::default(), None, cx)
     }
 
     /// [`AppState::new`], with the remote thread the user was in before a
@@ -2337,6 +2351,9 @@ impl AppState {
         self.group_mut(pix).threads.retain(|t| t != &thread);
         self.group_mut(pix).pinned.retain(|p| p != id);
         thread.update(cx, |t, cx| t.interrupt(cx)).ok();
+        // Its process no longer holds its provider's starts back.
+        let gone = id.to_owned();
+        cx.defer(move |cx| crate::agent::accounts::forget_stale_thread(&gone, cx));
         self.revs.remove(id);
         cx.emit(AppEvent::ThreadDeleted(id.to_owned()));
         if self.active.as_ref() == Some(&thread) {
@@ -2538,7 +2555,7 @@ impl AppState {
         let now = store::now_unix();
         let mut ended = false;
         for thread in self.all_threads() {
-            ended |= thread.update(cx, |thread, _| thread.end_if_idle(timeout, now));
+            ended |= thread.update(cx, |thread, cx| thread.end_if_idle(timeout, now, cx));
         }
         if ended {
             self.schedule_save(cx);

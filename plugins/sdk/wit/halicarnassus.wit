@@ -1597,8 +1597,8 @@ interface types {
         /// Running in the background (see `thread-summary.background`).
         background: bool,
         /// The provider account it's bound to (Claude Code and Codex only),
-        /// once it's bound. None for other providers, and for a draft that
-        /// hasn't bound yet.
+        /// or the one a draft was set to. None for other providers, and for
+        /// a draft that named none (it starts on the provider's default).
         account: option<account-ref>,
     }
 
@@ -2573,6 +2573,12 @@ interface host {
     /// optional `provider.probe-project` method for a registered project or
     /// live thread folder.
     agent-project-commands: func(cwd: string, commands: list<slash-command>, skills: list<string>) -> result<_, string>;
+    /// `agent-project-commands` for one of your accounts: the one a
+    /// `provider.probe-project` named (its third argument, JSON
+    /// `{"account", "revision"}`), so each account's threads in a folder see
+    /// that account's list. A provider that keeps accounts reports with
+    /// this; plain `agent-project-commands` counts as `main`'s.
+    agent-account-commands: func(cwd: string, account: string, commands: list<slash-command>, skills: list<string>) -> result<_, string>;
     /// Fuzzy file search in a project (respects .gitignore). Relative paths.
     search-files: func(cwd: string, query: string, limit: u32) -> list<string>;
     /// Unix seconds.
@@ -2766,6 +2772,10 @@ interface host {
 
     // ---- UI ------------------------------------------------------------------
     focus-input: func(id: string);
+    /// Set input `id`'s text. One not drawn yet (a form opened in the same
+    /// render) starts with it if it's drawn within 2 s; after that it's
+    /// dropped. An id ending in `@<view id>` belongs to that view: it goes
+    /// when the view does.
     set-input-text: func(id: string, text: string);
     /// Replace a byte range of an input's text; the cursor lands after it.
     replace-input-range: func(id: string, start: u32, end: u32, text: string);
@@ -3312,12 +3322,32 @@ interface host {
     /// Compatibility for hal.claude. The old enable switch and validated config
     /// folder (for resuming sessions across a config change), without discovery.
     legacy-claude-settings: func() -> tuple<bool, option<string>>;
-    /// Choose the Claude config folder (none or "": the default; `~` is
-    /// expanded). It must exist. Threads keep working: a thread's session is
-    /// copied into the new folder when it next resumes. Running turns finish
-    /// in the old one. Needs the "process" capability (Claude runs that
-    /// folder's hooks), except for built-ins.
+    /// Retired: always refuses. Claude Code keeps accounts, and an
+    /// account's folder changes only in Settings → Claude Code → Accounts.
+    /// Kept so older plugins still link.
     set-claude-config-dir: func(dir: option<string>) -> result<_, string>;
+    /// Change your own accounts (a provider that keeps accounts: Claude Code
+    /// and Codex), as the user asked in your Settings panel: only for their
+    /// own click or key there, in this window (never `hal` input, a call made
+    /// for another plugin, or a phone's or paired computer's view), and only
+    /// exactly what they confirmed. `op`: `["add", name, folder]`,
+    /// `["rename", id, name]`, `["default", id]`, or, to recover a held list
+    /// (`account-recovery`), `["restore", revision]` or `["reset",
+    /// main-folder]`, or, while main is the only account, `["main-folder",
+    /// folder]`. Carried out after your call returns (a folder is
+    /// checked off the main thread first); the outcome comes back as your
+    /// `provider.accounts-done` method, `[op, error]` (no error: done),
+    /// which only the host calls. A list the host hands over to recover
+    /// lifts your hold only once you publish it, after your storage commit
+    /// answered; `["unkept"]` (no gesture needed: it only gives up) says the
+    /// commit failed, so the recovery waits for nothing more.
+    change-accounts: func(op: list<string>) -> result<_, string>;
+    /// Why the app holds your accounts, if it does (it can't tell whose login
+    /// a folder is), with what it last knew of them: JSON `{"reason",
+    /// "known": {revision, default, list, removed} or null, "main"}`, `main`
+    /// being the folder an empty `dir` names. None when nothing is held.
+    /// Only for a provider that keeps accounts, about its own.
+    account-recovery: func() -> option<string>;
     /// Whether sessions write the prompt cache with the 1-hour lifetime
     /// instead of 5 minutes (on by default). 1-hour writes cost 2x input
     /// instead of 1.25x, but an idle thread stays cheap to come back to.

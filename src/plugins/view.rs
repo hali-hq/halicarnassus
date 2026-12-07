@@ -703,7 +703,12 @@ impl PluginView {
         if !crate::computers::ids::is_remote(&plugin) {
             interests::view_mounted(view_id, &plugin, cx);
         }
-        cx.on_release(move |_, cx| interests::forget_view(view_id, cx)).detach();
+        let owner = plugin.clone();
+        cx.on_release(move |_, cx| {
+            interests::forget_view(view_id, cx);
+            super::inputs::forget_view(&owner, view_id, cx);
+        })
+        .detach();
         let record = ViewRecord {
             id: view_id,
             plugin: plugin.clone().into(),

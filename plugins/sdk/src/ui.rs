@@ -778,6 +778,7 @@ pub fn menu_trigger(label: impl Into<String>) -> MenuTrigger {
 pub struct MenuTrigger {
     label: String,
     icon_name: Option<String>,
+    badge: Option<El>,
     suffix: Option<String>,
     color: Option<String>,
     font_family: Option<String>,
@@ -796,6 +797,7 @@ impl MenuTrigger {
         Self {
             label: label.into(),
             icon_name: None,
+            badge: None,
             suffix: None,
             color: None,
             font_family: None,
@@ -812,6 +814,13 @@ impl MenuTrigger {
     /// Leading icon (14px, colored with the trigger's color).
     pub fn icon(mut self, name: impl Into<String>) -> Self {
         self.icon_name = Some(name.into());
+        self
+    }
+
+    /// A small element drawn right after the leading icon (e.g. an
+    /// account's initials badge, [`crate::accounts::badge`]).
+    pub fn badge(mut self, badge: Option<El>) -> Self {
+        self.badge = badge;
         self
     }
 
@@ -946,6 +955,9 @@ impl MenuTrigger {
                 None => text_color.as_str(),
             };
             el = el.child(icon(&name).size(14.).text_color(icon_color).flex_none());
+        }
+        if let Some(badge) = self.badge {
+            el = el.child(badge);
         }
 
         if !self.label.is_empty() {

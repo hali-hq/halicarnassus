@@ -38,9 +38,14 @@ const HOST_EVENTS_ONLY: &[(&str, &str)] = &[
          reach the provider only by call_as_host (Local), and redraw through \
          providers_changed; Settings' add goes as the host's reserved call",
     ),
+    (
+        "src/agent/accounts/settings.rs",
+        "Settings' account changes: the user's own gesture is checked when the provider's panel \
+         asks, before the effect; the change and its outcome reach that provider only by \
+         call_as_host",
+    ),
     ("src/agent/utility.rs", "titling a thread: no plugin decision"),
     ("src/app_state.rs", "the app's own state: reaches plugins as host events"),
-    ("src/claude/config_dir.rs", "Claude's config folders found: a Settings redraw only"),
     ("src/data_folder.rs", "the profile reset prompt: the host's own"),
     ("src/dev.rs", "test hooks"),
     ("src/dev_terminals.rs", "the app's own terminal windows: no plugin decision"),

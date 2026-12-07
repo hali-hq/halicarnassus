@@ -672,7 +672,7 @@ fn effect_paths(effect: &Effect) -> Vec<&str> {
     }
     match effect {
         Effect::EnsureProject(p)
-        | Effect::ProbeCommands(p, _)
+        | Effect::ProbeCommands(p, ..)
         | Effect::ProjectCommands(p, ..)
         | Effect::MoveProject(p, _)
         | Effect::RemoveProject(p)

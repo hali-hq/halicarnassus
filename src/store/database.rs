@@ -212,6 +212,32 @@ pub fn required_features() -> Result<Vec<String>> {
     })
 }
 
+/// Every account id a saved thread names, whichever its provider: the one
+/// it's bound to, and any its history keeps (`account` or `…_account`, at
+/// any depth: past sessions a fork goes back to, archived threads too).
+/// Ids a recovered list keeps as removed, so none names another login
+/// (`agent::accounts::settings`). A row that can't be read fails it. Call
+/// off the main thread.
+pub fn bound_accounts() -> Result<std::collections::BTreeSet<String>> {
+    block_on(async { bound_accounts_in(database()?).await })
+}
+
+async fn bound_accounts_in(db: &Database) -> Result<std::collections::BTreeSet<String>> {
+    let conn = db.connect()?;
+    let mut rows = conn
+        .query(
+            "SELECT DISTINCT j.value FROM threads, json_tree(threads.metadata) AS j \
+             WHERE j.type = 'text' AND (j.key = 'account' OR j.key LIKE '%\\_account' ESCAPE '\\')",
+            (),
+        )
+        .await?;
+    let mut ids = std::collections::BTreeSet::new();
+    while let Some(row) = rows.next().await? {
+        ids.insert(row.get::<String>(0)?);
+    }
+    Ok(ids)
+}
+
 async fn record_requirement(db: &Database, key: &str) -> Result<()> {
     let conn = writer(db).await?;
     conn.execute("INSERT INTO settings VALUES (?, '1') ON CONFLICT(key) DO NOTHING", [key]).await?;
@@ -1684,6 +1710,40 @@ mod tests {
             assert!(old.unwrap_err().to_string().contains("accounts"));
             drop(db);
             open(&dir).await.expect("this build supports accounts");
+        });
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_accounts_threads_are_bound_to_are_listed() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let thread = |id: &str, account: serde_json::Value| {
+            let doc = json!({"id":id,"cwd":"/test","mode":"Ask","total_cost":0.0,"created_at":1,
+                "updated_at":2,"account":account,"items":[]});
+            ThreadWrite::new(id.into(), serde_json::to_vec(&doc).unwrap())
+        };
+        block_on(async {
+            let (db, _, _) = open(&dir).await.unwrap();
+            // Handed over from Old to another provider: only its past
+            // session names it (a fork from before goes back to it).
+            let handed = ThreadWrite::new(
+                "e".into(),
+                serde_json::to_vec(&json!({"id":"e","cwd":"/test","mode":"Ask","total_cost":0.0,
+                    "created_at":1,"updated_at":2,"account":null,"items":[],
+                    "past_sessions":[{"provider":"hal.claude","session":"s1","account":"old"}],
+                    "awaited_account":"queued"}))
+                .unwrap(),
+            );
+            let writes = [
+                thread("a", json!("work")),
+                thread("b", json!("work")),
+                thread("c", json!("personal")),
+                thread("d", serde_json::Value::Null),
+                handed,
+            ];
+            commit(&db, &writes.iter().collect::<Vec<_>>(), &[], None).await.unwrap();
+            let ids: Vec<String> = bound_accounts_in(&db).await.unwrap().into_iter().collect();
+            assert_eq!(ids, ["old", "personal", "queued", "work"]);
         });
         fs::remove_dir_all(dir).unwrap();
     }

@@ -67,6 +67,9 @@ thread_local! {
     /// The plugin a click, key or command is being delivered to, while it
     /// is: see [`user_event_for`].
     static USER_EVENT: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The input event being delivered, and the view it came in: see
+    /// [`delivered`].
+    static DELIVERED: RefCell<Option<Rc<Delivered>>> = const { RefCell::new(None) };
 }
 
 /// The plugin an input event (a click, a key, a command: not a timer, a
@@ -81,17 +84,51 @@ pub fn user_event_for() -> Option<String> {
     USER_EVENT.with_borrow(Clone::clone)
 }
 
+/// An input event being delivered ([`delivering_in`]): what it was, and
+/// the view it came in (by id, as the screen has it), if any.
+#[derive(Debug)]
+pub struct Delivered {
+    pub view: Option<u64>,
+    pub event: t::UiEvent,
+}
+
+/// The input event being delivered to [`user_event_for`]'s plugin right
+/// now, with its view: host-owned evidence of what the user clicked or
+/// typed, and where.
+pub fn delivered() -> Option<Rc<Delivered>> {
+    DELIVERED.with_borrow(Clone::clone)
+}
+
+/// [`delivering`] `event`, an input event in `view`, to `plugin`
+/// ([`delivered`]). Only a click's action and a field's submit are kept:
+/// nothing reads the others, and a text change carries a whole draft.
+pub fn delivering_in<R>(
+    plugin: &str,
+    view: Option<u64>,
+    event: &t::UiEvent,
+    f: impl FnOnce() -> R,
+) -> R {
+    let kept = matches!(event, t::UiEvent::Action(_) | t::UiEvent::InputSubmit(_))
+        .then(|| Rc::new(Delivered { view, event: event.clone() }));
+    delivering(Some(plugin), || {
+        DELIVERED.set(kept);
+        f()
+    })
+}
+
 /// Run `f` delivering an input event to `plugin` ([`user_event_for`]), or
 /// some other event (`None`), as it was again afterwards.
 pub fn delivering<R>(plugin: Option<&str>, f: impl FnOnce() -> R) -> R {
-    /// Puts it back even if `f` unwinds.
-    struct Reset(Option<String>);
+    /// Puts both back even if `f` unwinds.
+    struct Reset(Option<String>, Option<Rc<Delivered>>);
     impl Drop for Reset {
         fn drop(&mut self) {
             USER_EVENT.set(self.0.take());
+            DELIVERED.set(self.1.take());
         }
     }
-    let _reset = Reset(USER_EVENT.replace(plugin.map(str::to_owned)));
+    // Only [`delivering_in`] says what the event was.
+    let _reset = Reset(USER_EVENT.replace(plugin.map(str::to_owned)), DELIVERED.take());
     f()
 }
 

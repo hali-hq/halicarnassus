@@ -96,6 +96,10 @@ impl UserEvent {
 
 /// The list, this load's challenge and what the host acked.
 #[derive(Debug, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "dirty, unreadable, lost and staged_kept are independent: any mix can hold"
+)]
 pub(super) struct Registry {
     saved: Accounts,
     challenge: String,
@@ -117,6 +121,126 @@ pub(super) struct Registry {
     /// ([`hal_sdk::KV_UNREADABLE`]): the handshake says so, and the host
     /// takes the rebuilt list only where main's folder is the one it knew.
     lost: bool,
+    /// A list handed over whole ([`Self::replace`]), waiting to be on disk
+    /// before it's taken: until then the list as it was goes on.
+    staged: Option<Staged>,
+    /// A list staged in an earlier load is in storage ([`STAGED`]) and no
+    /// commit of this load has taken it: it may be on disk while the list
+    /// beside it is older (a crash before that was written), so neither is
+    /// published ([`Self::unusable`]) until one is.
+    staged_kept: bool,
+}
+
+/// What [`Registry::restage`] found of a list staged in an earlier load.
+#[derive(Debug, PartialEq, Eq)]
+enum Restage {
+    /// None was waiting.
+    Nothing,
+    /// Waited on again: its commit's action, to commit again.
+    Commit(String),
+    /// One is there and can't be read: held, and the save it belonged to
+    /// is over, unkept.
+    Unreadable,
+}
+
+/// A list handed over whole, waiting on its storage commit. It's kept in
+/// storage of its own ([`STAGED`]), never in the list's: storage carried
+/// over to a reloaded instance, or one the app couldn't write, may hold it
+/// without it being on disk, so only a commit answered in this load takes
+/// it ([`Registry::load`] commits it again).
+#[derive(Debug)]
+struct Staged {
+    accounts: Accounts,
+    /// Its commit's action ([`REPLACED`]).
+    token: String,
+    /// Handed over in this load (a change the user just made here), not
+    /// one waited on again from an earlier load: Settings shows it saving.
+    here: bool,
+}
+
+/// Where a list handed over whole waits for its commit ([`Staged`]).
+const STAGED: &str = "accounts-staged";
+
+/// The storage commit's action a list handed over whole waits on
+/// (`accounts-replaced:<revision>`).
+pub(super) const REPLACED: &str = "accounts-replaced:";
+
+/// Why a session on an account removed since takes no more turns.
+pub(super) const NOT_LIVE: &str = "This thread's Claude Code account was removed, or can't be \
+     used now: choose where it goes on.";
+
+/// A stored list (the list, or one staged), checked as a whole: the
+/// decoder fills in what's missing and drops rows it can't read, so `{}`
+/// would read as a list of nothing, and a damaged row as one account
+/// fewer. Every field is there with its type, every row (live and
+/// removed) reads whole with an id, `main` is listed or removed (another
+/// account replaced it), and the default is listed. `None`: it can't be
+/// read, and nothing in it is taken.
+fn stored_list(json: &str) -> Option<Accounts> {
+    let value = Value::parse(json)?;
+    let fields = value.as_object()?;
+    let field = |key: &str| fields.get(key);
+    let revision = field("revision")?.as_f64()?;
+    if revision < 0.0 || revision.fract() != 0.0 {
+        return None;
+    }
+    field("default")?.as_str()?;
+    let optional = |key: &str, ok: fn(&Value) -> bool| field(key).is_none_or(ok);
+    if !optional("used", |v| v.as_bool().is_some())
+        || !optional("api", |v| v.as_f64().is_some())
+        || !optional("challenge", |v| v.as_str().is_some())
+    {
+        return None;
+    }
+    let rows = |key: &str, row: fn(&BTreeMap<String, Value>) -> bool| -> Option<()> {
+        let items = match field(key) {
+            Some(items) => items.as_array()?,
+            None if key == "removed" => return Some(()),
+            None => return None,
+        };
+        items.iter().all(|item| item.as_object().is_some_and(row)).then_some(())
+    };
+    rows("list", |row| {
+        has_id(row)
+            && row.get("dir").and_then(Value::as_str).is_some()
+            && is_text(row, "name")
+            && is_text(row, "initials")
+            && row.get("env_auth").is_none_or(|v| v.as_bool().is_some())
+    })?;
+    rows("removed", |row| has_id(row) && is_text(row, "name"))?;
+    Accounts::from_json(&value)
+        .filter(ids_unique)
+        .filter(|a| a.list.iter().any(|x| x.id == MAIN) || a.removed.iter().any(|r| r.id == MAIN))
+        .filter(|a| a.list.iter().any(|x| x.id == a.default))
+}
+
+/// A stored row's id is there, and one an account can have.
+fn has_id(row: &BTreeMap<String, Value>) -> bool {
+    row.get("id").and_then(Value::as_str).is_some_and(valid_id)
+}
+
+/// `[a-z0-9][a-z0-9-]{0,31}`: what [`slug`] makes, and the host takes.
+fn valid_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.first().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes.len() <= 32
+        && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// Every id in `list`, live and removed, is one an account can have, and
+/// none is there twice: the host refuses a list otherwise.
+fn ids_unique(list: &Accounts) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    list.list
+        .iter()
+        .map(|a| a.id.as_str())
+        .chain(list.removed.iter().map(|r| r.id.as_str()))
+        .all(|id| valid_id(id) && seen.insert(id))
+}
+
+/// A stored row's `key`, if there, is text.
+fn is_text(row: &BTreeMap<String, Value>, key: &str) -> bool {
+    row.get(key).is_none_or(|v| v.as_str().is_some())
 }
 
 impl Registry {
@@ -132,11 +256,34 @@ impl Registry {
         if registry.unreadable {
             host::log("[claude] the stored accounts can't be read: left as they are");
         }
-        // An older build (or the legacy folder setting) moved the folder
-        // meanwhile: while there's only ever been `main`, it's main's.
-        registry.adopt_config_dir(&config_dir);
+        // `config-dir` is read once, at the first load, for main's folder
+        // (§4: an account's folder is fixed, and only the user moves Main,
+        // in Settings): one an older build wrote since is put back below.
+        // A list handed over before this load, not known to be on disk:
+        // committed again, and taken only once that's answered.
+        match registry.restage(host::kv_get(STAGED).as_deref()) {
+            Restage::Nothing => {}
+            Restage::Commit(token) => host::kv_commit(&token),
+            // No commit will answer for it: a save the host waits on ends
+            // here, and Settings offers the recovery instead of "Saving…".
+            Restage::Unreadable => tell_unkept(),
+        }
         registry.store();
         registry
+    }
+
+    /// Wait again on `stored`, a list handed over whole in an earlier load
+    /// ([`STAGED`]): its commit's action, to commit again. One that can't
+    /// be read may still be the list on disk, so it stays as it is and
+    /// everything is held ([`Self::staged_kept`]) until Restore or Start
+    /// over replaces it.
+    fn restage(&mut self, stored: Option<&str>) -> Restage {
+        let Some(stored) = stored else { return Restage::Nothing };
+        self.staged_kept = true;
+        let Some(accounts) = stored_list(stored) else { return Restage::Unreadable };
+        let token = format!("{REPLACED}{}", accounts.revision);
+        self.staged = Some(Staged { accounts, token: token.clone(), here: false });
+        Restage::Commit(token)
     }
 
     /// What the storage holds: the list (`stored`), whether
@@ -163,45 +310,13 @@ impl Registry {
     /// first load writes the migrated one. One that can't be read isn't
     /// written over ([`Self::unreadable`]).
     fn from_stored(stored: Option<&str>, config_dir: &str) -> Self {
-        let parsed = stored.map(|json| {
-            Value::parse(json)
-                .and_then(|v| Accounts::from_json(&v))
-                // `main` listed, or removed (another account replaced it).
-                .filter(|a| {
-                    a.list.iter().any(|x| x.id == MAIN) || a.removed.iter().any(|r| r.id == MAIN)
-                })
-                .filter(|a| a.list.iter().any(|x| x.id == a.default))
-        });
+        let parsed = stored.map(stored_list);
         let (saved, dirty, unreadable) = match parsed {
             None => (migrate(config_dir), true, false),
             Some(Some(saved)) => (saved, false, false),
             Some(None) => (migrate(config_dir), false, true),
         };
         Self { saved, challenge: challenge(), dirty, unreadable, ..Self::default() }
-    }
-
-    /// While only `main` has ever existed, the legacy folder setting
-    /// (`config-dir`, which Settings' folder picker writes) is main's
-    /// folder: adopt a change to it as a new revision. Whether it did.
-    pub(super) fn adopt_config_dir(&mut self, config_dir: &str) -> bool {
-        if self.used() || self.unreadable {
-            return false;
-        }
-        let Some(main) = self.saved.list.iter_mut().find(|a| a.id == MAIN) else { return false };
-        if main.dir == config_dir {
-            return false;
-        }
-        config_dir.clone_into(&mut main.dir);
-        self.changed();
-        true
-    }
-
-    /// [`Self::adopt_config_dir`] with what kv `config-dir` says now, then
-    /// written.
-    pub(super) fn config_changed(&mut self) {
-        if self.adopt_config_dir(&host::kv_get(CONFIG_DIR).unwrap_or_default()) {
-            self.store();
-        }
     }
 
     /// Write what changed: the list, `accounts_used` and `config-dir`.
@@ -215,7 +330,8 @@ impl Registry {
         if self.unreadable {
             return;
         }
-        if self.dirty {
+        // Not over a list waiting to be on disk.
+        if self.dirty && self.staged.is_none() {
             save(&self.saved);
             self.dirty = false;
         }
@@ -245,13 +361,20 @@ impl Registry {
                 ..Accounts::default()
             };
         }
-        Accounts { challenge: self.challenge.clone(), lost: self.lost, ..self.saved.clone() }
+        // A list that's there but can't be read, with no used mark, is
+        // main rebuilt as much as lost storage is: the host takes it only on
+        // the folder it knew main on, and asks the user to confirm one when
+        // it knew none. What's stored stays as it is all the same.
+        let lost = self.lost || self.unreadable;
+        Accounts { challenge: self.challenge.clone(), lost, ..self.saved.clone() }
     }
 
     /// Accounts were used, and the list can't be read: whose login any
     /// folder is isn't known, so nothing runs.
+    /// Or a list handed over whole waits on its commit: the list as it was
+    /// may already be gone from disk, so the host holds until it's taken.
     fn unusable(&self) -> bool {
-        self.unreadable && self.used()
+        (self.unreadable && self.used()) || self.staged.is_some() || self.staged_kept
     }
 
     /// Whether more than one account has ever existed.
@@ -473,8 +596,10 @@ impl Registry {
     }
 
     /// [`hal_sdk::agent::ACCOUNTS_CHANGE`]'s `args`: `["add", name, folder]`, `["rename",
-    /// id, name]` or `["default", id]`. What it answers: the new account's
-    /// id for `add`, else nothing. Written at once; the caller publishes.
+    /// id, name]`, `["default", id]`, or `["replace", json]` (the user's
+    /// recovery of a held list in Settings: the list the host built). What
+    /// it answers: the new account's id for `add`, else nothing. Written at
+    /// once; the caller publishes.
     pub(super) fn change(&mut self, event: &UserEvent, args: &[String]) -> Result<String, String> {
         let answer = match args {
             [op, name, dir] if op == "add" => self.add(event, name, dir)?,
@@ -482,10 +607,214 @@ impl Registry {
                 self.rename(event, id, name).map(|()| String::new())?
             }
             [op, id] if op == "default" => self.make_default(event, id).map(|()| String::new())?,
-            _ => return Err("Expected add, rename or default.".into()),
+            [op, json] if op == "replace" => self.replace(event, json).map(|()| String::new())?,
+            _ => return Err("Expected add, rename, default or replace.".into()),
         };
         self.store();
         Ok(answer)
+    }
+
+    /// Take `json` (an [`Accounts`] list the host built from what it last
+    /// knew, main alone on the folder the user confirmed, or main on
+    /// another folder) as the list, for the user's recovery of a held list
+    /// (#466) or Main's folder: even over one that can't be read now, or
+    /// was lost. Its revision moves past both, and it's marked used, so the
+    /// host takes it over the one it held. It's taken only once it's on
+    /// disk ([`Self::replaced`]): a list kept in memory alone would be
+    /// gone at the next load, and the one before back.
+    pub(super) fn replace(&mut self, _: &UserEvent, json: &str) -> Result<(), String> {
+        if self.staged.is_some() {
+            return Err("Claude Code's accounts are still being saved: try again.".into());
+        }
+        let accounts = self.replacement(json)?;
+        let staged = Accounts { challenge: String::new(), ..accounts.clone() };
+        host::kv_set(STAGED, Some(&staged.to_json().to_string()));
+        let token = format!("{REPLACED}{}", accounts.revision);
+        host::kv_commit(&token);
+        self.staged = Some(Staged { accounts, token, here: true });
+        Ok(())
+    }
+
+    /// What [`Self::replace`] would take `json` as, checked.
+    fn replacement(&self, json: &str) -> Result<Accounts, String> {
+        let list = Value::parse(json)
+            .and_then(|v| Accounts::from_json(&v))
+            .ok_or("That account list can't be read.")?;
+        if !ids_unique(&list) {
+            return Err("That account list names an account twice, or one with a bad id.".into());
+        }
+        let has_main =
+            list.list.iter().any(|a| a.id == MAIN) || list.removed.iter().any(|r| r.id == MAIN);
+        if !has_main || !list.list.iter().any(|a| a.id == list.default) {
+            return Err("That account list has no main account or no default.".into());
+        }
+        if list.list.iter().any(|a| {
+            a.dir.chars().any(char::is_control) || !(a.dir.is_empty() || a.dir.starts_with('/'))
+        }) {
+            return Err("That account list names a folder that can't be used.".into());
+        }
+        let revision = self.saved.revision.max(list.revision) + 1;
+        // Used as the host's list says, or this one: Main's folder moving
+        // alone leaves a list that never had a second account as it was.
+        let used = list.used || list.list.len() > 1 || !list.removed.is_empty() || self.saved.used;
+        Ok(Accounts {
+            api: ACCOUNTS_API,
+            revision,
+            challenge: String::new(),
+            used,
+            unusable: false,
+            lost: false,
+            ..list
+        })
+    }
+
+    /// The storage commit `token` was answered: the list waiting on it is
+    /// taken (written as the list, its staging dropped), or, if it couldn't
+    /// be written, dropped, and the host told the recovery is off (its
+    /// hold stays); the list as it was goes on. `None`: not the one waited
+    /// on, or not answered yet.
+    pub(super) fn replaced(&mut self, token: &str) -> Option<Result<(), String>> {
+        if self.staged.as_ref()?.token != token {
+            return None;
+        }
+        let answer = host::kv_commit_result(token)?;
+        let result = self.settle(answer);
+        // Kept while a list from an earlier load may be the one on disk.
+        if !self.staged_kept {
+            host::kv_set(STAGED, None);
+        }
+        match &result {
+            Ok(()) => save(&self.saved),
+            Err(_) => tell_unkept(),
+        }
+        Some(result)
+    }
+
+    /// [`Self::replaced`]'s outcome, given the commit's `answer`: why it
+    /// wasn't kept, if it wasn't.
+    fn settle(&mut self, answer: Result<(), String>) -> Result<(), String> {
+        let Some(staged) = self.staged.take() else { return Ok(()) };
+        if let Err(err) = answer {
+            host_log_unkept(&err);
+            return Err(format!(
+                "Claude Code's accounts couldn't be saved, so nothing changed: {err}"
+            ));
+        }
+        self.saved = staged.accounts;
+        self.staged_kept = false;
+        self.unreadable = false;
+        self.lost = false;
+        self.dirty = false;
+        // What was acked was another list.
+        self.acked = None;
+        self.enabled.clear();
+        self.held.clear();
+        Ok(())
+    }
+
+    /// Whether accounts were used and the stored list can't be read now:
+    /// nothing runs until the user recovers it in Settings.
+    pub(super) fn is_unusable(&self) -> bool {
+        self.unreadable_here()
+    }
+
+    /// Whether a list waits for its storage commit: nothing runs on it, and
+    /// messages to live sessions wait for it.
+    pub(super) fn staging(&self) -> bool {
+        self.staged.is_some()
+    }
+
+    /// Whether `id` is an account in the list now, and the list can run
+    /// anything: a session started on one removed since takes no turns.
+    pub(super) fn is_live(&self, id: &str) -> bool {
+        !self.unusable() && self.saved.list.iter().any(|a| a.id == id)
+    }
+
+    /// Main's folder and sign-in, if it's listed: where its sessions,
+    /// probes and usage run.
+    pub(super) fn main_identity(&self) -> Option<(String, bool)> {
+        self.saved.list.iter().find(|a| a.id == MAIN).map(|a| (a.dir.clone(), a.env_auth))
+    }
+
+    /// Whether a change the user just made here is waiting to be saved:
+    /// Settings shows the list and the change saving, not the hold the
+    /// host keeps meanwhile.
+    pub(super) fn saving(&self) -> bool {
+        self.staged.as_ref().is_some_and(|s| s.here)
+    }
+
+    /// Main and Work, `used`; or Main alone, never used (tests).
+    #[cfg(test)]
+    pub(super) fn listed_for_test(used: bool) -> Self {
+        let mut list = migrate("/Users/me/.claude");
+        if used {
+            list.used = true;
+            list.list.push(Account {
+                id: "work".into(),
+                name: "Work".into(),
+                initials: "W".into(),
+                dir: "/Users/me/.claude-work".into(),
+                env_auth: false,
+            });
+        }
+        Self::from_kv(Some(&list.to_json().to_string()), used, false, "/Users/me/.claude")
+    }
+
+    /// A registry saving a change made in this load (tests).
+    #[cfg(test)]
+    pub(super) fn saving_for_test() -> Self {
+        let mut r = Self::from_kv(None, false, false, "/Users/me/.claude");
+        let mut moved = migrate("/Users/me/.claude-other");
+        moved.revision = 2;
+        let accounts = r.replacement(&moved.to_json().to_string()).unwrap();
+        r.staged = Some(Staged { accounts, token: format!("{REPLACED}2"), here: true });
+        r
+    }
+
+    /// This registry with its save taken (tests).
+    #[cfg(test)]
+    pub(super) fn settled_for_test(mut self) -> Self {
+        assert_eq!(self.settle(Ok(())), Ok(()));
+        self
+    }
+
+    /// The list Settings can't show: one that can't be read, or one staged
+    /// in an earlier load (which list is on disk isn't known). A change
+    /// being saved in this load isn't one.
+    fn unreadable_here(&self) -> bool {
+        (self.unreadable && self.used()) || self.staged_kept
+    }
+
+    /// The list, for Settings: each account with its folder, whether it's
+    /// the default, and how it stands with the host.
+    pub(super) fn rows(&self) -> Vec<Row> {
+        if self.unreadable_here() {
+            return Vec::new();
+        }
+        self.saved
+            .list
+            .iter()
+            .map(|a| Row {
+                id: a.id.clone(),
+                name: a.name.clone(),
+                initials: a.initials.clone(),
+                dir: a.dir.clone(),
+                env_auth: a.env_auth,
+                default: a.id == self.saved.default,
+                state: if self.held.contains(&a.id) {
+                    RowState::Held
+                } else if self.enabled.contains(&a.id) {
+                    RowState::Ready
+                } else {
+                    RowState::Waiting
+                },
+            })
+            .collect()
+    }
+
+    /// Whether Settings can change the list now ([`Self::manageable`]).
+    pub(super) fn can_manage(&self) -> bool {
+        self.manageable().is_ok()
     }
 
     /// The list can change only once the host has taken it in: a host that
@@ -586,6 +915,31 @@ impl Registry {
     }
 }
 
+/// One account as Settings lists it ([`Registry::rows`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Row {
+    pub id: String,
+    pub name: String,
+    pub initials: String,
+    /// Its folder; empty for the one the app's environment names.
+    pub dir: String,
+    /// It keeps the app's environment's sign-in variables.
+    pub env_auth: bool,
+    pub default: bool,
+    pub state: RowState,
+}
+
+/// How an account stands with the app ([`Row::state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RowState {
+    /// Taken in: threads start on it.
+    Ready,
+    /// Not taken in yet (just added, or the app hasn't answered).
+    Waiting,
+    /// Its folder is another account's: nothing runs on it.
+    Held,
+}
+
 /// The first list: today's folder setting as `main`, the default.
 fn migrate(config_dir: &str) -> Accounts {
     Accounts {
@@ -610,6 +964,22 @@ fn migrate(config_dir: &str) -> Accounts {
 fn save(accounts: &Accounts) {
     let saved = Accounts { challenge: String::new(), ..accounts.clone() };
     host::kv_set(KV, Some(&saved.to_json().to_string()));
+}
+
+/// Tell the host a list handed over whole wasn't kept: the save it waits
+/// on is over, and Settings offers the recovery.
+fn tell_unkept() {
+    if let Err(err) = host::change_accounts(&["unkept".to_owned()]) {
+        host::log(&format!("[claude] couldn't say the list wasn't kept: {err}"));
+    }
+}
+
+/// Log that a list handed over whole wasn't kept (not in tests: no host).
+fn host_log_unkept(err: &str) {
+    #[cfg(not(test))]
+    host::log(&format!("[claude] the account list handed over wasn't saved: {err}"));
+    #[cfg(test)]
+    let _ = err;
 }
 
 /// A fresh challenge: 32 hex digits from the host's random seed.
@@ -813,10 +1183,12 @@ mod tests {
         // Unreadable: main only, nothing written, nothing managed.
         let mut r = Registry::from_stored(Some("{not json"), "/Users/me/.claude");
         assert!(r.unreadable && !r.dirty);
+        assert!(r.handshake().lost, "main rebuilt: the host checks it as lost storage");
         assert!(r.background().is_err(), "it waits for the ack");
         let args = [r.challenge.clone(), r.saved.revision.to_string()];
         r.ack(&args, &host()).unwrap();
-        assert!(r.background().is_ok(), "accounts never used: main's folder is main's");
+        assert!(r.background().is_ok(), "the host knew main on this folder: main's");
+        assert!(r.unreadable && !r.dirty, "nothing written over it");
         r.acked = None;
         r.saved.used = true;
         // Used: unusable. It lists nothing, takes no ack, and runs nothing,
@@ -885,7 +1257,6 @@ mod tests {
         assert!(!shake.unusable && !shake.used && shake.lost, "it says its storage was lost");
         assert_eq!(shake.list.len(), 1);
         assert!(r.background().is_err(), "until the host acks it");
-        assert!(!r.adopt_config_dir("/Users/me/.claude-other"), "nothing changes unacked");
         assert!(!r.dirty);
         // The host took it (main's folder is the one it knew): it's the
         // list now, written at the next store, and no longer lost.
@@ -902,20 +1273,30 @@ mod tests {
         assert!(!r.unreadable && r.used());
     }
 
-    /// Settings' legacy folder picker moves `main` while it's the only
-    /// account there's been, as a new revision; once a second existed,
-    /// never.
+    /// The legacy folder setting is read once, for main's folder at the
+    /// first load: one written since (an older build rolled back to) moves
+    /// nothing (§4), and main's folder is written back over it.
     #[test]
-    fn the_legacy_folder_setting_moves_main_until_accounts_are_used() {
+    fn the_legacy_folder_setting_is_read_only_at_the_first_load() {
+        let first = Registry::from_kv(None, false, false, "/Users/me/.claude-custom");
+        assert_eq!(first.launch_of(MAIN).dir, "/Users/me/.claude-custom");
+        let json = first.saved.to_json().to_string();
+        let later = Registry::from_kv(Some(&json), false, false, "/Users/me/.claude-other");
+        assert_eq!(later.launch_of(MAIN).dir, "/Users/me/.claude-custom");
+        assert_eq!(later.saved.revision, first.saved.revision);
+    }
+
+    /// A session on an account removed since takes no more turns, nor any
+    /// while the list can't run anything.
+    #[test]
+    fn only_a_listed_account_takes_turns() {
         let mut r = acked(registry());
-        assert!(r.adopt_config_dir("/Users/me/.claude-other"));
-        assert_eq!(r.saved.revision, 2);
-        assert_eq!(r.launch_of(MAIN).dir, "/Users/me/.claude-other");
-        assert!(!r.adopt_config_dir("/Users/me/.claude-other"), "no change");
-        let mut r = acked(r);
         r.add(&UserEvent::for_test(), "Work", "/Users/me/.claude-work").unwrap();
-        assert!(!r.adopt_config_dir("/Users/me/.claude-third"));
-        assert_eq!(r.launch_of(MAIN).dir, "/Users/me/.claude-other");
+        assert!(r.is_live(MAIN) && r.is_live("work"));
+        r.saved.list.retain(|a| a.id != "work");
+        assert!(!r.is_live("work") && r.is_live(MAIN));
+        r.staged_kept = true;
+        assert!(!r.is_live(MAIN), "held");
     }
 
     #[test]
@@ -939,6 +1320,238 @@ mod tests {
         assert!(UserEvent::from_host(&plugin).is_err());
         assert!(UserEvent::from_host(&thread).is_err());
         assert!(UserEvent::from_host(&host()).is_ok());
+    }
+
+    /// Settings' recovery (#466): an unreadable list that was used runs
+    /// nothing until the user restores the list the host knew, which is
+    /// then the list, ids and removed ids included, past both revisions.
+    #[test]
+    fn a_restored_list_replaces_one_that_cant_be_read() {
+        let mut r = Registry::from_kv(Some("not json"), true, false, "/Users/me/.claude");
+        assert!(r.is_unusable());
+        assert!(r.rows().is_empty());
+        let mut known = migrate("/Users/me/.claude");
+        known.revision = 9;
+        known.list.push(Account {
+            id: "work".into(),
+            name: "Work".into(),
+            initials: "W".into(),
+            dir: "/Users/me/.claude-work".into(),
+            env_auth: false,
+        });
+        known.removed.push(RemovedAccount { id: "old".into(), name: "Old".into() });
+        let json = known.to_json().to_string();
+        // Waiting on its storage commit: the list as it was goes on.
+        let stage = |r: &mut Registry, json: &str| {
+            let accounts = r.replacement(json)?;
+            let token = format!("{REPLACED}{}", accounts.revision);
+            r.staged = Some(Staged { accounts, token, here: true });
+            Ok::<(), String>(())
+        };
+        stage(&mut r, &json).unwrap();
+        assert!(r.is_unusable(), "not taken before it's on disk");
+        // Not written: nothing changes.
+        let kept = r.settle(Err("its storage couldn't be read".into()));
+        assert!(kept.unwrap_err().contains("nothing changed"));
+        assert!(r.is_unusable() && r.staged.is_none());
+        // Written: taken.
+        stage(&mut r, &json).unwrap();
+        assert_eq!(r.settle(Ok(())), Ok(()));
+        assert!(!r.is_unusable());
+        assert!(r.used());
+        assert_eq!(r.saved.revision, 10);
+        assert_eq!(r.rows().len(), 2);
+        assert_eq!(r.new_id("Old"), "old-2", "a removed id never comes back");
+        assert!(!r.acked(), "the host acks the new list");
+        // Not a list, or one with no main or default: refused.
+        assert!(r.replacement("[]").is_err());
+        let mut no_default = known.clone();
+        no_default.default = "gone".into();
+        assert!(r.replacement(&no_default.to_json().to_string()).is_err());
+        let mut relative = known;
+        relative.list[1].dir = "claude-work".into();
+        assert!(r.replacement(&relative.to_json().to_string()).is_err());
+    }
+
+    /// A list handed over in an earlier load (storage carried over to a
+    /// reload, or one the app couldn't write) isn't taken as it is: the
+    /// load waits on a commit of its own, and the list as it was goes on.
+    #[test]
+    fn a_list_staged_before_a_reload_waits_for_its_own_commit() {
+        let mut r = Registry::from_kv(None, false, false, "/Users/me/.claude");
+        let mut handed = migrate("/Users/me/.claude-other");
+        handed.revision = 4;
+        // The image a crash after a commit can leave: the old list beside
+        // the staged one. Neither is published until this load commits.
+        let restaged = r.restage(Some(&handed.to_json().to_string()));
+        assert_eq!(restaged, Restage::Commit(format!("{REPLACED}4")));
+        assert!(!r.saving(), "not a change made here: held, not saving");
+        assert!(r.handshake().unusable && r.handshake().list.is_empty(), "held, not the old list");
+        assert!(r.ack(&[r.challenge.clone(), "1".into()], &host()).is_err());
+        // Its commit failed: still held, the old list never comes back.
+        assert!(r.settle(Err("its storage can't be written".into())).is_err());
+        assert!(r.handshake().unusable && r.staged_kept);
+        // Committed in this load: taken.
+        assert!(matches!(r.restage(Some(&handed.to_json().to_string())), Restage::Commit(_)));
+        assert_eq!(r.settle(Ok(())), Ok(()));
+        let taken = r.handshake();
+        assert!(!taken.unusable);
+        assert_eq!(taken.list[0].dir, "/Users/me/.claude-other");
+        // Nothing waiting: nothing held.
+        let mut fresh = Registry::from_kv(None, false, false, "/Users/me/.claude");
+        assert_eq!(fresh.restage(None), Restage::Nothing);
+        assert!(!fresh.staged_kept);
+        assert!(!fresh.handshake().unusable);
+        // A staged list that can't be read may be the one on disk: held,
+        // the older list never published, until a recovery replaces it.
+        // No commit will answer for it, so the load says the save is over
+        // (`tell_unkept`): Settings shows the recovery, not "Saving…".
+        assert_eq!(fresh.restage(Some("not json")), Restage::Unreadable);
+        assert!(fresh.handshake().unusable && fresh.staged.is_none() && fresh.staged_kept);
+        assert!(!fresh.saving(), "not shown saving");
+        let mut main = migrate("/Users/me/.claude-confirmed");
+        main.revision = 7;
+        let json = main.to_json().to_string();
+        let accounts = fresh.replacement(&json).unwrap();
+        fresh.staged = Some(Staged { accounts, token: format!("{REPLACED}8"), here: true });
+        // A recovery begun here over it: shown saving, still held.
+        assert!(fresh.saving() && fresh.staged_kept && fresh.handshake().unusable);
+        assert_eq!(fresh.settle(Ok(())), Ok(()));
+        assert!(!fresh.handshake().unusable);
+    }
+
+    /// A staged value that's JSON but not a whole list (`{}`, or one
+    /// missing its accounts or default) can't be read either: held, kept,
+    /// and never committed over the active list. The same for the list.
+    #[test]
+    fn a_staged_value_that_isnt_a_whole_list_stays_held() {
+        // The active list: Main and Work, one removed.
+        let mut active = migrate("/Users/me/.claude");
+        active.revision = 3;
+        active.used = true;
+        active.list.push(Account {
+            id: "work".into(),
+            name: "Work".into(),
+            initials: "W".into(),
+            dir: "/Users/me/.claude-work".into(),
+            env_auth: false,
+        });
+        active.removed.push(RemovedAccount { id: "old".into(), name: "Old".into() });
+        let active_json = active.to_json().to_string();
+        let mut staged = active.clone();
+        staged.revision = 4;
+        let json = staged.to_json().to_string();
+        let Value::Object(fields) = Value::parse(&json).unwrap() else { panic!("an object") };
+        let with = |key: &str, value: Option<Value>| {
+            let mut kept = fields.clone();
+            match value {
+                Some(value) => kept.insert(key.to_owned(), value),
+                None => kept.remove(key),
+            };
+            Value::Object(kept).to_string()
+        };
+        // `list` with its second row (or one of its fields) damaged.
+        let row = |i: usize, damage: fn(&mut BTreeMap<String, Value>)| {
+            let mut list = fields["list"].as_array().unwrap().clone();
+            let Value::Object(mut item) = list[i].clone() else { panic!("a row") };
+            damage(&mut item);
+            list[i] = Value::Object(item);
+            with("list", Some(Value::Array(list)))
+        };
+        let mut no_main = staged;
+        no_main.list[0].id = "other".into();
+        no_main.default = "other".into();
+        for broken in [
+            "{}".to_owned(),
+            with("list", None),
+            with("default", None),
+            with("revision", None),
+            with("revision", Some(Value::String("4".into()))),
+            with("revision", Some(Value::Number(-1.0))),
+            with("used", Some(Value::String("yes".into()))),
+            with("removed", Some(Value::Array(vec![Value::Number(1.0)]))),
+            with("removed", Value::parse(r#"[{"id":"","name":"Old"}]"#)),
+            row(1, |r| *r = BTreeMap::new()),
+            row(1, |r| {
+                r.insert("id".into(), Value::Number(2.0));
+            }),
+            // Work damaged into a second Main, a bad id, Old both live and
+            // removed: the host would refuse each, after it was promoted.
+            row(1, |r| {
+                r.insert("id".into(), Value::String(MAIN.into()));
+            }),
+            row(1, |r| {
+                r.insert("id".into(), Value::String("Work Two".into()));
+            }),
+            row(1, |r| {
+                r.insert("id".into(), Value::String("old".into()));
+            }),
+            row(1, |r| {
+                r.remove("dir");
+            }),
+            row(1, |r| {
+                r.insert("env_auth".into(), Value::String("no".into()));
+            }),
+            no_main.to_json().to_string(),
+        ] {
+            let mut r = Registry::from_kv(Some(&active_json), true, false, "/Users/me/.claude");
+            assert_eq!(r.restage(Some(&broken)), Restage::Unreadable, "{broken}");
+            assert!(r.staged_kept && r.staged.is_none(), "{broken}");
+            assert!(r.handshake().unusable && r.rows().is_empty(), "{broken}");
+            assert_eq!(r.saved, active, "the active list as it was: {broken}");
+            let read = Registry::from_kv(Some(&broken), true, false, "/Users/me/.claude");
+            assert!(read.unreadable, "the list itself: {broken}");
+        }
+        // A second row that isn't an object at all.
+        let mut list = fields["list"].as_array().unwrap().clone();
+        list[1] = Value::Number(1.0);
+        let broken = with("list", Some(Value::Array(list)));
+        let mut r = Registry::from_kv(Some(&active_json), true, false, "/Users/me/.claude");
+        assert_eq!(
+            r.restage(Some(&broken)),
+            Restage::Unreadable,
+            "a row dropped is the list refused"
+        );
+        assert_eq!(r.saved, active);
+        let mut r = Registry::from_kv(Some(&active_json), true, false, "/Users/me/.claude");
+        assert!(matches!(r.restage(Some(&json)), Restage::Commit(_)), "a whole one is waited on");
+    }
+
+    /// A change made in this load keeps its rows in Settings while it
+    /// saves, held from the host all the same; one staged in an earlier
+    /// load shows none.
+    #[test]
+    fn a_change_saving_here_keeps_its_rows() {
+        let r = Registry::saving_for_test();
+        let mut moved = migrate("/Users/me/.claude-other");
+        moved.revision = 2;
+        assert!(r.saving() && !r.is_unusable());
+        let before = r.main_identity();
+        assert_eq!(before.clone().map(|(dir, _)| dir).as_deref(), Some("/Users/me/.claude"));
+        let taken = Registry::saving_for_test().settled_for_test();
+        assert_ne!(taken.main_identity(), before, "main moved: probes and usage start over");
+        assert_eq!(r.rows().len(), 1, "no flash of an empty list");
+        assert!(r.handshake().unusable, "the host waits for the commit");
+        let mut reloaded = Registry::from_kv(None, false, false, "/Users/me/.claude");
+        let restaged = reloaded.restage(Some(&moved.to_json().to_string()));
+        assert!(matches!(restaged, Restage::Commit(_)));
+        assert!(!reloaded.saving() && reloaded.is_unusable());
+        assert!(reloaded.rows().is_empty());
+    }
+
+    /// Main's folder moving while it's the only account leaves a list that
+    /// never had a second account unused: its threads resume as before.
+    #[test]
+    fn mains_folder_alone_doesnt_mark_accounts_used() {
+        let r = Registry::from_kv(None, false, false, "/Users/me/.claude");
+        let mut moved = migrate("/Users/me/.claude-other");
+        moved.revision = 2;
+        let taken = r.replacement(&moved.to_json().to_string()).unwrap();
+        assert!(!taken.used);
+        // A list with another account, or a removed one, is used.
+        let mut two = moved;
+        two.removed.push(RemovedAccount { id: "work".into(), name: "Work".into() });
+        assert!(r.replacement(&two.to_json().to_string()).unwrap().used);
     }
 
     #[test]

@@ -36,6 +36,18 @@ pub struct Inputs {
     /// view's elements are built, after that), and when: it gets the focus
     /// once it's created, if that's within [`PENDING_FOCUS`].
     pending_focus: Option<PendingFocus>,
+    /// Text set on inputs before they existed (a plugin opens a form with a
+    /// value and draws its box in the same render), and when: each input
+    /// starts with its own once it's created, if that's within
+    /// [`PENDING_FOCUS`]. Older entries are dropped as new ones come.
+    pending_texts: Vec<PendingText>,
+}
+
+/// Text waiting for its input to be created ([`set_text`]).
+struct PendingText {
+    key: (String, String),
+    at: Instant,
+    text: String,
 }
 
 /// Whether a focus asked for earlier is still wanted when it can be given
@@ -107,6 +119,38 @@ pub fn import(handed_over: Vec<InputHandoff>) {
     }
 }
 
+/// The text of `plugin`'s input `id`, if view `view` last drew it: what
+/// the user sees in that field.
+pub fn text_in_view(plugin: &str, id: &str, view: u64, cx: &App) -> Option<String> {
+    #[cfg(test)]
+    if let Some(text) = TEST_TEXTS.with_borrow(|texts| {
+        texts.iter().find(|(p, i, v, _)| p == plugin && i == id && *v == view).map(|t| t.3.clone())
+    }) {
+        return Some(text);
+    }
+    let entry = cx.try_global::<Inputs>()?.map.get(plugin, id)?;
+    let drawn = entry.view.as_ref().is_some_and(|v| v.record.id == view);
+    drawn.then(|| entry.entity.read(cx).text().to_owned())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Texts [`text_in_view`] answers with first (tests): (plugin, input,
+    /// view, text).
+    static TEST_TEXTS: std::cell::RefCell<Vec<(String, String, u64, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Have [`text_in_view`] answer `text` for `plugin`'s input `id` in `view`
+/// (tests); `None` clears them all.
+#[cfg(test)]
+pub fn set_text_for_test(entry: Option<(&str, &str, u64, &str)>) {
+    TEST_TEXTS.with_borrow_mut(|texts| match entry {
+        Some((p, i, v, t)) => texts.push((p.into(), i.into(), v, t.into())),
+        None => texts.clear(),
+    });
+}
+
 /// The input for `spec`, created on first use and kept in sync with it.
 pub fn get_or_create(
     plugin_id: &str,
@@ -126,12 +170,16 @@ pub fn get_or_create(
     let key = (plugin_id.to_owned(), spec.id.clone());
     let handed_over =
         RESTORED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
+    let set_before = take_pending_text(&key, cx);
     let entity = cx.new(|cx| {
         let mut input = TextInput::new(spec.placeholder.clone(), cx);
         input.configure(&spec.placeholder, &spec.intercept, spec.max_lines, cx);
         if let Some((text, cursor, spans)) = handed_over {
             input.restore(text, cursor);
             input.set_spans(spans, cx);
+        } else if let Some(text) = set_before {
+            let end = text.len();
+            input.restore(text, end);
         }
         input
     });
@@ -157,6 +205,15 @@ pub fn get_or_create(
         });
     }
     entity
+}
+
+/// The text set on `key` before it existed, if it was set within
+/// [`PENDING_FOCUS`].
+fn take_pending_text(key: &(String, String), cx: &mut App) -> Option<String> {
+    let pending = &mut cx.default_global::<Inputs>().pending_texts;
+    let at = pending.iter().position(|p| p.key == *key)?;
+    let pending = pending.swap_remove(at);
+    (pending.at.elapsed() < PENDING_FOCUS).then_some(pending.text)
 }
 
 /// The focus asked for `key` before it existed, if it's due now: asked
@@ -531,8 +588,38 @@ pub fn focus_last(cx: &mut App) -> Option<Entity<TextInput>> {
     Some(input)
 }
 
+/// `plugin`'s view `view` went away: so do its inputs of its own, those
+/// whose id names it (`<name>@<view>`, as the accounts forms' do), and
+/// what was waiting for them. Others may be drawn again elsewhere.
+pub fn forget_view(plugin: &str, view: u64, cx: &mut App) {
+    let suffix = format!("@{view}");
+    let Some(inputs) = cx.try_global::<Inputs>() else { return };
+    let owned = |id: &str| id.ends_with(&suffix);
+    if !inputs.map.iter().any(|(p, id, _)| p == plugin && owned(id))
+        && !inputs.pending_texts.iter().any(|t| t.key.0 == plugin && owned(&t.key.1))
+    {
+        return;
+    }
+    let inputs = cx.global_mut::<Inputs>();
+    inputs.map.retain_of(plugin, |id| !owned(id));
+    inputs.pending_texts.retain(|t| t.key.0 != plugin || !owned(&t.key.1));
+    if inputs.last_focused.as_ref().is_some_and(|(p, id)| p == plugin && owned(id)) {
+        inputs.last_focused = None;
+    }
+}
+
+/// Set an input's text; one not created yet starts with it, if it's
+/// created soon ([`PENDING_FOCUS`]): a form opened with a value shows it on
+/// its first frame.
 pub fn set_text(plugin: &str, id: &str, text: &str, cx: &mut App) {
     let Some(input) = entity(plugin, id, cx) else {
+        let pending = &mut cx.default_global::<Inputs>().pending_texts;
+        pending.retain(|p| p.at.elapsed() < PENDING_FOCUS && (p.key.0 != plugin || p.key.1 != id));
+        pending.push(PendingText {
+            key: (plugin.to_owned(), id.to_owned()),
+            at: Instant::now(),
+            text: text.to_owned(),
+        });
         return;
     };
     let text = text.to_owned();
@@ -614,6 +701,46 @@ mod tests {
     }
 
     use super::*;
+
+    #[gpui::test]
+    fn a_closed_views_own_inputs_go_with_it(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            set_text("hal.claude", "accounts-rename:work@2", "Work", cx);
+            set_text("hal.claude", "accounts-rename:work@12", "Job", cx);
+            set_text("hal.claude", "search", "kept", cx);
+            forget_view("hal.claude", 2, cx);
+            let key = |id: &str| ("hal.claude".to_owned(), id.to_owned());
+            assert_eq!(take_pending_text(&key("accounts-rename:work@2"), cx), None);
+            // Another view's (12 isn't 2), and ids naming no view, stay.
+            assert!(take_pending_text(&key("accounts-rename:work@12"), cx).is_some());
+            assert!(take_pending_text(&key("search"), cx).is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn text_set_before_its_input_exists_is_its_first(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let key = |id: &str| ("hal.claude".to_owned(), id.to_owned());
+            // A form opened with a value, its box not drawn yet.
+            set_text("hal.claude", "accounts-rename:work@2", "Work", cx);
+            set_text("hal.claude", "accounts-reset-folder@2", "/Users/me/.claude", cx);
+            // Set again before it's drawn: the last text wins.
+            set_text("hal.claude", "accounts-rename:work@2", "Job", cx);
+            assert_eq!(
+                take_pending_text(&key("accounts-rename:work@2"), cx).as_deref(),
+                Some("Job")
+            );
+            // Taken once.
+            assert_eq!(take_pending_text(&key("accounts-rename:work@2"), cx), None);
+            assert_eq!(
+                take_pending_text(&key("accounts-reset-folder@2"), cx).as_deref(),
+                Some("/Users/me/.claude")
+            );
+            // Another plugin's input of the same id gets nothing.
+            set_text("hal.codex", "accounts-rename:work@2", "Other", cx);
+            assert_eq!(take_pending_text(&key("accounts-rename:work@2"), cx), None);
+        });
+    }
 
     #[test]
     fn failed_imports_make_one_notice() {

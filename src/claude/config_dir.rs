@@ -14,9 +14,6 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
-use gpui::{App, Global};
-
-use crate::plugins::{interests, runtime::wit::hal::plugin::host::Topic};
 
 pub const ENV: &str = "CLAUDE_CONFIG_DIR";
 
@@ -53,50 +50,13 @@ pub fn chosen() -> Option<PathBuf> {
     active_dir().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
-pub fn set_active(dir: Option<PathBuf>) {
-    *active_dir().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = dir;
-}
-
-/// The folder new and resumed sessions use.
+/// The folder new and resumed sessions use: `main`'s, from Claude Code's
+/// live accounts (Settings' Change folder moves it), else the folder saved
+/// before accounts, else the default.
 pub fn current() -> PathBuf {
-    chosen().unwrap_or_else(default_dir)
-}
-
-/// Choose a folder (`None` or an empty string: the default). `~` is expanded.
-/// The folder must exist: a new one has no login, and sessions can't log in.
-pub fn validate(dir: Option<&str>) -> Result<Option<PathBuf>, String> {
-    let dir = match dir.map(str::trim).filter(|d| !d.is_empty()) {
-        None => None,
-        Some(raw) => {
-            let path = expand(raw);
-            if !path.is_absolute() {
-                return Err(format!("Use a full path, such as ~/.claude ({raw} isn't one)."));
-            }
-            if !path.is_dir() {
-                return Err(format!(
-                    "{} doesn't exist. Set it up first by running \
-                     `CLAUDE_CONFIG_DIR={} claude` in a terminal and logging in.",
-                    tidy(&path),
-                    tidy(&path),
-                ));
-            }
-            // The default is stored as "nothing chosen" so it keeps following
-            // the environment.
-            (path != default_dir()).then_some(path)
-        }
-    };
-    Ok(dir)
-}
-
-fn expand(raw: &str) -> PathBuf {
-    let path = match raw.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            home().join(rest.trim_start_matches('/'))
-        }
-        _ => PathBuf::from(raw),
-    };
-    // Drop trailing slashes and `.` parts so equal folders compare equal.
-    path.components().collect()
+    crate::agent::accounts::folder_of(crate::agent::CLAUDE, crate::agent::accounts::MAIN)
+        .or_else(chosen)
+        .unwrap_or_else(default_dir)
 }
 
 /// A path for display, with the home folder as `~`.
@@ -105,49 +65,6 @@ pub fn tidy(path: &Path) -> String {
         Ok(rest) if !home().as_os_str().is_empty() => format!("~/{}", rest.display()),
         _ => path.display().to_string(),
     }
-}
-
-#[derive(Default)]
-struct FolderChoices {
-    found: Vec<String>,
-    scanning: bool,
-}
-
-impl Global for FolderChoices {}
-
-/// The last folder scan, available to Settings without touching the filesystem.
-pub fn cached_found(cx: &App) -> &[String] {
-    cx.try_global::<FolderChoices>().map_or(&[], |choices| choices.found.as_slice())
-}
-
-/// The inline picker opened in Claude Settings. Coalesce opens during a scan.
-pub fn refresh_found(cx: &mut App) {
-    refresh_found_in(home(), cx);
-}
-
-fn refresh_found_in(home: PathBuf, cx: &mut App) {
-    let choices = cx.default_global::<FolderChoices>();
-    if choices.scanning {
-        return;
-    }
-    choices.scanning = true;
-    let scan = cx.background_executor().spawn(async move {
-        let mut dirs: Vec<_> = scan_home(&home).iter().map(|dir| tidy(dir)).collect();
-        dirs.sort();
-        dirs
-    });
-    cx.spawn(async move |cx| {
-        let found = scan.await;
-        cx.update(|cx| {
-            let choices = cx.global_mut::<FolderChoices>();
-            choices.scanning = false;
-            if choices.found != found {
-                choices.found = found;
-                interests::bump(interests::Change::topic(Topic::Settings), cx);
-            }
-        });
-    })
-    .detach();
 }
 
 /// Candidate roots for finding a transcript when resuming a thread.
@@ -958,31 +875,6 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    #[gpui::test]
-    fn folder_choices_read_the_cache_and_refresh_only_when_changed(cx: &mut gpui::TestAppContext) {
-        use crate::plugins::registry::RenderEpoch;
-
-        let home = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        let dir = home.join(".claude-work");
-        write(&dir.join("settings.json"), "{}");
-        cx.update(|cx| {
-            assert!(cached_found(cx).is_empty(), "reading the choices does not scan");
-            refresh_found_in(home.clone(), cx);
-            assert!(cached_found(cx).is_empty(), "the scan is asynchronous");
-        });
-        cx.run_until_parked();
-        let before = cx.update(|cx| {
-            assert_eq!(cached_found(cx), &[tidy(&dir)]);
-            let epoch = cx.global::<RenderEpoch>().0;
-            assert!(epoch > 0);
-            refresh_found_in(home.clone(), cx);
-            epoch
-        });
-        cx.run_until_parked();
-        cx.update(|cx| assert_eq!(cx.global::<RenderEpoch>().0, before));
-        std::fs::remove_dir_all(home).unwrap();
-    }
-
     #[test]
     fn transcript_cwd_is_the_last_entrys() {
         let dir = std::env::temp_dir().join(format!("hal-cwd-{}", uuid::Uuid::new_v4()));
@@ -1466,10 +1358,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Sessions run in main's folder from Claude Code's live accounts once
+    /// it publishes them: Change folder… moves it there.
     #[test]
-    fn expands_home() {
-        assert_eq!(expand("~/.claude-hub/"), home().join(".claude-hub"));
-        assert_eq!(expand("/tmp/./x/"), PathBuf::from("/tmp/x"));
-        assert_eq!(expand("~other"), PathBuf::from("~other"));
+    fn current_follows_mains_live_folder() {
+        use crate::agent::{self, accounts};
+        accounts::forget_for_test(agent::CLAUDE);
+        let mut shake =
+            accounts::handshake_for_test(1, accounts::MAIN, &[(accounts::MAIN, "Main")]);
+        shake.list[0].dir = "/tmp/hal-accounts-test/moved-main".into();
+        accounts::publish_acked_for_test(agent::CLAUDE, shake);
+        assert_eq!(super::current(), PathBuf::from("/tmp/hal-accounts-test/moved-main"));
+        accounts::forget_for_test(agent::CLAUDE);
     }
 }

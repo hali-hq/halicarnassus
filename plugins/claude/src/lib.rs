@@ -10,6 +10,7 @@
 //! control request's number. A fresh instance carries on from there.
 
 mod accounts;
+mod accounts_ui;
 mod imports;
 mod protocol;
 mod provider;
@@ -69,6 +70,16 @@ impl UsageRun {
     }
 }
 
+/// Whether a session with record `sess` (none, or one from before sessions
+/// kept their account, names none) may take a turn on `accounts` as they
+/// are now: fail closed once accounts were used.
+fn session_may_run(sess: Option<&Sess>, accounts: &accounts::Registry) -> bool {
+    match sess.and_then(|s| s.account.as_deref()) {
+        Some(account) => accounts.is_live(account),
+        None => !accounts.used() && accounts.is_live(accounts::MAIN),
+    }
+}
+
 /// One agent: the `claude` process whose id is the session id.
 #[derive(Clone, Debug, Default)]
 struct Sess {
@@ -87,8 +98,10 @@ struct Sess {
     relaunch: Option<setup::Relaunch>,
     /// Its process is being replaced by one without imports.
     restarting: bool,
+    /// The account it was started on (`None`: before accounts).
+    account: Option<String>,
 }
-persist!(Sess { offset, next_request, prep, held, deferred, relaunch, restarting });
+persist!(Sess { offset, next_request, prep, held, deferred, relaunch, restarting, account });
 
 #[derive(Default)]
 struct Claude {
@@ -118,6 +131,7 @@ struct Claude {
     /// Where generated plugins for imported skills go
     /// (`<data>/claude-imports`).
     imports_base: Option<String>,
+
     /// Helper processes for imported skills, and whose they are.
     helpers: BTreeMap<String, (Option<Owner>, Op)>,
     /// The last helper's number.
@@ -250,14 +264,19 @@ impl Claude {
         {
             host::kv_set(SKILLS_DIR, Some(dir));
         }
-        let prep = config.hal.imported_skills.clone().filter(|i| !i.skills.is_empty()).and_then(
-            |imports| {
-                let (dir, token) = self.imports_dir('s')?;
-                let (mut prep, ask) = imports::Prep::new(dir, imports);
-                prep.token = token;
-                Some((prep, ask))
-            },
-        );
+        // Another account doesn't get main's home skills (`~/.claude`'s).
+        let other_account = config.account.as_deref().is_some_and(|a| a != accounts::MAIN);
+        let imported = config
+            .hal
+            .imported_skills
+            .clone()
+            .map(|i| if other_account { i.for_other_account() } else { i });
+        let prep = imported.filter(|i| !i.skills.is_empty()).and_then(|imports| {
+            let (dir, token) = self.imports_dir('s')?;
+            let (mut prep, ask) = imports::Prep::new(dir, imports);
+            prep.token = token;
+            Some((prep, ask))
+        });
         // The thread's account, from this plugin's own list: never a folder
         // from the request, and never another account in its place.
         let launch = self.accounts.session(config.account.as_deref(), config.revision)?;
@@ -294,7 +313,12 @@ impl Claude {
             cwd: config.cwd.clone(),
             env: env.clone(),
         });
-        let sess = Sess { prep: prep.map(|(prep, _)| prep), relaunch, ..Sess::default() };
+        let sess = Sess {
+            prep: prep.map(|(prep, _)| prep),
+            relaunch,
+            account: config.account.clone(),
+            ..Sess::default()
+        };
         let old = self.sessions.insert(id.to_owned(), sess);
         if old.is_some_and(|s| s.prep.is_some()) {
             self.sweep_imports();
@@ -323,11 +347,31 @@ impl Claude {
         write(id, &protocol::control_request(&format!("{label}_{n}"), request))
     }
 
+    /// Whether session `id` may take a turn: its account is in the list
+    /// now. One that says none (an older build's, or none known) only while
+    /// there's never been a second account, when it can only be main's.
+    fn session_on_live_account(&self, id: &str) -> bool {
+        session_may_run(self.sessions.get(id), &self.accounts)
+    }
+
     fn command(&mut self, id: &str, command: Command) -> Result<(), String> {
         let s = |text: &str| Value::String(text.to_owned());
         match command {
             Command::Send { content } => {
+                // A process on an account removed since takes no more turns,
+                // nor one whose account isn't known (started by an older
+                // build) once there's been more than one: the host holds
+                // the thread's messages, or starts it again on its account.
+                // While the list is being saved nothing runs: the host puts
+                // the message back in its queue, quietly, and sends it again
+                // once the list is settled. Nothing is kept here.
+                if self.accounts.staging() {
+                    return Err(agent::ACCOUNTS_SAVING.into());
+                }
                 let message = protocol::user_message(content);
+                if !self.session_on_live_account(id) {
+                    return Err(accounts::NOT_LIVE.into());
+                }
                 // The first messages wait for the imported skills.
                 let Some(sess) = self.sessions.get_mut(id) else { return write(id, &message) };
                 match sess.hold(message) {
@@ -837,13 +881,18 @@ impl Plugin for Claude {
         match view.surface.as_str() {
             "settings" => {
                 self.settings.compact.seen(view.id);
-                self.settings.render(highlighted_setting(view).as_deref(), self.enabled)
+                self.settings.render(
+                    highlighted_setting(view).as_deref(),
+                    self.enabled,
+                    &self.accounts,
+                    view.id,
+                )
             }
             _ => div(),
         }
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
         if let UiEvent::Timer(token) = &event {
             if token.starts_with("provider-probe-") {
                 return self.finish_probe(token);
@@ -861,7 +910,28 @@ impl Plugin for Claude {
             self.settings.claude_off_error = self.set_enabled(value == "on").err();
             return;
         }
-        if self.settings.handle(&event) {
+        // A list handed over whole is on disk, or couldn't be kept
+        // (`accounts::Registry::replaced`): its storage commit's answer,
+        // which comes with no view.
+        if let UiEvent::Action(action) = &event
+            && view.is_none()
+            && action.starts_with(accounts::REPLACED)
+        {
+            let main_before = self.accounts.main_identity();
+            if let Some(result) = self.accounts.replaced(action) {
+                if result.is_ok() && self.accounts.main_identity() != main_before {
+                    self.main_moved();
+                }
+                // Taken or not, the host hears the list as it is now: it
+                // was held while the list waited.
+                self.accounts.store();
+                self.accounts.publish_view();
+                self.publish();
+                self.settings.accounts.replaced(&result);
+            }
+            return;
+        }
+        if self.settings.handle(&event, view.map(|v| v.id)) {
             let current = host::claude_config().current;
             if self.usage_dir != current {
                 self.usage_dir = current;
@@ -959,6 +1029,12 @@ impl Plugin for Claude {
             self.publish();
             return Ok(answer);
         }
+        if method == agent::ACCOUNTS_DONE {
+            // How a change asked for in Settings went: the host's word only.
+            accounts::UserEvent::from_host(caller)?;
+            self.settings.accounts.done(&args);
+            return Ok(String::new());
+        }
         if method == agent::ACCOUNTS_ACK {
             // The host reserves the method; the challenge and the caller
             // are checked here too, for a host that doesn't.
@@ -984,18 +1060,16 @@ impl Plugin for Claude {
             Some(Ok(Request::Command { session, command })) => self.command(&session, command)?,
             Some(Ok(Request::Stop { session })) => self.stop(&session),
             Some(Err(err)) => return Err(err),
-            None if method == "provider.config-changed" => {
-                self.config_changed();
-            }
             None if method == agent::DETECT => self.detect(),
             None if method == agent::SET_ENABLED => match args.first().map(String::as_str) {
                 Some("on") => self.set_enabled(true)?,
                 Some("off") => self.set_enabled(false)?,
                 _ => return Err("Expected on or off.".into()),
             },
-            None if method == "provider.probe-project" => self.probe(
+            None if method == "provider.probe-project" => self.probe_for(
                 Some(args.first().ok_or("Missing cwd")?.clone()),
                 agent::ImportedSkills::from_probe(&args),
+                agent::ProbeAccount::from_probe(&args).as_ref(),
             )?,
             None => return Err(format!("There's no method `{method}`.")),
         }
@@ -1008,6 +1082,42 @@ export_plugin!(Claude);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message to a live session while the list is being saved is
+    /// refused as saving, which the host requeues quietly: nothing is kept
+    /// here to write later, so nothing stopped meanwhile runs after the save.
+    #[test]
+    fn a_message_while_the_list_saves_is_handed_back() {
+        let mut claude =
+            Claude { accounts: accounts::Registry::saving_for_test(), ..Claude::default() };
+        claude
+            .sessions
+            .insert("s1".into(), Sess { account: Some("main".into()), ..Sess::default() });
+        let content = vec![Value::parse(r#"{"type":"text","text":"hi"}"#).unwrap()];
+        let refused = claude.command("s1", Command::Send { content });
+        assert_eq!(refused, Err(agent::ACCOUNTS_SAVING.to_owned()));
+        assert!(claude.sessions["s1"].held.is_empty(), "nothing kept to write later");
+    }
+
+    /// A session saved before sessions kept their account (an older build's
+    /// process, carried over a reload) takes no turn once accounts were
+    /// used: whose login it's on isn't known. One that says its account
+    /// takes turns while that account is listed.
+    #[test]
+    fn a_session_with_no_known_account_fails_closed_once_accounts_are_used() {
+        let old = Value::parse(r#"{"offset":10,"next_request":2,"held":[],"deferred":[]}"#)
+            .and_then(|v| Sess::from_json(&v))
+            .unwrap();
+        assert_eq!(old.account, None, "the previous format");
+        let used = accounts::Registry::listed_for_test(true);
+        let alone = accounts::Registry::listed_for_test(false);
+        assert!(!session_may_run(Some(&old), &used));
+        assert!(!session_may_run(None, &used), "no record at all");
+        assert!(session_may_run(Some(&old), &alone), "main's, before accounts");
+        let on = |account: &str| Sess { account: Some(account.into()), ..Sess::default() };
+        assert!(session_may_run(Some(&on("work")), &used));
+        assert!(!session_may_run(Some(&on("gone")), &used), "removed");
+    }
 
     #[test]
     fn utility_completion_reads_only_successful_cli_results() {

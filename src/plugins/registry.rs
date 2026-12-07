@@ -2241,6 +2241,22 @@ pub fn instance(plugin_id: &str, cx: &App) -> Option<Rc<RefCell<Instance>>> {
     registry.active(plugin_id, cx.global::<UiConfig>())?.instance.clone()
 }
 
+/// Whether the plugin serving `id` now is the trusted built-in.
+pub fn serves_trusted_builtin(id: &str, cx: &App) -> bool {
+    let (Some(registry), Some(config)) =
+        (cx.try_global::<PluginRegistry>(), cx.try_global::<UiConfig>())
+    else {
+        return false;
+    };
+    // The entry serving it (its instance and serial are set together).
+    registry
+        .serving(id)
+        .filter(|entry| !config.disabled.contains(id) && entry.setup.ready())
+        .is_some_and(|entry| {
+            crate::processes::grants::trusted_builtin(id, entry.origin, &entry.key, cx)
+        })
+}
+
 /// The serial (`HostState::serial`) of the instance [`call`] reaches for
 /// `plugin_id` now: another one after a reload or a swap.
 pub fn serving_serial(plugin_id: &str, cx: &App) -> Option<u64> {
@@ -2483,18 +2499,23 @@ const HOST_ONLY_METHODS: [&str; 12] = [
 
 /// Provider lifecycle and control calls are delivered directly by the host.
 /// Detection, enablement and allowance calls also serve public callers.
-const HOST_ONLY_PROVIDER_METHODS: [&str; 9] = [
+const HOST_ONLY_PROVIDER_METHODS: [&str; 10] = [
     "agent.start",
     "agent.command",
     "agent.stop",
     "agent.session-ids",
     "agent.utility",
     "provider.probe-project",
+    // Retired (the host never sends it now), but still reserved: an older
+    // copy of the Claude plugin answers it by moving main to the legacy
+    // folder setting, which no other caller may trigger.
     "provider.config-changed",
     "provider.accounts-ack",
     // Account changes: the host makes them for the user's own click or
-    // key in Settings (docs/design/provider-accounts.md §8).
+    // key in Settings (docs/design/provider-accounts.md §8), and says how
+    // they went.
     "provider.accounts-change",
+    "provider.accounts-done",
 ];
 
 /// Whether `plugin_id`'s active entry is the one that ships with the app
@@ -2623,11 +2644,17 @@ fn dispatch_as(
     if trace_epoch() {
         eprintln!("[epoch] event for {plugin_id}: {event:?}");
     }
-    let handled = super::drive::delivering(input.then_some(plugin_id), || {
+    let deliver = || {
         #[cfg(test)]
         tests::DELIVERED_AS.with_borrow_mut(|seen| seen.push(super::drive::user_event_for()));
         call(plugin_id, cx, |p, s| p.call_handle(s, view, event))
-    });
+    };
+    // The user's input carries what it was and the view it came in.
+    let handled = if input {
+        super::drive::delivering_in(plugin_id, view.map(|v| v.id), event, deliver)
+    } else {
+        super::drive::delivering(None, deliver)
+    };
     if let Err(err) = handled {
         plugin_log!(plugin_id, "[plugins] {plugin_id} failed handling an event: {err}");
     }
@@ -3118,23 +3145,6 @@ fn with_thread(
     }
 }
 
-/// Sessions and probes pick up a new Claude config folder: idle threads let
-/// go of their process (the next message resumes in the new folder), and
-/// models and slash commands are read again.
-fn claude_config_changed(cx: &mut App) {
-    let state = app_state::get(cx);
-    let threads: Vec<_> = state.read(cx).all_threads().cloned().collect();
-    for thread in threads {
-        thread.update(cx, |t, _| t.claude_config_changed());
-    }
-    crate::project::forget_probes(crate::agent::CLAUDE, cx);
-    let caller = t::Caller { plugin: None, thread: None, cwd: String::new() };
-    let _ = call(crate::agent::CLAUDE, cx, |p, s| {
-        p.call_call(s, "provider.config-changed", &[], &caller)
-    });
-    cx.refresh_windows();
-}
-
 /// Whose views must render again after an effect is applied.
 enum Reach {
     /// No one's: it changes nothing a plugin's render reads, or its handler
@@ -3194,7 +3204,7 @@ fn reach(effect: &Effect) -> Reach {
         // a new epoch it rendered Files again, which asked again, ~30
         // times a second for as long as a Files pane was open.
         | Effect::EnsureProject(_)
-        | Effect::ProbeCommands(_, _)
+        | Effect::ProbeCommands(..)
         | Effect::ProjectCommands(..)
         // Read when a drag starts, never drawn: a layout sets its cards
         // as panes resize, every frame of a window resize.
@@ -3273,12 +3283,14 @@ fn reach(effect: &Effect) -> Reach {
         Effect::ProvidersChanged { .. } => Reach::Topics(Topics::of(Topic::Models)),
         // Its handler calls `providers_changed` once the ack is in.
         Effect::AccountsAck(_) => Reach::Nothing,
+        // The provider republishes, and hears how it went
+        // (`provider.accounts-done`): its own redraw.
+        Effect::ChangeAccounts(..) => Reach::Nothing,
         // No `_` arm: a new effect must be placed in one of these by hand.
         Effect::ActivateNotification(..)
         | Effect::AnswerPermission { .. }
         | Effect::AnswerQuestion { .. }
         | Effect::ArchiveThread(..)
-        | Effect::ClaudeConfigChanged
         | Effect::Close(..)
         | Effect::CloseModal
         | Effect::CreatePlugin(..)
@@ -3435,11 +3447,20 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             continue;
         }
         match effect {
-            Effect::ProbeCommands(path, id) => crate::project::probe_commands(path, id, cx),
-            Effect::ProjectCommands(path, reported_generation, commands, skills) => {
+            Effect::ProbeCommands(path, id, account) => {
+                crate::project::probe_commands(path, id, account.as_deref(), cx);
+            }
+            Effect::ProjectCommands(path, reported_generation, account, commands, skills) => {
                 if reported_generation == generation(plugin_id, cx)
                     && crate::agent::plugins::available(plugin_id, cx)
-                    && crate::project::reported_commands(&path, plugin_id, commands, skills, cx)
+                    && crate::project::reported_commands(
+                        &path,
+                        plugin_id,
+                        account.as_deref(),
+                        commands,
+                        skills,
+                        cx,
+                    )
                 {
                     change.topics = change.topics.with(Topic::Models);
                     change.plugin = Some(plugin_id.to_owned());
@@ -3914,8 +3935,10 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 });
                 bump_epoch(cx);
             }
-            Effect::ClaudeConfigChanged => claude_config_changed(cx),
             Effect::AccountsAck(ack) => crate::agent::accounts::send_ack(ack, cx),
+            Effect::ChangeAccounts(provider, change) => {
+                crate::agent::accounts::settings::apply(provider, change, cx);
+            }
             Effect::ProvidersChanged { readiness_changed } => {
                 if readiness_changed {
                     crate::project::forget_probes(plugin_id, cx);
@@ -4306,6 +4329,7 @@ pub(crate) mod tests {
                         "provider.config-changed",
                         "provider.accounts-ack",
                         "provider.accounts-change",
+                        "provider.accounts-done",
                     ] {
                         assert_eq!(
                             call_method(provider, method, &[], &caller, cx).unwrap_err(),

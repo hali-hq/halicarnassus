@@ -733,7 +733,7 @@ live thread uses. Without it the calls that return nothing do nothing. `host::ca
 says why. Built-ins and the user's copies of them have it without asking when acting for the user.
 For a delegated call that needs this grant, every non-built-in plugin that originates, forwards,
 or handles the request needs its own grant.
-`set_claude_config_dir` needs "process" (that folder's hooks run programs). Only
+`set_claude_config_dir` is retired and always refuses. Only
 built-ins may call `set_keybinding`, `set_plugin_enabled`, `customize_plugin`, `reset_plugin`,
 `merge_plugin_update`, `install_toolchain` and `remove_toolchain`. While the app handles `hal`
 input (`hal click`, `keys`, `input`, `mouse`, `run`), built-ins lose these rights and "threads",

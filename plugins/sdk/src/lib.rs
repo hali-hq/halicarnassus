@@ -121,6 +121,7 @@ pub mod remote;
 pub mod rt;
 pub mod scopes;
 
+pub mod accounts;
 pub mod agent;
 pub mod allowance;
 pub mod channels;
@@ -660,8 +661,8 @@ impl ManifestBuilder {
     /// `new_worktree_thread`, `move_to_new_worktree`, `new_thread` or
     /// `new_pane_thread` in an unknown local folder, and `set_mode` or
     /// `set_new_thread_defaults` to a mode other than `Ask`/`Plan`). Built-ins and your copies of them have
-    /// "threads", "web" and "local-network" without asking. `set_claude_config_dir` needs
-    /// `"process"`, except for built-ins.
+    /// "threads", "web" and "local-network" without asking. `set_claude_config_dir` is
+    /// retired: it always refuses.
     ///
     /// Two more say what your plugin is and need no approval:
     /// `"agent-provider"` (it runs threads on an agent CLI; see [`agent`])

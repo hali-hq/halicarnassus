@@ -784,6 +784,11 @@ pub struct Thread {
     account_from_folder: bool,
     /// Its unfinished move to another account (see `account_move`).
     account_move: Option<AccountMove>,
+    /// Its row named a move when it was loaded, whether or not that move
+    /// was taken: a process handed over with no login is never given one
+    /// then ([`Thread::adopt`]), since which account started it can't be
+    /// told from the thread.
+    move_when_loaded: bool,
     /// This entity left the app (archived or deleted): a copy of its move
     /// isn't taken and none starts. A thread brought back is a new entity.
     moves_detached: bool,
@@ -794,6 +799,12 @@ pub struct Thread {
     /// The config folder changed mid-turn: end the process once the turn is
     /// over, so the next message starts in the new folder.
     restart_after_turn: bool,
+    /// The login its process was started on (see `accounts::is_stale`):
+    /// kept with the process, across a restart in place too.
+    process_login: Option<agent::accounts::Login>,
+    /// A message waits for a stale process's turn to end, and it said so
+    /// (once a wait).
+    stale_noticed: bool,
     /// Messages steered or queued, not yet in the transcript.
     pub outbox: Vec<Outgoing>,
     /// Messages written to start a turn, shown in the transcript, and not
@@ -930,6 +941,10 @@ struct PendingTitle {
 /// app to the next across an `exec` (see `crate::handoff`). The transcript
 /// itself goes through the normal save.
 #[derive(Debug, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a persisted handoff: each flag is a field of the thread it restores, not a state"
+)]
 pub struct ThreadHandoff {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -954,6 +969,16 @@ pub struct ThreadHandoff {
     partial_inputs: Vec<(usize, String)>,
     resolved_model: Option<String>,
     restart_after_turn: bool,
+    /// See `Thread::process_login`. A process with none is stale once the
+    /// app trusts a list.
+    #[serde(default)]
+    process_login: Option<agent::accounts::Login>,
+    /// `process_login` is the process's, settled: from a build that records
+    /// logins, it travels as it is and is never worked out again. Older
+    /// builds didn't hand either over: the first adoption works it out
+    /// once (`accounts::legacy_login`) and pins it.
+    #[serde(default)]
+    login_pinned: bool,
     mode_before_plan: Option<PermissionMode>,
     /// Messages written and not yet echoed (see `Thread::written`): their
     /// outbox ids.
@@ -1133,9 +1158,12 @@ impl Thread {
             account_revision: None,
             account_from_folder: false,
             account_move: None,
+            move_when_loaded: false,
             moves_detached: false,
             move_op: 0,
             restart_after_turn: false,
+            process_login: None,
+            stale_noticed: false,
             outbox: Vec::new(),
             in_flight: Vec::new(),
             next_outgoing_id: 0,
@@ -1594,6 +1622,7 @@ impl Thread {
         thread.account_revision = snapshot.account_revision;
         thread.account_from_folder = snapshot.account_from_folder && thread.account.is_none();
         thread.move_op = snapshot.move_op.max(snapshot.account_move.as_ref().map_or(0, |m| m.op));
+        thread.move_when_loaded = snapshot.account_move.is_some();
         thread.account_move = snapshot.account_move.filter(|m| {
             agent::accounts::valid_id(&m.to)
                 && agent::accounts::valid_id(&m.from)
@@ -1881,38 +1910,146 @@ impl Thread {
         }
     }
 
-    /// The Claude config folder changed: let go of the process so the next
-    /// message starts in the new folder (after the current turn, if one is
-    /// running). The session itself carries over (see `start_session`).
-    pub fn claude_config_changed(&mut self) {
-        if self.session.is_none() || self.provider.as_deref() != Some(agent::CLAUDE) {
+    /// Whether its process is on a login its account no longer has
+    /// ([`agent::accounts::is_stale`]). One an earlier build couldn't hand
+    /// over isn't counted: it stays held as it is (`session_left_running`).
+    pub fn stale_process(&self) -> bool {
+        let Some(provider) = self.provider.as_deref() else { return false };
+        self.session.is_some()
+            && agent::accounts::is_stale(provider, self.process_login.as_ref())
+            && self.session_left_running().is_none()
+    }
+
+    /// The account its process was started on (`main`'s, before logins
+    /// were recorded).
+    fn process_account(&self) -> &str {
+        self.process_login.as_ref().map_or(agent::accounts::MAIN, |l| l.account.as_str())
+    }
+
+    /// A stale process ([`Self::stale_process`]) takes no message: an idle
+    /// one goes now, a running one after its turn, and until then the
+    /// provider's new processes wait for it ([`agent::accounts::note_stale`]).
+    /// Whether it was stale.
+    pub fn retire_if_stale(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.stale_process() {
+            return false;
+        }
+        let Some(provider) = self.provider.clone() else { return false };
+        if self.is_running() {
+            if !self.restart_after_turn {
+                log!(
+                    "[thread {}] its process is on {}'s old login: it ends after this turn",
+                    self.id,
+                    self.process_account()
+                );
+            }
+            self.restart_after_turn = true;
+            agent::accounts::note_stale(&provider, &self.id, self.process_account());
+        } else {
+            log!("[thread {}] its idle process is on an old login: it ends", self.id);
+            self.end_process(cx);
+        }
+        true
+    }
+
+    /// Whether a message waits for its provider's accounts to settle: a
+    /// list the user changed in Settings is being saved, its own process
+    /// is stale, or it would start a process while another thread's stale
+    /// one still runs a turn.
+    fn settling_wait(&self, cx: &App) -> bool {
+        let Some(provider) = self.provider.clone().or_else(|| self.effective_provider(cx)) else {
+            return false;
+        };
+        agent::accounts::saving(&provider)
+            || self.stale_process()
+            || (self.session.is_none()
+                && agent::accounts::stale_elsewhere(&provider, &self.id).is_some())
+    }
+
+    /// What to say, once a wait, when a message waits for a stale process's
+    /// turn to end ([`Self::settling_wait`]).
+    fn stale_wait_notice(&self, cx: &App) -> Option<String> {
+        let provider = self.provider.clone().or_else(|| self.effective_provider(cx))?;
+        if self.stale_process() && self.is_running() {
+            let name = agent::accounts::name(&provider, self.process_account());
+            return Some(format!(
+                "This turn runs on {name}'s old folder, so your message waits for it to end, \
+                 then starts on {name}'s current one. Stop the turn to send it now."
+            ));
+        }
+        if self.session.is_some() {
+            return None;
+        }
+        let account = agent::accounts::stale_elsewhere(&provider, &self.id)?;
+        let name = agent::accounts::name(&provider, &account);
+        Some(format!(
+            "Waiting for a turn still running on {name}'s old folder, in another conversation, to \
+             end: {} starts nothing until then. Stopping that turn lets this message go.",
+            agent::plugins::name(Some(&provider))
+        ))
+    }
+
+    /// Whether a message waits for its account's list ([`Self::provider_admission`]):
+    /// while its provider settles a change made in Settings, every message
+    /// does, so none reaches an old login.
+    fn account_wait(&self, cx: &App) -> bool {
+        if self.settling_wait(cx) {
+            return true;
+        }
+        let provider = self.provider.clone().or_else(|| self.effective_provider(cx));
+        let pending = || self.account_admission(cx) == agent::accounts::Admission::Pending;
+        if self.session.is_none() {
+            return pending();
+        }
+        provider.as_deref().is_some_and(agent::accounts::keeps_accounts)
+            && self.on_removed_account()
+            && pending()
+    }
+
+    /// The first queued message waits for its provider's accounts to
+    /// settle, as a send would ([`Self::prepare_provider`]): never sent
+    /// again at once, which the provider would refuse again.
+    fn wait_for_accounts(&mut self, cx: &mut Context<Self>) {
+        if self.provider_pending.is_some() {
             return;
         }
-        if self.is_running() {
-            self.restart_after_turn = true;
-        } else {
-            self.end_process();
+        if let Some(first) = self.outbox.iter().find(|o| o.sendable()).map(|o| o.id) {
+            self.prepare_provider(first, cx);
         }
+    }
+
+    /// Whether its account (`main`, before it binds) is one its provider
+    /// has removed.
+    fn on_removed_account(&self) -> bool {
+        let Some(provider) = self.provider.as_deref() else { return false };
+        let account = self.account.as_deref().unwrap_or(agent::accounts::MAIN);
+        agent::accounts::keeps_accounts(provider) && agent::accounts::display(provider, account).1
     }
 
     /// Let go of the session's process, whatever the reason (ended,
     /// failed, exited, replaced): it counts as writing the session until
     /// it's seen to be gone (see `account_move::note_writer`). The only
-    /// way the thread drops its session handle.
-    fn let_go_session(&mut self) {
+    /// way the thread drops its session handle, so also where a stale
+    /// process stops holding its provider's new starts back
+    /// ([`agent::accounts::stale_gone`]).
+    fn let_go_session(&mut self, cx: &mut Context<Self>) {
         self.note_writer();
         self.session = None;
+        self.process_login = None;
+        if let Some(provider) = self.provider.as_deref() {
+            agent::accounts::stale_gone(provider, &self.id, cx);
+        }
     }
 
     /// Drop the process on purpose (its exit isn't reported as a crash).
-    fn end_process(&mut self) {
+    fn end_process(&mut self, cx: &mut Context<Self>) {
         if self.hold_unacknowledged() {
             self.notice_unconfirmed();
         }
         if self.tasks.session_ended() {
             self.persist_dirty = true;
         }
-        self.let_go_session();
+        self.let_go_session(cx);
         self.session_reconciling = false;
         self.session_skills = None;
         self._events = None;
@@ -1924,7 +2061,7 @@ impl Thread {
     /// End the process if it has been idle for `timeout` seconds at `now`.
     /// The next message starts it again and resumes the session. Whether it
     /// ended.
-    pub fn end_if_idle(&mut self, timeout: u64, now: u64) -> bool {
+    pub fn end_if_idle(&mut self, timeout: u64, now: u64, cx: &mut Context<Self>) -> bool {
         if self.session.is_none()
             || !self.is_idle(now)
             || now.saturating_sub(self.active_at) < timeout
@@ -1936,7 +2073,7 @@ impl Thread {
             self.id,
             now.saturating_sub(self.active_at) / 60
         );
-        self.end_process();
+        self.end_process(cx);
         true
     }
 
@@ -2687,7 +2824,7 @@ impl Thread {
             }
             Err(err) => {
                 self.notice(format!("Failed to send message: {err:#}"), true);
-                self.let_go_session();
+                self.let_go_session(cx);
                 self.session_reconciling = false;
             }
         }
@@ -2748,6 +2885,9 @@ impl Thread {
             cx.notify();
             return None;
         }
+        // A process on a login its account no longer has takes nothing
+        // more (also one handed over by the last build).
+        self.retire_if_stale(cx);
         let resume = if preparing || behind_unconfirmed {
             None
         } else {
@@ -2759,6 +2899,7 @@ impl Thread {
                     if let Some(&first) = ids.first() {
                         self.prepare_provider(first, cx);
                     }
+                    self.say_why_waiting(cx);
                     return None;
                 }
                 agent::plugins::Readiness::Unavailable(_) if self.session.is_some() => {
@@ -2776,7 +2917,32 @@ impl Thread {
                     }
                 }
                 agent::plugins::Readiness::Ready | agent::plugins::Readiness::Unavailable(_) => {
-                    if self.is_running() {
+                    self.stale_noticed = false;
+                    if self.session.is_some() && self.on_removed_account() {
+                        let why = match self.account_admission(cx) {
+                            agent::accounts::Admission::Hold(why) => why,
+                            // Removed all the same: fail closed.
+                            _ => format!(
+                                "{} was removed: choose where this thread goes on.",
+                                self.binding_label()
+                            ),
+                        };
+                        // Its process is on an account removed since: the
+                        // messages wait, as for a thread with none, and never
+                        // reach that login. An idle process goes now, a
+                        // running one after its turn.
+                        let ids: Vec<u64> =
+                            messages.into_iter().map(|m| self.hold(m, foreground, cx)).collect();
+                        self.held_first(&ids, place);
+                        if self.is_running() {
+                            self.restart_after_turn = true;
+                        } else {
+                            self.end_process(cx);
+                        }
+                        self.notice(why, true);
+                        cx.notify();
+                        return None;
+                    } else if self.is_running() {
                         for m in messages {
                             self.steer(m, foreground, cx);
                         }
@@ -3238,7 +3404,7 @@ impl Thread {
     /// definitively unavailable (disabled, failed to load, or poisoned), matching
     /// `AgentEvent::Exited` cleanup so the thread is never wedged in `Working…`.
     fn retire_unavailable_session(&mut self, cx: &mut Context<Self>) {
-        self.let_go_session();
+        self.let_go_session(cx);
         self.session_reconciling = false;
         self.recap_in_flight = false;
         self.session_skills = None;
@@ -3319,16 +3485,19 @@ impl Thread {
         };
         // A session about to start waits for its account's list to be acked
         // too (§7): the provider starts on no account before that.
+        // A live session waits too while its provider saves a list the user
+        // changed in Settings (it runs nothing meanwhile), and while a list
+        // that removes its account isn't acked yet: quietly, not as an error.
         let readiness = match readiness {
-            agent::plugins::Readiness::Ready
-                if self.session.is_none()
-                    && self.account_admission(cx) == agent::accounts::Admission::Pending =>
-            {
+            agent::plugins::Readiness::Ready if self.account_wait(cx) => {
                 agent::plugins::Readiness::Pending
             }
             readiness => readiness,
         };
-        if self.provider_wait_expired && matches!(readiness, agent::plugins::Readiness::Pending) {
+        if self.provider_wait_expired
+            && matches!(readiness, agent::plugins::Readiness::Pending)
+            && !self.settling_wait(cx)
+        {
             let provider = self.effective_provider(cx);
             let label = agent::plugins::name(provider.as_deref());
             return agent::plugins::Readiness::Unavailable(format!(
@@ -3420,12 +3589,24 @@ impl Thread {
             return;
         }
         match self.provider_admission(cx) {
-            agent::plugins::Readiness::Pending => {}
+            agent::plugins::Readiness::Pending => self.say_why_waiting(cx),
             agent::plugins::Readiness::Ready | agent::plugins::Readiness::Unavailable(_) => {
                 let Some(pending) = self.provider_pending.take() else { return };
                 self.persist_dirty = true;
                 self.send_held(pending.id, cx);
             }
+        }
+    }
+
+    /// A wait on another login's turn has no deadline: say why, once a
+    /// wait ([`Self::stale_wait_notice`]).
+    fn say_why_waiting(&mut self, cx: &mut Context<Self>) {
+        if !self.stale_noticed
+            && let Some(why) = self.stale_wait_notice(cx)
+        {
+            self.stale_noticed = true;
+            self.notice(why, false);
+            cx.notify();
         }
     }
 
@@ -3440,7 +3621,16 @@ impl Thread {
                 self.send_held(pending.id, cx);
             }
             agent::plugins::Readiness::Pending => {
-                if self.provider_still_loading_plugins(cx) {
+                if self.settling_wait(cx) {
+                    // Not starting up: waiting for its accounts to settle,
+                    // which ends on its own (the save's ack, or the stale
+                    // process's end: `accounts::stale_gone`) and wakes it.
+                    // No deadline: one would send on, or retire a process
+                    // mid-turn, while an old login may still run.
+                    if let Some(pending) = &mut self.provider_pending {
+                        pending._timeout = None;
+                    }
+                } else if self.provider_still_loading_plugins(cx) {
                     // Plugin startup or a provider build is still running and
                     // will fire `plugins_changed`: keep `provider_pending`
                     // (dropping only the timer) so the send still releases.
@@ -3652,7 +3842,7 @@ impl Thread {
     /// `AppState::move_thread_to_folder`, which moves its subthreads too).
     pub fn move_to_folder(&mut self, to: PathBuf, cx: &mut Context<Self>) {
         if self.session.is_some() {
-            self.end_process();
+            self.end_process(cx);
         }
         let from = std::mem::replace(&mut self.cwd, to);
         // The old folder's skills: the next session looks for the new one's.
@@ -4302,7 +4492,7 @@ impl Thread {
         }
         if provider != self.provider {
             if self.has_started() {
-                if let Err(err) = self.hand_over(provider, model.as_deref()) {
+                if let Err(err) = self.hand_over(provider, model.as_deref(), cx) {
                     self.notice(err, true);
                     cx.notify();
                     return Ok(ModelChange::Done);
@@ -4439,12 +4629,12 @@ impl Thread {
         self.account.as_deref()
     }
 
-    /// The account it's bound to, for showing: (provider, id, name,
-    /// removed). `None` for a provider without accounts, or before it's
-    /// bound.
+    /// The account it's bound to, or a draft's chosen one, for showing:
+    /// (provider, id, name, removed). `None` for a provider without
+    /// accounts, or a draft that chose none (it starts on the default).
     pub fn account_ref(&self) -> Option<(String, String, String, bool)> {
         let provider = self.provider.as_deref()?;
-        let id = self.account.as_deref().filter(|_| self.is_bound())?;
+        let id = self.account.as_deref()?;
         let (name, removed) = agent::accounts::display(provider, id);
         Some((provider.to_owned(), id.to_owned(), name, removed))
     }
@@ -4778,7 +4968,12 @@ impl Thread {
     /// of the conversation, and the next message starts a new one on `to`
     /// with a recap of the transcript. Only while it's idle, as moving it
     /// is. The caller sets the model.
-    fn hand_over(&mut self, to: Option<String>, model: Option<&str>) -> Result<(), String> {
+    fn hand_over(
+        &mut self,
+        to: Option<String>,
+        model: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let from = agent::plugins::name(self.provider.as_deref());
         let Some(to) = to else {
             return Err(format!(
@@ -4789,7 +4984,7 @@ impl Thread {
         let name = agent::plugins::name(Some(&to));
         self.can_hand_over()?;
         if self.session.is_some() {
-            self.end_process();
+            self.end_process(cx);
         }
         if let (Some(provider), Some(session)) = (self.provider.clone(), self.session_id.take()) {
             self.past_sessions.push(PastSession {
@@ -5082,6 +5277,9 @@ impl Thread {
         self.context_poll = ContextPoll::default();
         self.stderr_tail.clear();
         self.listen(session, events, cx);
+        // No account named: the provider starts it on `main`'s.
+        let account = config.account.as_deref().unwrap_or(agent::accounts::MAIN);
+        self.process_login = agent::accounts::login_of(&config.provider, account);
         self.restart_after_turn = false;
         // A move records the destination's folder when it commits.
         if self.account_move.is_none() && self.session_dir != claude_dir {
@@ -5145,7 +5343,7 @@ impl Thread {
                 }
             }
         }));
-        self.let_go_session();
+        self.let_go_session(cx);
         self.session = Some(session);
     }
 
@@ -5204,6 +5402,8 @@ impl Thread {
                 .collect(),
             resolved_model: self.resolved_model.clone(),
             restart_after_turn: self.restart_after_turn,
+            process_login: self.process_login.clone(),
+            login_pinned: true,
             mode_before_plan: self.mode_before_plan,
             written: self.written.iter().map(|w| w.id).collect(),
             written_text: self.written.iter().map(|w| w.text.clone()).collect(),
@@ -5259,6 +5459,34 @@ impl Thread {
         self.written = adopt_written(handoff.written, handoff.written_text);
         self.request_started = handoff.request_started;
         self.listen(session, events, cx);
+        self.process_login = if handoff.login_pinned || handoff.process_login.is_some() {
+            handoff.process_login
+        } else if self.account_move.is_some() || self.move_when_loaded {
+            // Mid-move, the process may be the destination's, started
+            // before the thread names it: whose login it runs can't be
+            // told, so it's stale.
+            log!(
+                "[thread {}] its process came from a build before logins, mid-move: stale",
+                self.id
+            );
+            None
+        } else {
+            // From a build before logins: worked out once, here, and pinned.
+            let provider = self.provider.clone().unwrap_or_default();
+            let account = self.account.as_deref().unwrap_or(agent::accounts::MAIN);
+            let login = agent::accounts::legacy_login(
+                &provider,
+                account,
+                self.session_dir.as_deref(),
+                handoff.restart_after_turn,
+            );
+            log!(
+                "[thread {}] its process came from a build before logins: {}",
+                self.id,
+                if login.is_some() { "pinned to its account's login" } else { "stale" }
+            );
+            login
+        };
         self.scheduled = handoff.scheduled;
         if let Some(ms) = handoff.running_for_ms {
             self.set_running(true, cx);
@@ -5364,7 +5592,7 @@ impl Thread {
         match event {
             AgentEvent::Initialized { commands, .. } => {
                 if let Some(id) = &self.provider {
-                    project::set_commands(&self.cwd, id, commands, cx);
+                    project::set_commands(&self.cwd, id, self.account.as_deref(), commands, cx);
                 }
                 self.refresh_context();
             }
@@ -5405,7 +5633,7 @@ impl Thread {
                 if let Some(id) = &self.provider
                     && !agent::plugins::imports_skills(id)
                 {
-                    project::set_skills(&self.cwd, id, skills, cx);
+                    project::set_skills(&self.cwd, id, self.account.as_deref(), skills, cx);
                 }
                 if let Some(cwd) = cwd {
                     self.set_work_dir(PathBuf::from(cwd), cx);
@@ -5558,13 +5786,16 @@ impl Thread {
             }
             AgentEvent::DeliveryFailed { command: _, error, origin } => {
                 let agent = agent::plugins::name(self.provider.as_deref());
+                // Its provider is saving its accounts: nothing ran. The
+                // message waits, quietly, and goes once they're settled.
+                let quiet = error.ends_with(agent::accounts::SAVING);
                 match origin {
                     protocol::DeliveryOrigin::TurnStart { turn_id, written_count } => {
                         // The write failed, so the agent never read it: it
                         // goes back to the queue (proven unread).
                         let mut back = false;
                         if self.active_turn.as_deref() == Some(turn_id.as_str()) {
-                            self.let_go_session();
+                            self.let_go_session(cx);
                             self.session_reconciling = false;
                             self._events = None;
                             self.recap_in_flight = false;
@@ -5602,6 +5833,10 @@ impl Thread {
                             self.set_running(false, cx);
                             cx.emit(ThreadEvent::MetadataChanged);
                         }
+                        if quiet && back {
+                            self.wait_for_accounts(cx);
+                            return;
+                        }
                         let text = if back {
                             format!(
                                 "Couldn't deliver your message to {agent} ({error}). It wasn't \
@@ -5629,7 +5864,12 @@ impl Thread {
                             requeued = true;
                             cx.emit(ThreadEvent::MetadataChanged);
                         }
-                        if self.is_running() && requeued {
+                        if quiet && requeued {
+                            // After this turn, or once the accounts settle.
+                            if !self.is_running() {
+                                self.wait_for_accounts(cx);
+                            }
+                        } else if self.is_running() && requeued {
                             self.notice(
                                 format!(
                                     "Couldn't deliver your message to {agent} ({error}); it's queued for after this turn."
@@ -5745,8 +5985,10 @@ impl Thread {
                         self.deliver(id);
                     }
                 }
-                if self.restart_after_turn {
-                    self.end_process();
+                // Also a process left stale during the turn: it takes no
+                // message after it.
+                if self.restart_after_turn || self.stale_process() {
+                    self.end_process(cx);
                 } else {
                     self.refresh_context();
                 }
@@ -5790,7 +6032,7 @@ impl Thread {
             AgentEvent::Skills { names } => self.session_skills = Some(names),
             AgentEvent::ProcessStarted { .. } => {}
             AgentEvent::Exited { code } => {
-                self.let_go_session();
+                self.let_go_session(cx);
                 self.session_reconciling = false;
                 self.recap_in_flight = false;
                 self.session_skills = None;
@@ -7255,10 +7497,13 @@ mod tests {
         let app = gpui::TestAppContext::single();
         app.update(|cx| {
             provider_with_accounts(p, "main", cx);
+            // Its own accounts from the start: the fixture's are on other
+            // folders, and an account's folder is fixed (§4).
+            agent::accounts::forget_for_test(p);
             let mut shake = agent::accounts::handshake_for_test(
                 1,
                 "main",
-                &[("main", "Main"), ("work", "Work")],
+                &[("main", "Main"), ("work", "Work"), ("personal", "Personal")],
             );
             shake.list[0].dir = work_dir.display().to_string();
             shake.list[1].dir = work_dir.display().to_string();
@@ -7267,16 +7512,1113 @@ mod tests {
             let t = import_from(p, &work_dir);
             assert_eq!(t.account(), Some("work"));
             let others = agent::accounts::other_folders(p, "work");
-            assert!(others.is_empty(), "main's folder is Work's: {others:?}");
+            assert!(!others.contains(&work_dir), "main's folder is Work's: {others:?}");
             let sources = Sources { others: &others, strict: true };
             let resumed = config_dir::prepare_resume("abc", Some(&work_dir), &work_dir, &sources);
             assert_eq!(resumed.unwrap(), Resume::Ready);
             // Main's own resume still never reads it.
             let main_others = agent::accounts::other_folders(p, "main");
-            assert_eq!(main_others, [work_dir.clone()]);
+            assert!(main_others.contains(&work_dir));
         });
         drop_provider(p);
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// A live session of `p`'s, for a thread to hold (no process behind it).
+    fn fake_session(p: &str) -> AgentSession {
+        let handoff = agent::plugins::PluginHandoff {
+            plugin: p.into(),
+            id: format!("fake-{}", uuid::Uuid::new_v4()),
+            thread: "t".into(),
+            cwd: "/repo".into(),
+            held: Vec::new(),
+            pid: 0,
+            echoes: false,
+        };
+        AgentSession::adopt(agent::Handoff::Plugin(handoff)).0
+    }
+
+    /// `t` holds a live session of `p`'s, on its account's login now.
+    fn hold_session(t: &mut Thread, p: &str) {
+        t.session = Some(fake_session(p));
+        let account = t.account.clone().unwrap_or_else(|| agent::accounts::MAIN.to_owned());
+        t.process_login = agent::accounts::login_of(p, &account);
+    }
+
+    /// Work removed (Start over) while a Work thread's process lives on:
+    /// its next message waits for the thread's account to be chosen, and
+    /// never reaches that process, which goes.
+    #[test]
+    fn a_message_for_a_removed_account_never_reaches_its_process() {
+        let p = "test.accounts.removed_live";
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            provider_with_accounts(p, "main", cx);
+            let thread = cx.new(|_| {
+                let mut t = on_account(
+                    Thread::with_provider(
+                        "/repo".into(),
+                        Some(format!("{p}:m")),
+                        None,
+                        PermissionMode::Auto,
+                        Some(p.into()),
+                    ),
+                    "work",
+                );
+                hold_session(&mut t, p);
+                t
+            });
+            let mut reset = agent::accounts::handshake_for_test(
+                2,
+                "main",
+                &[("main", "Main"), ("personal", "Personal")],
+            );
+            reset.removed.push(agent::accounts::Removed { id: "work".into(), name: "Work".into() });
+            agent::accounts::publish_acked_for_test(p, reset);
+            thread.update(cx, |t, cx| {
+                t.send("next".into(), Vec::new(), cx);
+                assert!(t.session.is_none(), "the removed account's process went");
+                assert!(t.outbox.iter().any(|o| o.text == "next"), "still queued");
+                assert!(t.items.iter().any(|i| matches!(&i.kind,
+                    ItemKind::Notice { text, .. } if text.contains("removed"))));
+            });
+        });
+        drop_provider(p);
+    }
+
+    /// A list removing Work, published and not acked yet, while a Work
+    /// thread's process (one an older build started) lives on: the message
+    /// stays queued for the thread's account to be chosen, never reaching
+    /// that process, which goes; acked, the same. While the provider saves a
+    /// list changed in Settings, a Main thread's message waits quietly, with
+    /// its process kept and no error.
+    #[test]
+    fn a_live_session_waits_through_an_unacked_removal_and_a_save() {
+        let p = "test.accounts.removed_unacked";
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            provider_with_accounts(p, "main", cx);
+            let on = |account: &str, cx: &mut App| {
+                cx.new(|_| {
+                    let mut t = on_account(
+                        Thread::with_provider(
+                            "/repo".into(),
+                            Some(format!("{p}:m")),
+                            None,
+                            PermissionMode::Auto,
+                            Some(p.into()),
+                        ),
+                        account,
+                    );
+                    hold_session(&mut t, p);
+                    t
+                })
+            };
+            let work = on("work", cx);
+            let mut reset = agent::accounts::handshake_for_test(
+                2,
+                "main",
+                &[("main", "Main"), ("personal", "Personal")],
+            );
+            reset.removed.push(agent::accounts::Removed { id: "work".into(), name: "Work".into() });
+            assert!(agent::accounts::publish(p, None, Some(reset.clone())).is_some(), "unacked");
+            work.update(cx, |t, cx| {
+                t.send("next".into(), Vec::new(), cx);
+                assert!(t.session.is_none(), "never sent to the removed account's process");
+                assert!(t.active_turn.is_none(), "no turn, so no error");
+                assert!(t.outbox.iter().any(|o| o.text == "next"), "still queued");
+                assert!(t.items.iter().any(|i| matches!(&i.kind,
+                    ItemKind::Notice { text, .. } if text.contains("removed"))));
+            });
+            // Acked: it stays held for the thread's account to be chosen.
+            agent::accounts::forget_for_test(p);
+            agent::accounts::publish_acked_for_test(p, reset);
+            work.update(cx, |t, cx| {
+                t.check_provider_ready(cx);
+                assert!(t.session.is_none() && t.outbox.iter().any(|o| o.text == "next"));
+            });
+            // A save in Settings: Main's live session waits, quietly.
+            let main = on("main", cx);
+            agent::accounts::saving_for_test(p, true);
+            main.update(cx, |t, cx| {
+                t.send("while saving".into(), Vec::new(), cx);
+                assert!(t.has_provider_pending() && t.session.is_some());
+                assert!(t.active_turn.is_none());
+            });
+            agent::accounts::saving_for_test(p, false);
+        });
+        drop_provider(p);
+    }
+
+    /// A provider saving its accounts refuses a message with
+    /// `accounts::SAVING`: it never ran, so it goes back to the queue with
+    /// no turn and no error, and waits for the accounts to settle.
+    #[test]
+    fn a_message_refused_while_accounts_save_waits_quietly() {
+        let p = "test.accounts.refused_saving";
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            provider_with_accounts(p, "main", cx);
+            let thread = cx.new(|_| {
+                let mut t = on_account(
+                    Thread::with_provider(
+                        "/repo".into(),
+                        Some(format!("{p}:m")),
+                        None,
+                        PermissionMode::Auto,
+                        Some(p.into()),
+                    ),
+                    "main",
+                );
+                hold_session(&mut t, p);
+                t
+            });
+            thread.update(cx, |t, cx| {
+                written_turn_start(t, "hi", cx);
+                let turn_id = t.active_turn.clone().expect("sent to the live session");
+                let generation = t.generation;
+                t.handle_event(
+                    generation,
+                    AgentEvent::DeliveryFailed {
+                        command: "send".into(),
+                        error: format!("{p}: {}", agent::accounts::SAVING),
+                        origin: protocol::DeliveryOrigin::TurnStart { turn_id, written_count: 1 },
+                    },
+                    cx,
+                );
+                assert!(t.active_turn.is_none() && t.turns.is_empty(), "no turn, no error");
+                assert!(!t.is_running());
+                assert!(t.outbox.iter().any(|o| o.text == "hi"), "back in the queue");
+                assert!(t.has_provider_pending(), "waits, not sent again at once");
+                assert!(!t.items.iter().any(|i| matches!(i.kind, ItemKind::Notice { .. })));
+            });
+            // The plugin's word for it is the host's.
+            assert_eq!(agent::accounts::SAVING, "Accounts are being saved");
+        });
+        drop_provider(p);
+    }
+
+    /// A stale process's turn holds its provider's new starts until it goes,
+    /// however it goes: it exits, its provider is retired, a write to it
+    /// fails, or its thread is deleted.
+    #[test]
+    fn a_stale_process_releases_starts_however_it_goes() {
+        use agent::accounts;
+        let p = "test.accounts.stale_paths";
+        for how in ["exited", "retired", "write failed", "deleted"] {
+            let app = gpui::TestAppContext::single();
+            let thread = app.update(|cx| {
+                provider_with_accounts(p, "main", cx);
+                let state = cx.new(crate::app_state::AppState::empty_for_test);
+                cx.set_global(crate::app_state::AppStateHandle(state.clone()));
+                let thread = cx.new(|_| {
+                    let mut t = Thread::with_provider(
+                        "/repo".into(),
+                        Some(format!("{p}:m")),
+                        None,
+                        PermissionMode::Auto,
+                        Some(p.into()),
+                    );
+                    hold_session(&mut t, p);
+                    t
+                });
+                state.update(cx, |s, cx| s.insert_for_test(thread.clone(), cx));
+                let id = thread.read(cx).id.clone();
+                accounts::note_stale(p, &id, "main");
+                assert!(accounts::stale_elsewhere(p, "another").is_some(), "{how}: noted");
+                thread
+            });
+            app.update(|cx| match how {
+                "exited" => thread.update(cx, |t, cx| {
+                    let generation = t.generation;
+                    t.handle_event(generation, AgentEvent::Exited { code: None }, cx);
+                }),
+                "retired" => thread.update(cx, |t, cx| t.retire_unavailable_session(cx)),
+                "write failed" => thread.update(cx, |t, cx| {
+                    written_turn_start(t, "hi", cx);
+                    let turn_id = t.active_turn.clone().unwrap();
+                    let generation = t.generation;
+                    t.handle_event(
+                        generation,
+                        AgentEvent::DeliveryFailed {
+                            command: "send".into(),
+                            error: "broken pipe".into(),
+                            origin: protocol::DeliveryOrigin::TurnStart {
+                                turn_id,
+                                written_count: 1,
+                            },
+                        },
+                        cx,
+                    );
+                }),
+                _ => {
+                    let id = thread.read(cx).id.clone();
+                    crate::app_state::get(cx).update(cx, |s, cx| s.delete_thread(&id, cx));
+                }
+            });
+            app.run_until_parked();
+            assert!(accounts::stale_elsewhere(p, "another").is_none(), "{how}: released");
+            app.update(|_| drop_provider(p));
+        }
+    }
+
+    /// Change folder… end to end, Main from A to B, with an idle Main
+    /// thread (`sender`) and one whose turn runs on A (`busy`): what's sent
+    /// while the list is saved, once it's published, and once it's acked
+    /// but before A's last process is gone never starts a turn on A, nor
+    /// steers `busy`'s: not past the startup deadline, not after a restart
+    /// in place that has to work out again which process is stale, and not
+    /// after a later save fails. Once A's process is gone, everything goes.
+    #[test]
+    fn change_folder_sends_nothing_to_the_old_login() {
+        use agent::accounts;
+        let p = "test.accounts.change_folder";
+        let app = gpui::TestAppContext::single();
+        let main_thread = |cx: &mut App| {
+            cx.new(|_| {
+                let mut t = on_account(
+                    Thread::with_provider(
+                        "/repo".into(),
+                        Some(format!("{p}:m")),
+                        None,
+                        PermissionMode::Auto,
+                        Some(p.into()),
+                    ),
+                    "main",
+                );
+                hold_session(&mut t, p);
+                t
+            })
+        };
+        let state = app.update(|cx| {
+            provider_with_accounts(p, "main", cx);
+            accounts::forget_for_test(p);
+            accounts::fake_acks_for_test(Some(false));
+            let mut a = accounts::handshake_for_test(1, "main", &[("main", "Main")]);
+            a.list[0].dir = "/tmp/hal-accounts-test/a".into();
+            let ack = accounts::publish(p, None, Some(a)).unwrap();
+            accounts::send_ack(ack, cx);
+            let state = cx.new(crate::app_state::AppState::empty_for_test);
+            cx.set_global(crate::app_state::AppStateHandle(state.clone()));
+            state
+        });
+        app.run_until_parked();
+        let (sender, busy) = app.update(|cx| {
+            let (sender, busy) = (main_thread(cx), main_thread(cx));
+            let on_a = sender.read(cx).process_login.clone().expect("started on A");
+            assert_eq!(on_a.dir, "/tmp/hal-accounts-test/a");
+            busy.update(cx, |t, _| t.status = ThreadStatus::Running);
+            state.update(cx, |s, cx| {
+                s.insert_for_test(sender.clone(), cx);
+                s.insert_for_test(busy.clone(), cx);
+            });
+            (sender, busy)
+        });
+        let no_errors = |t: &Thread| {
+            assert!(t.active_turn.is_none(), "no turn on A, so no error either");
+            assert!(
+                !t.items.iter().any(|i| matches!(i.kind, ItemKind::Notice { error: true, .. }))
+            );
+        };
+        let quiet = |t: &Thread, n: usize| {
+            no_errors(t);
+            assert_eq!(t.outbox.len(), n, "all still queued");
+            assert!(!t.items.iter().any(|i| matches!(i.kind, ItemKind::Notice { .. })));
+        };
+        let unsteered = |t: &Thread, text: &str| {
+            assert!(t.written.is_empty(), "nothing written to A's process");
+            assert!(
+                t.outbox.iter().any(|o| o.text == text && o.state != OutgoingState::Steering),
+                "{text} still queued"
+            );
+        };
+        // 1. Saving.
+        let list = app.update(|cx| {
+            let list =
+                accounts::settings::change_main_folder_for_test(p, "/tmp/hal-accounts-test/b", cx);
+            // Another change meanwhile is refused before it touches anything.
+            let again = accounts::settings::try_change_main_folder_for_test(
+                p,
+                "/tmp/hal-accounts-test/c",
+                cx,
+            );
+            assert!(again.is_err_and(|e| e.contains("still being saved")));
+            assert!(accounts::saving(p));
+            sender.update(cx, |t, cx| {
+                t.send("while saving".into(), Vec::new(), cx);
+                quiet(t, 1);
+            });
+            list
+        });
+        // 2. Published, not acked.
+        let published = accounts::Handshake {
+            revision: list.revision + 1,
+            challenge: "0123456789abcdef0123".into(),
+            ..list
+        };
+        let ack = app.update(|cx| {
+            let ack = accounts::publish(p, None, Some(published)).expect("the user's list");
+            sender.update(cx, |t, cx| {
+                t.check_provider_ready(cx);
+                t.send("once published".into(), Vec::new(), cx);
+                quiet(t, 2);
+            });
+            ack
+        });
+        // 3. Acked: the save is over. The idle process on A goes; the busy
+        // one is stale, and holds every new start until its turn ends.
+        app.update(|cx| accounts::send_ack(ack, cx));
+        app.run_until_parked();
+        let sender_id = app.update(|cx| sender.read(cx).id.clone());
+        let held_by_busy = || {
+            assert_eq!(accounts::stale_elsewhere(p, &sender_id).as_deref(), Some("main"));
+        };
+        app.update(|cx| {
+            assert!(!accounts::saving(p));
+            held_by_busy();
+            assert!(busy.read(cx).restart_after_turn);
+            sender.update(cx, |t, cx| {
+                assert!(t.session.is_none(), "A's idle process went");
+                t.check_provider_ready(cx);
+                t.send("once acked".into(), Vec::new(), cx);
+                no_errors(t);
+                assert_eq!(t.outbox.len(), 3, "all still queued");
+                // Said once why it waits, and how to stop waiting.
+                let said = |t: &Thread| {
+                    t.items
+                        .iter()
+                        .filter(|i| {
+                            matches!(&i.kind, ItemKind::Notice { text, error: false }
+                            if text.contains("old folder") && text.contains("Stopping that turn"))
+                        })
+                        .count()
+                };
+                assert_eq!(said(t), 1);
+                t.check_provider_ready(cx);
+                assert_eq!(said(t), 1, "once");
+            });
+            busy.update(cx, |t, cx| {
+                t.send("steer".into(), Vec::new(), cx);
+                unsteered(t, "steer");
+                assert!(t.items.iter().any(|i| matches!(&i.kind,
+                    ItemKind::Notice { text, error: false } if text.contains("Stop the turn"))));
+            });
+        });
+        // The startup deadline passes: this isn't starting up, so the send
+        // keeps waiting, and the busy turn goes on.
+        app.update(|cx| {
+            sender.update(cx, |t, cx| {
+                t.provider_timed_out(cx);
+                assert!(t.has_provider_pending(), "still waiting");
+                no_errors(t);
+            });
+            assert!(busy.read(cx).session.is_some() && busy.read(cx).is_running());
+        });
+        // A restart in place: nothing about the stale process is handed
+        // over but its own login, and it's worked out again from that.
+        let handed = serde_json::to_string(&busy.read_with(&app, |t, _| t.handoff())).unwrap();
+        let handed: Option<ThreadHandoff> = serde_json::from_str(&handed).unwrap();
+        let on_a = handed.as_ref().and_then(|h| h.process_login.clone());
+        assert_eq!(on_a.map(|l| l.dir).as_deref(), Some("/tmp/hal-accounts-test/a"));
+        app.update(|cx| {
+            accounts::forget_stale_thread(&busy.read(cx).id.clone(), cx);
+            accounts::retire_stale(cx);
+        });
+        app.run_until_parked();
+        held_by_busy();
+        // A later save that fails (the provider can't keep it): nothing
+        // about A's process changes.
+        app.update(|cx| {
+            accounts::settings::change_main_folder_for_test(p, "/tmp/hal-accounts-test/b", cx);
+            assert!(accounts::recovery_unkept(p), "its save ended");
+            assert!(!accounts::saving(p));
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            held_by_busy();
+            busy.update(cx, |t, cx| {
+                t.send("after the failed save".into(), Vec::new(), cx);
+                unsteered(t, "after the failed save");
+            });
+            sender.update(cx, |t, cx| {
+                t.check_provider_ready(cx);
+                assert!(t.has_provider_pending() && t.active_turn.is_none());
+            });
+        });
+        // 4. A's process exits, with no Result first: released.
+        app.update(|cx| {
+            busy.update(cx, |t, cx| {
+                let generation = t.generation;
+                t.handle_event(generation, AgentEvent::Exited { code: Some(1) }, cx);
+                assert!(t.session.is_none());
+            });
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            assert!(accounts::stale_elsewhere(p, &sender_id).is_none());
+            let t = sender.read(cx);
+            assert!(!t.has_provider_pending(), "released");
+            // Sent: on a new process (B's), which tests can't run, so it
+            // says so; never on A's. Nothing is lost on the way.
+            assert!(t.session.is_none() && t.active_turn.is_none());
+            let said = |text: &str| {
+                t.outbox.iter().any(|o| o.text == text)
+                    || t.items
+                        .iter()
+                        .any(|i| matches!(&i.kind, ItemKind::User { text: x, .. } if x == text))
+            };
+            assert!(["while saving", "once published", "once acked"].into_iter().all(said));
+            assert!(t.items.iter().any(|i| matches!(&i.kind,
+                ItemKind::Notice { text, .. } if text.contains("aren't running"))));
+        });
+        accounts::fake_acks_for_test(None);
+        drop_provider(p);
+    }
+
+    /// A Rename, Default or Add while a change from Settings is saved is
+    /// refused, so nothing overlaps it. And a later list published before
+    /// the change's ack (the plugin republishing on its own) ends the save
+    /// at its ack: the change's own ack, now stale, never comes, and the
+    /// messages waiting on the save go.
+    #[test]
+    fn a_save_ends_at_a_later_lists_ack() {
+        use agent::accounts::{self, settings::Change};
+        let p = "test.accounts.later_ack";
+        let app = gpui::TestAppContext::single();
+        let sender = app.update(|cx| {
+            provider_with_accounts(p, "main", cx);
+            accounts::forget_for_test(p);
+            accounts::fake_acks_for_test(Some(false));
+            let mut a = accounts::handshake_for_test(1, "main", &[("main", "Main")]);
+            a.list[0].dir = "/tmp/hal-accounts-test/a".into();
+            let ack = accounts::publish(p, None, Some(a)).unwrap();
+            accounts::send_ack(ack, cx);
+            let state = cx.new(crate::app_state::AppState::empty_for_test);
+            cx.set_global(crate::app_state::AppStateHandle(state.clone()));
+            let sender = cx.new(|_| {
+                on_account(
+                    Thread::with_provider(
+                        "/repo".into(),
+                        Some(format!("{p}:m")),
+                        None,
+                        PermissionMode::Auto,
+                        Some(p.into()),
+                    ),
+                    "main",
+                )
+            });
+            state.update(cx, |s, cx| s.insert_for_test(sender.clone(), cx));
+            sender
+        });
+        app.run_until_parked();
+        let list = app.update(|cx| {
+            accounts::settings::change_main_folder_for_test(p, "/tmp/hal-accounts-test/b", cx)
+        });
+        let published = accounts::Handshake {
+            revision: list.revision + 1,
+            challenge: "0123456789abcdef0123".into(),
+            ..list
+        };
+        // Settings shows the change as saving, never as a hold to recover,
+        // before it's published and between publication and ack.
+        let saving_shown = || {
+            accounts::settings::recovery(p)
+                .is_some_and(|r| r["saving"] == true && r["reason"].is_null())
+        };
+        assert!(saving_shown(), "confirmed, not published");
+        let first = app.update(|cx| {
+            let ack = accounts::publish(p, None, Some(published.clone())).unwrap();
+            assert!(saving_shown(), "committed by the provider, not acked");
+            accounts::settings::done_for_test();
+            for change in [
+                Change::Rename { id: "main".into(), name: "Primary".into() },
+                Change::Default { id: "main".into() },
+                Change::Add { name: "Work".into(), dir: "/tmp/hal-accounts-test/w".into() },
+            ] {
+                accounts::settings::apply(p.into(), change, cx);
+            }
+            let refused = accounts::settings::done_for_test();
+            assert_eq!(refused.len(), 3);
+            assert!(
+                refused.iter().all(|(_, why)| why.contains("still being saved")),
+                "{refused:?}"
+            );
+            sender.update(cx, |t, cx| {
+                t.send("while saving".into(), Vec::new(), cx);
+                assert!(t.has_provider_pending());
+            });
+            ack
+        });
+        // The next revision is published before the first is acked.
+        let later = accounts::Handshake { revision: published.revision + 1, ..published };
+        app.update(|cx| {
+            let ack = accounts::publish(p, None, Some(later)).unwrap();
+            accounts::send_ack(first, cx);
+            assert!(accounts::saving(p), "the stale ack ends nothing");
+            accounts::send_ack(ack, cx);
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            assert!(!accounts::saving(p));
+            assert!(accounts::settings::recovery(p).is_none(), "acked: nothing to show");
+            let t = sender.read(cx);
+            assert!(!t.has_provider_pending(), "released");
+            assert!(
+                t.outbox.is_empty()
+                    || t.items.iter().any(|i| matches!(&i.kind,
+                ItemKind::User { text, .. } if text == "while saving"))
+            );
+        });
+        accounts::fake_acks_for_test(None);
+        drop_provider(p);
+    }
+
+    /// An Add from Settings whose folder check finishes after a save began
+    /// is refused then: nothing overlaps a save.
+    #[test]
+    fn an_add_whose_folder_check_outlasts_a_save_starting_is_refused() {
+        use agent::accounts::{self, settings::Change};
+        let p = "test.accounts.add_mid_save";
+        let dir = std::env::temp_dir().join(format!("hal-add-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            provider_with_accounts(p, "main", cx);
+            accounts::forget_for_test(p);
+            let mut shake = accounts::handshake_for_test(3, "main", &[("main", "Main")]);
+            shake.list[0].dir = "/tmp/hal-accounts-test/a".into();
+            accounts::publish_acked_for_test(p, shake);
+            accounts::settings::done_for_test();
+            let change = Change::Add { name: "Work".into(), dir: dir.display().to_string() };
+            accounts::settings::apply(p.into(), change, cx);
+            assert!(accounts::settings::done_for_test().is_empty(), "the folder is being checked");
+            // Start over, say, before the check comes back.
+            accounts::saving_for_test(p, true);
+        });
+        app.run_until_parked();
+        let outcomes = accounts::settings::done_for_test();
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert_eq!(outcomes[0].0, "add");
+        assert!(outcomes[0].1.contains("still being saved"), "{outcomes:?}");
+        accounts::saving_for_test(p, false);
+        drop_provider(p);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A save the provider says it can't keep (a staged list it can't read
+    /// after a reload, or a commit that failed) ends there: Settings stops
+    /// showing "Saving…" and refusing changes, so the recovery is offered.
+    #[test]
+    fn an_unkept_save_gives_way_to_the_recovery() {
+        use agent::accounts;
+        let p = "test.accounts.unkept";
+        accounts::forget_for_test(p);
+        let saving_shown = || accounts::settings::recovery(p).is_some_and(|r| r["saving"] == true);
+        accounts::saving_for_test(p, true);
+        assert!(saving_shown());
+        assert!(accounts::recovery_unkept(p), "a save was waited on: its threads wake");
+        assert!(!saving_shown());
+        assert!(!accounts::saving(p));
+        assert!(!accounts::recovery_unkept(p), "nothing left to end");
+    }
+
+    /// `t`'s handoff as a build from before logins wrote it: no login, and
+    /// nothing saying one was settled.
+    fn legacy_handoff(t: &Thread) -> ThreadHandoff {
+        let mut json = serde_json::to_value(t.handoff().unwrap()).unwrap();
+        let map = json.as_object_mut().unwrap();
+        assert_eq!(map.remove("login_pinned"), Some(serde_json::Value::Bool(true)));
+        map.remove("process_login");
+        serde_json::from_value(json).unwrap()
+    }
+
+    /// A thread of `p`'s on Main whose session last started in `folder`,
+    /// adopting `handoff`'s process.
+    fn adopted(
+        p: &str,
+        folder: &str,
+        handoff: ThreadHandoff,
+        cx: &mut App,
+    ) -> gpui::Entity<Thread> {
+        let thread = cx.new(|cx| {
+            let mut t = on_account(
+                Thread::with_provider(
+                    "/repo".into(),
+                    Some(format!("{p}:m")),
+                    None,
+                    PermissionMode::Auto,
+                    Some(p.into()),
+                ),
+                "main",
+            );
+            t.session_dir = Some(folder.into());
+            t.adopt(handoff, cx);
+            t.session_reconciling = false;
+            t
+        });
+        let state = cx.global::<crate::app_state::AppStateHandle>().0.clone();
+        state.update(cx, |s, cx| s.insert_for_test(thread.clone(), cx));
+        thread
+    }
+
+    /// The build before the restart: a Main thread of `p`'s holding a
+    /// process, running or not.
+    fn handing_over(p: &str, running: bool) -> Thread {
+        let mut t = on_account(
+            Thread::with_provider(
+                "/repo".into(),
+                Some(format!("{p}:m")),
+                None,
+                PermissionMode::Auto,
+                Some(p.into()),
+            ),
+            "main",
+        );
+        hold_session(&mut t, p);
+        if running {
+            t.status = ThreadStatus::Running;
+        }
+        t
+    }
+
+    /// A Claude Code process an older build handed over with no login
+    /// recorded gets one when it's first adopted, and only then: its
+    /// account's trusted login, when it's on that account's folder, no
+    /// save from Settings was in flight and it wasn't set to end after its
+    /// turn. Otherwise none, and it's stale. Start over on the same folder
+    /// (signing in another way) then leaves a pinned process stale: the
+    /// next message never reaches it.
+    #[test]
+    fn a_legacy_process_is_pinned_once_when_adopted() {
+        use agent::accounts;
+        let p = "test.accounts.legacy";
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            provider_with_accounts(p, "main", cx);
+            let state = cx.new(crate::app_state::AppState::empty_for_test);
+            cx.set_global(crate::app_state::AppStateHandle(state.clone()));
+            let a = "/tmp/hal-accounts-test/a";
+            let mut shake = accounts::handshake_for_test(3, "main", &[("main", "Main")]);
+            shake.list[0].dir = a.into();
+            shake.list[0].env_auth = false;
+            accounts::forget_for_test(p);
+            accounts::publish_acked_for_test(p, shake.clone());
+            let legacy = |running: bool| legacy_handoff(&handing_over(p, running));
+            let pinned = accounts::Login { account: "main".into(), dir: a.into(), env_auth: false };
+
+            // On Main's folder, nothing in flight: pinned, not stale, and
+            // new starts don't wait.
+            let on_a = adopted(p, a, legacy(false), cx);
+            assert_eq!(on_a.read(cx).process_login, Some(pinned));
+            accounts::retire_stale(cx);
+            assert!(!on_a.read(cx).stale_process());
+            assert!(on_a.read(cx).session.is_some());
+            assert!(accounts::stale_elsewhere(p, "another").is_none(), "new starts go");
+
+            // Whatever is uncertain then leaves it with none: stale.
+            let on_b = adopted(p, "/tmp/hal-accounts-test/b", legacy(true), cx);
+            assert_eq!(on_b.read(cx).process_login, None, "another folder");
+            let mut ending = legacy(true);
+            ending.restart_after_turn = true;
+            let ending = adopted(p, a, ending, cx);
+            assert_eq!(ending.read(cx).process_login, None, "set to end after its turn");
+            for in_flight in [true, false] {
+                if in_flight {
+                    accounts::saving_for_test(p, true);
+                } else {
+                    let mut handed = accounts::SettlingHandoff::default();
+                    handed.recovering_for_test(p, shake.clone());
+                    accounts::import_settling(handed);
+                }
+                let mid_save = adopted(p, a, legacy(true), cx);
+                assert_eq!(mid_save.read(cx).process_login, None, "a save or recovery in flight");
+                assert!(mid_save.read(cx).stale_process());
+                accounts::recovery_unkept(p);
+            }
+            for t in [&on_b, &ending] {
+                assert!(t.read(cx).stale_process());
+            }
+
+            // Start over on the same folder: a fresh Main on A signing in
+            // from the environment. The pinned process is on the old
+            // sign-in, so the next message never reaches it: it goes, and
+            // the message starts afresh on the new sign-in.
+            let mut fresh = shake.clone();
+            fresh.revision += 1;
+            fresh.list[0].env_auth = true;
+            // As its ack leaves it: the list the app trusts.
+            accounts::trust_for_test(p, fresh);
+            assert!(on_a.read(cx).stale_process());
+            let old = on_a.read(cx).session.as_ref().unwrap().handled_counter();
+            on_a.update(cx, |t, cx| {
+                t.send("next".into(), Vec::new(), cx);
+                let same = |s: &AgentSession| Arc::ptr_eq(&s.handled_counter(), &old);
+                assert!(!t.session.as_ref().is_some_and(same), "the old process took nothing");
+            });
+            drop(state);
+        });
+        drop_provider(p);
+    }
+
+    /// A handoff from c31e6ddf's build (moves, no logins), made during a
+    /// Main → Work move after Work's process started but before it
+    /// reported: the thread still names Main and Main's folder, so its
+    /// process gets no login and is stale. It stays stale with Work
+    /// removed, and other starts wait for it. A thread whose row named a
+    /// move that wasn't taken is treated the same.
+    #[test]
+    fn a_legacy_process_mid_move_is_never_given_a_login() {
+        use agent::accounts;
+        let p = "test.accounts.legacy_move";
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            provider_with_accounts(p, "main", cx);
+            let state = cx.new(crate::app_state::AppState::empty_for_test);
+            cx.set_global(crate::app_state::AppStateHandle(state.clone()));
+            let (a, w) = ("/tmp/hal-accounts-test/a", "/tmp/hal-accounts-test/w");
+            let mut shake =
+                accounts::handshake_for_test(3, "main", &[("main", "Main"), ("work", "Work")]);
+            shake.list[0].dir = a.into();
+            shake.list[1].dir = w.into();
+            accounts::forget_for_test(p);
+            accounts::publish_acked_for_test(p, shake.clone());
+            let moving = AccountMove {
+                op: 1,
+                from: "main".into(),
+                from_dir: Some(a.into()),
+                to: "work".into(),
+                to_dir: Some(w.into()),
+                revision: Some(3),
+                kind: account_move::MoveKind::Resume,
+                stage: MoveStage::Resuming,
+                retiring: Vec::new(),
+                target: Some("s-work".into()),
+                reported: None,
+                failed: None,
+            };
+            let mid_move = |taken: bool, cx: &mut App| {
+                let handoff = legacy_handoff(&handing_over(p, true));
+                let thread = cx.new(|cx| {
+                    let mut t = on_account(
+                        Thread::with_provider(
+                            "/repo".into(),
+                            Some(format!("{p}:m")),
+                            None,
+                            PermissionMode::Auto,
+                            Some(p.into()),
+                        ),
+                        "main",
+                    );
+                    t.session_dir = Some(a.into());
+                    // As `Thread::restore` leaves a row naming the move.
+                    t.move_when_loaded = true;
+                    t.account_move = taken.then(|| moving.clone());
+                    t.adopt(handoff, cx);
+                    t.session_reconciling = false;
+                    t
+                });
+                state.update(cx, |s, cx| s.insert_for_test(thread.clone(), cx));
+                thread
+            };
+            let threads = [mid_move(true, cx), mid_move(false, cx)];
+            for t in &threads {
+                assert_eq!(t.read(cx).process_login, None, "not inferred mid-move");
+                assert!(t.read(cx).stale_process());
+            }
+            // Work removed: still stale, ends after its turn, and other
+            // starts wait for it.
+            let mut no_work = shake.clone();
+            no_work.revision += 1;
+            no_work.list.truncate(1);
+            accounts::trust_for_test(p, no_work);
+            accounts::retire_stale(cx);
+            for t in &threads {
+                assert!(t.read(cx).stale_process());
+                assert!(t.read(cx).restart_after_turn);
+            }
+            assert!(accounts::stale_elsewhere(p, "another").is_some(), "new starts wait");
+            drop(state);
+        });
+        drop_provider(p);
+    }
+
+    /// A handoff that recorded a login but not the flag saying it was
+    /// settled (a build between the two) keeps that login as it is.
+    #[test]
+    fn a_handed_login_without_the_flag_is_kept() {
+        use agent::accounts;
+        let p = "test.accounts.login_no_flag";
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            provider_with_accounts(p, "main", cx);
+            let state = cx.new(crate::app_state::AppState::empty_for_test);
+            cx.set_global(crate::app_state::AppStateHandle(state.clone()));
+            let a = "/tmp/hal-accounts-test/a";
+            let mut shake = accounts::handshake_for_test(3, "main", &[("main", "Main")]);
+            shake.list[0].dir = a.into();
+            shake.list[0].env_auth = false;
+            accounts::forget_for_test(p);
+            accounts::publish_acked_for_test(p, shake.clone());
+            let handing = handing_over(p, true);
+            let mut json = serde_json::to_value(handing.handoff().unwrap()).unwrap();
+            json.as_object_mut().unwrap().remove("login_pinned");
+            // Main signs in another way by the restart: inferring would
+            // take the new sign-in.
+            let mut fresh = shake.clone();
+            fresh.revision += 1;
+            fresh.list[0].env_auth = true;
+            accounts::trust_for_test(p, fresh);
+            let t = adopted(p, a, serde_json::from_value(json).unwrap(), cx);
+            let kept = accounts::Login { account: "main".into(), dir: a.into(), env_auth: false };
+            assert_eq!(t.read(cx).process_login, Some(kept));
+            assert!(t.read(cx).stale_process());
+            drop(state);
+        });
+        drop_provider(p);
+    }
+
+    /// A pinned legacy login travels in the next handoff like any other:
+    /// a second restart in place mid-turn keeps it, and nothing works it out
+    /// again, not even with a save in flight or the trusted row changed.
+    #[test]
+    fn a_pinned_legacy_login_survives_a_second_restart() {
+        use agent::accounts;
+        let p = "test.accounts.legacy_twice";
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            provider_with_accounts(p, "main", cx);
+            let state = cx.new(crate::app_state::AppState::empty_for_test);
+            cx.set_global(crate::app_state::AppStateHandle(state.clone()));
+            let a = "/tmp/hal-accounts-test/a";
+            let mut shake = accounts::handshake_for_test(3, "main", &[("main", "Main")]);
+            shake.list[0].dir = a.into();
+            shake.list[0].env_auth = false;
+            accounts::forget_for_test(p);
+            accounts::publish_acked_for_test(p, shake.clone());
+            let pinned = accounts::Login { account: "main".into(), dir: a.into(), env_auth: false };
+            let first = adopted(p, a, legacy_handoff(&handing_over(p, true)), cx);
+            assert_eq!(first.read(cx).process_login, Some(pinned.clone()));
+
+            // The second restart, mid-turn: the login is in the handoff.
+            let handed = first.read(cx).handoff().unwrap();
+            let json = serde_json::to_value(&handed).unwrap();
+            assert_eq!(json["login_pinned"], serde_json::Value::Bool(true));
+            assert_eq!(json["process_login"]["env_auth"], serde_json::Value::Bool(false));
+            let round_trip = |h: &ThreadHandoff| {
+                serde_json::from_value::<ThreadHandoff>(serde_json::to_value(h).unwrap()).unwrap()
+            };
+            // With a save in flight at the second adoption: kept as it is.
+            accounts::saving_for_test(p, true);
+            let second = adopted(p, a, round_trip(&handed), cx);
+            assert_eq!(second.read(cx).process_login, Some(pinned.clone()));
+            assert!(second.read(cx).is_running());
+            accounts::saving_for_test(p, false);
+            // With Main signing in another way by then: still the login it
+            // started on, so stale, not worked out afresh.
+            let mut fresh = shake.clone();
+            fresh.revision += 1;
+            fresh.list[0].env_auth = true;
+            // As its ack leaves it: the list the app trusts.
+            accounts::trust_for_test(p, fresh);
+            let third = adopted(p, a, round_trip(&handed), cx);
+            assert_eq!(third.read(cx).process_login, Some(pinned));
+            assert!(third.read(cx).stale_process());
+            accounts::retire_stale(cx);
+            assert!(third.read(cx).restart_after_turn, "it ends after its turn");
+            third.update(cx, |t, cx| {
+                t.send("next".into(), Vec::new(), cx);
+                assert!(t.outbox.iter().any(|o| o.text == "next"), "waits for the turn's end");
+            });
+            drop(state);
+        });
+        drop_provider(p);
+    }
+
+    /// A restart in place after the store took B for Main but before the
+    /// ack: the new host trusts B from its disk, and the processes it
+    /// adopts were started on A. Neither the idle one nor the running one
+    /// takes a message, before or after B is acked.
+    #[test]
+    fn a_restart_before_the_ack_still_retires_the_old_login() {
+        use agent::accounts;
+        let p = "test.accounts.restart_unacked";
+        let app = gpui::TestAppContext::single();
+        let list = |dir: &str, revision: u64| {
+            let mut shake = accounts::handshake_for_test(revision, "main", &[("main", "Main")]);
+            shake.list[0].dir = dir.into();
+            shake
+        };
+        // The build before the restart: both on A.
+        let handed: Vec<ThreadHandoff> = app.update(|cx| {
+            provider_with_accounts(p, "main", cx);
+            accounts::forget_for_test(p);
+            accounts::publish_acked_for_test(p, list("/tmp/hal-accounts-test/a", 1));
+            [false, true]
+                .into_iter()
+                .map(|running| {
+                    let mut t = on_account(
+                        Thread::with_provider(
+                            "/repo".into(),
+                            Some(format!("{p}:m")),
+                            None,
+                            PermissionMode::Auto,
+                            Some(p.into()),
+                        ),
+                        "main",
+                    );
+                    hold_session(&mut t, p);
+                    if running {
+                        t.status = ThreadStatus::Running;
+                    }
+                    t.handoff().unwrap()
+                })
+                .collect()
+        });
+        // The new build: B from the disk, published again, not acked yet.
+        let (state, threads) = app.update(|cx| {
+            accounts::forget_for_test(p);
+            accounts::trust_for_test(p, list("/tmp/hal-accounts-test/b", 2));
+            let mut b = list("/tmp/hal-accounts-test/b", 2);
+            b.challenge = "0123456789abcdef0123".into();
+            accounts::fake_acks_for_test(Some(false));
+            let ack = accounts::publish(p, None, Some(b)).expect("an ack owed");
+            let state = cx.new(crate::app_state::AppState::empty_for_test);
+            cx.set_global(crate::app_state::AppStateHandle(state.clone()));
+            let threads: Vec<gpui::Entity<Thread>> = handed
+                .into_iter()
+                .map(|h| {
+                    let running = h.running_for_ms.is_some();
+                    let thread = cx.new(|cx| {
+                        let mut t = on_account(
+                            Thread::with_provider(
+                                "/repo".into(),
+                                Some(format!("{p}:m")),
+                                None,
+                                PermissionMode::Auto,
+                                Some(p.into()),
+                            ),
+                            "main",
+                        );
+                        t.adopt(h, cx);
+                        assert_eq!(t.is_running(), running);
+                        t
+                    });
+                    state.update(cx, |s, cx| s.insert_for_test(thread.clone(), cx));
+                    thread
+                })
+                .collect();
+            for t in &threads {
+                t.update(cx, |t, cx| {
+                    t.session_reconciling = false;
+                    t.send("next".into(), Vec::new(), cx);
+                    assert!(t.written.is_empty(), "nothing written to A's process");
+                    assert!(t.outbox.iter().any(|o| o.text == "next"), "still queued");
+                    assert!(t.active_turn.is_none());
+                });
+            }
+            let [idle, running] = [&threads[0], &threads[1]];
+            assert!(idle.read(cx).session.is_none(), "the idle process on A went");
+            assert!(running.read(cx).restart_after_turn, "the running one goes after its turn");
+            (state, (threads, ack))
+        });
+        let (threads, ack) = threads;
+        // B acked: B with B, nothing moved, and A's process still holds.
+        app.update(|cx| accounts::send_ack(ack, cx));
+        app.run_until_parked();
+        app.update(|cx| {
+            let running = &threads[1];
+            assert!(accounts::stale_elsewhere(p, "another").is_some());
+            running.update(cx, |t, cx| {
+                t.send("again".into(), Vec::new(), cx);
+                assert!(t.written.is_empty());
+                assert!(t.outbox.iter().any(|o| o.text == "again"));
+            });
+            drop(state);
+        });
+        accounts::fake_acks_for_test(None);
+        drop_provider(p);
+    }
+
+    /// Whether a process is stale is worked out from the login it started
+    /// on, against the list the app trusts: Main moved or signing in another
+    /// way, or its account removed, is; another account's, or another
+    /// provider's, isn't. An idle stale process goes now, a running one
+    /// after its turn, and one with no login recorded is stale.
+    #[test]
+    fn a_process_on_a_login_its_account_left_is_stale() {
+        use agent::accounts;
+        let p = "test.accounts.stale";
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            provider_with_accounts(p, "main", cx);
+            let state = cx.new(crate::app_state::AppState::empty_for_test);
+            cx.set_global(crate::app_state::AppStateHandle(state));
+            let mut shake =
+                accounts::handshake_for_test(5, "main", &[("main", "Main"), ("work", "Work")]);
+            shake.list[0].dir = "/tmp/hal-accounts-test/a".into();
+            shake.list[1].dir = "/tmp/hal-accounts-test/w".into();
+            accounts::forget_for_test(p);
+            accounts::publish_acked_for_test(p, shake.clone());
+            let main = accounts::login_of(p, "main").unwrap();
+            let work = accounts::login_of(p, "work").unwrap();
+            assert!(!accounts::is_stale(p, Some(&main)) && !accounts::is_stale(p, Some(&work)));
+            assert!(accounts::is_stale(p, None), "no login recorded");
+            assert!(!accounts::is_stale("test.other", None), "a provider with no list");
+            let moved = |edit: &dyn Fn(&mut accounts::Handshake)| {
+                let mut next = shake.clone();
+                next.revision += 1;
+                edit(&mut next);
+                accounts::forget_for_test(p);
+                accounts::publish_acked_for_test(p, next);
+                (accounts::is_stale(p, Some(&main)), accounts::is_stale(p, Some(&work)))
+            };
+            assert_eq!(
+                moved(&|s| s.list[0].dir = "/tmp/hal-accounts-test/b".into()),
+                (true, false)
+            );
+            assert_eq!(moved(&|s| s.list[0].env_auth = !s.list[0].env_auth), (true, false));
+            assert_eq!(
+                moved(&|s| {
+                    s.list.remove(1);
+                    s.removed.push(accounts::Removed { id: "work".into(), name: "Work".into() });
+                }),
+                (false, true)
+            );
+            // Main on B now: an idle thread on A's login lets its process
+            // go, a running one after its turn; a Work thread keeps its.
+            moved(&|s| s.list[0].dir = "/tmp/hal-accounts-test/b".into());
+            let thread = |login: &accounts::Login, running: bool, cx: &mut App| {
+                cx.new(|_| {
+                    let mut t = on_account(
+                        Thread::with_provider(
+                            "/repo".into(),
+                            Some(format!("{p}:m")),
+                            None,
+                            PermissionMode::Auto,
+                            Some(p.into()),
+                        ),
+                        &login.account,
+                    );
+                    t.session = Some(fake_session(p));
+                    t.process_login = Some(login.clone());
+                    if running {
+                        t.status = ThreadStatus::Running;
+                    }
+                    t
+                })
+            };
+            let idle = thread(&main, false, cx);
+            assert!(idle.update(cx, |t, cx| t.retire_if_stale(cx)));
+            assert!(idle.read(cx).session.is_none());
+            let running = thread(&main, true, cx);
+            assert!(running.update(cx, |t, cx| t.retire_if_stale(cx)));
+            assert!(running.read(cx).session.is_some() && running.read(cx).restart_after_turn);
+            assert!(accounts::stale_elsewhere(p, "another").is_some());
+            let other = thread(&work, false, cx);
+            assert!(!other.update(cx, |t, cx| t.retire_if_stale(cx)));
+            assert!(other.read(cx).session.is_some());
+        });
+        drop_provider(p);
     }
 
     /// A first message waiting for its preferred provider keeps the account
@@ -8255,7 +9597,12 @@ mod tests {
         let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
         assert!(thread.is_idle(0));
         // Without a process there's nothing to end.
-        assert!(!thread.end_if_idle(0, u64::MAX));
+        let app = gpui::TestAppContext::single();
+        let ended = app.update(|cx| {
+            let t = cx.new(|_| Thread::new("/repo".into(), None, None, PermissionMode::Auto));
+            t.update(cx, |t, cx| t.end_if_idle(0, u64::MAX, cx))
+        });
+        assert!(!ended);
 
         thread.status = ThreadStatus::Running;
         assert!(!thread.is_idle(0));
@@ -9789,6 +11136,8 @@ mod tests {
             partial_inputs: Vec::new(),
             resolved_model: None,
             restart_after_turn: false,
+            process_login: None,
+            login_pinned: true,
             mode_before_plan: None,
             written: Vec::new(),
             written_text: Vec::new(),

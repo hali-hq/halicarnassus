@@ -35,6 +35,7 @@ use gpui::{App, AppContext as _};
 use serde::{Deserialize, Serialize};
 
 mod lists;
+pub mod settings;
 
 /// Every provider's first account: the folder it used before accounts.
 /// Saved choices and old threads without an account mean it.
@@ -244,6 +245,353 @@ registry!(
 );
 
 registry!(
+    /// The list the user confirmed in Settings to recover a held provider
+    /// (#466, [`settings`]), by provider: once the provider publishes it,
+    /// which it does only when it's on disk, the hold lifts
+    /// ([`publish`]). Until then the provider stays held.
+    recovering: BTreeMap<String, Handshake>
+);
+
+/// Whether `shake` is the list the user confirmed to recover `plugin`
+/// ([`recovering`]).
+fn recovered(plugin: &str, shake: &Handshake) -> bool {
+    recovering().get(plugin).is_some_and(|want| same_accounts(shake, want))
+}
+
+/// Whether `shake` is `want` as far as threads go: the same accounts on the
+/// same folders with the same sign-in, the same removed ids, default, and
+/// whether accounts were used. The provider moves the revision on.
+fn same_accounts(shake: &Handshake, want: &Handshake) -> bool {
+    let ids = |s: &Handshake| -> Vec<(String, String, bool)> {
+        s.list.iter().map(|a| (a.id.clone(), a.dir.clone(), a.env_auth)).collect()
+    };
+    let removed =
+        |s: &Handshake| -> BTreeSet<String> { s.removed.iter().map(|r| r.id.clone()).collect() };
+    !shake.unusable
+        && !shake.lost
+        && shake.used() == want.used()
+        && shake.default == want.default
+        && ids(shake) == ids(want)
+        && removed(shake) == removed(want)
+}
+
+/// The ids the host knows for `plugin`, in the list it took in and in the
+/// last one published (kept on disk with them, so across loads and
+/// launches): those listed removed (in the last list, else the one taken
+/// in), and every one ([`publish`]).
+pub(super) struct Record {
+    pub(super) removed: BTreeSet<String>,
+    pub(super) known: BTreeSet<String>,
+    /// Each live id's folder (`dir`; empty: the one the environment names,
+    /// main's) and whether it signs in from the environment (`env_auth`):
+    /// §4, an account's folder and login are fixed, and only the user
+    /// changes them, confirmed in Settings. From the last list published
+    /// (only one that kept them, or the user's confirmed one, gets there,
+    /// so a confirmed move published again before its ack still stands),
+    /// else the one taken in.
+    folders: BTreeMap<String, (String, bool)>,
+}
+
+/// [`Record`] for `plugin`. Each list copied out alone.
+pub(super) fn record(plugin: &str) -> Record {
+    let mut record =
+        Record { removed: BTreeSet::new(), known: BTreeSet::new(), folders: BTreeMap::new() };
+    let mut add = |s: &Handshake| {
+        // The last list comes second and wins, as for folders: a list
+        // reaches it only listing every removed id it was checked against,
+        // or as the one the user confirmed (Start over brings Main back).
+        record.removed = s.removed.iter().map(|r| r.id.clone()).collect();
+        record.known.extend(s.list.iter().map(|a| a.id.clone()));
+        record.known.extend(s.removed.iter().map(|r| r.id.clone()));
+        for a in &s.list {
+            // The last list comes second, and wins.
+            record.folders.insert(a.id.clone(), (a.dir.clone(), a.env_auth));
+        }
+    };
+    if let Some(shake) = trusted().get(plugin) {
+        add(shake);
+    }
+    if let Some(shake) = last().get(plugin) {
+        add(shake);
+    }
+    record
+}
+
+/// The ids `plugin`'s `shake` breaks `record` with: a removed one live
+/// again, a known one gone without being listed removed (it could come back
+/// later on another login, and threads bound to it with it), or one on
+/// another folder than it had, or signing in another way (its threads
+/// would start on another login).
+fn broken(record: &Record, shake: &Handshake) -> Vec<String> {
+    let listed = |id: &str| shake.removed.iter().any(|r| r.id == id);
+    let revived = record.removed.iter().filter(|id| shake.account(id).is_some());
+    let dropped = record.known.iter().filter(|id| shake.account(id).is_none() && !listed(id));
+    let moved = shake.list.iter().filter_map(|a| {
+        let had = record.folders.get(&a.id)?;
+        (had.0 != a.dir || had.1 != a.env_auth).then_some(&a.id)
+    });
+    revived.chain(dropped).chain(moved).cloned().collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+/// Whether `plugin` is held for a list that brought back a removed
+/// account, or moved one ([`broke_record`]).
+pub(super) fn broke_its_record(plugin: &str) -> bool {
+    broke_record().contains(plugin)
+}
+
+/// Whether a recovery is waiting for `plugin` to publish the list the user
+/// confirmed ([`recovering`]).
+pub(super) fn recovery_pending(plugin: &str) -> bool {
+    recovering().contains_key(plugin)
+}
+
+registry!(
+    /// Providers saving a list the user changed in Settings (Restore,
+    /// Start over, Change folder…), from the action until that list is
+    /// acked: the revision it was published as, once it was. Their threads'
+    /// messages wait meanwhile, so none reaches a login the list is
+    /// leaving. After the ack, a process left on such a login is stale
+    /// ([`is_stale`]), which holds it on its own.
+    saving_lists: BTreeMap<String, Option<u64>>
+);
+
+/// What a restart in place hands over of providers' accounts mid-change:
+/// the lists being saved ([`saving_lists`]), and those confirmed and not
+/// yet published ([`recovering`]). Stale processes aren't handed over:
+/// each adopted process keeps its [`Login`], and staleness is worked out
+/// again from that.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SettlingHandoff {
+    #[serde(default)]
+    saving: BTreeMap<String, Option<u64>>,
+    #[serde(default)]
+    recovering: BTreeMap<String, Handshake>,
+}
+
+impl SettlingHandoff {
+    /// `plugin`'s recovery to `shake`, confirmed and not yet published, in
+    /// it (tests).
+    #[cfg(test)]
+    pub fn recovering_for_test(&mut self, plugin: &str, shake: Handshake) {
+        self.recovering.insert(plugin.to_owned(), shake);
+    }
+}
+
+/// [`SettlingHandoff`] now, for a restart in place.
+pub fn export_settling() -> SettlingHandoff {
+    let saving = saving_lists().clone();
+    let recovering = recovering().clone();
+    SettlingHandoff { saving, recovering }
+}
+
+/// Take over what the build before the restart handed over
+/// ([`export_settling`]).
+pub fn import_settling(handoff: SettlingHandoff) {
+    saving_lists().extend(handoff.saving);
+    recovering().extend(handoff.recovering);
+}
+
+/// The error a provider answers a message with while its list waits to be
+/// on its disk (the plugin's `ACCOUNTS_SAVING`): the message goes back to
+/// the queue, quietly, and waits.
+pub const SAVING: &str = "Accounts are being saved";
+
+/// Whether `plugin` is saving a list the user changed in Settings
+/// ([`saving_lists`]): its threads' messages wait, quietly.
+pub fn saving(plugin: &str) -> bool {
+    saving_lists().contains_key(plugin)
+}
+
+/// The user changed `plugin`'s list in Settings: its messages wait until
+/// that list is acked ([`saving_lists`]). Only one is saved at a time
+/// (`settings::recover` refuses another meanwhile).
+pub(super) fn begin_saving(plugin: &str) {
+    saving_lists().insert(plugin.to_owned(), None);
+}
+
+/// `plugin` couldn't keep the list the user confirmed: the recovery waits
+/// for nothing more, and the hold stays. Its save is over, so its
+/// messages go on as whatever the provider has now admits: whether one
+/// was, for the caller to wake them. A process on a login the provider no
+/// longer has stays stale whatever happens to a save ([`is_stale`]).
+pub fn recovery_unkept(plugin: &str) -> bool {
+    let ended = saving_lists().remove(plugin).is_some();
+    if recovering().remove(plugin).is_some() {
+        plugin_log!(plugin, "[accounts] {plugin} couldn't keep the recovered list: still held");
+    }
+    ended
+}
+
+/// The login a process was started on: its account, and the folder and
+/// sign-in that account had then. A thread keeps it with the process,
+/// across a restart in place too.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Login {
+    pub account: String,
+    pub dir: String,
+    pub env_auth: bool,
+}
+
+/// The login a process of `provider`'s on `account` starts on now: that
+/// account in the list acked for the instance serving it, else in the
+/// list the app trusts. `None` for a provider that keeps no accounts.
+pub fn login_of(provider: &str, account: &str) -> Option<Login> {
+    if !keeps_accounts(provider) {
+        return None;
+    }
+    let from = |shake: &Handshake| {
+        shake.account(account).map(|a| Login {
+            account: account.to_owned(),
+            dir: a.dir.clone(),
+            env_auth: a.env_auth,
+        })
+    };
+    let acked = live().get(provider).and_then(|l| l.acked.as_ref().and_then(from));
+    acked.or_else(|| trusted().get(provider).and_then(from))
+}
+
+/// Whether a process of `provider`'s started on `login` is on a login its
+/// account no longer has: in the list the app trusts, the account isn't
+/// live, or is on another folder or sign-in. A process with no login
+/// recorded (from a build before logins were) is, once the app trusts a
+/// list: whose login it runs can't be told. Nothing the user does in
+/// Settings, a failed save included, makes a stale process fresh again
+/// short of the account getting its old folder back.
+pub fn is_stale(provider: &str, login: Option<&Login>) -> bool {
+    if !keeps_accounts(provider) {
+        return false;
+    }
+    let Some(login) = login else { return trusted().contains_key(provider) };
+    trusted().get(provider).is_some_and(|shake| {
+        shake
+            .account(&login.account)
+            .is_none_or(|a| a.dir != login.dir || a.env_auth != login.env_auth)
+    })
+}
+
+/// The login to pin, once, on a Claude Code process a build from before
+/// logins handed over with none recorded (`Thread::adopt`): its thread's
+/// account (`account`) on the folder its session last started in
+/// (`session_dir`), with the sign-in the list the app trusts gives it now.
+/// That build couldn't move a folder or change a sign-in but through its
+/// config-folder setting, which ends the process after its turn
+/// (`ends_after_turn`), so that's the login it was launched on. `None`
+/// (stale) when anything says otherwise: a save or recovery from Settings
+/// handed over in flight, a process set to end after its turn, or a folder
+/// that isn't the account's. Never worked out again for that process: the
+/// login travels with it from then on.
+pub fn legacy_login(
+    provider: &str,
+    account: &str,
+    session_dir: Option<&Path>,
+    ends_after_turn: bool,
+) -> Option<Login> {
+    let claude = provider == super::CLAUDE || (cfg!(test) && provider.starts_with(TEST_PREFIX));
+    let session_dir = session_dir?;
+    if !claude || ends_after_turn || saving(provider) || recovery_pending(provider) {
+        return None;
+    }
+    let trusted = trusted().get(provider)?.account(account)?.clone();
+    // In the form the host starts processes with: the folder an account's
+    // `dir` names.
+    let same = folder(provider, &trusted.dir).is_some_and(|f| f == session_dir)
+        || Path::new(&trusted.dir) == session_dir;
+    same.then(|| Login {
+        account: account.to_owned(),
+        dir: trusted.dir,
+        env_auth: trusted.env_auth,
+    })
+}
+
+registry!(
+    /// Threads with a stale process running a turn ([`is_stale`]), by
+    /// provider: thread id → its account. It ends after the turn. New
+    /// processes of the provider don't start until none is left, so the
+    /// old login and the new one never run at once.
+    stale: BTreeMap<String, BTreeMap<String, String>>
+);
+
+/// The account of a stale process another thread than `thread` runs a turn
+/// on for `provider` ([`stale`]), if any.
+pub fn stale_elsewhere(provider: &str, thread: &str) -> Option<String> {
+    stale()
+        .get(provider)?
+        .iter()
+        .find(|(id, _)| id.as_str() != thread)
+        .map(|(_, account)| account.clone())
+}
+
+/// `thread` runs a turn on a stale process of `provider`'s account
+/// `account`: the provider's new starts wait for it.
+pub fn note_stale(provider: &str, thread: &str, account: &str) {
+    stale().entry(provider.to_owned()).or_default().insert(thread.to_owned(), account.to_owned());
+}
+
+/// `thread` has no stale process of `provider`'s any more (it ended, or
+/// the thread left the app): once none is left, its waiting starts go on.
+pub fn stale_gone(provider: &str, thread: &str, cx: &mut App) {
+    let emptied = {
+        let mut stale = stale();
+        let Some(threads) = stale.get_mut(provider) else { return };
+        if threads.remove(thread).is_none() {
+            return;
+        }
+        let emptied = threads.is_empty();
+        if emptied {
+            stale.remove(provider);
+        }
+        emptied
+    };
+    if emptied {
+        plugin_log!(provider, "[accounts] {provider} has no process left on an old login");
+        cx.defer(crate::app_state::providers_changed);
+    }
+}
+
+/// [`stale_gone`] for `thread`, whatever its provider: it left the app.
+pub fn forget_stale_thread(thread: &str, cx: &mut App) {
+    let providers: Vec<String> = stale()
+        .iter()
+        .filter(|(_, threads)| threads.contains_key(thread))
+        .map(|(p, _)| p.clone())
+        .collect();
+    for provider in providers {
+        stale_gone(&provider, thread, cx);
+    }
+}
+
+/// Work out every thread's process again against the lists the app
+/// trusts: a stale one that's idle goes now, a running one after its turn
+/// ([`Thread::retire_if_stale`]). Run on every ack and provider change.
+pub fn retire_stale(cx: &mut App) {
+    let Some(state) = crate::app_state::try_get(cx) else { return };
+    // Only those with a stale process are updated: this runs on every
+    // provider change.
+    let threads: Vec<_> =
+        state.read(cx).all_threads().filter(|t| t.read(cx).stale_process()).cloned().collect();
+    for thread in threads {
+        thread.update(cx, |t, cx| {
+            t.retire_if_stale(cx);
+        });
+    }
+}
+
+/// Whether `plugin`'s starts are held: its accounts aren't known, or its
+/// storage was lost.
+fn is_held(plugin: &str) -> bool {
+    unknown().contains(plugin)
+        || lost_storage().contains(plugin)
+        || lists_missing().contains(plugin)
+}
+
+registry!(
+    /// Providers held because their list brought back an account the host
+    /// has as removed, or put one on another folder ([`broken`]): Settings
+    /// says so.
+    broke_record: BTreeSet<String>
+);
+
+registry!(
     /// Accounts whose folder is another account's, by the last check
     /// ([`check_folders`]), by provider: (account, the one it shares with).
     /// They hold their starts until that's resolved (§1).
@@ -447,6 +795,21 @@ pub struct Ack {
 /// (an older build, or a provider without accounts), which clears the one
 /// it had. The ack it's owed, if any: hand it to [`send_ack`].
 pub fn publish(plugin: &str, serial: Option<u64>, shake: Option<Handshake>) -> Option<Ack> {
+    // The list the user confirmed to recover a hold (#466), now on the
+    // provider's disk: whose login main's folder is was their call.
+    let confirmed = shake.as_ref().is_some_and(|s| recovered(plugin, s));
+    if confirmed {
+        recovering().remove(plugin);
+        if let (Some(published), Some(shake)) = (saving_lists().get_mut(plugin), shake.as_ref()) {
+            *published = Some(shake.revision);
+        }
+        lost_storage().remove(plugin);
+        lists_missing().remove(plugin);
+    }
+    // A held provider waiting for its recovery: only the list the user
+    // confirmed, once on its disk, lifts the hold. Each copied out alone.
+    let awaiting = !confirmed && recovery_pending(plugin) && is_held(plugin);
+    let record = record(plugin);
     // What the host knows says accounts were used (a list it took in, or
     // the store's guard with no lists to say whose): a list that says they
     // never were lost its record (its storage was reset or couldn't be
@@ -474,14 +837,25 @@ pub fn publish(plugin: &str, serial: Option<u64>, shake: Option<Handshake>) -> O
     }
     // Lost storage, this load's or one's since that wasn't recovered:
     // main is taken only on the folder the host knew.
-    let main_moved = known_main.is_some_and(|known| main_of(&shake) != Some(known));
+    // With no main folder known (its list never reached `accounts.json`),
+    // a rebuilt main can't be verified either: the user confirms its folder
+    // in Settings first (#466).
+    let main_moved = known_main.is_none_or(|known| main_of(&shake) != Some(known));
     let lost = (shake.lost || was_lost) && main_moved;
-    let forgot = !shake.unusable && ((had_accounts && !shake.used()) || lost);
+    // Removed ids stay removed, but in the list the user confirmed.
+    let revived = if confirmed { Vec::new() } else { broken(&record, &shake) };
+    let forgot = !shake.unusable
+        && ((had_accounts && !shake.used()) || lost || !revived.is_empty() || awaiting);
     if shake.unusable || forgot {
-        let why = if forgot {
+        let why = if !revived.is_empty() {
+            format!("brings back, drops or moves accounts ({})", revived.join(", "))
+        } else if awaiting {
+            "isn't the list confirmed to recover it".to_owned()
+        } else if forgot {
             "lists none of the accounts it had, or main on another folder after its storage was lost"
+                .to_owned()
         } else {
-            "can't read its accounts"
+            "can't read its accounts".to_owned()
         };
         plugin_log!(plugin, "[accounts] {plugin} {why}: its starts wait");
         live.remove(plugin);
@@ -489,6 +863,11 @@ pub fn publish(plugin: &str, serial: Option<u64>, shake: Option<Handshake>) -> O
         unknown().insert(plugin.to_owned());
         if lost {
             lost_storage().insert(plugin.to_owned());
+        }
+        // An account back that was removed, or on another folder: Settings
+        // says so in its own words (one left out reads as forgotten).
+        if revived.iter().any(|id| shake.account(id).is_some()) {
+            broke_record().insert(plugin.to_owned());
         }
         return None;
     }
@@ -633,6 +1012,9 @@ pub fn add_account(
         // `hal_sdk::agent::ACCOUNTS_CHANGE`, which only the host may call.
         let args = ["add".to_owned(), name, dir];
         cx.update(|cx| {
+            // A save from Settings may have begun while the folder was
+            // checked: nothing overlaps it.
+            settings::not_saving(&provider)?;
             crate::plugins::registry::call_as_host(&provider, "provider.accounts-change", &args, cx)
         })
     })
@@ -833,6 +1215,19 @@ thread_local! {
     static FAKE: std::cell::RefCell<Option<Fake>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The accounts live in `before` that `after` changes: on another folder
+/// or sign-in (Main's folder changed in Settings, or a recovery confirmed),
+/// or no longer live (removed, or Start over). A process of theirs is on a
+/// login they no longer have.
+fn moved_accounts(before: &Handshake, after: &Handshake) -> Vec<String> {
+    before
+        .list
+        .iter()
+        .filter(|b| after.account(&b.id).is_none_or(|a| b.dir != a.dir || b.env_auth != a.env_auth))
+        .map(|b| b.id.clone())
+        .collect()
+}
+
 fn deliver_ack(
     ack: &Ack,
     collides: BTreeMap<String, String>,
@@ -852,6 +1247,7 @@ fn deliver_ack(
     set_colliding(&ack.plugin, collides);
     let args = [ack.challenge.clone(), ack.revision.to_string(), held];
     let result = call_ack(&ack.plugin, &args, cx);
+    let mut moved = Vec::new();
     {
         let mut live = live();
         let Some(entry) = live.get_mut(&ack.plugin).filter(|l| l.shake.challenge == ack.challenge)
@@ -865,9 +1261,22 @@ fn deliver_ack(
         match &result {
             Ok(()) => {
                 unknown().remove(&ack.plugin);
+                broke_record().remove(&ack.plugin);
                 // Main's known folder is back, and taken.
                 lost_storage().remove(&ack.plugin);
-                trusted().insert(ack.plugin.clone(), shake.clone());
+                let before = trusted().insert(ack.plugin.clone(), shake.clone());
+                moved = before.as_ref().map(|b| moved_accounts(b, &shake)).unwrap_or_default();
+                // The user's change, acked: its save is over. Processes
+                // still on a login it left are stale from now on.
+                // That revision or a later one: revisions only grow, and a
+                // later list was built on the user's.
+                {
+                    let mut saving = saving_lists();
+                    let published = saving.get(&ack.plugin).copied().flatten();
+                    if published.is_some_and(|n| ack.revision >= n) {
+                        saving.remove(&ack.plugin);
+                    }
+                }
                 real_folders().insert(ack.plugin.clone(), reals);
                 // Its check stands in for the one at launch.
                 unchecked().remove(&ack.plugin);
@@ -883,6 +1292,20 @@ fn deliver_ack(
             }
         }
     }
+    let plugin = ack.plugin.clone();
+    cx.defer(move |cx| {
+        if !moved.is_empty() {
+            plugin_log!(
+                plugin,
+                "[accounts] {plugin} moved {}: their sessions restart",
+                moved.join(", ")
+            );
+            crate::project::forget_probes(&plugin, cx);
+        }
+        // Whatever it moved, before or across a restart: worked out from
+        // each process's own login.
+        retire_stale(cx);
+    });
     match result {
         Ok(()) => cx.defer(crate::app_state::providers_changed),
         Err(err) => failed(ack, &format!("It didn't take the app's confirmation: {err}"), cx),
@@ -998,18 +1421,18 @@ fn admission_at(provider: &str, account: &str, serving: Option<u64>) -> Admissio
         drop(live);
         if lost_storage().contains(provider) {
             return Admission::Hold(format!(
-                "{0}'s settings couldn't be read, and its Main account now names another \
-                 folder than before, so it could sign in as someone else. Your message is still \
-                 queued: choose Main's folder again in Settings ({0}), then restart the app.",
+                "{0}'s settings couldn't be read, and the app can't confirm its Main account's \
+                 folder, so it could sign in as someone else. Your message is still queued: \
+                 confirm Main's folder in Settings → {0} → Accounts.",
                 super::plugins::name(Some(provider))
             ));
         }
         if unknown().contains(provider) {
             return Admission::Hold(format!(
-                "{}'s accounts aren't known now (the app's record of them wasn't found, or the \
+                "{0}'s accounts aren't known now (the app's record of them wasn't found, or the \
                  provider can't read its list), so the app can't tell whose login its folder \
-                 is. Your message is still queued: it goes once the {0} provider lists its \
-                 accounts again.",
+                 is. Your message is still queued: restore the list or start over in \
+                 Settings → {0} → Accounts.",
                 super::plugins::name(Some(provider))
             ));
         }
@@ -1410,6 +1833,7 @@ pub fn forget_for_test(plugin: &str) {
     trusted().remove(plugin);
     real_folders().remove(plugin);
     unknown().remove(plugin);
+    broke_record().remove(plugin);
     lists_missing().remove(plugin);
     lost_storage().remove(plugin);
     known().remove(plugin);
@@ -1417,7 +1841,27 @@ pub fn forget_for_test(plugin: &str) {
     last().remove(plugin);
     colliding().remove(plugin);
     unchecked().remove(plugin);
+    recovering().remove(plugin);
+    saving_lists().remove(plugin);
+    stale().remove(plugin);
     *guard_state() = false;
+}
+
+/// `plugin`'s list as the app's record of it has it, as if read from
+/// `accounts.json` at startup, with nothing published yet (tests).
+#[cfg(test)]
+pub fn trust_for_test(plugin: &str, shake: Handshake) {
+    trusted().insert(plugin.to_owned(), shake);
+}
+
+/// Mark `plugin` as saving a list changed in Settings, or not (tests).
+#[cfg(test)]
+pub fn saving_for_test(plugin: &str, saving: bool) {
+    if saving {
+        begin_saving(plugin);
+    } else {
+        saving_lists().remove(plugin);
+    }
 }
 
 /// A handshake with these accounts ((id, name)), `default` the default
@@ -1760,17 +2204,17 @@ mod tests {
         assert!(fake_calls_for_test().is_empty());
         forget_for_test(p);
 
-        // Work was taken in before; main's folder moved onto it since.
+        // Work was taken in before; a list with main's folder moved onto it
+        // since isn't taken at all (§4: an account's folder is fixed).
         let q = &provider("main_moved_onto_work");
         let kept = lists::Entry { publication: 1, shake: two_on(1, &base.join("old"), &mine) };
         restore_lists(true, Some(BTreeMap::from([(q.clone(), kept)])));
         fake_acks_for_test(Some(false));
-        app.update(|cx| send_ack(publish(q, None, Some(two_on(2, &alias, &mine))).unwrap(), cx));
+        assert_eq!(publish(q, None, Some(two_on(2, &alias, &mine))), None);
         app.run_until_parked();
-        assert_eq!(fake_calls_for_test(), ["guard", "ack"]);
-        assert_eq!(FAKE.with_borrow(|f| f.as_ref().unwrap().held.clone()), Some(MAIN.into()));
+        assert!(fake_calls_for_test().is_empty(), "no guard, no ack");
         assert!(matches!(admission(q, MAIN), Admission::Hold(_)));
-        assert_eq!(admission(q, "work"), Admission::Ready(Some(2)));
+        assert!(matches!(admission(q, "work"), Admission::Hold(_)));
         fake_acks_for_test(None);
         forget_for_test(q);
         std::fs::remove_dir_all(base).unwrap();
@@ -1949,7 +2393,15 @@ mod tests {
         app.run_until_parked();
         assert!(fake_calls_for_test().is_empty());
         assert!(told().iter().any(|m| m.contains("wasn't found") && !m.contains("would sign in")));
-        // Its own list, with a folder each: taken in, and nothing unknown.
+        // Main moved off it since: its folder is fixed (§4), so that's
+        // not taken; only the user moves Main, in Settings.
+        assert_eq!(publish(p, None, Some(two_on(2, &base.join("main"), &work))), None);
+        assert!(matches!(admission(p, MAIN), Admission::Hold(_)));
+        // Its own list from the start, with a folder each: taken in, and
+        // nothing unknown.
+        forget_for_test(p);
+        restore_lists(true, None);
+        fake_acks_for_test(Some(false));
         app.update(|cx| {
             send_ack(publish(p, None, Some(two_on(2, &base.join("main"), &work))).unwrap(), cx);
         });
@@ -2088,11 +2540,92 @@ mod tests {
         }
     }
 
+    /// A removed id stays removed: a later list that has it live again (on
+    /// another folder, another login), or drops it, isn't taken, across
+    /// loads too, and a thread bound to it stays held.
+    #[test]
+    fn a_removed_id_never_comes_back() {
+        let p = &provider("revived");
+        publish_acked_for_test(p, two(1));
+        let mut gone = handshake_for_test(2, MAIN, &[(MAIN, "Main")]);
+        gone.used = true;
+        gone.removed = vec![Removed { id: "work".into(), name: "Work".into() }];
+        publish_acked_for_test(p, gone.clone());
+        assert!(matches!(admission(p, "work"), Admission::Hold(_)));
+        // Work again, on a folder of its own: refused, and held.
+        let mut revived = two(3);
+        revived.list[1].dir = "/tmp/hal-accounts-test/work-elsewhere".into();
+        assert_eq!(publish(p, None, Some(revived)), None);
+        assert!(matches!(admission(p, "work"), Admission::Hold(_)));
+        assert!(matches!(admission(p, MAIN), Admission::Hold(_)), "whose login isn't known");
+        assert_eq!(trusted()[p.as_str()].removed, gone.removed, "the record survives");
+        assert_eq!(last()[p.as_str()].revision, 2);
+        // A list that just drops it: refused too.
+        let mut dropped = handshake_for_test(4, MAIN, &[(MAIN, "Main")]);
+        dropped.used = true;
+        assert_eq!(publish(p, None, Some(dropped)), None);
+        // A new load (the provider reloaded), the same: the record is the
+        // host's, not the live one's.
+        live().remove(p.as_str());
+        let mut again = two(5);
+        again.challenge = "fedcba9876543210fedc".into();
+        assert_eq!(publish(p, None, Some(again)), None);
+        assert!(matches!(admission(p, "work"), Admission::Hold(_)));
+        assert!(broke_its_record(p), "Settings says a removed account came back");
+        // Its own list back, the tombstone kept: taken.
+        assert!(publish(p, None, Some(Handshake { revision: 6, ..gone })).is_some());
+        forget_for_test(p);
+    }
+
+    /// An account left out of a later list, without being listed removed,
+    /// isn't forgotten: that list holds, so the host's record of it stays
+    /// and it can't come back later on another login.
+    #[test]
+    fn an_account_left_out_isnt_forgotten() {
+        let p = &provider("left_out");
+        let three = handshake_for_test(1, MAIN, &[(MAIN, "Main"), ("work", "Work"), ("p", "P")]);
+        publish_acked_for_test(p, three);
+        // Still used (two accounts), but Work gone with no word of it.
+        let quiet = handshake_for_test(2, MAIN, &[(MAIN, "Main"), ("p", "P")]);
+        assert_eq!(publish(p, None, Some(quiet)), None);
+        assert!(matches!(admission(p, "work"), Admission::Hold(_)));
+        assert!(trusted()[p.as_str()].account("work").is_some(), "the record keeps Work");
+        assert!(!broke_its_record(p), "read as a list that forgot one");
+        // Then Work again, on another folder: not taken (§4: an account's
+        // folder is fixed), and its threads stay held.
+        let mut elsewhere =
+            handshake_for_test(3, MAIN, &[(MAIN, "Main"), ("work", "Work"), ("p", "P")]);
+        elsewhere.list[1].dir = "/tmp/hal-accounts-test/work-elsewhere".into();
+        assert_eq!(publish(p, None, Some(elsewhere)), None);
+        assert!(matches!(admission(p, "work"), Admission::Hold(_)));
+        // On its own folder, signing in from the environment now: another
+        // login all the same, held.
+        let mut env = handshake_for_test(3, MAIN, &[(MAIN, "Main"), ("work", "Work"), ("p", "P")]);
+        env.list[1].env_auth = !env.list[1].env_auth;
+        assert_eq!(publish(p, None, Some(env)), None);
+        assert!(matches!(admission(p, "work"), Admission::Hold(_)));
+        assert!(broke_its_record(p));
+        // On its own folder again: Work.
+        let back = handshake_for_test(3, MAIN, &[(MAIN, "Main"), ("work", "Work"), ("p", "P")]);
+        assert!(publish(p, None, Some(back)).is_some());
+        // An acked Work whose sign-in flips: held too.
+        let mut flipped =
+            handshake_for_test(4, MAIN, &[(MAIN, "Main"), ("work", "Work"), ("p", "P")]);
+        flipped.list[1].env_auth = !flipped.list[1].env_auth;
+        assert_eq!(publish(p, None, Some(flipped)), None);
+        assert!(matches!(admission(p, "work"), Admission::Hold(_)));
+        // Listed removed: taken, and from then on it stays removed.
+        let mut removed = handshake_for_test(4, MAIN, &[(MAIN, "Main"), ("p", "P")]);
+        removed.removed = vec![Removed { id: "work".into(), name: "Work".into() }];
+        assert!(publish(p, None, Some(removed)).is_some());
+        forget_for_test(p);
+    }
+
     /// A single main on a folder of its own (`/Users/me/.claude-custom`),
     /// whose storage is lost at a reload and rebuilt naming the inherited
     /// folder: that would run main on another login, so it holds. Rebuilt
-    /// on the same folder, or where the host knew no main folder, it's
-    /// taken.
+    /// on the same folder, it's taken; where the host knew no main folder,
+    /// it holds for the user to confirm one (#466).
     #[test]
     fn a_lost_list_naming_another_main_folder_holds() {
         let p = &provider("lost_main");
@@ -2103,16 +2636,62 @@ mod tests {
         rebuilt.lost = true;
         assert_eq!(publish(p, None, Some(rebuilt.clone())), None, "not acked");
         assert!(
-            matches!(admission(p, MAIN), Admission::Hold(m) if m.contains("choose Main's folder again"))
+            matches!(admission(p, MAIN), Admission::Hold(m) if m.contains("confirm Main's folder"))
         );
         assert_eq!(last()[p.as_str()].list[0].dir, "/Users/me/.claude-custom", "kept");
         // The same folder: taken, and so is the next load's whole list.
         let same = Handshake { lost: true, ..custom.clone() };
         assert!(publish(p, None, Some(same)).is_some());
         assert!(publish(p, Some(2), Some(Handshake { revision: 2, ..custom })).is_some());
-        // Nothing known of main's folder: taken.
+        // Nothing known of main's folder: it can't be verified, so it
+        // holds until the user confirms it in Settings (#466).
         let q = &provider("lost_main_unknown");
-        assert!(publish(q, None, Some(rebuilt)).is_some());
+        assert_eq!(publish(q, None, Some(rebuilt)), None);
+        assert!(
+            matches!(admission(q, MAIN), Admission::Hold(m) if m.contains("confirm Main's folder"))
+        );
+        forget_for_test(p);
+        forget_for_test(q);
+    }
+
+    /// An acked list moves an account when its folder or sign-in differs
+    /// from the list taken in before, or it's no longer live; a new one
+    /// doesn't.
+    #[test]
+    fn a_list_moves_the_accounts_whose_folder_or_sign_in_changed() {
+        let before = handshake_for_test(1, MAIN, &[(MAIN, "Main"), ("work", "Work")]);
+        let mut after =
+            handshake_for_test(2, MAIN, &[(MAIN, "Main"), ("work", "Work"), ("new", "New")]);
+        assert!(moved_accounts(&before, &after).is_empty());
+        after.list[0].dir = "/tmp/hal-accounts-test/other".into();
+        after.list[1].env_auth = !after.list[1].env_auth;
+        assert_eq!(moved_accounts(&before, &after), [MAIN, "work"]);
+        // Work removed (Start over keeps it as removed): its processes go.
+        let mut alone = handshake_for_test(3, MAIN, &[(MAIN, "Main")]);
+        alone.removed.push(Removed { id: "work".into(), name: "Work".into() });
+        assert_eq!(moved_accounts(&before, &alone), ["work"]);
+    }
+
+    /// What a provider whose list is there but can't be read, with no used
+    /// mark, publishes: main alone, rebuilt, said lost. On a record that
+    /// had accounts it holds; on one that knew main on another folder, or
+    /// knew none, it holds for the user to confirm one; only main on the
+    /// folder the host knew it on is taken.
+    #[test]
+    fn an_unreadable_list_without_its_used_mark_runs_only_the_known_main() {
+        let p = &provider("unreadable_unused");
+        publish_acked_for_test(p, handshake_for_test(1, MAIN, &[(MAIN, "Main"), ("work", "Work")]));
+        let mut rebuilt = handshake_for_test(1, MAIN, &[(MAIN, "Main")]);
+        rebuilt.lost = true;
+        assert_eq!(publish(p, None, Some(rebuilt.clone())), None);
+        assert!(matches!(admission(p, MAIN), Admission::Hold(_)), "accounts were used");
+        assert!(matches!(admission(p, "work"), Admission::Hold(_)));
+        let q = &provider("unreadable_unused_alone");
+        publish_acked_for_test(q, handshake_for_test(1, MAIN, &[(MAIN, "Main")]));
+        let mut elsewhere = rebuilt.clone();
+        elsewhere.list[0].dir = "/tmp/hal-accounts-test/elsewhere".into();
+        assert_eq!(publish(q, None, Some(elsewhere)), None, "main on another folder");
+        assert!(publish(q, None, Some(rebuilt)).is_some(), "main where the host knew it");
         forget_for_test(p);
         forget_for_test(q);
     }
@@ -2133,7 +2712,7 @@ mod tests {
         let lost = Handshake { lost: true, ..rebuilt.clone() };
         assert_eq!(publish(p, Some(1), Some(lost)), None, "the lost load holds");
         assert!(
-            matches!(admission(p, MAIN), Admission::Hold(m) if m.contains("choose Main's folder again"))
+            matches!(admission(p, MAIN), Admission::Hold(m) if m.contains("confirm Main's folder"))
         );
         // The next load reads the file written since: not marked lost.
         assert_eq!(publish(p, Some(2), Some(rebuilt)), None, "still held");

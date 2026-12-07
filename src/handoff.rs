@@ -135,6 +135,11 @@ pub struct Handoff {
     /// builds didn't hand it over.
     #[serde(default)]
     boot: Option<String>,
+    /// Providers' accounts mid-change: what holds their threads' messages
+    /// until an old login's processes are gone, as those processes are
+    /// handed over too. Older builds didn't hand it over.
+    #[serde(default)]
+    accounts: crate::agent::accounts::SettlingHandoff,
     /// Processes that may still write a session though no thread has them
     /// (see `thread::writers`). Older builds didn't hand them over. Read
     /// leniently: one that doesn't read is dropped, not the handoff.
@@ -592,6 +597,14 @@ pub fn take_remote_active() -> Option<String> {
 
 pub fn take_processes() -> Vec<processes::ProcHandoff> {
     take(|h| std::mem::take(&mut h.processes)).unwrap_or_default()
+}
+
+/// Providers' accounts mid-change ([`Handoff::accounts`]); call before
+/// threads adopt their processes and plugins load, so both find it.
+pub fn restore_accounts_settling() {
+    if let Some(accounts) = take(|h| std::mem::take(&mut h.accounts)) {
+        crate::agent::accounts::import_settling(accounts);
+    }
 }
 
 /// Plugins' `save_state` and session store; call before plugins load.
@@ -1211,6 +1224,7 @@ fn hand_over_and_exec(
         curtain: None,
         remote_active: app_state::get(cx).read(cx).remote_active().map(str::to_owned),
         boot: Some(boot_id().to_owned()),
+        accounts: crate::agent::accounts::export_settling(),
         writers: crate::thread::writers(),
         unadopted: processes::global().unadopted_keys(),
     };

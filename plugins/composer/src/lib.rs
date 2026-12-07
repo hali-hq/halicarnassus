@@ -902,7 +902,10 @@ impl Composer {
             // What new threads start with (Settings).
             Interest::all(Topic::Settings),
             // Paired computers' names/states for the read-only remote composer.
-            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+            Interest::channels([
+                hal_sdk::remote::SERVERS_CHANNEL,
+                hal_sdk::agent::ACCOUNTS_CHANNEL,
+            ]),
         ]);
     }
 
@@ -1413,7 +1416,19 @@ impl Composer {
                     && let Some(info) = host::thread(&thread)
                     && !arg.is_empty()
                 {
-                    self.pick_model(&thread, &info, arg);
+                    self.pick_model(&thread, &info, arg, None);
+                }
+            }
+            // "model-account:<account> <model>": a row of a provider with
+            // several accounts.
+            "model-account" => {
+                if let Some((thread, _)) = self.menu.clone()
+                    && let Some(info) = host::thread(&thread)
+                    && let Some((account, model)) = arg.split_once(' ')
+                    && !account.is_empty()
+                    && !model.is_empty()
+                {
+                    self.pick_model(&thread, &info, model, Some(account));
                 }
             }
             // "Hand over": the question's answer.
@@ -2409,6 +2424,26 @@ impl Composer {
             let eff = pinned_effort(info, &models).map(|e| effort_label(&e));
             (id, label, eff)
         };
+        // The account, where its provider has several (or it was removed):
+        // "Opus 5.5 · Work", its badge beside the provider's icon. This
+        // computer's accounts only: a remote thread's are that computer's.
+        let account = if is_remote {
+            None
+        } else {
+            let provider = selected_model
+                .as_deref()
+                .and_then(|id| PROVIDERS.with(|p| p.borrow().provider_id(id).map(str::to_owned)))
+                .or_else(|| host::thread_provider(thread));
+            hal_sdk::accounts::shown(
+                info.account.as_ref(),
+                provider.as_deref(),
+                &hal_sdk::accounts::views(),
+            )
+        };
+        let model_label = match &account {
+            Some(account) => format!("{model_label} · {}", account.label()),
+            None => model_label,
+        };
         let model = match &effort {
             Some(effort) => format!("{model_label} · {effort}"),
             None => model_label.clone(),
@@ -2517,6 +2552,7 @@ impl Composer {
                 d.child(
                     ui::menu_trigger(if icons_only { String::new() } else { model_label })
                         .icon(model_glyph)
+                        .badge(account.as_ref().map(hal_sdk::accounts::badge))
                         .suffix(
                             effort
                                 .map(|e| if icons_only { e } else { format!("· {e}") })

@@ -531,9 +531,11 @@ terminal, then checks again.
   account to continue on, then moves (§3) from their recorded `session_dir`, which still
   exists (decided). A thread that never had a session takes the Fresh path.
 
-**Legacy setter.** WIT `set-claude-config-dir` stays for linking. It now refuses once accounts
-exist ("Use Settings → Claude Code → Accounts"), for built-ins and others alike, so neither the
-Settings-only rule nor the fixed-folder rule can be bypassed. `claude-config` still answers for
+**Legacy setter.** WIT `set-claude-config-dir` stays for linking. It always refuses ("Use
+Settings → Claude Code → Accounts"), for built-ins and others alike, even before a second
+account, so neither the Settings-only rule nor the fixed-folder rule can be bypassed. Main's
+folder moves through Settings' Change folder alone. The plugin reads `config-dir` only for
+main's folder at the first load, and writes main's back over it after. `claude-config` still answers for
 old plugin copies, with `main`'s folder and no home scan.
 
 ## 5. Limits per account
@@ -753,7 +755,7 @@ How it works:
 | `Feature::Transitions` and `SetModel.transition {from, to}` (stage 0). `Feature::Accounts` (stage 1): `account` and `account_name` on `Model` and `ThreadSummary`, and `account` on `SetModel` and new-thread requests | Remote protocol (additive) | Confirmed handovers and moves from phones and paired computers (§6). |
 | `hal.terminal` allow-list: login and status shapes with one validated folder assignment | Plugin | Sign-in from Settings (§4). |
 | Project completions keyed by (cwd, provider, account) | Host (in memory) | §3. |
-| `set-claude-config-dir` refuses once accounts exist; `claude-config` stops scanning home | Behaviour only, same WIT | §4. |
+| `set-claude-config-dir` always refuses; `claude-config` stops scanning home | Behaviour only, same WIT | §4. |
 
 **Live provider required.** An account-bound start, copy or bind goes ahead only on a
 handshake from the **currently loaded instance** of the provider: its `accounts` publication,

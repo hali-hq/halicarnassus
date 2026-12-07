@@ -600,14 +600,16 @@ impl Host for HostState {
         if ids::is_remote(&cwd) {
             return Vec::new();
         }
-        self.project_commands(PathBuf::from(cwd), self.active_provider(), false)
+        let (provider, account) = self.active_binding();
+        self.project_commands(PathBuf::from(cwd), provider, account, false)
     }
 
     fn skills(&mut self, cwd: String) -> Vec<t::SlashCommand> {
         if ids::is_remote(&cwd) {
             return Vec::new();
         }
-        self.project_commands(PathBuf::from(cwd), self.active_provider(), true)
+        let (provider, account) = self.active_binding();
+        self.project_commands(PathBuf::from(cwd), provider, account, true)
     }
 
     fn thread_commands(&mut self, thread: String, skills: bool) -> Vec<t::SlashCommand> {
@@ -616,22 +618,24 @@ impl Host for HostState {
         let t = t.read(cx);
         let own = t.session_skills().map(<[String]>::to_vec);
         let (cwd, provider) = (t.cwd.clone(), t.effective_provider(cx));
+        let account = t.account().map(str::to_owned);
         match own {
             // The thread's own process's skills, not whatever another one in
             // the same folder last reported: as its skills, and in place of
             // the folder's among its commands.
             Some(names) => {
                 // Still counts as a read, and asks for a probe when one is due.
-                self.project_commands(cwd.clone(), provider.clone(), false);
+                self.project_commands(cwd.clone(), provider.clone(), account.clone(), false);
                 let Some(id) = provider else { return vec![] };
+                let account = project::account_key(&id, account.as_deref());
                 let commands = if skills {
-                    project::skill_commands(&cwd, &id, &names, self.app())
+                    project::skill_commands(&cwd, &id, account.as_deref(), &names, self.app())
                 } else {
-                    project::own_commands(&cwd, &id, &names, self.app())
+                    project::own_commands(&cwd, &id, account.as_deref(), &names, self.app())
                 };
                 commands.iter().map(slash_command).collect()
             }
-            None => self.project_commands(cwd, provider, skills),
+            None => self.project_commands(cwd, provider, account, skills),
         }
     }
 
@@ -641,23 +645,26 @@ impl Host for HostState {
         commands: Vec<t::SlashCommand>,
         skills: Vec<String>,
     ) -> Result<(), String> {
-        self.is_provider()?;
-        ids::refuse_path(&cwd)?;
-        let generation = registry::generation(&self.plugin_id, self.app());
-        self.effects.push(Effect::ProjectCommands(
-            PathBuf::from(cwd),
-            generation,
-            commands
-                .into_iter()
-                .map(|c| agent::CommandInfo {
-                    name: c.name,
-                    description: c.description,
-                    argument_hint: c.argument_hint,
-                })
-                .collect(),
-            skills,
-        ));
-        Ok(())
+        // A provider that keeps accounts but names none runs main.
+        let account =
+            agent::accounts::keeps_accounts(&self.plugin_id).then(|| agent::accounts::MAIN.into());
+        self.project_commands_for(cwd, account, commands, skills)
+    }
+
+    fn agent_account_commands(
+        &mut self,
+        cwd: String,
+        account: String,
+        commands: Vec<t::SlashCommand>,
+        skills: Vec<String>,
+    ) -> Result<(), String> {
+        if !agent::accounts::keeps_accounts(&self.plugin_id) {
+            return Err(format!("{} doesn't keep accounts.", self.plugin_id));
+        }
+        if !agent::accounts::valid_id(&account) {
+            return Err(format!("“{account}” isn't an account."));
+        }
+        self.project_commands_for(cwd, Some(account), commands, skills)
     }
 
     fn search_files(&mut self, cwd: String, query: String, limit: u32) -> Vec<String> {
@@ -1678,17 +1685,10 @@ impl Host for HostState {
             current: show(&config_dir::current()),
             chosen: config_dir::chosen().as_deref().map(show),
             default_dir: show(&config_dir::default_dir()),
-            // The home scan's folders are for Claude Code's own folder picker
-            // in its Settings, while that's still the way to choose one: no
-            // other plugin learns which folders hold logins (§4).
-            found: if self.plugin_id == agent::CLAUDE
-                && self.is_trusted_builtin()
-                && !agent::accounts::accounts_used(agent::CLAUDE)
-            {
-                config_dir::cached_found(self.app()).to_vec()
-            } else {
-                Vec::new()
-            },
+            // No folder picker shows the home scan's folders any more (its
+            // Accounts list replaced it, §4): none are scanned for, and no
+            // plugin learns which folders hold logins.
+            found: Vec::new(),
         }
     }
     fn legacy_claude_settings(&mut self) -> (bool, Option<String>) {
@@ -1696,40 +1696,63 @@ impl Host for HostState {
             (!s.claude_off, s.claude_config_dir.as_ref().map(|p| p.display().to_string()))
         })
     }
-    fn set_claude_config_dir(&mut self, dir: Option<String>) -> Result<(), String> {
-        // Claude runs the hooks in that folder's settings.json: as much as
-        // running programs.
-        let doing = "choose the Claude config folder, whose hooks run programs";
-        if self.is_builtin() {
-            self.builtin_only(doing)?;
-        } else {
-            crate::processes::grants::gate(self, crate::processes::CAPABILITY, doing, true)?;
+    fn set_claude_config_dir(&mut self, _: Option<String>) -> Result<(), String> {
+        // Kept for linking (§4): the folder is `main`'s account now, and an
+        // account's folder changes only in Settings' accounts, confirmed
+        // there, so neither the Settings-only rule nor the fixed-folder one
+        // can be bypassed.
+        Err("Claude Code keeps accounts now: use Settings → Claude Code → Accounts.".into())
+    }
+
+    /// A change to the calling provider's own accounts, for the user's own
+    /// click or key in its Settings panel (docs/design/provider-accounts.md
+    /// §4, §8): `provider.accounts-change` runs as the host, which vets
+    /// nothing after this, so this is where it's checked. Exactly the
+    /// parsed change goes on.
+    fn change_accounts(&mut self, op: Vec<String>) -> Result<(), String> {
+        let provider = self.plugin_id.clone();
+        if !agent::accounts::keeps_accounts(&provider) {
+            return Err(format!("{provider} doesn't keep accounts."));
         }
-        // The folder is `main`'s account (§1): only the user moves it, on
-        // their own click or key here, never another call behind that.
+        self.is_provider()?;
+        // Giving up a recovery only lowers what the provider may do.
+        if op == ["unkept"] {
+            if agent::accounts::recovery_unkept(&provider) {
+                // Its threads' messages waited for that save.
+                self.effects.push(Effect::ProvidersChanged { readiness_changed: false });
+            }
+            return Ok(());
+        }
         if !self.local_user_gesture() {
-            return Err("Only you can choose the Claude config folder, in Settings.".into());
-        }
-        // Once a second account has existed, folders change only through
-        // the accounts in Settings (§4). Before that, Claude Code takes the
-        // new folder as `main`'s (`provider.config-changed`).
-        if agent::accounts::accounts_used(agent::CLAUDE) {
+            plugin_log!(provider, "[accounts] {provider}'s account change refused: not the user's");
             return Err(
-                "Claude Code keeps accounts now: use Settings → Claude Code → Accounts.".into()
+                "Only you can change accounts, with a click or key in Settings in this window."
+                    .into(),
             );
         }
-        use crate::claude::config_dir;
-        let dir = config_dir::validate(dir.as_deref())?;
-        let before = config_dir::chosen();
-        self.save_claude_preference(
-            "config-dir",
-            dir.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-        )?;
-        if before != dir {
-            config_dir::set_active(dir);
-            self.effects.push(Effect::ClaudeConfigChanged);
+        let change = agent::accounts::settings::Change::parse(&op)?;
+        // What the user confirmed, read from what the host holds: the click
+        // or key, the view it was in, and that view's own fields.
+        let confirmed = self.confirmed_in_settings()?;
+        if confirmed != change {
+            plugin_log!(
+                provider,
+                "[accounts] {provider}'s account change refused: not what was shown"
+            );
+            return Err("That isn't what Settings shows: look again, then try again.".into());
         }
+        self.effects.push(Effect::ChangeAccounts(provider, change));
         Ok(())
+    }
+
+    /// What the calling provider's Settings shows to recover its held
+    /// accounts (#466): only ever its own.
+    fn account_recovery(&mut self) -> Option<String> {
+        self.reads("account-recovery", &[Topic::Models], Read::List);
+        if self.is_provider().is_err() {
+            return None;
+        }
+        agent::accounts::settings::recovery(&self.plugin_id).map(|v| v.to_string())
     }
 
     fn prompt_cache_1h(&mut self) -> bool {
@@ -2817,6 +2840,38 @@ impl HostState {
             && registry::remote_origin().is_none()
     }
 
+    /// The account change the input event being delivered confirms, in
+    /// the calling provider's own Settings section, mounted by the app's
+    /// own Settings (and only trusted built-ins around that): its click
+    /// and its view's fields, as the host holds them
+    /// (`agent::accounts::settings::confirmed`).
+    fn confirmed_in_settings(&self) -> Result<agent::accounts::settings::Change, String> {
+        const SETTINGS: &str = "hal.settings";
+        let refused = || -> Result<agent::accounts::settings::Change, String> {
+            plugin_log!(
+                self.plugin_id,
+                "[accounts] {}'s account change refused: not in Settings",
+                self.plugin_id
+            );
+            Err("Change accounts in Settings → Claude Code → Accounts.".into())
+        };
+        let cx = self.app();
+        let Some(delivered) = super::drive::delivered() else { return refused() };
+        let Some(view) = delivered.view else { return refused() };
+        let ancestry = super::screen::ancestry(view, cx);
+        let own = (self.plugin_id.clone(), "settings".to_owned());
+        let in_settings = ancestry.first() == Some(&own)
+            && ancestry.get(1).is_some_and(|(p, s)| p == SETTINGS && s == "settings")
+            && ancestry[1..].iter().all(|(plugin, _)| registry::serves_trusted_builtin(plugin, cx));
+        if !in_settings {
+            return refused();
+        }
+        let home = std::env::var("HOME").unwrap_or_default();
+        let text = |id: &str| super::inputs::text_in_view(&self.plugin_id, id, view, cx);
+        agent::accounts::settings::confirmed(&delivered.event, view, text, &home)
+            .map_or_else(refused, Ok)
+    }
+
     /// Whether this save is the mini-agent's own move of the model it kept
     /// before the host did (its `init`, while its old `model` key is still
     /// there) to a setting that has none yet (`old_choice`), naming no
@@ -2908,15 +2963,41 @@ impl HostState {
         Ok(())
     }
 
-    fn active_provider(&self) -> Option<String> {
-        let cx = self.app();
-        app_state::get(cx).read(cx).active.as_ref()?.read(cx).effective_provider(cx)
+    /// A provider's report of a folder's completions, for `account`.
+    fn project_commands_for(
+        &mut self,
+        cwd: String,
+        account: Option<String>,
+        commands: Vec<t::SlashCommand>,
+        skills: Vec<String>,
+    ) -> Result<(), String> {
+        self.is_provider()?;
+        ids::refuse_path(&cwd)?;
+        let generation = registry::generation(&self.plugin_id, self.app());
+        self.effects.push(Effect::ProjectCommands(
+            PathBuf::from(cwd),
+            generation,
+            account,
+            commands
+                .into_iter()
+                .map(|c| agent::CommandInfo {
+                    name: c.name,
+                    description: c.description,
+                    argument_hint: c.argument_hint,
+                })
+                .collect(),
+            skills,
+        ));
+        Ok(())
     }
 
+    /// The folder's completions for `provider` on `account` (a thread's;
+    /// none: the provider's default), asking for a probe when one's due.
     fn project_commands(
         &mut self,
         path: PathBuf,
         provider: Option<String>,
+        account: Option<String>,
         skills: bool,
     ) -> Vec<t::SlashCommand> {
         self.reads("project-commands", &[Topic::Models], Read::List);
@@ -2924,13 +3005,22 @@ impl HostState {
         if !agent::plugins::available(&id, self.app()) {
             return vec![];
         }
-        let entries = project::commands(&path, &id, skills, self.app());
-        if project::needs_probe(&path, &id, self.app())
+        let account = project::account_key(&id, account.as_deref());
+        let entries = project::commands(&path, &id, account.as_deref(), skills, self.app());
+        if project::needs_probe(&path, &id, account.as_deref(), self.app())
             && project::known_probe_folder(&path, self.app())
         {
-            self.effects.push(Effect::ProbeCommands(path, id));
+            self.effects.push(Effect::ProbeCommands(path, id, account));
         }
         entries.iter().map(slash_command).collect()
+    }
+
+    /// The active thread's provider and account.
+    fn active_binding(&self) -> (Option<String>, Option<String>) {
+        let cx = self.app();
+        let Some(active) = app_state::get(cx).read(cx).active.clone() else { return (None, None) };
+        let thread = active.read(cx);
+        (thread.effective_provider(cx), thread.account().map(str::to_owned))
     }
 
     /// Check the executing plugin's own thread capability.
@@ -3790,9 +3880,9 @@ mod tests {
             assert!(Host::slash_commands(&mut host, unknown.display().to_string()).is_empty());
             assert!(Host::skills(&mut host, unknown.display().to_string()).is_empty());
             assert!(host.effects.is_empty());
-            project::probe_commands(unknown.clone(), provider.into(), cx);
+            project::probe_commands(unknown.clone(), provider.into(), None, cx);
             assert!(project::info(&unknown, cx).is_none(), "no provider probe was attempted");
-            project::set_skills(&unknown, provider, vec!["review".into()], cx);
+            project::set_skills(&unknown, provider, None, vec!["review".into()], cx);
             let cached = Host::skills(&mut host, unknown.display().to_string());
             assert_eq!(cached[0].name, "review");
             assert!(host.effects.is_empty(), "a cache entry alone cannot authorize a probe");
@@ -3815,15 +3905,18 @@ mod tests {
 
             Host::slash_commands(&mut host, root.display().to_string());
             assert!(matches!(host.effects.as_slice(),
-                [Effect::ProbeCommands(cwd, id)] if cwd == &root && id == provider
+                [Effect::ProbeCommands(cwd, id, _)] if cwd == &root && id == provider
             ));
             host.effects.clear();
             Host::thread_commands(&mut host, thread_id, true);
             assert!(matches!(host.effects.as_slice(),
-                [Effect::ProbeCommands(cwd, id)] if cwd == &worktree && id == provider
+                [Effect::ProbeCommands(cwd, id, _)] if cwd == &worktree && id == provider
             ));
-            project::probe_commands(root.clone(), provider.into(), cx);
-            assert!(!project::needs_probe(&root, provider, cx), "the project probe was attempted");
+            project::probe_commands(root.clone(), provider.into(), None, cx);
+            assert!(
+                !project::needs_probe(&root, provider, None, cx),
+                "the project probe was attempted"
+            );
 
             host.effects.clear();
             let sidebar = registry::tests::entry("sidebar", Origin::Builtin, "hal.sidebar");
@@ -4471,11 +4564,135 @@ mod tests {
         assert_eq!(legacy_schedule_account("hal.sidebar"), None);
     }
 
-    /// The legacy Claude folder setting: the user's own pick in Claude
-    /// Code's Settings, and only while it has had one account. The home
-    /// scan's folders are for that picker alone.
+    /// Settings' account changes (#464, §8): only the provider's own panel,
+    /// on the user's own click or key in this window, and only the shapes
+    /// it knows. `hal` input, a call made for another plugin, a remote
+    /// view, outside any input, another plugin's event and a plugin that
+    /// keeps no accounts are each refused, and nothing is queued.
     #[test]
-    fn the_legacy_claude_folder_is_the_users_until_accounts_are_used() {
+    fn only_the_user_changes_accounts_in_the_providers_own_settings() {
+        use super::super::{
+            config::UiConfig,
+            drive, inputs,
+            registry::{Origin, PhoneOrigin, RemoteOrigin, as_remote},
+            screen::{self, ViewRecord},
+        };
+        use agent::accounts::settings::Change;
+        gpui::TestAppContext::single().update(|cx| {
+            cx.set_global(UiConfig::default());
+            let claude = registry::tests::entry("claude", Origin::Builtin, agent::CLAUDE);
+            let local = registry::tests::entry("local", Origin::Builtin, "hal.local");
+            let mut settings = registry::tests::entry("settings", Origin::Builtin, "hal.settings");
+            settings.serial = Some(1);
+            cx.set_global(registry::tests::registry(vec![claude, local, settings]));
+            // Settings (1) with Claude Code's section twice (2, 5), and a
+            // user plugin's panel (4) that mounts that section too (3).
+            let record = |id: u64, plugin: &str, surface: &str, parent: Option<u64>| ViewRecord {
+                id,
+                plugin: plugin.to_owned().into(),
+                surface: surface.to_owned().into(),
+                reference: Default::default(),
+                props: Default::default(),
+                parent,
+                slot: if parent.is_none() { "modal".into() } else { "section".into() },
+            };
+            screen::set_views_for_test(
+                vec![
+                    record(1, "hal.settings", "settings", None),
+                    record(2, agent::CLAUDE, "settings", Some(1)),
+                    record(4, "user.lookalike", "panel", None),
+                    record(3, agent::CLAUDE, "settings", Some(4)),
+                    record(5, agent::CLAUDE, "settings", Some(1)),
+                ],
+                cx,
+            );
+            inputs::set_text_for_test(None);
+            inputs::set_text_for_test(Some((agent::CLAUDE, "accounts-rename:work@2", 2, " Job ")));
+            inputs::set_text_for_test(Some((agent::CLAUDE, "accounts-rename:work@3", 3, "Job")));
+            inputs::set_text_for_test(Some((agent::CLAUDE, "accounts-rename:work@5", 5, "Other")));
+            let mut provider = |id: &str, krate: &str| {
+                let mut host = HostState::new(Default::default(), cx as *mut App, None);
+                host.plugin_id = id.into();
+                host.source = Some((Origin::Builtin, krate.into()));
+                host.capabilities = vec![agent::plugins::CAPABILITY.into()];
+                host
+            };
+            let mut host = provider(agent::CLAUDE, "claude");
+            let rename = |name: &str| vec!["rename".to_owned(), "work".to_owned(), name.to_owned()];
+            let save = t::UiEvent::Action("accounts-rename-save:work".into());
+            let ask = |host: &mut HostState| Host::change_accounts(host, rename("Job"));
+            let in_view = |view: u64, event: &t::UiEvent, host: &mut HostState, op: Vec<String>| {
+                drive::delivering_in(agent::CLAUDE, Some(view), event, || {
+                    Host::change_accounts(host, op)
+                })
+            };
+
+            // The user's Save in Claude Code's own section of Settings:
+            // queued, with the name its field shows.
+            assert_eq!(in_view(2, &save, &mut host, rename("Job")), Ok(()));
+            let Some(Effect::ChangeAccounts(who, change)) = host.effects.pop() else {
+                panic!("not queued")
+            };
+            assert_eq!(who, agent::CLAUDE);
+            assert_eq!(change, Change::Rename { id: "work".into(), name: "Job".into() });
+            // Enter in that field: the same.
+            let enter = t::UiEvent::InputSubmit(t::InputState {
+                id: "accounts-rename:work@2".into(),
+                text: " Job ".into(),
+                cursor: 0,
+            });
+            assert_eq!(in_view(2, &enter, &mut host, rename("Job")), Ok(()));
+            host.effects.clear();
+            // The second Settings section has its own field.
+            assert_eq!(in_view(5, &save, &mut host, rename("Other")), Ok(()));
+            host.effects.clear();
+
+            let refused = |host: &mut HostState, got: Result<(), String>, what: &str| {
+                assert!(got.is_err(), "{what} was let through");
+                assert!(host.effects.is_empty(), "{what} queued something");
+            };
+            let got = in_view(5, &save, &mut host, rename("Job"));
+            refused(&mut host, got, "the other section's name");
+            let got = in_view(3, &save, &mut host, rename("Job"));
+            refused(&mut host, got, "a section a user plugin mounted");
+            let other = t::UiEvent::Action("accounts-default:work".into());
+            let got = in_view(2, &other, &mut host, rename("Job"));
+            refused(&mut host, got, "a change the click didn't confirm");
+            let got = drive::delivering(Some(agent::CLAUDE), || ask(&mut host));
+            refused(&mut host, got, "an event with no view");
+            let got = ask(&mut host);
+            refused(&mut host, got, "outside any input");
+            let got = drive::as_synthetic(|| in_view(2, &save, &mut host, rename("Job")));
+            refused(&mut host, got, "`hal` input");
+            let got = drive::as_plugin(Some("user.evil".into()), || {
+                in_view(2, &save, &mut host, rename("Job"))
+            });
+            refused(&mut host, got, "a call made for another plugin");
+            let got = drive::delivering_in("hal.sidebar", Some(2), &save, || ask(&mut host));
+            refused(&mut host, got, "another plugin's event");
+            let origin = RemoteOrigin { origin: PhoneOrigin { conn: 1, view: 2 }, mount: None };
+            let got = as_remote(Some(origin), || in_view(2, &save, &mut host, rename("Job")));
+            refused(&mut host, got, "a remote view");
+            // A shape it doesn't know, even from the user.
+            let remove = vec!["remove".to_owned(), "work".to_owned()];
+            let got = in_view(2, &save, &mut host, remove);
+            refused(&mut host, got, "a remove");
+            // A provider that keeps no accounts.
+            let mut other = provider("hal.local", "local");
+            let got = drive::delivering_in("hal.local", Some(2), &save, || ask(&mut other));
+            refused(&mut other, got, "a provider without accounts");
+            // Recovery is only ever about the caller's own accounts.
+            assert_eq!(Host::account_recovery(&mut other), None);
+            inputs::set_text_for_test(None);
+        });
+    }
+
+    /// The legacy Claude folder setter refuses (§4): an account's folder
+    /// changes only in Settings' accounts, even the user's own pick, and
+    /// before a second account. The home scan's folders are for the old
+    /// picker alone, until accounts are used.
+    #[test]
+    fn the_legacy_claude_folder_setter_refuses() {
         use super::super::{config::UiConfig, drive, registry::Origin};
         gpui::TestAppContext::single().update(|cx| {
             cx.set_global(UiConfig::default());
@@ -4487,8 +4704,12 @@ mod tests {
             host.source = Some((Origin::Builtin, "claude".into()));
             let dir = Some("/tmp/hal-accounts-test/elsewhere".to_owned());
 
-            let err = Host::set_claude_config_dir(&mut host, dir.clone()).unwrap_err();
-            assert!(err.contains("Only you"), "{err}");
+            let err = drive::delivering(Some(agent::CLAUDE), || {
+                Host::set_claude_config_dir(&mut host, dir.clone())
+            })
+            .unwrap_err();
+            assert!(err.contains("Accounts"), "one account, the user's own gesture: {err}");
+            assert!(host.effects.is_empty());
             let shake = agent::accounts::handshake_for_test(
                 1,
                 "main",

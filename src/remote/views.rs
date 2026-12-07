@@ -2993,9 +2993,9 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::SetPluginEnabled(..)
         | Effect::RecheckRequirements
         | Effect::SetPluginLiveReload(..)
-        | Effect::ClaudeConfigChanged
         | Effect::ProvidersChanged { .. }
         | Effect::AccountsAck(_)
+        | Effect::ChangeAccounts(..)
         | Effect::ImportsChanged
         | Effect::ImportRefresh
         | Effect::ImportLoad(..)

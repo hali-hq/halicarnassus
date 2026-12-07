@@ -146,6 +146,8 @@ pub(super) struct Discovery {
 
 pub(super) struct Probe {
     cwd: Option<String>,
+    /// The account it runs on, where the host named one: its report says so.
+    account: Option<String>,
     lines: process::Lines,
     commands: Option<Vec<CommandInfo>>,
     skills: Option<Vec<String>>,
@@ -285,31 +287,32 @@ impl Claude {
         Ok(())
     }
 
-    pub(super) fn config_changed(&mut self) {
-        // The legacy folder setting moved `main`, while it's the only
-        // account there's ever been: a new revision, published below.
-        self.accounts.config_changed();
+    /// Main is on another folder or login (Settings' Change folder…, or a
+    /// recovery): what was read from the old one goes. The host's ack of
+    /// the new list probes and reads usage again (`agent::ACCOUNTS_ACK`).
+    pub(super) fn main_moved(&mut self) {
+        self.forget_main_readings();
+        host::kv_set("models", None);
+        host::kv_set("version", None);
+    }
+
+    /// What [`Self::main_moved`] drops from memory and the channel.
+    fn forget_main_readings(&mut self) {
         for id in std::mem::take(&mut self.discovery.probes).into_keys() {
             process::kill(&id);
         }
-        // Another folder: another account, whose allowance isn't read yet.
         self.stop_usage();
         self.usage = None;
         self.usage_error = None;
-        self.usage_account = Some(host::claude_config().current);
-        self.publish_allowance();
-        self.discovery.catalog.clear();
+        self.usage_account = None;
+        // Withdrawn, not published again: the next would start from the one
+        // published, the old login's reading. The ack's read publishes anew.
+        self.allowance.withdraw(SOURCE);
+        // Probed again after the ack, on the new login. Its models keep
+        // their names meanwhile (a thread's picker shows them), and the
+        // probe's answer replaces them.
         self.discovery.version = None;
         self.discovery.probed = false;
-        host::kv_set("models", None);
-        host::kv_set("version", None);
-        self.publish();
-        if self.enabled
-            && self.discovery.installed == Some(true)
-            && let Err(err) = self.probe(None, None)
-        {
-            host::log(&err);
-        }
     }
 
     pub(super) fn detect(&mut self) {
@@ -322,16 +325,32 @@ impl Claude {
         }
     }
 
+    /// The model probe (no `cwd`), or a folder's on main (or the default
+    /// once main was removed).
     pub(super) fn probe(
         &mut self,
         cwd: Option<String>,
         imports: Option<ImportedSkills>,
     ) -> Result<(), String> {
+        self.probe_for(cwd, imports, None)
+    }
+
+    /// [`Self::probe`] on `account`'s folder, where the host named one: a
+    /// Work and a Personal thread in one folder each get their account's
+    /// commands and skills.
+    pub(super) fn probe_for(
+        &mut self,
+        cwd: Option<String>,
+        imports: Option<ImportedSkills>,
+        account: Option<&agent::ProbeAccount>,
+    ) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
         }
         let generation = imports.as_ref().map(|i| i.generation);
-        let running = self.discovery.probes.iter().find(|(_, p)| p.cwd == cwd);
+        let account_id = account.as_ref().map(|a| a.account.clone());
+        let running =
+            self.discovery.probes.iter().find(|(_, p)| p.cwd == cwd && p.account == account_id);
         match running.map(|(id, p)| (id.clone(), p.generation)) {
             // A probe given other skills is replaced by this one.
             Some((id, given)) if generation.is_some() && given != generation => {
@@ -346,6 +365,9 @@ impl Claude {
             ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
                 .map(str::to_owned)
                 .into();
+        // Another account doesn't get main's home skills (`~/.claude`'s).
+        let other_account = account.is_some_and(|a| a.account != accounts::MAIN);
+        let imports = imports.map(|i| if other_account { i.for_other_account() } else { i });
         let given = imports.filter(|i| cwd.is_some() && !i.skills.is_empty());
         let prep = given.and_then(|imports| {
             let (dir, token) = self.imports_dir('p')?;
@@ -358,7 +380,11 @@ impl Claude {
             prep.token = token;
             Some((prep, ask))
         });
-        let launch = match self.accounts.background() {
+        let launch = match account {
+            Some(a) => self.accounts.helper(Some(&a.account), Some(a.revision)),
+            None => self.accounts.background(),
+        };
+        let launch = match launch {
             Ok(launch) => launch,
             // Probed again once the host acks the list.
             Err(err) => return Err(format!("[claude] model probe: {err}")),
@@ -379,6 +405,7 @@ impl Claude {
             id.clone(),
             Probe {
                 cwd,
+                account: account_id,
                 lines: process::Lines::from_offset(&id, 0),
                 commands: None,
                 skills: None,
@@ -516,7 +543,11 @@ impl Claude {
                     argument_hint: c.argument_hint,
                 })
                 .collect::<Vec<_>>();
-            if let Err(e) = host::agent_project_commands(&cwd, &commands, &skills) {
+            let reported = match &probe.account {
+                Some(account) => host::agent_account_commands(&cwd, account, &commands, &skills),
+                None => host::agent_project_commands(&cwd, &commands, &skills),
+            };
+            if let Err(e) = reported {
                 host::log(&e);
             }
         }
@@ -560,6 +591,30 @@ impl Claude {
 #[cfg(test)]
 mod tests {
     use super::{PROFILE, Prefs, command_with_prefs, imports, with_prefs};
+
+    /// Main moved: nothing of the old login's reading is kept, so the next
+    /// one published is built from nothing (`main_moved` withdraws the
+    /// published one too, a host call these tests can't make).
+    #[test]
+    fn a_main_move_withdraws_the_old_reading() {
+        use super::{Claude, SOURCE, usage};
+        let mut claude = Claude {
+            enabled: true,
+            usage: Some((usage::Report::default(), 1)),
+            usage_account: Some("/Users/me/.claude".into()),
+            ..Claude::default()
+        };
+        claude.discovery.probed = true;
+        claude.discovery.catalog =
+            vec![hal_sdk::agent::Model { value: "opus".into(), ..Default::default() }];
+        claude.forget_main_readings();
+        assert_eq!(claude.discovery.catalog.len(), 1, "named until the probe answers");
+        assert!(claude.allowance.current(SOURCE).is_none(), "nothing to build on");
+        assert!(claude.usage.is_none() && claude.usage_account.is_none());
+        let next = claude.allowance_source().unwrap();
+        assert!(next.groups.is_empty() && next.fetched_at.is_none(), "no old reading");
+        assert!(!claude.discovery.probed, "probed again on the new login");
+    }
 
     fn prefs(chosen: &str, cache_1h: bool, strip_auth: bool) -> Prefs {
         Prefs { config_dir: chosen.to_owned(), cache_1h, strip_auth }

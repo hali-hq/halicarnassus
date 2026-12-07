@@ -462,7 +462,7 @@ impl Thread {
         let id = self.session.as_ref().and_then(|s| s.plugin_id_for_request()).map(str::to_owned);
         let provider = self.session.as_ref().map(|s| s.provider().to_owned());
         let was_running = self.is_running();
-        self.end_process();
+        self.end_process(cx);
         if was_running {
             self.finish_active_turn(
                 None,
@@ -1677,6 +1677,51 @@ mod tests {
         });
     }
 
+    /// Work is removed while a move's destination process runs its resume
+    /// turn there: that process is stale and holds the provider's new
+    /// starts. The session report retires it (the move can't commit), and
+    /// a conversation on Main waiting meanwhile starts.
+    #[gpui::test]
+    fn a_retired_destination_lets_waiting_starts_go(cx: &mut TestAppContext) {
+        let a = cx.update(|cx| Accounts::new("destination-removed", cx));
+        a.write("main", "turn 1\n");
+        let mover = cx.update(|cx| a.thread("main", cx));
+        let waiting = cx.update(|cx| a.thread("main", cx));
+        waiting.update(cx, |t, _| {
+            t.session_id = None;
+            t.session_dir = None;
+        });
+        let _state = app_with(&[&mover, &waiting], cx);
+        mover.update(cx, |t, cx| a.pick(t, "work", cx));
+        cx.run_until_parked();
+        mover.update(cx, |t, cx| {
+            t.send("carry on".into(), Vec::new(), cx);
+            assert_eq!(last_start(), (Some("work".into()), Some("s1".into())));
+            assert!(t.is_running());
+        });
+        // Work removed, and acked: the resume turn runs on a login its
+        // account no longer has.
+        a.publish(&["main", "personal"], &["work"]);
+        cx.update(agent::accounts::retire_stale);
+        let waiting_id = waiting.read_with(cx, |t, _| t.id.clone());
+        assert!(agent::accounts::stale_elsewhere(&a.p, &waiting_id).is_some());
+        let starts = started().len();
+        waiting.update(cx, |t, cx| {
+            t.send("next".into(), Vec::new(), cx);
+            assert_eq!(started().len(), starts, "waits for the stale turn");
+            assert!(t.has_provider_pending());
+        });
+        // The destination reports its session: retired, not committed.
+        mover.update(cx, |t, cx| {
+            event(t, reports("s1"), cx);
+            assert!(t.session.is_none(), "{:?}", failed(t));
+        });
+        cx.run_until_parked();
+        assert!(agent::accounts::stale_elsewhere(&a.p, &waiting_id).is_none());
+        assert_eq!(started().len(), starts + 1, "the waiting conversation started");
+        assert_eq!(last_start().0.as_deref(), Some("main"));
+    }
+
     /// The session isn't where it last ran, or the copy fails: the move
     /// holds with a notice, never starting a fresh session, and the queue
     /// stays held. Sending from the queue doesn't try again, nor does a
@@ -1754,8 +1799,10 @@ mod tests {
         let changes: [Change<'_>; 3] = [
             ("same folder", Box::new(|| agent::accounts::hold_for_test(&a.p, "work", "personal"))),
             ("removed", Box::new(|| a.publish(&["main", "personal"], &["work"]))),
+            // Only Settings moves an account's folder: a list that moves
+            // one on its own breaks the record, and holds every message.
             (
-                "folder changed",
+                "aren't known now",
                 Box::new(|| {
                     a.publish_with(&["main", "work", "personal"], &[], |id| match id {
                         "work" => elsewhere.clone(),
@@ -1784,6 +1831,41 @@ mod tests {
         }
     }
 
+    /// Change folder… on the destination while the copy waits (Main, the
+    /// only account, picked for a thread not bound yet): the folder picked
+    /// isn't Main's any more, so nothing is published there.
+    #[gpui::test]
+    fn a_destination_moved_in_settings_holds_the_move(cx: &mut TestAppContext) {
+        let a = cx.update(|cx| Accounts::new("dest-changed", cx));
+        agent::accounts::forget_for_test(&a.p);
+        a.publish(&["main"], &[]);
+        a.write("old", "turn 1\n");
+        let thread = cx.update(|cx| a.thread("old", cx));
+        thread.update(cx, |t, _| t.account = None);
+        let elsewhere = a.root.join("main-elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        thread.update(cx, |t, cx| {
+            a.pick(t, "main", cx);
+            assert_eq!(stage(t), Some(MoveStage::Copying), "{:?}", failed(t));
+            let list = agent::accounts::settings::change_main_folder_for_test(
+                &a.p,
+                &elsewhere.display().to_string(),
+                cx,
+            );
+            let mut confirmed = list;
+            confirmed.revision += 1;
+            confirmed.challenge = "0123456789abcdef0123".into();
+            agent::accounts::publish_acked_for_test(&a.p, confirmed);
+        });
+        cx.run_until_parked();
+        thread.update(cx, |t, _| {
+            let why = failed(t).unwrap_or_default();
+            assert!(why.contains("folder changed"), "{why}");
+            assert!(!elsewhere.join("projects/-repo/s1.jsonl").exists(), "nothing published");
+        });
+        agent::accounts::saving_for_test(&a.p, false);
+    }
+
     /// The account the thread is bound to was removed: its session moves
     /// from the folder it last ran in, which is still there.
     #[gpui::test]
@@ -1791,7 +1873,7 @@ mod tests {
         let a = cx.update(|cx| Accounts::new("removed", cx));
         a.write("old", "from the removed account\n");
         let thread = cx.update(|cx| a.thread("old", cx));
-        a.publish(&["main", "work"], &["old"]);
+        a.publish(&["main", "work"], &["old", "personal"]);
         thread.update(cx, |t, cx| a.pick(t, "work", cx));
         cx.run_until_parked();
         thread.update(cx, |t, cx| {
@@ -2235,7 +2317,7 @@ mod tests {
             assert!(t.account_move.is_none(), "{:?}", failed(t));
             assert_eq!(t.outbox.len(), 1, "still queued");
             // Let go: noted as its session's writer.
-            t.end_process();
+            t.end_process(cx);
         });
         cx.run_until_parked();
         assert_eq!(a.read("work"), None, "nothing copied");
@@ -2559,7 +2641,13 @@ mod tests {
             cx.run_until_parked();
             thread.update(cx, |t, _| {
                 if changed {
-                    assert!(failed(t).is_some_and(|w| w.contains("folder changed")));
+                    // A list that moves a folder on its own breaks the
+                    // record (only Settings moves one).
+                    assert!(
+                        failed(t).is_some_and(|w| w.contains("aren't known now")),
+                        "{:?}",
+                        failed(t)
+                    );
                     assert_eq!(t.account(), Some("main"));
                     assert!(t.session.is_none());
                 } else {
@@ -2713,7 +2801,7 @@ mod tests {
             let source = format!("{}-fake-1", t.id);
             alive_for_test(Some(&[&source]));
             event(t, done(), cx);
-            assert!(t.end_if_idle(0, u64::MAX));
+            assert!(t.end_if_idle(0, u64::MAX, cx));
             assert!(t.session.is_none());
             source
         });
