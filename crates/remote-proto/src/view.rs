@@ -115,11 +115,6 @@ impl Catalog {
         self.entries_for(project).any(|e| e.reference == show)
     }
 
-    /// Whether `plugin` itself offers the entry `show` for `project`.
-    pub fn offers_entry_from(&self, show: &str, project: Option<&str>, plugin: &str) -> bool {
-        self.entries_for(project).any(|e| e.reference == show && e.plugin == plugin)
-    }
-
     /// The offer [`Self::offers_desktop`] goes by, and the plugin and panel
     /// `show` mounts (an extension's summary is its own panel).
     pub fn desktop_offer(&self, show: &str, project: Option<&str>) -> Option<(&PanelOffer, &str)> {

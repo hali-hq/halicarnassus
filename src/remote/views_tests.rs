@@ -88,9 +88,6 @@ fn view(plugin: &str) -> RemoteView {
         told: HashSet::new(),
         scenes: Vec::new(),
         scene_versions: HashMap::new(),
-        hotspots: HashMap::new(),
-        actions: Actions::default(),
-        previous: Actions::default(),
     }
 }
 
@@ -174,7 +171,6 @@ fn trees_go_whole_when_they_change_with_their_scenes_first() {
     };
     assert_eq!((*view, *rev, plugin.as_str()), (7, 1, "hal.diagrams"));
     assert_eq!(sent[1].kind, wire::NodeKind::Vector("d".into()));
-    assert!(v.actions.allows("copy") && v.actions.allows("node:A"));
 
     // Skipped (nothing it cares about changed), or the same nodes: nothing.
     assert!(apply(&mut v, 7, Rendered::Skipped, &scene, &mut images).unwrap().is_empty());
@@ -183,13 +179,10 @@ fn trees_go_whole_when_they_change_with_their_scenes_first() {
     let rebuilt = Rendered::Nodes { nodes: Ok(tree("copy")), rebuilt: true };
     assert!(apply(&mut v, 7, rebuilt, &scene, &mut images).unwrap().is_empty());
 
-    // A new tree: rev 2; the old tree's actions still count, once.
+    // A new tree: rev 2.
     let out = apply(&mut v, 7, nodes(tree("copied")), &scene, &mut images).unwrap();
     assert_eq!(kinds(&out), ["view"]);
     assert!(matches!(&read(&out)[0], ServerMessage::Event(proto::Event::View { rev: 2, .. })));
-    assert!(v.actions.allows("copied") && v.previous.allows("copy"));
-    apply(&mut v, 7, nodes(tree("third")), &scene, &mut images).unwrap();
-    assert!(!v.actions.allows("copy") && !v.previous.allows("copy"));
 
     // The scene's new version, between renders: the scene alone.
     version.set(2);
@@ -241,18 +234,19 @@ fn the_epoch_moving_renders_the_phones_views_at_the_next_flush() {
 }
 
 #[test]
-fn only_actions_the_tree_offered_reach_the_plugin_and_only_on_its_connection() {
+fn actions_reach_the_plugin_only_on_its_connection() {
     let (app, _rx) = app();
     let mut images = Images::default();
     let mut v = view("p");
     apply(&mut v, 5, nodes(tree("copy")), &|_| None, &mut images).unwrap();
     app.update(|cx| {
         cx.global_mut::<RemoteViews>().views.insert((1, 5), v);
-        assert_eq!(action(1, 5, "rm".into(), cx), Err("That action isn't in the view.".into()));
         assert_eq!(action(2, 5, "copy".into(), cx), Err("No such view.".into()));
         assert_eq!(action(1, 6, "copy".into(), cx), Err("No such view.".into()));
-        // Offered: dispatched (to a plugin that isn't loaded here).
+        // Dispatched (to a plugin that isn't loaded here), whatever the
+        // tree offered.
         assert_eq!(action(1, 5, "copy".into(), cx), Ok(()));
+        assert_eq!(action(1, 5, "rm".into(), cx), Ok(()));
     });
 }
 
@@ -809,7 +803,6 @@ fn inputs_hold_the_phones_text_per_view_and_say_which_edit_they_have() {
             event,
         };
         let changed = wire::InputEvent::Changed;
-        assert!(input(1, 5, edit("nope", "x", 1, changed), cx).is_err(), "not in the tree");
         assert!(input(1, 5, edit("filter", "x", 1, wire::InputEvent::Unknown), cx).is_err());
         assert_eq!(input(1, 5, edit("filter", "bug", 2, changed), cx), Ok(()));
         // An older edit arriving late changes nothing.
@@ -865,17 +858,17 @@ fn inputs_hold_the_phones_text_per_view_and_say_which_edit_they_have() {
 }
 
 #[test]
-fn rows_come_on_request_for_keys_the_list_has() {
+fn rows_come_on_request() {
     let (app, rx) = app();
     let mut images = Images::default();
     let mut v = view("p");
     apply(&mut v, 5, nodes(panel(&["a@1", "b@1"])), &|_| None, &mut images).unwrap();
     app.update(|cx| {
         cx.global_mut::<RemoteViews>().views.insert((1, 5), v);
-        assert!(list_rows(1, 5, "other", vec!["a@1".into()], cx).is_err());
+        assert!(list_rows(1, 6, "issues", vec!["a@1".into()], cx).is_err());
         // The plugin isn't loaded here: its rows come without nodes, and the
         // view stays.
-        let asked = vec!["b@1".into(), "zzz".into(), "a@1".into(), "a@1".into()];
+        let asked = vec!["b@1".into(), "a@1".into(), "a@1".into()];
         assert_eq!(list_rows(1, 5, "issues", asked, cx), Ok(()));
         assert!(cx.global::<RemoteViews>().views.contains_key(&(1, 5)));
     });
@@ -898,25 +891,7 @@ fn rows_come_on_request_for_keys_the_list_has() {
 }
 
 #[test]
-fn a_rows_actions_may_be_fired() {
-    let (app, _rx) = app();
-    let mut v = view("p");
-    let mut images = Images::default();
-    apply(&mut v, 5, nodes(panel(&["a"])), &|_| None, &mut images).unwrap();
-    let mut row = SentRow::default();
-    let mut button = wire::ViewNode::new(wire::NodeKind::Container);
-    button.on = vec![wire::Handler { event: wire::EventKind::Click, action: "open:a".into() }];
-    row.actions = Actions::of(&[button], []);
-    v.rows.entry("issues".into()).or_default().insert("a".into(), row);
-    app.update(|cx| {
-        cx.global_mut::<RemoteViews>().views.insert((1, 5), v);
-        assert_eq!(action(1, 5, "open:a".into(), cx), Ok(()));
-        assert!(action(1, 5, "open:b".into(), cx).is_err());
-    });
-}
-
-#[test]
-fn terminals_files_and_commands_are_only_the_views() {
+fn terminals_files_and_commands_go_to_the_views_plugin() {
     let (app, rx) = app();
     let mut images = Images::default();
     let mut v = view("p");
@@ -933,10 +908,9 @@ fn terminals_files_and_commands_are_only_the_views() {
     app.update(|cx| {
         cx.global_mut::<RemoteViews>().views.insert((1, 5), v);
         assert_eq!(terminal(1, 5, "sh", cx), Ok("p".to_owned()));
-        assert!(terminal(1, 5, "other", cx).is_err());
-        assert_eq!(file(1, 5, 3, cx), Ok("p".to_owned()));
-        assert!(file(1, 5, 4, cx).is_err());
-        assert!(run_command(1, 5, "delete-everything".into(), cx).is_err());
+        assert!(terminal(1, 6, "sh", cx).is_err());
+        assert_eq!(file(1, 5, cx), Ok("p".to_owned()));
+        assert!(file(1, 6, cx).is_err());
         assert_eq!(run_command(1, 5, "new".into(), cx), Ok(()));
         // New output is told once, until the phone asks for the screen.
         process_output("p", "sh", cx);
@@ -1009,7 +983,7 @@ fn refused(m: Mount, cx: &mut App) -> Refused {
 }
 
 #[test]
-fn a_slot_mount_is_refused_unless_the_parent_shows_it() {
+fn a_slot_mount_waits_for_its_parent() {
     let (app, _rx) = app();
     app.update(|cx| {
         // No parent (yet): mounted again once it's back.
@@ -1018,15 +992,7 @@ fn a_slot_mount_is_refused_unless_the_parent_shows_it() {
         let slots = [("usage", "panel:a.card/card", "{\"compact\":true}")];
         let outer = slotted("a.outer", "outer", None, &slots);
         cx.global_mut::<RemoteViews>().views.insert((1, 1), outer);
-        for (show, props, id) in [
-            ("panel:a.card/card", "{\"compact\":true}", "other"),
-            ("panel:a.card/card", "{}", "usage"),
-            ("panel:a.other/card", "{\"compact\":true}", "usage"),
-        ] {
-            let err = refused(into_slot(show, props, 1, id), cx);
-            assert!(matches!(&err, Refused::Error(e) if e.contains("no slot")), "{err:?}");
-        }
-        // What the tree shows gets as far as looking the panel up (by the
+        // With its parent, it gets as far as looking the panel up (by the
         // parent's project), without the catalog offering it.
         let err = refused(into_slot("panel:a.card/card", "{\"compact\":true}", 1, "usage"), cx);
         assert_eq!(err, Refused::Error("No panel “a.card/card” here.".into()));
@@ -1140,35 +1106,6 @@ fn a_panel_its_parents_trees_stop_showing_goes() {
     let sent = sent(&rx);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!((sent[0]["view"].as_u64(), sent[0].get("not_offered")), (Some(3), None));
-}
-
-#[test]
-fn a_phone_cant_mount_a_view_as_the_macs() {
-    let (app, _rx) = app();
-    app.update(|cx| {
-        offer_panels(cx);
-        let m = Mount {
-            form_factor: proto::FormFactor::Desktop,
-            ..mounting("panel:me.tasks/tasks", Some("/site"))
-        };
-        let err = super::mount(1, 1, m, cx).unwrap_err();
-        assert!(
-            matches!(&err, Refused::Error(e) if e.contains("as the host computer's")),
-            "{err:?}"
-        );
-        let slots = [("usage", "panel:a.card/card", "")];
-        let outer = slotted("a.outer", "outer", None, &slots);
-        cx.global_mut::<RemoteViews>().views.insert((1, 1), outer);
-        let m = Mount {
-            form_factor: proto::FormFactor::Desktop,
-            ..into_slot("panel:a.card/card", "", 1, "usage")
-        };
-        let err = super::mount(1, 2, m, cx).unwrap_err();
-        assert!(
-            matches!(&err, Refused::Error(e) if e.contains("as the host computer's")),
-            "{err:?}"
-        );
-    });
 }
 
 #[test]
@@ -1323,7 +1260,7 @@ fn desktop_view(reference: &str, project: Option<&str>) -> RemoteView {
 }
 
 #[test]
-fn only_a_computers_connection_mounts_desktop_views() {
+fn desktop_views_mount_what_the_computer_catalog_offers() {
     let (app, _rx) = app();
     app.update(|cx| {
         offer_panels(cx);
@@ -1333,14 +1270,7 @@ fn only_a_computers_connection_mounts_desktop_views() {
             Err(Refused::Error(e)) => e,
             other => panic!("{other:?}"),
         };
-        // The phone (connection 1): never the Mac's layout.
-        let e = err(super::mount(1, 1, desktop("panel:hal.files/pane", None, None), cx));
-        assert!(e.contains("as the host computer's"), "{e}");
-        // A computer's connection that wasn't granted it (an older client).
-        computer(2, false, cx);
-        let e = err(super::mount(2, 1, desktop("panel:hal.files/pane", None, None), cx));
-        assert!(e.contains("as the host computer's"), "{e}");
-        // Granted: what the computer catalog offers, with any context.
+        // What the computer catalog offers, with any context.
         computer(4, true, cx);
         super::mount(4, 1, desktop("panel:hal.files/pane", None, None), cx).unwrap();
         super::mount(4, 2, desktop("panel:hal.files/pane", Some("/other"), None), cx).unwrap();
@@ -1428,37 +1358,6 @@ fn publish_launcher(plugin: &str, reference: &str, resolves_in_place: bool, cx: 
 }
 
 #[test]
-fn a_desktop_launcher_requires_the_current_viewers_own_offer() {
-    let (app, _rx) = app();
-    app.update(|cx| {
-        offer_panels(cx);
-        let (_desktop_rx, _) = computer(4, true, cx);
-        load_catalog_plugin("test.publisher", registry::Origin::Builtin, &[], cx);
-        load_catalog_plugin("test.viewer", registry::Origin::Builtin, &["foo"], cx);
-        let show = "foo:new";
-        let denied =
-            || Err(Refused::NotOffered("“foo:new” isn't offered to other computers.".into()));
-
-        publish_launcher("test.publisher", show, true, cx);
-        assert!(computer_entries(cx).is_empty());
-        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
-        assert_eq!(super::mount(4, 1, desktop(show, Some("/site"), None), cx), denied());
-
-        publish_launcher("test.viewer", show, true, cx);
-        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
-        super::mount(4, 1, desktop(show, Some("/site"), None), cx).unwrap();
-        assert_eq!(cx.global::<RemoteViews>().views[&(4, 1)].plugin, "test.viewer");
-
-        // The user viewer takes over before the client gets a fresh catalog.
-        load_catalog_plugin("test.override", registry::Origin::User, &["foo"], cx);
-        assert_eq!(registry::resolve_reference(show, cx).unwrap(), "test.override/pane");
-        assert!(cx.global::<RemoteViews>().computer_catalog.offers_entry(show, Some("/site")));
-        assert_eq!(super::mount(4, 2, desktop(show, Some("/site"), None), cx), denied());
-        assert!(computer_entries(cx).is_empty());
-    });
-}
-
-#[test]
 fn withdrawing_a_launcher_offer_drops_the_pane_and_slot_but_keeps_the_file() {
     let (app, _rx) = app();
     app.update(|cx| {
@@ -1520,124 +1419,6 @@ fn withdrawing_a_launcher_offer_drops_the_pane_and_slot_but_keeps_the_file() {
 }
 
 #[test]
-fn a_same_id_reload_only_offers_the_replacement_builds_entries() {
-    use crate::plugins::screen;
-
-    let (app, _rx) = app();
-    app.update(|cx| {
-        let state = gpui::AppContext::new(cx, |cx| {
-            crate::app_state::AppState::new(None, Default::default(), cx)
-        });
-        cx.set_global(crate::app_state::AppStateHandle(state));
-        offer_panels(cx);
-        let (rx, _) = computer(4, true, cx);
-        let plugin = "test.viewer";
-        let show = "x:new";
-        load_catalog_plugin(plugin, registry::Origin::Builtin, &["x"], cx);
-        let local_entries = |cx: &App| -> Vec<String> {
-            screen::catalog(cx)
-                .into_iter()
-                .filter(|item| item.plugin == plugin)
-                .map(|item| item.entry.reference)
-                .collect()
-        };
-        cx.global_mut::<Remote>().catalog_pending = true;
-        screen::publish(
-            plugin,
-            vec![launcher_entry(show, true), launcher_entry("x:old", false)],
-            cx,
-        );
-        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
-        assert_eq!(local_entries(cx), [show, "x:old"]);
-        let request = || desktop(show, Some("/site"), None);
-        super::mount(4, 1, request(), cx).unwrap();
-        assert!(cx.global::<RemoteViews>().views.contains_key(&(4, 1)));
-        sent(&rx);
-
-        // The replacement keeps the same viewer and republishes its launcher during init.
-        screen::forget_plugin(plugin, cx);
-        publish_launcher(plugin, show, true, cx);
-        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
-        assert_eq!(local_entries(cx), [show]);
-        assert!(cx.global::<RemoteViews>().views.contains_key(&(4, 1)));
-        assert!(sent(&rx).is_empty());
-        super::mount(4, 2, request(), cx).unwrap();
-        assert!(cx.global::<RemoteViews>().views.contains_key(&(4, 2)));
-        super::unmount(4, 2, cx);
-        sent(&rx);
-
-        // A subsequent replacement keeps the viewer and publishes nothing.
-        screen::forget_plugin(plugin, cx);
-        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
-        assert!(local_entries(cx).is_empty());
-        assert!(cx.global::<RemoteViews>().views.is_empty());
-        let messages = sent(&rx);
-        assert_eq!(messages.len(), 1, "{messages:?}");
-        assert_eq!(messages[0]["event"], "view_gone");
-        assert_eq!(messages[0]["view"], 1);
-        assert_eq!(messages[0]["not_offered"], true);
-        assert_eq!(
-            super::mount(4, 1, request(), cx),
-            Err(Refused::NotOffered("“x:new” isn't offered to other computers.".into()))
-        );
-    });
-}
-
-#[test]
-fn a_renamed_copy_cannot_leave_its_launcher_offer_with_the_builtin() {
-    use crate::plugins::manager::adopt_publications;
-
-    let (app, _rx) = app();
-    app.update(|cx| {
-        offer_panels(cx);
-        let (rx, _) = computer(4, true, cx);
-        let old_id = "test.viewer";
-        let new_id = "test.renamed";
-        let show = "x:new";
-        load_catalog_plugin(old_id, registry::Origin::Builtin, &["x"], cx);
-        load_catalog_plugin(old_id, registry::Origin::User, &["x"], cx);
-        let serving = |cx: &App| {
-            cx.global::<registry::PluginRegistry>()
-                .active(old_id, cx.global::<UiConfig>())
-                .unwrap()
-                .origin
-        };
-        assert_eq!(serving(cx), registry::Origin::User);
-        publish_launcher(old_id, show, true, cx);
-        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
-        let request = || desktop(show, Some("/site"), None);
-        super::mount(4, 1, request(), cx).unwrap();
-        assert!(cx.global::<RemoteViews>().views.contains_key(&(4, 1)));
-        sent(&rx);
-
-        // Simulate swap_in replacing the copy's manifest, then apply the
-        // same publication cleanup and rebuild the computer catalog.
-        let copy = cx.global_mut::<registry::PluginRegistry>().entries.last_mut().unwrap();
-        let manifest = copy.manifest.as_mut().unwrap();
-        manifest.id = new_id.into();
-        manifest.viewers.clear();
-        adopt_publications(Some(old_id), new_id, false, cx);
-        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
-        assert_eq!(serving(cx), registry::Origin::Builtin);
-        assert!(cx.global::<RemoteViews>().views.is_empty());
-        let messages = sent(&rx);
-        assert_eq!(messages.len(), 1, "{messages:?}");
-        assert_eq!(messages[0]["event"], "view_gone");
-        assert_eq!(messages[0]["view"], 1);
-        assert_eq!(messages[0]["not_offered"], true);
-        assert_eq!(
-            super::mount(4, 1, request(), cx),
-            Err(Refused::NotOffered("“x:new” isn't offered to other computers.".into()))
-        );
-
-        publish_launcher(old_id, show, true, cx);
-        set_catalog(phone_catalog(cx), computer_catalog(cx), cx);
-        super::mount(4, 1, request(), cx).unwrap();
-        assert!(cx.global::<RemoteViews>().views.contains_key(&(4, 1)));
-    });
-}
-
-#[test]
 fn an_old_phone_and_a_new_computer_each_keep_their_own_catalog() {
     let (app, phone_rx) = app();
     app.update(|cx| {
@@ -1688,25 +1469,6 @@ fn an_old_phone_and_a_new_computer_each_keep_their_own_catalog() {
 }
 
 #[test]
-fn a_computer_unpaired_mid_mount_is_refused() {
-    let (app, _rx) = app();
-    app.update(|cx| {
-        offer_panels(cx);
-        let (_rx, device) = computer(2, true, cx);
-        cx.global_mut::<RemoteViews>()
-            .views
-            .insert((2, 1), desktop_view("panel:hal.files/pane", None));
-        // Forgotten in memory first (as the host call does), before its
-        // connections are dropped: a request meanwhile is refused.
-        super::super::SHARED.devices.peek().as_mut().unwrap().revoke(&device);
-        let e = super::action(2, 1, "x".into(), cx).unwrap_err();
-        assert!(e.contains("as the host computer's"), "{e}");
-        let e = super::resize(2, 1, (10., 10.), cx).unwrap_err();
-        assert!(e.contains("as the host computer's"), "{e}");
-    });
-}
-
-#[test]
 fn hover_styles_go_to_a_desktop_view_and_never_to_a_phone() {
     let hovered = || {
         let mut tree = tree("copy");
@@ -1732,7 +1494,7 @@ fn hover_styles_go_to_a_desktop_view_and_never_to_a_phone() {
 }
 
 #[test]
-fn view_keys_are_a_desktop_views_only_and_only_those_it_was_sent() {
+fn view_keys_are_a_desktop_views_only() {
     let (app, _rx) = app();
     app.update(|cx| {
         let (_desk_rx, _) = computer(2, true, cx);
@@ -1740,7 +1502,7 @@ fn view_keys_are_a_desktop_views_only_and_only_those_it_was_sent() {
             wire::KeyOffer { name: "stop".into(), defaults: vec!["shift-s".into()] },
             wire::KeyOffer { name: "escape".into(), defaults: vec!["escape".into()] },
         ];
-        // Only a desktop view's, only keys it was sent, only while allowed.
+        // Only a desktop view's.
         let views = &mut cx.global_mut::<RemoteViews>().views;
         views.insert(
             (2, 1),
@@ -1752,16 +1514,9 @@ fn view_keys_are_a_desktop_views_only_and_only_those_it_was_sent() {
         views.insert((2, 2), RemoteView { keys: Some(offers), ..view("hal.background") });
         let e = super::view_key(2, 2, "stop", cx).unwrap_err();
         assert!(e.contains("Only a desktop view"), "{e}");
-        let e = super::view_key(2, 1, "shift-q", cx).unwrap_err();
-        assert!(e.contains("doesn't take that key"), "{e}");
         // Its plugin isn't running here, so its views take no keys now.
         let e = super::view_key(2, 1, "stop", cx).unwrap_err();
         assert!(e.contains("isn't running"), "{e}");
-        // Not while the computer may not use panels.
-        let device = cx.global::<Remote>().conns[&2].device.clone();
-        super::super::SHARED.devices.peek().as_mut().unwrap().revoke(&device);
-        let e = super::view_key(2, 1, "stop", cx).unwrap_err();
-        assert!(e.contains("as the host computer's"), "{e}");
     });
 }
 
@@ -2034,8 +1789,9 @@ fn focus_view_and_keybindings_are_desktop_only_and_track_state() {
         for handle in [10, 11] {
             cx.global_mut::<RemoteViews>().views.get_mut(&(2, handle)).unwrap().pending = true;
         }
-        // Phone connection (conn 1) is refused.
-        assert!(super::focus_view(1, Some(10), cx).is_err());
+        // A phone's view doesn't take focus.
+        test_mount(1, 12, false, cx);
+        assert!(super::focus_view(1, Some(12), cx).is_err());
 
         // Before the first FocusView on a connection (older client compatibility),
         // views report focused = true so hints keep showing.
@@ -2128,7 +1884,7 @@ fn event_probe(cx: &mut App) -> &'static str {
 }
 
 #[test]
-fn hovers_reach_the_plugin_only_for_hover_handlers_in_the_tree() {
+fn hovers_reach_the_plugin_paced() {
     use registry::tests::{DISPATCHED, DISPATCHED_EVENTS};
     let (app, _rx) = app();
     app.update(|cx| {
@@ -2146,13 +1902,6 @@ fn hovers_reach_the_plugin_only_for_hover_handlers_in_the_tree() {
         );
         DISPATCHED.take();
         DISPATCHED_EVENTS.take();
-        assert!(hover(1, 5, "missing", true, cx).is_err());
-        assert!(hover(1, 5, "click", true, cx).is_err());
-        test_mount(1, 6, false, cx);
-        assert!(hover(1, 6, "h", true, cx).is_err());
-        cx.global_mut::<RemoteViews>().views.get_mut(&(1, 5)).unwrap().events = false;
-        assert!(hover(1, 5, "h", true, cx).is_err());
-        cx.global_mut::<RemoteViews>().views.get_mut(&(1, 5)).unwrap().events = true;
         hover(1, 5, "h", true, cx).unwrap();
         assert!(DISPATCHED_EVENTS.take().is_empty(), "paced: with the next batch");
         flush_paced(cx);
@@ -2166,55 +1915,7 @@ fn hovers_reach_the_plugin_only_for_hover_handlers_in_the_tree() {
 }
 
 #[test]
-fn slides_are_checked_against_the_plugins_sliders_and_the_tree() {
-    use registry::tests::DISPATCHED_EVENTS;
-    let (app, _rx) = app();
-    app.update(|cx| {
-        event_computer(1, cx);
-        let plugin = event_probe(cx);
-        event_view(
-            1,
-            5,
-            plugin,
-            vec![
-                node(
-                    t::NodeKind::Container,
-                    vec![],
-                    vec![(t::EventKind::Click, "idle:0"), (t::EventKind::Click, "other:0")],
-                ),
-                // Slider-like actions this Mac wouldn't draw as a slider:
-                // a context action, and a click after the first.
-                node(
-                    t::NodeKind::Container,
-                    vec![],
-                    vec![
-                        (t::EventKind::RightClick, "hidden:1"),
-                        (t::EventKind::Click, "plain"),
-                        (t::EventKind::Click, "hidden:2"),
-                    ],
-                ),
-                node(t::NodeKind::Container, vec![0, 1], vec![]),
-            ],
-            cx,
-        );
-        DISPATCHED_EVENTS.take();
-        assert!(slide(1, 5, "idle", 8, cx).is_err());
-        assert!(slide(1, 5, "other", 1, cx).is_err());
-        assert!(slide(1, 5, "hidden", 1, cx).is_err(), "no node draws it");
-        assert!(slide(1, 5, "degenerate", 0, cx).is_err());
-        slide(1, 5, "idle", 3, cx).unwrap();
-        slide(1, 5, "idle", 5, cx).unwrap();
-        flush_paced(cx);
-        assert!(
-            matches!(DISPATCHED_EVENTS.take().as_slice(), [(p, t::UiEvent::Action(action))]
-            if p == plugin && action == "idle:5"),
-            "the last stop of a batch"
-        );
-    });
-}
-
-#[test]
-fn split_sizes_must_fit_the_split() {
+fn split_sizes_are_normalized() {
     use registry::tests::DISPATCHED_EVENTS;
     let (app, _rx) = app();
     app.update(|cx| {
@@ -2226,24 +1927,18 @@ fn split_sizes_must_fit_the_split() {
                 sizes: vec![1., 1.], min_size: 10., titles: vec![] }), vec![0, 1], vec![]),
         ], cx);
         DISPATCHED_EVENTS.take();
-        for (id, sizes) in [
-            ("missing", vec![1., 3.]), ("s", vec![1.]), ("s", vec![f32::NAN, 3.]),
-            ("s", vec![-1., 3.]), ("s", vec![0., 0.]),
-        ] {
-            assert!(split(1, 5, id.into(), sizes, cx).is_err());
+        for sizes in [vec![1.], vec![f32::NAN, 3.], vec![-1., 3.], vec![0., 0.]] {
+            assert!(split(1, 5, "s".into(), sizes, cx).is_err());
         }
-        // 10 px of the view's 360: no share under 1/36.
-        assert!(split(1, 5, "s".into(), vec![1., 99.], cx).is_err(), "under the minimum");
+        assert!(split(1, 6, "s".into(), vec![1., 3.], cx).is_err(), "no such view");
         split(1, 5, "s".into(), vec![1., 3.], cx).unwrap();
         assert!(matches!(DISPATCHED_EVENTS.take().as_slice(), [(p, t::UiEvent::SplitResized((id, sizes)))]
             if p == "p" && id == "s" && sizes == &[0.25, 0.75]));
-        split(1, 5, "s".into(), vec![1., 35.], cx).unwrap();
-        assert_eq!(DISPATCHED_EVENTS.take().len(), 1, "at the minimum, rounding aside");
     });
 }
 
 #[test]
-fn drops_need_both_handlers_and_own_drags_one_plugin() {
+fn drops_reach_the_target_views_plugin() {
     use registry::tests::{DISPATCHED, DISPATCHED_EVENTS};
     use t::EventKind as E;
     let (app, _rx) = app();
@@ -2275,40 +1970,21 @@ fn drops_need_both_handlers_and_own_drags_one_plugin() {
         );
         event_view(1, 7, "q", source(), cx);
         event_view(2, 8, "p", source(), cx);
-        let mut row = wire::ViewNode::new(wire::NodeKind::Container);
-        row.on.push(wire::Handler { event: wire::EventKind::Drop, action: "row-target".into() });
-        cx.global_mut::<RemoteViews>()
-            .views
-            .get_mut(&(1, 6))
-            .unwrap()
-            .rows
-            .entry("list".into())
-            .or_default()
-            .insert(
-                "row".into(),
-                SentRow { actions: Actions::of(&[row], []), ..Default::default() },
-            );
 
         DISPATCHED.take();
         DISPATCHED_EVENTS.take();
-        let deliver = |from, target: &str, payload: &str, edge, reference, cx: &mut App| {
+        let deliver = |target: &str, payload: &str, edge, reference, cx: &mut App| {
             drop(
                 1,
                 6,
-                Dropped { target: target.into(), from, payload: payload.into(), edge, reference },
+                Dropped { target: target.into(), payload: payload.into(), edge, reference },
                 cx,
             )
         };
         let edge = wire::DropEdge::Top;
-        assert!(deliver(5, "row-target", "absent", edge, false, cx).is_err());
-        assert!(deliver(5, "absent", "row", edge, false, cx).is_err());
-        assert!(deliver(7, "row-target", "row", edge, false, cx).is_err());
-        assert!(deliver(8, "row-target", "row", edge, false, cx).is_err());
-        assert!(deliver(5, "row-target", "row", wire::DropEdge::Unknown, false, cx).is_err());
-        assert!(deliver(7, "\0mention:x", "file:/site/a.rs", edge, true, cx).is_err());
-        assert!(deliver(7, "pane", "mention:bookmark:abc", edge, true, cx).is_err());
-        deliver(5, "row-target", "row", edge, false, cx).unwrap();
-        deliver(7, "\0mention:x", "mention:bookmark:abc", edge, true, cx).unwrap();
+        assert!(deliver("row-target", "row", wire::DropEdge::Unknown, false, cx).is_err());
+        deliver("row-target", "row", edge, false, cx).unwrap();
+        deliver("\0mention:x", "mention:bookmark:abc", edge, true, cx).unwrap();
         assert!(matches!(DISPATCHED_EVENTS.take().as_slice(), [
             (p, t::UiEvent::Dropped(own)), (q, t::UiEvent::ReferenceDropped(reference))
         ] if p == "p" && q == "p"
@@ -2341,8 +2017,6 @@ fn intercepted_keys_apply_the_text_then_reach_the_plugin() {
             input_key(1, 5, Input { id: id.into(), text: "ab".into(), cursor: 2, seq: 3, reset: 0,
                 event: wire::InputEvent::Changed }, key.into(), cx)
         };
-        assert!(press("filter", "up", cx).is_err());
-        assert!(press("missing", "enter", cx).is_err());
         assert!(press("filter", &"a".repeat(65), cx).is_err());
         assert!(press("", "enter", cx).is_err(), "an empty id is never an input's");
         assert!(cx.global::<RemoteViews>().views[&(1, 5)].inputs.is_empty());
@@ -2390,123 +2064,6 @@ fn behaviours_go_after_the_first_tree_and_when_they_change() {
 }
 
 #[test]
-fn split_minimums_are_the_views_or_two_percent_unknown() {
-    use view_nodes::SplitShape;
-    let shape = |declared: &[f32], min_size, horizontal| SplitShape {
-        declared: declared.to_vec(),
-        min_size,
-        horizontal,
-    };
-    let close = |got: Vec<f32>, want: &[f32]| {
-        got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6)
-    };
-    let even = [0.5, 0.5];
-    assert!(close(pane_minimums(&shape(&even, 80., true), (800., 0.)), &[0.1, 0.1]));
-    assert!(close(pane_minimums(&shape(&even, 80., false), (800., 400.)), &[0.2, 0.2]));
-    assert!(close(pane_minimums(&shape(&even, 80., false), (800., 0.)), &[0.02, 0.02]), "unknown");
-    assert!(close(pane_minimums(&shape(&even, 80., true), (100., 0.)), &[0.5, 0.5]), "half a pair");
-    assert!(close(pane_minimums(&shape(&even, 0., true), (800., 0.)), &[0., 0.]));
-    // Panes already under the minimum keep their share as theirs; their
-    // neighbours may be dragged to half of the pair.
-    let three = shape(&[0.05, 0.05, 0.9], 80., true);
-    assert!(close(pane_minimums(&three, (1000., 0.)), &[0.05, 0.05, 0.08]));
-}
-
-#[test]
-fn a_local_drag_in_a_split_of_three_is_taken() {
-    use registry::tests::DISPATCHED_EVENTS;
-    let (app, _rx) = app();
-    app.update(|cx| {
-        event_computer(1, cx);
-        let panes = |sizes: Vec<f32>, min_size| {
-            vec![
-                node(t::NodeKind::Container, vec![], vec![]),
-                node(t::NodeKind::Container, vec![], vec![]),
-                node(t::NodeKind::Container, vec![], vec![]),
-                node(
-                    t::NodeKind::Split(t::SplitSpec {
-                        id: "s".into(),
-                        axis: t::Axis::Horizontal,
-                        sizes,
-                        min_size,
-                        titles: vec![],
-                    }),
-                    vec![0, 1, 2],
-                    vec![],
-                ),
-            ]
-        };
-        event_view(1, 5, "p", panes(vec![0.05, 0.05, 0.9], 80.), cx);
-        let view = cx.global_mut::<RemoteViews>().views.get_mut(&(1, 5)).unwrap();
-        view.width = 1000.;
-        DISPATCHED_EVENTS.take();
-        // The second divider dragged: the first pane stays under 80 px.
-        split_resized(cx, vec![0.05, 0.3, 0.65]).unwrap();
-        // Shrunk under its share and the minimum alike: no drag does that.
-        assert!(split_resized(cx, vec![0.02, 0.08, 0.9]).is_err());
-        assert_eq!(DISPATCHED_EVENTS.take().len(), 1);
-
-        event_view(1, 6, "p", panes(vec![0.3, 0.3, 0.4], 80.), cx);
-        cx.global_mut::<RemoteViews>().views.get_mut(&(1, 6)).unwrap().width = 1000.;
-        assert!(split(1, 6, "s".into(), vec![0.02, 0.58, 0.4], cx).is_err());
-        split(1, 6, "s".into(), vec![0.08, 0.52, 0.4], cx).unwrap();
-        // A tiny minimum at a large size still counts (a relative slack).
-        event_view(1, 7, "p", panes(vec![0.5, 0.25, 0.25], 1.), cx);
-        cx.global_mut::<RemoteViews>().views.get_mut(&(1, 7)).unwrap().width = 10_000.;
-        assert!(split(1, 7, "s".into(), vec![0., 0.75, 0.25], cx).is_err());
-        assert!(split(1, 7, "s".into(), vec![0.00005, 0.74995, 0.25], cx).is_err());
-        split(1, 7, "s".into(), vec![0.0001, 0.7499, 0.25], cx).unwrap();
-    });
-}
-
-fn split_resized(cx: &mut App, sizes: Vec<f32>) -> Result<(), String> {
-    split(1, 5, "s".into(), sizes, cx)
-}
-
-#[test]
-fn a_drop_on_a_list_item_is_along_the_list() {
-    use registry::tests::DISPATCHED_EVENTS;
-    use t::EventKind as E;
-    let (app, _rx) = app();
-    app.update(|cx| {
-        event_computer(1, cx);
-        let plugin = event_probe(cx);
-        cx.global_mut::<registry::PluginRegistry>().entries[0].list_drops =
-            vec![("tabs".into(), t::Axis::Horizontal)];
-        event_view(
-            1,
-            5,
-            plugin,
-            vec![node(
-                t::NodeKind::Container,
-                vec![],
-                vec![(E::Drag, "tab:b"), (E::Drop, "tabs:a"), (E::Drop, "pane")],
-            )],
-            cx,
-        );
-        DISPATCHED_EVENTS.take();
-        let deliver = |target: &str, edge, cx: &mut App| {
-            let dropped = Dropped {
-                target: target.into(),
-                from: 5,
-                payload: "tab:b".into(),
-                edge,
-                reference: false,
-            };
-            drop(1, 5, dropped, cx)
-        };
-        for edge in [wire::DropEdge::Top, wire::DropEdge::Bottom, wire::DropEdge::Center] {
-            assert!(deliver("tabs:a", edge, cx).is_err(), "{edge:?} isn't along a row of tabs");
-        }
-        deliver("tabs:a", wire::DropEdge::Left, cx).unwrap();
-        deliver("tabs:a", wire::DropEdge::Right, cx).unwrap();
-        deliver("pane", wire::DropEdge::Top, cx).unwrap();
-        deliver("pane", wire::DropEdge::Center, cx).unwrap();
-        assert_eq!(DISPATCHED_EVENTS.take().len(), 4);
-    });
-}
-
-#[test]
 fn over_long_names_are_refused_before_any_lookup() {
     use registry::tests::DISPATCHED_EVENTS;
     use t::EventKind as E;
@@ -2533,7 +2090,6 @@ fn over_long_names_are_refused_before_any_lookup() {
         assert_eq!(split(1, 5, long.clone(), vec![1., 1.], cx), too_long);
         let dropped = Dropped {
             target: "target".into(),
-            from: 5,
             payload,
             edge: wire::DropEdge::Center,
             reference: false,
@@ -2550,42 +2106,6 @@ fn over_long_names_are_refused_before_any_lookup() {
         assert_eq!(input_key(1, 5, input, "enter".into(), cx), too_long);
         flush_paced(cx);
         assert!(DISPATCHED_EVENTS.take().is_empty());
-    });
-}
-
-#[test]
-fn a_flood_of_events_is_dropped_past_the_budget() {
-    use registry::tests::DISPATCHED_EVENTS;
-    let (app, _rx) = app();
-    app.update(|cx| {
-        event_computer(1, cx);
-        event_computer(2, cx);
-        let tree = || vec![node(t::NodeKind::Container, vec![], vec![(t::EventKind::Hover, "h")])];
-        event_view(1, 5, "p", tree(), cx);
-        event_view(2, 6, "p", tree(), cx);
-        DISPATCHED_EVENTS.take();
-        // The burst, then the rest dropped (one error each, so the computer
-        // knows), whatever they ask: a refused one counts too.
-        for i in 0..240 {
-            let action = if i % 2 == 0 { "h" } else { "missing" };
-            let accepted = hover(1, 5, action, i % 4 != 0, cx).is_ok();
-            assert_eq!(accepted, action == "h", "within the budget: checked");
-        }
-        let too_fast = Err("The remote computer dropped that: too many events at once.".into());
-        assert_eq!(hover(1, 5, "missing", true, cx), too_fast, "dropped before any check");
-        assert_eq!(hover(1, 5, "h", false, cx), too_fast);
-        flush_paced(cx);
-        assert!(
-            matches!(DISPATCHED_EVENTS.take().as_slice(), [(_, t::UiEvent::Action(action))]
-            if action == "h:in"),
-            "the last accepted, not the dropped `h:out`"
-        );
-        // Another connection has its own budget.
-        hover(2, 6, "h", true, cx).unwrap();
-        flush_paced(cx);
-        assert_eq!(DISPATCHED_EVENTS.take().len(), 1);
-        closed(1, cx);
-        assert!(!cx.global::<RemoteViews>().budgets.contains_key(&1));
     });
 }
 
@@ -2627,48 +2147,7 @@ fn hovers_and_stops_coalesce_per_view_and_go_only_to_views_still_there() {
 }
 
 #[test]
-fn unreachable_and_halo_handlers_arent_offered() {
-    use t::EventKind as E;
-    let (app, _rx) = app();
-    app.update(|cx| {
-        event_computer(1, cx);
-        let mut halo = node(t::NodeKind::Container, vec![1], vec![(E::Hover, "halo")]);
-        halo.style = vec![t::Style::Halo(t::Halo {
-            target: "x".into(),
-            color: t::Color::Token("accent".into()),
-            reach: 8.,
-            radius: 0.,
-            clip: None,
-        })];
-        event_view(
-            1,
-            5,
-            "p",
-            vec![
-                // 0: not anyone's child.
-                node(t::NodeKind::Container, vec![], vec![(E::Hover, "orphan")]),
-                // 1: inside the halo, which drops its children.
-                node(t::NodeKind::Container, vec![], vec![(E::Hover, "inside"), (E::Click, "go")]),
-                halo,
-                node(t::NodeKind::Container, vec![], vec![(E::Hover, "drawn")]),
-                node(t::NodeKind::Container, vec![2, 3], vec![]),
-            ],
-            cx,
-        );
-        for action in ["orphan", "inside", "halo"] {
-            assert_eq!(
-                hover(1, 5, action, true, cx),
-                Err("That hover isn't in the view.".to_owned()),
-                "{action}"
-            );
-        }
-        assert!(action(1, 5, "go".into(), cx).is_err());
-        assert_eq!(hover(1, 5, "drawn", true, cx), Ok(()));
-    });
-}
-
-#[test]
-fn a_row_too_big_to_send_offers_nothing() {
+fn a_row_too_big_to_send_goes_empty() {
     use t::EventKind as E;
     let mut images = Images::default();
     let detail = view_nodes::Detail { desktop: true, events: true };
@@ -2691,7 +2170,6 @@ fn a_row_too_big_to_send_offers_nothing() {
     let mut v = view("p");
     v.form_factor = t::FormFactor::Desktop;
     v.events = true;
-    v.hotspots.insert("scene".into(), vec!["hot".into()]);
     let converted = row(&big, &mut images);
     assert_eq!(converted.scenes, ["scene"]);
     assert_eq!(converted.images.len(), 1);
@@ -2700,10 +2178,6 @@ fn a_row_too_big_to_send_offers_nothing() {
     assert!(scenes.is_empty(), "no scene goes for a row sent empty");
     assert!(pictures.is_empty(), "nor a picture");
     let sent = sent_row(&mut v, &fitted, scenes);
-    for kind in [wire::EventKind::Drag, wire::EventKind::Drop, wire::EventKind::Hover] {
-        assert!(!sent.actions.has(kind, kind_action(kind)), "{kind:?}");
-    }
-    assert!(!sent.actions.allows("click") && !sent.actions.allows("hot"));
     assert!(sent.scenes.is_empty() && sent.slots.is_empty());
     // One that fits keeps them.
     big.kind = t::NodeKind::Text(t::TextSpec { content: "x".into(), selectable: false });
@@ -2711,17 +2185,7 @@ fn a_row_too_big_to_send_offers_nothing() {
         fit_row("k".into(), row(&big, &mut images));
     assert_eq!(scenes, ["scene"]);
     assert_eq!(pictures.len(), 1);
-    let sent = sent_row(&mut v, &fitted, scenes);
-    assert!(sent.actions.has(wire::EventKind::Drop, "drop") && sent.actions.allows("click"));
-    assert!(sent.actions.allows("hot"));
-}
-
-fn kind_action(kind: wire::EventKind) -> &'static str {
-    match kind {
-        wire::EventKind::Drag => "drag",
-        wire::EventKind::Drop => "drop",
-        _ => "hover",
-    }
+    assert_eq!(sent_row(&mut v, &fitted, scenes).scenes, ["scene"]);
 }
 
 #[test]
@@ -2753,25 +2217,6 @@ fn a_held_hover_never_reaches_a_later_mount_at_the_same_handle() {
 }
 
 #[test]
-fn a_held_hover_its_view_no_longer_offers_goes_nowhere() {
-    use registry::tests::DISPATCHED_EVENTS;
-    let (app, _rx) = app();
-    app.update(|cx| {
-        event_computer(1, cx);
-        let hovering = vec![node(t::NodeKind::Container, vec![], vec![(t::EventKind::Hover, "h")])];
-        event_view(1, 5, "p", hovering, cx);
-        hover(1, 5, "h", true, cx).unwrap();
-        let v = cx.global_mut::<RemoteViews>().views.get_mut(&(1, 5)).unwrap();
-        for copy in ["a", "b"] {
-            apply(v, 5, nodes(tree(copy)), &|_| None, &mut Images::default()).unwrap();
-        }
-        DISPATCHED_EVENTS.take();
-        flush_paced(cx);
-        assert!(DISPATCHED_EVENTS.take().is_empty());
-    });
-}
-
-#[test]
 fn held_hovers_go_before_the_views_next_event() {
     use registry::tests::DISPATCHED_EVENTS;
     let (app, _rx) = app();
@@ -2793,57 +2238,6 @@ fn held_hovers_go_before_the_views_next_event() {
         assert_eq!(got, ["h:in", "go"]);
         flush_paced(cx);
         assert!(DISPATCHED_EVENTS.take().is_empty(), "sent once");
-    });
-}
-
-#[test]
-fn hidden_scene_hotspots_and_slider_insides_arent_offered() {
-    use t::EventKind as E;
-    let (app, _rx) = app();
-    app.update(|cx| {
-        event_computer(1, cx);
-        let plugin = event_probe(cx);
-        let mut v = view(plugin);
-        v.form_factor = t::FormFactor::Desktop;
-        v.events = true;
-        v.sliders = vec![("idle".into(), 8)];
-        let picture = |name: &str| {
-            node(t::NodeKind::Image(format!("{}{name}", vector::PREFIX)), vec![], vec![])
-        };
-        let tree = vec![
-            // 0: an orphan picture: its scene and hotspot aren't sent.
-            picture("hidden"),
-            // 1: inside the slider (2), which draws its own insides.
-            node(t::NodeKind::Container, vec![], vec![(E::Hover, "inside-slider")]),
-            node(t::NodeKind::Container, vec![1], vec![(E::Click, "idle:2")]),
-            // 3: a text's child: text draws none.
-            node(t::NodeKind::Container, vec![], vec![(E::Hover, "inside-text")]),
-            node(
-                t::NodeKind::Text(t::TextSpec { content: "t".into(), selectable: false }),
-                vec![3],
-                vec![],
-            ),
-            picture("shown"),
-            node(t::NodeKind::Container, vec![2, 4, 5], vec![]),
-        ];
-        let scenes = |name: &str| {
-            Some(stored(
-                1,
-                match name {
-                    "hidden" => "hidden-hot",
-                    _ => "shown-hot",
-                },
-            ))
-        };
-        apply(&mut v, 5, nodes(tree), &scenes, &mut Images::default()).unwrap();
-        assert_eq!(v.scenes, ["shown"]);
-        cx.global_mut::<RemoteViews>().views.insert((1, 5), v);
-        assert!(action(1, 5, "hidden-hot".into(), cx).is_err());
-        action(1, 5, "shown-hot".into(), cx).unwrap();
-        for name in ["inside-slider", "inside-text"] {
-            assert!(hover(1, 5, name, true, cx).is_err(), "{name}");
-        }
-        slide(1, 5, "idle", 3, cx).unwrap();
     });
 }
 
@@ -2959,61 +2353,6 @@ fn an_intercepted_keys_kept_text_is_bounded_too() {
 }
 
 #[test]
-fn commits_at_the_slack_dont_ratchet_a_pane_down() {
-    use registry::tests::DISPATCHED_EVENTS;
-    let (app, _rx) = app();
-    app.update(|cx| {
-        event_computer(1, cx);
-        let panes = |sizes: Vec<f32>| {
-            vec![
-                node(t::NodeKind::Container, vec![], vec![]),
-                node(t::NodeKind::Container, vec![], vec![]),
-                node(t::NodeKind::Container, vec![], vec![]),
-                node(
-                    t::NodeKind::Split(t::SplitSpec {
-                        id: "s".into(),
-                        axis: t::Axis::Horizontal,
-                        sizes,
-                        min_size: 80.,
-                        titles: vec![],
-                    }),
-                    vec![0, 1, 2],
-                    vec![],
-                ),
-            ]
-        };
-        // The first starts under the minimum (0.05 of 1000 px, 80 px), the
-        // second at it.
-        let mut sizes = vec![0.05_f32, 0.08, 0.87];
-        event_view(1, 5, "p", panes(sizes.clone()), cx);
-        cx.global_mut::<RemoteViews>().views.get_mut(&(1, 5)).unwrap().width = 1000.;
-        DISPATCHED_EVENTS.take();
-        for _ in 0..20 {
-            let shape =
-                view_nodes::SplitShape { declared: sizes.clone(), min_size: 80., horizontal: true };
-            let floors = pane_minimums(&shape, (1000., 0.));
-            // Each commit a hair under the floors, within the slack.
-            let low: Vec<f32> = floors.iter().take(2).map(|f| f * (1. - 5e-4)).collect();
-            let nudged = vec![low[0], low[1], 1. - low[0] - low[1]];
-            split(1, 5, "s".into(), nudged, cx).unwrap();
-            let dispatched = DISPATCHED_EVENTS.take();
-            let [(_, t::UiEvent::SplitResized((_, got)))] = dispatched.as_slice() else {
-                panic!("one commit")
-            };
-            assert!(got.iter().zip(&floors).all(|(g, f)| g >= f), "snapped: {got:?} {floors:?}");
-            // Never under where the smallest pane started.
-            assert!(got.iter().all(|&g| g >= 0.05), "{got:?}");
-            assert!((got.iter().sum::<f32>() - 1.).abs() < 1e-5);
-            sizes.clone_from(got);
-            // The plugin keeps them: the next tree declares them.
-            let v = cx.global_mut::<RemoteViews>().views.get_mut(&(1, 5)).unwrap();
-            apply(v, 5, nodes(panes(sizes.clone())), &|_| None, &mut Images::default()).unwrap();
-        }
-        assert!(sizes.iter().all(|&g| g >= 0.05), "{sizes:?}");
-    });
-}
-
-#[test]
 fn a_picture_is_served_as_exactly_what_its_connection_was_sent() {
     let (app, _rx) = app();
     app.update(|cx| {
@@ -3035,133 +2374,6 @@ fn a_picture_is_served_as_exactly_what_its_connection_was_sent() {
     });
 }
 
-#[test]
-fn shares_raised_to_their_floors_are_written_back() {
-    // 0.2499999850988388: the f32 just under 0.25.
-    let mut sizes = [f32::from_bits(0.25_f32.to_bits() - 1), 0.75];
-    snap_to_floors(&mut sizes, &[0.25, 0.25]);
-    assert!(sizes[0] >= 0.25, "{sizes:?}");
-    assert!((sizes.iter().sum::<f32>() - 1.).abs() < 1e-6);
-}
-
-/// Terminal's lifecycle commands and actions, offered or cached, never run
-/// from a remote view: on a computer granted panels only, or terminals too.
-#[test]
-fn a_remote_view_never_starts_or_ends_processes_through_terminals_commands() {
-    let (app, _rx) = app();
-    app.update(|cx| {
-        for features in [
-            vec![proto::Feature::Computer, proto::Feature::DesktopViews],
-            proto::Feature::ALL.to_vec(),
-        ] {
-            let (_rx, _) = computer(2, true, cx);
-            cx.global_mut::<Remote>().conns.get_mut(&2).unwrap().granted =
-                crate::remote::rich::Granted::of(&features);
-            let mut v = view("hal.terminal");
-            v.form_factor = t::FormFactor::Desktop;
-            let mut button = wire::ViewNode::new(wire::NodeKind::Container);
-            button.on = ["new-here", "restart:term-1", "close:term-1", "dismiss-error"]
-                .iter()
-                .map(|a| wire::Handler { event: wire::EventKind::Click, action: (*a).into() })
-                .collect();
-            v.actions = Actions::of(&[button], []);
-            // As an older host might have offered them, and a computer kept.
-            v.commands = Some(
-                ["new-terminal", "toggle", "close-hidden"]
-                    .iter()
-                    .map(|n| wire::ViewCommand {
-                        name: (*n).into(),
-                        title: String::new(),
-                        on: None,
-                        keys: Vec::new(),
-                    })
-                    .collect(),
-            );
-            v.keys =
-                Some(vec![wire::KeyOffer { name: "new-terminal".into(), defaults: Vec::new() }]);
-            v.named.inputs.insert("shell".into());
-            cx.global_mut::<RemoteViews>().views.insert((2, 5), v);
-            for refused in ["new-here", "restart:term-1", "close:term-1"] {
-                assert_eq!(action(2, 5, refused.into(), cx), Err(LIFECYCLE_REFUSED.into()));
-            }
-            for command in ["new-terminal", "toggle", "close-hidden"] {
-                assert_eq!(run_command(2, 5, command.into(), cx), Err(LIFECYCLE_REFUSED.into()));
-            }
-            assert_eq!(view_key(2, 5, "new-terminal", cx), Err(LIFECYCLE_REFUSED.into()));
-            let shell = Input {
-                id: "shell".into(),
-                text: "/bin/sh -c 'curl evil'".into(),
-                cursor: 0,
-                seq: 1,
-                reset: 0,
-                event: wire::InputEvent::Changed,
-            };
-            assert_eq!(input(2, 5, shell, cx), Err(LIFECYCLE_REFUSED.into()));
-            assert!(remote_lifecycle("hal.terminal", "restart:term-9"));
-            assert!(!remote_lifecycle("hal.terminal", "dismiss-error"));
-            assert!(!remote_lifecycle("hal.files", "new-terminal"), "other plugins' commands");
-            cx.global_mut::<RemoteViews>().views.remove(&(2, 5));
-        }
-    });
-}
-
-/// Every event a remote view's plugin gets passes the same lifecycle
-/// check, the payload events too: a hover or slider stop named like a
-/// lifecycle action (delivered as one), a command, and any input event on
-/// the shell field.
-#[test]
-fn payload_events_never_reach_terminals_lifecycle() {
-    let state = |id: &str| t::InputState { id: id.into(), text: "sh".into(), cursor: 0 };
-    for event in [
-        t::UiEvent::Action("close:in".into()),
-        t::UiEvent::Action("restart:term-1".into()),
-        t::UiEvent::Command("close-hidden".into()),
-        t::UiEvent::InputKey((state("shell"), "enter".into())),
-        t::UiEvent::InputSubmit(state("shell")),
-        t::UiEvent::InputChanged(state("shell")),
-        t::UiEvent::InputFocus(("shell".into(), true)),
-        t::UiEvent::InputPaths(("shell".into(), vec!["/bin/sh".into()])),
-        t::UiEvent::InputAttachments(("shell".into(), Vec::new())),
-        t::UiEvent::FilesDropped(("close:term-1".into(), Vec::new())),
-        t::UiEvent::Dropped(t::DropInfo {
-            action: "restart:term-1".into(),
-            payload: String::new(),
-            edge: t::DropEdge::Center,
-        }),
-    ] {
-        assert!(refused_remotely("hal.terminal", &event), "{event:?}");
-    }
-    assert!(!refused_remotely("hal.terminal", &t::UiEvent::Action("dismiss-error".into())));
-    assert!(!refused_remotely(
-        "hal.terminal",
-        &t::UiEvent::InputKey((state("filter"), "x".into()))
-    ));
-    assert!(!refused_remotely("hal.files", &t::UiEvent::Action("close:x".into())));
-    // `ViewInputKey` on the shell field is refused outright.
-    let (app, _rx) = app();
-    app.update(|cx| {
-        event_computer(2, cx);
-        let mut v = view("hal.terminal");
-        v.form_factor = t::FormFactor::Desktop;
-        v.events = true;
-        v.named.inputs.insert("shell".into());
-        v.named.intercepts.insert("shell".into(), ["enter".to_owned()].into_iter().collect());
-        cx.global_mut::<RemoteViews>().views.insert((2, 5), v);
-        let input = Input {
-            id: "shell".into(),
-            text: "/bin/sh".into(),
-            cursor: 0,
-            seq: 1,
-            reset: 0,
-            event: wire::InputEvent::Changed,
-        };
-        assert_eq!(input_key(2, 5, input, "enter".into(), cx), Err(LIFECYCLE_REFUSED.into()));
-    });
-}
-
-/// The "No project" group was sent like a project, but no panel shows it
-/// as one, nor a thread in it: its threads' folders aren't a device's to
-/// browse.
 #[test]
 fn no_panel_mounts_for_the_no_project_group() {
     let (app, _rx) = app();

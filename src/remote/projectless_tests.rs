@@ -192,16 +192,12 @@ fn the_grant_is_checked_again_when_the_chat_starts() {
 }
 
 #[test]
-fn the_group_key_and_the_scratch_root_are_never_a_folder_to_start_in() {
+fn the_group_key_is_never_a_folder_to_start_in() {
     let setup = Setup::new();
-    let (_, chat) = setup.chat();
-    let scratch = setup.app.update(|cx| chat.read(cx).cwd.display().to_string());
-    let root = crate::scratch::root().display().to_string();
-    for cwd in [proto::PROJECTLESS_KEY.to_owned(), scratch, root] {
-        let new = proto::NewThread { cwd: cwd.clone(), ..Default::default() };
-        let err = setup.ask(NEW, Request::NewThread(new)).unwrap_err();
-        assert!(err.contains(&cwd), "{err}");
-    }
+    let cwd = proto::PROJECTLESS_KEY.to_owned();
+    let new = proto::NewThread { cwd: cwd.clone(), ..Default::default() };
+    let err = setup.ask(NEW, Request::NewThread(new)).unwrap_err();
+    assert!(err.contains(&cwd), "{err}");
 }
 
 #[test]

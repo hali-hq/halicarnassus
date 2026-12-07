@@ -2551,11 +2551,11 @@ impl PluginView {
         // A new terminal on that computer is never mounted there: this
         // pane asks for one, then shows it, in the layout's pane `spec.id`
         // only when the root layout drew it. A panel's own slot ids are its
-        // own (one may read `pane-3` too): a create confirmed there is placed
+        // own (one may read `pane-3` too): a create started there is placed
         // nowhere, so it can't land in, or become the shell of, a workspace.
         if parent.is_none() && remote.reference == "terminal:new" {
             let slot = layout_pane_slot(&self.record, &spec.id);
-            // The layout drawing it: a click counts only while it's shown.
+            // The layout drawing it: a create starts only while it's shown.
             let layout = slot.map(|_| format!("{}/{}", self.record.plugin, self.record.surface));
             let (pane, focus) =
                 crate::computers::terminals::create_pane(&remote, slot, layout.as_deref(), cx);

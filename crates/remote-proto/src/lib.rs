@@ -688,6 +688,7 @@ pub enum Request {
     ViewDrop {
         view: u64,
         target: String,
+        /// Ignored since a paired device is trusted; kept for older peers.
         from: u64,
         payload: String,
         #[serde(default)]

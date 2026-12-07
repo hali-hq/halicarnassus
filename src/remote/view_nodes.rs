@@ -458,104 +458,15 @@ pub fn reachable(nodes: &[wire::ViewNode]) -> impl Iterator<Item = &wire::ViewNo
     nodes.iter().zip(seen).filter_map(|(node, seen)| seen.then_some(node))
 }
 
-/// The actions a phone may fire in a tree: its handlers' (each node's,
-/// exactly), its scenes' hotspots', and for a markdown node's `link`
-/// handler, that action followed by a link the markdown has. Only nodes
-/// reachable from the root count ([`reachable`]).
-#[derive(Debug, Default)]
-pub struct Actions {
-    exact: HashSet<String>,
-    /// A `link` handler's action and the markdown it's on.
-    links: Vec<(String, String)>,
-    /// Payload handlers' actions by kind, which are never fired as plain
-    /// actions.
-    payloads: HashMap<wire::EventKind, HashSet<String>>,
-    /// Each node's first `click` action: what a slider is drawn by.
-    clicks: HashSet<String>,
-}
-
-impl Actions {
-    /// `hotspots`: the actions of the hotspots in the scenes it shows.
-    pub fn of<'a>(
-        nodes: &[wire::ViewNode],
-        hotspots: impl IntoIterator<Item = &'a String>,
-    ) -> Self {
-        use wire::EventKind as E;
-        let mut actions = Actions::default();
-        for node in reachable(nodes) {
-            if let Some(click) = node.on.iter().find(|h| h.event == E::Click) {
-                actions.clicks.insert(click.action.clone());
-            }
-            for h in &node.on {
-                match h.event {
-                    E::Click | E::ClickOutside | E::RightClick | E::CmdClick | E::MiddleClick => {
-                        actions.exact.insert(h.action.clone());
-                    }
-                    E::Link => {
-                        if let wire::NodeKind::Markdown(md) | wire::NodeKind::WebMarkdown(md) =
-                            &node.kind
-                        {
-                            actions.links.push((h.action.clone(), md.clone()));
-                        }
-                    }
-                    E::Hover | E::Drag | E::Drop | E::DragReference | E::DropReference => {
-                        actions.payloads.entry(h.event).or_default().insert(h.action.clone());
-                    }
-                    E::DropFiles | E::Unknown => {}
-                }
-            }
-        }
-        actions.exact.extend(hotspots.into_iter().cloned());
-        actions
-    }
-
-    /// Whether a handler of `kind` with `action` is in the tree.
-    pub fn has(&self, kind: wire::EventKind, action: &str) -> bool {
-        self.payloads.get(&kind).is_some_and(|actions| actions.contains(action))
-    }
-
-    /// Whether a node draws slider `prefix`, as this Mac's renderer picks
-    /// one: its first `click` action is one of `sliders`' (the plugin's, in
-    /// order), and the first that matches is `prefix`.
-    pub fn draws_slider(&self, sliders: &[(String, u32)], prefix: &str) -> bool {
-        self.clicks.iter().any(|action| {
-            crate::plugins::registry::slider_in(sliders, action).is_some_and(|s| s.prefix == prefix)
-        })
-    }
-
-    /// Whether the tree offered `action`.
-    pub fn allows(&self, action: &str) -> bool {
-        self.exact.contains(action)
-            || self.links.iter().any(|(prefix, md)| {
-                action.strip_prefix(prefix.as_str()).is_some_and(|url| {
-                    !url.is_empty() && links_in(md).iter().any(|link| link == url)
-                })
-            })
-    }
-}
-
-/// A split a converted tree has: what its sizes must fit.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SplitShape {
-    /// Its children's shares as drawn before a drag (normalized, one each).
-    pub declared: Vec<f32>,
-    /// No child smaller than this (px).
-    pub min_size: f32,
-    pub horizontal: bool,
-}
-
-/// What a converted tree names that the phone may ask about: its text
-/// inputs, its lists' keys, the processes its terminals show, the files
-/// it shows and the panels its slots mount. Only nodes reachable from the
-/// root count ([`reachable`]).
+/// What a converted tree names that the view's state follows: its text
+/// inputs, its lists' keys, the processes its terminals show and the
+/// panels its slots mount. Only nodes reachable from the root count
+/// ([`reachable`]).
 #[derive(Debug, Default)]
 pub struct Named {
     pub inputs: HashSet<String>,
-    pub intercepts: HashMap<String, HashSet<String>>,
-    pub splits: HashMap<String, SplitShape>,
     pub lists: HashMap<String, HashSet<String>>,
     pub processes: HashSet<String>,
-    pub files: HashSet<u32>,
     /// Its slots: id, what each shows and with what props.
     pub slots: Vec<(String, String, String)>,
 }
@@ -565,31 +476,14 @@ impl Named {
         let mut named = Named::default();
         for node in reachable(nodes) {
             match &node.kind {
-                wire::NodeKind::TextInput { id, intercept, .. } => {
+                wire::NodeKind::TextInput { id, .. } => {
                     named.inputs.insert(id.clone());
-                    if !intercept.is_empty() {
-                        named
-                            .intercepts
-                            .entry(id.clone())
-                            .or_default()
-                            .extend(intercept.iter().cloned());
-                    }
-                }
-                wire::NodeKind::Split { id, horizontal, min_size, sizes, .. } => {
-                    let declared =
-                        crate::plugins::view::normalize_sizes(sizes, node.children.len());
-                    let shape =
-                        SplitShape { declared, min_size: *min_size, horizontal: *horizontal };
-                    named.splits.insert(id.clone(), shape);
                 }
                 wire::NodeKind::List { id, items, .. } => {
                     named.lists.entry(id.clone()).or_default().extend(items.iter().cloned());
                 }
                 wire::NodeKind::TerminalText { process } => {
                     named.processes.insert(process.clone());
-                }
-                wire::NodeKind::FileText { file, .. } => {
-                    named.files.insert(*file);
                 }
                 wire::NodeKind::Slot { show, id, props } => {
                     let props = props.clone().unwrap_or_default();
@@ -605,20 +499,6 @@ impl Named {
     pub fn shows_slot(&self, id: &str, show: &str, props: &str) -> bool {
         self.slots.iter().any(|(i, s, p)| i == id && s == show && p == props)
     }
-}
-
-/// The link destinations in `markdown`, as a markdown reader sees them.
-fn links_in(markdown: &str) -> Vec<String> {
-    use pulldown_cmark::{Event, Options, Parser, Tag};
-    // As the phone reads it (`mobile/core/src/markdown.rs`).
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    Parser::new_ext(markdown, options)
-        .filter_map(|event| match event {
-            Event::Start(Tag::Link { dest_url, .. }) => Some(dest_url.into_string()),
-            _ => None,
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -687,22 +567,6 @@ mod tests {
             kinds(&new[1]),
             [W::Click, W::Hover, W::Drag, W::Drop, W::DragReference, W::DropReference]
         );
-    }
-
-    #[test]
-    fn payload_handlers_are_never_plain_actions() {
-        use wire::EventKind as E;
-        let mut node = wire::ViewNode::new(wire::NodeKind::Container);
-        node.on = vec![
-            wire::Handler { event: E::Drop, action: "row-drop:a".into() },
-            wire::Handler { event: E::Hover, action: "h".into() },
-        ];
-        let actions = Actions::of(&[node], []);
-        assert!(!actions.allows("row-drop:a"));
-        assert!(!actions.allows("h:in"));
-        assert!(!actions.draws_slider(&[("row-drop".into(), 4)], "row-drop"));
-        assert!(actions.has(E::Drop, "row-drop:a"));
-        assert!(actions.has(E::Hover, "h"));
     }
 
     #[test]
@@ -794,28 +658,6 @@ mod tests {
     }
 
     #[test]
-    fn only_actions_the_tree_offered_are_allowed() {
-        let mut md = wire::ViewNode::new(wire::NodeKind::Markdown(
-            "See [the task](mention:task:T-1) and [x](https://x.dev)".into(),
-        ));
-        md.on = vec![wire::Handler { event: wire::EventKind::Link, action: "link:".into() }];
-        let mut button = wire::ViewNode::new(wire::NodeKind::Container);
-        button.on = vec![wire::Handler { event: wire::EventKind::Click, action: "copy:1".into() }];
-        let mut root = wire::ViewNode::new(wire::NodeKind::Container);
-        root.children = vec![0, 1];
-        let hotspots = ["node:A".to_owned()];
-        let actions = Actions::of(&[md, button, root], &hotspots);
-        assert!(actions.allows("copy:1"));
-        assert!(actions.allows("node:A"));
-        assert!(actions.allows("link:mention:task:T-1"));
-        assert!(!actions.allows("copy:2"));
-        assert!(!actions.allows("copy:1 "));
-        assert!(!actions.allows("link:mention:task:T-2"), "a link the markdown doesn't have");
-        assert!(!actions.allows("link:"));
-        assert!(!actions.allows("link"));
-    }
-
-    #[test]
     fn only_nodes_drawn_from_the_root_count() {
         use wire::{EventKind as E, Handler, NodeKind as K, ViewNode};
         let with = |kind, on: &[(E, &str)], children: Vec<u32>| {
@@ -839,13 +681,9 @@ mod tests {
             // A child out of range or met twice is skipped, not followed.
             with(K::Container, &[], vec![1, 1, 99]),
         ];
-        let actions = Actions::of(&nodes, []);
-        assert!(actions.has(E::Drop, "drawn") && actions.allows("go"));
-        assert!(!actions.has(E::Drop, "orphan"));
         let named = Named::of(&nodes);
         assert!(named.inputs.contains("drawn") && !named.inputs.contains("orphan"));
-        assert!(!named.intercepts.contains_key("orphan"));
-        assert!(Actions::of(&[], []).exact.is_empty());
+        assert!(Named::of(&[]).inputs.is_empty());
     }
 
     #[test]
@@ -943,7 +781,7 @@ mod tests {
         let nodes = [overlay, picture, text, root];
         let phone = tree(&nodes, &mut Images::default(), Detail::default(), &[]);
         assert!(matches!(phone.nodes[0].kind, wire::NodeKind::Overlay(_)));
-        assert!(Actions::of(&phone.nodes, []).allows("pick"));
+        assert!(phone.nodes[0].on.iter().any(|h| h.action == "pick"));
         assert_eq!(phone.images.len(), 1);
         // A desktop view draws as this Mac does, with payload events or
         // without (`DesktopViews` alone).
@@ -952,7 +790,6 @@ mod tests {
             let desktop = tree(&nodes, &mut Images::default(), detail, &[]);
             assert_eq!(desktop.nodes[0].kind, wire::NodeKind::Container, "this Mac draws none");
             assert_eq!(desktop.nodes[1].kind, wire::NodeKind::Container);
-            assert!(!Actions::of(&desktop.nodes, []).allows("pick"), "events: {events}");
             assert!(desktop.images.is_empty(), "events: {events}");
         }
     }

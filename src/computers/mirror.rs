@@ -714,49 +714,6 @@ pub fn display_name<'a>(
     }
 }
 
-/// How project `path` reads among `projects` (one computer's list): its
-/// name there (else its folder's), with its path when another reads the
-/// same, and its path alone if that still collides. One not listed reads as
-/// its folder, told apart from the listed ones. The host's copy of the
-/// plugin SDK's `remote::project_label`: the two must agree.
-pub fn project_label(projects: &[proto::Project], path: &str) -> String {
-    let mut places: Vec<(&str, &str)> =
-        projects.iter().map(|p| (p.name.as_str(), p.path.as_str())).collect();
-    let at = places.iter().position(|(_, p)| *p == path).unwrap_or_else(|| {
-        places.push(("", path));
-        places.len() - 1
-    });
-    let label = |(name, path): (&str, &str), stage: u8| {
-        let name = if name.trim().is_empty() {
-            path.trim_end_matches('/').rsplit('/').find(|s| !s.is_empty()).unwrap_or(path)
-        } else {
-            name.trim()
-        };
-        match stage {
-            0 => name.to_owned(),
-            1 => format!("{name} ({path})"),
-            _ => path.to_owned(),
-        }
-    };
-    let mut stages = vec![0_u8; places.len()];
-    loop {
-        let keys: Vec<String> = (places.iter().zip(&stages))
-            .map(|(place, stage)| label(*place, *stage).to_lowercase())
-            .collect();
-        let mut changed = false;
-        for (i, stage) in stages.iter_mut().enumerate() {
-            let twin = keys.iter().enumerate().any(|(j, key)| j != i && *key == keys[i]);
-            if twin && *stage < 2 {
-                *stage += 1;
-                changed = true;
-            }
-        }
-        if !changed {
-            return label(places[at], stages[at]);
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "mirror_tests.rs"]
 pub(crate) mod tests;

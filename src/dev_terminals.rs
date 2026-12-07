@@ -91,18 +91,10 @@ enum Step {
     Text(String),
     Key(String, wire::Modifiers),
     Paste(String),
-    Mouse {
-        row: u16,
-        col: u16,
-        kind: wire::MouseKind,
-        button: wire::MouseButton,
-    },
+    Mouse { row: u16, col: u16, kind: wire::MouseKind, button: wire::MouseButton },
     Mark(String),
     Commit(String),
     Focus,
-    /// Press "Open terminal" on the first pane asking to open one on
-    /// another computer (`hal click` can't: it's `hal` input).
-    Create,
 }
 
 fn parse_step(value: &Value) -> Option<Step> {
@@ -133,9 +125,6 @@ fn parse_step(value: &Value) -> Option<Step> {
     }
     if let Some(t) = text("commit") {
         return Some(Step::Commit(t));
-    }
-    if value.get("create").is_some() {
-        return Some(Step::Create);
     }
     value.get("focus").map(|_| Step::Focus)
 }
@@ -168,12 +157,6 @@ fn target(window: AnyWindowHandle, cx: &mut AsyncApp) -> Option<Entity<RemoteTer
 }
 
 fn run(step: Step, window: AnyWindowHandle, cx: &mut AsyncApp) {
-    if step == Step::Create {
-        if !cx.update(crate::computers::terminals::dev_confirm_first) {
-            log!("[dev] HAL_TERMINAL_INPUT: no pane asking to open a terminal");
-        }
-        return;
-    }
     let Some(view) = target(window, cx) else {
         log!("[dev] HAL_TERMINAL_INPUT: no remote terminal to type into");
         return;
@@ -197,7 +180,6 @@ fn run(step: Step, window: AnyWindowHandle, cx: &mut AsyncApp) {
                     view.replace_text_in_range(None, &text, window, cx);
                 }
                 Step::Focus => view.dev_focus_moved(),
-                Step::Create => {}
             });
         })
         .ok();

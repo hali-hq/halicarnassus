@@ -3105,9 +3105,9 @@ async fn answer(
             views::split(conn, view, split, sizes, cx)?;
             Ok(Response::Done)
         }),
-        Request::ViewDrop { view, target, from, payload, edge, reference } => cx.update(|cx| {
+        Request::ViewDrop { view, target, payload, edge, reference, .. } => cx.update(|cx| {
             allowed(conn, &device, cx)?;
-            views::drop(conn, view, views::Dropped { target, from, payload, edge, reference }, cx)?;
+            views::drop(conn, view, views::Dropped { target, payload, edge, reference }, cx)?;
             Ok(Response::Done)
         }),
         Request::ViewInputKey { view, input, key, text, cursor, seq, reset } => cx.update(|cx| {
@@ -3141,7 +3141,7 @@ async fn answer(
         Request::FileLines { view, file, start, count } => {
             let (plugin, language) = cx.update(|cx| {
                 allowed(conn, &device, cx)?;
-                let plugin = views::file(conn, view, file, cx)?;
+                let plugin = views::file(conn, view, cx)?;
                 let language = crate::ui::file_view::language(&plugin, file, cx);
                 Ok::<_, String>((plugin, language))
             })?;
@@ -3731,9 +3731,6 @@ fn models(dir: Option<&std::path::Path>, hidden: &[String], cx: &mut App) -> Res
     Response::Models { models, accounts: crate::claude::accounts::for_remote(cx) }
 }
 
-const PROJECTS_CHANGED: &str =
-    "The remote computer's projects changed while opening the thread. Try again.";
-
 async fn new_thread(
     mut new: proto::NewThread,
     conn: u64,
@@ -3752,57 +3749,15 @@ async fn new_thread(
             start_new_thread(&mut new, Place::Projectless, mode, conn, device, cx)
         });
     }
-    let mut projects = project_paths(cx);
-    // One retry lets a surviving parent authorize the folder while bounding
-    // the work a request can hold onto when other requests change the list.
-    let mut may_retry = true;
-    loop {
-        let cwd = new.cwd.clone();
-        let worktree = new.worktree.clone();
-        let auto_worktree = new.new_worktree;
-        let (checked, folder) = cx
-            .background_executor()
-            .spawn(async move {
-                let folder = thread_folder(&cwd, &projects, worktree.as_deref(), auto_worktree);
-                (projects, folder)
-            })
-            .await;
-        projects = checked;
-        // Resolve paths off-main, but compare against live AppState in the
-        // same update that creates the thread. If the roots have changed,
-        // resolve again so another enclosing project can still authorize it.
-        let commit = cx.update(|cx| {
-            let current =
-                app_state::get(cx).read(cx).projects.iter().map(|p| &p.path).eq(&projects);
-            if !current {
-                if let Err(err) = allowed(conn, device, cx) {
-                    return Some(Err(err));
-                }
-                if !may_retry {
-                    return Some(Err(PROJECTS_CHANGED.into()));
-                }
-                may_retry = false;
-                projects = app_state::get(cx).read(cx).project_paths();
-                return None;
-            }
-            Some(folder.and_then(|folder| {
-                start_new_thread(&mut new, Place::Folder(folder), mode, conn, device, cx)
-            }))
-        });
-        if let Some(result) = commit {
-            return result;
-        }
-    }
-}
-
-/// Refuses a folder in the scratch root, once resolved: a device starts
-/// threads only in projects, never in (or beside) a chat with no project.
-/// Reads the disk: not on the main thread.
-fn outside_scratch(dir: &Path) -> Result<(), String> {
-    match crate::scratch::resolve_place(dir).1 {
-        crate::scratch::Place::Outside => Ok(()),
-        _ => Err(format!("{} isn't in one of the remote computer's projects.", dir.display())),
-    }
+    let (cwd, worktree, auto_worktree) = (new.cwd.clone(), new.worktree.clone(), new.new_worktree);
+    let folder = cx
+        .background_executor()
+        .spawn(async move { thread_folder(&cwd, worktree.as_deref(), auto_worktree) })
+        .await;
+    cx.update(|cx| {
+        let folder = folder?;
+        start_new_thread(&mut new, Place::Folder(folder), mode, conn, device, cx)
+    })
 }
 
 const NO_PROJECTLESS: &str = "This connection didn't ask for conversations with no project.";
@@ -3833,26 +3788,26 @@ struct ThreadFolder {
     auto_main: Option<PathBuf>,
 }
 
+/// Where a new thread in `cwd` starts: any folder of this computer, as the
+/// user could pick here. Reads the disk: not on the main thread.
 fn thread_folder(
     cwd: &str,
-    projects: &[PathBuf],
     worktree: Option<&str>,
     auto_worktree: bool,
 ) -> Result<ThreadFolder, String> {
-    let dir = project_folder(cwd, projects)?;
-    // Reported once the device is known to be allowed. The main checkout a
-    // worktree comes from isn't `dir`: it's checked too.
-    let named = worktree.map(|name| {
-        crate::git::new_worktree(&dir, name).and_then(|w| {
-            outside_scratch(&w.main)?;
-            Ok(w)
-        })
-    });
+    // Never relative to wherever the app runs, and never the "No project"
+    // group's key, which isn't a folder.
+    let dir = Some(PathBuf::from(cwd))
+        .filter(|dir| dir.is_absolute())
+        .and_then(|dir| dir.canonicalize().ok())
+        .filter(|dir| dir.is_dir())
+        .ok_or_else(|| format!("{cwd} isn't a folder on the remote computer."))?;
+    // Reported once the device is known to be allowed.
+    let named = worktree.map(|name| crate::git::new_worktree(&dir, name));
     let auto_main = if named.is_none() && auto_worktree {
         let main = crate::git::checkout(&dir).and_then(|c| c.main).ok_or_else(|| {
             format!("{} isn't in a git repository with a main checkout.", dir.display())
         })?;
-        outside_scratch(&main)?;
         Some(main)
     } else {
         None
@@ -3937,8 +3892,8 @@ fn models_dir(cwd: &str, projects: &[PathBuf]) -> Option<PathBuf> {
 }
 
 /// `cwd`, resolved, if it's in one of `projects` (or in a git worktree of
-/// one): a phone starts threads where the Mac already works, nowhere else.
-/// Reads the disk: not on the main thread.
+/// one): the project whose defaults apply there. Reads the disk: not on the
+/// main thread.
 fn project_folder(cwd: &str, projects: &[PathBuf]) -> Result<PathBuf, String> {
     // Never relative to wherever the app runs, and never the "No project"
     // group's key, which isn't a folder.
@@ -4131,24 +4086,17 @@ mod tests {
     }
 
     #[test]
-    fn new_threads_only_start_in_projects() {
+    fn models_go_by_the_project_a_folder_is_in() {
         let base = std::env::temp_dir().join(format!("hal-remote-cwd-{}", std::process::id()));
         let project = base.join("project");
         let other = base.join("other");
         std::fs::create_dir_all(project.join("sub")).unwrap();
         std::fs::create_dir_all(&other).unwrap();
         let projects = [project.clone()];
-        let found = project_folder(project.join("sub").to_str().unwrap(), &projects).unwrap();
-        assert!(found.ends_with("project/sub"));
-        // `..` out of the project.
-        let escape = project.join("../other");
-        assert!(project_folder(escape.to_str().unwrap(), &projects).is_err());
-        assert!(project_folder(other.to_str().unwrap(), &projects).is_err());
-        assert!(project_folder("/no/such/folder", &projects).is_err());
-        // Models: a project's folder picks its defaults; anything else the
-        // global default rather than a refusal.
-        let marked = models_dir(project.to_str().unwrap(), &projects);
-        assert!(marked.is_some_and(|d| d.ends_with("project")));
+        // A project's folder picks its defaults; anything else the global
+        // default rather than a refusal.
+        let marked = models_dir(project.join("sub").to_str().unwrap(), &projects);
+        assert!(marked.is_some_and(|d| d.ends_with("project/sub")));
         assert_eq!(models_dir(other.to_str().unwrap(), &projects), None);
         assert_eq!(models_dir("/no/such/folder", &projects), None);
         let _ = std::fs::remove_dir_all(&base);
@@ -4158,7 +4106,6 @@ mod tests {
         response: Result<Response, String>,
         threads: Vec<PathBuf>,
         project: PathBuf,
-        lookups: usize,
     }
 
     /// Change live state as each background lookup starts. Keep the
@@ -4228,7 +4175,7 @@ mod tests {
             app_state::get(cx).read(cx).all_threads().map(|t| t.read(cx).cwd.clone()).collect()
         });
         assert!(lookups > 0, "the request must wait for the first lookup");
-        CreateDuringLookup { response, threads, project, lookups }
+        CreateDuringLookup { response, threads, project }
     }
 
     fn remove_create_project(project: &Path, cx: &mut App) {
@@ -4265,53 +4212,26 @@ mod tests {
     }
 
     #[test]
-    fn new_thread_rechecks_the_last_enclosing_project_before_starting() {
+    fn new_thread_starts_in_any_folder() {
         let request = |cwd, _| Request::NewThread(proto::NewThread { cwd, ..Default::default() });
-        let (response, threads, project) = create_after_removal(false, request);
-        assert_eq!(
-            response.unwrap_err(),
-            format!("{} isn't in one of the remote computer's projects.", project.display())
-        );
-        // The last project gone, the app is in a chat with no project: no
-        // thread started in the refused folder.
-        assert!(threads.iter().all(|t| crate::scratch::is_inside(t)), "{threads:?}");
-
-        let (response, threads, project) = create_after_removal(true, request);
-        assert!(matches!(response.unwrap(), Response::ThreadStarted { .. }));
-        assert!(threads.contains(&project));
-        assert_eq!(threads.len(), 2);
-    }
-
-    #[test]
-    fn new_thread_refuses_if_the_projects_change_on_both_lookups() {
-        let request = |cwd, _| Request::NewThread(proto::NewThread { cwd, ..Default::default() });
-        let result = create_during_lookup(true, request, |lookup, project, _, cx| {
-            assert!(lookup <= 2, "an in-flight request gets at most one retry");
-            if lookup == 1 {
-                remove_create_project(project, cx);
-            } else {
-                app_state::get(cx).update(cx, |s, cx| s.add_project(project.to_path_buf(), cx));
-            }
-        });
-        assert_eq!(result.lookups, 2);
-        assert_eq!(result.response.unwrap_err(), PROJECTS_CHANGED);
-        assert_eq!(result.threads.len(), 2, "only the test's two local threads exist");
-    }
-
-    #[test]
-    fn new_thread_does_not_retry_after_the_device_is_revoked() {
-        let request = |cwd, _| Request::NewThread(proto::NewThread { cwd, ..Default::default() });
-        let result = create_during_lookup(true, request, |lookup, project, device, cx| {
-            assert_eq!(lookup, 1, "revocation must prevent a second lookup");
+        let result = create_during_lookup(false, request, |_, project, _, cx| {
             remove_create_project(project, cx);
+        });
+        assert!(matches!(result.response.unwrap(), Response::ThreadStarted { .. }));
+        assert!(result.threads.contains(&result.project));
+    }
+
+    #[test]
+    fn new_thread_is_refused_after_the_device_is_revoked() {
+        let request = |cwd, _| Request::NewThread(proto::NewThread { cwd, ..Default::default() });
+        let result = create_during_lookup(true, request, |_, _, device, _| {
             assert!(SHARED.devices.peek().as_mut().unwrap().revoke(device));
         });
-        assert_eq!(result.lookups, 1);
         assert_eq!(
             result.response.unwrap_err(),
             "This device isn't paired with the remote computer any more."
         );
-        assert_eq!(result.threads, [result.project.parent().unwrap().to_path_buf()]);
+        assert_eq!(result.threads.len(), 2, "only the test's two local threads");
     }
 
     #[test]
@@ -5129,30 +5049,5 @@ mod tests {
                 "hal.antigravity:gemini-4-neon".to_owned(),
             ]
         );
-    }
-
-    #[test]
-    fn a_device_never_starts_a_worktree_from_a_repository_in_a_chats_folder() {
-        let git = crate::git::tests::git;
-        // A repository in a chat's folder, with a worktree in a project.
-        let id = crate::scratch::new_id();
-        let repo = crate::scratch::ensure(&id).unwrap().join("repo");
-        std::fs::create_dir(&repo).unwrap();
-        git(&repo, &["init", "-q", "-b", "main"]);
-        git(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
-        let project = TempProject::new();
-        let linked = project.0.join("linked");
-        git(&repo, &["worktree", "add", "-q", linked.to_str().unwrap()]);
-        let projects = [project.0.clone()];
-        let cwd = linked.to_str().unwrap();
-        // The worktree itself is in the project...
-        assert!(project_folder(cwd, &projects).is_ok());
-        // ...but nothing starts from its main checkout.
-        assert!(thread_folder(cwd, &projects, None, true).is_err());
-        let named = thread_folder(cwd, &projects, Some("other"), false).unwrap().named;
-        assert!(named.is_some_and(|n| n.is_err()));
-        // Without a worktree, it starts where it was asked.
-        assert!(thread_folder(cwd, &projects, None, false).is_ok());
-        drop(crate::scratch::remove(&id, crate::scratch::Removal::Whole));
     }
 }

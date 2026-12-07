@@ -1912,11 +1912,6 @@ fn published_entries_are_a_computers_and_a_phones_catalog_is_unchanged() {
     assert!(!computer.offers_entry("site.x:a", Some("/site-other")));
     assert!(!computer.offers_entry("site.x:a", None));
     assert!(!computer.offers_entry("site.x:new", Some("/site")));
-    assert!(computer.offers_entry_from("hal.changes.pane:new", None, "hal.changes"));
-    assert!(!computer.offers_entry_from("hal.changes.pane:new", None, "hal.files"));
-    assert!(!computer.offers_entry_from("hal.changes:new", None, "hal.changes"));
-    assert!(computer.offers_entry_from("site.x:a", Some("/site/docs"), "hal.changes"));
-    assert!(!computer.offers_entry_from("site.x:a", Some("/other"), "hal.changes"));
 }
 
 #[test]

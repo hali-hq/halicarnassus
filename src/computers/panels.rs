@@ -200,8 +200,8 @@ pub struct Desktop {
     /// Each view's hovers and slider stops sent on this connection.
     sent: HashMap<u64, Sent>,
     /// Hovers and stops sent and not answered, by their tags (from
-    /// [`PACED_TAG`] up): one refused (the computer was over its budget)
-    /// isn't the computer's after all.
+    /// [`PACED_TAG`] up): one refused (an older computer's budget, or a
+    /// bad size) isn't the computer's after all.
     paced_asked: HashMap<u64, (u64, Paced)>,
     next_paced_tag: u64,
     /// The mounted view on this server that currently has keyboard focus on
@@ -1029,7 +1029,7 @@ impl Sent {
         true
     }
 
-    /// The computer refused `paced` (it was over its budget): unless
+    /// The computer refused `paced` (an older one's budget, say): unless
     /// something sent since replaced it, it's not the computer's, so the
     /// same hover state or stop goes again next time.
     pub fn refused(&mut self, paced: &Paced) {

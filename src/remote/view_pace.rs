@@ -1,62 +1,8 @@
-//! How much a paired computer may ask of a desktop view's payload events
-//! (`Request::ViewHover`, `ViewSlide`, `ViewSplit`, `ViewDrop`,
-//! `ViewInputKey`), on this Mac's main thread: a budget per connection, and
-//! hovers and slider stops coalesced per view. Pure: the caller keeps the
-//! clock and the timer.
+//! A desktop view's hovers and slider stops (`Request::ViewHover`,
+//! `ViewSlide`), coalesced per view so its plugin hears the latest of each
+//! at most once a batch. Pure: the caller keeps the timer.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
-
-/// Events a connection may send a second, on average.
-const RATE: f64 = 120.;
-/// And at most at once.
-const BURST: f64 = 240.;
-/// How often dropped events are logged, at most.
-const LOG_EVERY: Duration = Duration::from_secs(1);
-
-/// A connection's budget for payload events: a token bucket.
-#[derive(Debug)]
-pub struct Budget {
-    tokens: f64,
-    at: Instant,
-    /// Dropped since the last log line.
-    dropped: u64,
-    logged: Option<Instant>,
-}
-
-/// What [`Budget::take`] decided.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Spent {
-    Ok,
-    /// Over budget: drop it.
-    Dropped,
-    /// Over budget, and time to say so: this many dropped since the last
-    /// time (this one included).
-    DroppedLog(u64),
-}
-
-impl Budget {
-    pub fn new(now: Instant) -> Self {
-        Budget { tokens: BURST, at: now, dropped: 0, logged: None }
-    }
-
-    /// Spend one event at `now`.
-    pub fn take(&mut self, now: Instant) -> Spent {
-        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
-        self.tokens = (self.tokens + elapsed * RATE).min(BURST);
-        self.at = now;
-        if self.tokens >= 1. {
-            self.tokens -= 1.;
-            return Spent::Ok;
-        }
-        self.dropped += 1;
-        if self.logged.is_some_and(|at| now.saturating_duration_since(at) < LOG_EVERY) {
-            return Spent::Dropped;
-        }
-        self.logged = Some(now);
-        Spent::DroppedLog(std::mem::take(&mut self.dropped))
-    }
-}
 
 /// A coalesced event's kind: what its name means.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -126,28 +72,6 @@ fn flatten(held: ByName) -> Vec<Held> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_budget_allows_a_burst_then_its_rate() {
-        let start = Instant::now();
-        let mut budget = Budget::new(start);
-        for _ in 0..240 {
-            assert_eq!(budget.take(start), Spent::Ok);
-        }
-        assert_eq!(budget.take(start), Spent::DroppedLog(1), "the first drop is logged");
-        assert_eq!(budget.take(start), Spent::Dropped, "then not again within the second");
-        let later = start + Duration::from_millis(500);
-        for _ in 0..60 {
-            assert_eq!(budget.take(later), Spent::Ok, "120 a second come back");
-        }
-        assert_eq!(budget.take(later), Spent::Dropped);
-        let much_later = start + Duration::from_secs(3);
-        assert_eq!(budget.take(much_later), Spent::Ok);
-        for _ in 0..239 {
-            budget.take(much_later);
-        }
-        assert_eq!(budget.take(much_later), Spent::DroppedLog(3), "counted since the last line");
-    }
 
     #[test]
     fn coalescing_keeps_the_last_of_each_for_one_mount() {

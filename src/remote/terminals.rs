@@ -87,7 +87,7 @@ pub(super) fn attach(conn: u64, view: u64, process: &str, cx: &mut App) -> Resul
     if !granted(conn, cx) {
         return Err(NOT_GRANTED.into());
     }
-    let plugin = super::views::desktop_terminal(conn, view, process, cx)?;
+    let plugin = super::views::desktop_terminal(conn, view, cx)?;
     if processes::global().is_pty(&plugin, process) != Some(true) {
         return Err("That isn't a terminal.".into());
     }
