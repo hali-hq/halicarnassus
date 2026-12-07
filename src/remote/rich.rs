@@ -42,6 +42,9 @@ pub(super) struct Granted {
     /// Opening terminals ([`Feature::TerminalCreate`], only with
     /// `terminals`).
     pub create: bool,
+    /// Closing a terminal ends its shell ([`Feature::TerminalClose`], only
+    /// with `terminals`).
+    pub close: bool,
     /// Desktop views' payload events ([`Feature::DesktopEvents`]).
     pub desktop_events: bool,
     /// The archive's requests and [`proto::Event::ArchivedChanged`]
@@ -64,6 +67,7 @@ impl Granted {
             desktop: features.contains(&Feature::DesktopViews),
             terminals: features.contains(&Feature::TerminalInput),
             create: features.contains(&Feature::TerminalCreate),
+            close: features.contains(&Feature::TerminalClose),
             desktop_events: features.contains(&Feature::DesktopEvents),
             archive: features.contains(&Feature::ThreadArchive),
             projectless: features.contains(&Feature::Projectless),

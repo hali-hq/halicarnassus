@@ -23,6 +23,15 @@ use hal_remote_proto::{
 /// events (`1 << 62`) and `ListRows` (`1 << 63`) start higher.
 pub const ATTACH_TAG: u64 = 1 << 59;
 pub const INPUT_TAG: u64 = 1 << 60;
+/// Where closes and their status queries are tagged from, above any attach
+/// (`next_tag` never comes near) and below input.
+pub const CLOSE_TAG: u64 = ATTACH_TAG + (1 << 58);
+/// How many close tags there are before they wrap.
+const MAX_CLOSE_TAGS: u64 = 1 << 32;
+/// The most terminals of one computer this device keeps a hold for: a new
+/// one past it takes the place of the oldest, preferring one neither shown
+/// nor being closed ([`TermWorker::make_room`]).
+pub const MAX_GRANTED: usize = 256;
 
 /// What the main thread hears of a computer's terminals.
 #[derive(Debug)]
@@ -41,6 +50,30 @@ pub enum TermNews {
     Reset,
     /// A request of `handle`'s was refused (`busy`, `stale`, …).
     Refused { handle: u64, reason: String },
+    /// The reply to the newest attach of `process`: the hold it gave this
+    /// device (none: forget any cached one), in the run the computer had
+    /// said it's in when the reply came (`boot`; none if it hadn't yet).
+    /// Replies to older attaches never say. A newest attach given up
+    /// (its view unmounted) says none.
+    Hold { process: String, hold: Option<u64>, boot: Option<String> },
+    /// What the computer answered `TerminalClose` (or, `status`,
+    /// `TerminalCloseStatus`) `close` with.
+    CloseAnswer { close: String, status: bool, result: Box<ReplyResult> },
+    /// Close `close` was refused here before it ever went: its hold isn't
+    /// this device's any more ([`TermWorker::close`]). Nothing changed on
+    /// the computer.
+    CloseRefused { close: String },
+}
+
+/// A close request waiting for its answer.
+#[derive(Debug)]
+struct Closing {
+    close: String,
+    /// A status query, not a close.
+    status: bool,
+    /// Counts this worker's close requests (never wraps): the lowest of a
+    /// close's is its first attempt.
+    seq: u64,
 }
 
 /// Whole frames handed to the main thread and not applied yet: their bytes,
@@ -104,6 +137,30 @@ pub struct TermWorker {
     /// No attach before then, by view and process: the wait after a frame
     /// broke.
     not_before: HashMap<(u64, String), Instant>,
+    /// The newest attach asked for each process, by its tag: only its
+    /// reply says what hold this device has ([`TermNews::Hold`]).
+    newest: HashMap<String, u64>,
+    /// Closes and status queries sent and not answered, by tag (from
+    /// [`CLOSE_TAG`] up): for each close and kind, its first attempt and
+    /// its latest, so a slow computer's answer to the first still counts.
+    closing: HashMap<u64, Closing>,
+    next_close_tag: u64,
+    next_close_seq: u64,
+    /// The hold each process's newest attach gave, as this worker last
+    /// heard (across connections): a close goes only for it, whatever the
+    /// main thread hasn't heard yet ([`Self::close`]).
+    /// Each with its generation and when it was given (a count), oldest
+    /// lowest.
+    granted: HashMap<String, (u64, u64)>,
+    next_grant: u64,
+    /// The computer's run every [`Self::granted`] hold came in: a new run
+    /// confirmed ([`Self::run_known`]) takes them all.
+    granted_run: Option<String>,
+    /// The closes that have gone at least once (until they're retired),
+    /// with the process, generation and run each spends: a close refused
+    /// here before it ever went is answered at once, and a decided answer
+    /// spends its grant.
+    went: HashMap<String, (String, u64, String)>,
 }
 
 /// The wait before attaching again after the `n`th failure in a row, or
@@ -141,6 +198,12 @@ impl TermWorker {
         !self.news.is_empty()
     }
 
+    /// Tests: how many terminals this worker keeps a hold for.
+    #[cfg(test)]
+    pub fn granted_len(&self) -> usize {
+        self.granted.len()
+    }
+
     /// Ask to follow `process` in view `view`, unless that's under way, or
     /// its frames broke a moment ago.
     pub fn attach(&mut self, view: u64, process: &str) -> Option<(Request, u64)> {
@@ -161,6 +224,7 @@ impl TermWorker {
         self.next_tag += 1;
         let tag = ATTACH_TAG + self.next_tag;
         self.attaching.insert(tag, key);
+        self.newest.insert(process.to_owned(), tag);
         Some((Request::TerminalAttach { view, process: process.to_owned() }, tag))
     }
 
@@ -183,8 +247,22 @@ impl TermWorker {
     }
 
     /// Stop following every terminal of view `view` (it was unmounted).
+    /// A newest attach given up this way never says what it holds: what
+    /// an older one held isn't this device's to spend any more.
     pub fn view_gone(&mut self, view: u64) -> Vec<Request> {
-        self.attaching.retain(|_, (v, _)| *v != view);
+        let dropped: Vec<(u64, String)> = (self.attaching.iter())
+            .filter(|(_, (v, _))| *v == view)
+            .map(|(tag, (_, process))| (*tag, process.clone()))
+            .collect();
+        for (tag, process) in dropped {
+            self.attaching.remove(&tag);
+            if let std::collections::hash_map::Entry::Occupied(newest) = self.newest.entry(process)
+                && *newest.get() == tag
+            {
+                let (process, _) = newest.remove_entry();
+                self.revoke(process);
+            }
+        }
         self.failures.retain(|(v, _), _| *v != view);
         self.not_before.retain(|(v, _), _| *v != view);
         let mut out = Vec::new();
@@ -325,10 +403,124 @@ impl TermWorker {
         }
     }
 
-    /// A reply to a terminal request (`tag` at or above [`ATTACH_TAG`]).
-    /// Returns what to send next.
-    pub fn reply(&mut self, tag: u64, result: ReplyResult) -> Vec<(Request, u64)> {
+    /// The computer said it's in run `boot`: holds from any other run are
+    /// no one's (its shells ended with it). The same run keeps them, across
+    /// connections.
+    pub fn run_known(&mut self, boot: &str) {
+        if self.granted_run.as_deref() != Some(boot) {
+            self.granted.clear();
+            self.granted_run = Some(boot.to_owned());
+        }
+    }
+
+    /// Room for a hold of `process`: at [`MAX_GRANTED`], the oldest goes,
+    /// preferring one no pane follows and no close spends. Its terminal
+    /// then only detaches when closed.
+    fn make_room(&mut self, process: &str) {
+        if self.granted.len() < MAX_GRANTED || self.granted.contains_key(process) {
+            return;
+        }
+        let busy = |p: &str| {
+            self.handles.values().any(|(_, h)| h == p) || self.went.values().any(|w| w.0 == p)
+        };
+        let oldest =
+            (self.granted.iter()).min_by_key(|(p, (_, at))| (busy(p), *at)).map(|(p, _)| p.clone());
+        if let Some(oldest) = oldest {
+            log!("[computers] too many terminals held on one computer: {oldest} only detaches now");
+            self.revoke(oldest);
+        }
+    }
+
+    /// What an older attach of `process` held is no longer this device's:
+    /// here at once, and on the main thread when it takes the news.
+    fn revoke(&mut self, process: String) {
+        self.granted.remove(&process);
+        self.news.push(TermNews::Hold { process, hold: None, boot: None });
+    }
+
+    /// Send `request`, a `TerminalClose` or `TerminalCloseStatus` for
+    /// `close`: tagged so its answer comes back as
+    /// [`TermNews::CloseAnswer`]. None while the connection is closing, or
+    /// for a close of a hold this worker no longer has (the main thread
+    /// may not have heard yet): one that never went is answered
+    /// [`TermNews::CloseRefused`] at once.
+    /// The tags of `close`'s attempts this one supersedes come back to be
+    /// forgotten by the session too: of each kind (close, status query),
+    /// only the first attempt and the latest wait.
+    pub fn close(&mut self, close: &str, request: Request) -> Option<(Request, u64, Vec<u64>)> {
         if self.off {
+            return None;
+        }
+        if let Request::TerminalClose { process, generation, boot, .. } = &request
+            && (self.granted.get(process).map(|g| &g.0) != Some(generation)
+                || self.granted_run.as_ref() != Some(boot))
+        {
+            if !self.went.contains_key(close) {
+                self.news.push(TermNews::CloseRefused { close: close.to_owned() });
+            }
+            return None;
+        }
+        if let Request::TerminalClose { process, generation, boot, .. } = &request {
+            self.went.insert(close.to_owned(), (process.clone(), *generation, boot.clone()));
+        }
+        let status = matches!(request, Request::TerminalCloseStatus { .. });
+        let same = |c: &Closing| c.close == close && c.status == status;
+        let first = self.closing.values().filter(|c| same(c)).map(|c| c.seq).min();
+        let retired: Vec<u64> = (self.closing.iter())
+            .filter(|(_, c)| same(c) && Some(c.seq) != first)
+            .map(|(t, _)| *t)
+            .collect();
+        for tag in &retired {
+            self.closing.remove(tag);
+        }
+        self.next_close_tag = (self.next_close_tag + 1) % MAX_CLOSE_TAGS;
+        self.next_close_seq += 1;
+        let tag = CLOSE_TAG + self.next_close_tag;
+        let seq = self.next_close_seq;
+        self.closing.insert(tag, Closing { close: close.to_owned(), status, seq });
+        Some((request, tag, retired))
+    }
+
+    /// Forget the requests of closes `gone` says are over: their tags, for
+    /// the session to forget too.
+    pub fn retire(&mut self, gone: impl Fn(&str) -> bool) -> Vec<u64> {
+        self.went.retain(|c, _| !gone(c));
+        let tags: Vec<u64> =
+            self.closing.iter().filter(|(_, c)| gone(&c.close)).map(|(t, _)| *t).collect();
+        for tag in &tags {
+            self.closing.remove(tag);
+        }
+        tags
+    }
+
+    /// A reply to a terminal request (`tag` at or above [`ATTACH_TAG`]),
+    /// while the computer has said it's in run `boot` (none: not yet).
+    /// Returns what to send next.
+    pub fn reply(
+        &mut self,
+        tag: u64,
+        result: ReplyResult,
+        boot: Option<&str>,
+    ) -> Vec<(Request, u64)> {
+        if self.off {
+            return Vec::new();
+        }
+        if (CLOSE_TAG..INPUT_TAG).contains(&tag) {
+            if let Some(Closing { close, status, .. }) = self.closing.remove(&tag) {
+                // Decided: the generation it spent is no one's any more (a
+                // newer one given meanwhile stays).
+                if super::term_close::outcome_of(&result, status).1
+                    && let Some((process, generation, boot)) = self.went.get(&close)
+                    && self.granted_run.as_ref() == Some(boot)
+                    && let std::collections::hash_map::Entry::Occupied(granted) =
+                        self.granted.entry(process.clone())
+                    && granted.get().0 == *generation
+                {
+                    granted.remove();
+                }
+                let result = Box::new(result);
+                self.news.push(TermNews::CloseAnswer { close, status, result });
+            }
             return Vec::new();
         }
         if tag >= INPUT_TAG {
@@ -344,10 +536,37 @@ impl TermWorker {
             return self.next();
         }
         let Some((view, process)) = self.attaching.remove(&tag) else { return Vec::new() };
+        let newest = match self.newest.entry(process.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) if *e.get() == tag => {
+                e.remove();
+                true
+            }
+            _ => false,
+        };
         match result {
             // Tags are made from handles: one past them can't be told
             // apart from other replies, so it's refused below.
-            ReplyResult::Ok(Response::TerminalAttached { handle }) if handle <= MAX_HANDLE => {
+            ReplyResult::Ok(Response::TerminalAttached { handle, hold })
+                if handle <= MAX_HANDLE =>
+            {
+                if newest {
+                    // Bound to a run known now, and within the bound, or
+                    // nothing.
+                    if let Some(boot) = boot {
+                        self.run_known(boot);
+                    }
+                    let hold = hold.filter(|_| boot.is_some());
+                    match hold {
+                        Some(generation) => {
+                            self.make_room(&process);
+                            self.next_grant += 1;
+                            self.granted.insert(process.clone(), (generation, self.next_grant))
+                        }
+                        None => self.granted.remove(&process),
+                    };
+                    let boot = boot.filter(|_| hold.is_some()).map(str::to_owned);
+                    self.news.push(TermNews::Hold { process: process.clone(), hold, boot });
+                }
                 self.handles.insert(handle, (view, process.clone()));
                 self.news.push(TermNews::Attached { view, process, handle });
                 let (mine, others): (Vec<_>, Vec<_>) =
@@ -359,6 +578,16 @@ impl TermWorker {
                     out.extend(self.part(part));
                 }
                 return out;
+            }
+            // The newest attach failed: what an older one held is no
+            // longer this device's to spend.
+            _ if newest => {
+                self.revoke(process.clone());
+                let reason = match result {
+                    ReplyResult::Error(reason) => reason,
+                    ReplyResult::Ok(_) => "The computer answered something else.".to_owned(),
+                };
+                self.news.push(TermNews::Failed { view, process, reason });
             }
             ReplyResult::Ok(_) => {
                 let reason = "The computer answered something else.".to_owned();
@@ -381,8 +610,25 @@ impl TermWorker {
         self.early_bytes = 0;
         self.failures.clear();
         self.not_before.clear();
+        self.closing.clear();
         self.off = false;
         self.generation += 1;
+        // A hold the last connection gave that the main thread hasn't
+        // taken is no authority on this one, and what it replaced isn't
+        // either: it's taken as a revocation. So is a newest attach the
+        // connection never answered, as when its view unmounts.
+        for news in &mut self.news {
+            if let TermNews::Hold { process, hold, boot } = news
+                && hold.is_some()
+            {
+                *hold = None;
+                *boot = None;
+                self.granted.remove(process);
+            }
+        }
+        for process in std::mem::take(&mut self.newest).into_keys() {
+            self.revoke(process);
+        }
         self.news.push(TermNews::Reset);
     }
 
@@ -411,6 +657,14 @@ mod tests {
 
     use super::*;
 
+    /// What the worker said, but the holds (`TermNews::Hold`), which
+    /// `term_close`'s tests cover.
+    fn news(w: &mut TermWorker) -> Vec<TermNews> {
+        let mut news = w.take_news();
+        news.retain(|n| !matches!(n, TermNews::Hold { .. }));
+        news
+    }
+
     fn attached(w: &mut TermWorker) -> u64 {
         attached_as(w, "term-1", 9)
     }
@@ -418,8 +672,8 @@ mod tests {
     fn attached_as(w: &mut TermWorker, process: &str, handle: u64) -> u64 {
         let (_, tag) = w.attach(5, process).unwrap();
         assert!(w.attach(5, process).is_none(), "once while under way");
-        w.reply(tag, ReplyResult::Ok(Response::TerminalAttached { handle }));
-        assert!(matches!(w.take_news()[..], [TermNews::Attached { .. }]));
+        w.reply(tag, ReplyResult::Ok(Response::TerminalAttached { handle, hold: None }), None);
+        assert!(matches!(news(w)[..], [TermNews::Attached { .. }]));
         handle
     }
 
@@ -456,8 +710,8 @@ mod tests {
         bad.meta = Some(FrameMeta { rows: 1, cols: 2, ..FrameMeta::default() });
         assert!(w.frame(&wire(&bad)).is_empty());
         assert_eq!(w.early.len(), 1);
-        w.reply(tag, ReplyResult::Ok(Response::TerminalAttached { handle: 9 }));
-        let news = w.take_news();
+        w.reply(tag, ReplyResult::Ok(Response::TerminalAttached { handle: 9, hold: None }), None);
+        let news = news(&mut w);
         assert!(matches!(news[..], [TermNews::Attached { .. }, TermNews::Frame { handle: 9, .. }]));
     }
 
@@ -502,13 +756,13 @@ mod tests {
                     overflowed = Some(handle);
                     break 'fill;
                 }
-                taken.extend(w.take_news());
+                taken.extend(news(&mut w));
             }
         }
         let handle = overflowed.expect("bounded");
         assert!(w.waiting.lock().unwrap().bytes <= MAX_WAITING_BYTES);
         assert!(w.failures.is_empty(), "not the host's failure");
-        let news = w.take_news();
+        let news = news(&mut w);
         assert!(
             news.iter().any(
                 |n| matches!(n, TermNews::Gone { handle: h, retry_in: Some(_) } if *h == handle)
@@ -529,7 +783,7 @@ mod tests {
         assert!(w.frame(&wire(&part(1, 0, 1))).is_empty());
         assert!(w.frame(&wire(&part(2, 0, 1))).is_empty());
         // Taken by a drain, not applied yet.
-        let taken = w.take_news();
+        let taken = news(&mut w);
         assert_eq!(taken.len(), 2);
         // A third before the acks: past the host's credit.
         let sent = w.frame(&wire(&part(3, 0, 1)));
@@ -553,7 +807,7 @@ mod tests {
         for round in 1..=MAX_FAILURES + 1 {
             let sent = w.reattach(handle);
             assert!(matches!(sent[..], [(Request::TerminalDetach { .. }, _)]), "{sent:?}");
-            let news = w.take_news();
+            let news = news(&mut w);
             if round == MAX_FAILURES + 1 {
                 assert!(
                     news.iter()
@@ -580,7 +834,7 @@ mod tests {
         let mut w = TermWorker::default();
         let handle = attached(&mut w);
         w.reattach(handle);
-        w.take_news();
+        news(&mut w);
         w.not_before.clear();
         let handle = attached_as(&mut w, "term-1", 10);
         w.ack(handle, 2, true);
@@ -592,8 +846,12 @@ mod tests {
     fn a_handle_past_the_tags_is_refused() {
         let mut w = TermWorker::default();
         let (_, tag) = w.attach(5, "term-1").unwrap();
-        w.reply(tag, ReplyResult::Ok(Response::TerminalAttached { handle: u64::MAX }));
-        assert!(matches!(w.take_news()[..], [TermNews::Failed { .. }]));
+        w.reply(
+            tag,
+            ReplyResult::Ok(Response::TerminalAttached { handle: u64::MAX, hold: None }),
+            None,
+        );
+        assert!(matches!(news(&mut w)[..], [TermNews::Failed { .. }]));
         assert!(w.handles.is_empty());
     }
 
@@ -605,7 +863,7 @@ mod tests {
         // Part 1 never came; another frame's did.
         let sent = w.frame(&wire(&part(2, 1, 2)));
         assert!(matches!(sent[..], [(Request::TerminalDetach { handle: 9 }, _)]), "{sent:?}");
-        assert!(matches!(w.take_news()[..], [TermNews::Gone { handle: 9, retry_in: Some(_) }]));
+        assert!(matches!(news(&mut w)[..], [TermNews::Gone { handle: 9, retry_in: Some(_) }]));
         // Its input is gone with it.
         assert!(w.input(handle, Input::Text("x".into())).is_empty());
     }
@@ -621,8 +879,10 @@ mod tests {
         assert!(w.input(handle, Input::Text("x".into())).is_empty());
         assert!(w.frame(&wire(&part(1, 0, 1))).is_empty());
         assert!(w.ack(handle, 1, true).is_empty());
-        assert!(w.reply(INPUT_TAG + handle, ReplyResult::Error(errors::BUSY.into())).is_empty());
-        assert!(matches!(w.take_news()[..], [TermNews::Reset]));
+        assert!(
+            w.reply(INPUT_TAG + handle, ReplyResult::Error(errors::BUSY.into()), None).is_empty()
+        );
+        assert!(matches!(news(&mut w)[..], [TermNews::Reset]));
         w.reset();
         assert!(w.attach(5, "term-1").is_some());
     }
@@ -632,24 +892,24 @@ mod tests {
         let mut w = TermWorker::default();
         let handle = attached(&mut w);
         w.frame(&wire(&part(1, 0, 1)));
-        let held = w.take_news();
+        let held = news(&mut w);
         assert!(matches!(held[..], [TermNews::Frame { handle: 9, .. }]));
         let acks = w.ack(handle, 1, false);
         assert!(
             matches!(acks[..], [(Request::TerminalAck { handle: 9, rev: 1 }, tag)] if tag == INPUT_TAG + 9)
         );
         // A refusal is news; gone ends the handle.
-        w.reply(INPUT_TAG + 9, ReplyResult::Error(errors::BUSY.into()));
-        assert!(matches!(w.take_news()[..], [TermNews::Refused { .. }]));
+        w.reply(INPUT_TAG + 9, ReplyResult::Error(errors::BUSY.into()), None);
+        assert!(matches!(news(&mut w)[..], [TermNews::Refused { .. }]));
         w.reset();
-        assert!(matches!(w.take_news()[..], [TermNews::Reset]));
+        assert!(matches!(news(&mut w)[..], [TermNews::Reset]));
         assert!(w.frame(&wire(&part(2, 0, 1))).is_empty());
-        assert!(w.take_news().is_empty(), "frames for a handle of the last connection are dropped");
+        assert!(news(&mut w).is_empty(), "frames for a handle of the last connection are dropped");
         // The same handle number on the new connection doesn't inherit the
         // last one's waiting frame.
         attached(&mut w);
         assert!(w.frame(&wire(&part(1, 0, 1))).is_empty());
         assert!(w.frame(&wire(&part(2, 0, 1))).is_empty());
-        assert_eq!(w.take_news().len(), 2, "{held:?} still held, and not counted here");
+        assert_eq!(news(&mut w).len(), 2, "{held:?} still held, and not counted here");
     }
 }

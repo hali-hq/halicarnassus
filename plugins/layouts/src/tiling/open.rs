@@ -159,13 +159,14 @@ impl Tiling {
     /// whose computer is offline or hasn't sent its list yet (at launch) stays
     /// in its pane, as do hidden tabs of one. They get the active thread
     /// unless another pane shows it, else the most recent local thread no
-    /// pane shows. Returns whether any changed.
-    pub fn fix_threads(&mut self) -> bool {
+    /// pane shows. Returns whether any changed. Every reference the hidden
+    /// tabs it closes held goes in `dropped`: the only history it discards.
+    pub fn fix_threads(&mut self, dropped: &mut Vec<String>) -> bool {
         let threads = host::threads();
         let active = host::active_thread();
         // A new remote thread's draft that started its thread: show that.
         let started = self.move_started_drafts(hal_sdk::remote::draft_thread);
-        self.repair_threads(threads, active, host::thread_presence) || started
+        self.repair_threads(threads, active, host::thread_presence, dropped) || started
     }
 
     /// Panes and tabs showing a new remote thread's draft whose first
@@ -192,6 +193,7 @@ impl Tiling {
         mut threads: Vec<ThreadSummary>,
         active: Option<String>,
         presence: impl Fn(&str) -> host::Existence,
+        dropped: &mut Vec<String>,
     ) -> bool {
         // No local threads yet (still loading, or none at all): nothing
         // local is known gone.
@@ -212,10 +214,13 @@ impl Tiling {
         // Tabs behind others whose thread is gone just close.
         for id in self.pane_ids() {
             if let Some(p) = self.root.pane_mut(id) {
-                changed |= p.retain_hidden_tabs(|show| {
-                    show.strip_prefix("thread:").is_none_or(|t| t.is_empty() || !gone(t))
-                        && !forgotten_panel(show)
-                });
+                changed |= p.drop_hidden_tabs(
+                    |show| {
+                        show.strip_prefix("thread:").is_none_or(|t| t.is_empty() || !gone(t))
+                            && !forgotten_panel(show)
+                    },
+                    dropped,
+                );
             }
         }
         // A pane showing one shows its picker instead.

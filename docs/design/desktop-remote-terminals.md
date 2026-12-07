@@ -688,15 +688,24 @@ before its caller sees them (`src/plugins/registry.rs:2192`, `:2347`). The quiet
 - **For everything that's waiting,** on A and on B alike: A's intents (all its computers),
   and B's own pending local closes during their settle (below). These are checked:
   - after every completed invocation of the selected layout instance (an input dispatch, a
-    command, a call);
+    command, a host event it hears, a call), each state the invocation left checked once;
   - at each settle;
   - right before each send.
 
   It never polls. The query itself doesn't count as a completed invocation, and it causes
-  none, since it has no effects and bumps nothing.
-- **One budget for each host event that runs it:** one call and 8,192 references examined,
-  shared across every computer and B's local closes. The host fills the one mixed batch of
-  up to 128 identities in this order:
+  none, since it has no effects and bumps nothing. (As built: the state a call leaves is
+  checked right before the layout's next call starts, or once the effect cycle ends,
+  whichever comes first, so a terminal put back and lost again within one batch of effects
+  is still seen back. Renders (`render`, `render-item`) aren't invocations: they ask
+  nothing, but a check still owed runs before one, since a render can drop a removed
+  thread's tabs with their history. Nothing waiting: no query.)
+- **One call per completed invocation, at most 8 per turn of the run loop:** each call examines at
+  most 8,192 references, shared across every computer and B's local closes; about 300 µs at
+  worst on a release build (9,300 references, 128 identities), so at most about 2.4 ms per
+  turn, and only while a close waits. (A turn, not the effect cycle: GPUI runs what a
+  cycle queues, effects queued by those included, before it yields.) Past 8 in one turn, every decision still
+  pending is cancelled instead (logged), which only detaches. The host fills each call's
+  mixed batch of up to 128 identities in this order:
   1. B's own pending local closes;
   2. A's intents, oldest first.
 
@@ -937,7 +946,9 @@ like A's, and decided the same way:
 terminal** goes when no view shows it, as today.
 
 **Restart on B** gives the shell a new id. Pins move to the new id, as `computer_seen` does
-today. Holds don't, so a close for the old id gets `not offered`.
+today. Holds don't, so a close for the old id gets `not offered`. (As built: with its hold
+gone, the old id's close is answered `stale` and not recorded. A shows the same "Couldn't
+close…" for both.)
 
 ### Outcomes and races
 
@@ -980,7 +991,7 @@ What A shows for each answer:
 | B's user closes, then undoes within 1.5 s | Cancelled | — |
 | B restarted in place | The stored outcome or decided now; pending kills resume | As above |
 | B started cold | `restarted` | Nothing; counted as closed |
-| B's user restarted it (a new id) | `not offered` for the old id | "Couldn't close…"; the new shell runs on |
+| B's user restarted it (a new id) | `not offered` for the old id (as built: `stale`) | "Couldn't close…"; the new shell runs on |
 | A and another computer close at once | The first sees the other's mount: `retained`. The second: `closed` | The toast on the first |
 | A device at its 256 records attaches to a terminal it holds | The reservation rotates to the new generation | As usual |
 | …to a terminal it doesn't hold | Attached without a hold; A clears its cache | Its closes park, with "Couldn't close…" |
@@ -1094,13 +1105,228 @@ strips it from every other invocation, so it never reaches the channel store.
 - An agent can open one of B's terminals in a pane. If the user closes that pane, it closes,
   within the boundary above.
 
+**Remote views never end B's shells.** Nothing a paired device sends into a view it has
+mounted on B (actions, commands, keys, input, drops, or what B's plugins do in answer, at
+once or from a timer it set) ends a shell on B. Other plugins may still stop their own
+processes from their panels where those offer it (Local's model server, say), as B's access
+settings allow. In detail:
+- hal.terminal's `new-terminal`, `new-here`, `toggle`, `close`, `close-hidden`, `restart`
+  and `retry`, and its shell field, are refused at the view, at every remote event and
+  inside hal.terminal itself.
+- Another plugin's view can't pass those commands on (`RunCommand`), call hal.terminal's
+  `run`, or reach the layout.
+- hal.terminal's own `process-kill` and `process-forget` leave a running shell alone while
+  anything a remote view set off is handled: its input, its render, or a timer either armed
+  (even one delivered as B's own, as a render's poll is). Only the built-in's reaper rounds
+  run as B's own, and only from the exact built-in instance that set them, while it runs.
+- A layout command passed on for a remote view isn't run, nor is a call to the layout.
+- `end-process` (the task manager's) is refused for a remote view.
+- So is disabling or resetting a plugin that has processes running, and declining any
+  plugin's process capability.
+- Nothing that changes B's own layout goes for a remote view's work, even when it's
+  delivered as B's own (a render's timer). That covers `SetLayout`, `Open`, `OpenChoosing`,
+  `OpenNavigate`, `OpenInTab` and `Close`, gated at the one boundary they all pass
+  (`registry::changes_local_layout` in `apply_effects_for`). A remote view's own opens never
+  get there: `phone_effects` sends them back to its device, or drops them, first.
+- The close authorization is issued only for input that is affirmatively Local, besides
+  being the user's own (not `hal` input, not another plugin's, no remote origin). Input
+  that's remote by provenance, or from nowhere known, gets none.
+- After a reload or a restart in place, the host resumes hal.terminal's decided kills itself,
+  with the host-only `resume-kills`, once the instance loads. `attach()` only hides those
+  terminals; it never kills, so a remote view's render reaching the new instance first
+  can't block the resume.
+
+**The provenance rule (Astra round 5).** Every decision above reads one provenance context,
+`plugins::provenance`: Local, Remote or Unknown, kept in a thread-local the registry owns.
+None reads the delivery origin (`registry::remote_origin`), which only says where effects go.
+- **Unknown counts as Remote.** A refusal for Unknown logs a warning naming the plugin and
+  the queue it came through, so a capture site that was missed shows rather than a plugin
+  quietly losing a function.
+- **Local is set affirmatively** by the host's own pipeline (`call_as_host`,
+  `call_as_host_quiet`, `remote::closing`'s calls and its local settle), `hal` and agent
+  calls, the verified reaper round, plugin loads and their `init` effects, and the host's
+  own events. Window input, keybindings, menus, the palette and local renders set Local
+  only where nothing is set yet, so a queue's restored provenance stays.
+- **Remote** is set by a remote view's event (`as_remote`) and render
+  (`rendering_for_phone`), and wins over everything it's joined with.
+- **Capture at enqueue, restore at delivery.** Every queue records the context with its
+  work (`provenance::capture`, `defer`, `defer_local`, `Captured::within` for tasks) and sets
+  it again when the work runs, through a drop guard. Coalesced work joins: a channel's
+  changes, an HTTP callback shared by several requests, a host event held again by the storm
+  guard. Any Remote part makes the whole Remote.
+- **The queues**, each with its test:
+  - Deferred effects (`registry::defer_effects`), and so `after_call`. Tested by the closing
+    tests' render and event timers.
+  - Plugin timers (`Effect::SetTimer`), with the reaper exception. Tested by
+    `a_tainted_but_locally_delivered_callback_reaches_no_shell_and_no_layout` and the round
+    3 and 4 tests.
+  - Channel flushes (`channels::changed`/`flush`, joined per name). Tested by
+    `a_remote_publication_reaches_subscribers_as_a_remote_views`.
+  - Storm holds and requeues (`storm::hold`/`turned`). Tested by
+    `a_held_event_keeps_its_provenance`.
+  - Worker posts, replies and errors (`worker::Job`, `WorkerSide`, `Delivery`). Tested by
+    `a_tainted_only_round_trip_keeps_its_provenance`.
+  - HTTP requests and on-change callbacks (`http::Request`, joined per target). Tested by
+    `a_callback_keeps_where_its_request_came_from`.
+  - Storage commit answers (`kv_writer`). Tested by
+    `an_answer_keeps_where_its_commit_came_from` and
+    `answers_are_delivered_on_the_main_thread`.
+  - Followed files (`textfiles::follow`). Captured, with no test of its own: it needs the
+    watcher running.
+  - `hal` and agent calls (`cli`, as Local) and plugin loads (`manager::swap_in`,
+    `release_held_effects`, reload and publish tasks).
+  - Every `cx.defer` in `src/plugins` goes through `provenance::defer` or `defer_local`, and
+    every other `cx.spawn` there that leads to a plugin captures. The `defer` helpers are
+    tested by `deferred_work_runs_with_what_was_set_when_it_was_queued`.
+  - `every_queue_captures_or_says_why_not` (`plugins/provenance_queues_tests.rs`) scans all
+    of `src/` but tests. It looks for `cx.defer`, `cx.spawn`, `window.defer`, `defer_in`,
+    `cx.observe…`, `cx.subscribe…` and `on_next_frame`. A site passes if a capture form
+    appears in the code (not comments) within a few lines of it: `provenance::capture`,
+    `defer`, `defer_local`, `enter_local`, `local(`, `Captured::`, `.within(` or a restore.
+    Otherwise it must be excused, with a reason, in one of two ways:
+    - Files whose queues reach plugins only as host events, or not at all, are excused
+      whole: `app_state`, `thread`, `updater`, `handoff`, `src/ui/` (webview aside) and so
+      on. A new queue there needs nothing.
+    - Files that do reach plugins can't be excused whole: `src/plugins/`, `src/remote/`,
+      `src/computers/`, `processes`, `http`, `textfiles`, `watcher`, webview and
+      `agent/plugins`. Their uncaptured queues are counted per (file, kind). A rename or an
+      extraction within a file changes nothing, but a new uncaptured queue fails until it
+      captures or its count goes up with a reason.
+    An excuse or a count that no longer matches fails too. The test checks the source text
+    only, not what a queue's work reaches: the reasons are reviewed by hand.
+  - Host events (decision 2): process output and exit (`processes::deliver_local`, tested by
+    `process_events_are_this_computers_own`), the file watcher, OS and app events,
+    `NotificationsChanged`, `PhoneViewsChanged` and plugin reloads. These are Local by
+    construction, since nothing remote enqueues them. `broadcast` sets Local only where
+    nothing is set, so a channel's or a held event's restored provenance stays.
+- **Delivery doesn't change.** A remote render's polling timer still fires as B's own, so
+  its effects land on B. Other plugins' own Stop keeps working from a remote panel and from
+  its callbacks. Only shells, the layout and ending processes app-wide are restricted.
+
 **Documented limits:**
 - Write access to B's data dir, or to A's, is out of scope.
+- Host events are Local (decision 2 of Astra round 5). A paired device that can type into
+  B's shell gets that shell's output back as a Local event. A customized terminal plugin
+  reacting to that output could end the shell. The device can already type `exit`.
+- A GPUI observer or subscription restores nothing of its own. It runs with what is set
+  where GPUI fires it. Inside a `Captured::within` task, the scope spans the whole poll, so
+  an observer fired in that update's effect flush inherits the task's provenance. Fired
+  between callbacks, nothing is set: work it runs reads Unknown, so a decision it reaches is
+  refused and logged, unless it first passes an entry that marks Local where nothing is set
+  (`broadcast`, `run_command`, a view's input or render), where it counts as this
+  computer's own. The structural test lists each such site with its reason.
+- **Trust rule (decided with the user, Astra round 6).** Plugins the user installed or
+  customized themselves are trusted, as write access to the user's own folders is.
+  Built-ins stay fully guarded. Provenance protects against a remote device steering a
+  built-in, and is defence in depth for the rest. Under this rule these are documented
+  limits, not bugs:
+  - A customized hal.terminal gets the host's own calls (`computer-*`, `local-closed`,
+    `resume-kills`) and acts on them however it's written. The host no longer raises such a
+    call to Local for a plugin that isn't the active built-in (`call_as_host`,
+    `remote::closing::call_terminal`). What the copy does with the call keeps whatever
+    provenance was set, Unknown if nothing was.
+  - `PhoneViewsChanged` reaches a subscribed panel as Local (a host event). A user's
+    plugin reacting to it could act as this computer's own.
+- **Another device's requests are Remote.** The inbound loop (`remote::inbound`) runs each
+  request's whole handling, reply included, inside `Captured::REMOTE.within`. Whatever it
+  reaches is remote-caused: a thread action's host events reach `broadcast` and the other
+  "Local unless set" entries as Remote
+  (`a_remote_thread_action_reaches_local_unless_set_entries_as_remote`). No legitimate
+  remote flow needs this computer's authority for a gated decision. Terminal create and
+  close both reach hal.terminal through `remote::closing::call_terminal`, which marks the
+  active built-in Local and leaves a customized copy at Remote
+  (`a_remote_requests_close_reaches_the_builtin_as_local`).
+  - Deferred work the built-in queues from such a Local call is applied Remote. Its capture
+    says Local, but `Within` spans each poll's effect flush, and entering a capture joins it
+    with the outer Remote. That's safe today because the terminal's kills are synchronous
+    host calls made within the Local scope. A future closing step that needs a gated
+    effect from that call would be refused, and would need to run outside the request's
+    scope.
+  Views were Remote already. Work a request starts that outlives it through a queue that
+  doesn't capture (an agent's turn streaming later) is still Local or Unknown, as decision 2
+  describes.
+- **A remote archive and the built-in layout (Astra round 6, MUST 3).** A paired device
+  archiving a thread makes the app emit `ThreadDeleted`. The GPUI subscriber broadcasts it
+  as Remote now (see above), and the built-in layout handles it. Its pane changes are
+  saved through its storage and its channel, not through gated effects, so they still
+  apply. That handling can't end a shell or touch a
+  pending close:
+  - `close_thread` and `blank_offscreen` close or blank only panes and tabs whose reference
+    is exactly `thread:<id>`. A terminal pane shows `hal.terminal/single`, so it stays, and
+    so does every other tab of a pane it closes.
+  - No workspace is removed (the last stays), so no workspace's shell goes with it.
+  - A host event isn't an authorized invocation, so it can't report a close signal.
+  - This computer's settling closes are cancelled only by a change of layout identity.
+  - Removing a thread pane can change terminal membership: the panes and hidden tabs it
+    closes take their Back and Forward with them, and that history may be all that keeps a
+    terminal (Astra's review of b57b5d8f). What the archive drops is *released*
+    (`layouts/src/workspaces/released.rs`). That covers three things:
+    - Its own closes: `close_thread` and `blank_offscreen`. The layout compares the
+      terminal references it holds before and after.
+    - The host's pick of the next thread, when the archived thread was the active one. In
+      the last content pane, that activation navigates the pane and clears its Forward
+      (Astra round 7). The layout notes it's replacing an archived thread, and releases
+      what that one activation drops. The note survives unrelated deletions until the
+      replacement arrives: the host may make one first, such as a new chat's folder.
+    - The render-time prune of a gone thread's hidden tabs in `fix_threads`. The only
+      history it discards is those tabs, so it collects what they held as it closes them.
+      An ordinary render walks nothing extra.
+    The user's own navigation and closes keep stage 1's rule: what they drop is let go.
+    - Each released reference stays in the published kept list, and `has-terminals`
+      answers yes for it, until hal.terminal has parked it, or until a workspace holds it
+      again. Then the layout's own membership takes over.
+    - The layout asks with hal.terminal's `park-released` from host events only, never
+      from a render. What a render released waits for the next event. Only the layout may
+      call it. A list asked already isn't asked again, so a terminal that never answers
+      gets no call per event. It is asked again when the list changes, when plugins
+      change (hal.terminal may have reloaded), and once per list on the user's own input
+      on this computer (a focus change). That last ask is this computer's, so its answer
+      passes the layout-call gate that refused the answer to a remote archive's ask. The terminal parks each one that runs and isn't on this
+      computer's screen, then saves and reads the save back, as pins are, even if the
+      terminal was parked already. Only then does it answer `parked-released`, naming the
+      references whose park is stored plus those that need none (ended, gone, another
+      computer's). Only hal.terminal may call `parked-released`.
+    - A refused save rolls back and answers no park. A terminal on screen in the last
+      frame isn't answered at all: a later frame may drop its view, and the next ask parks
+      it then.
+    - Only the answer drops a reference from the kept list. A parked shell runs on, listed
+      as not open anywhere (ctrl-`), and the reaper never makes it due.
+    - A failed, refused or lost answer only keeps the references published, so the shells
+      stay alive. Nothing is held back that the layout adds meanwhile: a terminal opened
+      while an answer is pending is published at once.
+    - The list is persisted with the workspaces, deduplicated, and limited to terminal
+      references on load. Past 256 it logs once and drops nothing, and `park-released`
+      names at most 256 at a time. It's bounded by what archives took from the layout:
+      each entry is a terminal reference a workspace held. It shrinks as answers come,
+      and when a workspace holds a reference again. With a terminal that never answers it
+      only grows by further archives, and it keeps those shells alive, which is the safe
+      side.
+  - The answer is a call to the layout, so after a remote archive (Remote) the host's
+    layout-call gate refuses it. The reference then stays published until the user's next
+    input here asks again and its answer passes. That only keeps the shell running
+    longer.
+- **Remote-caused redraws.** A remote view's dispatch bumps interests, the render epoch
+  moves, and B's window renders as Local (`render_view` marks Local where nothing's set). A
+  render draws B's own state; a remote view changed that state only through the checks
+  it passed when it changed it. The built-in layout and terminal render nothing that ends a
+  shell or closes a pane. A render-armed timer of the built-in terminal is Local from a
+  local render, but only its reaper rounds end shells, and those end only what nothing
+  protects.
+- B's own agents and plugins can end B's shells. Anything on B with process access already
+  can (`kill`, a plugin's own `process-kill`, "Close hidden terminals" run from B's
+  palette or from `hal` input). Stage 2 protects a shell from other devices' closes, not
+  from what runs on B itself.
 - A pin whose computer never comes back keeps its shell parked. One of these ends it:
   - "Close hidden terminals";
   - the shell exiting;
   - unpairing that computer.
 - A device that only watched can never release its own pin.
+- **A trusts B's answer about B's own process.** A enforces correlation and scope: an answer
+  counts only for the close id, pairing, boot and generation it asked about, and only on
+  the connection it went on. It can't prove a remote process died. A malicious B can always
+  report `closed` for its own pending request and keep the shell running, but it can
+  already do anything with its own processes, so that claim protects nothing it doesn't
+  already control.
 
 ### Build plan and tests
 

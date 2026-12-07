@@ -91,9 +91,14 @@ pub fn check(id: &str, cx: &mut App) -> bool {
     });
     status_changed(cx);
     let id = id.to_owned();
+    let provenance = super::provenance::capture();
     cx.spawn(async move |cx| {
-        let result = cx.background_spawn(async move { probe(&requirements).await }).await;
-        cx.update(|cx| finish(&id, ticket, signature, result, cx));
+        provenance
+            .within(async move {
+                let result = cx.background_spawn(async move { probe(&requirements).await }).await;
+                cx.update(|cx| finish(&id, ticket, signature, result, cx));
+            })
+            .await
     })
     .detach();
     true

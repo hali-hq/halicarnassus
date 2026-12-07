@@ -126,6 +126,10 @@ fn main() {
         updater::guard_boot();
     }
     pricing::init(&dir);
+    // Debug builds: whether this is a disposable test instance, decided
+    // while nothing waits on it.
+    #[cfg(debug_assertions)]
+    plugins::layout_close::init_test_hook();
     let index = match store::database::initialize(&store::data_dir()) {
         Ok(index) => index,
         Err(error) => {

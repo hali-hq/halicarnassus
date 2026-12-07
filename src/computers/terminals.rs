@@ -148,6 +148,13 @@ pub fn news(server: &str, news: Vec<TermNews>, cx: &mut App) {
                     });
                 }
             }
+            TermNews::Hold { process, hold, boot } => {
+                super::term_close::hold(server, &process, hold, boot.as_deref(), cx);
+            }
+            TermNews::CloseAnswer { close, status, result } => {
+                super::term_close::answered(server, &close, status, &result, cx);
+            }
+            TermNews::CloseRefused { close } => super::term_close::refused_here(server, &close, cx),
             TermNews::Refused { handle, reason } => {
                 let Some(pane) = remote::by_handle(server, handle, cx) else { continue };
                 let words = match reason.as_str() {
@@ -693,9 +700,10 @@ pub fn create_refusal(reason: &str, name: &str) -> String {
     match reason {
         e::ENDED => format!("That terminal ended on {name}."),
         e::MISMATCH => format!("{name} opened that terminal for another folder."),
-        e::FULL => {
-            format!("{name} has too many terminals open from this device: close some there first.")
-        }
+        e::FULL => format!(
+            "{name} already runs 32 terminals opened from this device. Close some: they're \
+             listed under {name}."
+        ),
         e::NOT_ALLOWED => format!(
             "Terminal isn't allowed to run programs on {name} yet. On {name}, allow it in \
              Settings → Plugins, or run: hal grant hal.terminal process"
@@ -1153,6 +1161,7 @@ impl CreatePane {
 /// `server`'s terminal access (its grants, its run) changed: the panes
 /// asking to open one there look again.
 pub fn access_changed(server: &str, cx: &mut App) {
+    super::term_close::access_changed(server, cx);
     let ops: Vec<_> = cx
         .try_global::<Creates>()
         .map(|c| c.0.values().filter(|op| op.read(cx).server == server).cloned().collect())
@@ -1399,6 +1408,11 @@ mod tests {
         let grant = create_refusal(e::NOT_ALLOWED, "Build box");
         assert!(grant.contains("On Build box, allow it in Settings"), "{grant}");
         assert!(create_refusal(e::ENDED, "B").contains("ended"));
+        assert_eq!(
+            create_refusal(e::FULL, "B"),
+            "B already runs 32 terminals opened from this device. Close some: they're listed \
+             under B."
+        );
         assert_eq!(create_refusal("something new", "B"), "something new");
     }
 
@@ -1482,7 +1496,12 @@ mod tests {
         cx.update(|cx| {
             panels::set_terminal_access(
                 SERVER,
-                panels::TermAccess { input: true, create: true, boot: Some(boot.into()) },
+                panels::TermAccess {
+                    input: true,
+                    create: true,
+                    close: false,
+                    boot: Some(boot.into()),
+                },
                 cx,
             );
         });
@@ -1798,7 +1817,7 @@ mod tests {
         cx.update(|cx| {
             panels::set_terminal_access(
                 SERVER,
-                panels::TermAccess { input: true, create: true, boot: None },
+                panels::TermAccess { input: true, create: true, close: false, boot: None },
                 cx,
             );
         });

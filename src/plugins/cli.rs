@@ -125,23 +125,38 @@ pub fn start(cx: &mut App) {
         .ok();
     cx.spawn(async move |cx| {
         while let Some(request) = rx.next().await {
+            // `hal` and agent calls: this computer's own (`provenance`).
+            let local = super::provenance::Captured::LOCAL;
             cx.spawn(async move |cx| {
-                // The permission hook has asked already; this holds if it didn't run.
-                let refused = request
-                    .tool
-                    .then(|| {
-                        cx.update(|cx| tool_decision(&request.args, request.thread.as_deref(), cx))
+                local
+                    .within(async move {
+                        // The permission hook has asked already; this holds if it didn't run.
+                        let refused = request
+                            .tool
+                            .then(|| {
+                                cx.update(|cx| {
+                                    tool_decision(&request.args, request.thread.as_deref(), cx)
+                                })
+                            })
+                            .flatten()
+                            .filter(|decision| matches!(decision, Decision::Deny(_)));
+                        let reply = match refused {
+                            Some(decision) => fail(decision.reason()),
+                            None => {
+                                run(
+                                    &request.args,
+                                    &request.cwd,
+                                    request.thread,
+                                    &request.progress,
+                                    cx,
+                                )
+                                .await
+                            }
+                        };
+                        // Its client may have gone meanwhile: nobody to answer.
+                        let _gone = request.reply.send(reply);
                     })
-                    .flatten()
-                    .filter(|decision| matches!(decision, Decision::Deny(_)));
-                let reply = match refused {
-                    Some(decision) => fail(decision.reason()),
-                    None => {
-                        run(&request.args, &request.cwd, request.thread, &request.progress, cx)
-                            .await
-                    }
-                };
-                let _ = request.reply.send(reply);
+                    .await
             })
             .detach();
         }
@@ -654,6 +669,18 @@ async fn run(
                 Ok(format!("Ran {command}."))
             });
             settled(reply, cx).await
+        }
+        // Debug builds' disposable test instances only: the user's own key
+        // for a layout command, to test closing remote terminals end to end
+        // (`layout_close::test_hook`).
+        #[cfg(debug_assertions)]
+        (Some("dev-user-key"), Some(command)) => {
+            if !super::layout_close::test_hook() {
+                return fail("dev-user-key needs HAL_TRUSTED_TEST=1 and a data dir under /tmp.");
+            }
+            let command = command.to_owned();
+            cx.update(|cx| super::layout_close::run_key_command(&command, cx));
+            ok(format!("Ran {command} as the user's key."))
         }
         (Some("ui"), _) => {
             let with_text = args.iter().any(|a| a == "--text");

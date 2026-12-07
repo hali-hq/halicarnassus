@@ -146,6 +146,25 @@ impl Workspaces {
         true
     }
 
+    /// `terminal-closed`: terminal `process` on computer `server` ended
+    /// because the user closed it, so no workspace keeps it as its shell,
+    /// whatever context its reference carries. Returns whether any did.
+    pub fn forget_shell(&mut self, server: &str, process: &str) -> bool {
+        let names = |reference: &str| {
+            remote::computer_reference(reference).is_some_and(|(s, inner)| {
+                s == server && inner.strip_prefix("terminal:") == Some(process)
+            })
+        };
+        let mut forgot = false;
+        for ws in &mut self.list {
+            if ws.shell.as_ref().is_some_and(|s| names(&s.reference)) {
+                ws.shell = None;
+                forgot = true;
+            }
+        }
+        forgot
+    }
+
     /// ctrl-` in a workspace tagged `tag`, for the key that went to slot
     /// `slot`: in the workspace whose tree holds that slot, whether or not
     /// it's on screen now, and only while it's still tagged `tag`. Its

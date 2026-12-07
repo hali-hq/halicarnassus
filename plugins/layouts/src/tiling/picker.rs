@@ -837,6 +837,10 @@ pub(super) fn file_items_using(
 /// Make the thread `reference` names the active one, if it names one and it
 /// isn't already: what showing it in a pane means.
 pub(super) fn select_thread_of(reference: &str) {
+    // Tests have no host: what `open` does to the tree runs all the same.
+    if cfg!(test) {
+        return;
+    }
     if let Some(thread) = reference.strip_prefix("thread:").filter(|t| !t.is_empty())
         && host::active_thread().as_deref() != Some(thread)
     {

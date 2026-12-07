@@ -11,6 +11,7 @@ mod open;
 mod persist;
 mod picker;
 mod presets;
+mod released;
 mod resize;
 mod sizes;
 mod tabs;

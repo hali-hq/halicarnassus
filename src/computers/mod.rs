@@ -43,6 +43,7 @@ pub mod panels;
 pub mod routing;
 mod secrets;
 mod sends;
+pub mod term_close;
 pub mod term_worker;
 pub mod terminals;
 
@@ -285,6 +286,7 @@ pub(super) fn stop_repaired(cx: &mut App) {
         let name = model.name(&server).unwrap_or("The computer").to_owned();
         actions::repaired(&server, &name, cx);
         terminals::repaired(&server, cx);
+        term_close::repaired(&server, false, cx);
     }
 }
 
@@ -319,6 +321,7 @@ fn sync_servers(cx: &mut App) {
         for gone in before.iter().filter(|id| !now.contains(id)) {
             actions::forgotten(gone, cx);
             panels::forget(gone, cx);
+            term_close::repaired(gone, true, cx);
         }
         // Their panels grey out or come back, and panes asking to open a
         // terminal there wait or offer it again.

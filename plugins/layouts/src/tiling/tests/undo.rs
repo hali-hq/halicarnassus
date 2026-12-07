@@ -152,3 +152,24 @@ fn kept_references_are_what_back_and_forward_lead_to() {
     assert!(t.close_undoably(3));
     assert!(t.kept_references().is_empty());
 }
+
+#[test]
+fn the_users_closes_say_the_terminals_they_removed_and_nothing_else_does() {
+    const T1: &str = "remote:0123456789abcdef:terminal:t1#ctx={}";
+    const T2: &str = "terminal:t2";
+    const T3: &str = "terminal:t3";
+    crate::closing::take();
+    let mut t = Tiling::of_panes(&[&[&["file:/a", T1], &[T2]], &[&[T3]], &[&["thread:x"]]]);
+    let [first, second, _] = ids(&t)[..] else { panic!("three panes") };
+    // A tab with T1 in its Back: closing it removes T1, and only that.
+    assert!(t.close_tab_undoably(first, 0));
+    assert_eq!(crate::closing::take(), [T1]);
+    // Navigating away, and another plugin's close (ctrl-` too), say nothing.
+    t.root.pane_mut(first).unwrap().navigate("file:/b");
+    assert!(t.close_reference(T3));
+    assert!(!t.has_pane(second));
+    assert!(crate::closing::take().is_empty());
+    // Closing the pane removes what's left in it, Back included.
+    assert!(t.close_undoably(first));
+    assert_eq!(crate::closing::take(), [T2]);
+}

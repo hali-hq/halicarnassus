@@ -141,7 +141,8 @@ pub fn init(cx: &mut App) {
     let _ = TO_WORKER.set(tx);
     cx.spawn(async move |cx| {
         while let Some(batch) = out_rx.next().await {
-            cx.update(|cx| deliver(batch, cx));
+            // Host events: this computer's own (`plugins::provenance`).
+            cx.update(|cx| crate::plugins::provenance::local(|| deliver(batch, cx)));
         }
     })
     .detach();

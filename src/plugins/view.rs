@@ -993,6 +993,8 @@ impl PluginView {
     }
 
     fn fire(&mut self, event: t::UiEvent, cx: &mut Context<Self>) {
+        // This computer's own input, unless a queue set where it came from (`provenance`).
+        let _provenance = super::provenance::enter_local_unless_set();
         if self.remote_inert(cx) {
             return;
         }
@@ -1032,8 +1034,19 @@ impl PluginView {
     /// meanwhile (`host::click-modifiers`).
     fn fire_click(&mut self, action: String, event: &ClickEvent, cx: &mut Context<Self>) {
         cx.set_global(ClickModifiers(modifier_names(event.modifiers())));
-        self.fire(t::UiEvent::Action(action), cx);
+        self.fire_input(t::UiEvent::Action(action), cx);
         cx.set_global(ClickModifiers::default());
+    }
+
+    /// [`Self::fire`] for a click the user made on this view: on the
+    /// trusted layout's root view, its one invocation may report a close
+    /// (`layout_close`).
+    fn fire_input(&mut self, event: t::UiEvent, cx: &mut Context<Self>) {
+        if self.remote.is_some() || self.record.parent.is_some() || self.levels != 0 {
+            return self.fire(event, cx);
+        }
+        let info = self.info();
+        super::layout_close::root_view_input(&self.plugin, self.record.id, &info, event, cx);
     }
 
     // ---- Driving from `hal` (see `super::drive`) -----------------------------------
@@ -1048,6 +1061,42 @@ impl PluginView {
             trees.extend(list.keys.iter().filter_map(|k| list.cache.get(k).cloned()));
         }
         trees
+    }
+
+    /// Drop the views of the terminals the user closed in this root view
+    /// (`layout_close::Evicting`), once this frame's mounts are known.
+    /// Slots inside list rows mount later, during layout, so a list row
+    /// still showing the same terminal would lose its view and mount it
+    /// again (no layout pane is a list row today).
+    fn evict_closed(&mut self, offscreen: &[String], cx: &mut App) {
+        let evicting = super::layout_close::take_evicting(self.view_id, cx);
+        if !evicting.is_empty() {
+            self.evict_slots(&evicting, offscreen, cx);
+        }
+    }
+
+    /// Drop the views of slots showing one of `evicting`'s terminals that
+    /// this frame didn't mount (`layout_close::evicts`): the panes closed
+    /// are gone.
+    fn evict_slots(
+        &mut self,
+        evicting: &[super::layout_close::TermId],
+        offscreen: &[String],
+        cx: &App,
+    ) {
+        let mounted = &self.mounted_slots;
+        self.slots.retain(|_, slots| {
+            slots.retain(|slot| {
+                let reference = &slot.view.read(cx).reference;
+                !super::layout_close::evicts(
+                    reference,
+                    mounted.contains(&slot.view),
+                    evicting,
+                    offscreen,
+                )
+            });
+            !slots.is_empty()
+        });
     }
 
     /// Drop the views of slots that haven't been on screen for a while (a
@@ -1647,7 +1696,7 @@ impl PluginView {
                     el.on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                         if event.is_middle_click() {
                             cx.stop_propagation();
-                            this.fire(t::UiEvent::Action(at.action(h).to_owned()), cx)
+                            this.fire_input(t::UiEvent::Action(at.action(h).to_owned()), cx)
                         }
                     }))
                 }
@@ -1947,7 +1996,7 @@ impl PluginView {
                 state.track(mover, accepts, reference, event.bounds, event.event.position)
             });
             if check {
-                cx.defer(DropState::settle);
+                super::provenance::defer_local(cx, DropState::settle);
             }
         }))
         .on_drop(cx.listener(|this, drag: &NodeDrag, _, cx| this.drop_node(drag, cx)))
@@ -2094,7 +2143,7 @@ impl PluginView {
         }
         let measure = canvas(
             move |bounds, _, cx| {
-                cx.defer(move |cx| {
+                super::provenance::defer_local(cx, move |cx| {
                     scroller.reveal(bounds);
                     cx.refresh_windows();
                 });
@@ -3001,7 +3050,7 @@ impl PluginView {
             canvas(
                 move |b, _, cx| {
                     if bounds.borrow_mut().splits.insert(split_id, b) != Some(b) {
-                        cx.defer(move |cx| {
+                        super::provenance::defer_local(cx, move |cx| {
                             let _ = view.update(cx, |_, cx| cx.notify());
                         });
                     }
@@ -3262,6 +3311,8 @@ impl PluginView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // The window's render (`provenance`).
+        let _provenance = super::provenance::enter_local_unless_set();
         let Some(entry) = self.lists.get(list_id) else {
             return div().into_any_element();
         };
@@ -3287,7 +3338,7 @@ impl PluginView {
                 let info = self.info();
                 let list = list_id.to_owned();
                 let check = interests::render_check(&self.plugin, self.view_id, cx);
-                let result = registry::call(&self.plugin, cx, |p, s| {
+                let result = registry::call_to_render(&self.plugin, cx, |p, s| {
                     with_read_check(s, check, info.id, |s| {
                         p.call_render_item(s, &info, &list, &key)
                     })
@@ -3585,6 +3636,12 @@ impl Render for PluginView {
             content
         };
         self.sweep_backdrops(backdrops_before);
+        // The root layout drops the views of terminals the user closed
+        // there at once (`layout_close::Evicting`), once this frame's
+        // mounts are known: the pane just closed isn't among them.
+        if self.levels == 0 && self.remote.is_none() && !self.slots.is_empty() {
+            self.evict_closed(&offscreen, cx);
+        }
         // Forget lists no longer drawn, rows and scroll position with them.
         self.lists.retain(|_, list| list.drawn);
         // Forget splits no longer drawn (pane ids only grow).
@@ -3606,7 +3663,7 @@ impl Render for PluginView {
                 let moved = split_bounds.is_some_and(|b| {
                     std::mem::replace(&mut b.borrow_mut().root, bounds.origin) != bounds.origin
                 });
-                cx.defer(move |cx| {
+                super::provenance::defer_local(cx, move |cx| {
                     let _ = view.update(cx, |this, cx| {
                         this.set_size(size, cx);
                         if moved {
@@ -3727,6 +3784,8 @@ pub(crate) fn render_view(
     rendered: &mut Option<(u64, u64, (f32, f32))>,
     cx: &mut App,
 ) -> Rendered {
+    // A window's render, unless a phone's set it remote (`provenance`).
+    let _provenance = super::provenance::enter_local_unless_set();
     let epoch = cx.try_global::<RenderEpoch>().map_or(0, |e| e.0);
     let generation = registry::generation(plugin, cx);
     // Nothing it cares about changed since (see `interests`).
@@ -3747,7 +3806,7 @@ pub(crate) fn render_view(
     let rebuilt = rendered.is_some_and(|(_, g, _)| g != generation);
     *rendered = Some((epoch, generation, size));
     let check = interests::render_check(plugin, info.id, cx);
-    let nodes = registry::call(plugin, cx, |p, s| {
+    let nodes = registry::call_to_render(plugin, cx, |p, s| {
         with_read_check(s, check, info.id, |s| p.call_render(s, &info))
     });
     Rendered::Nodes { nodes, rebuilt }
@@ -3765,7 +3824,7 @@ pub(crate) fn render_item(
     cx: &mut App,
 ) -> Result<Vec<t::Node>, String> {
     let check = interests::render_check(plugin, info.id, cx);
-    registry::call(plugin, cx, |p, s| {
+    registry::call_to_render(plugin, cx, |p, s| {
         with_read_check(s, check, info.id, |s| p.call_render_item(s, info, list, key))
     })
 }
@@ -4410,7 +4469,7 @@ impl FollowedDrag {
         let (view, action, alive, plugin) =
             (drag.view.clone(), drag.watch.action.clone(), drag.alive.clone(), drag.plugin.clone());
         cx.set_global(FollowedDrags(Some(drag)));
-        cx.defer({
+        super::provenance::defer_local(cx, {
             let (view, action) = (view.clone(), action.clone());
             move |cx| Self::tell(&view, action, cx)
         });
@@ -4968,6 +5027,56 @@ mod tests {
     }
 
     use super::*;
+
+    /// The pane the user closed goes once the frame without it is built:
+    /// its view is released, which unmounts it on its computer before the
+    /// close is sent. Another pane's view, and another root view's
+    /// evictions, stay.
+    #[test]
+    fn a_closed_terminals_view_is_released_after_the_next_frame() {
+        use crate::{
+            computers::panels::{self, RemoteProps, RemoteRef},
+            plugins::layout_close::{self, TermId},
+        };
+        const S: &str = "0123456789abcdef";
+        let app = crate::plugins::registry::tests::bare_app();
+        let view_of = |reference: &str, cx: &mut App| {
+            let remote = RemoteRef::new(S, reference, RemoteProps::default());
+            let mount =
+                Mount { reference: remote.qualified(), ..Mount::top("pane", String::new()) };
+            cx.new(|cx| PluginView::new_remote(&remote, None, mount, cx))
+        };
+        let mount = |v: &Entity<PluginView>, cx: &App| v.read(cx).remote.as_ref().unwrap().mount;
+        let t = |p: &str| TermId { server: S.into(), process: p.into() };
+        let (root, closed, kept) = app.update(|cx| {
+            let root = view_of("panel:p/a", cx);
+            let closed = view_of("terminal:t1", cx);
+            let kept = view_of("terminal:t2", cx);
+            let ids = (mount(&closed, cx), mount(&kept, cx));
+            let root_id = root.read(cx).view_id;
+            layout_close::evicting_for_test(root_id, [t("t1")], cx);
+            layout_close::evicting_for_test(root_id + 1, [t("t2")], cx);
+            let weak = closed.downgrade();
+            root.update(cx, |root, cx| {
+                let now = Instant::now();
+                root.slots.insert("pane-1".into(), vec![Slot { view: closed, seen: now }]);
+                root.slots.insert("pane-2".into(), vec![Slot { view: kept.clone(), seen: now }]);
+                // The frame just built mounted pane-2 only.
+                root.mounted_slots = vec![kept];
+                root.evict_closed(&[], cx);
+                assert_eq!(root.slots.len(), 1, "only the closed pane's slot goes");
+            });
+            (root, (weak, ids.0), ids.1)
+        });
+        app.run_until_parked();
+        app.update(|cx| {
+            assert!(closed.0.upgrade().is_none(), "the closed pane's view is released");
+            assert!(!panels::is_held(closed.1, cx), "and unmounted");
+            assert!(panels::is_held(kept, cx), "the other pane's stays");
+            let other = layout_close::take_evicting(root.read(cx).view_id + 1, cx);
+            assert_eq!(other, [t("t2")], "another root view's stays for it");
+        });
+    }
 
     #[test]
     fn views_of_remote_threads_are_told_apart() {

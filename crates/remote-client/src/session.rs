@@ -1595,6 +1595,13 @@ impl<E: Extension> Session<E> {
         true
     }
 
+    /// The extension no longer wants the reply to its request tagged `tag`
+    /// (superseded or given up): it's forgotten, so a host that never
+    /// answers can't grow what waits on it.
+    pub fn forget_tagged(&mut self, tag: u64) {
+        self.pending.retain(|_, p| !matches!(p, Pending::Tagged(t) if *t == tag));
+    }
+
     /// Carry out what the extension asked for.
     fn ext_done(&mut self, out: ExtOut) {
         if !out.redraw.is_empty() {

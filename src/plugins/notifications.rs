@@ -210,7 +210,7 @@ pub fn activate(id: u64, action: Option<String>, cx: &mut App) {
     if notification.source == HAL {
         // The app's own: a window a thread asked for, the update toast's buttons.
         let (key, action) = (notification.key, action);
-        cx.defer(move |cx| {
+        super::provenance::defer_local(cx, move |cx| {
             super::drive::restore_delegation(delegation, || {
                 if super::held::activated(&key, action.as_deref(), cx) {
                     return;
@@ -240,7 +240,7 @@ pub fn activate(id: u64, action: Option<String>, cx: &mut App) {
         });
         // Not from inside the effects of the call that asked: the sender
         // may be the plugin that drew the click. Still for whoever asked.
-        cx.defer(move |cx| {
+        super::provenance::defer_local(cx, move |cx| {
             super::drive::restore_delegation(delegation, || {
                 registry::dispatch(&notification.source, None, event, cx);
             });
@@ -287,7 +287,9 @@ pub fn forget(plugin: &str, cx: &mut App) {
 fn changed(cx: &mut App) {
     // Not from inside a plugin's call: the plugins being told may be the
     // one that sent it.
-    cx.defer(|cx| registry::broadcast(t::HostEvent::NotificationsChanged, cx));
+    super::provenance::defer_local(cx, |cx| {
+        registry::broadcast(t::HostEvent::NotificationsChanged, cx)
+    });
 }
 
 /// Whether the user is looking at `reference` now: it's on screen and the

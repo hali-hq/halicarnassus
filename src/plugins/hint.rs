@@ -166,15 +166,23 @@ pub fn modifiers_changed(modifiers: Modifiers, window: &mut Window, cx: &mut App
             continue;
         }
         let handle = window.window_handle();
+        let provenance = super::provenance::capture();
         cx.spawn(async move |cx| {
-            cx.background_executor().timer(delay).await;
-            handle
-                .update(cx, |_, window, cx| {
-                    if cx.try_global::<ModifierHint>().is_some_and(|h| h.generation == generation) {
-                        show(delay, window, cx);
-                    }
+            provenance
+                .within(async move {
+                    cx.background_executor().timer(delay).await;
+                    handle
+                        .update(cx, |_, window, cx| {
+                            if cx
+                                .try_global::<ModifierHint>()
+                                .is_some_and(|h| h.generation == generation)
+                            {
+                                show(delay, window, cx);
+                            }
+                        })
+                        .ok();
                 })
-                .ok();
+                .await
         })
         .detach();
     }
@@ -293,7 +301,7 @@ fn tell(indices: &[usize], held: Modifiers, cx: &mut App) {
         w.told = held;
         events.push((w.plugin.clone(), w.token.clone()));
     }
-    cx.defer(move |cx| {
+    super::provenance::defer_local(cx, move |cx| {
         for (plugin, token) in events {
             registry::dispatch(&plugin, None, t::UiEvent::Timer(token), cx);
         }

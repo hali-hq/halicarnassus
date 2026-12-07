@@ -59,6 +59,13 @@ pub enum Feature {
     /// Opening a new terminal on the host ([`crate::Request::TerminalCreate`]).
     /// **Granted only with [`Feature::TerminalInput`].**
     TerminalCreate,
+    /// Closing a terminal's last view on the client ends its shell on the
+    /// host, unless something there still needs it
+    /// ([`crate::Request::TerminalClose`], [`crate::Request::TerminalCloseStatus`],
+    /// and [`crate::Response::TerminalAttached::hold`]).
+    /// **Granted only with [`Feature::TerminalInput`].** Without it, closing
+    /// detaches and the shell parks, as before.
+    TerminalClose,
     /// Desktop views' events that carry a payload: hover callbacks, slider
     /// stops, split sizes, drags and drops, and keys a text input intercepts
     /// ([`crate::Request::ViewHover`], [`crate::Request::ViewSlide`],
@@ -102,7 +109,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 12] = [
+    pub const ALL: [Feature; 13] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -111,6 +118,7 @@ impl Feature {
         Feature::DesktopViews,
         Feature::TerminalInput,
         Feature::TerminalCreate,
+        Feature::TerminalClose,
         Feature::DesktopEvents,
         Feature::ThreadArchive,
         Feature::Transitions,
@@ -136,7 +144,7 @@ impl Feature {
     pub fn requires(self) -> Option<Feature> {
         match self {
             Feature::TerminalInput | Feature::DesktopEvents => Some(Feature::DesktopViews),
-            Feature::TerminalCreate => Some(Feature::TerminalInput),
+            Feature::TerminalCreate | Feature::TerminalClose => Some(Feature::TerminalInput),
             _ => None,
         }
     }

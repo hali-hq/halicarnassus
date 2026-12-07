@@ -21,6 +21,9 @@ use hal_sdk::{
     workspace, *,
 };
 
+mod closing;
+use closing::{Decided, Hold, Kill, Pin};
+
 const ID: &str = "hal.terminal";
 /// "New terminal" in a new pane's picker and ⌘K: a pane asked to show it
 /// starts a shell and shows that instead. While that can't happen yet
@@ -36,6 +39,13 @@ const FOCUS: &str = "focus:";
 /// switch's frame) don't take their shells with them.
 const REAP: &str = "reap:";
 const REAP_AFTER_MS: u32 = 1500;
+
+/// The layout, whose panes keep terminals.
+const LAYOUT_PLUGIN: &str = "hal.layouts";
+/// The layout's ask to park what a thread's removal let go of.
+const PARK_RELEASED: &str = "park-released";
+/// Its answer, once they're parked and saved.
+const PARKED_RELEASED: &str = "parked-released";
 /// Session-state key for the terminal list.
 const STATE_KEY: &str = "tabs";
 /// Settings, saved with `host::kv_*`: the shell command (empty: the login
@@ -61,7 +71,7 @@ const FONT_SIZES: [f32; 6] = [11., 12., 12.5, 13., 14., 16.];
 const DEFAULT_FONT_SIZE: f32 = 12.5;
 
 #[derive(Default, Clone)]
-struct Term {
+pub(crate) struct Term {
     /// The process id.
     id: String,
     /// Set by the program (OSC 0/2).
@@ -80,7 +90,7 @@ persist!(Term { id, title, cwd, created_by });
 /// random id for the request (the same on every retry), and the project and
 /// folder it opens in.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
-struct Created {
+pub(crate) struct Created {
     device: String,
     create: String,
     project: String,
@@ -100,7 +110,7 @@ persist!(PendingCreate { created, id });
 /// A computer-created terminal that ended, so a retry of its create gets
 /// `ended` rather than a second shell.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
-struct Tombstone {
+pub(crate) struct Tombstone {
     device: String,
     create: String,
     /// Unix seconds.
@@ -140,8 +150,12 @@ enum CreateStep {
     Spawn(String),
 }
 
-/// A terminal as the catalog lists it: id, title and exit state.
-type Published = (String, String, Option<Option<i32>>);
+/// A terminal as the catalog lists it: id, title, exit state and whether no
+/// view shows it.
+type Published = (String, String, Option<Option<i32>>, bool);
+
+/// How the catalog marks a running terminal no view shows.
+const NOT_OPEN: &str = "Not open anywhere";
 
 /// A launcher view (`terminal:new`) waiting for the user to allow running
 /// processes, with the checkout folder captured when it opened and its layout
@@ -214,8 +228,8 @@ struct Terminal {
     /// is ended, unless it's parked.
     seen: Vec<String>,
     /// Terminals "Toggle terminal" hid, kept running until this Mac shows
-    /// them again, and terminals a paired computer showed that no pane
-    /// shows any more (see `computer_seen`).
+    /// them again. (Terminals a paired computer showed park by their pins
+    /// instead, [`Terminal::protected`].)
     parked: Vec<String>,
     /// This host run's id part (see [`Self::next_id`]): kept in the session,
     /// which a hot reload and a restart in place keep and a cold start
@@ -225,14 +239,35 @@ struct Terminal {
     pending_creates: Vec<PendingCreate>,
     /// Computer-created terminals that ended (see [`Tombstone`]).
     tombstones: Vec<Tombstone>,
-    /// Terminals a paired computer's desktop view drew (not a phone's):
-    /// left without being closed (the computer went, its lid closed, its
-    /// tab closed), they're parked, never ended, so any paired computer can
-    /// take them up again.
+    /// Stage 1's terminals a paired computer's desktop view drew: read
+    /// from an older session once, and turned into migrated pins
+    /// ([`closing::MIGRATED`]).
     computer_seen: Vec<String>,
+    /// Computers that showed a terminal ([`closing::Pin`]): it parks rather
+    /// than ends when nothing shows it.
+    pins: Vec<Pin>,
+    /// Computers' rights to close a terminal ([`closing::Hold`]).
+    holds: Vec<Hold>,
+    /// Terminals a close kept running: parked whenever nothing shows them,
+    /// until they end.
+    retained: Vec<String>,
+    /// Decided closes, kept for resends ([`closing::Decided`]).
+    decided: Vec<Decided>,
+    /// Kills a close decided, until their process is seen to end.
+    kills: Vec<Kill>,
+    /// The last hold generation minted.
+    next_generation: u64,
     /// Seen terminals no pane shows now, with the [`REAP`] round that ends
     /// them if they're still gone when it fires. Not saved.
     missing: BTreeMap<String, u64>,
+    /// What this computer's window showed at the last look (on screen or
+    /// off), and the terminals that left it since, with the [`REAP`] round
+    /// that settles them. Not saved.
+    here_before: Vec<String>,
+    left_here: BTreeMap<String, u64>,
+    /// Running terminals no view shows (here or on another device), as the
+    /// catalog marks them. Not saved.
+    unshown: Vec<String>,
     /// The last [`REAP`] round.
     reap_round: u64,
     attached: bool,
@@ -261,6 +296,12 @@ persist!(Terminal {
     seen,
     parked,
     computer_seen,
+    pins,
+    holds,
+    retained,
+    decided,
+    kills,
+    next_generation,
     boot,
     pending_creates,
     tombstones,
@@ -354,7 +395,7 @@ impl Plugin for Terminal {
     }
 
     fn save_state(&self) -> Option<String> {
-        util::save(self)
+        Some(self.session())
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -382,13 +423,9 @@ impl Plugin for Terminal {
                 );
         }
         let id = if id == "new" { self.launch(view.id) } else { id };
+        // A paired computer's view pins it: the host does that at mount
+        // (`computer-pin`), knowing which computer it is.
         let remote = hal_sdk::remote::mounted_elsewhere(view);
-        if view.form_factor == FormFactor::Desktop
-            && hal_sdk::remote::mounted_elsewhere(view)
-            && self.note_computer_seen(&id)
-        {
-            self.save_session();
-        }
         self.take_focus(view.id, &id);
         // The pane picker and ⌘K are a computer's, not a phone's.
         let hint = remote && view.form_factor == FormFactor::Desktop;
@@ -423,6 +460,35 @@ impl Plugin for Terminal {
                 cwd: cwd.clone(),
             };
             return self.computer_create(created);
+        }
+        if method == PARK_RELEASED {
+            // The layout's alone: another plugin's or a thread's would let
+            // it keep any shell from its reaper.
+            if caller.plugin.as_deref() != Some(LAYOUT_PLUGIN) || caller.thread.is_some() {
+                return Err("park-released is the layout's own method.".into());
+            }
+            self.attach();
+            let acknowledged =
+                self.park_released_saved(&args, &Shown::read().here, &mut closing::HostStore);
+            // Only what's parked and stored (or needs no park): once the
+            // layout hears this, its kept list lets go of them. The rest
+            // stays released, and the layout asks again.
+            if !acknowledged.is_empty() {
+                host::call_plugin(LAYOUT_PLUGIN, PARKED_RELEASED, &acknowledged);
+            }
+            return Ok(acknowledged.join(" "));
+        }
+        if [
+            closing::PIN,
+            closing::HOLD,
+            closing::CLOSE,
+            closing::DEVICES,
+            closing::LOCAL_CLOSED,
+            closing::RESUME_KILLS,
+        ]
+        .contains(&method)
+        {
+            return self.call_closing(method, &args, caller);
         }
         if method != "run" {
             return Err(format!("Unknown method {method}"));
@@ -792,11 +858,17 @@ impl Terminal {
                 if self.tabs.iter().any(|t| t.id == id) {
                     if self.exited(&id, code, &Shown::read()) {
                         self.close(&id);
+                    } else {
+                        // No longer protected: gone from every view, it
+                        // goes as an exited terminal does.
+                        self.track_shown();
                     }
                 } else {
-                    // A closed terminal's process finally exited.
+                    // A closed terminal's process finally exited: a kill a
+                    // close decided is done.
                     host::process_forget(&id);
                     self.closing.retain(|c| c != &id);
+                    self.end_kill(&id, host::now());
                     self.save_session();
                 }
             }
@@ -839,7 +911,7 @@ impl Terminal {
                     Some(n) => format!("{} {n}", term_title(t)),
                     None => term_title(t),
                 };
-                (t.id.clone(), title, t.exited)
+                (t.id.clone(), title, t.exited, self.unshown.contains(&t.id))
             })
             .collect();
         if self.published.as_ref() == Some(&now) {
@@ -853,15 +925,25 @@ impl Terminal {
             ..Default::default()
         };
         let entries: Vec<CatalogEntry> = std::iter::once(launcher)
-            .chain(now.iter().zip(&self.tabs).map(|((id, title, exited), term)| CatalogEntry {
-                reference: Ref::terminal(id.clone()).as_string(),
-                title: title.clone(),
-                icon: Some("terminal".into()),
-                detail: Some(term.cwd.clone()),
-                busy: exited.is_none(),
-                status: exited.map(exit_status),
-                keywords: Vec::new(),
-                resolves_in_place: false,
+            .chain(now.iter().zip(&self.tabs).map(|((id, title, exited, unshown), term)| {
+                // Running and shown nowhere: parked.
+                let parked = exited.is_none() && *unshown;
+                CatalogEntry {
+                    reference: Ref::terminal(id.clone()).as_string(),
+                    title: title.clone(),
+                    icon: Some("terminal".into()),
+                    detail: Some(term.cwd.clone()),
+                    busy: exited.is_none(),
+                    status: match exited {
+                        Some(code) => Some(exit_status(*code)),
+                        None if parked => {
+                            Some(EntryStatus { kind: StatusKind::Info, label: NOT_OPEN.into() })
+                        }
+                        None => None,
+                    },
+                    keywords: if parked { vec!["parked".into()] } else { Vec::new() },
+                    resolves_in_place: false,
+                }
             }))
             .collect();
         host::publish_catalog(&entries);
@@ -1260,21 +1342,24 @@ impl Terminal {
         if self.tabs.is_empty()
             && let Some(saved) = util::restore::<Terminal>(host::state_get(STATE_KEY))
         {
-            self.tabs = saved.tabs;
-            self.active = saved.active;
-            self.recent = saved.recent;
-            self.next = saved.next;
-            self.closing = saved.closing;
-            // After a crash: what's parked stays parked.
-            self.seen = saved.seen;
-            self.parked = saved.parked;
-            self.computer_seen = saved.computer_seen;
-            self.pending_creates = saved.pending_creates;
-            self.tombstones = saved.tombstones;
-            self.boot = saved.boot;
+            self.take_saved(saved);
         }
+        self.migrate_seen();
         let processes: Vec<ProcessInfo> = host::processes().into_iter().filter(|p| p.pty).collect();
         let ids: Vec<String> = processes.iter().map(|p| p.id.clone()).collect();
+        let running: Vec<String> =
+            processes.iter().filter(|p| p.running).map(|p| p.id.clone()).collect();
+        // Exited meanwhile: done, as when its exit is heard.
+        for kill in &self.kills {
+            if ids.contains(&kill.process) && !running.contains(&kill.process) {
+                host::process_forget(&kill.process);
+                self.closing.retain(|c| c != &kill.process);
+            }
+        }
+        // Kills a close decided before a reload or restart: hidden now, and
+        // ended by the host's own `resume-kills`, never by whatever call
+        // reaches this instance first (a remote view's render, say).
+        self.park_kills(&running, host::now());
         self.reconcile_created(&ids, host::now());
         self.tabs.retain(|t| processes.iter().any(|p| p.id == t.id));
         let mut others: Vec<&ProcessInfo> = processes
@@ -1320,7 +1405,9 @@ impl Terminal {
         self.recent.retain(live);
         self.seen.retain(live);
         self.parked.retain(live);
-        self.computer_seen.retain(live);
+        self.retained.retain(live);
+        self.pins.retain(|p| live(&p.process));
+        self.holds.retain(|h| live(&h.process));
         if !self.active.as_ref().is_some_and(|a| self.tabs.iter().any(|t| &t.id == a)) {
             self.active =
                 self.recent.last().cloned().or_else(|| self.tabs.last().map(|t| t.id.clone()));
@@ -1331,7 +1418,49 @@ impl Terminal {
     }
 
     fn save_session(&mut self) {
-        host::state_set(STATE_KEY, util::save(self).as_deref());
+        host::state_set(STATE_KEY, Some(&self.session()));
+    }
+
+    /// The session as it's saved. Stage 1's `computer_seen` is written as
+    /// the pinned and retained terminals, so an older build reading it (a downgrade, a
+    /// restart in place onto an older bundle) parks the same shells rather
+    /// than reaping them; this build reads it only through
+    /// [`Self::migrate_seen`].
+    fn session(&self) -> String {
+        let mut json = hal_sdk::json::Persist::to_json(self);
+        if let hal_sdk::json::Value::Object(map) = &mut json {
+            // Pinned or retained: what a computer showed and a close kept.
+            let mut pinned: Vec<String> = Vec::new();
+            for process in self.pins.iter().map(|p| &p.process).chain(&self.retained) {
+                if !pinned.contains(process) {
+                    pinned.push(process.clone());
+                }
+            }
+            map.insert("computer_seen".into(), hal_sdk::json::Persist::to_json(&pinned));
+        }
+        json.to_string()
+    }
+
+    /// What a session saved before holds: its terminals and records. After
+    /// a crash, what's parked stays parked.
+    fn take_saved(&mut self, saved: Terminal) {
+        self.tabs = saved.tabs;
+        self.active = saved.active;
+        self.recent = saved.recent;
+        self.next = saved.next;
+        self.closing = saved.closing;
+        self.seen = saved.seen;
+        self.parked = saved.parked;
+        self.computer_seen = saved.computer_seen;
+        self.pins = saved.pins;
+        self.holds = saved.holds;
+        self.retained = saved.retained;
+        self.decided = saved.decided;
+        self.kills = saved.kills;
+        self.next_generation = saved.next_generation;
+        self.pending_creates = saved.pending_creates;
+        self.tombstones = saved.tombstones;
+        self.boot = saved.boot;
     }
 
     fn spawn(&mut self, cwd: &str) -> Result<String, SpawnError> {
@@ -1412,6 +1541,7 @@ impl Terminal {
         }
         let shown = Shown::read();
         let (changed, arm) = self.note_shown(&shown);
+        self.unshown = self.hidden(&shown);
         if let Some(round) = arm {
             host::set_timer(REAP_AFTER_MS, &format!("{REAP}{round}"));
         }
@@ -1431,7 +1561,11 @@ impl Terminal {
         if shown.kept.is_none() {
             return Vec::new();
         }
-        self.parked.iter().filter(|id| self.ended_created(id) && !shown.has(id)).cloned().collect()
+        let tabs = self.tabs.iter().map(|t| &t.id);
+        tabs.filter(|id| self.ended_created(id) && !shown.has(id))
+            .filter(|id| self.seen.contains(id) || self.pins.iter().any(|p| &&p.process == id))
+            .cloned()
+            .collect()
     }
 
     /// [`Self::track_shown`] without the host: bring `seen`, `parked` and
@@ -1452,15 +1586,36 @@ impl Terminal {
             }
         }
         let changed = before != (self.seen.clone(), self.parked.clone());
-        let (seen, parked) = (&self.seen, &self.parked);
-        let gone = |id: &String| seen.contains(id) && !shown.has(id) && !parked.contains(id);
-        self.missing.retain(|id, _| gone(id));
+        let mut arm = None;
+        // What left this computer's window, for a close deciding now.
+        let left: Vec<String> = (self.here_before.iter())
+            .filter(|id| !shown.here.contains(id) && self.tabs.iter().any(|t| &t.id == *id))
+            .cloned()
+            .collect();
+        self.left_here.retain(|id, _| !shown.here.contains(id));
+        for id in left {
+            if !self.left_here.contains_key(&id) {
+                let round = *arm.get_or_insert_with(|| {
+                    self.reap_round += 1;
+                    self.reap_round
+                });
+                self.left_here.insert(id, round);
+            }
+        }
+        self.here_before.clone_from(&shown.here);
+        let gone = |id: &String| {
+            self.seen.contains(id)
+                && !shown.has(id)
+                && !self.parked.contains(id)
+                && !self.protected(id)
+        };
+        let gone: Vec<String> = self.seen.iter().filter(|id| gone(id)).cloned().collect();
+        self.missing.retain(|id, _| gone.contains(id));
         // Until the layout says what it keeps, nothing counts as gone.
         if shown.kept.is_none() {
-            return (changed, None);
+            return (changed, arm);
         }
-        let mut arm = None;
-        for id in seen.iter().filter(|id| gone(id)) {
+        for id in &gone {
             if !self.missing.contains_key(id) {
                 let round = *arm.get_or_insert_with(|| {
                     self.reap_round += 1;
@@ -1480,7 +1635,9 @@ impl Terminal {
         }
         self.missing
             .iter()
-            .filter(|(id, r)| **r == round && !shown.has(id) && !self.parked.contains(id))
+            .filter(|(id, r)| {
+                **r == round && !shown.has(id) && !self.parked.contains(id) && !self.protected(id)
+            })
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -1499,6 +1656,7 @@ impl Terminal {
             }
         }
         self.missing.retain(|_, r| *r != round);
+        self.left_here.retain(|_, r| *r != round);
     }
 
     /// [`Self::reap`] without the host: what round `round` ends, after
@@ -1506,19 +1664,11 @@ impl Terminal {
     /// parked any).
     /// A terminal a computer created that ended and that no pane shows
     /// goes (its outcome stays as a tombstone): nobody there can close it.
+    /// Protected terminals ([`Self::protected`]) never come due: they
+    /// park. So it never parks any itself now (the second value stays for
+    /// its callers).
     fn settle(&mut self, round: u64, shown: &Shown) -> (Vec<String>, bool) {
-        let (park, close): (Vec<String>, Vec<String>) = self
-            .due(round, shown)
-            .into_iter()
-            .partition(|id| self.computer_seen.contains(id) && !self.ended_created(id));
-        let parked = !park.is_empty();
-        for id in park {
-            self.missing.remove(&id);
-            if !self.parked.contains(&id) {
-                self.parked.push(id);
-            }
-        }
-        (close, parked)
+        (self.due(round, shown), false)
     }
 
     /// `id`'s process ended with `code`. Whether it goes now: a computer's
@@ -1528,7 +1678,8 @@ impl Terminal {
         let Some(term) = self.tabs.iter_mut().find(|t| t.id == id) else { return false };
         term.exited = Some(code);
         let id = id.to_owned();
-        self.ended_created(&id) && self.parked.contains(&id) && !shown.has(&id)
+        let kept = self.parked.contains(&id) || self.pins.iter().any(|p| p.process == id);
+        self.ended_created(&id) && kept && !shown.has(&id)
     }
 
     /// Whether `id` is a terminal a computer created that has ended.
@@ -1579,6 +1730,10 @@ impl Terminal {
     /// reply), a refusal, or the id to spawn, written ahead.
     fn create_step(&mut self, created: &Created, now: u64) -> CreateStep {
         let same = |c: &Created| c.device == created.device && c.create == created.create;
+        // Closed, its shell not seen to exit yet: as good as ended.
+        if self.kills.iter().filter_map(|k| k.created.as_ref()).any(same) {
+            return CreateStep::Refuse(CREATE_ENDED);
+        }
         if let Some(term) = self.tabs.iter().find(|t| t.created_by.as_ref().is_some_and(same)) {
             let made = term.created_by.as_ref().map(|c| (&c.project, &c.cwd));
             if made != Some((&created.project, &created.cwd)) {
@@ -1597,11 +1752,13 @@ impl Terminal {
         // not, counts as an outcome to come: each takes a tombstone when it
         // goes, which then stays through the window.
         let recent = |t: &&Tombstone| now.saturating_sub(t.ended_at) < RETRY_SECS;
+        let ending: Vec<&Created> = self.kills.iter().filter_map(|k| k.created.as_ref()).collect();
         let live: Vec<&Created> = self
             .tabs
             .iter()
             .filter_map(|t| t.created_by.as_ref())
             .chain(self.pending_creates.iter().map(|p| &p.created))
+            .chain(ending.iter().copied())
             .collect();
         let in_window = self.tombstones.iter().filter(recent).count() + live.len();
         let mine =
@@ -1617,7 +1774,8 @@ impl Terminal {
             .iter()
             .filter(|t| t.exited.is_none())
             .filter(|t| t.created_by.as_ref().is_some_and(|c| c.device == created.device))
-            .count();
+            .count()
+            + ending.iter().filter(|c| c.device == created.device).count();
         if live >= CREATED_PER_DEVICE {
             return CreateStep::Refuse(CREATE_FULL);
         }
@@ -1643,6 +1801,7 @@ impl Terminal {
             Ok(spawned) => {
                 debug_assert_eq!(spawned, id, "the id written ahead is the one spawned");
                 let cwd = created.cwd.clone();
+                let device = created.device.clone();
                 self.tabs.push(Term {
                     id: spawned.clone(),
                     title: None,
@@ -1650,8 +1809,9 @@ impl Terminal {
                     exited: None,
                     created_by: Some(created),
                 });
-                self.computer_seen.push(spawned.clone());
-                self.parked.push(spawned.clone());
+                // Shown on that computer from the start: leaving it without
+                // closing it parks it.
+                self.pin(&spawned, &device);
                 Ok(spawned)
             }
             Err(SpawnError::Permission) => Err(CREATE_NOT_ALLOWED.into()),
@@ -1681,9 +1841,13 @@ impl Terminal {
                     created_by: Some(pending.created),
                 }),
             }
-            if !self.computer_seen.contains(&pending.id) {
-                self.computer_seen.push(pending.id.clone());
-                self.parked.push(pending.id);
+            let device = self
+                .tabs
+                .iter()
+                .find(|t| t.id == pending.id)
+                .and_then(|t| t.created_by.as_ref().map(|c| c.device.clone()));
+            if let Some(device) = device {
+                self.pin(&pending.id, &device);
             }
         }
         let gone: Vec<Created> = self
@@ -1728,32 +1892,36 @@ impl Terminal {
         });
     }
 
-    /// `id` was drawn for a paired computer's desktop view. Returns whether
-    /// that's new (to save).
-    fn note_computer_seen(&mut self, id: &str) -> bool {
-        let live = self.tabs.iter().any(|t| t.id == id);
-        if !live || self.computer_seen.iter().any(|s| s == id) {
-            return false;
-        }
-        self.computer_seen.push(id.to_owned());
-        true
-    }
-
     fn close(&mut self, id: &str) {
-        let Some(ix) = self.tabs.iter().position(|t| t.id == id) else { return };
-        let term = self.tabs.remove(ix);
-        if let Some(created) = &term.created_by {
-            self.bury(created, host::now());
-        }
-        self.seen.retain(|s| s != id);
-        self.parked.retain(|p| p != id);
-        self.computer_seen.retain(|s| s != id);
-        self.missing.remove(id);
-        if term.exited.is_some() {
+        let Some(exited) = self.remove_terminal(id, host::now()) else { return };
+        if exited {
             host::process_forget(id);
         } else {
             host::process_kill(id, None);
-            // Forgotten when it exits (see `on_host_event`).
+        }
+        self.save_session();
+    }
+
+    /// Terminal `id` goes, with its records: what [`Self::close`] does
+    /// before ending its process. Whether it had exited (`None`: there was
+    /// no such terminal). A running one is forgotten when it exits
+    /// (`closing`, see `on_host_event`). A computer's that's still running
+    /// keeps its create, counted, in a pending kill until then.
+    fn remove_terminal(&mut self, id: &str, now: u64) -> Option<bool> {
+        let ix = self.tabs.iter().position(|t| t.id == id)?;
+        let term = self.tabs.remove(ix);
+        match (term.created_by, term.exited) {
+            (Some(created), Some(_)) => self.bury(&created, now),
+            (Some(created), None) => self.reserve_kill(id, created),
+            (None, _) => {}
+        }
+        self.seen.retain(|s| s != id);
+        self.parked.retain(|p| p != id);
+        self.forget_records(id);
+        self.missing.remove(id);
+        self.left_here.remove(id);
+        self.unshown.retain(|u| u != id);
+        if term.exited.is_none() && !self.closing.iter().any(|c| c == id) {
             self.closing.push(id.to_owned());
         }
         self.recent.retain(|r| r != id);
@@ -1761,7 +1929,7 @@ impl Terminal {
             self.active =
                 self.recent.last().cloned().or_else(|| self.tabs.last().map(|t| t.id.clone()));
         }
-        self.save_session();
+        Some(term.exited.is_some())
     }
 
     /// A fresh shell in place of an exited one (under a new id, so the
@@ -1778,9 +1946,7 @@ impl Terminal {
         self.seen.retain(|s| s != id);
         self.parked.retain(|p| p != id);
         self.missing.remove(id);
-        if let Some(seen) = self.computer_seen.iter_mut().find(|s| *s == id) {
-            seen.clone_from(&new_id);
-        }
+        self.move_records(id, &new_id);
         self.recent.retain(|r| r != id);
         self.note_active(&new_id);
         self.save_session();
@@ -2396,8 +2562,9 @@ mod workspace_tests {
         let id = create(&mut t, &a, &mut spawns, None).unwrap();
         assert_eq!(create(&mut t, &a, &mut spawns, None), Ok(id.clone()));
         assert_eq!(spawns, 1);
-        // Parked from birth: a computer shows it.
-        assert!(t.parked.contains(&id) && t.computer_seen.contains(&id));
+        // Pinned from birth by its computer, which shows it: it parks.
+        assert!(t.pins.contains(&closing::Pin { process: id.clone(), device: "dev-1".into() }));
+        assert!(t.protected(&id) && !t.parked.contains(&id));
         // A lost reply, with the plugin reloaded in between.
         let mut back = reload(&t);
         back.reconcile_created(std::slice::from_ref(&id), 1000);
@@ -2428,7 +2595,7 @@ mod workspace_tests {
         back.reconcile_created(std::slice::from_ref(&id), 1000);
         assert_eq!(back.tabs.len(), 1);
         assert_eq!(back.tabs[0].created_by.as_ref(), Some(&a));
-        assert!(back.parked.contains(&id));
+        assert!(back.protected(&id));
         let before = spawns;
         assert_eq!(create(&mut back, &a, &mut spawns, None), Ok(id));
         assert_eq!(spawns, before);
@@ -2721,43 +2888,61 @@ mod workspace_tests {
     #[test]
     fn a_terminal_a_computer_showed_is_parked_when_its_view_goes() {
         let mut t = with_terms(&["term-1", "term-2"]);
-        // A paired computer's desktop view draws term-1; a phone draws
-        // term-2 (not recorded: phones only watch).
-        assert!(t.note_computer_seen("term-1"));
-        assert!(!t.note_computer_seen("term-1"), "once");
-        assert!(!t.note_computer_seen("term-9"), "not ours");
+        // A paired computer's desktop view shows term-1 (the host pins it);
+        // a phone shows term-2 (phones don't pin: they only watch).
+        assert!(t.pin("term-1", "dev-1"));
+        assert!(!t.pin("term-1", "dev-1"), "once");
+        assert!(!t.pin("term-9", "dev-1"), "not ours");
         t.note_shown(&shown(&[], &["term-1", "term-2"], Some(&[])));
         // Both views go.
         let (_, round) = t.note_shown(&shown(&[], &[], Some(&[])));
         let round = round.unwrap();
-        let (close, parked) = t.settle(round, &shown(&[], &[], Some(&[])));
+        let (close, _) = t.settle(round, &shown(&[], &[], Some(&[])));
         assert_eq!(close, ids(&["term-2"]), "a phone's goes as before");
-        assert!(parked);
-        assert_eq!(t.parked, ids(&["term-1"]));
-        // Parked: never due again while no one shows it.
+        // Pinned: parked, never due while no one shows it.
         let (_, round) = t.note_shown(&shown(&[], &[], Some(&[])));
         assert_eq!(round, None);
-        // A reload (the session saved and read back) keeps it parked.
+        // A reload (the session saved and read back) keeps it pinned.
         let saved = util::save(&t).unwrap();
         let mut back = util::restore::<Terminal>(Some(saved)).unwrap();
         // term-2 was closed meanwhile.
         back.tabs = t.tabs.iter().filter(|t| t.id == "term-1").cloned().collect();
-        assert_eq!(back.parked, ids(&["term-1"]));
-        assert_eq!(back.computer_seen, ids(&["term-1"]));
+        assert!(back.protected("term-1"));
         assert_eq!(back.note_shown(&shown(&[], &[], Some(&[]))).1, None);
         // Shown here then closed here: parked again, not ended.
         back.note_shown(&shown(&["term-1"], &[], Some(&[])));
-        assert!(back.parked.is_empty());
         let (_, round) = back.note_shown(&shown(&[], &[], Some(&[])));
         let (close, _) = back.settle(round.unwrap(), &shown(&[], &[], Some(&[])));
         assert!(close.is_empty());
-        assert_eq!(back.parked, ids(&["term-1"]));
+        assert!(back.tabs.iter().any(|t| t.id == "term-1"));
+    }
+
+    /// A stage-1 session's `computer_seen` becomes migrated pins, which
+    /// only this computer's user ends.
+    #[test]
+    fn stage_one_computer_seen_migrates_to_pins() {
+        let mut t = with_terms(&["term-1"]);
+        t.computer_seen = ids(&["term-1"]);
+        let mut back = reload(&t);
+        back.migrate_seen();
+        assert!(back.computer_seen.is_empty());
+        assert_eq!(
+            back.pins,
+            [closing::Pin { process: "term-1".into(), device: closing::MIGRATED.into() }]
+        );
+        // Unpairing every device leaves it.
+        back.keep_devices(&[]);
+        assert!(back.protected("term-1"));
+        // Saved again, it comes back as the same pin, not another.
+        let mut again = util::restore::<Terminal>(Some(back.session())).unwrap();
+        again.migrate_seen();
+        assert_eq!(again.pins, back.pins);
     }
 
     #[test]
     fn closing_hidden_terminals_ends_parked_ones_too() {
         let mut t = with_terms(&["term-1"]);
-        t.note_computer_seen("term-1");
+        t.pin("term-1", "dev-1");
         t.parked.push("term-1".into());
         // Parked ones are hidden, and close.
         assert_eq!(t.hidden(&shown(&[], &[], Some(&[]))), ids(&["term-1"]));

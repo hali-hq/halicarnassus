@@ -335,7 +335,7 @@ pub fn press(id: u64, cx: &mut App) {
     let first = screen.pending_focus.is_none();
     screen.pending_focus = Some(id);
     if first {
-        cx.defer(|cx| {
+        super::provenance::defer_local(cx, |cx| {
             if let Some(id) = cx.default_global::<Screen>().pending_focus.take() {
                 focus(Some(id), cx);
                 seen_at(id, cx);

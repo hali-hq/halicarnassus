@@ -67,6 +67,7 @@ impl Tiling {
         let Some(closed) = self.root.pane(pane).cloned() else {
             return false;
         };
+        crate::closing::note(self.pane_references(pane));
         let before = self.root.clone();
         self.close(pane);
         self.history.push(Closed::Pane { pane: closed, before, after: self.root.arrangement() });
@@ -83,6 +84,8 @@ impl Tiling {
         let Some(tab) = p.tab_at(ix) else {
             return false;
         };
+        let tab_refs = std::iter::once(&tab.show).chain(&tab.back).chain(&tab.forward);
+        crate::closing::note(tab_refs.cloned());
         p.close_tab(ix);
         self.history.push(Closed::Tab { pane, ix, shown, tab });
         true

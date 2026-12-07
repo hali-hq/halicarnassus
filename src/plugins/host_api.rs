@@ -1075,6 +1075,20 @@ impl Host for HostState {
             .mentionables(Path::new(&cwd), cx.global::<super::config::UiConfig>())
     }
     fn publish(&mut self, channel: String, key: String, value: String) -> Result<(), String> {
+        // The layout's close marker never becomes an effect or channel
+        // state: kept for the authorized invocation, dropped otherwise.
+        if channel == super::layout_close::CHANNEL {
+            if self.close_auth.is_some() {
+                self.close_marker.add(&key, &value);
+            } else {
+                plugin_log!(
+                    self.plugin_id,
+                    "[layout-close] {}: a close marker outside an authorized close, dropped",
+                    self.plugin_id
+                );
+            }
+            return Ok(());
+        }
         // Each render would publish again, and its readers render again:
         // a loop the round guard can't see (every render is round 1).
         if self.render_view.is_some() {
@@ -1187,7 +1201,7 @@ impl Host for HostState {
         self.effects.push(Effect::SubscribeView(view, interests));
     }
     fn set_timer(&mut self, ms: u32, token: String) {
-        self.effects.push(Effect::SetTimer(ms, token));
+        self.effects.push(Effect::SetTimer(self.serial, ms, token));
     }
     fn open_modal(&mut self, panel: String, props: String) {
         self.effects.push(Effect::OpenModal(panel, props));
@@ -2155,7 +2169,7 @@ impl Host for HostState {
         crate::log::disk_path().display().to_string()
     }
     fn set_menus(&mut self, menus: Vec<h::Menu>) {
-        self.effects.push(Effect::SetMenus(menus));
+        self.effects.push(Effect::SetMenus(self.serial, menus));
     }
     fn app_name(&mut self) -> String {
         crate::locations::APP_NAME.to_owned()

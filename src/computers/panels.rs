@@ -458,7 +458,7 @@ impl Extension for Desktop {
     /// and stops from [`PACED_TAG`] up (an error: not the computer's).
     fn reply(&mut self, view: u64, result: ReplyResult, out: &mut ExtOut) {
         if super::term_worker::is_terminal_tag(view) {
-            for (request, tag) in self.terms.reply(view, result) {
+            for (request, tag) in self.terms.reply(view, result, self.boot.as_deref()) {
                 out.send(request, Some(tag));
             }
             if self.terms.has_news() {
@@ -519,6 +519,8 @@ impl Desktop {
         }
         match &self.boot {
             None => {
+                // Holds from an earlier run are no one's now.
+                self.terms.run_known(&boot);
                 self.boot = Some(boot);
                 true
             }
@@ -651,6 +653,11 @@ impl Desktop {
     pub fn unmount(s: &mut Session, view: u64) {
         for request in s.ext_mut().terms.view_gone(view) {
             s.send_tagged(request, None);
+        }
+        // A hold it revoked reaches the main thread before anything else
+        // looks at it.
+        if s.ext().terms.has_news() {
+            s.wake();
         }
         s.ext_mut().keys.remove(&view);
         s.ext_mut().behaviours.remove(&view);
@@ -898,6 +905,8 @@ pub struct TermAccess {
     pub input: bool,
     /// [`proto::Feature::TerminalCreate`].
     pub create: bool,
+    /// [`proto::Feature::TerminalClose`].
+    pub close: bool,
     /// The host's run, which a create names.
     pub boot: Option<String>,
 }
@@ -2000,6 +2009,12 @@ pub fn scene(server: &str, plugin: &str, name: &str, cx: &App) -> Option<Arc<Sto
 /// connection now.
 pub fn terminal_access(server: &str, cx: &App) -> TermAccess {
     cx.try_global::<Panels>().and_then(|p| p.term_access.get(server).cloned()).unwrap_or_default()
+}
+
+/// Tests: whether remote view `view` is still mounted.
+#[cfg(test)]
+pub fn is_held(view: u64, cx: &App) -> bool {
+    cx.try_global::<Panels>().is_some_and(|p| p.held.contains_key(&view))
 }
 
 /// Tests: what `server` granted, as if its connection said so.

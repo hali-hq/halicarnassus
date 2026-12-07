@@ -9,6 +9,8 @@
 //! Layouts are still plugins, so someone can write another one and switch to
 //! it in Settings → Layout.
 
+mod closing;
+mod membership;
 mod settings;
 mod tiling;
 mod workspaces;
@@ -45,10 +47,13 @@ struct Layouts {
     noted: Option<(u32, String)>,
     /// The active thread as of the last event or render.
     active: Option<String>,
-    /// The active thread was archived (or deleted) and its pane closed: the
-    /// host makes another thread active next, which shouldn't take over a
-    /// pane that's left.
-    closed_active: bool,
+    /// The active thread was archived (or deleted): the host makes another
+    /// thread active next. That pick is part of the archive, so what its
+    /// navigation drops of a terminal is released, as the archive's own
+    /// closes are (`workspaces::released`); a user's own navigation isn't.
+    /// `true`: its pane closed too, and the pick shouldn't take over a pane
+    /// that's left.
+    archived_active: Option<bool>,
     /// ⌘W on the last pane, with other workspaces open: a notice saying
     /// ⇧⌘W closes the workspace, while it lasts.
     last_pane_notice: bool,
@@ -100,6 +105,77 @@ const PICKER_TICK: &str = "picker-tick";
 const FOCUS_MODE_TITLE: &str = "Pane: Enter or exit focus mode (only this pane, centred)";
 
 impl Layouts {
+    /// `thread` became active (`ActiveThreadChanged`). After the active
+    /// thread's archive, this is the host's pick of the next: what its
+    /// navigation drops of a terminal is released.
+    fn active_thread_changed(&mut self, thread: &str) -> bool {
+        let archived = self.archived_active.take();
+        let held = if archived.is_some() { self.ws.held_terminals() } else { Vec::new() };
+        let changed = self.activated(thread, archived == Some(true));
+        if archived.is_some() && changed {
+            self.ws.release_dropped(&held);
+        }
+        changed
+    }
+
+    /// Thread `thread` was archived or deleted (`ThreadDeleted`): close its
+    /// panes, in every workspace (the last one stays).
+    fn thread_deleted(&mut self, thread: &str) -> bool {
+        // What closing its panes drops of a terminal is parked, not
+        // ended (`workspaces::released`).
+        let held = self.ws.held_terminals();
+        let mut closed = false;
+        for tiling in self.ws.all_mut() {
+            closed |= tiling.close_thread(thread);
+        }
+        // Kept across other deletions until the replacement arrives: the
+        // host may make it first (a new chat's folder), and an unrelated
+        // archive meanwhile mustn't clear it.
+        if self.active.as_deref() == Some(thread) {
+            self.archived_active = Some(closed);
+        }
+        // A workspace off screen whose last pane showed it: nothing
+        // points that pane elsewhere until it's drawn, and until then
+        // the host was told the thread is still shown.
+        let blanked = self.ws.blank_offscreen(thread);
+        if closed || blanked {
+            self.ws.release_dropped(&held);
+        }
+        closed || blanked
+    }
+
+    /// `thread` became active without being opened (New thread,
+    /// Customize…, the host's pick after an archive): show it, unless a
+    /// pane already does (in another workspace too). Returns whether the
+    /// layout changed. `closed_active`: the archived active thread's pane
+    /// closed, so the host's pick doesn't take over one that's left.
+    fn activated(&mut self, thread: &str, closed_active: bool) -> bool {
+        self.active = Some(thread.to_owned());
+        let mut draft_moved = false;
+        if hal_sdk::is_remote(thread) {
+            for tiling in self.ws.all_mut() {
+                draft_moved |= tiling.move_started_drafts(hal_sdk::remote::draft_thread);
+            }
+        }
+        let reference = Ref::thread(thread).as_string();
+        let activated = if closed_active && !self.ws.tiling().shows_thread(thread) {
+            // The host's pick after the archive: activate what the
+            // focused pane shows instead (if it shows a thread).
+            if let Some(shown) = self.ws.tiling().command_thread() {
+                host::select_thread(&shown);
+            }
+            false
+        } else if !self.ws.tiling().awaits_thread()
+            && !self.ws.tiling().shows(&reference)
+            && let Some(ix) = self.ws.elsewhere(&reference)
+        {
+            self.ws.reveal_in(ix, &reference)
+        } else {
+            self.tiling().thread_activated(thread)
+        };
+        draft_moved || activated
+    }
+
     /// Set the picker's next tick, unless one is set that's soon enough.
     /// A sooner one replaces a slower one; the slower one then lapses.
     fn tick_picker(&mut self) {
@@ -622,10 +698,13 @@ fn parse_pane_id(pane: &str) -> Result<u32, String> {
     id.parse().map_err(|_| format!("“{pane}” isn't a pane: `hal views` names them pane-<id>."))
 }
 
+/// The terminal plugin, whose shells the layout's panes show.
+pub const TERMINAL_PLUGIN: &str = "hal.terminal";
+
 /// Whether `caller` is hal.terminal itself (its `call-plugin`), not `hal
 /// call`, a thread or another plugin.
 fn from_terminal(caller: &Caller) -> bool {
-    caller.plugin.as_deref() == Some("hal.terminal") && caller.thread.is_none()
+    caller.plugin.as_deref() == Some(TERMINAL_PLUGIN) && caller.thread.is_none()
 }
 
 /// Parse a pane slot (`pane-<id>`, `hal.layouts/pane-<id>`, or `<id>`).
@@ -861,9 +940,46 @@ impl Plugin for Layouts {
     /// `show-instead <old> <new>` (the Files panel's click): `new` in the
     /// pane showing `old`, else beside. `open-at <reference> [options]`
     /// (`hal open --workspace/--pane`, see [`OpenAt`]) and `workspaces`
-    /// (`hal views`).
+    /// (`hal views`). `parked-released <reference>…`: hal.terminal's answer
+    /// to `park-released` (`workspaces::released`).
     fn call(&mut self, method: &str, args: Vec<String>, caller: &Caller) -> Result<String, String> {
         match (method, args.as_slice()) {
+            // Whether the layout still has these terminals (`membership`):
+            // the host's alone, read-only, and answered whatever is shown.
+            // hal.terminal parked these (`workspaces::released`): they
+            // leave the kept list. Its own call alone.
+            (workspaces::PARKED_RELEASED, references) => {
+                if !from_terminal(caller) {
+                    return Err("parked-released is hal.terminal's own method.".into());
+                }
+                if self.ws.parked_released(references) {
+                    self.save();
+                }
+                Ok(String::new())
+            }
+            ("has-terminals", _) => {
+                if caller.plugin.is_some() || caller.thread.is_some() {
+                    return Err("has-terminals is the host's own method.".into());
+                }
+                let asked = membership::parse_args(&args)?;
+                let answers = membership::has_terminals(&self.ws, &asked);
+                Ok(answers.iter().map(|m| m.word()).collect::<Vec<_>>().join(" "))
+            }
+            // A paired computer closed this terminal for good: no workspace
+            // keeps it as its shell any more.
+            ("terminal-closed", [server, process]) => {
+                if caller.plugin.is_some() || caller.thread.is_some() {
+                    return Err("terminal-closed is the host's own method.".into());
+                }
+                self.load();
+                if self.ws.forget_shell(server, process) {
+                    self.save();
+                }
+                Ok(String::new())
+            }
+            ("terminal-closed", _) => {
+                Err("terminal-closed takes the computer's id and the terminal's process.".into())
+            }
             // A workspace's shell on a paired computer (`workspaces::shell`).
             ("terminal-created" | "shell-pending" | "toggle-workspace-shell", _) => {
                 self.shell_method(method, &args, caller)
@@ -984,52 +1100,19 @@ impl Plugin for Layouts {
             return;
         }
         self.load();
+        let again = match &event {
+            HostEvent::PluginsChanged => workspaces::Again::Reload,
+            HostEvent::FocusChanged(_) => workspaces::Again::Local,
+            _ => workspaces::Again::No,
+        };
         let changed = match event {
             HostEvent::FocusChanged(Some(view)) => self.tiling().focus_view(view),
             // A thread became active without being opened (New thread, Customize…):
             // show it, unless a pane already does (in another workspace too).
-            HostEvent::ActiveThreadChanged(Some(thread)) => {
-                self.active = Some(thread.clone());
-                let mut draft_moved = false;
-                if hal_sdk::is_remote(&thread) {
-                    for tiling in self.ws.all_mut() {
-                        draft_moved |= tiling.move_started_drafts(hal_sdk::remote::draft_thread);
-                    }
-                }
-                let reference = Ref::thread(&thread).as_string();
-                let activated = if std::mem::take(&mut self.closed_active)
-                    && !self.ws.tiling().shows_thread(&thread)
-                {
-                    // The host's pick after the archive: activate what the
-                    // focused pane shows instead (if it shows a thread).
-                    if let Some(shown) = self.ws.tiling().command_thread() {
-                        host::select_thread(&shown);
-                    }
-                    false
-                } else if !self.ws.tiling().awaits_thread()
-                    && !self.ws.tiling().shows(&reference)
-                    && let Some(ix) = self.ws.elsewhere(&reference)
-                {
-                    self.ws.reveal_in(ix, &reference)
-                } else {
-                    self.tiling().thread_activated(&thread)
-                };
-                draft_moved || activated
-            }
+            HostEvent::ActiveThreadChanged(Some(thread)) => self.active_thread_changed(&thread),
             // Archived or deleted: close its panes, in every workspace (the
             // last one stays).
-            HostEvent::ThreadDeleted(thread) => {
-                let mut closed = false;
-                for tiling in self.ws.all_mut() {
-                    closed |= tiling.close_thread(&thread);
-                }
-                self.closed_active = closed && self.active.as_deref() == Some(thread.as_str());
-                // A workspace off screen whose last pane showed it: nothing
-                // points that pane elsewhere until it's drawn, and until then
-                // the host was told the thread is still shown.
-                let blanked = self.ws.blank_offscreen(&thread);
-                closed || blanked
-            }
+            HostEvent::ThreadDeleted(thread) => self.thread_deleted(&thread),
             // File index updated (including a cold index finishing): drop cached
             // picker search results so the next render fetches fresh matches.
             HostEvent::FilesChanged(_) => {
@@ -1049,6 +1132,8 @@ impl Plugin for Layouts {
         self.sync_interests();
         self.publish_accent();
         self.publish_command_states();
+        // Here, not in `save`: a render's save never calls a plugin.
+        self.ws.ask_to_park(again);
     }
 
     fn render(&mut self, view: &ViewInfo) -> El {
@@ -1069,7 +1154,9 @@ impl Plugin for Layouts {
                 .unwrap_or_else(div);
         }
         self.active = host::active_thread();
-        let mut changed = self.tiling().fix_threads();
+        let mut dropped = Vec::new();
+        let mut changed = self.tiling().fix_threads(&mut dropped);
+        self.ws.release(&dropped);
         // A thread made active before we loaded (launching with a folder
         // starts one) never reached `on_host_event`: show it now, unless a
         // workspace does.
@@ -1116,7 +1203,19 @@ impl Plugin for Layouts {
         }
     }
 
-    fn handle(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
+    fn handle(&mut self, view: Option<&ViewInfo>, event: UiEvent) {
+        self.handle_event(view, event);
+        // What the user's closes removed, once for the whole event.
+        closing::publish();
+    }
+}
+
+impl Layouts {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the plugin's event dispatch, moved out of `handle` unchanged"
+    )]
+    fn handle_event(&mut self, _view: Option<&ViewInfo>, event: UiEvent) {
         self.load();
         let changed = match event {
             UiEvent::OpenRequested(request) => {

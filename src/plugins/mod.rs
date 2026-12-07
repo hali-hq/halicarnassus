@@ -50,10 +50,12 @@ pub mod inputs;
 pub mod interests;
 pub mod keys;
 pub mod kv_writer;
+pub mod layout_close;
 pub mod manager;
 pub mod menus;
 pub mod notifications;
 mod output;
+pub mod provenance;
 pub mod quit;
 pub mod recent;
 pub mod registry;
@@ -99,24 +101,49 @@ actions!(
     ]
 );
 
-/// A plugin command run from the menu bar when it's bound only in its
-/// plugin's views (`scope-commands`): nothing is bound to this action, so
-/// the menu shows no shortcut that macOS would fire anywhere.
-#[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
+/// A plugin command chosen in the menu bar (`menus::item`): a plain
+/// dispatch, never the user's own key. Its keys are bound only in
+/// [`MENU_ONLY`], so the menu shows them while the keystroke itself goes to
+/// [`RunPluginCommand`]; a command bound only in its plugin's views
+/// (`scope-commands`) has none, so the menu shows no shortcut that macOS
+/// would fire anywhere.
+///
+/// `from` is the serial of the built-in menu bar that put a close of the
+/// trusted layout's in the bar (`layout_close::menu_closes`): checked
+/// again when it's chosen, that one runs as the user's key would.
+#[derive(Clone, Deserialize, JsonSchema, Action)]
 #[action(namespace = hal)]
 pub struct RunMenuCommand {
     pub id: String,
+    #[serde(default)]
+    pub from: Option<u64>,
+}
+
+/// By command alone: GPUI finds an item's shortcut by comparing its action
+/// with the bound ones, which don't carry `from`.
+impl PartialEq for RunMenuCommand {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
 }
 
 /// A context no element has: bindings in it never match a keystroke, but
 /// the menu bar still shows them as an item's shortcut.
-const MENU_ONLY: &str = "HalMenuOnly";
+pub(crate) const MENU_ONLY: &str = "HalMenuOnly";
 
-/// Run a plugin command ("<plugin-id>/<name>"); bound to commands' keys.
+/// Run a plugin command ("<plugin-id>/<name>") on the user's key; bound to
+/// commands' keys, and only to them.
 #[derive(Clone, PartialEq, Deserialize, JsonSchema, Action)]
 #[action(namespace = hal)]
 pub struct RunPluginCommand {
     pub id: String,
+}
+
+/// A command chosen in the menu bar: run as any plugin's would be, with no
+/// authority of the user's own key, but for the built-in menu bar's closes
+/// (`layout_close::run_menu_item`).
+pub fn run_menu_command(action: &RunMenuCommand, cx: &mut App) {
+    layout_close::run_menu_item(&action.id, action.from, cx);
 }
 
 pub fn bind_base_keys(cx: &mut App) {
@@ -174,15 +201,17 @@ pub fn init(cx: &mut App) {
             log!("[handoff] {err}");
         }
     });
-    cx.on_action(|action: &RunPluginCommand, cx| registry::run_command(&action.id, cx));
-    cx.on_action(|action: &RunMenuCommand, cx| registry::run_command(&action.id, cx));
+    cx.on_action(|action: &RunPluginCommand, cx| layout_close::run_key_command(&action.id, cx));
+    cx.on_action(run_menu_command);
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
     // Keys and menu items run these while the window is being updated:
     // deferred, so it can be borrowed.
     let on_window = |f: fn(&mut gpui::Window)| {
-        move |cx: &mut App| cx.defer(move |cx| inputs::with_window(cx, |window, _| f(window)))
+        move |cx: &mut App| {
+            provenance::defer(cx, move |cx| inputs::with_window(cx, |window, _| f(window)))
+        }
     };
     let minimize = on_window(|w| w.minimize_window());
     let zoom = on_window(|w| w.zoom_window());
@@ -255,7 +284,7 @@ pub fn init(cx: &mut App) {
             _ => None,
         };
         // Not mid-update of the app state: plugins may read it.
-        cx.defer(move |cx| {
+        provenance::defer_local(cx, move |cx| {
             if scope_changed {
                 registry::rebind_keys(cx);
                 // Project plugins' commands came or went (`commands`).
@@ -336,9 +365,14 @@ fn state_changed(changes: app_state::StateChanges, cx: &mut App) {
         let signatures = cx.default_global::<ThreadSignatures>();
         signatures.pending.insert(id);
         if !std::mem::replace(&mut signatures.settling, true) {
+            let provenance = provenance::capture_host_event();
             cx.spawn(async move |cx| {
-                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
-                cx.update(settle_threads);
+                provenance
+                    .within(async move {
+                        cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                        cx.update(settle_threads);
+                    })
+                    .await
             })
             .detach();
         }
@@ -446,14 +480,22 @@ pub(crate) fn items_changed(thread: String, count: u64, cx: &mut App) {
         return;
     }
     pending.0 = Some(std::collections::BTreeMap::from([(thread, count)]));
+    let provenance = provenance::capture_host_event();
     cx.spawn(async move |cx| {
-        cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
-        cx.update(|cx| {
-            let changed = cx.default_global::<PendingItems>().0.take().unwrap_or_default();
-            for (thread, count) in changed {
-                registry::broadcast(runtime::t::HostEvent::ThreadItemsChanged((thread, count)), cx);
-            }
-        });
+        provenance
+            .within(async move {
+                cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                cx.update(|cx| {
+                    let changed = cx.default_global::<PendingItems>().0.take().unwrap_or_default();
+                    for (thread, count) in changed {
+                        registry::broadcast(
+                            runtime::t::HostEvent::ThreadItemsChanged((thread, count)),
+                            cx,
+                        );
+                    }
+                });
+            })
+            .await
     })
     .detach();
 }

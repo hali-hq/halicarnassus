@@ -161,6 +161,10 @@ struct RemoteView {
     behaviours: Option<wire::Behaviours>,
     /// Whether this desktop view currently has keyboard focus on the client.
     focused: bool,
+    /// The terminal it shows was pinned for its device (`closing::pin`),
+    /// so the shell parks rather than ends when the view goes: by the
+    /// terminal plugin's instance of this generation.
+    pinned: Option<u64>,
     /// The client's overridden keybindings for this view's declared keys
     /// (`Request::ViewKeybindings`), empty when it uses defaults.
     client_keys: std::sync::Arc<BTreeMap<String, Vec<String>>>,
@@ -558,6 +562,19 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
         insert(conn, handle, child, m, Some(slot), cx);
         return Ok(());
     }
+    let child = resolve_root(&mut m, cx)?;
+    insert(conn, handle, child, m, None, cx);
+    Ok(())
+}
+
+/// What a root mount (not in a slot) of `m` shows, by the same checks a
+/// mount goes by: the project and thread sent to this connection, the
+/// catalog that offers it, and for a desktop view the computer catalog,
+/// the resolver and panel policy. A thread's view gets the thread's own
+/// project. Changes nothing but `m`'s project and thread (as the plugin
+/// is told them).
+fn resolve_root(m: &mut Mount, cx: &App) -> Result<Child, Refused> {
+    let desktop = m.form_factor == proto::FormFactor::Desktop;
     if let Some(project) = &m.project
         && !cx.global::<Remote>().sent_projects.iter().any(|p| p.path == *project)
     {
@@ -622,14 +639,12 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
         let (plugin, surface) = registry::split_qualified(&panel)
             .ok_or_else(|| Refused::Error(format!("No panel “{panel}”.")))?;
         check_desktop_launcher(&m, plugin, &remote.computer_catalog)?;
-        let child = Child {
+        return Ok(Child {
             plugin: plugin.to_owned(),
             surface: surface.to_owned(),
             form: t::FormFactor::Desktop,
             pending: false,
-        };
-        insert(conn, handle, child, m, None, cx);
-        return Ok(());
+        });
     }
     if desktop {
         // By the computer catalog: what the Mac's window offers, with any
@@ -642,8 +657,7 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
         };
         let (plugin, surface) = (offer.plugin.clone(), panel.to_owned());
         let form = t::FormFactor::Desktop;
-        insert(conn, handle, Child { plugin, surface, form, pending: false }, m, None, cx);
-        return Ok(());
+        return Ok(Child { plugin, surface, form, pending: false });
     }
     // By the catalog, not `resolve_reference`, which goes by the Mac's
     // active thread for scoped plugins: the phone says which project.
@@ -669,8 +683,7 @@ pub(super) fn mount(conn: u64, handle: u64, mut m: Mount, cx: &mut App) -> Resul
         }
     };
     let form = form_factor(m.form_factor);
-    insert(conn, handle, Child { plugin, surface, form, pending: false }, m, None, cx);
-    Ok(())
+    Ok(Child { plugin, surface, form, pending: false })
 }
 
 const NO_PROJECT_PANELS: &str = "Panels aren't offered for conversations with no project.";
@@ -837,6 +850,7 @@ fn insert(
         offered_order: std::collections::VecDeque::new(),
         behaviours: None,
         focused: false,
+        pinned: None,
         client_keys: std::sync::Arc::default(),
         told: HashSet::new(),
         scenes: Vec::new(),
@@ -886,7 +900,10 @@ fn phone_views_changed(plugin: String, cx: &mut App) {
     if !first {
         return;
     }
+    // A host event: this computer's own, whatever mounted or unmounted the
+    // view (`plugins::provenance`, decision 2 of `docs/design/desktop-remote-terminals.md`).
     cx.defer(|cx| {
+        let _provenance = crate::plugins::provenance::enter_local();
         if !cx.has_global::<RemoteViews>() {
             return;
         }
@@ -1165,6 +1182,99 @@ pub(super) fn desktop_terminal(
     Ok(view.plugin.clone())
 }
 
+/// The process a view of `plugin`'s `surface` showing `reference` is the
+/// terminal pane of: the terminal plugin's own pane, of `terminal:<id>`
+/// exactly (not the launcher).
+pub(super) fn terminal_pane<'a>(
+    plugin: &str,
+    surface: &str,
+    reference: &'a str,
+) -> Option<&'a str> {
+    if plugin != super::closing::TERMINAL_PLUGIN || surface != super::closing::TERMINAL_PANE {
+        return None;
+    }
+    let process = reference.strip_prefix("terminal:")?;
+    let plain = !process.is_empty() && process != "new" && !process.contains('#');
+    plain.then_some(process)
+}
+
+/// The mount a hold remembers (`closing`): what was shown, as what, and the
+/// project and thread this computer checked when it was mounted.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct HoldContext {
+    pub plugin: String,
+    pub surface: String,
+    pub reference: String,
+    pub project: Option<String>,
+    pub thread: Option<String>,
+}
+
+/// The context to hold `process` by, when connection `conn`'s view `handle`
+/// is a root desktop mount (not in a slot) of the terminal plugin's own
+/// pane showing it. None for anything else (a child slot, another plugin's
+/// panel): those count as live views, never as a right to close.
+pub(super) fn hold_context(conn: u64, handle: u64, process: &str, cx: &App) -> Option<HoldContext> {
+    let view = cx.global::<RemoteViews>().views.get(&(conn, handle))?;
+    let root = view.slot.is_none() && view.form_factor == t::FormFactor::Desktop;
+    let shown = terminal_pane(&view.plugin, &view.surface, &view.reference) == Some(process);
+    (root && shown).then(|| HoldContext {
+        plugin: view.plugin.clone(),
+        surface: view.surface.clone(),
+        reference: view.reference.clone(),
+        project: view.project.clone(),
+        thread: view.thread.clone(),
+    })
+}
+
+/// Whether connection `conn` could mount `context` again now, as a root
+/// desktop view, by every check a mount goes by, and it would be the same
+/// plugin's same pane.
+pub(super) fn may_mount_again(conn: u64, context: &HoldContext, cx: &App) -> bool {
+    if !desktop_allowed(conn, cx) {
+        return false;
+    }
+    let mut m = Mount {
+        show: context.reference.clone(),
+        props: String::new(),
+        size: (0., 0.),
+        form_factor: proto::FormFactor::Desktop,
+        project: context.project.clone(),
+        thread: context.thread.clone(),
+        slot: None,
+    };
+    let child = match resolve_root(&mut m, cx) {
+        Ok(child) => child,
+        Err(why) => {
+            log!("[remote] a closed terminal's pane can't be mounted again: {why:?}");
+            return false;
+        }
+    };
+    // A thread gone since may have been dropped from the context: that
+    // isn't the mount it attached through.
+    child.plugin == context.plugin
+        && child.surface == context.surface
+        && m.project == context.project
+        && m.thread == context.thread
+}
+
+/// The connections whose views show terminal `process` (the terminal
+/// plugin's pane of it, or a terminal in one of its trees), each once.
+pub(super) fn terminal_viewers(process: &str, cx: &App) -> Vec<u64> {
+    let Some(views) = cx.try_global::<RemoteViews>() else { return Vec::new() };
+    let mut conns: Vec<u64> = views
+        .views
+        .iter()
+        .filter(|(_, v)| v.plugin == super::closing::TERMINAL_PLUGIN)
+        .filter(|(_, v)| {
+            v.reference.strip_prefix("terminal:") == Some(process)
+                || v.named.processes.contains(process)
+        })
+        .map(|((conn, _), _)| *conn)
+        .collect();
+    conns.dedup();
+    conns
+}
+
 /// Whether desktop view `handle` of `conn` still shows terminal `process`
 /// in its current tree.
 pub(super) fn shows_terminal(conn: u64, handle: u64, process: &str, cx: &App) -> bool {
@@ -1391,6 +1501,33 @@ fn encode(message: &ServerMessage) -> Result<String, String> {
 
 /// What to send for `view` (the phone's `handle`) now, as JSON; an error
 /// ends it, saying why.
+/// A computer showing a terminal in its own pane (root or in a slot) pins
+/// it: once per terminal plugin instance, before it draws; again at the
+/// next render if there was no such terminal yet. A pin that couldn't be
+/// saved (or asked for) fails the render, which ends the view: a computer
+/// never sees a live shell it doesn't protect.
+fn pin_shown(view: &mut RemoteView, conn: u64, cx: &mut App) -> Result<(), String> {
+    use super::closing::Pinned;
+    if view.form_factor == t::FormFactor::Desktop
+        && let Some(process) = terminal_pane(&view.plugin, &view.surface, &view.reference)
+        && view.pinned.is_none_or(|g| g != super::closing::terminal_generation(cx))
+    {
+        match super::closing::pin(conn, process, cx) {
+            Pinned::Saved(generation) => view.pinned = Some(generation),
+            Pinned::Missing => view.pinned = None,
+            Pinned::Unsaved => {
+                view.pinned = None;
+                return Err(PIN_UNSAVED.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What a view whose terminal couldn't be pinned shows.
+const PIN_UNSAVED: &str =
+    "This terminal can't be shown now: the other computer couldn't save that it's open here.";
+
 fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<String>, String> {
     let handle = key.1;
     if view.pending {
@@ -1404,6 +1541,7 @@ fn render(view: &mut RemoteView, key: (u64, u64), cx: &mut App) -> Result<Vec<St
     if registry::generation(&view.plugin, cx) == 0 {
         return Err(format!("The plugin “{}” isn't running.", view.plugin));
     }
+    pin_shown(view, key.0, cx)?;
     let size = (view.width, view.height);
     // Its `view-info` (props hold a fence's whole source) only if it renders.
     let mut last = view.rendered.take();
@@ -2834,7 +2972,7 @@ fn on_phone(effect: &Effect) -> OnPhone<'_> {
         | Effect::Sliders(_)
         | Effect::ScopeCommands(_)
         | Effect::SetCommandState(..)
-        | Effect::SetMenus(_)
+        | Effect::SetMenus(..)
         | Effect::RefreshHostChanges
         | Effect::RefreshUsageOverview(..)
         | Effect::SetAppIcon(_)
@@ -3234,6 +3372,7 @@ pub fn test_mount(conn: u64, handle: u64, desktop: bool, cx: &mut App) {
         offered_order: std::collections::VecDeque::new(),
         behaviours: None,
         focused: false,
+        pinned: None,
         client_keys: std::sync::Arc::default(),
         told: HashSet::new(),
         scenes: Vec::new(),
@@ -3262,6 +3401,29 @@ pub fn test_terminal_view(
     view.plugin = plugin.to_owned();
     view.named.processes = now.iter().map(|p| (*p).to_owned()).collect();
     view.named_before.processes = before.iter().map(|p| (*p).to_owned()).collect();
+}
+
+/// For tests elsewhere: view `handle` of `conn`, a desktop view of the
+/// terminal plugin's own pane showing `process`, at the root or (`slot`) in
+/// another view's slot.
+#[cfg(test)]
+pub fn test_terminal_pane(conn: u64, handle: u64, process: &str, slot: bool, cx: &mut App) {
+    test_mount(conn, handle, true, cx);
+    let view = cx.global_mut::<RemoteViews>().views.get_mut(&(conn, handle)).unwrap();
+    super::closing::TERMINAL_PLUGIN.clone_into(&mut view.plugin);
+    super::closing::TERMINAL_PANE.clone_into(&mut view.surface);
+    view.reference = format!("terminal:{process}");
+    view.named.processes = std::iter::once(process.to_owned()).collect();
+    view.slot = slot.then(|| proto::SlotOf { parent: 1, id: "pane".into() });
+}
+
+/// For tests elsewhere: what rendering view `handle` of `conn` pins first.
+#[cfg(test)]
+pub fn test_pin_shown(conn: u64, handle: u64, cx: &mut App) -> Result<(), String> {
+    let mut view = cx.global_mut::<RemoteViews>().views.remove(&(conn, handle)).unwrap();
+    let shown = pin_shown(&mut view, conn, cx);
+    cx.global_mut::<RemoteViews>().views.insert((conn, handle), view);
+    shown
 }
 
 /// For tests elsewhere: view `handle` of `conn`'s tree now shows terminals

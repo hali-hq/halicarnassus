@@ -144,6 +144,26 @@ fn level_look(level: NotificationLevel) -> (&'static str, &'static str) {
 }
 
 const TOAST_RADIUS: f32 = 12.;
+/// A toast's title wraps to this many lines before it's cut: the whole
+/// sentence shows, not its first words.
+const MAX_TITLE_LINES: u32 = 3;
+/// A wrapped title's line height, as a multiple of its text size: GPUI's
+/// default (about 1.6) spreads a wrapped title too far apart.
+const TITLE_LINE_HEIGHT: f32 = 1.35;
+
+/// `el` centred on the first line of a `text_sm` title at
+/// [`TITLE_LINE_HEIGHT`], whatever the text size: a box one such line high
+/// (an empty line of the same text sets it) holds it.
+fn on_first_line(el: El) -> El {
+    div()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .text_sm()
+        .line_height(TITLE_LINE_HEIGHT)
+        .child(text("\u{200B}"))
+        .child(el)
+}
 
 fn toast(n: &Notification) -> El {
     let (glyph, color) = level_look(n.level);
@@ -189,14 +209,20 @@ fn toast(n: &Notification) -> El {
         .on_click(action("open", n.id))
         .tooltip(if n.open.is_some() { "Open" } else { "Dismiss" })
         .child(wash)
-        .child(icon(glyph).size(16.).text_color(color).mt(2.).flex_none())
+        .child(on_first_line(icon(glyph).size(16.).text_color(color).flex_none()))
         .child(
             div()
                 .flex_1()
                 .min_w(0.)
                 .flex_col()
                 .gap(4.)
-                .child(text(n.title.clone()).text_sm().semibold().truncate())
+                .child(
+                    text(n.title.clone())
+                        .text_sm()
+                        .semibold()
+                        .line_height(TITLE_LINE_HEIGHT)
+                        .line_clamp(MAX_TITLE_LINES),
+                )
                 .when_some(body, |d, body| {
                     d.child(text(body).text_xs().line_height(1.4).text_color("text-muted"))
                 })
@@ -209,7 +235,7 @@ fn toast(n: &Notification) -> El {
                     ))
                 }),
         )
-        .child(dismiss);
+        .child(on_first_line(dismiss));
     div().w_full().relative().child(card).child(div().halo(Halo {
         target: card_id,
         color: faded(color, rim_strength),

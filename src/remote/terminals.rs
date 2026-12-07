@@ -253,12 +253,9 @@ pub(super) fn finish_create(
 ) -> Result<proto::Response, String> {
     create_project(plan.project.as_deref(), plan.thread.as_deref(), cx)?;
     let args = [plan.device, plan.create, folder, plan.project.unwrap_or_default()];
-    let id = registry::call_as_host(TERMINAL_PLUGIN, "computer-create", &args, cx)?;
+    let id = super::closing::call_terminal(false, "computer-create", &args, cx)?;
     Ok(proto::Response::TerminalCreated { reference: format!("terminal:{id}") })
 }
-
-/// The plugin that opens terminals.
-const TERMINAL_PLUGIN: &str = "hal.terminal";
 
 // ---- Input ----------------------------------------------------------------------
 

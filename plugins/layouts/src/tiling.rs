@@ -409,12 +409,17 @@ impl Pane {
     /// Drop the tabs that aren't shown and whose reference `keep` turns down.
     /// Returns whether any went.
     fn retain_hidden_tabs(&mut self, keep: impl Fn(&str) -> bool) -> bool {
+        self.retain_hidden_tabs_by(|tab| keep(&tab.show))
+    }
+
+    /// [`Self::retain_hidden_tabs`], deciding by the whole tab.
+    fn retain_hidden_tabs_by(&mut self, mut keep: impl FnMut(&Tab) -> bool) -> bool {
         let before = self.tabs.len();
         let at = self.at;
         let mut ix = 0;
         let mut removed_before_at = 0;
         self.tabs.retain(|t| {
-            let kept = keep(&t.show);
+            let kept = keep(t);
             if !kept && ix < at {
                 removed_before_at += 1;
             }
@@ -423,6 +428,20 @@ impl Pane {
         });
         self.at -= removed_before_at;
         self.tabs.len() != before
+    }
+
+    /// [`Self::retain_hidden_tabs`], adding every reference a tab it drops
+    /// held (what it showed, and its Back and Forward) to `dropped`. Asks
+    /// `keep` once per tab.
+    fn drop_hidden_tabs(&mut self, keep: impl Fn(&str) -> bool, dropped: &mut Vec<String>) -> bool {
+        self.retain_hidden_tabs_by(|tab| {
+            let kept = keep(&tab.show);
+            if !kept {
+                dropped.push(tab.show.clone());
+                dropped.extend(tab.back.iter().chain(&tab.forward).cloned());
+            }
+            kept
+        })
     }
 
     /// Show `reference` instead of what it shows, which ⌘[ can go back to.
@@ -476,6 +495,17 @@ impl Pane {
 
     fn can_step(&self, forward: bool) -> bool {
         !if forward { &self.forward } else { &self.back }.is_empty()
+    }
+
+    /// Hand `visit` what each tab shows and keeps in Back and Forward,
+    /// until it answers `false`. Returns `false` if it was stopped.
+    fn visit_references(&self, visit: &mut impl FnMut(&str) -> bool) -> bool {
+        let own = std::iter::once(&self.show).chain(&self.back).chain(&self.forward);
+        let tabs = self
+            .tabs
+            .iter()
+            .flat_map(|t| std::iter::once(&t.show).chain(&t.back).chain(&t.forward));
+        own.chain(tabs).all(|r| visit(r))
     }
 
     /// A fixed panel (the sidebar, the file tree…): `open` never replaces it.
@@ -822,6 +852,64 @@ impl Tiling {
                 }
             }
         }
+        out
+    }
+
+    /// Hand `visit` every reference its panes' tabs show and keep in Back
+    /// and Forward, borrowed and unsorted, duplicates included, until it
+    /// answers `false`. Returns `false` if it was stopped. Allocates
+    /// nothing: `has-terminals` walks every workspace with it
+    /// (`crate::membership`).
+    pub fn visit_references(&self, visit: &mut impl FnMut(&str) -> bool) -> bool {
+        self.root.visit_references(visit)
+    }
+
+    /// Every reference pane `pane` holds, in its tabs and their Back and
+    /// Forward: what closing that pane lets go of.
+    pub fn pane_references(&self, pane: u32) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(p) = self.root.pane(pane) {
+            p.visit_references(&mut |r| {
+                out.push(r.to_owned());
+                true
+            });
+        }
+        out
+    }
+
+    /// For tests elsewhere in the crate: a row of panes, each given as its
+    /// tabs, each tab as what it shows then its Back (oldest first).
+    #[cfg(test)]
+    pub fn of_panes(panes: &[&[&[&str]]]) -> Self {
+        let mut t = Tiling::with_base(0);
+        let mut children = Vec::new();
+        for tabs in panes {
+            let id = t.next_id;
+            t.next_id += 1;
+            let mut pane = Pane::new(id, "");
+            for (ix, tab) in tabs.iter().enumerate() {
+                if ix > 0 {
+                    pane.add_tab("");
+                }
+                pane.show = tab[0].to_owned();
+                pane.back = tab[1..].iter().map(|s| (*s).to_owned()).collect();
+            }
+            children.push(Tile::Pane(pane));
+        }
+        let sizes = vec![1. / children.len().max(1) as f32; children.len()];
+        t.root = Tile::Split { id: t.next_id, axis: Axis::Horizontal, sizes, children };
+        t.next_id += 1;
+        t
+    }
+
+    /// Every reference in the tree, as [`Tiling::pane_references`] for each
+    /// pane: what closing its workspace lets go of.
+    pub fn all_references(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.visit_references(&mut |r| {
+            out.push(r.to_owned());
+            true
+        });
         out
     }
 

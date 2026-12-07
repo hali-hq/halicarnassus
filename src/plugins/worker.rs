@@ -49,6 +49,7 @@ use wasmtime::{
 
 use super::{
     interests::{self, Change},
+    provenance::{self, Captured},
     registry,
     runtime::{
         HostState, Runtime, Usage, t,
@@ -129,6 +130,9 @@ pub struct WorkerSide {
     /// what it emits meanwhile is delivered as that view's (see
     /// [`registry::RemoteOrigin`]).
     origin: Option<registry::RemoteOrigin>,
+    /// Where the message it's handling came from (`provenance`): what it
+    /// emits meanwhile is delivered with it, origin or not.
+    provenance: Captured,
     /// Set to stop it (its handle was dropped).
     stop: Arc<AtomicBool>,
 }
@@ -170,6 +174,20 @@ struct Job {
     allowed: Vec<&'static str>,
     /// The remote view whose render or event posted it.
     origin: Option<registry::RemoteOrigin>,
+    /// Where the call that posted it came from.
+    provenance: Captured,
+}
+
+impl Job {
+    /// `message`, posted now: for whom and from where, with it.
+    fn posted(message: String, allowed: Vec<&'static str>) -> Self {
+        Job {
+            message,
+            allowed,
+            origin: registry::remote_origin(),
+            provenance: provenance::capture(),
+        }
+    }
 }
 
 /// Who a worker belongs to: what its `HostState` is set up from.
@@ -188,7 +206,7 @@ pub fn post(
     message: String,
     allowed: Vec<&'static str>,
 ) -> Result<(), String> {
-    let job = Job { message, allowed, origin: registry::remote_origin() };
+    let job = Job::posted(message, allowed);
     // A worker whose thread is gone (it panicked) is started again.
     let job = match host.workers.0.get(&name) {
         Some(handle) => match handle.jobs.send(job) {
@@ -232,6 +250,21 @@ pub fn stop_all(host: &mut HostState) {
 /// `worker-emit`: in a worker, send `message` to its plugin. Waits while
 /// [`MAX_PENDING`] of its events are undelivered, which doesn't count
 /// against its [`BUDGET`]; dropped once it's stopped.
+impl WorkerSide {
+    /// It starts handling a message posted with these.
+    fn start(
+        &mut self,
+        allowed: Vec<&'static str>,
+        origin: Option<registry::RemoteOrigin>,
+        provenance: Captured,
+    ) {
+        self.allowed = allowed;
+        self.origin = origin;
+        self.provenance = provenance;
+        self.started = Instant::now();
+    }
+}
+
 pub fn emit(host: &mut HostState, message: String) {
     let Some(worker) = &mut host.worker else { return };
     let waiting = Instant::now();
@@ -249,7 +282,8 @@ pub fn emit(host: &mut HostState, message: String) {
     worker.pending.fetch_add(1, Ordering::AcqRel);
     let event = t::HostEvent::WorkerMessage((worker.name.clone(), message));
     let origin = worker.origin.clone();
-    send(&host.plugin_id, worker.id, event, Some(worker.pending.clone()), origin);
+    let provenance = worker.provenance;
+    send(&host.plugin_id, worker.id, event, Some(worker.pending.clone()), origin, provenance);
 }
 
 fn spawn(owner: Owner, name: String, component: Component) -> Result<Handle> {
@@ -319,7 +353,8 @@ impl Thread {
     fn fail(&self, error: &str) {
         plugin_log!(self.owner.plugin_id, "[plugins] worker \"{}\": {error}", self.name);
         let event = t::HostEvent::WorkerError((self.name.clone(), error.to_owned()));
-        send(&self.owner.plugin_id, self.id, event, None, None);
+        // Its failure isn't anyone's request.
+        send(&self.owner.plugin_id, self.id, event, None, None, Captured::unknown());
     }
 
     fn start(&self) -> Result<Live> {
@@ -337,6 +372,7 @@ impl Thread {
             allowed: Vec::new(),
             started: Instant::now(),
             origin: None,
+            provenance: Captured::unknown(),
             stop: self.stop.clone(),
         });
         let mut store = Store::new(rt.engine(), state);
@@ -366,9 +402,7 @@ impl Thread {
     /// Run one message; what went wrong, if it trapped.
     fn handle(&self, live: &mut Live, job: Job) -> Result<(), String> {
         if let Some(worker) = &mut live.store.data_mut().worker {
-            worker.allowed = job.allowed;
-            worker.origin = job.origin;
-            worker.started = Instant::now();
+            worker.start(job.allowed, job.origin, job.provenance);
         }
         live.store.set_epoch_deadline(1);
         let started = Instant::now();
@@ -499,6 +533,15 @@ struct Delivery {
     /// The remote view the message it answers was posted for: delivered as
     /// that view's.
     origin: Option<registry::RemoteOrigin>,
+    /// Where the message it answers came from: delivered with it.
+    provenance: Captured,
+}
+
+impl Delivery {
+    /// Run `f` (its delivery) for whom and from where its message came.
+    fn run<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.provenance.run(|| registry::as_remote(self.origin.clone(), f))
+    }
 }
 
 impl Drop for Delivery {
@@ -517,9 +560,11 @@ fn send(
     event: t::HostEvent,
     pending: Option<Arc<AtomicUsize>>,
     origin: Option<registry::RemoteOrigin>,
+    provenance: Captured,
 ) {
     let pump = PUMP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let delivery = Delivery { plugin: plugin.to_owned(), worker, event, pending, origin };
+    let delivery =
+        Delivery { plugin: plugin.to_owned(), worker, event, pending, origin, provenance };
     if let Some(tx) = pump.as_ref() {
         // Fails only once the app is quitting (the pump is gone): nobody
         // to tell then. The delivery is dropped either way, counted down.
@@ -560,9 +605,7 @@ fn deliver(queue: &mut VecDeque<Delivery>, cx: &mut App) {
         });
         if current == Some(true) {
             let plugin = &delivery.plugin;
-            let origin = delivery.origin.clone();
-            let delivered =
-                registry::as_remote(origin, || registry::deliver(plugin, &delivery.event, cx));
+            let delivered = delivery.run(|| registry::deliver(plugin, &delivery.event, cx));
             if let Err(err) = delivered {
                 plugin_log!(plugin, "[plugins] {plugin} failed handling a worker's message: {err}");
             }
@@ -605,6 +648,7 @@ mod tests {
             event: t::HostEvent::WorkerMessage(("w".into(), "m".into())),
             pending: Some(pending.clone()),
             origin: None,
+            provenance: Captured::LOCAL,
         };
         drop(delivery(&pending));
         #[expect(
@@ -616,6 +660,43 @@ mod tests {
         assert_eq!(pending.load(Ordering::Acquire), 0);
     }
 
+    /// Astra round 5, MUST 2: a message posted by what a remote view set
+    /// off, with no origin to deliver to (a render's timer), answers as a
+    /// remote view's still: its reply can't end a shell.
+    #[test]
+    fn a_tainted_only_round_trip_keeps_its_provenance() {
+        use crate::plugins::provenance::Provenance;
+        for (posted, expected) in [
+            (provenance::remote(|| Job::posted("m".into(), Vec::new())), Provenance::Remote),
+            (provenance::local(|| Job::posted("m".into(), Vec::new())), Provenance::Local),
+            (Job::posted("m".into(), Vec::new()), Provenance::Unknown),
+        ] {
+            assert_eq!(posted.origin, None);
+            let mut side = WorkerSide {
+                name: "scan".into(),
+                id: 1,
+                pending: Arc::default(),
+                allowed: Vec::new(),
+                started: Instant::now(),
+                origin: None,
+                provenance: Captured::LOCAL,
+                stop: Arc::default(),
+            };
+            side.start(posted.allowed, posted.origin, posted.provenance);
+            let reply = Delivery {
+                plugin: "p".into(),
+                worker: 1,
+                event: t::HostEvent::WorkerMessage(("scan".into(), "done".into())),
+                pending: None,
+                origin: side.origin.clone(),
+                provenance: side.provenance,
+            };
+            let seen = reply.run(|| (provenance::current(), registry::remote_origin()));
+            assert_eq!(seen, (expected, None));
+            assert!(!provenance::is_set(), "nothing left behind");
+        }
+    }
+
     #[test]
     fn a_worker_may_do_only_what_its_plugin_could_when_it_posted() {
         let side = WorkerSide {
@@ -625,6 +706,7 @@ mod tests {
             allowed: vec![crate::textfiles::CAPABILITY],
             started: Instant::now(),
             origin: None,
+            provenance: Captured::LOCAL,
             stop: Arc::default(),
         };
         assert!(side.gate(crate::textfiles::CAPABILITY, "read files").is_ok());

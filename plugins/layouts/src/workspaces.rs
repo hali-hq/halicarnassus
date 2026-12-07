@@ -22,10 +22,12 @@
 
 mod hand_over;
 pub use hand_over::shown_by;
+mod released;
 mod remote;
 mod shell;
 mod thread_open;
 
+pub use released::{Again, PARKED_RELEASED};
 pub use remote::Places;
 use remote::{RemoteRow, TagState};
 pub use shell::Toggled;
@@ -73,7 +75,7 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    fn new(id: u32, tiling: Tiling) -> Self {
+    pub(crate) fn new(id: u32, tiling: Tiling) -> Self {
         let mut ws =
             Workspace { id, name: None, project: None, shell: None, pending: Vec::new(), tiling };
         ws.tiling.rebase(id * SPAN, SPAN);
@@ -99,6 +101,14 @@ pub struct Workspaces {
     sent_kept: Option<Vec<String>>,
     /// What was last sent with `set_workspace_context`: (project, thread).
     sent_context: Option<(Option<String>, Option<String>)>,
+    /// Terminal references a thread's removal dropped, sorted, until
+    /// hal.terminal parks them (see `released`).
+    released: Vec<String>,
+    /// Whether `released` grew past its cap since it last fit (logged once).
+    released_overflow_logged: bool,
+    /// What `park-released` last named, and whether it was asked again
+    /// since (see `released`).
+    asked: Option<(Vec<String>, bool)>,
 }
 
 impl Default for Workspaces {
@@ -214,6 +224,13 @@ fn step_menu(pickable: &[bool], from: Option<usize>, down: bool) -> Option<usize
 }
 
 impl Workspaces {
+    /// For tests: another workspace holding `tiling`.
+    #[cfg(test)]
+    pub fn push_for_test(&mut self, tiling: Tiling) {
+        let id = self.free_id();
+        self.list.push(Workspace::new(id, tiling));
+    }
+
     /// One workspace holding `tiling` (a tree saved before workspaces).
     pub fn from_tiling(tiling: Tiling) -> Self {
         Workspaces {
@@ -225,6 +242,9 @@ impl Workspaces {
             sent_offscreen: None,
             sent_kept: None,
             sent_context: None,
+            released: Vec::new(),
+            released_overflow_logged: false,
+            asked: None,
         }
     }
 
@@ -423,6 +443,10 @@ impl Workspaces {
     /// on running, as when a pane closes.
     pub fn close(&mut self, ix: usize) -> bool {
         let was_active = ix == self.active;
+        let closing = self.list.get(ix).filter(|_| self.list.len() > 1);
+        if let Some(ws) = closing {
+            crate::closing::note(ws.tiling.all_references());
+        }
         if !self.remove(ix) {
             return false;
         }
@@ -533,14 +557,12 @@ impl Workspaces {
         self.publish_kept();
     }
 
-    /// Publish what every workspace's pane history keeps, if that
-    /// changed ([`panes::KEPT_CHANNEL`]). An empty list too: readers take
+    /// Publish what every workspace's pane history keeps, and what's
+    /// released, if that changed ([`panes::KEPT_CHANNEL`]). An empty list too: readers take
     /// no value at all to mean the layout hasn't said yet.
     fn publish_kept(&mut self) {
-        let mut refs: Vec<String> =
-            self.list.iter().flat_map(|ws| ws.tiling.kept_references()).collect();
-        refs.sort_unstable();
-        refs.dedup();
+        self.supersede_held();
+        let refs = self.published_kept();
         if self.sent_kept.as_ref() == Some(&refs) {
             return;
         }
@@ -1396,6 +1418,9 @@ impl Persist for Workspaces {
         map.insert("active".into(), self.active.to_json());
         map.insert("list".into(), Value::Array(list));
         map.insert("recent".into(), self.recent.to_json());
+        if !self.released.is_empty() {
+            map.insert("released".into(), self.released.to_json());
+        }
         Value::Object(map)
     }
 
@@ -1442,6 +1467,11 @@ impl Persist for Workspaces {
         let mut recent = value.get("recent").and_then(Vec::<u32>::from_json).unwrap_or_default();
         recent.retain(|id| list.iter().any(|ws| ws.id == *id) && seen.insert(*id));
         recent.insert(0, list[active].id);
+        let mut released =
+            value.get("released").and_then(Vec::<String>::from_json).unwrap_or_default();
+        released.retain(|r| crate::membership::is_terminal(r));
+        released.sort_unstable();
+        released.dedup();
         Some(Workspaces {
             list,
             active,
@@ -1451,6 +1481,9 @@ impl Persist for Workspaces {
             sent_offscreen: None,
             sent_kept: None,
             sent_context: None,
+            released,
+            released_overflow_logged: false,
+            asked: None,
         })
     }
 }
@@ -1888,6 +1921,23 @@ mod tests {
         w.tiling_mut().toggle_sidebar();
         assert_eq!(w.insert_new(), 4);
         assert_eq!(w.list[4].tiling.sidebar_width(), None);
+    }
+
+    #[test]
+    fn closing_a_workspace_says_its_terminals_and_moving_its_last_pane_doesnt() {
+        const T: &str = "remote:0123456789abcdef:terminal:t1";
+        let mut w = Workspaces::from_tiling(Tiling::default());
+        w.push_for_test(Tiling::of_panes(&[&[&["file:/a", T]]]));
+        w.push_for_test(Tiling::of_panes(&[&[&["terminal:t2"]]]));
+        crate::closing::take();
+        assert!(w.close(1));
+        assert_eq!(crate::closing::take(), [T]);
+        // Its last pane moved away: nothing closed.
+        assert!(w.remove(1));
+        assert!(crate::closing::take().is_empty());
+        // The last one stays, and says nothing.
+        assert!(!w.close(0));
+        assert!(crate::closing::take().is_empty());
     }
 
     #[test]

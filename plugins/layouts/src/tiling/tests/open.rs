@@ -369,7 +369,7 @@ fn the_sidebar_is_never_shown_twice() {
     assert_eq!(count(&t), 1);
 }
 
-fn local(id: &str, updated_at: u64) -> ThreadSummary {
+pub(super) fn local(id: &str, updated_at: u64) -> ThreadSummary {
     ThreadSummary {
         id: id.into(),
         title: None,
@@ -409,7 +409,12 @@ fn remote_panes_are_repaired_only_once_confirmed_gone() {
     }
     t.root.pane_mut(3).unwrap().show = "thread:l1".into();
     let threads = vec![local("l1", 5), local("l2", 9)];
-    assert!(t.repair_threads(threads.clone(), Some(format!("{R}present")), presence));
+    assert!(t.repair_threads(
+        threads.clone(),
+        Some(format!("{R}present")),
+        presence,
+        &mut Vec::new()
+    ));
     let shows = |id| t.root.pane(id).unwrap().show.clone();
     assert_eq!(shows(10), format!("thread:{R}present"));
     assert_eq!(shows(11), format!("thread:{R}offline"));
@@ -423,10 +428,10 @@ fn remote_panes_are_repaired_only_once_confirmed_gone() {
         assert!(tabs.contains(&format!("thread:{R}pending").as_str()), "{tabs:?}");
     }
     // Nothing more to do; and before local threads load, nothing at all.
-    assert!(!t.repair_threads(threads, None, presence));
+    assert!(!t.repair_threads(threads, None, presence, &mut Vec::new()));
     let mut cold = Tiling::default();
     cold.root.pane_mut(3).unwrap().show = format!("thread:{R}pending");
-    assert!(!cold.repair_threads(Vec::new(), None, presence));
+    assert!(!cold.repair_threads(Vec::new(), None, presence, &mut Vec::new()));
 }
 
 #[test]
@@ -443,7 +448,7 @@ fn a_forgotten_computers_panels_close_and_a_paired_ones_stay() {
     assert!(p.switch_tab(0));
     t.root.insert(3, p, Axis::Horizontal, false, &mut next);
     t.root.pane_mut(3).unwrap().show = KEPT.into();
-    assert!(t.repair_threads(vec![local("l1", 5)], None, presence));
+    assert!(t.repair_threads(vec![local("l1", 5)], None, presence, &mut Vec::new()));
     // The pane showing it shows its picker; its hidden tab closed.
     let pane = t.root.pane(10).unwrap();
     assert_eq!(pane.show, "");
@@ -794,13 +799,13 @@ fn a_remote_tagged_workspace_repairs_to_an_empty_picker() {
         &mut next,
     );
     t.root.pane_mut(3).unwrap().show = format!("thread:{R}present");
-    assert!(t.repair_threads(vec![local("l1", 5)], Some("l1".into()), presence));
+    assert!(t.repair_threads(vec![local("l1", 5)], Some("l1".into()), presence, &mut Vec::new()));
     assert_eq!(t.root.pane(10).unwrap().show, "");
     assert_eq!(t.root.pane(11).unwrap().show, "");
     assert_eq!(t.root.pane(3).unwrap().show, format!("thread:{R}present"));
     // A local tag (or none) keeps repairing with a local thread.
     let mut local_tag = Tiling { project: Some("/Users/me/app".into()), ..Tiling::default() };
     local_tag.root.pane_mut(3).unwrap().show = format!("thread:{R}removed");
-    assert!(local_tag.repair_threads(vec![local("l1", 5)], None, presence));
+    assert!(local_tag.repair_threads(vec![local("l1", 5)], None, presence, &mut Vec::new()));
     assert_eq!(local_tag.root.pane(3).unwrap().show, "thread:l1");
 }

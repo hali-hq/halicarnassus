@@ -265,6 +265,7 @@ impl Inner {
                 s.ready().then(|| super::panels::TermAccess {
                     input: s.granted(hal_remote_proto::Feature::TerminalInput),
                     create: s.granted(hal_remote_proto::Feature::TerminalCreate),
+                    close: s.granted(hal_remote_proto::Feature::TerminalClose),
                     boot: s.ext().boot.clone(),
                 }),
             );
@@ -499,13 +500,15 @@ mod tests {
     fn terminal_access_holds_until_the_next_welcome() {
         use super::super::panels::TermAccess;
         let mut last = TermAccess::default();
-        let granted = TermAccess { input: true, create: true, boot: Some("run-1".into()) };
+        let granted =
+            TermAccess { input: true, create: true, close: false, boot: Some("run-1".into()) };
         assert_eq!(known_terminals(&mut last, Some(granted.clone())), granted);
         // Offline or connecting again: nothing's known, so nothing changes.
         assert_eq!(known_terminals(&mut last, None), granted);
         assert_eq!(known_terminals(&mut last, None), granted);
         // The next Welcome says what's granted now, even less.
-        let fewer = TermAccess { input: true, create: false, boot: Some("run-2".into()) };
+        let fewer =
+            TermAccess { input: true, create: false, close: false, boot: Some("run-2".into()) };
         assert_eq!(known_terminals(&mut last, Some(fewer.clone())), fewer);
         assert_eq!(known_terminals(&mut last, None), fewer);
     }

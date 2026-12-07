@@ -274,6 +274,8 @@ pub fn end_capture(cx: &mut App) {
 /// Hand a keystroke to the capturing plugin, if one is. Returns whether it
 /// took it (the keystroke then does nothing else).
 pub fn captured(keys: &str, cx: &mut App) -> bool {
+    // This computer's own input, unless a queue set where it came from (`provenance`).
+    let _provenance = super::provenance::enter_local_unless_set();
     let Some((plugin, since)) = cx.try_global::<Capture>().and_then(|c| c.0.clone()) else {
         return false;
     };

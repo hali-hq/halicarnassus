@@ -1048,6 +1048,9 @@ pub fn follow(plugin: &str, handle: u32, cx: &mut App) {
         })
         .ok();
     let plugin = plugin.to_owned();
+    // Its changes are told as the call that followed it was
+    // (`plugins::provenance`).
+    let provenance = crate::plugins::provenance::capture();
     cx.spawn(async move |cx| {
         let mut seen = weak.upgrade().map_or(0, |file| file.version());
         loop {
@@ -1062,6 +1065,7 @@ pub fn follow(plugin: &str, handle: u32, cx: &mut App) {
             seen = file.version();
             drop(file);
             cx.update(|cx| {
+                let _provenance = provenance.enter();
                 let event = t::HostEvent::FileChanged(handle);
                 let _ = crate::plugins::registry::deliver(&plugin, &event, cx);
                 // Only it may draw something else.

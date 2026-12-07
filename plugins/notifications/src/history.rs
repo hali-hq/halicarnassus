@@ -411,8 +411,8 @@ fn row(e: &Entry, selected: bool, toast: bool, now_ms: u64) -> El {
     if toast {
         meta.push("toast up".into());
     }
-    // One card per entry: the icon, then the title with who and when on
-    // its line, and the body on one line below.
+    // One card per entry: the icon, then the title (wrapped, like the
+    // toast's), who and when below it, and the body on one line below that.
     div()
         .id(format!("entry-{}", e.id))
         .px(10.)
@@ -428,7 +428,7 @@ fn row(e: &Entry, selected: bool, toast: bool, now_ms: u64) -> El {
         .hover(|s| s.bg("surface-hover"))
         .on_click(action("history-open", e.id))
         .tooltip(if e.open.is_empty() { &e.kind } else { &e.open })
-        .child(icon(glyph).size(13.).text_color(color).mt(2.).flex_none())
+        .child(super::on_first_line(icon(glyph).size(13.).text_color(color).flex_none()))
         .child(
             div()
                 .flex_1()
@@ -438,28 +438,24 @@ fn row(e: &Entry, selected: bool, toast: bool, now_ms: u64) -> El {
                 .child(
                     div()
                         .flex_row()
-                        .items_center()
+                        .items_start()
                         .gap(6.)
                         .child(
                             text(e.title.clone())
                                 .flex_1()
                                 .min_w(0.)
                                 .text_sm()
-                                .truncate()
+                                .line_height(super::TITLE_LINE_HEIGHT)
+                                .line_clamp(super::MAX_TITLE_LINES)
                                 .when(!e.read, |t| t.semibold())
                                 .text_color(if e.read { "text-muted" } else { "text" }),
                         )
                         .when(!e.read, |d| {
-                            d.child(div().flex_none().w(6.).h(6.).rounded_full().bg("accent"))
+                            d.child(super::on_first_line(
+                                div().flex_none().w(6.).h(6.).rounded_full().bg("accent"),
+                            ))
                         })
-                        .child(
-                            text(meta.join(" · "))
-                                .flex_none()
-                                .nowrap()
-                                .text_xs()
-                                .text_color("text-faint"),
-                        )
-                        .child(
+                        .child(super::on_first_line(
                             div()
                                 .flex_none()
                                 .p(2.)
@@ -469,8 +465,9 @@ fn row(e: &Entry, selected: bool, toast: bool, now_ms: u64) -> El {
                                 .tooltip("Remove from history")
                                 .on_click(action("history-remove", e.id))
                                 .child(icon("x").size(11.)),
-                        ),
+                        )),
                 )
+                .child(text(meta.join(" · ")).truncate().text_xs().text_color("text-faint"))
                 .when(!e.body.is_empty(), |d| {
                     d.child(
                         text(super::clip(&e.body, MAX_BODY))

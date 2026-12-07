@@ -10,6 +10,15 @@ impl Tile {
         }
     }
 
+    /// Hand `visit` every pane's references in reading order (see
+    /// [`Tiling::visit_references`]). Returns `false` if it was stopped.
+    pub(super) fn visit_references(&self, visit: &mut impl FnMut(&str) -> bool) -> bool {
+        match self {
+            Tile::Pane(p) => p.visit_references(visit),
+            Tile::Split { children, .. } => children.iter().all(|c| c.visit_references(visit)),
+        }
+    }
+
     pub(super) fn pane_mut(&mut self, id: u32) -> Option<&mut Pane> {
         match self {
             Tile::Pane(p) => (p.id == id).then_some(p),

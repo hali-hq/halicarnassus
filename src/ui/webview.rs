@@ -638,6 +638,8 @@ pub fn init(cx: &mut App) {
 }
 
 fn handle_events(batch: Vec<Event>, cx: &mut App) {
+    // The window's own web views, unless a queue set it (`provenance`).
+    let _provenance = crate::plugins::provenance::enter_local_unless_set();
     let mut changed: Vec<u32> = Vec::new();
     for event in batch {
         match event {
