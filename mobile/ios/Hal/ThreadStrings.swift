@@ -82,6 +82,7 @@ extension Strings {
     static let contextBuffer = String(localized: "Autocompact buffer")
     static let contextFree = String(localized: "Free space")
     static let outboxQueued = String(localized: "Queued for after this turn")
+    static let outboxQueuedIdle = String(localized: "Waiting to send")
     static let outboxSteering = String(localized: "The agent reads this at its next step")
     static let waitingToSend = String(localized: "Waiting to send")
 

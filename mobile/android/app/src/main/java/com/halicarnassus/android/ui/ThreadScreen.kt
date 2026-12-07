@@ -891,6 +891,7 @@ private fun Composer(
                 outbox.forEach { item ->
                     OutboxRow(
                         item = item,
+                        running = running,
                         onCancel = if (item.state == OutgoingState.QUEUED) ({ onUnqueue(item.id) }) else null,
                     )
                 }
@@ -1036,6 +1037,7 @@ private fun Composer(
 @Composable
 private fun OutboxRow(
     item: OutgoingMessage,
+    running: Boolean,
     onCancel: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
@@ -1055,7 +1057,15 @@ private fun OutboxRow(
         text = preview,
         onCancel = onCancel,
         modifier = modifier,
-        subtitle = stringResource(if (queued) R.string.outbox_queued else R.string.outbox_steering),
+        // With no turn running (the provider still starting, say), a queued
+        // message waits to be sent, not for a turn.
+        subtitle = stringResource(
+            when {
+                !queued -> R.string.outbox_steering
+                running -> R.string.outbox_queued
+                else -> R.string.outbox_queued_idle
+            },
+        ),
         icon = if (queued) Icons.Outlined.Schedule else Icons.Rounded.ArrowUpward,
     )
 }

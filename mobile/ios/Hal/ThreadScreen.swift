@@ -873,11 +873,15 @@ private struct Composer: View {
                     if let warning = model.warning {
                         Text(warning).font(.footnote).foregroundStyle(HalColors.danger).padding(.horizontal, 4)
                     }
-                    // In the Mac's outbox: steering mid-turn, or queued for after it.
+                    // In the Mac's outbox: steering mid-turn, or queued for after it
+                    // (with no turn running, the provider still starting, say, it just
+                    // waits to be sent).
                     ForEach(outbox, id: \.id) { item in
                         let queued = item.state == .queued
+                        let subtitle =
+                            !queued ? Strings.outboxSteering : running ? Strings.outboxQueued : Strings.outboxQueuedIdle
                         PendingRow(
-                            text: outboxPreview(item), subtitle: queued ? Strings.outboxQueued : Strings.outboxSteering,
+                            text: outboxPreview(item), subtitle: subtitle,
                             icon: queued ? "clock" : "arrow.up",
                             onCancel: queued
                                 ? {

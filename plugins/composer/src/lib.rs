@@ -2589,7 +2589,7 @@ impl Composer {
             .flex_col()
             .when(running, |d| d.child(status_line(thread, info)))
             .when(starting, |d| d.child(starting_line()))
-            .when(!waiting.is_empty(), |d| d.child(outbox(thread, waiting)))
+            .when(!waiting.is_empty(), |d| d.child(outbox(thread, waiting, running)))
             .when(!remote_sends.is_empty(), |d| {
                 d.child(remote::sends_view(
                     thread,
@@ -3024,11 +3024,26 @@ fn format_tokens(tokens: u64) -> String {
     }
 }
 
+/// What happens next to a message nothing holds back: a queued one waits
+/// for the running turn to end, or, in an idle thread (its provider still
+/// starting, say), just to be sent; a steered one is read at the next step.
+fn pending_status(queued: bool, running: bool) -> &'static str {
+    match (queued, running) {
+        (true, true) => "Queued for after this turn",
+        (true, false) => "Waiting to send",
+        (false, _) => "The agent reads this at its next step",
+    }
+}
+
 /// Messages on their way: steered ones Claude hasn't read yet, and queued ones
-/// waiting for the turn to end (which can be edited, sent now or dropped).
+/// waiting to be sent (after the turn, if one runs), which can be edited, sent
+/// now or dropped.
 /// One that may have been delivered already (its agent stopped before saying
 /// it had it) is the user's to send again or discard; the queue waits on it.
-fn outbox(thread: &str, outgoing: &[Outgoing]) -> El {
+///
+/// `running` says whether a turn is going: a queued message in an idle
+/// thread waits to be sent (while the provider starts, say), not for a turn.
+fn outbox(thread: &str, outgoing: &[Outgoing], running: bool) -> El {
     let can_send_queued = hal_sdk::remote::supports(thread, "send-queued");
     // While a message may have been delivered, the queue waits for the
     // user's decision on it, not for a turn. That holds a message queued
@@ -3143,10 +3158,8 @@ fn outbox(thread: &str, outgoing: &[Outgoing]) -> El {
                 "May have been delivered"
             } else if waits {
                 waits_label
-            } else if queued {
-                "Queued for after this turn"
             } else {
-                "The agent reads this at its next step"
+                pending_status(queued, running)
             };
             // The message on one line, what happens to it on the next. When
             // the pane is too narrow (or the text too large) for both the
@@ -3642,6 +3655,13 @@ export_plugin!(Composer);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_status_says_turn_only_while_running() {
+        assert_eq!(pending_status(true, true), "Queued for after this turn");
+        assert_eq!(pending_status(true, false), "Waiting to send");
+        assert_eq!(pending_status(false, true), "The agent reads this at its next step");
+    }
 
     fn att(name: &str) -> Att {
         Att { path: format!("/a/{name}"), media_type: "image/png".into(), name: name.into() }

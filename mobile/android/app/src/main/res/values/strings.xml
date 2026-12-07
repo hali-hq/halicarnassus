@@ -277,6 +277,7 @@
     <string name="pending_waiting">Waiting to send · kept while the app is open</string>
     <string name="pending_sending">Sending…</string>
     <string name="outbox_queued">Queued for after this turn</string>
+    <string name="outbox_queued_idle">Waiting to send</string>
     <string name="outbox_steering">The agent reads this at its next step</string>
     <string name="outbox_from">From %1$s: %2$s</string>
     <plurals name="outbox_images">
