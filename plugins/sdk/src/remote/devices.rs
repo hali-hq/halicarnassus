@@ -257,9 +257,11 @@ pub fn chips(
             .flex_none()
             .flex_row()
             .items_center()
-            .gap(5.)
-            .px(6.)
-            .py(2.)
+            .gap(6.)
+            // A mark sits closer to the edge than text does.
+            .pl(if mark.is_some() { 4. } else { 8. })
+            .pr(8.)
+            .py(3.)
             .rounded(crate::ui::MENU_ITEM_RADIUS)
             .text_xs()
             .nowrap()
@@ -271,7 +273,7 @@ pub fn chips(
             .children(mark)
             .child(label)
     });
-    Some(div().flex_none().flex_row().flex_wrap().items_center().gap(2.).children(chips))
+    Some(div().flex_none().flex_row().flex_wrap().items_center().gap(6.).children(chips))
 }
 
 #[cfg(test)]
