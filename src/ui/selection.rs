@@ -17,9 +17,9 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Bounds, Element, ElementId, EntityId, GlobalElementId, Hsla,
-    InspectorElementId, IntoElement as _, LayoutId, Pixels, Point, SharedString, StyledText,
-    TextLayout, TransformationMatrix, Window, fill, point, px, size,
+    AnyElement, App, Bounds, DefiniteLength, Edges, Element, ElementId, EntityId, GlobalElementId,
+    Hsla, InspectorElementId, IntoElement as _, LayoutId, Pixels, Point, SharedString, Style,
+    StyledText, TextLayout, TransformationMatrix, Window, fill, point, px, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -125,7 +125,11 @@ impl SelectionState {
         let entry = self.frame[visible_from.min(self.frame.len())..]
             .iter()
             .find(|e| e.shown.contains(&position))?;
-        Some(SelPoint { key: entry.key, offset: clamp_index(&entry.layout, position) })
+        // In a padded block's top or bottom margin: the line nearest it, not
+        // the block's start or end.
+        let text = entry.layout.bounds();
+        let y = position.y.max(text.top()).min(text.bottom() - px(1.));
+        Some(SelPoint { key: entry.key, offset: clamp_index(&entry.layout, point(position.x, y)) })
     }
 
     /// The closest text position to `position` (for drags that leave text).
@@ -287,6 +291,7 @@ impl SelCtx {
             state: self.state.clone(),
             icons: Vec::new(),
             chips: Vec::new(),
+            pad: None,
         }
     }
 }
@@ -309,9 +314,20 @@ pub struct Selectable {
     state: SharedSelection,
     icons: Vec<InlineIcon>,
     chips: Vec<Range<usize>>,
+    /// Room around the text that's part of it: a press there selects from
+    /// the nearest character (`padded`).
+    pad: Option<Edges<DefiniteLength>>,
 }
 
 impl Selectable {
+    /// `pad` around the text, as part of it: a press anywhere in that box (a
+    /// code block's margin, beside a short line when the box is as wide as
+    /// what it's in) selects from the nearest character instead of missing.
+    pub fn padded(mut self, pad: Edges<DefiniteLength>) -> Self {
+        self.pad = Some(pad);
+        self
+    }
+
     /// Draw `icons` over the text, once it's laid out.
     pub fn with_icons(mut self, icons: Vec<InlineIcon>) -> Self {
         self.icons = icons;
@@ -345,7 +361,10 @@ impl Element for Selectable {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, ()) {
-        (self.inner.request_layout(window, cx), ())
+        let inner = self.inner.request_layout(window, cx);
+        let Some(pad) = self.pad else { return (inner, ()) };
+        let style = Style { padding: pad, ..Style::default() };
+        (window.request_layout(style, [inner], cx), ())
     }
 
     fn prepaint(
@@ -371,12 +390,14 @@ impl Element for Selectable {
         &mut self,
         _: Option<&GlobalElementId>,
         _: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _: Bounds<Pixels>,
         _: &mut (),
         _: &mut (),
         window: &mut Window,
         cx: &mut App,
     ) {
+        // The text's own box, inside any padding.
+        let bounds = self.layout.bounds();
         for chip in &self.chips {
             paint_chip(&self.layout, &self.text, bounds, chip, window);
         }

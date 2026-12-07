@@ -12,8 +12,8 @@ use std::{
 
 use gpui::{
     Anchor, AnyElement, App, AppContext as _, BorrowAppContext as _, Bounds, ClickEvent,
-    ClipboardItem, Context, CursorStyle, DispatchPhase, Div, DragMoveEvent, ElementId, Entity,
-    ExternalPaths, FocusHandle, Focusable, FollowMode, FontWeight, Global, Hsla,
+    ClipboardItem, Context, CursorStyle, DefiniteLength, DispatchPhase, Div, DragMoveEvent, Edges,
+    ElementId, Entity, ExternalPaths, FocusHandle, Focusable, FollowMode, FontWeight, Global, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point,
     Render, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
@@ -378,6 +378,48 @@ fn is_pressable(node: &t::Node) -> bool {
     })
 }
 
+/// The padding of a box (a tool's output, a diff line) whose only child is
+/// selectable text, for the text to take as its own: a drag that starts in
+/// that margin then selects from the nearest character instead of missing.
+/// `None` when it has none, or isn't such a box: inside something pressed,
+/// scrolling (its padding is where its content scrolls), with hover styles,
+/// or around text with styles or handlers of its own.
+fn moved_padding(tree: &Tree, node: &t::Node, pressable: bool) -> Option<Edges<DefiniteLength>> {
+    let [child] = node.children.as_slice() else { return None };
+    // Only bare text: one with box styles of its own (a fill, a width) would
+    // have the padding moved inside them, and a clickable or haloed one
+    // isn't drawn as selectable text to take it.
+    let child = &tree.nodes[*child as usize];
+    let is_text = matches!(child.kind, t::NodeKind::Text(_))
+        && child.style.is_empty()
+        && child.hover.is_empty()
+        && child.on.is_empty();
+    let scrolls = node
+        .style
+        .iter()
+        .any(|s| matches!(s, t::Style::ScrollY | t::Style::ScrollX | t::Style::ScrollXOnly));
+    // Hover styles could pad the box again.
+    let plain = matches!(node.kind, t::NodeKind::Container) && node.hover.is_empty();
+    if !plain || !is_text || pressable || scrolls {
+        return None;
+    }
+    let mut pad = Edges::<f32>::default();
+    for style in &node.style {
+        match *style {
+            t::Style::P(v) => pad = Edges::all(v),
+            t::Style::Px(v) => (pad.left, pad.right) = (v, v),
+            t::Style::Py(v) => (pad.top, pad.bottom) = (v, v),
+            t::Style::Pt(v) => pad.top = v,
+            t::Style::Pr(v) => pad.right = v,
+            t::Style::Pb(v) => pad.bottom = v,
+            t::Style::Pl(v) => pad.left = v,
+            _ => {}
+        }
+    }
+    let none = pad.top == 0. && pad.right == 0. && pad.bottom == 0. && pad.left == 0.;
+    (!none).then(|| pad.map(|&v| px(v).into()))
+}
+
 fn handler_of(node: &t::Node, event: t::EventKind) -> Option<usize> {
     node.on.iter().position(|h| h.event == event)
 }
@@ -578,6 +620,9 @@ struct Inherited {
     pressable: bool,
     /// The box the node is in, as far as its size goes (see [`sized_in`]).
     around: Around,
+    /// Padding the box around this text moved into it (see
+    /// [`moved_padding`]): for its parent's only child, not passed further.
+    text_pad: Option<Edges<DefiniteLength>>,
 }
 
 /// The box a node is laid out in, as far as whether the node's own size is
@@ -1155,6 +1200,7 @@ impl PluginView {
         }) {
             inherited.color = Some(color);
         }
+        let text_pad = inherited.text_pad.take();
         inherited.pressable |= is_pressable(node);
         // A slot fills the box it's in: whether that box's size is set by
         // the layout decides whether the view in it can be cached.
@@ -1179,6 +1225,10 @@ impl PluginView {
         }
 
         let mut el = self.base(tree, ix, Part::Whole, pos, &mut inherited, cx);
+        inherited.text_pad = moved_padding(tree, node, inherited.pressable);
+        if inherited.text_pad.is_some() {
+            el = el.p_0();
+        }
         if let Some(id) = &node.id {
             el = self.webview(el, id, window, cx);
         }
@@ -1217,7 +1267,11 @@ impl PluginView {
                 };
                 // All text selects, but in a control (`sel_text` asks for it there too).
                 let selectable = spec.selectable || !inherited.pressable;
-                el = if selectable { el.child(sel.text(text)) } else { el.child(text) };
+                el = match (selectable, text_pad) {
+                    (true, Some(pad)) => el.child(sel.text(text).padded(pad)),
+                    (true, None) => el.child(sel.text(text)),
+                    (false, _) => el.child(text),
+                };
             }
             t::NodeKind::Markdown(source) | t::NodeKind::WebMarkdown(source) => {
                 let web = matches!(node.kind, t::NodeKind::WebMarkdown(_));
@@ -5245,6 +5299,48 @@ mod tests {
         assert!(
             tree.prepared[2].id.is_none() && matches!(tree.prepared[2].content, Content::Nothing)
         );
+    }
+
+    /// A box around one piece of text (a tool's output) gives the text its
+    /// padding, so a drag from its margin selects; nothing else does.
+    #[test]
+    fn a_padded_box_around_text_gives_the_text_its_padding() {
+        use gpui::{Edges, px};
+        let text = || {
+            let spec = t::TextSpec { content: "out".into(), selectable: true };
+            node(t::NodeKind::Text(spec), None, Vec::new())
+        };
+        let boxed = |style: Vec<t::Style>, children: Vec<u32>| t::Node {
+            style,
+            children,
+            ..node(t::NodeKind::Container, None, Vec::new())
+        };
+        let moved = |nodes: Vec<t::Node>, pressable: bool| {
+            let tree = Tree::new(nodes).ok().flatten().expect("a tree");
+            moved_padding(&tree, &tree.nodes[tree.root()], pressable)
+        };
+        let s = t::Style::Px(12.);
+        let block = vec![t::Style::P(4.), s.clone(), t::Style::Pb(9.)];
+        let want = Edges { top: px(4.), right: px(12.), bottom: px(9.), left: px(12.) };
+        assert_eq!(
+            moved(vec![text(), boxed(block, vec![0])], false),
+            Some(want.map(|&v| v.into()))
+        );
+        assert_eq!(moved(vec![text(), boxed(vec![s.clone()], vec![0])], true), None, "a button");
+        assert_eq!(moved(vec![text(), boxed(vec![], vec![0])], false), None, "no padding");
+        let scrolls = vec![s.clone(), t::Style::ScrollY];
+        assert_eq!(moved(vec![text(), boxed(scrolls, vec![0])], false), None, "it scrolls");
+        let two = boxed(vec![s.clone()], vec![0, 1]);
+        assert_eq!(moved(vec![text(), text(), two], false), None, "two children");
+        let tag = t::Node { style: vec![t::Style::Bg(t::Color::Token("accent".into()))], ..text() };
+        assert_eq!(moved(vec![tag, boxed(vec![s.clone()], vec![0])], false), None, "a fill");
+        let click = t::Handler { event: t::EventKind::Click, action: "open".into() };
+        let link = t::Node { on: vec![click], ..text() };
+        assert_eq!(moved(vec![link, boxed(vec![s.clone()], vec![0])], false), None, "clickable");
+        let hover = t::Node { hover: vec![t::Style::P(2.)], ..boxed(vec![s.clone()], vec![0]) };
+        assert_eq!(moved(vec![text(), hover], false), None, "hover styles");
+        let inner = boxed(vec![], vec![0]);
+        assert_eq!(moved(vec![text(), inner, boxed(vec![s], vec![1])], false), None, "not text");
     }
 
     #[test]

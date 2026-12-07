@@ -558,7 +558,7 @@ pub(super) fn render(table: &Rc<Table>, ctx: &mut Ctx<'_>) -> AnyElement {
         .flex()
         .w_full()
         .overflow_x_scroll()
-        // As for code blocks: a vertical wheel scrolls the conversation, not this.
+        // A vertical wheel scrolls the conversation, not this.
         .restrict_scroll_to_axis()
         .border_1()
         .border_color(theme::border())
@@ -998,6 +998,36 @@ mod tests {
             drawn.into_iter().map(|(key, bounds)| (state.texts[&key].to_string(), bounds)).collect()
         };
         (cells, state)
+    }
+
+    /// A code block wraps its long lines rather than running past the
+    /// pane, and a press anywhere in it (its margin, beside a short line)
+    /// starts a selection at the nearest character instead of missing.
+    #[test]
+    fn code_blocks_wrap_and_their_margins_select() {
+        // Wider than the pane, but short enough to show whole in its 200 high box.
+        let long = "word ".repeat(30);
+        let markdown = format!("```\nshort\n{long}\n```");
+        let (drawn, state) = draw_in(px(400.), &markdown, 0., None);
+        let (text, bounds) = &drawn[0];
+        assert!(text.starts_with("short\n"));
+        assert!(bounds.right() <= px(400.), "it fits the pane: {bounds:?}");
+        assert!(bounds.size.height > px(60.), "the long line wraps: {bounds:?}");
+        assert!(bounds.bottom() < px(200.), "it all shows: {bounds:?}");
+        let state = state.borrow();
+        let first_line = bounds.top() + px(12.);
+        let margin = state.hit(point(bounds.left() + px(2.), first_line));
+        assert_eq!(margin.map(|p| p.offset), Some(0), "the left margin starts the line");
+        let beside = state.hit(point(bounds.right() - px(20.), first_line));
+        assert_eq!(beside.map(|p| p.offset), Some(5), "beside a short line is its end");
+        // Above "ort" in the top margin: that column of the first line, not
+        // the block's start.
+        let above =
+            state.hit(point(bounds.left() + px(12.) + px(7.5) * 3.5, bounds.top() + px(2.)));
+        assert!(above.is_some_and(|p| (2..=4).contains(&p.offset)), "{above:?}");
+        // Below the last line: that line, not the block's end.
+        let below = state.hit(point(bounds.left() + px(14.), bounds.bottom() - px(2.)));
+        assert!(below.is_some_and(|p| p.offset < text.len()), "{below:?}");
     }
 
     /// Text a box clips can't be pressed: past the clip, a press goes to

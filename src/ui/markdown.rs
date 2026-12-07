@@ -1319,30 +1319,19 @@ fn render_code(lang: Option<&str>, text: &SharedString, ctx: &mut Ctx<'_>) -> An
                 .child(lang.unwrap_or("text").to_owned())
                 .child(copy_button(ctx.next_id(), text.clone())),
         )
+        // Long lines wrap at the block's edge, so all of it shows.
         .child(
             div()
-                .id(ctx.next_id())
-                .flex()
-                .overflow_x_scroll()
-                // Without this, GPUI turns a vertical wheel over a block that
-                // only scrolls sideways into a sideways scroll, so scrolling
-                // the conversation past a code block would slide it too.
-                .restrict_scroll_to_axis()
-                .px_3()
-                .py_2()
                 .font_family(fonts::mono())
                 .text_size(fonts::scaled_mono(12.5))
                 .line_height(relative(1.5))
                 .text_color(theme::text())
-                // `flex_none` sizes the text to its longest line, so the scroll
-                // container has something wider than itself to scroll.
-                .child(
-                    div()
-                        .flex_none()
-                        .min_w_full()
-                        .whitespace_nowrap()
-                        .child(code_text(lang, text, ctx)),
-                ),
+                .child(code_text(lang, text, ctx).padded(gpui::Edges {
+                    top: gpui::rems(0.5).into(),
+                    bottom: gpui::rems(0.5).into(),
+                    left: gpui::rems(0.75).into(),
+                    right: gpui::rems(0.75).into(),
+                })),
         )
         .into_any_element()
 }
