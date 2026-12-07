@@ -96,10 +96,13 @@ is one.
    whose text points elsewhere, or a stream of pings that never reads. The
    app must hang up and say why in its own words.
 
-3. **Install and open the app:**
+3. **Install, clear and open the app.** Always clear it first: an image
+   booted without `-read-only` keeps whatever a past run paired it with,
+   which may be a real computer, and its name would show in screenshots.
 
    ```sh
    adb install -r app/build/outputs/apk/debug/app-debug.apk
+   adb shell pm clear com.halicarnassus.android
    adb shell am start -n com.halicarnassus.android/.MainActivity
    ```
 
