@@ -46,7 +46,8 @@ const USAGE_TIMEOUT: &str = "usage-timeout:";
 const USAGE_TIMEOUT_MS: u32 = 30_000;
 /// `get_usage`'s control request id.
 const GET_USAGE_REQUEST: &str = "get_usage_1";
-/// The allowance source this plugin publishes (`hal_sdk::allowance`).
+/// The allowance sources this plugin publishes (`hal_sdk::allowance`):
+/// `claude:<account id>`, one per account.
 const SOURCE: &str = "claude";
 /// The CLI's auto-compact window, in tokens (`settings::AUTO_COMPACT`).
 const AUTO_COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
@@ -90,6 +91,42 @@ struct Sess {
 }
 persist!(Sess { offset, next_request, prep, held, deferred, relaunch, restarting });
 
+/// One account's usage: the check running now, the last report and when it
+/// was read (Unix seconds), and why the last check failed.
+#[derive(Default)]
+struct AccountUsage {
+    run: Option<UsageRun>,
+    report: Option<(usage::Report, u64)>,
+    error: Option<String>,
+}
+
+/// The allowance source id for account `id`.
+fn source_id(id: &str) -> String {
+    format!("{SOURCE}:{id}")
+}
+
+/// `account`'s allowance as readers should see it: `base` (what's
+/// published now) with its reading, labelled with the account's name.
+fn account_source(
+    account: &accounts::Account,
+    base: Option<&Source>,
+    usage: Option<&AccountUsage>,
+) -> Source {
+    let id = source_id(&account.id);
+    let base = base.cloned().unwrap_or_else(|| Source::new(&id, "claude", "direct"));
+    let mut source = match usage.and_then(|u| u.report.as_ref()) {
+        Some((report, at)) => report.source(base, *at),
+        None => base,
+    };
+    source.account = Some(account.name.clone());
+    if usage.is_some_and(|u| u.run.is_some()) {
+        source.state = allowance::State::Refreshing;
+    } else if let Some(err) = usage.and_then(|u| u.error.as_ref()) {
+        source.state = allowance::State::Error(err.clone());
+    }
+    source
+}
+
 #[derive(Default)]
 struct Claude {
     enabled: bool,
@@ -99,20 +136,14 @@ struct Claude {
     /// Readers of each session's output (a fresh instance starts them at
     /// [`Sess::offset`]).
     lines: BTreeMap<String, process::Lines>,
-    /// The usage check running now.
-    usage_proc: Option<UsageRun>,
     /// The number of the last usage check's process.
     usage_seq: u64,
-    /// The config folder the usage was read from, as the app writes it.
-    usage_account: Option<String>,
     /// The allowance published from `usage`, and the reset attempts.
     allowance: Emitter,
-    /// The last usage report read, and when (Unix seconds).
-    usage: Option<(usage::Report, u64)>,
-    /// Why the last usage check failed.
-    usage_error: Option<String>,
-    /// The `CLAUDE_CONFIG_DIR` the cached usage belongs to.
-    usage_dir: String,
+    /// Each account's usage, by account id.
+    usage: BTreeMap<String, AccountUsage>,
+    /// The default account's folder, which models are probed in.
+    default_dir: String,
     /// Where generated plugins for imported skills go
     /// (`<data>/claude-imports`).
     imports_base: Option<String>,
@@ -478,8 +509,9 @@ impl Claude {
 
     // ---- Usage allowance ----------------------------------------------------------
 
-    fn stop_usage(&mut self) {
-        if let Some(run) = self.usage_proc.take() {
+    /// Stop account `id`'s usage check, if one is running.
+    fn stop_usage(&mut self, id: &str) {
+        if let Some(run) = self.usage.get_mut(id).and_then(|u| u.run.take()) {
             process::kill(run.id());
             process::forget(run.id());
         }
@@ -491,30 +523,40 @@ impl Claude {
         format!("{USAGE_PROC}{}", self.usage_seq)
     }
 
-    /// Read the allowance again, unless a read is under way already: Settings,
-    /// the Usage pane and the phone share it.
-    fn refresh_usage(&mut self) {
-        if self.usage_proc.is_none() {
-            self.fetch_usage();
-        }
+    /// The account whose usage check runs as process `proc`.
+    fn usage_owner(&self, proc: &str) -> Option<String> {
+        self.usage
+            .iter()
+            .find(|(_, u)| u.run.as_ref().is_some_and(|r| r.id() == proc))
+            .map(|(id, _)| id.clone())
     }
 
-    /// Ask a short-lived `claude` for `get_usage` (falling back to `/usage`)
-    /// in the default account's folder, [`Self::usage_dir`]
-    /// (`provider::claude_command` sets `CLAUDE_CONFIG_DIR`).
-    fn fetch_usage(&mut self) {
-        self.stop_usage();
-        self.usage_error = None;
-        if self.enabled {
-            self.usage_account = Some(self.usage_dir.clone());
-            self.start_get_usage();
+    /// Read the allowance again for every account (or the one whose source
+    /// is `source`), skipping those with a read under way already: Settings,
+    /// the Usage pane and the phone share them.
+    fn refresh_usage(&mut self, source: Option<&str>) {
+        if !self.enabled {
+            return;
+        }
+        for account in accounts::Accounts::load().list {
+            if source.is_some_and(|s| s != source_id(&account.id)) {
+                continue;
+            }
+            if self.usage.get(&account.id).is_none_or(|u| u.run.is_none()) {
+                self.usage.entry(account.id.clone()).or_default().error = None;
+                self.start_get_usage(&account.id);
+            }
         }
         self.publish_allowance();
     }
 
-    fn start_get_usage(&mut self) {
+    /// Ask a short-lived `claude` for `get_usage` (falling back to `/usage`)
+    /// in account `account`'s folder (`provider::claude_command_with` sets
+    /// `CLAUDE_CONFIG_DIR`).
+    fn start_get_usage(&mut self, account: &str) {
         let id = self.next_usage_id();
-        let cmd = provider::claude_command(
+        let cmd = provider::claude_command_with(
+            &provider::Prefs::for_account(Some(account)),
             [
                 "-p",
                 "--input-format",
@@ -528,8 +570,9 @@ impl Claude {
             .into(),
             None,
         );
+        let usage = self.usage.entry(account.to_owned()).or_default();
         if let Err(err) = Spawn::new(cmd).cwd("/tmp").start(&id) {
-            self.usage_error = Some(format!("Couldn't run Claude Code: {err}"));
+            usage.error = Some(format!("Couldn't run Claude Code: {err}"));
             return;
         }
         let s = |text: &str| Value::String(text.to_owned());
@@ -544,36 +587,38 @@ impl Claude {
             host::log(&format!("[claude] get_usage: {err}"));
             process::kill(&id);
             process::forget(&id);
-            return self.start_usage_text();
+            return self.start_usage_text(account);
         }
         host::set_timer(USAGE_TIMEOUT_MS, &format!("{USAGE_TIMEOUT}{id}"));
-        self.usage_proc =
-            Some(UsageRun::Structured { lines: process::Lines::from_offset(&id, 0), id });
+        usage.run = Some(UsageRun::Structured { lines: process::Lines::from_offset(&id, 0), id });
     }
 
     /// The fallback: `claude -p /usage --output-format json
     /// --no-session-persistence`, parsed as text.
-    fn start_usage_text(&mut self) {
-        self.stop_usage();
+    fn start_usage_text(&mut self, account: &str) {
+        self.stop_usage(account);
         let id = self.next_usage_id();
-        let cmd = provider::claude_command(
+        let cmd = provider::claude_command_with(
+            &provider::Prefs::for_account(Some(account)),
             ["-p", "/usage", "--output-format", "json", "--no-session-persistence"]
                 .map(str::to_owned)
                 .into(),
             None,
         );
+        let usage = self.usage.entry(account.to_owned()).or_default();
         if let Err(err) = Spawn::new(cmd).cwd("/tmp").start(&id) {
-            self.usage_error = Some(format!("Couldn't run Claude Code: {err}"));
+            usage.error = Some(format!("Couldn't run Claude Code: {err}"));
             return;
         }
         process::close_stdin(&id);
-        self.usage_proc = Some(UsageRun::Text { out: Output::new(&id), id, buf: String::new() });
+        usage.run = Some(UsageRun::Text { out: Output::new(&id), id, buf: String::new() });
     }
 
     /// A usage check's process wrote something.
     fn usage_output(&mut self, id: &str) {
-        let answer = match &mut self.usage_proc {
-            Some(UsageRun::Structured { id: current, lines }) if current == id => {
+        let Some(account) = self.usage_owner(id) else { return };
+        let answer = match self.usage.get_mut(&account).and_then(|u| u.run.as_mut()) {
+            Some(UsageRun::Structured { lines, .. }) => {
                 lines.read().iter().filter_map(|l| Value::parse(l.trim())).find_map(|v| {
                     let response = v.get("response")?;
                     (v.get("type")?.as_str()? == "control_response"
@@ -585,16 +630,16 @@ impl Claude {
                         })
                 })
             }
-            Some(UsageRun::Text { id: current, out, buf }) if current == id => {
+            Some(UsageRun::Text { out, buf, .. }) => {
                 buf.push_str(&out.read_string());
                 return;
             }
-            _ => return,
+            None => return,
         };
         match answer {
-            Some(Some(report)) => self.usage_read(report),
+            Some(Some(report)) => self.usage_read(&account, report),
             // Refused (an older CLI) or not understood: ask `/usage`.
-            Some(None) => self.start_usage_text(),
+            Some(None) => self.start_usage_text(&account),
             None => return,
         }
         self.publish_allowance();
@@ -602,82 +647,73 @@ impl Claude {
 
     fn usage_exited(&mut self, id: &str, code: Option<i32>) {
         self.usage_output(id);
-        match self.usage_proc.take() {
-            Some(UsageRun::Structured { id: current, .. }) if current == id => {
-                self.start_usage_text();
-                self.publish_allowance();
-            }
-            Some(UsageRun::Text { id: current, mut out, mut buf }) if current == id => {
-                buf.push_str(&out.read_string());
-                match usage::parse(&buf) {
-                    Some(Ok(report)) => self.usage_read(report),
-                    Some(Err(err)) => self.usage_error = Some(err),
-                    None => self.usage_error = Some(usage::failure(&buf, code)),
+        if let Some(account) = self.usage_owner(id) {
+            let usage = self.usage.entry(account.clone()).or_default();
+            match usage.run.take() {
+                Some(UsageRun::Structured { .. }) => self.start_usage_text(&account),
+                Some(UsageRun::Text { mut out, mut buf, .. }) => {
+                    buf.push_str(&out.read_string());
+                    match usage::parse(&buf) {
+                        Some(Ok(report)) => self.usage_read(&account, report),
+                        Some(Err(err)) => usage.error = Some(err),
+                        None => usage.error = Some(usage::failure(&buf, code)),
+                    }
                 }
-                self.publish_allowance();
+                None => {}
             }
-            other => self.usage_proc = other,
+            self.publish_allowance();
         }
         process::forget(id);
     }
 
     /// `get_usage` didn't answer in time: ask `/usage`.
     fn usage_timed_out(&mut self, id: &str) {
-        if matches!(&self.usage_proc, Some(UsageRun::Structured { id: current, .. }) if current == id)
+        if let Some(account) = self.usage_owner(id)
+            && matches!(self.usage[&account].run, Some(UsageRun::Structured { .. }))
         {
-            self.start_usage_text();
+            self.start_usage_text(&account);
             self.publish_allowance();
         }
     }
 
-    fn usage_read(&mut self, report: usage::Report) {
-        self.stop_usage();
-        self.usage = Some((report, host::now()));
-        self.usage_error = None;
+    fn usage_read(&mut self, account: &str, report: usage::Report) {
+        self.stop_usage(account);
+        let usage = self.usage.entry(account.to_owned()).or_default();
+        usage.report = Some((report, host::now()));
+        usage.error = None;
     }
 
     // ---- The published allowance ----------------------------------------------------
 
-    /// The allowance as readers should see it now; `None` while Claude Code
-    /// is off. Its account is the config folder it was read from.
-    fn allowance_source(&self) -> Option<Source> {
-        if !self.enabled {
-            return None;
-        }
-        let account = self.usage_account.clone();
-        // Another folder's reading isn't this one's.
-        let base = self
-            .allowance
-            .current(SOURCE)
-            .filter(|s| account.is_none() || s.account == account)
-            .cloned()
-            .unwrap_or_else(|| Source::new(SOURCE, "claude", "direct"));
-        let mut source = match &self.usage {
-            Some((report, at)) => report.source(base, *at),
-            None => base,
-        };
-        if account.is_some() {
-            source.account = account;
-        }
-        if self.usage_proc.is_some() {
-            source.state = allowance::State::Refreshing;
-        } else if let Some(err) = &self.usage_error {
-            source.state = allowance::State::Error(err.clone());
-        }
-        Some(source)
-    }
-
-    /// Publish the allowance (or withdraw it while Claude Code is off).
+    /// Publish one source per account (withdrawing those of accounts that
+    /// are gone), or withdraw them all while Claude Code is off.
     fn publish_allowance(&mut self) {
-        let account = self.allowance.current(SOURCE).and_then(|s| s.account.clone());
-        match self.allowance_source() {
-            Some(source) => {
-                let account = source.account.clone().or(account);
-                // Claude tracks no attempts (its offer is external): nothing
-                // for a reading to settle.
-                self.allowance.publish(source, account.as_deref(), None);
-            }
-            None => self.allowance.withdraw(SOURCE),
+        let list = if self.enabled { accounts::Accounts::load().list } else { Vec::new() };
+        let ids: Vec<String> = list.iter().map(|a| a.id.clone()).collect();
+        let gone: Vec<String> = self.usage.keys().filter(|id| !ids.contains(id)).cloned().collect();
+        for id in gone {
+            self.stop_usage(&id);
+            self.usage.remove(&id);
+        }
+        let wanted: Vec<String> = ids.iter().map(|id| source_id(id)).collect();
+        let stale: Vec<String> = self
+            .allowance
+            .sources()
+            .map(|s| s.id.clone())
+            .filter(|id| !wanted.contains(id))
+            .collect();
+        for id in stale {
+            self.allowance.withdraw(&id);
+        }
+        for account in &list {
+            let source = account_source(
+                account,
+                self.allowance.current(&source_id(&account.id)),
+                self.usage.get(&account.id),
+            );
+            // Claude tracks no attempts (its offer is external): nothing
+            // for a reading to settle.
+            self.allowance.publish(source, Some(&account.id), None);
         }
     }
 
@@ -689,9 +725,7 @@ impl Claude {
     ) -> Result<(), String> {
         match request {
             allowance::Request::Refresh { source } => {
-                if self.enabled && source.is_none_or(|s| s == SOURCE) {
-                    self.refresh_usage();
-                }
+                self.refresh_usage(source.as_deref());
                 Ok(())
             }
             // An external offer: open Claude Code's own `/limit-reset`
@@ -700,20 +734,21 @@ impl Claude {
             // the attempt id and revision don't matter.
             allowance::Request::Reset { source, offer, .. } => {
                 allowance_emit::authorize_reset(caller)?;
-                if source != SOURCE {
+                let accounts = accounts::Accounts::load();
+                let Some(account) = accounts.list.iter().find(|a| source_id(&a.id) == source)
+                else {
                     return Err(format!("There's no allowance {source} here."));
-                }
+                };
                 if !self.enabled {
                     return Err("Claude Code is off.".to_owned());
                 }
-                let offered = self.allowance.current(SOURCE).and_then(|s| s.resets.as_ref());
+                let offered = self.allowance.current(&source).and_then(|s| s.resets.as_ref());
                 let offered = offered.and_then(|r| r.offers.iter().find(|o| o.id == offer));
                 if !offered.is_some_and(|o| o.kind == OfferKind::External && o.usable_now) {
                     return Err("There's no such offer now.".to_owned());
                 }
-                let folder = provider::Prefs::current().config_dir;
                 let mut args = vec![LIMIT_RESET_TITLE.to_owned()];
-                args.extend(limit_reset_args(&folder, &host::home_dir()));
+                args.extend(limit_reset_args(&account.dir, &host::home_dir()));
                 host::call_plugin("hal.terminal", "run", &args);
                 Ok(())
             }
@@ -764,7 +799,7 @@ impl Plugin for Claude {
         self.settings.compact.load();
         self.sessions = session::load(SESSIONS).unwrap_or_default();
         self.allowance = Emitter::load();
-        self.usage_dir = provider::Prefs::current().config_dir;
+        self.default_dir = provider::Prefs::current().config_dir;
         accounts::Accounts::load().publish();
         self.imports_base = Some(format!("{}/claude-imports", host::app_info().data_dir))
             .filter(|base| base.starts_with('/') && !base.contains("/../"));
@@ -824,13 +859,14 @@ impl Plugin for Claude {
             return;
         }
         if self.settings.handle(&event) {
-            // Another default account: its models and allowance.
+            // Another default account: its models.
             let current = provider::Prefs::current().config_dir;
-            if self.usage_dir != current {
-                self.usage_dir = current;
+            if self.default_dir != current {
+                self.default_dir = current;
                 self.config_changed();
-                self.fetch_usage();
             }
+            // Accounts added, renamed or removed: their sources.
+            self.publish_allowance();
         }
     }
 
@@ -947,6 +983,39 @@ mod tests {
             utility_text(r#"{"type":"result","is_error":true,"result":"Login failed"}"#),
             None
         );
+    }
+
+    #[test]
+    fn each_account_has_its_own_source_named_after_it() {
+        let account = |id: &str, name: &str| accounts::Account {
+            id: id.into(),
+            name: name.into(),
+            ..accounts::Account::default()
+        };
+        let (main, work) = (account("main", "Main"), account("work", "Work"));
+        let stub = account_source(&main, None, None);
+        assert_eq!((stub.id.as_str(), stub.provider.as_str()), ("claude:main", "claude"));
+        assert_eq!(stub.account.as_deref(), Some("Main"));
+        assert_eq!(stub.state, allowance::State::Idle);
+
+        let text = r#"{"type":"result","result":"Current session: 63% used\nCurrent week (all models): 10% used"}"#;
+        let report = match usage::parse(text) {
+            Some(Ok(report)) => report,
+            other => panic!("the usage text didn't parse: {other:?}"),
+        };
+        let read = AccountUsage { report: Some((report, 100)), ..AccountUsage::default() };
+        let source = account_source(&work, None, Some(&read));
+        assert_eq!(source.id, "claude:work");
+        assert_eq!(source.account.as_deref(), Some("Work"));
+        assert_eq!(source.fetched_at, Some(100));
+        assert_eq!(source.state, allowance::State::Ok);
+        assert!(source.tightest().is_some());
+
+        // A failed check keeps the reading it had and says why.
+        let failed = AccountUsage { error: Some("no".into()), ..AccountUsage::default() };
+        let source = account_source(&work, Some(&source), Some(&failed));
+        assert_eq!(source.state, allowance::State::Error("no".into()));
+        assert_eq!(source.fetched_at, Some(100));
     }
 
     #[test]

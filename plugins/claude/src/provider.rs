@@ -271,7 +271,6 @@ impl Claude {
             for id in std::mem::take(&mut self.discovery.probes).into_keys() {
                 process::kill(&id);
             }
-            self.stop_usage();
         }
         self.publish();
         self.publish_allowance();
@@ -282,12 +281,6 @@ impl Claude {
         for id in std::mem::take(&mut self.discovery.probes).into_keys() {
             process::kill(&id);
         }
-        // Another folder: another account, whose allowance isn't read yet.
-        self.stop_usage();
-        self.usage = None;
-        self.usage_error = None;
-        self.usage_account = Some(self.usage_dir.clone());
-        self.publish_allowance();
         self.discovery.catalog.clear();
         self.discovery.version = None;
         self.discovery.probed = false;
