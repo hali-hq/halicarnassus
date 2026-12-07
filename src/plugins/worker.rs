@@ -32,8 +32,8 @@
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -72,6 +72,33 @@ const TURN_BUDGET: Duration = Duration::from_millis(4);
 /// Events one worker may have on their way to its plugin before
 /// `worker-emit` waits for some to be delivered.
 const MAX_PENDING: usize = 256;
+
+/// How often a worker waiting in `worker-emit` checks whether it was
+/// stopped. Deliveries wake it as they happen.
+const STOP_CHECK: Duration = Duration::from_millis(100);
+
+/// A worker's events on their way to its plugin: `worker-emit` waits on it
+/// while [`MAX_PENDING`] are.
+#[derive(Default)]
+struct Pending {
+    count: Mutex<usize>,
+    delivered: Condvar,
+}
+
+impl Pending {
+    fn count(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.count.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// One was delivered (or dropped).
+    fn done(&self) {
+        let mut count = self.count();
+        *count -= 1;
+        if *count < MAX_PENDING {
+            self.delivered.notify_one();
+        }
+    }
+}
 
 /// The host functions a worker may call: none of them reads app state.
 /// Defined for workers in [`define_allowed`]; every other import traps.
@@ -119,7 +146,7 @@ pub struct WorkerSide {
     /// Its [`Handle::id`].
     id: u64,
     /// Its events not delivered yet (see [`MAX_PENDING`]).
-    pending: Arc<AtomicUsize>,
+    pending: Arc<Pending>,
     /// The capabilities its plugin had when the message it's handling was
     /// posted: the only ones its calls may use.
     pub allowed: Vec<&'static str>,
@@ -235,18 +262,25 @@ pub fn stop_all(host: &mut HostState) {
 pub fn emit(host: &mut HostState, message: String) {
     let Some(worker) = &mut host.worker else { return };
     let waiting = Instant::now();
-    while worker.pending.load(Ordering::Acquire) >= MAX_PENDING {
+    let mut pending = worker.pending.count();
+    while *pending >= MAX_PENDING {
         if worker.stop.load(Ordering::Acquire) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        pending = worker
+            .pending
+            .delivered
+            .wait_timeout(pending, STOP_CHECK)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
     }
     // The plugin was slow taking messages in, not the worker.
     worker.started += waiting.elapsed();
     if worker.stop.load(Ordering::Acquire) {
         return;
     }
-    worker.pending.fetch_add(1, Ordering::AcqRel);
+    *pending += 1;
+    drop(pending);
     let event = t::HostEvent::WorkerMessage((worker.name.clone(), message));
     let origin = worker.origin.clone();
     send(&host.plugin_id, worker.id, event, Some(worker.pending.clone()), origin);
@@ -359,7 +393,9 @@ impl Thread {
         if let Some(worker) = &mut store.data_mut().worker {
             worker.started = Instant::now();
         }
+        let running = super::runtime::Running::start();
         let bindings = wit::Plugin::instantiate(&mut store, &self.component, &linker)?;
+        drop(running);
         Ok(Live { store, bindings })
     }
 
@@ -372,7 +408,9 @@ impl Thread {
         }
         live.store.set_epoch_deadline(1);
         let started = Instant::now();
+        let running = super::runtime::Running::start();
         let result = live.bindings.call_worker(&mut live.store, &self.name, &job.message);
+        drop(running);
         let state = live.store.data_mut();
         state.usage.cpu += started.elapsed();
         state.usage.calls += 1;
@@ -495,7 +533,7 @@ struct Delivery {
     event: t::HostEvent,
     /// Its worker's undelivered events, counted down when this one is
     /// delivered or dropped.
-    pending: Option<Arc<AtomicUsize>>,
+    pending: Option<Arc<Pending>>,
     /// The remote view the message it answers was posted for: delivered as
     /// that view's.
     origin: Option<registry::RemoteOrigin>,
@@ -504,7 +542,7 @@ struct Delivery {
 impl Drop for Delivery {
     fn drop(&mut self) {
         if let Some(pending) = &self.pending {
-            pending.fetch_sub(1, Ordering::AcqRel);
+            pending.done();
         }
     }
 }
@@ -515,7 +553,7 @@ fn send(
     plugin: &str,
     worker: u64,
     event: t::HostEvent,
-    pending: Option<Arc<AtomicUsize>>,
+    pending: Option<Arc<Pending>>,
     origin: Option<registry::RemoteOrigin>,
 ) {
     let pump = PUMP.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -598,8 +636,8 @@ mod tests {
 
     #[test]
     fn a_delivery_counts_its_worker_down_however_it_ends() {
-        let pending = Arc::new(AtomicUsize::new(2));
-        let delivery = |pending: &Arc<AtomicUsize>| Delivery {
+        let pending = Arc::new(Pending { count: Mutex::new(2), delivered: Condvar::new() });
+        let delivery = |pending: &Arc<Pending>| Delivery {
             plugin: "p".into(),
             worker: 1,
             event: t::HostEvent::WorkerMessage(("w".into(), "m".into())),
@@ -613,7 +651,7 @@ mod tests {
         )]
         let mut queue = VecDeque::from([delivery(&pending)]);
         queue.clear();
-        assert_eq!(pending.load(Ordering::Acquire), 0);
+        assert_eq!(*pending.count(), 0);
     }
 
     #[test]

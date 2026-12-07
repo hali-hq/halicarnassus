@@ -5,7 +5,7 @@ use std::{
     collections::BTreeMap,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Condvar, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -37,6 +37,56 @@ const CALL_BUDGET_TICKS: u64 = 150;
 const INIT_BUDGET_TICKS: u64 = 500;
 /// How often the epoch ticks.
 const TICK: Duration = Duration::from_millis(10);
+
+/// WebAssembly runs with a deadline now, on any thread: how many. The epoch
+/// only ticks while there are some, so an idle app doesn't wake every tick.
+#[expect(
+    clippy::mutex_atomic,
+    reason = "the ticker parks on `RUNNING_CHANGED`, which needs the lock"
+)]
+static RUNNING: Mutex<usize> = Mutex::new(0);
+static RUNNING_CHANGED: Condvar = Condvar::new();
+
+/// Held while WebAssembly runs with an epoch deadline, so the epoch ticks.
+/// Deadlines count from when they're set, so a ticker that was parked
+/// doesn't shorten them.
+pub(super) struct Running(());
+
+impl Running {
+    #[must_use = "the epoch ticks only while it's held"]
+    pub(super) fn start() -> Self {
+        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        *running += 1;
+        let first = *running == 1;
+        drop(running);
+        if first {
+            // Every engine's ticker (tests start several runtimes).
+            RUNNING_CHANGED.notify_all();
+        }
+        Running(())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        *RUNNING.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+    }
+}
+
+/// Tick the epoch while anything runs ([`Running`]); park otherwise. Ends
+/// with the engine.
+fn tick(engine: &wasmtime::EngineWeak) {
+    loop {
+        let mut running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        while *running == 0 {
+            running = RUNNING_CHANGED.wait(running).unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(running);
+        std::thread::sleep(TICK);
+        let Some(engine) = engine.upgrade() else { return };
+        engine.increment_epoch();
+    }
+}
 
 /// The most WebAssembly memory one plugin instance may have. Built-ins use a
 /// few MB; this only stops a runaway one from taking the machine's memory.
@@ -620,13 +670,8 @@ impl Runtime {
         wit::Plugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state)?;
 
         // Drives call time limits.
-        let ticker = engine.clone();
-        std::thread::Builder::new().name("plugin-epoch".into()).spawn(move || {
-            loop {
-                std::thread::sleep(TICK);
-                ticker.increment_epoch();
-            }
-        })?;
+        let ticker = engine.weak();
+        std::thread::Builder::new().name("plugin-epoch".into()).spawn(move || tick(&ticker))?;
         Ok(Runtime { engine, linker })
     }
 
@@ -709,7 +754,9 @@ impl Runtime {
         store.limiter(|state| &mut state.usage);
         store.epoch_deadline_trap();
         store.set_epoch_deadline(INIT_BUDGET_TICKS);
+        let running = Running::start();
         let bindings = wit::Plugin::instantiate(&mut store, component, &self.linker);
+        drop(running);
         store.data_mut().app = AppPtr(std::ptr::null_mut());
         let bindings =
             bindings.map_err(|err| anyhow::anyhow!(describe_trap(&err, INIT_BUDGET_TICKS)))?;
@@ -791,7 +838,9 @@ impl Instance {
         self.store.data_mut().app = AppPtr(cx as *mut App);
         self.store.set_epoch_deadline(ticks);
         let started = Instant::now();
+        let running = Running::start();
         let result = f(&self.bindings, &mut self.store);
+        drop(running);
         let state = self.store.data_mut();
         state.app = AppPtr(std::ptr::null_mut());
         state.usage.cpu += started.elapsed();
@@ -856,6 +905,39 @@ fn budget_text(ticks: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A core module exporting `f`, which loops forever: `(loop (br 0))`.
+    const RUNAWAY: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // magic, version
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type: () -> ()
+        0x03, 0x02, 0x01, 0x00, // function 0 has type 0
+        0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00, // export "f"
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b, // code
+    ];
+
+    #[test]
+    fn a_runaway_call_is_stopped_though_the_ticker_was_parked() {
+        let rt = Runtime::new().expect("the runtime starts");
+        let module = wasmtime::Module::new(&rt.engine, RUNAWAY).expect("the module compiles");
+        // Nothing runs: the ticker parks.
+        std::thread::sleep(TICK * 3);
+        let mut store = Store::new(&rt.engine, ());
+        store.epoch_deadline_trap();
+        store.set_epoch_deadline(5);
+        let instance =
+            wasmtime::Instance::new(&mut store, &module, &[]).expect("the module instantiates");
+        let f = instance.get_typed_func::<(), ()>(&mut store, "f").expect("it exports f");
+        // On a thread, so a ticker that never ticks fails the test rather
+        // than hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _running = Running::start();
+            let _gone = tx.send(f.call(&mut store, ()));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(10)).expect("the loop was stopped");
+        let err = result.expect_err("the loop never ends on its own");
+        assert_eq!(err.downcast_ref::<wasmtime::Trap>(), Some(&wasmtime::Trap::Interrupt));
+    }
 
     #[test]
     fn timeouts_say_their_own_budget() {
