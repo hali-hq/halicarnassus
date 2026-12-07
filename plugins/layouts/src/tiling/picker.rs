@@ -5,6 +5,7 @@
 //! project's. What you pick shows in that pane, even if another pane or
 //! workspace shows it too.
 
+use hal_sdk::host::{RemoteShare, RemoteThread};
 use hal_sdk::scopes::{self, Tab};
 
 use super::*;
@@ -114,7 +115,10 @@ impl Tiling {
             self.pick_typed.forget();
         }
         let mut typed = std::mem::take(&mut self.pick_typed);
-        let scope = typed.input(text, || self.offer(pane, host::catalog(), &host::recent()).tabs);
+        let scope = typed.input(text, || {
+            let remote = self.remote_project_share();
+            self.offer(pane, host::catalog(), &host::recent(), remote.as_ref()).tabs
+        });
         self.pick_typed = typed;
         if let Some(scope) = scope {
             self.query = Some((pane, String::new()));
@@ -128,9 +132,16 @@ impl Tiling {
     }
 
     /// What pane `pane`'s picker offers from `catalog` (everything a pane can
-    /// show) in the tab it shows: in the Files tab, the files.
-    pub(super) fn offer(&self, pane: u32, catalog: Vec<CatalogItem>, recent: &[String]) -> Offer {
-        let catalog = self.pickable(catalog);
+    /// show) in the tab it shows: in the Files tab, the files. `remote`:
+    /// [`Tiling::remote_project_share`], read once by the caller.
+    pub(super) fn offer(
+        &self,
+        pane: u32,
+        catalog: Vec<CatalogItem>,
+        recent: &[String],
+        remote: Option<&RemoteProjectShare>,
+    ) -> Offer {
+        let catalog = self.pickable(catalog, remote);
         let tabs = scopes::tabs(
             (catalog.iter())
                 .filter(|i| usable(i))
@@ -223,9 +234,16 @@ impl Tiling {
     /// show it (it's one view, drawn in one pane). In a workspace on another
     /// computer that lets this Mac use its panels, that computer's panels in
     /// place of this Mac's.
-    pub(super) fn pickable(&self, mut catalog: Vec<CatalogItem>) -> Vec<CatalogItem> {
+    pub(super) fn pickable(
+        &self,
+        mut catalog: Vec<CatalogItem>,
+        remote: Option<&RemoteProjectShare>,
+    ) -> Vec<CatalogItem> {
         if self.sidebar_here() {
             catalog.retain(|i| i.entry.reference != SIDEBAR);
+        }
+        if let Some((project, share)) = remote {
+            with_remote_threads(&mut catalog, share, project);
         }
         if let Some(place) = self.computer_place()
             && let Ok(panels) = host::computer_panels(&place, "")
@@ -236,6 +254,29 @@ impl Tiling {
             }
         }
         catalog
+    }
+
+    /// This workspace's project on another computer (its qualified id) and
+    /// what that computer shares, as last heard: none for a local project,
+    /// no project, or a computer that isn't paired.
+    pub(super) fn remote_project_share(&self) -> Option<RemoteProjectShare> {
+        let project = self.project.as_deref().filter(|p| hal_sdk::is_remote(p))?;
+        let share = host::remote_threads(hal_sdk::remote::server_id(project)?)?;
+        Some((project.to_owned(), share))
+    }
+
+    /// Threads being worked on now (`util::live_threads`) among this
+    /// device's `threads` and, in a workspace about another computer's
+    /// project (`remote`), that project's threads.
+    pub(super) fn live_threads(
+        threads: &[ThreadSummary],
+        remote: Option<&RemoteProjectShare>,
+        now: u64,
+    ) -> Vec<String> {
+        let theirs = remote.into_iter().flat_map(|(project, share)| {
+            remote_project_threads(share, project).map(|t| &t.summary)
+        });
+        util::live_threads_in(threads.iter().chain(theirs), now)
     }
 
     /// The thread or project on another computer this workspace is about,
@@ -339,9 +380,10 @@ impl Tiling {
     /// Shift+Tab go to the next and previous tab.
     pub(super) fn picker_key(&mut self, pane: u32, key: &str) -> bool {
         let query = self.query_for(pane).to_owned();
-        let (recent, active, live, open) =
-            (host::recent(), active_ref(), live_now(), self.open_references());
-        let mut offer = self.offer(pane, host::catalog(), &recent);
+        let remote = self.remote_project_share();
+        let (recent, active, open) = (host::recent(), active_ref(), self.open_references());
+        let live = Self::live_threads(&host::threads(), remote.as_ref(), host::now());
+        let mut offer = self.offer(pane, host::catalog(), &recent, remote.as_ref());
         offer.no_project = offer.no_project && self.offers_new_chat(pane, &host::projects());
         let ranking =
             Ranking { recent: &recent, active: active.as_deref(), live: &live, open: &open };
@@ -408,9 +450,13 @@ impl Tiling {
         let id = pane.id;
         let query = self.query_for(id);
         let scope = self.scope_for(id);
-        let mut offer = self.offer(id, cx.catalog.clone(), cx.recent());
+        let remote = self.remote_project_share();
+        let mut offer = self.offer(id, cx.catalog.clone(), cx.recent(), remote.as_ref());
         offer.no_project = offer.no_project && self.offers_new_chat(id, cx.projects());
-        let rows = offer.rows(query, &cx.ranking(), scope);
+        let live = Self::live_threads(cx.threads(), remote.as_ref(), cx.now());
+        let ranking =
+            Ranking { recent: cx.recent(), active: cx.active(), live: &live, open: &cx.open };
+        let rows = offer.rows(query, &ranking, scope);
         let searching = !query.trim().is_empty();
         let now = cx.now();
         let mut list = div()
@@ -861,9 +907,67 @@ pub(super) fn last_active(threads: &[ThreadSummary], reference: &str, now: u64) 
     (thread.status != ThreadStatus::Running).then(|| util::ago(thread.updated_at, now))
 }
 
-/// Threads being worked on now (`util::live_threads`).
-pub(super) fn live_now() -> Vec<String> {
-    util::live_threads(&host::threads(), host::now())
+/// A paired computer's project (its qualified id) and what that computer
+/// shares ([`Tiling::remote_project_share`]).
+pub(super) type RemoteProjectShare = (String, RemoteShare);
+
+/// `project`'s threads (a paired computer's project, qualified) in what its
+/// computer shares.
+fn remote_project_threads<'a>(
+    share: &'a RemoteShare,
+    project: &'a str,
+) -> impl Iterator<Item = &'a RemoteThread> {
+    share.threads.iter().filter(move |t| t.project == project)
+}
+
+/// `catalog` with the threads of `project` (a paired computer's project,
+/// qualified) from its computer's `share`, which the host's catalog (this
+/// device's threads) doesn't list. They go first, most recently updated
+/// first, since the workspace is about them.
+pub(super) fn with_remote_threads(
+    catalog: &mut Vec<CatalogItem>,
+    share: &RemoteShare,
+    project: &str,
+) {
+    let name = (share.projects.iter())
+        .find(|p| p.id == project)
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| project.rsplit('/').next().unwrap_or(project).to_owned());
+    let mut threads: Vec<&RemoteThread> = remote_project_threads(share, project).collect();
+    threads.sort_by_key(|t| std::cmp::Reverse(t.summary.updated_at));
+    let items: Vec<CatalogItem> = threads
+        .into_iter()
+        .map(|t| remote_thread_item(&t.summary, &name))
+        .filter(|item| !catalog.iter().any(|i| i.entry.reference == item.entry.reference))
+        .collect();
+    catalog.splice(0..0, items);
+}
+
+/// A catalog entry for a paired computer's thread, as the host lists its own.
+fn remote_thread_item(thread: &ThreadSummary, project_name: &str) -> CatalogItem {
+    let running = thread.status == ThreadStatus::Running;
+    let status = if thread.pending_question {
+        Some((StatusKind::Question, "Waiting for your answer"))
+    } else if thread.needs_input {
+        Some((StatusKind::Attention, "Waiting for you"))
+    } else if running {
+        Some((StatusKind::Working, "Working"))
+    } else {
+        None
+    };
+    CatalogItem {
+        plugin: "hal".into(),
+        entry: CatalogEntry {
+            reference: Ref::thread(thread.id.as_str()).as_string(),
+            title: thread.title.clone().unwrap_or_else(|| "New thread".into()),
+            icon: Some("message".into()),
+            detail: Some(project_name.to_owned()),
+            busy: running,
+            status: status.map(|(kind, label)| EntryStatus { kind, label: label.into() }),
+            keywords: Vec::new(),
+            resolves_in_place: false,
+        },
+    }
 }
 
 /// What a picker ranks its catalog by.

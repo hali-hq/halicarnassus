@@ -99,6 +99,8 @@ pub struct Workspaces {
     sent_offscreen: Option<Vec<String>>,
     /// What was last published on [`panes::KEPT_CHANNEL`].
     sent_kept: Option<Vec<String>>,
+    /// What was last published on [`hal_sdk::workspace::IDS_CHANNEL`].
+    sent_ids: Option<Vec<u32>>,
     /// What was last sent with `set_workspace_context`: (project, thread).
     sent_context: Option<(Option<String>, Option<String>)>,
     /// Terminal references a thread's removal dropped, sorted, until
@@ -241,6 +243,7 @@ impl Workspaces {
             mover: None,
             sent_offscreen: None,
             sent_kept: None,
+            sent_ids: None,
             sent_context: None,
             released: Vec::new(),
             released_overflow_logged: false,
@@ -255,6 +258,12 @@ impl Workspaces {
     /// The workspace shown's id.
     pub fn active_id(&self) -> u32 {
         self.list[self.active].id
+    }
+
+    /// Every workspace's id, the one shown first.
+    pub fn ids_on_screen_first(&self) -> Vec<u32> {
+        let others = self.list.iter().map(|w| w.id).filter(|&id| id != self.active_id());
+        std::iter::once(self.active_id()).chain(others).collect()
     }
 
     pub fn tiling_mut(&mut self) -> &mut Tiling {
@@ -521,6 +530,23 @@ impl Workspaces {
     pub fn publish(&mut self) {
         self.publish_offscreen();
         self.publish_context();
+        self.publish_ids();
+    }
+
+    /// Publish the workspaces' ids, the one on screen first, if they changed
+    /// ([`hal_sdk::workspace::IDS_CHANNEL`]).
+    fn publish_ids(&mut self) {
+        let ids = self.ids_on_screen_first();
+        if self.sent_ids.as_ref() == Some(&ids) {
+            return;
+        }
+        let json = Value::Array(ids.iter().map(|&id| id.to_json()).collect()).to_string();
+        // Refused while rendering: the next change publishes it.
+        if channels::publish(hal_sdk::workspace::IDS_CHANNEL, hal_sdk::workspace::IDS_KEY, &json)
+            .is_ok()
+        {
+            self.sent_ids = Some(ids);
+        }
     }
 
     /// Tell the host what the workspace on screen is about, if that changed:
@@ -1480,6 +1506,7 @@ impl Persist for Workspaces {
             mover: None,
             sent_offscreen: None,
             sent_kept: None,
+            sent_ids: None,
             sent_context: None,
             released,
             released_overflow_logged: false,
@@ -1634,6 +1661,14 @@ mod tests {
 
     fn ids(w: &Workspaces) -> Vec<u32> {
         w.list.iter().map(|ws| ws.id).collect()
+    }
+
+    #[test]
+    fn workspace_ids_put_the_one_on_screen_first() {
+        let mut w = three();
+        assert_eq!(w.ids_on_screen_first(), [0, 1, 2]);
+        w.active = 1;
+        assert_eq!(w.ids_on_screen_first(), [1, 0, 2]);
     }
 
     #[test]

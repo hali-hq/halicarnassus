@@ -53,7 +53,6 @@ fn narrow_panes_are_cramped() {
         catalog: Vec::new(),
         recent: OnceCell::new(),
         active: OnceCell::new(),
-        live: OnceCell::new(),
         threads: OnceCell::new(),
         projects: OnceCell::new(),
         now: OnceCell::new(),

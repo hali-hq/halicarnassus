@@ -129,6 +129,24 @@ pub(crate) fn server_status(
     }
 }
 
+/// The paired computer's project a list is narrowed to (a workspace
+/// following a remote project): its qualified id, `remote:<server>:<path>`,
+/// and its server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Scope<'a> {
+    pub(crate) project: &'a str,
+    pub(crate) server: &'a str,
+}
+
+impl<'a> Scope<'a> {
+    /// None for no scope or a local project's.
+    pub(crate) fn of(project_scope: Option<&'a str>) -> Option<Self> {
+        let project = project_scope.filter(|p| hal_sdk::remote::is_remote(p))?;
+        let server = hal_sdk::remote::server_id(project)?;
+        Some(Self { project, server })
+    }
+}
+
 /// Resolve `project.threads` against `by_id` and apply sidebar search `words`
 /// (empty = all).
 pub(crate) fn project_threads<'a>(
@@ -595,6 +613,20 @@ mod tests {
         let none = MenuCaps::default();
         assert!(!none.any_extra(false, true));
         assert!(none.any_extra(true, false));
+    }
+
+    #[test]
+    fn scope_is_only_a_remote_project() {
+        assert_eq!(Scope::of(None), None);
+        assert_eq!(Scope::of(Some("/Users/me/app")), None);
+        assert_eq!(Scope::of(Some("remote:")), None);
+        assert_eq!(
+            Scope::of(Some("remote:0123456789abcdef:/Users/me/app")),
+            Some(Scope {
+                project: "remote:0123456789abcdef:/Users/me/app",
+                server: "0123456789abcdef",
+            })
+        );
     }
 
     #[test]

@@ -290,26 +290,31 @@ impl Plugin for Sidebar {
             return self.settings(highlighted_setting(view).as_deref());
         }
         if view.surface == "header" {
-            // Only follow mode shows something the layout can change.
-            if self.scope.follow {
-                interests::subscribe_view(view.id, &[Interest::all(Topic::Views)]);
-            } else {
-                interests::subscribe_view(view.id, &[]);
-            }
-            let line = prop(view, "line").and_then(|h| h.parse().ok()).unwrap_or(34.);
             let project = self.scope.project();
-            let placeholder = project.as_deref().map_or_else(
+            // Which workspace is on screen and what it's tagged with (views,
+            // the layout's ids, the layout itself); a paired computer's
+            // project's name and its computer's.
+            let mut interests = vec![
+                Interest::all(Topic::Views),
+                Interest::all(Topic::Plugins),
+                Interest::channels([hal_sdk::workspace::IDS_CHANNEL]),
+            ];
+            if project.as_deref().is_some_and(hal_sdk::is_remote) {
+                interests.push(Interest::all(Topic::Threads));
+                interests.push(Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]));
+            }
+            interests::subscribe_view(view.id, &interests);
+            let line = prop(view, "line").and_then(|h| h.parse().ok()).unwrap_or(34.);
+            let names = project.as_deref().map(scope::project_names);
+            let placeholder = names.as_ref().map_or_else(
                 || "Search all projects".to_owned(),
-                |path| {
-                    let name = std::path::Path::new(path).file_name().and_then(|s| s.to_str());
-                    format!("Search {}", name.unwrap_or(path))
-                },
+                |(short, _)| format!("Search {short}"),
             );
             return header_bar(
                 line,
                 !self.filter.is_empty(),
                 placeholder,
-                self.scope.button(view.id, project.as_deref()),
+                self.scope.button(view.id, names.as_ref().map(|(_, full)| full.as_str())),
             );
         }
         // Ages count in minutes, in the list and the archive alike: draw
@@ -542,8 +547,12 @@ impl Plugin for Sidebar {
         // Nothing appears when no computer is paired (or when narrowed to a
         // single local workspace project).
         let mut remote_needs_settings = Vec::new();
-        if project_scope.is_none() {
-            let servers = host::remote_servers();
+        // A workspace following a paired computer's project shows only that
+        // project, from that computer's share.
+        let remote_scope = remote::Scope::of(project_scope.as_deref());
+        if project_scope.is_none() || remote_scope.is_some() {
+            let mut servers = host::remote_servers();
+            servers.retain(|s| remote_scope.is_none_or(|scope| scope.server == s.id));
             if !servers.is_empty() {
                 let computers = host::remote_computers();
                 let mut has_above = group_ix > 0;
@@ -562,6 +571,7 @@ impl Plugin for Sidebar {
                         .map(|s| {
                             s.projects
                                 .iter()
+                                .filter(|p| remote_scope.is_none_or(|scope| scope.project == p.id))
                                 .filter_map(|p| {
                                     let rows = remote::project_threads(name, p, &by_id, &words);
                                     if searching && rows.is_empty() {
@@ -578,12 +588,14 @@ impl Plugin for Sidebar {
                         !searching && self.remote_collapsed.contains(&srv_collapse_key);
                     // Read the computer's app-wide panels at most once per
                     // render, only while its section is open and usable.
-                    let app_panels = if !srv_collapsed && !status.needs_settings {
-                        host::computer_panels(&remote::computer_place(&server.id), "")
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
+                    // A scoped list leaves the computer's app-wide panels out.
+                    let app_panels =
+                        if !srv_collapsed && !status.needs_settings && remote_scope.is_none() {
+                            host::computer_panels(&remote::computer_place(&server.id), "")
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
                     let matched_panels = remote::filter_app_panels(name, &app_panels, &words);
                     if searching && matched_projects.is_empty() && matched_panels.is_empty() {
                         continue;
@@ -818,7 +830,10 @@ impl Plugin for Sidebar {
             // In the tiling layout these sit in the pane's header instead
             // (the `header` panel).
             .when(prop(view, "header").is_none(), |d| {
-                d.child(new_buttons(self.scope.button(view.id, project_scope.as_deref())))
+                let names = project_scope.as_deref().map(scope::project_names);
+                d.child(new_buttons(
+                    self.scope.button(view.id, names.as_ref().map(|(_, full)| full.as_str())),
+                ))
             })
             .child(list)
             .when(cursor.is_some(), |d| d.child(self.key_hints()))
@@ -839,6 +854,12 @@ impl Plugin for Sidebar {
         match event {
             // Read them again on the next render.
             HostEvent::KeybindingsChanged => self.keys = None,
+            // Another workspace on screen, one closed, or another layout
+            // (switching layouts remounts the views; it sends nothing else).
+            HostEvent::ChannelChanged(ch) if ch == hal_sdk::workspace::IDS_CHANNEL => {
+                self.scope.refresh();
+            }
+            HostEvent::ViewsChanged | HostEvent::PluginsChanged => self.scope.refresh(),
             HostEvent::ChannelChanged(ch) if ch == hal_sdk::remote::SERVERS_CHANNEL => {
                 let servers = host::remote_servers();
                 let has_servers = !servers.is_empty();
@@ -1054,7 +1075,7 @@ impl Plugin for Sidebar {
             "close-scope" => self.scope.close_menu(),
             "scope-all" => self.scope.choose(false),
             "scope-follow" => self.scope.choose(true),
-            scope::FOLLOW => self.scope.choose(!self.scope.follow),
+            scope::FOLLOW => self.scope.toggle(),
             "sidebar-new-thread" if host::current_layout() == "hal.layouts/tiling" => {
                 host::run_command("hal.layouts/new-thread-pane");
             }
@@ -1403,7 +1424,9 @@ impl Sidebar {
             Interest::all(Topic::Plugins),
             Interest::all(Topic::Keybindings),
             Interest::all(Topic::Settings),
-            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+            // Paired computers, and which workspace is on screen (the scope
+            // is per workspace).
+            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, hal_sdk::workspace::IDS_CHANNEL]),
         ];
         if with_catalog {
             list.push(Interest::all(Topic::Catalog));

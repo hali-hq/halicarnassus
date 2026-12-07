@@ -10,9 +10,6 @@ pub(super) struct Ctx {
     /// drawn, not on every render.
     pub(super) recent: OnceCell<Vec<String>>,
     pub(super) active: OnceCell<Option<String>>,
-    /// Threads being worked on (`util::live_threads`), also fetched when a
-    /// picker is drawn.
-    pub(super) live: OnceCell<Vec<String>>,
     /// Every thread (`host::threads`), for when each was last active; also
     /// fetched when a picker is drawn.
     pub(super) threads: OnceCell<Vec<ThreadSummary>>,
@@ -81,12 +78,6 @@ impl Ctx {
 
     pub(super) fn active(&self) -> Option<&str> {
         self.active.get_or_init(active_ref).as_deref()
-    }
-
-    /// What a picker ranks by.
-    pub(super) fn ranking(&self) -> Ranking<'_> {
-        let live = self.live.get_or_init(|| util::live_threads(self.threads(), self.now()));
-        Ranking { recent: self.recent(), active: self.active(), live, open: &self.open }
     }
 
     pub(super) fn now(&self) -> u64 {
@@ -306,7 +297,6 @@ impl Tiling {
             catalog: host::catalog(),
             recent: OnceCell::new(),
             active: OnceCell::new(),
-            live: OnceCell::new(),
             threads: OnceCell::new(),
             projects: OnceCell::new(),
             now: OnceCell::new(),
@@ -747,7 +737,6 @@ impl Tiling {
             catalog: host::catalog(),
             recent: OnceCell::new(),
             active: OnceCell::new(),
-            live: OnceCell::new(),
             threads: OnceCell::new(),
             projects: OnceCell::new(),
             now: OnceCell::new(),

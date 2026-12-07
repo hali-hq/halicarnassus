@@ -56,6 +56,38 @@ fn project_of_thread(thread: &str) -> Option<String> {
     }
 }
 
+/// The layout publishes here its workspaces' ids, which stay the same
+/// across restarts, the one on screen first: one value, [`IDS_KEY`], a JSON
+/// array of numbers. A plugin that keeps a setting per workspace keys it by
+/// these.
+pub const IDS_CHANNEL: &str = "hal.layouts.workspaces/v1";
+/// The key of [`IDS_CHANNEL`]'s one value.
+pub const IDS_KEY: &str = "ids";
+
+/// The workspaces' ids, the one on screen first ([`IDS_CHANNEL`]); empty
+/// until the layout has said, or with another layout.
+pub fn ids() -> Vec<u32> {
+    if host::current_layout() != "hal.layouts/tiling" {
+        return Vec::new();
+    }
+    crate::channels::published(IDS_CHANNEL, None)
+        .into_iter()
+        .find(|v| v.plugin == "hal.layouts" && v.key == IDS_KEY)
+        .map(|v| parse_ids(&v.value))
+        .unwrap_or_default()
+}
+
+fn parse_ids(json: &str) -> Vec<u32> {
+    use crate::json::Value;
+    let Some(value) = Value::parse(json) else { return Vec::new() };
+    let Some(ids) = value.as_array() else { return Vec::new() };
+    ids.iter()
+        .filter_map(Value::as_f64)
+        .filter(|id| id.fract() == 0. && (0. ..=f64::from(u32::MAX)).contains(id))
+        .map(|id| id as u32)
+        .collect()
+}
+
 /// What the workspace on screen is about, as the layout says.
 pub fn here() -> Here {
     let Some(context) = host::current_workspace() else { return Here::Unknown };
@@ -251,6 +283,14 @@ pub fn open_in_thread_tab(view: Option<u64>, thread: &str, reference: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_ids_read_whole_numbers_only() {
+        assert_eq!(parse_ids("[3, 0, 1]"), [3, 0, 1]);
+        assert_eq!(parse_ids("[2, -1, 1.5, \"x\", 4]"), [2, 4]);
+        assert!(parse_ids("{}").is_empty());
+        assert!(parse_ids("not json").is_empty());
+    }
 
     #[test]
     fn the_own_computer_comes_from_the_explicit_tag_only() {

@@ -197,7 +197,6 @@ fn titles_never_show_bare_ids() {
         catalog: Vec::new(),
         recent: OnceCell::new(),
         active: OnceCell::new(),
-        live: OnceCell::new(),
         threads: OnceCell::new(),
         projects: OnceCell::new(),
         now: OnceCell::new(),
@@ -535,4 +534,67 @@ fn marks_follow_the_workspaces_tagged_computer() {
     // No own computer (untagged, forgotten, or before the layout said).
     assert_eq!(mark_of(&on_b, None), Mark::Computer(B));
     assert_eq!(mark_of("thread:l1", None), Mark::None);
+}
+
+#[test]
+fn remote_project_threads_go_first_in_the_catalog() {
+    const APP: &str = "remote:0123456789abcdef:/Users/me/app";
+    let thread = |id: &str, project: &str, updated_at: u64, status| hal_sdk::host::RemoteThread {
+        summary: ThreadSummary {
+            id: id.into(),
+            title: Some(format!("Title {id}")),
+            cwd: project.into(),
+            status,
+            updated_at,
+            needs_input: false,
+            pending_question: false,
+            plugin_source: None,
+            parent: None,
+            background: false,
+        },
+        server: "0123456789abcdef".into(),
+        project: project.into(),
+        path: "/Users/me/app".into(),
+        branch: None,
+        worktree_status: None,
+        unseen: false,
+    };
+    let share = hal_sdk::host::RemoteShare {
+        synced: true,
+        projects: vec![hal_sdk::host::RemoteProject {
+            id: APP.into(),
+            path: "/Users/me/app".into(),
+            name: "app".into(),
+            threads: vec![],
+            git: None,
+        }],
+        threads: vec![
+            thread("remote:0123456789abcdef:old", APP, 10, ThreadStatus::Idle),
+            thread(
+                "remote:0123456789abcdef:other",
+                "remote:0123456789abcdef:/srv/x",
+                50,
+                ThreadStatus::Idle,
+            ),
+            thread("remote:0123456789abcdef:new", APP, 20, ThreadStatus::Running),
+        ],
+    };
+    let mut catalog =
+        vec![item("thread:local", "Local"), item("thread:remote:0123456789abcdef:old", "Seen")];
+    with_remote_threads(&mut catalog, &share, APP);
+    let refs: Vec<&str> = catalog.iter().map(|i| i.entry.reference.as_str()).collect();
+    // Newest first, ahead of this device's; another project's left out; one
+    // the catalog lists already isn't listed twice.
+    assert_eq!(
+        refs,
+        [
+            "thread:remote:0123456789abcdef:new",
+            "thread:local",
+            "thread:remote:0123456789abcdef:old"
+        ]
+    );
+    let new = &catalog[0].entry;
+    assert_eq!(new.detail.as_deref(), Some("app"));
+    assert!(new.busy);
+    assert_eq!(new.status.as_ref().map(|s| s.kind), Some(StatusKind::Working));
 }

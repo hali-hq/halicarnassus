@@ -141,8 +141,17 @@ pub const SHOWN_LIVE: usize = 6;
 /// put them first, so a thread just started (a worker, a subthread) shows
 /// before the user has been to it.
 pub fn live_threads(threads: &[crate::ThreadSummary], now: u64) -> Vec<String> {
+    live_threads_in(threads, now)
+}
+
+/// [`live_threads`] among `threads` from anywhere (this device's and a
+/// paired computer's, say), without copying them into one list.
+pub fn live_threads_in<'a>(
+    threads: impl IntoIterator<Item = &'a crate::ThreadSummary>,
+    now: u64,
+) -> Vec<String> {
     let mut live: Vec<&crate::ThreadSummary> = threads
-        .iter()
+        .into_iter()
         .filter(|t| {
             t.status == crate::ThreadStatus::Running
                 || t.needs_input
