@@ -351,6 +351,7 @@ fn threads_show_their_model_and_the_effort_the_desktop_shows() {
                 state: proto::OutgoingState::Steering,
                 attachments: 0,
                 sender: None,
+                unconfirmed: false,
             },
             proto::Outgoing {
                 id: 2,
@@ -358,6 +359,7 @@ fn threads_show_their_model_and_the_effort_the_desktop_shows() {
                 state: proto::OutgoingState::Queued,
                 attachments: 2,
                 sender: Some("the mobile app · Pixel 9".into()),
+                unconfirmed: false,
             },
             proto::Outgoing {
                 id: 3,
@@ -365,6 +367,7 @@ fn threads_show_their_model_and_the_effort_the_desktop_shows() {
                 state: proto::OutgoingState::Unknown,
                 attachments: 0,
                 sender: None,
+                unconfirmed: false,
             },
         ],
         ..wire_summary()

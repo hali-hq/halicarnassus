@@ -88,7 +88,7 @@ pub struct State {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
-    NeedsInput { question: bool },
+    NeedsInput { need: InputNeed },
     Working,
     UnseenDone,
     Idle,
@@ -116,8 +116,9 @@ impl Status {
 
     fn label(self) -> &'static str {
         match self {
-            Self::NeedsInput { question: true } => "Needs answer",
-            Self::NeedsInput { question: false } => "Needs permission",
+            Self::NeedsInput { need: InputNeed::Question } => "Needs answer",
+            Self::NeedsInput { need: InputNeed::Permission } => "Needs permission",
+            Self::NeedsInput { need: InputNeed::Decision } => "Needs a decision",
             Self::Working => "Working",
             Self::UnseenDone => "Finished",
             Self::Idle => "Idle",
@@ -138,6 +139,8 @@ pub struct Counts {
     pub live: usize,
     pub needs_input: usize,
     pub has_question: bool,
+    /// One waits for a tool permission.
+    pub has_permission: bool,
     pub working: usize,
     pub unseen: usize,
     pub archived: usize,
@@ -205,9 +208,19 @@ fn display_title(title: Option<&str>) -> String {
     title.filter(|t| !t.trim().is_empty()).unwrap_or("New thread").to_owned()
 }
 
-fn live_status(s: &ThreadSummary, unseen: bool) -> Status {
+/// `in_family`: whether `s` is in the family the view shows. Only those are
+/// asked what they wait on, a read of their own (the view subscribes to
+/// them, not to every thread).
+fn live_status(s: &ThreadSummary, unseen: bool, in_family: bool) -> Status {
     if s.needs_input {
-        Status::NeedsInput { question: s.pending_question }
+        let need = if in_family {
+            input_need(&s.id, s.pending_question)
+        } else if s.pending_question {
+            InputNeed::Question
+        } else {
+            InputNeed::Permission
+        };
+        Status::NeedsInput { need }
     } else if s.status == ThreadStatus::Running {
         Status::Working
     } else if unseen && !s.background {
@@ -353,10 +366,11 @@ fn build_family(
         }
         match child.status() {
             Status::Archived => counts.archived += 1,
-            Status::NeedsInput { question } => {
+            Status::NeedsInput { need } => {
                 counts.live += 1;
                 counts.needs_input += 1;
-                counts.has_question |= question;
+                counts.has_question |= need == InputNeed::Question;
+                counts.has_permission |= need == InputNeed::Permission;
             }
             Status::Working => {
                 counts.live += 1;
@@ -393,6 +407,19 @@ fn build_family(
     }
 
     Family { parent, descendants, siblings, counts }
+}
+
+/// Every live thread `thread_id`'s family can show: itself, its parent, its
+/// descendants and its siblings (see [`family_scope_ids`]).
+fn family_ids<'a>(threads: &'a [ThreadSummary], thread_id: &str) -> HashSet<&'a str> {
+    let mut ids = reachable_family_ids(threads, thread_id, true);
+    for t in threads.iter().filter(|t| t.id == thread_id) {
+        ids.insert(t.id.as_str());
+        if let Some(ThreadParent::Thread(parent)) = &t.parent {
+            ids.insert(parent.as_str());
+        }
+    }
+    ids
 }
 
 /// Ids of live threads reachable from `thread_id` (descendants, or siblings if
@@ -467,6 +494,9 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
         let Some(share) = host::remote_threads(server) else {
             return Family::default();
         };
+        let summaries: Vec<ThreadSummary> =
+            share.threads.iter().map(|rt| rt.summary.clone()).collect();
+        let family = family_ids(&summaries, thread_id);
         let live: Vec<LiveNode> = share
             .threads
             .iter()
@@ -474,7 +504,11 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
                 id: rt.summary.id.clone(),
                 title: display_title(rt.summary.title.as_deref()),
                 parent_thread: parent_thread_id(&rt.summary.parent),
-                status: live_status(&rt.summary, rt.unseen),
+                status: live_status(
+                    &rt.summary,
+                    rt.unseen,
+                    family.contains(rt.summary.id.as_str()),
+                ),
                 background: rt.summary.background,
                 updated_at: rt.summary.updated_at,
                 remote_branch: rt.branch.clone(),
@@ -486,6 +520,7 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
 
     let raw_live = host::threads();
     let reachable = reachable_family_ids(&raw_live, thread_id, need_archived_data);
+    let family = family_ids(&raw_live, thread_id);
     let live: Vec<LiveNode> = raw_live
         .iter()
         .map(|t| {
@@ -498,7 +533,7 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
                 id: t.id.clone(),
                 title: display_title(t.title.as_deref()),
                 parent_thread: parent_thread_id(&t.parent),
-                status: live_status(t, unseen),
+                status: live_status(t, unseen, family.contains(t.id.as_str())),
                 background: t.background,
                 updated_at: t.updated_at,
                 remote_branch: None,
@@ -551,7 +586,13 @@ fn summary_pill_el(family: &Family) -> El {
                     .gap(3.)
                     .text_color("warning")
                     .medium()
-                    .child(thread_input_mark(c.has_question))
+                    .child(thread_need_mark(if c.has_question {
+                        InputNeed::Question
+                    } else if c.has_permission {
+                        InputNeed::Permission
+                    } else {
+                        InputNeed::Decision
+                    }))
                     .child(c.needs_input.to_string()),
             )
         })
@@ -593,7 +634,7 @@ fn summary_tooltip(family: &Family) -> String {
 
 fn status_mark_el(status: Status) -> El {
     match status {
-        Status::NeedsInput { question } => thread_input_mark(question),
+        Status::NeedsInput { need } => thread_need_mark(need),
         Status::Working => thread_working_mark(),
         Status::UnseenDone => thread_done_mark(),
         Status::Idle => div()
@@ -1496,7 +1537,7 @@ mod tests {
             live("idle", Some("root"), Status::Idle, 500),
             live("done", Some("root"), Status::UnseenDone, 200),
             live("work", Some("root"), Status::Working, 300),
-            live("ask", Some("root"), Status::NeedsInput { question: true }, 100),
+            live("ask", Some("root"), Status::NeedsInput { need: InputNeed::Question }, 100),
             live("grand", Some("idle"), Status::Working, 400),
         ];
         let family = build_family("root", &lives, &[], false);

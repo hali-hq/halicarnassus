@@ -1411,7 +1411,7 @@ answers about the user's threads.{earlier}",
             |(day, thread)| {
                 let on = active.as_deref() == Some(thread.id.as_str());
                 let mark = if thread.needs_input {
-                    Some(thread_input_mark(thread.pending_question))
+                    Some(thread_need_mark(input_need(&thread.id, thread.pending_question)))
                 } else if thread.status == ThreadStatus::Running {
                     Some(thread_working_mark())
                 } else if host::thread_finished_unseen(&thread.id) {

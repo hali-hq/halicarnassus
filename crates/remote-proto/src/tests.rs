@@ -592,6 +592,7 @@ fn summaries_carry_effort_mode_and_context() {
                 state: OutgoingState::Steering,
                 attachments: 0,
                 sender: None,
+                unconfirmed: false,
             },
             Outgoing {
                 id: 2,
@@ -599,6 +600,7 @@ fn summaries_carry_effort_mode_and_context() {
                 state: OutgoingState::Queued,
                 attachments: 2,
                 sender: Some("Pixel 9".into()),
+                unconfirmed: false,
             },
         ],
         ..plain_summary()

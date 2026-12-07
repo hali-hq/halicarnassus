@@ -588,7 +588,7 @@ fn find_archived(id: &str, cx: &App) -> Result<String, String> {
 }
 
 fn status(thread: &Thread) -> &'static str {
-    if thread.has_pending_permission() {
+    if thread.needs_user() {
         "needs you"
     } else if thread.is_running() {
         "working"
@@ -1026,10 +1026,21 @@ async fn wait(thread: &Entity<Thread>, timeout: Option<Duration>, cx: &mut Async
             // hasn't started its turn yet.
             let steering =
                 t.outbox.iter().any(|o| o.state == crate::thread::OutgoingState::Steering);
-            (t.is_running() || steering || t.has_pending_dispatch(), t.has_pending_permission())
+            let needs_you = if t.has_pending_permission() {
+                Some("")
+            } else if t.has_unconfirmed() {
+                // The queue, the message just sent included, waits on it.
+                Some(
+                    " a queued message may have been delivered before its agent stopped. \
+                     Nothing more is sent until the user sends it again or removes it.",
+                )
+            } else {
+                None
+            };
+            (t.is_running() || steering || t.has_pending_dispatch(), needs_you)
         });
-        if needs_you {
-            return cx.update(|cx| fail(format!("Needs the user:\n{}", show(thread, 3, cx))));
+        if let Some(why) = needs_you {
+            return cx.update(|cx| fail(format!("Needs the user:{why}\n{}", show(thread, 3, cx))));
         }
         if !running && Instant::now() > settle {
             return cx.update(|cx| ok(finished(thread, cx)));

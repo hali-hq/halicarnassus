@@ -1492,6 +1492,11 @@ pub struct Outgoing {
     /// Who sent it, when not typed at the Mac (as [`ItemKind::User::sender`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<String>,
+    /// Queued, but it was written to the agent before its process went
+    /// away, so it may have been delivered: it waits for the user to send it
+    /// again or remove it, and what's queued behind it waits too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unconfirmed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -398,8 +398,15 @@ fn row(entry: &Entry, meta: &RowMeta, now: u64) -> El {
 /// says the status in words.
 fn mark(status: Status) -> El {
     match status {
-        Status::NeedsInput { question: true } => icon("help").size(14.).text_color("warning"),
-        Status::NeedsInput { question: false } => icon("shield").size(14.).text_color("warning"),
+        Status::NeedsInput { need: InputNeed::Question } => {
+            icon("help").size(14.).text_color("warning")
+        }
+        Status::NeedsInput { need: InputNeed::Permission } => {
+            icon("shield").size(14.).text_color("warning")
+        }
+        Status::NeedsInput { need: InputNeed::Decision } => {
+            icon("alert").size(14.).text_color("warning")
+        }
         Status::Working => icon("circle-dashed").size(14.).text_color("info"),
         Status::UnseenDone => icon("circle-check").size(14.).text_color("success"),
         Status::Idle => div().size(6.).rounded_full().bg("text-faint").opacity(0.6),
@@ -566,7 +573,7 @@ mod tests {
     fn parent_with_children_offers_open_stop_filters_and_archived_toggle() {
         let f = family(
             vec![
-                entry("a", Status::NeedsInput { question: true }, 0),
+                entry("a", Status::NeedsInput { need: InputNeed::Question }, 0),
                 entry("b", Status::Working, 1),
                 entry("c", Status::Idle, 0),
                 entry("d", Status::Archived, 0),
@@ -601,7 +608,7 @@ mod tests {
     fn needs_input_filter_shows_only_waiting_rows() {
         let f = family(
             vec![
-                entry("a", Status::NeedsInput { question: false }, 0),
+                entry("a", Status::NeedsInput { need: InputNeed::Permission }, 0),
                 entry("b", Status::Idle, 0),
             ],
             vec![],

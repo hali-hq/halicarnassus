@@ -2306,7 +2306,7 @@ impl Sidebar {
             .child(if renaming {
                 div()
             } else if thread.needs_input {
-                thread_input_mark(thread.pending_question)
+                thread_need_mark(input_need(&thread.id, thread.pending_question))
             } else if running {
                 thread_working_mark()
             } else if unseen && !hovered {
@@ -2492,7 +2492,7 @@ impl Sidebar {
                 )
             })
             .child(if thread.needs_input {
-                thread_input_mark(thread.pending_question)
+                thread_need_mark(input_need(&thread.id, thread.pending_question))
             } else if running {
                 thread_working_mark()
             } else if unseen {

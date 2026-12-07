@@ -24,8 +24,8 @@ use crate::{
     background::Tasks,
     import::ImportOrigin,
     thread::{
-        AwaitedBinding, CacheState, Item, Outgoing, PastSession, PermissionRules, ResumePoint,
-        ThreadParent,
+        AwaitedBinding, CacheState, InFlight, Item, Outgoing, PastSession, PermissionRules,
+        ResumePoint, ThreadParent,
     },
     tokens::{TokenLog, TurnRecord},
 };
@@ -198,6 +198,10 @@ pub struct ThreadSnapshot {
     /// Messages steered or queued and not yet in the transcript.
     #[serde(default)]
     pub outbox: Vec<Outgoing>,
+    /// Messages written to start a turn and not acknowledged yet (see
+    /// `Thread::in_flight`).
+    #[serde(default)]
+    pub in_flight: Vec<InFlight>,
     /// When the prompt cache was last refreshed, and its lifetime.
     #[serde(default)]
     pub cache: Option<CacheState>,
@@ -316,6 +320,8 @@ pub struct ThreadSnapshotRef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub began_in: Option<&'a Path>,
     pub outbox: &'a [Outgoing],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub in_flight: &'a [InFlight],
     pub cache: Option<CacheState>,
     pub fork_pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

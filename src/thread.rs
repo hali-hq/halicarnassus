@@ -5,7 +5,7 @@
 //! the view last synced so the virtualized list only re-measures what changed.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -188,6 +188,14 @@ pub enum ResumePoint {
 
 /// A message on its way to Claude, shown apart from the transcript until
 /// Claude reads it (then it becomes a `User` item at that point).
+///
+/// Its delivery state, in the terms of `docs/design/provider-accounts.md`
+/// §3: **Queued** is [`OutgoingState::Queued`] (not written; it may be
+/// sent). **Written** is [`OutgoingState::Steering`] (written into a running
+/// process, which acknowledges it by reading it), an [`InFlight`] message
+/// (written to start a turn), or `unconfirmed` (written, and the process is
+/// gone without acknowledging it). **Confirmed** is a `User` item in the
+/// transcript and no record here.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Outgoing {
     pub id: u64,
@@ -198,11 +206,49 @@ pub struct Outgoing {
     /// When the user/caller originally submitted this message (unix ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submitted_at_ms: Option<u64>,
+    /// Stable for the message's life, through restarts and being sent
+    /// again: what reconciling against a provider's history would match.
+    /// Rows saved before it was kept get a new one.
+    #[serde(default = "new_delivery_id")]
+    pub delivery: String,
+    /// It was written, and the process it went to is gone without saying
+    /// it read it: it may have been delivered. Never sent again on its own,
+    /// and the queue behind it waits, until the user sends it again or
+    /// removes it. `state` is `Queued` (so it reads as queued, with those
+    /// actions, wherever the queue is shown).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unconfirmed: bool,
     #[serde(flatten)]
     pub envelope: Envelope,
 }
 
+/// A new [`Outgoing::delivery`] id.
+pub fn new_delivery_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// A message written to start a turn and not acknowledged yet: it shows in
+/// the transcript as `item` meanwhile, and is kept here so it can go back
+/// to the queue (see [`Thread::withdraw_in_flight`]) if it turns out it
+/// wasn't read (back to Queued) or may not have been (`unconfirmed`).
+/// Acknowledged once the agent echoes it or answers anything in its turn.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InFlight {
+    /// The `User` item showing it (an item id).
+    pub item: u64,
+    /// The turn it started.
+    pub turn: String,
+    /// The message as queued; its `id` is what [`Thread::written`] knows
+    /// it by.
+    pub message: Outgoing,
+}
+
 impl Outgoing {
+    /// Waiting to be sent, and free to go on its own.
+    fn sendable(&self) -> bool {
+        self.state == OutgoingState::Queued && !self.unconfirmed
+    }
+
     /// Whether it can go out with other queued messages as one (see
     /// `Thread::take_queued_batch`): sent by another thread, a plugin or a
     /// session outside the app, and not a slash command the CLI would run
@@ -230,6 +276,11 @@ struct Message {
     attachments: Vec<Attachment>,
     envelope: Envelope,
     submitted_at_ms: Option<u64>,
+    /// Its [`Outgoing::delivery`] id, once it has one (it was queued).
+    delivery: Option<String>,
+    /// It may have been delivered, and the user is sending it again (see
+    /// [`Outgoing::unconfirmed`]): held on the way, it keeps the mark.
+    unconfirmed: bool,
 }
 
 impl From<Outgoing> for Message {
@@ -239,6 +290,8 @@ impl From<Outgoing> for Message {
             attachments: o.attachments,
             envelope: o.envelope,
             submitted_at_ms: o.submitted_at_ms,
+            delivery: Some(o.delivery),
+            unconfirmed: o.unconfirmed,
         }
     }
 }
@@ -715,6 +768,9 @@ pub struct Thread {
     restart_after_turn: bool,
     /// Messages steered or queued, not yet in the transcript.
     pub outbox: Vec<Outgoing>,
+    /// Messages written to start a turn, shown in the transcript, and not
+    /// acknowledged by the agent yet, oldest first.
+    in_flight: Vec<InFlight>,
     next_outgoing_id: u64,
     /// Messages written to the CLI and not yet echoed back, oldest first.
     written: VecDeque<Written>,
@@ -1044,6 +1100,7 @@ impl Thread {
             claude_config_dir: None,
             restart_after_turn: false,
             outbox: Vec::new(),
+            in_flight: Vec::new(),
             next_outgoing_id: 0,
             written: VecDeque::new(),
             cache: None,
@@ -1218,7 +1275,9 @@ impl Thread {
             && snapshot.worktree_pending.is_none()
             && snapshot.resume_pending.is_none()
             && snapshot.skills_pending.is_none()
-            && snapshot.scratch_pending.is_none();
+            && snapshot.scratch_pending.is_none()
+            && snapshot.in_flight.is_empty()
+            && !snapshot.outbox.iter().any(|o| o.state == OutgoingState::Steering);
         if !deferred && count != 0 {
             snapshot.items = reader.items()?;
             anyhow::ensure!(
@@ -1432,7 +1491,14 @@ impl Thread {
         }
 
         thread.outbox = snapshot.outbox;
-        thread.next_outgoing_id = thread.outbox.iter().map(|o| o.id + 1).max().unwrap_or(0);
+        thread.in_flight = snapshot.in_flight;
+        thread.next_outgoing_id = thread
+            .outbox
+            .iter()
+            .chain(thread.in_flight.iter().map(|f| &f.message))
+            .map(|o| o.id + 1)
+            .max()
+            .unwrap_or(0);
         thread.cache = snapshot.cache;
         thread.fork_pending = snapshot.fork_pending;
         thread.resume_at = snapshot.resume_at.filter(|_| thread.fork_pending);
@@ -1488,12 +1554,13 @@ impl Thread {
                 self.persist_dirty = true;
             }
         }
-        // The process that would have read a steered message is gone: send it
-        // again after the next turn instead.
-        for outgoing in &mut self.outbox {
-            outgoing.state = OutgoingState::Queued;
-        }
+        // The process its messages were written to is gone: any it hadn't
+        // acknowledged wait for the user.
+        let held = self.hold_unacknowledged();
         self.persist_from = self.persist_from.min(Self::settle_items(&mut self.items));
+        if held {
+            self.notice_unconfirmed();
+        }
     }
 
     /// Settle what a stopped session left mid-way in `items`: streaming
@@ -1558,6 +1625,7 @@ impl Thread {
             moved_from: self.moved_from.as_deref(),
             began_in: self.began_in.as_deref(),
             outbox: &self.outbox,
+            in_flight: &self.in_flight,
             cache: self.cache,
             fork_pending: self.fork_pending,
             resume_at: self.resume_at.as_deref(),
@@ -1690,7 +1758,9 @@ impl Thread {
 
     /// Drop the process on purpose (its exit isn't reported as a crash).
     fn end_process(&mut self) {
-        self.requeue_unread();
+        if self.hold_unacknowledged() {
+            self.notice_unconfirmed();
+        }
         if self.tasks.session_ended() {
             self.persist_dirty = true;
         }
@@ -1877,6 +1947,13 @@ impl Thread {
         self.pending_prompts().next().is_some()
     }
 
+    /// Waiting on the user: a permission prompt or question, or a queued
+    /// message that may have been delivered (the queue waits behind it until
+    /// the user sends it again or removes it).
+    pub fn needs_user(&self) -> bool {
+        self.has_unconfirmed() || self.has_pending_permission()
+    }
+
     /// Whether the newest pending prompt is an `AskUserQuestion` card rather
     /// than a tool permission approval.
     pub fn pending_question(&self) -> bool {
@@ -2013,8 +2090,18 @@ impl Thread {
         self.begin_turn(None, None, None)
     }
 
+    /// The running turn answered or ended, so the agent read the messages
+    /// that started it: they're delivered.
+    fn acknowledge_in_flight(&mut self) {
+        if !self.in_flight.is_empty() {
+            self.in_flight.clear();
+            self.persist_dirty = true;
+        }
+    }
+
     /// Record the first visible assistant output timestamp for the running turn.
     fn note_first_response(&mut self) {
+        self.acknowledge_in_flight();
         if let Some(turn) = self.active_turn_mut()
             && turn.first_response_at_ms.is_none()
         {
@@ -2284,7 +2371,14 @@ impl Thread {
         foreground: Foreground,
         cx: &mut Context<Self>,
     ) {
-        let message = Message { text, attachments, envelope, submitted_at_ms };
+        let message = Message {
+            text,
+            attachments,
+            envelope,
+            submitted_at_ms,
+            delivery: None,
+            unconfirmed: false,
+        };
         self.dispatch_all(vec![message], Place::Last, foreground, cx);
     }
 
@@ -2357,14 +2451,16 @@ impl Thread {
         };
         let mut wires = Vec::with_capacity(sent.len());
         let mut user_ixs = Vec::with_capacity(sent.len());
+        let mut messages = Vec::with_capacity(sent.len());
         for (m, wire) in sent {
             wires.push(wire);
             user_ixs.push(self.push(ItemKind::User {
-                text: m.text,
-                attachments: m.attachments,
-                sender: m.envelope.sender,
-                meta: m.envelope.meta,
+                text: m.text.clone(),
+                attachments: m.attachments.clone(),
+                sender: m.envelope.sender.clone(),
+                meta: m.envelope.meta.clone(),
             }));
+            messages.push(m);
         }
         let user_item_id = self.items[user_ixs[0]].id;
 
@@ -2410,9 +2506,18 @@ impl Thread {
                 let tail: Vec<u64> = user_ixs[1..].iter().map(|&ix| self.items[ix].id).collect();
                 self.batch_tail = (!tail.is_empty()).then_some((user_item_id, tail));
                 self.tokens_touched();
-                for wire in wires {
-                    push_written(&mut self.written, None, Some(wire));
+                // Written, not acknowledged: kept until the agent reads it.
+                for ((m, wire), ix) in messages.into_iter().zip(wires).zip(user_ixs) {
+                    let id = self.next_outgoing_id;
+                    self.next_outgoing_id += 1;
+                    self.in_flight.push(InFlight {
+                        item: self.items[ix].id,
+                        turn: turn_id.clone(),
+                        message: Self::outgoing(id, m, OutgoingState::Queued),
+                    });
+                    push_written(&mut self.written, Some(id), Some(wire));
                 }
+                self.persist_dirty = true;
                 self.set_running(true, cx);
             }
             Err(err) => {
@@ -2437,29 +2542,34 @@ impl Thread {
         foreground: Foreground,
         cx: &mut Context<Self>,
     ) -> Option<Vec<Message>> {
-        let resume = if self.worktree_pending.is_some()
+        // A new message waits behind one that may have been delivered.
+        let behind_unconfirmed = place == Place::Last && self.has_unconfirmed();
+        let preparing = self.worktree_pending.is_some()
             || self.resume_pending.is_some()
             || self.skills_pending.is_some()
             || self.scratch_pending.is_some()
-            || self.provider_pending.is_some()
+            || self.provider_pending.is_some();
+        // Idle with older messages still queued (a failed session copy or
+        // write left them): those go first, and the new ones behind them.
+        if place == Place::Last
+            && !preparing
+            && !behind_unconfirmed
+            && !self.is_running()
+            && self.outbox.iter().any(Outgoing::sendable)
         {
+            for m in messages {
+                self.hold(m, foreground, cx);
+            }
+            let batch = self.take_queued_batch();
+            return self.not_yet(batch, Place::First, Foreground::Keep, cx);
+        }
+        let resume = if preparing || behind_unconfirmed {
             None
         } else {
             match self.provider_admission(cx) {
                 agent::plugins::Readiness::Pending => {
-                    let ids: Vec<u64> = messages
-                        .into_iter()
-                        .map(|m| {
-                            self.hold(
-                                m.text,
-                                m.attachments,
-                                m.envelope,
-                                m.submitted_at_ms,
-                                foreground,
-                                cx,
-                            )
-                        })
-                        .collect();
+                    let ids: Vec<u64> =
+                        messages.into_iter().map(|m| self.hold(m, foreground, cx)).collect();
                     self.held_first(&ids, place);
                     if let Some(&first) = ids.first() {
                         self.prepare_provider(first, cx);
@@ -2468,7 +2578,11 @@ impl Thread {
                 }
                 agent::plugins::Readiness::Unavailable(_) if self.session.is_some() => {
                     self.retire_unavailable_session(cx);
-                    if self.session.is_none()
+                    if place == Place::Last && self.has_unconfirmed() {
+                        // What the retired process hadn't acknowledged
+                        // waits for the user; these wait behind it.
+                        None
+                    } else if self.session.is_none()
                         && let Some(session_id) = self.resume_to_prepare()
                     {
                         Some(session_id)
@@ -2479,32 +2593,14 @@ impl Thread {
                 agent::plugins::Readiness::Ready | agent::plugins::Readiness::Unavailable(_) => {
                     if self.is_running() {
                         for m in messages {
-                            self.steer(
-                                m.text,
-                                m.attachments,
-                                m.envelope,
-                                m.submitted_at_ms,
-                                foreground,
-                                cx,
-                            );
+                            self.steer(m, foreground, cx);
                         }
                         return None;
                     } else if self.session.is_none() && self.scratch_unready() {
                         // The process this starts waits for the folder the
                         // app makes.
-                        let ids: Vec<u64> = messages
-                            .into_iter()
-                            .map(|m| {
-                                self.hold(
-                                    m.text,
-                                    m.attachments,
-                                    m.envelope,
-                                    m.submitted_at_ms,
-                                    foreground,
-                                    cx,
-                                )
-                            })
-                            .collect();
+                        let ids: Vec<u64> =
+                            messages.into_iter().map(|m| self.hold(m, foreground, cx)).collect();
                         self.held_first(&ids, place);
                         if let Some(&first) = ids.first() {
                             self.prepare_scratch(first, cx);
@@ -2516,19 +2612,8 @@ impl Thread {
                         Some(session_id)
                     } else if let Some(key) = self.skills_needed(cx) {
                         // The process this starts waits for the folder's skills.
-                        let ids: Vec<u64> = messages
-                            .into_iter()
-                            .map(|m| {
-                                self.hold(
-                                    m.text,
-                                    m.attachments,
-                                    m.envelope,
-                                    m.submitted_at_ms,
-                                    foreground,
-                                    cx,
-                                )
-                            })
-                            .collect();
+                        let ids: Vec<u64> =
+                            messages.into_iter().map(|m| self.hold(m, foreground, cx)).collect();
                         self.held_first(&ids, place);
                         if let Some(&first) = ids.first() {
                             self.prepare_skills(first, key, cx);
@@ -2540,12 +2625,7 @@ impl Thread {
                 }
             }
         };
-        let ids: Vec<u64> = messages
-            .into_iter()
-            .map(|m| {
-                self.hold(m.text, m.attachments, m.envelope, m.submitted_at_ms, foreground, cx)
-            })
-            .collect();
+        let ids: Vec<u64> = messages.into_iter().map(|m| self.hold(m, foreground, cx)).collect();
         self.held_first(&ids, place);
         if let (Some(session_id), Some(&first)) = (resume, ids.first()) {
             self.prepare_resume(session_id, first, cx);
@@ -2563,6 +2643,24 @@ impl Thread {
         }
     }
 
+    /// Whether a preparation (resume, skills, scratch folder, provider)
+    /// waits to send message `id` once it's done.
+    pub fn preparing_for(&self, id: u64) -> bool {
+        [
+            self.resume_pending,
+            self.skills_pending,
+            self.scratch_pending,
+            self.provider_pending.as_ref().map(|p| p.id),
+        ]
+        .contains(&Some(id))
+    }
+
+    /// A message in the queue may have been delivered: the user decides
+    /// (see [`Outgoing::unconfirmed`]).
+    pub fn has_unconfirmed(&self) -> bool {
+        self.outbox.iter().any(|o| o.unconfirmed)
+    }
+
     /// Take the next messages to go from the queue: the oldest, and while
     /// it and those queued right after it came from another thread, a
     /// plugin or a session outside the app, those too, to go as one (see
@@ -2570,7 +2668,12 @@ impl Thread {
     /// mean "once that's done".
     fn take_queued_batch(&mut self) -> Vec<Message> {
         let mut batch = Vec::new();
-        while let Some(ix) = self.outbox.iter().position(|o| o.state == OutgoingState::Queued) {
+        // Behind a message that may have been delivered, nothing goes on
+        // its own.
+        if self.has_unconfirmed() {
+            return batch;
+        }
+        while let Some(ix) = self.outbox.iter().position(Outgoing::sendable) {
             if !batch.is_empty() && !self.outbox[ix].batches() {
                 break;
             }
@@ -2589,29 +2692,21 @@ impl Thread {
 
     /// Write a message to the CLI mid-turn. It waits in the outbox until the
     /// CLI echoes it (it read it), then joins the transcript at that point.
-    fn steer(
-        &mut self,
-        text: String,
-        attachments: Vec<Attachment>,
-        envelope: Envelope,
-        submitted_at_ms: Option<u64>,
-        foreground: Foreground,
-        cx: &mut Context<Self>,
-    ) {
+    fn steer(&mut self, message: Message, foreground: Foreground, cx: &mut Context<Self>) {
         let Some(session) = &self.session else {
             return self.queue_with_submitted(
-                text,
-                attachments,
-                envelope,
-                submitted_at_ms,
+                message.text,
+                message.attachments,
+                message.envelope,
+                message.submitted_at_ms,
                 foreground,
                 cx,
             );
         };
         let id = self.next_outgoing_id;
         let origin = protocol::DeliveryOrigin::Steer { outgoing_id: id };
-        let wire = wire_text(&text, &envelope);
-        let written = message_content(&wire, &attachments).and_then(|content| {
+        let wire = wire_text(&message.text, &message.envelope);
+        let written = message_content(&wire, &message.attachments).and_then(|content| {
             session
                 .send_correlated(AgentCommand::Send { content }, origin)
                 .map_err(|err| format!("{err:#}"))
@@ -2624,17 +2719,10 @@ impl Thread {
         if foreground == Foreground::Promote {
             self.set_background(false, cx);
         }
-        self.quiet_turn &= envelope.quiet;
+        self.quiet_turn &= message.envelope.quiet;
         self.next_outgoing_id += 1;
         self.bind_here(cx);
-        self.outbox.push(Outgoing {
-            id,
-            text,
-            attachments,
-            state: OutgoingState::Steering,
-            submitted_at_ms,
-            envelope,
-        });
+        self.outbox.push(Self::outgoing(id, message, OutgoingState::Steering));
         push_written(&mut self.written, Some(id), Some(wire));
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
@@ -2695,33 +2783,43 @@ impl Thread {
                 cx,
             );
         }
-        self.hold(text, attachments, envelope, submitted_at_ms, foreground, cx);
+        let message = Message {
+            text,
+            attachments,
+            envelope,
+            submitted_at_ms,
+            delivery: None,
+            unconfirmed: false,
+        };
+        self.hold(message, foreground, cx);
+    }
+
+    /// `message` as outbox entry `id`, keeping its delivery id if it has one.
+    fn outgoing(id: u64, message: Message, state: OutgoingState) -> Outgoing {
+        Outgoing {
+            id,
+            text: message.text,
+            attachments: message.attachments,
+            state,
+            submitted_at_ms: message.submitted_at_ms,
+            delivery: message.delivery.unwrap_or_else(new_delivery_id),
+            unconfirmed: false,
+            envelope: message.envelope,
+        }
     }
 
     /// Put a message in the outbox as queued, to go out later. Its outbox id.
-    fn hold(
-        &mut self,
-        text: String,
-        attachments: Vec<Attachment>,
-        envelope: Envelope,
-        submitted_at_ms: Option<u64>,
-        foreground: Foreground,
-        cx: &mut Context<Self>,
-    ) -> u64 {
+    fn hold(&mut self, message: Message, foreground: Foreground, cx: &mut Context<Self>) -> u64 {
         if foreground == Foreground::Promote {
             self.set_background(false, cx);
         }
         let id = self.next_outgoing_id;
         self.next_outgoing_id += 1;
         self.bind_here(cx);
-        self.outbox.push(Outgoing {
-            id,
-            text,
-            attachments,
-            state: OutgoingState::Queued,
-            submitted_at_ms,
-            envelope,
-        });
+        let unconfirmed = message.unconfirmed;
+        let outgoing =
+            Outgoing { unconfirmed, ..Self::outgoing(id, message, OutgoingState::Queued) };
+        self.outbox.push(outgoing);
         self.persist_dirty = true;
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
@@ -2740,8 +2838,8 @@ impl Thread {
     /// Bring the session's transcript into the current Claude config folder
     /// in the background, if it's in another (it lives in the folder the
     /// session last ran in), then send message `id`, which waits in the
-    /// outbox meanwhile, as do messages sent after it. If no folder has it,
-    /// `--resume` reports that itself.
+    /// outbox meanwhile, as do messages sent after it. If it can't be
+    /// brought over, they stay queued (see [`Thread::resume_ready`]).
     fn prepare_resume(&mut self, session_id: String, id: u64, cx: &mut Context<Self>) {
         self.resume_pending = Some(id);
         let target = config_dir::current();
@@ -2757,7 +2855,11 @@ impl Thread {
         .detach();
     }
 
-    /// [`Thread::prepare_resume`] is done: send the message that waited for it.
+    /// [`Thread::prepare_resume`] is done: send the message that waited for
+    /// it. If the session couldn't be brought over (a copy error, or the
+    /// folder it was recorded in doesn't have it), nothing is sent: resuming
+    /// whatever copy the new folder has could continue an older transcript.
+    /// The messages stay queued, and sending one from the queue tries again.
     fn resume_ready(
         &mut self,
         target: PathBuf,
@@ -2765,21 +2867,50 @@ impl Thread {
         cx: &mut Context<Self>,
     ) {
         let Some(id) = self.resume_pending.take() else { return };
-        match result {
-            Ok(config_dir::Resume::CopiedFrom(from)) => log!(
-                "[thread {}] copied its session from {} to {}",
-                self.id,
-                from.display(),
-                target.display()
-            ),
-            Ok(_) => {}
-            Err(err) => self.notice(
-                format!(
-                    "Couldn't copy this thread's session into {}: {err:#}",
-                    config_dir::tidy(&target)
-                ),
-                true,
-            ),
+        self.persist_dirty = true;
+        let failed = match result {
+            Ok(config_dir::Resume::CopiedFrom(from)) => {
+                log!(
+                    "[thread {}] copied its session from {} to {}",
+                    self.id,
+                    from.display(),
+                    target.display()
+                );
+                None
+            }
+            // An old thread with no recorded folder that no folder has:
+            // `--resume` reports that itself.
+            Ok(config_dir::Resume::Ready | config_dir::Resume::Missing) => None,
+            // Gone (deleted, or cleaned up by the CLI): trying again won't
+            // bring it back.
+            Ok(config_dir::Resume::SourceMissing(source)) => {
+                let where_ = if source == target {
+                    format!("is no longer in {}", config_dir::tidy(&source))
+                } else {
+                    format!(
+                        "isn't in {}, the Claude config folder it last ran in",
+                        config_dir::tidy(&source)
+                    )
+                };
+                Some(format!(
+                    "This thread's session {where_}, so it can't be resumed. Your message wasn't \
+                     sent: it's still queued, and you can take it back to send it in a new \
+                     thread."
+                ))
+            }
+            Err(err) => Some(format!(
+                "Couldn't copy this thread's session into {}: {err:#}. Your message wasn't \
+                 sent and is still queued: send it from the queue to try again, or take it \
+                 back to edit.",
+                config_dir::tidy(&target)
+            )),
+        };
+        if let Some(notice) = failed {
+            log!("[thread {}] {notice}", self.id);
+            self.notice(notice, true);
+            cx.emit(ThreadEvent::MetadataChanged);
+            cx.notify();
+            return;
         }
         self.resume_prepared = Some(target);
         self.send_held(id, cx);
@@ -2892,7 +3023,9 @@ impl Thread {
             self.persist_dirty = true;
             cx.emit(ThreadEvent::MetadataChanged);
         }
-        self.requeue_unread();
+        if self.hold_unacknowledged() {
+            self.notice_unconfirmed();
+        }
         self.finish_streaming();
         self.resolve_pending_permissions(false);
         self.set_running(false, cx);
@@ -3093,18 +3226,23 @@ impl Thread {
         }
     }
 
-    /// Send held message `id` now that what it waited for is done, unless
-    /// the skills must be looked for first (it stays where it is then).
-    /// Whether a message went out.
+    /// Send what waited for a preparation (`id` is the message it was
+    /// for) now that it's done, unless the skills must be looked for first.
+    /// The queue goes in order, oldest first, and not while a message in it
+    /// may have been delivered. Except `id` itself when it's such a message:
+    /// only Send again dispatches one, so it's the user's choice, and it goes
+    /// on its own (the others keep waiting). Whether a message went out.
     fn send_held(&mut self, id: u64, cx: &mut Context<Self>) -> bool {
-        // It goes first, with those that may go along (see
-        // `take_queued_batch`); taken back or sent again meanwhile (which
-        // queued it anew), the next one waiting goes instead.
-        if let Some(ix) = self.outbox.iter().position(|o| o.id == id) {
-            let next = self.outbox.remove(ix);
-            self.outbox.insert(0, next);
-        }
-        let Some(first) = self.outbox.iter().find(|o| o.state == OutgoingState::Queued) else {
+        let again = self
+            .outbox
+            .iter()
+            .position(|o| o.id == id && o.state == OutgoingState::Queued && o.unconfirmed);
+        let first = match again {
+            Some(_) => Some(id),
+            None if self.has_unconfirmed() => None,
+            None => self.outbox.iter().find(|o| o.sendable()).map(|o| o.id),
+        };
+        let Some(first) = first else {
             cx.emit(ThreadEvent::MetadataChanged);
             cx.notify();
             return false;
@@ -3112,13 +3250,18 @@ impl Thread {
         // The process it would start waits for the skills: it stays where
         // it is, with its id, until they're found.
         if let Some(key) = self.skills_needed(cx) {
-            let id = first.id;
-            self.prepare_skills(id, key, cx);
+            self.prepare_skills(first, key, cx);
             cx.emit(ThreadEvent::MetadataChanged);
             cx.notify();
             return false;
         }
-        let batch = self.take_queued_batch();
+        let batch = match again {
+            Some(ix) => {
+                self.persist_dirty = true;
+                vec![Message::from(self.outbox.remove(ix))]
+            }
+            None => self.take_queued_batch(),
+        };
         self.dispatch_all(batch, Place::First, Foreground::Keep, cx);
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
@@ -3435,17 +3578,13 @@ impl Thread {
     /// The first message waiting for a worktree starts the turn; any others
     /// wait for it to end, as queued messages do.
     fn send_waiting(&mut self, cx: &mut Context<Self>) {
-        if let Some(ix) = self.outbox.iter().position(|o| o.state == OutgoingState::Queued) {
+        if self.has_unconfirmed() {
+            return;
+        }
+        if let Some(ix) = self.outbox.iter().position(Outgoing::sendable) {
             let next = self.outbox.remove(ix);
             self.persist_dirty = true;
-            self.dispatch_with(
-                next.text,
-                next.attachments,
-                next.envelope,
-                next.submitted_at_ms,
-                Foreground::Keep,
-                cx,
-            );
+            self.dispatch_all(vec![next.into()], Place::Last, Foreground::Keep, cx);
         }
     }
 
@@ -3479,8 +3618,14 @@ impl Thread {
     }
 
     /// Send a queued message now (it steers while a turn runs), still from
-    /// whoever sent it.
+    /// whoever sent it. One that may have been delivered already
+    /// ([`Outgoing::unconfirmed`]) goes again, once: the user's decision.
     pub fn send_queued(&mut self, id: u64, cx: &mut Context<Self>) {
+        // Already on its way: the preparation sends it once it's done, and
+        // taking it out now would hold it again under a new id.
+        if self.preparing_for(id) {
+            return;
+        }
         if let Err(err) = self.prepare_history() {
             log!("[thread] {err}");
             return;
@@ -3497,17 +3642,20 @@ impl Thread {
             self.provider_pending = None;
         }
         self.persist_dirty = true;
-        self.dispatch_with(
-            outgoing.text,
-            outgoing.attachments,
-            outgoing.envelope,
-            outgoing.submitted_at_ms,
-            Foreground::Keep,
-            cx,
-        );
+        // The one clicked goes ahead of what waits behind it. Only a message
+        // that may have been delivered still holds a plain one back: that
+        // waits behind it (see `Thread::not_yet`).
+        let place = if outgoing.unconfirmed || !self.has_unconfirmed() {
+            Place::First
+        } else {
+            Place::Last
+        };
+        self.dispatch_all(vec![outgoing.into()], place, Foreground::Keep, cx);
     }
 
     /// Take back a queued message (steered ones are already with Claude).
+    /// Taking back the last that may have been delivered lets the queue
+    /// behind it go.
     pub fn unqueue(
         &mut self,
         id: u64,
@@ -3521,6 +3669,10 @@ impl Thread {
             self.provider_pending = None;
         }
         self.persist_dirty = true;
+        if outgoing.unconfirmed && !self.has_unconfirmed() && !self.is_running() {
+            let batch = self.take_queued_batch();
+            self.dispatch_all(batch, Place::First, Foreground::Keep, cx);
+        }
         cx.emit(ThreadEvent::MetadataChanged);
         cx.notify();
         Some((outgoing.text, outgoing.attachments))
@@ -3630,8 +3782,15 @@ impl Thread {
         self.session.as_ref().is_some_and(AgentSession::replays_user_messages)
     }
 
-    /// Move a steered message from the outbox into the transcript.
+    /// The agent read message `id`: a steered one moves from the outbox
+    /// into the transcript (where, and when it was submitted, are returned);
+    /// one that started a turn is already there, and is acknowledged.
     fn deliver(&mut self, id: u64) -> Option<(usize, Option<u64>)> {
+        if let Some(ix) = self.in_flight.iter().position(|f| f.message.id == id) {
+            self.in_flight.remove(ix);
+            self.persist_dirty = true;
+            return None;
+        }
         let ix = self.outbox.iter().position(|o| o.id == id)?;
         let outgoing = self.outbox.remove(ix);
         let item_ix = self.push(ItemKind::User {
@@ -3643,13 +3802,83 @@ impl Thread {
         Some((item_ix, outgoing.submitted_at_ms))
     }
 
-    /// The process is gone with messages it may not have read: send them again
-    /// after the next turn.
-    fn requeue_unread(&mut self) {
+    /// The process is gone with messages it hadn't acknowledged. It may have
+    /// read them, so none is sent again on its own: each goes back to the
+    /// queue marked `unconfirmed`, for the user to send again or remove, and
+    /// what's queued behind waits. Whether any did.
+    fn hold_unacknowledged(&mut self) -> bool {
         self.written.clear();
+        let mut held = false;
         for outgoing in &mut self.outbox {
-            outgoing.state = OutgoingState::Queued;
+            if outgoing.state == OutgoingState::Steering {
+                outgoing.state = OutgoingState::Queued;
+                outgoing.unconfirmed = true;
+                held = true;
+            }
         }
+        held |= self.withdraw_in_flight(None, true);
+        if held {
+            self.persist_dirty = true;
+        }
+        held
+    }
+
+    /// Say that messages went back to the queue as possibly delivered (see
+    /// [`Thread::hold_unacknowledged`]).
+    fn notice_unconfirmed(&mut self) {
+        let agent = agent::plugins::name(self.provider.as_deref());
+        self.notice(
+            format!(
+                "{agent} stopped before confirming it had your message, so it may have been \
+                 delivered. It's back in the queue and won't be sent again on its own: send it \
+                 again, or discard it."
+            ),
+            // Not a failure of its own: the crash, if any, already said so.
+            false,
+        );
+    }
+
+    /// Take the messages that started turn `turn` (any turn: `None`) and
+    /// weren't acknowledged out of the transcript, with the turn they began,
+    /// and put them back at the front of the queue: `unconfirmed` if the
+    /// agent may have read them, else queued to go again. Only when nothing
+    /// but notices came after them (so nothing answered them); otherwise
+    /// they count as delivered. Whether any went back.
+    fn withdraw_in_flight(&mut self, turn: Option<&str>, unconfirmed: bool) -> bool {
+        let (taken, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.in_flight)
+            .into_iter()
+            .partition(|f| turn.is_none_or(|t| f.turn == t));
+        self.in_flight = kept;
+        if taken.is_empty() {
+            return false;
+        }
+        self.persist_dirty = true;
+        let ids: HashSet<u64> = taken.iter().map(|f| f.item).collect();
+        let first = self.items.iter().position(|i| ids.contains(&i.id));
+        let answered = first.is_none_or(|first| {
+            self.items[first..]
+                .iter()
+                .any(|i| !ids.contains(&i.id) && !matches!(i.kind, ItemKind::Notice { .. }))
+        });
+        let Some(first) = first.filter(|_| !answered) else {
+            log!("[thread {}] messages answered before their turn was recorded as read", self.id);
+            return false;
+        };
+        self.items.retain(|i| !ids.contains(&i.id));
+        // Everything from there on moved: saved and redrawn again.
+        self.mark_dirty(first);
+        drop_missing_items(self.items.len(), &mut self.block_items, &mut self.streamed);
+        if self.batch_tail.as_ref().is_some_and(|(head, _)| ids.contains(head)) {
+            self.batch_tail = None;
+        }
+        let turns: HashSet<&str> = taken.iter().map(|f| f.turn.as_str()).collect();
+        self.turns.retain(|t| !turns.contains(t.id.as_str()));
+        if self.active_turn.as_deref().is_some_and(|t| turns.contains(t)) {
+            self.active_turn = None;
+        }
+        let back = taken.into_iter().map(|f| Outgoing { unconfirmed, ..f.message });
+        self.outbox.splice(0..0, back);
+        true
     }
 
     pub fn interrupt(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
@@ -4737,24 +4966,32 @@ impl Thread {
                 let agent = agent::plugins::name(self.provider.as_deref());
                 match origin {
                     protocol::DeliveryOrigin::TurnStart { turn_id, written_count } => {
-                        self.notice(
-                            format!("Couldn't deliver your message to {agent}: {error}"),
-                            true,
-                        );
+                        // The write failed, so the agent never read it: it
+                        // goes back to the queue (proven unread).
+                        let mut back = false;
                         if self.active_turn.as_deref() == Some(turn_id.as_str()) {
                             self.session = None;
                             self.session_reconciling = false;
                             self._events = None;
                             self.recap_in_flight = false;
                             self.batch_tail = None;
-                            let mut to_remove = written_count;
+                            let ids: HashSet<u64> = self
+                                .in_flight
+                                .iter()
+                                .filter(|f| f.turn == turn_id)
+                                .map(|f| f.message.id)
+                                .collect();
+                            self.written.retain(|w| w.id.is_none_or(|id| !ids.contains(&id)));
+                            // Written without an id (handed over by an older
+                            // build): the newest of those.
+                            let mut unnamed = written_count.saturating_sub(ids.len());
                             for ix in (0..self.written.len()).rev() {
-                                if to_remove == 0 {
+                                if unnamed == 0 {
                                     break;
                                 }
                                 if self.written[ix].id.is_none() {
                                     self.written.remove(ix);
-                                    to_remove -= 1;
+                                    unnamed -= 1;
                                 }
                             }
                             self.finish_streaming();
@@ -4762,9 +4999,24 @@ impl Thread {
                             self.tokens.turn_ended();
                             self.tokens_touched();
                             self.resolve_pending_permissions(false);
+                            back = self.withdraw_in_flight(Some(&turn_id), false);
+                            // The session is dropped: steers written since
+                            // may have been read.
+                            if self.hold_unacknowledged() {
+                                self.notice_unconfirmed();
+                            }
                             self.set_running(false, cx);
                             cx.emit(ThreadEvent::MetadataChanged);
                         }
+                        let text = if back {
+                            format!(
+                                "Couldn't deliver your message to {agent} ({error}). It wasn't \
+                                 read, so it's back in the queue: send it from there."
+                            )
+                        } else {
+                            format!("Couldn't deliver your message to {agent}: {error}")
+                        };
+                        self.notice(text, true);
                     }
                     protocol::DeliveryOrigin::Steer { outgoing_id } => {
                         if let Some(ix) =
@@ -4828,6 +5080,7 @@ impl Thread {
                 self.turn_usage = Some(models);
             }
             AgentEvent::Result(result) => {
+                self.acknowledge_in_flight();
                 // The turn that carried the recap ended with nothing from
                 // the agent (see `recap_in_flight`): it goes again.
                 self.recap_in_flight = false;
@@ -4961,7 +5214,7 @@ impl Thread {
                     self.persist_dirty = true;
                     cx.emit(ThreadEvent::MetadataChanged);
                 }
-                self.requeue_unread();
+                let held = self.hold_unacknowledged();
                 self.finish_streaming();
                 self.resolve_pending_permissions(false);
                 let was_running = self.is_running();
@@ -4979,6 +5232,10 @@ impl Thread {
                         text.push_str("\n\nSending another message will resume the session.");
                     }
                     self.notice(text, true);
+                }
+                if held {
+                    self.notice_unconfirmed();
+                    cx.emit(ThreadEvent::MetadataChanged);
                 }
                 if was_running {
                     self.set_running(false, cx);
@@ -5405,8 +5662,8 @@ impl ToolCall {
 /// A message written to the agent and not yet echoed back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Written {
-    /// The outbox id of a steered message; `None` for one already in the
-    /// transcript.
+    /// The outbox id of a steered message, or the id of an [`InFlight`]
+    /// one; `None` for one a build that didn't keep them handed over.
     id: Option<u64>,
     /// Its text as written; `None` when a build that didn't keep it handed
     /// it over.
@@ -5754,6 +6011,18 @@ fn drop_missing_items(
 mod tests {
     use super::*;
 
+    /// A plain message, as typed.
+    fn plain(text: &str) -> Message {
+        Message {
+            text: text.into(),
+            attachments: Vec::new(),
+            envelope: Envelope::default(),
+            submitted_at_ms: None,
+            delivery: None,
+            unconfirmed: false,
+        }
+    }
+
     fn started_on_claude() -> Thread {
         let mut t = Thread::with_provider(
             "/repo".into(),
@@ -5991,7 +6260,7 @@ mod tests {
                 let default = t.effective_provider(cx);
                 assert_eq!(default.as_deref(), Some(a), "A is the default now");
                 // Held (a folder being made, say): bound, and pinned to A.
-                t.hold("first".into(), Vec::new(), Envelope::default(), None, Foreground::Keep, cx);
+                t.hold(plain("first"), Foreground::Keep, cx);
                 assert_eq!(t.provider.as_deref(), Some(a));
                 assert_eq!(t.model.as_deref(), Some("test.pin-default-a:m"));
             });
@@ -6025,7 +6294,7 @@ mod tests {
                 )
             });
             thread.update(cx, |t, cx| {
-                t.hold("first".into(), Vec::new(), Envelope::default(), None, Foreground::Keep, cx);
+                t.hold(plain("first"), Foreground::Keep, cx);
                 assert!(t.is_bound());
                 assert_eq!(t.effective_provider(cx), None);
                 t.set_model(Some("hal.claude:opus".into()), Handover::Unconfirmed, cx).unwrap();
@@ -6156,14 +6425,7 @@ mod tests {
             thread.update(cx, |t, cx| {
                 assert!(!t.is_bound());
                 // Held (a folder being made, a turn running): queued.
-                let id = t.hold(
-                    "first".into(),
-                    Vec::new(),
-                    Envelope::default(),
-                    None,
-                    Foreground::Keep,
-                    cx,
-                );
+                let id = t.hold(plain("first"), Foreground::Keep, cx);
                 assert!(t.unqueue(id, cx).is_some());
                 assert!(t.outbox.is_empty() && t.items.is_empty());
                 assert!(t.is_bound() && !t.is_untouched());
@@ -6596,7 +6858,17 @@ mod tests {
         let old = r#"{"id":1,"text":"hi","attachments":[],"state":"Queued","sender":{"plugin":{"id":"p","name":"P"}}}"#;
         let outgoing: Outgoing = serde_json::from_str(old).unwrap();
         assert!(matches!(outgoing.envelope.sender, Some(Sender::Plugin { .. })));
-        assert_eq!(serde_json::to_string(&outgoing).unwrap(), old);
+        // It gets a delivery id, kept from then on; nothing else changes.
+        assert!(!outgoing.delivery.is_empty() && !outgoing.unconfirmed);
+        let saved = serde_json::to_string(&outgoing).unwrap();
+        let with_id = old.replacen(
+            r#""state":"Queued","#,
+            &format!(r#""state":"Queued","delivery":"{}","#, outgoing.delivery),
+            1,
+        );
+        assert_eq!(saved, with_id);
+        let again: Outgoing = serde_json::from_str(&saved).unwrap();
+        assert_eq!(again.delivery, outgoing.delivery);
         // Everything else round-trips.
         let envelope = Envelope {
             sender: None,
@@ -6757,6 +7029,8 @@ mod tests {
             attachments: Vec::new(),
             state: OutgoingState::Queued,
             submitted_at_ms: None,
+            delivery: new_delivery_id(),
+            unconfirmed: false,
             envelope: Envelope::default(),
         });
         assert!(!thread.is_idle(0));
@@ -6838,6 +7112,8 @@ mod tests {
             attachments: Vec::new(),
             state: OutgoingState::Queued,
             submitted_at_ms: None,
+            delivery: new_delivery_id(),
+            unconfirmed: false,
             envelope: Envelope::default(),
         });
         let bytes = store::encode_thread(&thread.snapshot().unwrap()).unwrap();
@@ -6862,6 +7138,8 @@ mod tests {
             attachments: Vec::new(),
             state: OutgoingState::Queued,
             submitted_at_ms: None,
+            delivery: new_delivery_id(),
+            unconfirmed: false,
             envelope: Envelope::default(),
         }
     }
@@ -7049,14 +7327,15 @@ mod tests {
             thread.update(cx, |t, cx| {
                 let key: SkillsKey = ("/tmp/example-app".into(), "org.test".into());
                 let snapshot = Arc::new(crate::skills::Snapshot::default());
-                // The held message goes first, though another queued before it.
-                t.outbox.push(queued(1, "Later"));
-                t.outbox.push(queued(0, "First"));
+                // The queue goes in order: one queued before the held
+                // message goes first, with the skills.
+                t.outbox.push(queued(1, "Earlier"));
+                t.outbox.push(queued(0, "Held"));
                 t.skills_pending = Some(0);
                 t.skills_ready(key.clone(), Some(snapshot.clone()), cx);
                 assert_eq!(t.skills_pending, None);
-                assert_eq!(users(t), ["First"]);
-                assert_eq!(t.outbox.iter().map(|o| o.id).collect::<Vec<_>>(), [1]);
+                assert_eq!(users(t), ["Earlier"]);
+                assert_eq!(t.outbox.iter().map(|o| o.id).collect::<Vec<_>>(), [0]);
 
                 // Taken back while looking: nothing keeps the skills.
                 t.outbox.clear();
@@ -7121,6 +7400,8 @@ mod tests {
             attachments: Vec::new(),
             state: OutgoingState::Queued,
             submitted_at_ms: None,
+            delivery: new_delivery_id(),
+            unconfirmed: false,
             envelope: Envelope::default(),
         });
         let bytes = store::encode_thread(&thread.snapshot().unwrap()).unwrap();
@@ -7498,6 +7779,8 @@ mod tests {
                         attachments: Vec::new(),
                         state: OutgoingState::Steering,
                         submitted_at_ms: None,
+                        delivery: new_delivery_id(),
+                        unconfirmed: false,
                         envelope: Envelope::default(),
                     });
                     push_written(&mut t.written, Some(id), Some(text.into()));
@@ -7600,6 +7883,8 @@ mod tests {
                         attachments: Vec::new(),
                         state: OutgoingState::Steering,
                         submitted_at_ms: None,
+                        delivery: new_delivery_id(),
+                        unconfirmed: false,
                         envelope: Envelope::default(),
                     });
                     push_written(&mut t.written, Some(id), Some(text.into()));
@@ -7651,6 +7936,8 @@ mod tests {
             attachments,
             envelope: Some(Sender::Thread { id: id.into(), title: None }).into(),
             submitted_at_ms: None,
+            delivery: None,
+            unconfirmed: false,
         };
         let gone = Attachment {
             path: "/nonexistent/hal-test/shot.png".into(),
@@ -8139,6 +8426,8 @@ mod tests {
                 assert!(!t.background);
 
                 // A failed send (e.g. missing attachment file while idle) does NOT promote.
+                // (Nothing queued: it would wait behind that, not fail.)
+                t.outbox.clear();
                 t.status = ThreadStatus::Idle;
                 t.set_background(true, cx);
                 t.send(
@@ -8677,6 +8966,8 @@ mod tests {
                     attachments: Vec::new(),
                     state: OutgoingState::Steering,
                     submitted_at_ms: Some(120),
+                    delivery: new_delivery_id(),
+                    unconfirmed: false,
                     envelope: Envelope::default(),
                 });
                 push_written(&mut t.written, Some(7), Some("steer me".into()));
@@ -8741,6 +9032,423 @@ mod tests {
                 assert_eq!(t.turns.len(), 1, "paired Result must close the original turn only");
                 assert_eq!(t.turns[0].id, turn_id);
                 assert_eq!(t.turns[0].status, TurnStatus::Error);
+            });
+        });
+    }
+
+    /// What `dispatch` leaves for a message written to start a turn: its
+    /// `User` item, the running turn, and the message in flight. Its id.
+    fn written_turn_start(t: &mut Thread, text: &str, cx: &mut Context<Thread>) -> u64 {
+        let ix = t.push(ItemKind::User {
+            text: text.into(),
+            attachments: Vec::new(),
+            sender: None,
+            meta: Meta::new(),
+        });
+        let item = t.items[ix].id;
+        let turn = t.begin_turn(Some(100), Some(110), Some(item));
+        let id = t.next_outgoing_id;
+        t.next_outgoing_id += 1;
+        let message = Message {
+            text: text.into(),
+            attachments: Vec::new(),
+            envelope: Envelope::default(),
+            submitted_at_ms: Some(100),
+            delivery: None,
+            unconfirmed: false,
+        };
+        t.in_flight.push(InFlight {
+            item,
+            turn,
+            message: Thread::outgoing(id, message, OutgoingState::Queued),
+        });
+        push_written(&mut t.written, Some(id), Some(text.into()));
+        t.set_running(true, cx);
+        id
+    }
+
+    fn test_thread(cx: &mut App) -> gpui::Entity<Thread> {
+        cx.new(|_| {
+            Thread::with_provider(
+                "/repo".into(),
+                None,
+                None,
+                PermissionMode::Auto,
+                Some("org.test".into()),
+            )
+        })
+    }
+
+    /// The agent echoing it, or answering in its turn, acknowledges a
+    /// message that started a turn: an exit after that leaves it alone.
+    #[test]
+    fn an_acknowledged_turn_start_stays_delivered() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = test_thread(cx);
+            thread.update(cx, |t, cx| {
+                t.test_echoes = true;
+                written_turn_start(t, "Hello", cx);
+                t.handle_event(0, AgentEvent::UserEcho { text: "Hello".into() }, cx);
+                assert!(t.in_flight.is_empty());
+
+                t.test_echoes = false;
+                written_turn_start(t, "Again", cx);
+                let answer = AgentEvent::Assistant {
+                    message_id: "m1".into(),
+                    parent_tool_use_id: None,
+                    blocks: vec![ContentBlock::Text { text: "Hi".into() }],
+                    cache: None,
+                };
+                t.handle_event(0, answer, cx);
+                assert!(t.in_flight.is_empty());
+                t.handle_event(0, AgentEvent::Exited { code: Some(1) }, cx);
+                assert!(t.outbox.is_empty());
+                assert_eq!(users(t), ["Hello", "Again"]);
+            });
+        });
+    }
+
+    /// A disconnect after the write, before any acknowledgement: the message
+    /// may have been delivered. It isn't sent again on its own, and what's
+    /// sent after it waits; Send again sends it once; Discard drops it.
+    #[test]
+    fn a_disconnect_before_the_acknowledgement_holds_it_as_maybe_delivered() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = test_thread(cx);
+            thread.update(cx, |t, cx| {
+                let id = written_turn_start(t, "Deploy it", cx);
+                let delivery = t.in_flight[0].message.delivery.clone();
+                t.handle_event(0, AgentEvent::Exited { code: Some(1) }, cx);
+                assert!(!t.is_running());
+                assert!(t.in_flight.is_empty() && t.written.is_empty());
+                // Out of the transcript, with the turn it began, and queued.
+                assert!(users(t).is_empty());
+                assert!(t.turns.is_empty());
+                assert_eq!(t.outbox.len(), 1);
+                let held = &t.outbox[0];
+                assert_eq!(
+                    (held.id, held.state, held.unconfirmed),
+                    (id, OutgoingState::Queued, true)
+                );
+                assert_eq!(held.delivery, delivery);
+                assert!(t.items.iter().any(|i| matches!(
+                    &i.kind,
+                    ItemKind::Notice { text, .. } if text.contains("may have been delivered")
+                )));
+
+                // Nothing goes on its own, and a new message waits behind it.
+                assert!(t.take_queued_batch().is_empty());
+                t.queue_from("And then this".into(), Vec::new(), None, cx);
+                assert_eq!(t.outbox.len(), 2);
+                assert!(users(t).is_empty());
+                let behind = t.outbox[1].id;
+                assert!(!t.outbox[1].unconfirmed);
+
+                // Send again: it goes (it isn't held behind itself), once.
+                t.send_queued(id, cx);
+                assert_eq!(users(t), ["Deploy it"], "it was dispatched");
+                assert!(t.outbox.iter().all(|o| o.text != "Deploy it"));
+                assert!(!t.has_unconfirmed());
+                assert_eq!(t.outbox.iter().map(|o| o.id).collect::<Vec<_>>(), [behind]);
+            });
+        });
+    }
+
+    #[test]
+    fn discarding_a_maybe_delivered_message_drops_it_and_frees_the_queue() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = test_thread(cx);
+            thread.update(cx, |t, cx| {
+                // A steered message is written, unacknowledged, too.
+                written_turn_start(t, "First", cx);
+                t.outbox.push(Outgoing {
+                    id: 50,
+                    text: "Steered".into(),
+                    attachments: Vec::new(),
+                    state: OutgoingState::Steering,
+                    submitted_at_ms: None,
+                    delivery: new_delivery_id(),
+                    unconfirmed: false,
+                    envelope: Envelope::default(),
+                });
+                push_written(&mut t.written, Some(50), Some("Steered".into()));
+                t.handle_event(0, AgentEvent::Exited { code: None }, cx);
+                assert!(t.outbox.iter().all(|o| o.unconfirmed && o.state == OutgoingState::Queued));
+                assert_eq!(t.outbox.len(), 2);
+
+                let ids: Vec<u64> = t.outbox.iter().map(|o| o.id).collect();
+                assert!(t.unqueue(ids[0], cx).is_some());
+                assert!(t.has_unconfirmed(), "the other still waits for the user");
+                assert!(t.unqueue(ids[1], cx).is_some());
+                assert!(t.outbox.is_empty());
+                assert!(users(t).is_empty());
+            });
+        });
+    }
+
+    /// The write itself failed: the agent never read it, so it's queued to
+    /// go again, not marked as maybe delivered.
+    #[test]
+    fn a_proven_unread_turn_start_goes_back_to_queued() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = test_thread(cx);
+            thread.update(cx, |t, cx| {
+                let id = written_turn_start(t, "Hello", cx);
+                let turn_id = t.active_turn.clone().unwrap();
+                t.handle_event(
+                    0,
+                    AgentEvent::DeliveryFailed {
+                        command: "send".into(),
+                        error: "write failed".into(),
+                        origin: protocol::DeliveryOrigin::TurnStart { turn_id, written_count: 1 },
+                    },
+                    cx,
+                );
+                assert!(!t.is_running());
+                assert!(users(t).is_empty());
+                assert!(t.turns.is_empty());
+                assert!(t.written.is_empty());
+                assert_eq!(t.outbox.len(), 1);
+                assert_eq!(t.outbox[0].id, id);
+                assert!(t.outbox[0].sendable());
+            });
+        });
+    }
+
+    /// Saved with a message in flight: a restart in place (the process is
+    /// handed over) keeps it written; a quit holds it as maybe delivered.
+    #[test]
+    fn a_written_message_survives_a_restart_in_place() {
+        let app = gpui::TestAppContext::single();
+        let bytes = app.update(|cx| {
+            let thread = test_thread(cx);
+            thread.update(cx, |t, cx| {
+                written_turn_start(t, "Hello", cx);
+                store::encode_thread(&t.snapshot().unwrap()).unwrap()
+            })
+        });
+        let snapshot = || serde_json::from_slice::<store::ThreadSnapshot>(&bytes).unwrap();
+        let kept = Thread::from_snapshot_as_is(snapshot());
+        assert_eq!(kept.in_flight.len(), 1);
+        assert_eq!(users(&kept), ["Hello"]);
+        assert!(kept.outbox.is_empty());
+        assert!(kept.next_outgoing_id > kept.in_flight[0].message.id);
+
+        let quit = Thread::from_snapshot(snapshot());
+        assert!(quit.in_flight.is_empty());
+        assert!(users(&quit).is_empty());
+        assert_eq!(quit.outbox.len(), 1);
+        assert!(quit.outbox[0].unconfirmed);
+    }
+
+    /// Rows saved before delivery states load: no `in_flight`, outbox
+    /// entries without a delivery id or flag (queued, free to go).
+    #[test]
+    fn old_rows_load_without_delivery_states() {
+        let thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        let bytes = store::encode_thread(&thread.snapshot().unwrap()).unwrap();
+        let mut row: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(row.get("in_flight").is_none(), "not written when empty");
+        row["outbox"] = serde_json::json!([{"id": 3, "text": "hi", "state": "Queued"}]);
+        let back = Thread::from_snapshot(serde_json::from_value(row).unwrap());
+        assert!(back.in_flight.is_empty());
+        assert_eq!(back.outbox.len(), 1);
+        assert!(back.outbox[0].sendable());
+        assert!(!back.outbox[0].delivery.is_empty());
+        assert_eq!(back.next_outgoing_id, 4);
+    }
+
+    /// The session couldn't be brought into the new config folder: the
+    /// message stays queued, with a notice, and sending it from the queue
+    /// tries again.
+    #[test]
+    fn a_failed_session_copy_keeps_the_message_queued() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some(agent::CLAUDE.into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.session_id = Some("s1".into());
+                let failures = [
+                    Err(anyhow::anyhow!("disk full")),
+                    Ok(config_dir::Resume::SourceMissing("/tmp/hal-a".into())),
+                ];
+                for result in failures {
+                    let id = t.hold(
+                        Message {
+                            text: "Carry on".into(),
+                            attachments: Vec::new(),
+                            envelope: Envelope::default(),
+                            submitted_at_ms: None,
+                            delivery: None,
+                            unconfirmed: false,
+                        },
+                        Foreground::Keep,
+                        cx,
+                    );
+                    t.resume_pending = Some(id);
+                    t.resume_ready("/tmp/hal-b".into(), result, cx);
+                    assert_eq!(t.resume_pending, None);
+                    assert_eq!(t.resume_prepared, None, "the next send tries again");
+                    assert_eq!(t.outbox.len(), 1);
+                    assert!(t.outbox[0].sendable());
+                    assert!(users(t).is_empty());
+                    assert!(matches!(
+                        t.items.last().map(|i| &i.kind),
+                        Some(ItemKind::Notice { error: true, text }) if text.contains("still queued")
+                    ));
+                    // It would be brought over again before it's sent.
+                    assert_eq!(t.resume_to_prepare().as_deref(), Some("s1"));
+                    t.outbox.clear();
+                }
+            });
+        });
+    }
+
+    fn unconfirmed(id: u64, text: &str) -> Outgoing {
+        Outgoing {
+            id,
+            text: text.into(),
+            attachments: Vec::new(),
+            state: OutgoingState::Queued,
+            submitted_at_ms: None,
+            delivery: new_delivery_id(),
+            unconfirmed: true,
+            envelope: Envelope::default(),
+        }
+    }
+
+    /// Two messages came back as maybe delivered on a Claude thread, whose
+    /// session has to be brought into the config folder before anything
+    /// goes. Send again on one sends exactly that one, once the session is
+    /// there; the other keeps waiting for the user.
+    #[test]
+    fn send_again_survives_preparing_the_session() {
+        let app = gpui::TestAppContext::single();
+        let scratch = std::env::temp_dir().join(format!("hal-send-again-{}", uuid::Uuid::new_v4()));
+        app.update(|cx| {
+            let thread = cx.new(|_| {
+                Thread::with_provider(
+                    "/repo".into(),
+                    None,
+                    None,
+                    PermissionMode::Auto,
+                    Some(agent::CLAUDE.into()),
+                )
+            });
+            thread.update(cx, |t, cx| {
+                t.session_id = Some("s1".into());
+                // Not the user's real config folder: nothing is read there.
+                t.claude_config_dir = Some(scratch.clone());
+                t.outbox.push(unconfirmed(0, "First"));
+                t.outbox.push(unconfirmed(1, "Second"));
+                t.next_outgoing_id = 2;
+
+                t.send_queued(0, cx);
+                assert!(users(t).is_empty(), "held while the session is brought over");
+                let held = t.resume_pending.or_else(|| t.provider_pending.as_ref().map(|p| p.id));
+                assert!(held.is_some());
+                assert!(t.outbox.iter().all(|o| o.unconfirmed), "it keeps its mark meanwhile");
+
+                // A second click while it's prepared changes nothing.
+                let before: Vec<_> = t.outbox.iter().map(|o| (o.id, o.text.clone())).collect();
+                t.send_queued(held.unwrap(), cx);
+                assert_eq!(
+                    t.outbox.iter().map(|o| (o.id, o.text.clone())).collect::<Vec<_>>(),
+                    before
+                );
+                assert_eq!(
+                    t.resume_pending.or_else(|| t.provider_pending.as_ref().map(|p| p.id)),
+                    held
+                );
+
+                // Whatever it waited for is done.
+                if t.resume_pending.is_none() {
+                    t.provider_pending = None;
+                    t.resume_pending = held;
+                }
+                // Brought into the folder sessions start in now (only its
+                // path is used here).
+                t.resume_ready(config_dir::current(), Ok(config_dir::Resume::Ready), cx);
+                assert_eq!(users(t), ["First"]);
+                assert_eq!(t.outbox.len(), 1);
+                assert_eq!((t.outbox[0].id, t.outbox[0].unconfirmed), (1, true));
+            });
+        });
+    }
+
+    /// Idle with two plain messages queued, "Send now" on the second sends
+    /// that one, not the older one.
+    #[test]
+    fn send_now_sends_the_message_clicked() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = test_thread(cx);
+            thread.update(cx, |t, cx| {
+                t.outbox.push(Outgoing { unconfirmed: false, ..unconfirmed(0, "Older") });
+                t.outbox.push(Outgoing { unconfirmed: false, ..unconfirmed(1, "Clicked") });
+                t.next_outgoing_id = 2;
+                t.send_queued(1, cx);
+                assert_eq!(users(t), ["Clicked"]);
+                assert_eq!(t.outbox.iter().map(|o| o.text.as_str()).collect::<Vec<_>>(), ["Older"]);
+            });
+        });
+    }
+
+    /// Idle, with an older message still queued (a failed copy or write
+    /// left it): a new message goes behind it, not ahead.
+    #[test]
+    fn a_new_message_doesnt_overtake_an_older_queued_one() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = test_thread(cx);
+            thread.update(cx, |t, cx| {
+                t.outbox.push(Outgoing { unconfirmed: false, ..unconfirmed(0, "Deploy it") });
+                t.next_outgoing_id = 1;
+                t.send("Then check the logs".into(), Vec::new(), cx);
+                assert_eq!(users(t), ["Deploy it"]);
+                assert_eq!(
+                    t.outbox.iter().map(|o| o.text.as_str()).collect::<Vec<_>>(),
+                    ["Then check the logs"]
+                );
+            });
+        });
+    }
+
+    /// A queue held on a maybe-delivered message waits on the user.
+    #[test]
+    fn a_maybe_delivered_message_needs_the_user() {
+        let mut thread = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+        assert!(!thread.needs_user());
+        thread.outbox.push(unconfirmed(0, "Deploy it"));
+        assert!(thread.needs_user());
+    }
+
+    /// Withdrawing a message from the middle of the transcript redraws
+    /// what moved into its place.
+    #[test]
+    fn withdrawing_marks_the_transcript_dirty() {
+        let app = gpui::TestAppContext::single();
+        app.update(|cx| {
+            let thread = test_thread(cx);
+            thread.update(cx, |t, cx| {
+                written_turn_start(t, "Hello", cx);
+                t.notice("Something happened", false);
+                let at = t.items.len() - 2;
+                let _ = t.take_dirty();
+                assert!(t.withdraw_in_flight(None, true));
+                assert!(t.take_dirty().is_some_and(|from| from <= at));
             });
         });
     }

@@ -508,6 +508,7 @@ pub fn status_mark(status: &crate::EntryStatus) -> El {
         crate::StatusKind::Working => icon("circle-dashed").size(12.5).text_color("info"),
         crate::StatusKind::Attention => icon("shield").size(12.).text_color("warning"),
         crate::StatusKind::Question => icon("help").size(12.).text_color("warning"),
+        crate::StatusKind::Decision => icon("alert").size(12.).text_color("warning"),
         crate::StatusKind::Waiting => icon("bot").size(12.).text_color("series-3"),
         crate::StatusKind::Background => icon("terminal").size(11.5).text_color("text-muted"),
         crate::StatusKind::Done => icon("circle-check").size(12.5).text_color("success"),
@@ -531,7 +532,9 @@ pub fn status_mark(status: &crate::EntryStatus) -> El {
 pub fn status_color(kind: crate::StatusKind) -> &'static str {
     match kind {
         crate::StatusKind::Working => "info",
-        crate::StatusKind::Attention | crate::StatusKind::Question => "warning",
+        crate::StatusKind::Attention
+        | crate::StatusKind::Question
+        | crate::StatusKind::Decision => "warning",
         crate::StatusKind::Waiting => "series-3",
         crate::StatusKind::Background => "text-muted",
         crate::StatusKind::Done => "success",
@@ -567,6 +570,48 @@ pub fn thread_input_mark(question: bool) -> El {
         (crate::StatusKind::Attention, "Waiting for permission")
     };
     status_mark(&crate::EntryStatus { kind, label: label.into() })
+}
+
+/// What a thread that needs input (`needs-input`) waits on the user for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputNeed {
+    /// An `AskUserQuestion` card waits for an answer.
+    Question,
+    /// A tool permission approval waits.
+    Permission,
+    /// A queued message may have been delivered (`outgoing-unconfirmed`):
+    /// the user sends it again or discards it, and the queue waits.
+    Decision,
+}
+
+/// What `thread`, which needs input, waits for. `question`: its
+/// `pending-question`. Reads the thread's queue only when it isn't a
+/// question.
+pub fn input_need(thread: &str, question: bool) -> InputNeed {
+    if question {
+        return InputNeed::Question;
+    }
+    let unconfirmed = crate::host::thread(thread)
+        .is_some_and(|t| t.outbox.iter().any(|o| crate::host::outgoing_unconfirmed(thread, o.id)));
+    if unconfirmed { InputNeed::Decision } else { InputNeed::Permission }
+}
+
+/// Needs-input thread status mark for what it waits on (see [`input_need`]):
+/// [`thread_input_mark`]'s, or an amber alert for a message that may have
+/// been delivered.
+pub fn thread_need_mark(need: InputNeed) -> El {
+    status_mark(&need_status(need))
+}
+
+/// The status (kind and label) for what a thread that needs input waits on,
+/// as the host's catalog gives it for local threads.
+pub fn need_status(need: InputNeed) -> crate::EntryStatus {
+    let (kind, label) = match need {
+        InputNeed::Question => (crate::StatusKind::Question, "Waiting for your answer"),
+        InputNeed::Permission => (crate::StatusKind::Attention, "Waiting for permission"),
+        InputNeed::Decision => (crate::StatusKind::Decision, "May have been delivered"),
+    };
+    crate::EntryStatus { kind, label: label.into() }
 }
 
 /// Finished-unseen thread status mark: green circled check.

@@ -893,6 +893,18 @@ impl Host for HostState {
         let outgoing = entity.read(cx).outbox.iter().find(|o| o.id == id)?;
         outgoing.envelope.sender.as_ref().map(|sender| to_wit_sender(sender, cx))
     }
+    fn outgoing_unconfirmed(&mut self, thread: String, id: u64) -> bool {
+        self.reads("outgoing-unconfirmed", &[Topic::Threads], Read::Thread(&thread));
+        let cx = self.app();
+        if let Some(remote) = ids::remote(&thread) {
+            // That computer's summary carries it.
+            return crate::computers::mirror(cx)
+                .and_then(|mirror| mirror.summary(remote))
+                .is_some_and(|s| s.outbox.iter().any(|o| o.id == id && o.unconfirmed));
+        }
+        let Some(entity) = app_state::get(cx).read(cx).thread(&thread, cx) else { return false };
+        entity.read(cx).outbox.iter().any(|o| o.id == id && o.unconfirmed)
+    }
     fn fork_thread(&mut self, thread: String) {
         self.effects.push(Effect::ForkThread(thread));
     }
@@ -2952,7 +2964,7 @@ fn thread_summary(t: &Thread) -> t::ThreadSummary {
         cwd: t.cwd.display().to_string(),
         status: status(&t.status),
         updated_at: t.updated_at,
-        needs_input: t.has_pending_permission(),
+        needs_input: t.needs_user(),
         pending_question: t.pending_question(),
         plugin_source: t.plugin_source.clone(),
         parent: t.parent.as_ref().map(to_wit_parent),
@@ -3071,7 +3083,7 @@ fn thread_info(t: &Thread, model: Option<String>) -> t::ThreadInfo {
             auto_compact_at: c.auto_compact_at,
             message_parts: c.message_parts.clone(),
         }),
-        needs_input: t.has_pending_permission(),
+        needs_input: t.needs_user(),
         pending_question: t.pending_question(),
         plugin_source: t.plugin_source.clone(),
         session_id: t.session_id.clone(),

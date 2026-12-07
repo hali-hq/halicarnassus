@@ -315,7 +315,7 @@ fn summary(
             ThreadStatus::Idle => proto::ThreadStatus::Idle,
             ThreadStatus::Running => proto::ThreadStatus::Running,
         },
-        needs_input: t.has_pending_permission(),
+        needs_input: t.needs_user(),
         pending_question: t.pending_question(),
         bg_agents: t.background_agent_count(),
         bg_commands: t.background_command_count(),
@@ -360,6 +360,7 @@ fn outgoing(o: &crate::thread::Outgoing) -> proto::Outgoing {
         },
         attachments: u32::try_from(o.attachments.len()).unwrap_or(u32::MAX),
         sender: o.envelope.sender.as_ref().map(phone_label),
+        unconfirmed: o.unconfirmed,
     }
 }
 
@@ -1844,6 +1845,8 @@ mod tests {
             attachments: Vec::new(),
             state: crate::thread::OutgoingState::Steering,
             submitted_at_ms: None,
+            delivery: String::new(),
+            unconfirmed: false,
             envelope: Default::default(),
         };
         assert_eq!(
@@ -1854,6 +1857,7 @@ mod tests {
                 state: proto::OutgoingState::Steering,
                 attachments: 0,
                 sender: None,
+                unconfirmed: false,
             }
         );
 
@@ -1867,6 +1871,8 @@ mod tests {
             }],
             state: crate::thread::OutgoingState::Queued,
             submitted_at_ms: None,
+            delivery: String::new(),
+            unconfirmed: false,
             envelope: Some(Sender::Mobile {
                 device: "d1".into(),
                 name: "Pixel 9".into(),
@@ -1882,6 +1888,7 @@ mod tests {
                 state: proto::OutgoingState::Queued,
                 attachments: 1,
                 sender: Some("Pixel 9".into()),
+                unconfirmed: false,
             }
         );
     }

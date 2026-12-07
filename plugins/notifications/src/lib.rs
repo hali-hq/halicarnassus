@@ -56,6 +56,8 @@ struct Notifications {
     /// The pointer is over the toasts.
     hovered: bool,
     history: history::History,
+    /// Threads alerted for a queued message that may have been delivered.
+    unconfirmed: BTreeSet<String>,
 }
 
 impl Notifications {
@@ -231,6 +233,13 @@ fn needs_input_key(thread: &str) -> String {
     format!("needs-input:{thread}")
 }
 
+/// Kept apart from [`needs_input_key`], so answering a prompt doesn't take
+/// back the alert about a message that may have been delivered, or the
+/// other way round.
+fn needs_decision_key(thread: &str) -> String {
+    format!("needs-decision:{thread}")
+}
+
 fn finished_key(thread: &str) -> String {
     format!("finished:{thread}")
 }
@@ -275,6 +284,44 @@ fn needs_input(thread: &str, item: u64, question: bool) {
         sticky: true,
         ..Default::default()
     });
+}
+
+/// Whether `thread` has a queued message that may have been delivered (its
+/// agent stopped before saying it had it): the queue waits on the user.
+fn has_unconfirmed(thread: &str) -> bool {
+    host::thread(thread)
+        .is_some_and(|t| t.outbox.iter().any(|o| host::outgoing_unconfirmed(thread, o.id)))
+}
+
+/// A queued message in `thread` may have been delivered.
+fn needs_decision(thread: &str) {
+    send(&NotificationSpec {
+        key: needs_decision_key(thread),
+        kind: "thread.needs-input".into(),
+        level: NotificationLevel::Warning,
+        title: format!("{} needs you", thread_title(thread)),
+        body: Some(
+            "A message may have been delivered before the agent stopped. Send it again or \
+             discard it: the queue waits until you do."
+                .into(),
+        ),
+        open: Some(format!("thread:{thread}")),
+        sticky: true,
+        ..Default::default()
+    });
+}
+
+impl Notifications {
+    /// Alert once when a thread's queue starts waiting on a message that may
+    /// have been delivered; withdraw it once that's settled.
+    fn unconfirmed_changed(&mut self, thread: &str, needs_input: bool) {
+        let now = needs_input && has_unconfirmed(thread);
+        if now && self.unconfirmed.insert(thread.to_owned()) {
+            needs_decision(thread);
+        } else if !now && self.unconfirmed.remove(thread) {
+            host::withdraw_notification(&needs_decision_key(thread));
+        }
+    }
 }
 
 /// AskUserQuestion's first question, from its input.
@@ -453,6 +500,8 @@ impl Plugin for Notifications {
                 );
             if let Some((item, question)) = pending {
                 needs_input(&thread.id, item, question);
+            } else {
+                self.unconfirmed_changed(&thread.id, true);
             }
         }
         self.sync();
@@ -560,13 +609,19 @@ impl Plugin for Notifications {
                 needs_input(&input.thread, input.item, input.question)
             }
             HostEvent::ThreadInput(input) => {
-                if !host::thread(&input.thread).is_some_and(|t| t.needs_input) {
+                // `needs_input` also covers a message that may have been
+                // delivered, which has its own alert: only another prompt
+                // keeps this one.
+                if !host::thread(&input.thread)
+                    .is_some_and(|t| t.needs_input && !has_unconfirmed(&input.thread))
+                {
                     host::withdraw_notification(&needs_input_key(&input.thread));
                 }
             }
             HostEvent::TurnStarted(thread) => host::withdraw_notification(&finished_key(&thread)),
             HostEvent::TurnFinished(thread) => finished(&thread),
             HostEvent::ThreadStatusChanged(ev) => {
+                self.unconfirmed_changed(&ev.thread, ev.needs_input);
                 let key = finished_key(&ev.thread);
                 if host::thread(&ev.thread).is_some_and(|t| t.background)
                     && host::notifications().iter().any(|n| n.source == ID && n.key == key)
@@ -575,7 +630,9 @@ impl Plugin for Notifications {
                 }
             }
             HostEvent::ThreadDeleted(thread) => {
+                self.unconfirmed.remove(&thread);
                 host::withdraw_notification(&needs_input_key(&thread));
+                host::withdraw_notification(&needs_decision_key(&thread));
                 host::withdraw_notification(&finished_key(&thread));
             }
             _ => {}

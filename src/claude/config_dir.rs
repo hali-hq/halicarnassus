@@ -219,18 +219,30 @@ pub enum Resume {
     Ready,
     /// The session was copied from this folder.
     CopiedFrom(PathBuf),
-    /// No folder has it; the thread has to start a new session.
+    /// The folder the session was recorded in doesn't have it. Nothing was
+    /// copied, and no other folder was used instead: a copy anywhere else may
+    /// be older than the session's last run.
+    SourceMissing(PathBuf),
+    /// No folder has it (a thread saved before folders were recorded).
     Missing,
 }
 
 /// Make `session_id` resumable from `target`. `recorded` is the folder the
 /// thread last ran in (`None` for threads saved before folders were tracked).
-/// The recorded folder has the newest transcript, so it wins over a stale
-/// copy already in `target` (left there by an earlier switch).
+///
+/// With a recorded folder, only that folder is a source: it has the newest
+/// transcript, so it wins over a copy already in `target` (left there by an
+/// earlier switch), and a missing session there is [`Resume::SourceMissing`]
+/// rather than a stale copy from `target` or another folder. Only threads
+/// with no recorded folder look in `target` and then the other known folders.
 pub fn prepare_resume(session_id: &str, recorded: Option<&Path>, target: &Path) -> Result<Resume> {
-    if let Some(recorded) = recorded.filter(|r| *r != target)
-        && let Some(transcript) = find_session(recorded, session_id)
-    {
+    if let Some(recorded) = recorded {
+        let Some(transcript) = find_session(recorded, session_id) else {
+            return Ok(Resume::SourceMissing(recorded.to_owned()));
+        };
+        if recorded == target {
+            return Ok(Resume::Ready);
+        }
         copy_session(recorded, &transcript, session_id, target)?;
         return Ok(Resume::CopiedFrom(recorded.to_owned()));
     }
@@ -373,7 +385,71 @@ mod tests {
 
         // Already there and recorded there: nothing to do.
         assert_eq!(prepare_resume(sid, Some(&new), &new).unwrap(), Resume::Ready);
-        assert_eq!(prepare_resume("nope", Some(&old), &new).unwrap(), Resume::Missing);
+        assert_eq!(
+            prepare_resume("nope", Some(&old), &new).unwrap(),
+            Resume::SourceMissing(old.clone())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A unique scratch folder under the temp dir.
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("hal-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn a_stale_target_copy_isnt_used_when_the_recorded_folder_lacks_the_session() {
+        let root = scratch("config-stale");
+        let (recorded, target) = (root.join("recorded"), root.join("target"));
+        std::fs::create_dir_all(&recorded).unwrap();
+        write(&target.join("projects/-x/abc.jsonl"), "stale");
+        assert_eq!(
+            prepare_resume("abc", Some(&recorded), &target).unwrap(),
+            Resume::SourceMissing(recorded.clone())
+        );
+        // Recorded in the target itself, and gone from it: missing too.
+        assert_eq!(
+            prepare_resume("abc", Some(&recorded), &recorded).unwrap(),
+            Resume::SourceMissing(recorded.clone())
+        );
+        // Untouched.
+        assert_eq!(std::fs::read_to_string(target.join("projects/-x/abc.jsonl")).unwrap(), "stale");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_error_is_an_error() {
+        let root = scratch("config-error");
+        let (recorded, target) = (root.join("recorded"), root.join("target"));
+        write(&recorded.join("projects/-x/abc.jsonl"), "newest");
+        // `projects` can't be made in the target: a file is in its place.
+        write(&target.join("projects"), "not a folder");
+        assert!(prepare_resume("abc", Some(&recorded), &target).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A → B → A: the session ran in A, then in B; back in A it continues
+    /// B's transcript, not the older copy A still has.
+    #[test]
+    fn a_to_b_to_a_continues_the_newest_transcript() {
+        let root = scratch("config-aba");
+        let (a, b) = (root.join("a"), root.join("b"));
+        let transcript = "projects/-x/abc.jsonl";
+        write(&a.join(transcript), "turn 1\n");
+        std::fs::create_dir_all(&b).unwrap();
+
+        assert_eq!(prepare_resume("abc", Some(&a), &b).unwrap(), Resume::CopiedFrom(a.clone()));
+        // The session runs in B and grows there.
+        write(&b.join(transcript), "turn 1\nturn 2 in b\n");
+
+        assert_eq!(prepare_resume("abc", Some(&b), &a).unwrap(), Resume::CopiedFrom(b.clone()));
+        assert_eq!(std::fs::read_to_string(a.join(transcript)).unwrap(), "turn 1\nturn 2 in b\n");
+
+        // B lost it: A's older copy isn't resumed in its place.
+        std::fs::remove_file(b.join(transcript)).unwrap();
+        assert_eq!(prepare_resume("abc", Some(&b), &a).unwrap(), Resume::SourceMissing(b.clone()));
         let _ = std::fs::remove_dir_all(&root);
     }
 

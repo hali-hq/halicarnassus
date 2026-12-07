@@ -1043,7 +1043,12 @@ impl Conversation {
             let starting = info
                 .as_ref()
                 .filter(|i| i.session_id.is_none() && i.status != ThreadStatus::Running);
-            if let Some(first) = starting.and_then(|i| i.outbox.first()) {
+            // One that may have been delivered waits on the user, in the
+            // composer's queue instead.
+            if let Some(first) = starting
+                .and_then(|i| i.outbox.first())
+                .filter(|o| !host::outgoing_unconfirmed(thread, o.id))
+            {
                 let sender = host::outgoing_sender(thread, first.id);
                 // Not an item yet: no id for its links to look up, nor to fold it by.
                 let message =
@@ -1054,6 +1059,15 @@ impl Conversation {
                     .justify_center()
                     .px(24.)
                     .child(div().w_full().max_w(CONTENT_MAX_W).min_w_0().py(4.).child(message));
+            }
+            // Its first message may have been delivered: no greeting with
+            // project and worktree menus that no longer apply, but where
+            // the message waits.
+            if info
+                .as_ref()
+                .is_some_and(|i| i.outbox.iter().any(|o| host::outgoing_unconfirmed(thread, o.id)))
+            {
+                return first_message_unconfirmed();
             }
             return empty_state(info.as_ref(), self.worktree_new());
         }
@@ -2970,6 +2984,34 @@ fn empty_state(thread: Option<&ThreadInfo>, worktree_new: bool) -> El {
         .child(greeting(thread, worktree_new))
 }
 
+/// An empty transcript whose first message may have been delivered: it waits
+/// in the composer's queue, below.
+fn first_message_unconfirmed() -> El {
+    div().size_full().flex_col().items_center().justify_center().px(24.).child(
+        div()
+            .max_w(360.)
+            .flex_col()
+            .items_center()
+            .gap(8.)
+            .child(icon("alert").size(20.).text_color("warning"))
+            .child(
+                div()
+                    .text_sm()
+                    .medium()
+                    .text_color("text")
+                    .text_center()
+                    .child("Your first message may have been delivered"),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color("text-muted")
+                    .text_center()
+                    .child("It waits in the queue below: send it again, or discard it."),
+            ),
+    )
+}
+
 /// The app icon, "Let's build", and where: a new thread's folder and git
 /// worktree, which clicks open in the composer's project / worktree menus.
 /// (The icon has a transparent margin, so it's drawn a little larger than it
@@ -3226,7 +3268,9 @@ impl Conversation {
                 )
             })
             .when_some(mark.filter(|_| !tiny), El::child)
-            .when(info.needs_input, |d| d.child(thread_input_mark(info.pending_question)))
+            .when(info.needs_input, |d| {
+                d.child(thread_need_mark(input_need(&info.id, info.pending_question)))
+            })
             .when(running && !info.needs_input, |d| d.child(thread_working_mark()))
             .when(info.background, |d| {
                 d.child(

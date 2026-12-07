@@ -814,6 +814,9 @@ interface types {
         attention,
         /// Waiting for the user's answer to a question: amber question circle.
         question,
+        /// Waiting for the user to decide what to do with a message that may
+        /// have been delivered (send it again or discard it): amber alert.
+        decision,
         /// Idle turn waiting on background subagent(s): purple bot.
         waiting,
         /// Idle turn with background shell/monitor process(es): muted terminal.
@@ -2661,6 +2664,13 @@ interface host {
     /// typed at this Mac, like `item-sender`: `mobile:<device id>` is the user
     /// on their phone, so it's the user's own.
     outgoing-sender: func(thread: string, id: u64) -> option<message-sender>;
+    /// Whether a queued message in `thread-info.outbox` (by its id) may have
+    /// been delivered: it was written to the agent, and the agent's process
+    /// went away before saying it had it. It's never sent again on its own,
+    /// and what's queued behind it waits, until it's sent again
+    /// (`send-queued`) or removed (`unqueue-message`). Such a thread's
+    /// `needs-input` is set.
+    outgoing-unconfirmed: func(thread: string, id: u64) -> bool;
     /// Start a new thread from this one's conversation so far (it must be idle)
     /// and switch to it.
     fork-thread: func(thread: string);
@@ -4020,7 +4030,7 @@ interface host {
         /// Reads: `projects`, `threads`, `active-thread`, `thread`,
         /// `thread-location`, `thread-tasks`, `thread-finished-unseen`,
         /// `task-report`, `archived-threads`, `thread-provider`,
-        /// `outgoing-sender`. Events: `active-thread-changed`,
+        /// `outgoing-sender`, `outgoing-unconfirmed`. Events: `active-thread-changed`,
         /// `turn-started`, `turn-finished`, `thread-created`,
         /// `thread-deleted`, `thread-input`, `thread-status-changed`.
         threads,

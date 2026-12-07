@@ -3020,79 +3020,189 @@ fn format_tokens(tokens: u64) -> String {
 
 /// Messages on their way: steered ones Claude hasn't read yet, and queued ones
 /// waiting for the turn to end (which can be edited, sent now or dropped).
+/// One that may have been delivered already (its agent stopped before saying
+/// it had it) is the user's to send again or discard; the queue waits on it.
 fn outbox(thread: &str, outgoing: &[Outgoing]) -> El {
     let can_send_queued = hal_sdk::remote::supports(thread, "send-queued");
-    div().flex_col().gap(4.).px(4.).pb(8.).children(outgoing.iter().map(|o| {
-        let queued = o.state == OutgoingState::Queued;
-        let preview = o.text.lines().next().unwrap_or("").to_owned();
-        // A message from another thread or a plugin says so.
-        let preview = match host::outgoing_sender(thread, o.id) {
-            Some(sender) if sender.name.is_empty() => format!("From another thread: {preview}"),
-            Some(sender) if sender.is_user() || sender.reference.starts_with("plugin:") => {
-                format!("From {}: {preview}", sender.name)
-            }
-            Some(sender) => format!("From “{}”: {preview}", sender.name),
-            None => preview,
-        };
-        let preview = if o.attachments > 0 {
-            format!(
-                "{preview}  (+{} image{})",
-                o.attachments,
-                if o.attachments == 1 { "" } else { "s" }
-            )
-        } else {
-            preview
-        };
-        let small = |label: &str, act: String, tip: &str| {
-            div()
-                .px(6.)
-                .py(2.)
-                .rounded(5.)
-                .text_xs()
-                .text_color("text-muted")
-                .hover(|s| s.bg("surface-hover").text_color("text"))
-                .tooltip(tip)
-                .on_click(act)
-                .child(label.to_owned())
-        };
-        div()
-            .flex_row()
-            .items_center()
-            .gap(8.)
-            .px(10.)
-            .py(6.)
-            .rounded(10.)
-            .bg("surface")
-            .border_1()
-            .border_color("border")
-            .child(
-                icon(if queued { "list" } else { "arrow-up" }).size(13.).text_color("text-faint"),
-            )
-            .child(div().flex_1().min_w_0().text_sm().truncate().child(preview))
-            .child(div().flex_none().text_xs().text_color("text-faint").child(if queued {
-                "Queued for after this turn"
+    // While a message may have been delivered, the queue waits for the
+    // user's decision on it, not for a turn. That holds a message queued
+    // ahead of it too: sending that one now would only put it behind.
+    let unconfirmed: Vec<bool> = outgoing
+        .iter()
+        .map(|o| o.state == OutgoingState::Queued && host::outgoing_unconfirmed(thread, o.id))
+        .collect();
+    let total_unconfirmed = unconfirmed.iter().filter(|&&u| u).count();
+    let mut unconfirmed_above = 0;
+    let rows: Vec<El> = outgoing
+        .iter()
+        .zip(unconfirmed)
+        .map(|(o, unconfirmed)| {
+            let queued = o.state == OutgoingState::Queued;
+            let waits = queued && !unconfirmed && total_unconfirmed > 0;
+            let waits_label = match (unconfirmed_above, total_unconfirmed - unconfirmed_above) {
+                (1, _) => "Waits for the message above",
+                (0, 1) => "Waits for the message below",
+                (0, _) => "Waits for the messages below",
+                _ => "Waits for the messages above",
+            };
+            unconfirmed_above += usize::from(unconfirmed);
+            let preview = o.text.lines().next().unwrap_or("").to_owned();
+            // A message from another thread or a plugin says so.
+            let preview = match host::outgoing_sender(thread, o.id) {
+                Some(sender) if sender.name.is_empty() => format!("From another thread: {preview}"),
+                Some(sender) if sender.is_user() || sender.reference.starts_with("plugin:") => {
+                    format!("From {}: {preview}", sender.name)
+                }
+                Some(sender) => format!("From “{}”: {preview}", sender.name),
+                None => preview,
+            };
+            let preview = if o.attachments > 0 {
+                format!(
+                    "{preview}  (+{} image{})",
+                    o.attachments,
+                    if o.attachments == 1 { "" } else { "s" }
+                )
             } else {
-                "The agent reads this at its next step"
-            }))
-            .when(queued, |d| {
-                let id = format!("{thread}:{}", o.id);
-                d.when(can_send_queued, |d| {
-                    d.child(small(
+                preview
+            };
+            // `primary` stands out a little: what the row asks for.
+            let small = |label: &str, act: String, tip: &str, primary: bool| {
+                div()
+                    .flex_none()
+                    .nowrap()
+                    .px(6.)
+                    .py(2.)
+                    .rounded(5.)
+                    .text_xs()
+                    .medium()
+                    .when(primary, |d| {
+                        d.bg("surface-raised").border_1().border_color("border").text_color("text")
+                    })
+                    .when(!primary, |d| d.text_color("text-muted"))
+                    .hover(|s| s.bg("surface-hover").text_color("text"))
+                    .cursor_pointer()
+                    .tooltip(tip)
+                    .on_click(act)
+                    .child(label.to_owned())
+            };
+            let id = format!("{thread}:{}", o.id);
+            let actions: Vec<El> = if unconfirmed {
+                let mut actions = Vec::new();
+                if can_send_queued {
+                    actions.push(small(
+                        "Send again",
+                        action("unqueue", format!("{id}:send")),
+                        "The agent may have it already. Send it again anyway",
+                        true,
+                    ));
+                }
+                actions.push(small(
+                    "Discard",
+                    action("unqueue", id),
+                    "Drop it: the agent may have had it. What's queued behind it goes on",
+                    false,
+                ));
+                actions
+            } else if queued {
+                let mut actions = Vec::new();
+                // It couldn't go before the message that may have been
+                // delivered is settled.
+                if can_send_queued && !waits {
+                    actions.push(small(
                         "Send now",
                         action("unqueue", format!("{id}:send")),
                         "Send now for the agent to read at its next step",
-                    ))
-                })
-                .child(small(
+                        false,
+                    ));
+                }
+                actions.push(small(
                     "Edit",
                     action("unqueue", format!("{id}:edit")),
                     "Back into the input",
-                ))
-                .child(
+                    false,
+                ));
+                actions.push(
                     icon_button("x").flex_none().tooltip("Remove").on_click(action("unqueue", id)),
+                );
+                actions
+            } else {
+                Vec::new()
+            };
+            let (bg, border, status_color) = if unconfirmed {
+                ("warning-soft", faded("warning", 0.35), "warning")
+            } else {
+                ("surface", Color::from("border"), "text-faint")
+            };
+            let status = if unconfirmed {
+                "May have been delivered"
+            } else if waits {
+                waits_label
+            } else if queued {
+                "Queued for after this turn"
+            } else {
+                "The agent reads this at its next step"
+            };
+            // The message on one line, what happens to it on the next. When
+            // the pane is too narrow (or the text too large) for both the
+            // message and its actions, the actions wrap onto their own line
+            // rather than squeezing the message out or clipping.
+            div()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(8.)
+                .px(10.)
+                .py(6.)
+                .rounded(10.)
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(140.)
+                        .flex_row()
+                        .items_center()
+                        .gap(8.)
+                        .child(if unconfirmed {
+                            icon("alert").size(13.).flex_none().text_color("warning")
+                        } else {
+                            icon(if queued { "list" } else { "arrow-up" })
+                                .size(13.)
+                                .flex_none()
+                                .text_color("text-faint")
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_col()
+                                .gap(2.)
+                                .child(div().text_sm().text_color("text").truncate().child(preview))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .truncate()
+                                        .text_color(status_color)
+                                        .when(unconfirmed, |d| d.medium())
+                                        .child(status),
+                                ),
+                        ),
                 )
-            })
-    }))
+                .when(!actions.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(4.)
+                            .children(actions),
+                    )
+                })
+        })
+        .collect();
+    div().flex_col().gap(4.).px(4.).pb(8.).children(rows)
 }
 
 /// Time left on Claude's prompt cache for this conversation. After it expires
@@ -3383,7 +3493,7 @@ fn is_starting(thread: &str, info: &ThreadInfo) -> bool {
     !hal_sdk::is_remote(thread)
         && info.session_id.is_none()
         && info.status != ThreadStatus::Running
-        && !info.outbox.is_empty()
+        && info.outbox.first().is_some_and(|o| !host::outgoing_unconfirmed(thread, o.id))
         && host::thread_items(thread).is_empty()
 }
 

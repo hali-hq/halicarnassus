@@ -805,6 +805,7 @@ fn thread_status(thread: &crate::thread::Thread) -> Option<t::EntryStatus> {
     let waiting = match thread.pending_prompts().next() {
         Some((_, tool)) if tool.name == "AskUserQuestion" => Waiting::Question,
         Some(_) => Waiting::Permission,
+        None if thread.has_unconfirmed() => Waiting::Unconfirmed,
         None => Waiting::None,
     };
     status_of(ThreadState {
@@ -825,6 +826,9 @@ enum Waiting {
     Permission,
     /// An `AskUserQuestion` card waits for the user's answer.
     Question,
+    /// A queued message may have been delivered: the user sends it again or
+    /// discards it (see `Thread::needs_user`).
+    Unconfirmed,
 }
 
 /// What [`thread_status`] goes by.
@@ -845,6 +849,7 @@ fn status_of(state: ThreadState) -> Option<t::EntryStatus> {
     let (kind, label) = match state.waiting {
         Waiting::Question => (t::StatusKind::Question, "Waiting for your answer".into()),
         Waiting::Permission => (t::StatusKind::Attention, "Waiting for permission".into()),
+        Waiting::Unconfirmed => (t::StatusKind::Decision, "May have been delivered".into()),
         Waiting::None if state.running => (t::StatusKind::Working, "Working".into()),
         Waiting::None if state.unseen => (t::StatusKind::Done, "Finished".into()),
         Waiting::None if state.bg_agents > 0 => {
@@ -1137,6 +1142,11 @@ mod tests {
         assert_eq!(
             kind(ThreadState { waiting: Waiting::Question, ..running }),
             Some((t::StatusKind::Question, "Waiting for your answer".into()))
+        );
+        // So does a message that may have been delivered (not "Finished").
+        assert_eq!(
+            kind(ThreadState { waiting: Waiting::Unconfirmed, ..unseen }),
+            Some((t::StatusKind::Decision, "May have been delivered".into()))
         );
     }
 

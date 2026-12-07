@@ -249,6 +249,8 @@ struct Revs {
     unseen: bool,
     /// [`Thread::background`], as last told to plugins.
     background: bool,
+    /// [`Thread::has_unconfirmed`], as last told to plugins.
+    unconfirmed: bool,
 }
 
 pub struct AppState {
@@ -820,8 +822,8 @@ impl AppState {
     /// Whether the thread's items changed.
     fn sync_revs(&mut self, thread: &Entity<Thread>, cx: &mut Context<Self>) -> bool {
         let tracked = |id: &str| self.revs.get(id).is_some_and(|r| r.status.is_some());
-        let (id, dirty, len, status, pending, unseen, background, tokens) =
-            thread.update(cx, |t, _| {
+        let (id, dirty, len, status, pending, unseen, background, tokens, unconfirmed) = thread
+            .update(cx, |t, _| {
                 let dirty = t.take_dirty();
                 let tokens = t.take_tokens_changed();
                 // Only a change can add or settle a prompt, but a thread seen for
@@ -838,6 +840,7 @@ impl AppState {
                     unseen,
                     t.background(),
                     tokens,
+                    t.has_unconfirmed(),
                 )
             });
         let entry = self.revs.entry(id.clone()).or_default();
@@ -856,7 +859,9 @@ impl AppState {
         let items_changed = items_changed || tokens;
 
         let mut events = Vec::new();
-        let had_input = !entry.pending.is_empty();
+        // A message that may have been delivered waits on the user too.
+        let had_input = !entry.pending.is_empty() || entry.unconfirmed;
+        entry.unconfirmed = unconfirmed;
         if let Some(pending) = pending
             && pending != entry.pending
         {
@@ -879,7 +884,7 @@ impl AppState {
             }
             entry.pending = pending;
         }
-        let needs_input = !entry.pending.is_empty();
+        let needs_input = !entry.pending.is_empty() || unconfirmed;
 
         let previous = entry.status.replace(status.clone());
         let had_unseen = std::mem::replace(&mut entry.unseen, unseen);
@@ -3297,6 +3302,7 @@ fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
         item.turn_id = None;
     }
     snapshot.outbox.clear();
+    snapshot.in_flight.clear();
     snapshot.fork_pending = true;
     // The original stands for the import; a fork is a thread of its own.
     snapshot.imported = None;

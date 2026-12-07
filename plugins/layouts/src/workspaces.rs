@@ -1107,7 +1107,7 @@ impl Workspaces {
     /// background processes.
     fn badge(&self, ix: usize, catalog: &[CatalogItem]) -> Option<EntryStatus> {
         let rank = |kind: StatusKind| match kind {
-            StatusKind::Attention | StatusKind::Question => 0,
+            StatusKind::Attention | StatusKind::Question | StatusKind::Decision => 0,
             StatusKind::Failed => 1,
             StatusKind::Working => 2,
             StatusKind::Done => 3,

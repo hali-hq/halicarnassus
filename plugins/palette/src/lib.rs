@@ -380,7 +380,11 @@ impl Palette {
                 .iter()
                 .filter_map(|s| Some((s.id.clone(), host::remote_threads(&s.id)?)))
                 .collect();
-            all.extend(remote_thread_entries(&servers, &computers, &shares));
+            // What each needing input waits on: the thread's queue says
+            // whether it's a message that may have been delivered.
+            all.extend(remote_thread_entries(&servers, &computers, &shares, |s| {
+                hal_sdk::input_need(&s.id, s.pending_question)
+            }));
             all.extend(remote_project_entries(&servers, &computers, &shares));
         }
         // Everything else a pane can show: in a workspace about a paired
@@ -985,6 +989,7 @@ fn remote_thread_entries(
     servers: &[host::RemoteServer],
     computers: &[host::RemoteComputer],
     shares: &[(String, host::RemoteShare)],
+    need: impl Fn(&ThreadSummary) -> hal_sdk::InputNeed,
 ) -> Vec<Entry> {
     let mut out = Vec::new();
     let names = hal_sdk::remote::display_names(servers);
@@ -1015,12 +1020,8 @@ fn remote_thread_entries(
             let mut entry = Entry::new(Target::Thread(rt.summary.id.clone()), title, detail, "cpu");
             entry.look.status = if rt.summary.needs_input {
                 Some(EntryStatus {
-                    kind: if rt.summary.pending_question {
-                        StatusKind::Question
-                    } else {
-                        StatusKind::Attention
-                    },
                     label: "Waiting for you".into(),
+                    ..hal_sdk::need_status(need(&rt.summary))
                 })
             } else if rt.summary.status == ThreadStatus::Running {
                 Some(EntryStatus { kind: StatusKind::Working, label: "Working".into() })
@@ -1635,6 +1636,15 @@ mod tests {
         assert_eq!(outside.look.detail, "/other");
     }
 
+    /// What a thread waits on, without asking the host.
+    fn test_need(s: &ThreadSummary) -> hal_sdk::InputNeed {
+        if s.pending_question {
+            hal_sdk::InputNeed::Question
+        } else {
+            hal_sdk::InputNeed::Permission
+        }
+    }
+
     #[test]
     fn remote_threads_join_palette_with_server_and_status() {
         let servers = vec![
@@ -1721,7 +1731,7 @@ mod tests {
                 },
             ),
         ];
-        let entries = remote_thread_entries(&servers, &[], &shares);
+        let entries = remote_thread_entries(&servers, &[], &shares, test_need);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].look.title, "Deploy service");
         assert_eq!(entries[0].look.detail, "Linux box · api");
@@ -1749,8 +1759,12 @@ mod tests {
             paired_at: None,
             last_connected: None,
         };
-        let entries_unknown =
-            remote_thread_entries(&servers, std::slice::from_ref(&unknown_computer), &shares);
+        let entries_unknown = remote_thread_entries(
+            &servers,
+            std::slice::from_ref(&unknown_computer),
+            &shares,
+            test_need,
+        );
         assert_eq!(entries_unknown[1].look.detail, "Office Mac · ui · Not recognised");
 
         let new_entries = remote_project_entries(&servers, &[], &shares);
