@@ -24,6 +24,12 @@ This rule comes first, before every other process in this file.
   local network or public Wi-Fi. Once a device is authenticated, it can do anything the user
   can. So no gesture or provenance checks, no plugin-authority chains, no refusals for paired
   devices. A security review covers the remote transport only.
+- **The user decides every security risk.** When you see a risk, inside the threat model or
+  outside it, don't design around it and don't wave it away. Present it to the user: what
+  could happen, how likely it is, and what guarding against it would cost. Argue for a
+  guard if you think it's needed. The user makes the call. Ask with `AskUserQuestion`, not in
+  passing. If they don't answer, ask again until they do. Nothing security-related merges
+  without their explicit answer.
 - **Reviews judge correctness and simplicity.** They don't hunt rare edge cases.
 - **Cap review loops.** After two fix rounds, stop and tell the user what's left and what it
   costs. Don't send round three on your own.
