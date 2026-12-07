@@ -15,11 +15,9 @@ use std::collections::BTreeMap;
 
 use super::accounts::{MAIN, Registry, Row, RowState};
 
-/// Add existing folder: off until stage 2's two-identity isolation test
-/// has passed on the credential backend (docs/design/provider-accounts.md
-/// §9 "Gate"). On the Mac, Claude Code keeps its login in the Keychain, and
-/// whether two folders keep two logins apart there isn't proven yet. Turned
-/// on only for testing, with kv `accounts-add-existing` set to `on`.
+/// Add existing folder: on unless kv `accounts-add-existing` is `off`.
+/// It's safe because two Claude Code folders keep two logins apart, the
+/// Mac's Keychain included (docs/design/provider-accounts.md §9 "Gate").
 pub(super) const ADD_EXISTING_FLAG: &str = "accounts-add-existing";
 
 use hal_sdk::agent::account_form::{self as form, field};
@@ -456,8 +454,8 @@ impl Ctx<'_> {
         )
     }
 
-    /// Add existing folder: a button, then a name and a folder; off until
-    /// the gate opens ([`ADD_EXISTING_FLAG`]).
+    /// Add existing folder: a button, then a name and a folder; off when
+    /// [`ADD_EXISTING_FLAG`] says so.
     fn add_existing(&self, manage: bool) -> El {
         let on = add_existing_on();
         if !(self.form.adding && on) {
@@ -469,12 +467,7 @@ impl Ctx<'_> {
                     manage && on,
                     "accounts-add".to_owned(),
                 )))
-                .when(!on, |d| {
-                    d.child(note(
-                        "Adding accounts turns on once signing in to a second account is tested \
-                         on this computer's login store.",
-                    ))
-                });
+                .when(!on, |d| d.child(note("Adding accounts is turned off on this computer.")));
         }
         div()
             .flex_col()
@@ -665,7 +658,7 @@ fn save_cancel(label: &str, act: String) -> El {
 
 /// Whether Add existing folder is on ([`ADD_EXISTING_FLAG`]).
 fn add_existing_on() -> bool {
-    host::kv_get(ADD_EXISTING_FLAG).as_deref() == Some("on")
+    host::kv_get(ADD_EXISTING_FLAG).as_deref() != Some("off")
 }
 
 /// `How it stands`: the default, the environment's sign-in, and whether

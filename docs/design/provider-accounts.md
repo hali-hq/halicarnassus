@@ -878,7 +878,10 @@ before stage 1.
   - Settings with "Add existing folder", Rename and Make default;
   - the owner refusing unconfirmed cross-account `SetModel` from any remote client (§6).
 - **Gate:** "Add existing folder" turns on for a credential backend only after stage 2's
-  two-identity isolation test has passed on it. It may run early for this.
+  two-identity isolation test has passed on it. It may run early for this. Passed on the
+  macOS Keychain backend on 2026-12-07 (two folders signed in to two accounts at once, each
+  keeping its own login), so it's on by default; plugin kv `accounts-add-existing` = `off`
+  turns it off.
 - **Tests on the account field:**
   - model ids round-trip unchanged everywhere, including Bedrock ARNs and Vertex `@` values;
   - **resolution**, one test per winning source:
