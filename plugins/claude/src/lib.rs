@@ -695,6 +695,18 @@ impl Claude {
         usage.error = None;
     }
 
+    /// After Settings or `hal call` changed the accounts.
+    fn accounts_changed(&mut self) {
+        // Accounts added or removed, or on another folder: their models.
+        let current = account_dirs();
+        if self.account_dirs != current {
+            self.account_dirs = current;
+            self.config_changed();
+        }
+        // Accounts added, renamed or removed: their sources.
+        self.publish_allowance();
+    }
+
     // ---- The published allowance ----------------------------------------------------
 
     /// Publish one source per account (withdrawing those of accounts that
@@ -871,14 +883,7 @@ impl Plugin for Claude {
             return;
         }
         if self.settings.handle(&event) {
-            // Accounts added or removed, or on another folder: their models.
-            let current = account_dirs();
-            if self.account_dirs != current {
-                self.account_dirs = current;
-                self.config_changed();
-            }
-            // Accounts added, renamed or removed: their sources.
-            self.publish_allowance();
+            self.accounts_changed();
         }
     }
 
@@ -926,6 +931,20 @@ impl Plugin for Claude {
                 ..Default::default()
             });
             return Ok(String::new());
+        }
+        // The account commands (`accounts::HELP`): Settings' account list,
+        // for a headless run.
+        if method == "help" {
+            return Ok(accounts::HELP.to_owned());
+        }
+        if method == "accounts" || method.starts_with("account-") {
+            let mut accounts = accounts::Accounts::load();
+            let result = accounts.cli(method, &args);
+            if result.is_ok() && method != "accounts" {
+                accounts.save();
+                self.accounts_changed();
+            }
+            return result;
         }
         if method == "agent.utility" {
             if !self.enabled {

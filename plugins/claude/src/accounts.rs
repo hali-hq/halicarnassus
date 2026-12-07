@@ -18,6 +18,15 @@ use hal_sdk::{
 };
 
 const KEY: &str = "accounts";
+/// `hal call claude help`: the account commands.
+pub(super) const HELP: &str = "\
+Claude accounts (Settings → Claude Code → Accounts), for a run with no window:
+  hal call claude accounts                        id, name, folder; which is the default
+  hal call claude account-add <name> <folder>     a full path (/… or ~/…)
+  hal call claude account-default <id>            threads naming no account run on it
+  hal call claude account-rename <id> <name>
+  hal call claude account-remove <id>             its threads move to the default
+Also: provider.set-enabled on|off, provider.detect.";
 /// Storage: each account's models, `{account id: [Model]}`.
 pub(super) const MODELS: &str = "models";
 /// The list, for the host (which account folder a thread runs in) and the
@@ -147,6 +156,56 @@ impl Accounts {
             self.default = self.list.first().map(|a| a.id.clone()).unwrap_or_default();
         }
     }
+
+    /// The `hal call claude` account commands ([`HELP`]), for a computer
+    /// with no window to open Settings in: what to print, with `self`
+    /// changed (and to be saved) unless it's `accounts`.
+    pub(super) fn cli(&mut self, method: &str, args: &[String]) -> Result<String, String> {
+        let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
+        let known = |id: &str| {
+            if self.list.iter().any(|a| a.id == id) {
+                Ok(())
+            } else {
+                Err(format!("There's no account `{id}`; `hal call claude accounts` lists them."))
+            }
+        };
+        match (method, args.len()) {
+            ("accounts", _) => Ok(self.describe()),
+            ("account-add", 2) => self.add(arg(0), arg(1)).map(|()| {
+                let added = self.list.last().map(|a| a.id.as_str()).unwrap_or_default();
+                format!("Added `{added}`.\n{}", self.describe())
+            }),
+            ("account-default", 1) => known(arg(0)).map(|()| {
+                arg(0).clone_into(&mut self.default);
+                self.describe()
+            }),
+            ("account-remove", 1) => known(arg(0)).map(|()| {
+                self.remove(arg(0));
+                self.describe()
+            }),
+            ("account-rename", 2) if !arg(1).trim().is_empty() => known(arg(0)).map(|()| {
+                self.rename(arg(0), arg(1));
+                self.describe()
+            }),
+            ("account-add", _) => Err("account-add <name> <folder>".into()),
+            ("account-default", _) => Err("account-default <id>".into()),
+            ("account-remove", _) => Err("account-remove <id>".into()),
+            ("account-rename", _) => Err("account-rename <id> <name>".into()),
+            _ => Err(format!("There's no method `{method}`.")),
+        }
+    }
+
+    /// One line per account: id, name, folder, and which is the default.
+    fn describe(&self) -> String {
+        if self.list.is_empty() {
+            return "No accounts: Claude Code runs without CLAUDE_CONFIG_DIR.".into();
+        }
+        let lines = self.list.iter().map(|a| {
+            let default = if a.id == self.default { "  (default)" } else { "" };
+            format!("{}  {}  {}{default}", a.id, a.name, a.dir)
+        });
+        lines.collect::<Vec<_>>().join("\n")
+    }
 }
 
 /// Each account's models, as last listed ([`MODELS`]).
@@ -224,5 +283,25 @@ mod tests {
         assert_eq!(accounts.dir(None), "", "no accounts: no CLAUDE_CONFIG_DIR");
         accounts.add("Main", "~/.claude").unwrap();
         assert_eq!(accounts.default, "main");
+    }
+
+    #[test]
+    fn the_cli_adds_lists_and_moves_accounts() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let mut accounts = Accounts::first("~/.claude".into());
+        let mut run = |m: &str, a: &[&str]| accounts.cli(m, &args(a));
+        assert_eq!(run("accounts", &[]).unwrap(), "main  Main  ~/.claude  (default)");
+        let added = run("account-add", &["Work", "/Users/me/.claude-work"]).unwrap();
+        assert!(added.starts_with("Added `work`."), "{added}");
+        assert!(run("account-add", &["Work"]).is_err());
+        assert!(run("account-add", &["Bad", "relative"]).is_err());
+        assert!(run("account-default", &["gone"]).is_err());
+        run("account-default", &["work"]).unwrap();
+        run("account-rename", &["work", "Job"]).unwrap();
+        assert!(run("account-rename", &["work", " "]).is_err());
+        let left = run("account-remove", &["main"]).unwrap();
+        assert_eq!(left, "work  Job  /Users/me/.claude-work  (default)");
+        assert_eq!(run("account-remove", &[]).unwrap_err(), "account-remove <id>");
+        assert!(run("account-nope", &[]).is_err());
     }
 }
