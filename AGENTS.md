@@ -10,6 +10,29 @@ the app draws tool calls as tidy rows and Bash calls as raw shell. The CLI is on
 instances (`HAL_DATA_DIR=/tmp/<name> hal …`, which the tool can't reach), scripts and
 background commands.
 
+## Build the simplest thing that works
+
+This rule comes first, before every other process in this file.
+
+- **Build the plain version, then stop.** If the feature is "a record per account and a folder
+  at launch", write that. Don't add state machines, handshakes, revisions, recovery screens,
+  restart carry-over or provenance checks unless the user asked for them.
+- **The threat model is small.** The user is never an attacker, and neither are their own
+  devices: a paired phone is protected by its own lock, not by the app. Plugins run at the
+  user's own risk and may do anything. Agents act for the user. The only thing to defend is
+  the remote transport: pairing and the connection must stand up to a man in the middle on a
+  local network or public Wi-Fi. Once a device is authenticated, it can do anything the user
+  can. So no gesture or provenance checks, no plugin-authority chains, no refusals for paired
+  devices. A security review covers the remote transport only.
+- **Reviews judge correctness and simplicity.** They don't hunt rare edge cases.
+- **Cap review loops.** After two fix rounds, stop and tell the user what's left and what it
+  costs. Don't send round three on your own.
+- **Watch the size.** If a change grows past a few hundred lines, stop and ask the user before
+  going on.
+- **Why:** on 2026-12-06 and 07, multiple Claude accounts (#438 stage 1) grew to about 18,000
+  lines over 23 security-review rounds. What the user needed was a list of account records and
+  `CLAUDE_CONFIG_DIR` set at launch: a few hundred lines. It was reverted.
+
 ## Every provider reads this
 
 Threads here run on Claude Code, Codex, Antigravity and local models, and this file is the one
