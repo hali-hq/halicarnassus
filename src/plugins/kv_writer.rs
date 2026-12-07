@@ -227,7 +227,7 @@ fn deliver(answered: Vec<Answered>, cx: &mut App) {
         // `kv-commit-result` once it's back. A trap shows where its panel is.
         let _provenance = provenance.enter();
         #[cfg(test)]
-        tests::DELIVERED.with_borrow_mut(|d| d.push(provenance::current()));
+        tests::DELIVERED.with_borrow_mut(|d| d.push((plugin.clone(), provenance::current())));
         if let Err(err) = registry::call(&plugin, cx, |p, s| p.call_handle(s, None, &event)) {
             plugin_log!(plugin, "[plugins] couldn't tell it its storage was saved: {err}");
         }
@@ -489,8 +489,10 @@ pub(crate) mod tests {
     use crate::plugins::provenance::Provenance;
 
     thread_local! {
-        /// The provenance each answer was delivered with.
-        pub static DELIVERED: RefCell<Vec<Provenance>> = const { RefCell::new(Vec::new()) };
+        /// The plugin each answer was delivered to, and the provenance
+        /// it went with.
+        pub static DELIVERED: RefCell<Vec<(String, Provenance)>> =
+            const { RefCell::new(Vec::new()) };
     }
 
     fn actions(settled: Vec<(String, Captured)>) -> Vec<String> {
@@ -674,7 +676,11 @@ pub(crate) mod tests {
         provenance::remote(|| refuse(&id, commits(&["saved"]), "no"));
         app.run_until_parked();
         // Delivered as the call that committed it, and nothing left set.
-        assert_eq!(DELIVERED.with_borrow(Clone::clone), [Provenance::Remote]);
+        // (An earlier test's answers may land here too: only this one's.)
+        let delivered: Vec<Provenance> = DELIVERED.with_borrow(|d| {
+            d.iter().filter(|(plugin, _)| *plugin == id).map(|(_, p)| *p).collect()
+        });
+        assert_eq!(delivered, [Provenance::Remote]);
         assert!(!provenance::is_set());
         // It isn't loaded, so delivering it is logged against it.
         let lines = crate::log::lines(Some(&id), after, 100);

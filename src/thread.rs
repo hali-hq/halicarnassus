@@ -33,8 +33,10 @@ use crate::{
     tokens::{TokenLog, TurnRecord, TurnStatus},
 };
 
+mod account_move;
 mod handover;
 
+pub use account_move::{AccountMove, MoveStage, Writer, adopt_writers, writers};
 pub use handover::{Asked, AwaitedBinding, Handover, ModelChange, PastSession};
 
 pub fn model_label(value: Option<&str>) -> SharedString {
@@ -780,6 +782,15 @@ pub struct Thread {
     /// thread binds to that folder's owner once it's known, never to the
     /// default or `main` meanwhile ([`Thread::bind_account`]).
     account_from_folder: bool,
+    /// Its unfinished move to another account (see `account_move`).
+    account_move: Option<AccountMove>,
+    /// This entity left the app (archived or deleted): a copy of its move
+    /// isn't taken and none starts. A thread brought back is a new entity.
+    moves_detached: bool,
+    /// The last move's fence: counts every pick of an account, saved, never
+    /// going back (see `account_move`).
+    move_op: u64,
+    /// The current move's `op` (0: none), for copies in the background.
     /// The config folder changed mid-turn: end the process once the turn is
     /// over, so the next message starts in the new folder.
     restart_after_turn: bool,
@@ -1121,6 +1132,9 @@ impl Thread {
             account: None,
             account_revision: None,
             account_from_folder: false,
+            account_move: None,
+            moves_detached: false,
+            move_op: 0,
             restart_after_turn: false,
             outbox: Vec::new(),
             in_flight: Vec::new(),
@@ -1379,6 +1393,7 @@ impl Thread {
             && snapshot.skills_pending.is_none()
             && snapshot.scratch_pending.is_none()
             && snapshot.in_flight.is_empty()
+            && snapshot.account_move.is_none()
             && !snapshot.outbox.iter().any(|o| o.state == OutgoingState::Steering);
         if !deferred && count != 0 {
             snapshot.items = reader.items()?;
@@ -1578,6 +1593,12 @@ impl Thread {
         thread.account = snapshot.account.filter(|id| agent::accounts::valid_id(id));
         thread.account_revision = snapshot.account_revision;
         thread.account_from_folder = snapshot.account_from_folder && thread.account.is_none();
+        thread.move_op = snapshot.move_op.max(snapshot.account_move.as_ref().map_or(0, |m| m.op));
+        thread.account_move = snapshot.account_move.filter(|m| {
+            agent::accounts::valid_id(&m.to)
+                && agent::accounts::valid_id(&m.from)
+                && thread.account.as_deref() == Some(m.from.as_str())
+        });
         if snapshot.work_dir.is_some() {
             thread.work_dir = snapshot.work_dir;
             thread.checkout = git::checkout(thread.work_dir());
@@ -1735,6 +1756,8 @@ impl Thread {
             account: self.account.as_deref(),
             account_revision: self.account_revision,
             account_from_folder: self.account_from_folder,
+            account_move: self.account_move.as_ref(),
+            move_op: self.move_op,
             knows_accounts: true,
             work_dir: self.work_dir.as_deref(),
             moved_from: self.moved_from.as_deref(),
@@ -1872,6 +1895,15 @@ impl Thread {
         }
     }
 
+    /// Let go of the session's process, whatever the reason (ended,
+    /// failed, exited, replaced): it counts as writing the session until
+    /// it's seen to be gone (see `account_move::note_writer`). The only
+    /// way the thread drops its session handle.
+    fn let_go_session(&mut self) {
+        self.note_writer();
+        self.session = None;
+    }
+
     /// Drop the process on purpose (its exit isn't reported as a crash).
     fn end_process(&mut self) {
         if self.hold_unacknowledged() {
@@ -1880,7 +1912,7 @@ impl Thread {
         if self.tasks.session_ended() {
             self.persist_dirty = true;
         }
-        self.session = None;
+        self.let_go_session();
         self.session_reconciling = false;
         self.session_skills = None;
         self._events = None;
@@ -1935,6 +1967,8 @@ impl Thread {
     fn busy(&self, now: u64) -> Option<Busy> {
         if self.has_pending_permission() {
             Some(Busy::Waiting)
+        } else if self.account_move.is_some() {
+            Some(Busy::AccountMove)
         } else if self.is_running() {
             Some(Busy::Turn)
         } else if let n @ 1.. = self.tasks.running_in_background() {
@@ -2653,7 +2687,7 @@ impl Thread {
             }
             Err(err) => {
                 self.notice(format!("Failed to send message: {err:#}"), true);
-                self.session = None;
+                self.let_go_session();
                 self.session_reconciling = false;
             }
         }
@@ -2673,6 +2707,14 @@ impl Thread {
         foreground: Foreground,
         cx: &mut Context<Self>,
     ) -> Option<Vec<Message>> {
+        // An unfinished move to another account holds every message but
+        // the one that resumes its session there.
+        if self.move_holds_outbox() {
+            let ids: Vec<u64> =
+                messages.into_iter().map(|m| self.hold(m, foreground, cx)).collect();
+            self.held_first(&ids, place);
+            return None;
+        }
         // A new message waits behind one that may have been delivered.
         let behind_unconfirmed = place == Place::Last && self.has_unconfirmed();
         let preparing = self.worktree_pending.is_some()
@@ -2693,6 +2735,18 @@ impl Thread {
             }
             let batch = self.take_queued_batch();
             return self.not_yet(batch, Place::First, Foreground::Keep, cx);
+        }
+        // A process the last build handed over and this run couldn't take
+        // over may be running its session, unseen, and its handle may still
+        // be here (mid-turn too, before it said which session it runs):
+        // nothing goes to it, and the handle isn't retired either.
+        if let Some(why) = self.session_left_running() {
+            let ids: Vec<u64> =
+                messages.into_iter().map(|m| self.hold(m, foreground, cx)).collect();
+            self.held_first(&ids, place);
+            self.notice(why, true);
+            cx.notify();
+            return None;
         }
         let resume = if preparing || behind_unconfirmed {
             None
@@ -2812,8 +2866,8 @@ impl Thread {
     fn take_queued_batch(&mut self) -> Vec<Message> {
         let mut batch = Vec::new();
         // Behind a message that may have been delivered, nothing goes on
-        // its own.
-        if self.has_unconfirmed() {
+        // its own; nor while a move holds the queue.
+        if self.has_unconfirmed() || self.move_holds_outbox() {
             return batch;
         }
         while let Some(ix) = self.outbox.iter().position(Outgoing::sendable) {
@@ -2972,6 +3026,10 @@ impl Thread {
     /// The Claude session a new process would resume, if its transcript
     /// hasn't been brought into the current config folder for it yet.
     fn resume_to_prepare(&self) -> Option<String> {
+        // A move brings the session over itself, from its recorded folder.
+        if self.account_move.is_some() {
+            return None;
+        }
         let session_id =
             self.session_id.as_ref().filter(|_| self.provider.as_deref() == Some(agent::CLAUDE))?;
         let current = self.claude_folder();
@@ -2979,11 +3037,11 @@ impl Thread {
     }
 
     /// The Claude Code config folder its sessions run in: its account's
-    /// (from the provider's live handshake), else the provider's one folder
+    /// (the destination's, once a move's copy is there; from the provider's
+    /// live handshake), else the provider's one folder
     /// (a provider that keeps no list, `main`'s).
     fn claude_folder(&self) -> PathBuf {
-        self.account
-            .as_deref()
+        self.launch_account()
             .and_then(|id| agent::accounts::folder_of(agent::CLAUDE, id))
             .unwrap_or_else(config_dir::current)
     }
@@ -3180,7 +3238,7 @@ impl Thread {
     /// definitively unavailable (disabled, failed to load, or poisoned), matching
     /// `AgentEvent::Exited` cleanup so the thread is never wedged in `Working…`.
     fn retire_unavailable_session(&mut self, cx: &mut Context<Self>) {
-        self.session = None;
+        self.let_go_session();
         self.session_reconciling = false;
         self.recap_in_flight = false;
         self.session_skills = None;
@@ -4179,13 +4237,36 @@ impl Thread {
         // any provider could be named has none to hand over from.
         let provider = model.as_deref().and_then(agent::plugins::provider_of);
         let current = self.effective_provider(cx);
+        let named = account.is_some();
         let target = self.resolve_account(provider.as_deref(), current.as_deref(), account)?;
-        if self.model == model && target == self.account {
+        // During an unfinished move, its binding is the move's: only a pick
+        // of an account (the destination again for a failed move, another
+        // one, or its own to cancel) changes it, and that's the user's
+        // alone. A change of provider waits for the move.
+        let move_pick = self.move_pick(target.as_deref().filter(|_| named));
+        if let Some(pick) = move_pick {
+            if provider != current {
+                return Err(format!(
+                    "This thread is moving to another account: pick {} in its model menu to \
+                     stay there first, or wait for the move to finish.",
+                    self.binding_label()
+                ));
+            }
+            if !pick {
+                if self.model != model {
+                    self.set_move_model(model);
+                    cx.emit(ThreadEvent::MetadataChanged);
+                    cx.notify();
+                }
+                return Ok(ModelChange::Done);
+            }
+        }
+        if self.model == model && target == self.account && move_pick.is_none() {
             return Ok(ModelChange::Done);
         }
         let moves_account = provider == current
             && provider.as_deref().is_some_and(agent::accounts::keeps_accounts)
-            && target != self.account;
+            && move_pick.unwrap_or(target != self.account);
         let crossing = current.is_some() && (provider != current || moves_account);
         if crossing && self.is_bound() {
             let destination = Destination {
@@ -4199,7 +4280,7 @@ impl Thread {
                 return Ok(change);
             }
         }
-        if moves_account && self.has_started() {
+        if moves_account && (self.has_started() || self.account_move.is_some()) {
             // A started thread's session goes with it: that's a move.
             let target = target.unwrap_or_default();
             if let Err(err) = self.begin_account_move(model.clone(), &target, cx) {
@@ -4352,24 +4433,6 @@ impl Thread {
         self.persist_dirty = true;
     }
 
-    /// Move a thread that has started to another account of its provider
-    /// (docs/design/provider-accounts.md §3), the user having confirmed it:
-    /// its whole session goes with it. Not in this build yet (#463).
-    fn begin_account_move(
-        &mut self,
-        _model: Option<String>,
-        to: &str,
-        _cx: &mut Context<Self>,
-    ) -> Result<(), String> {
-        let provider = self.provider.as_deref().unwrap_or_default();
-        Err(format!(
-            "Moving a started thread between accounts isn't available yet: it stays on {}. \
-             Start a new thread on {} instead.",
-            self.binding_label(),
-            agent::accounts::name(provider, to)
-        ))
-    }
-
     /// The provider account it's bound to (or, before it binds, the one
     /// it will bind to, if that's known).
     pub fn account(&self) -> Option<&str> {
@@ -4442,6 +4505,24 @@ impl Thread {
         let Some(provider) = self.effective_provider(cx) else { return Admission::Ready(None) };
         if !agent::accounts::keeps_accounts(&provider) {
             return Admission::Ready(None);
+        }
+        // Another thread's move is putting this session where it would run.
+        if let Some(why) = self.session_being_copied() {
+            return Admission::Hold(why);
+        }
+        // A process of the last build's may still be writing it, unseen.
+        if let Some(why) = self.session_left_running() {
+            return Admission::Hold(why);
+        }
+        // A move's session waits on its destination, on the folder picked.
+        if let Some(m) = self.account_move.as_ref().filter(|m| m.stage == MoveStage::Resuming) {
+            return match self.move_destination(m, cx) {
+                config_dir::MoveCheck::Current => agent::accounts::admission(&provider, &m.to, cx),
+                config_dir::MoveCheck::Held(why) => Admission::Hold(why),
+                config_dir::MoveCheck::NotReady | config_dir::MoveCheck::Stale => {
+                    Admission::Pending
+                }
+            };
         }
         if self.account.is_none()
             && self.account_from_folder
@@ -4866,6 +4947,27 @@ impl Thread {
         }
     }
 
+    /// Its provider says it runs session `session_id` now: a fork's first
+    /// turn gives it one of its own.
+    pub(super) fn take_session_id(&mut self, session_id: String) {
+        if self.session_id.as_deref() != Some(&session_id) {
+            self.persist_dirty = true;
+            // A fork's session has the original's messages, under the same
+            // ids; another new one has none of them.
+            if !self.fork_pending {
+                self.checkpoint = None;
+            }
+            // A fork's first turn: it has a session of its own now.
+            self.fork_pending = false;
+            self.resume_at = None;
+            self.transcript = None;
+            // Made, and the session comes back to it on its own.
+            self.worktree = None;
+        }
+        self.session_id = Some(session_id);
+        self.bind();
+    }
+
     fn start_session(&mut self, cx: &mut Context<Self>) -> anyhow::Result<()> {
         self.turn_took_input = false;
         if self.provider.is_none() && self.model.is_none() {
@@ -4915,7 +5017,8 @@ impl Thread {
             ),
             agent::accounts::Admission::Hold(why) => anyhow::bail!("{why}"),
         };
-        if self.account.is_some() && self.account_revision.is_none() {
+        if self.account.is_some() && self.account_revision.is_none() && self.account_move.is_none()
+        {
             self.account_revision = revision;
             self.persist_dirty = true;
         }
@@ -4923,7 +5026,12 @@ impl Thread {
         let drawing_note = crate::instance::drawing_note(&provider, cx);
         self.resume_prepared = None;
         let skills = self.take_prepared_skills(&provider);
-        let account = self.account.clone().filter(|_| agent::accounts::keeps_accounts(&provider));
+        // A move's destination, once its session is there (it commits when
+        // this process reports that session); else the binding.
+        let account = self
+            .launch_account()
+            .map(str::to_owned)
+            .filter(|_| agent::accounts::keeps_accounts(&provider));
         let config = StartConfig {
             provider,
             cwd: self.cwd.clone(),
@@ -4963,18 +5071,40 @@ impl Thread {
             account,
             revision,
         };
-        let (session, events) = AgentSession::start(&config)?;
+        let (session, events) = self.start_agent(&config)?;
+        if let Some(m) = self.account_move.as_mut().filter(|m| m.stage == MoveStage::Resuming) {
+            // The one process that can commit this move.
+            m.target = session.plugin_id_for_request().map(str::to_owned);
+            self.persist_dirty = true;
+        }
         self.process_cost = 0.;
         self.process_resumed = config.resume.is_some();
         self.context_poll = ContextPoll::default();
         self.stderr_tail.clear();
         self.listen(session, events, cx);
         self.restart_after_turn = false;
-        if self.session_dir != claude_dir {
+        // A move records the destination's folder when it commits.
+        if self.account_move.is_none() && self.session_dir != claude_dir {
             self.session_dir = claude_dir;
             self.persist_dirty = true;
         }
         Ok(())
+    }
+
+    /// Start the provider's agent for `config`.
+    #[cfg_attr(
+        not(test),
+        expect(clippy::unused_self, reason = "tests start a fake for this thread")
+    )]
+    fn start_agent(
+        &self,
+        config: &StartConfig,
+    ) -> anyhow::Result<(AgentSession, futures::channel::mpsc::UnboundedReceiver<AgentEvent>)> {
+        #[cfg(test)]
+        if let Some(started) = account_move::fake_start(&self.id, config) {
+            return Ok(started);
+        }
+        AgentSession::start(config)
     }
 
     /// Take on a running process and handle its events.
@@ -5015,6 +5145,7 @@ impl Thread {
                 }
             }
         }));
+        self.let_go_session();
         self.session = Some(session);
     }
 
@@ -5256,6 +5387,13 @@ impl Thread {
                 cx.notify();
             }
             AgentEvent::SessionInfo { session_id, cwd, model, permission_mode, skills } => {
+                // A move's destination process proves it resumed this very
+                // session (the move commits), or it's let go. A fork's new
+                // session waits for the move to commit; the rest goes in.
+                let reported = self.move_session_reported(&session_id, cx);
+                if reported == account_move::Reported::Refused {
+                    return;
+                }
                 // An empty list here means "no change"; `Skills` gives the
                 // whole list, even an empty one.
                 if !skills.is_empty() {
@@ -5269,25 +5407,12 @@ impl Thread {
                 {
                     project::set_skills(&self.cwd, id, skills, cx);
                 }
-                if self.session_id.as_deref() != Some(&session_id) {
-                    self.persist_dirty = true;
-                    // A fork's session has the original's messages, under
-                    // the same ids; another new one has none of them.
-                    if !self.fork_pending {
-                        self.checkpoint = None;
-                    }
-                    // A fork's first turn: it has a session of its own now.
-                    self.fork_pending = false;
-                    self.resume_at = None;
-                    self.transcript = None;
-                    // Made, and the session comes back to it on its own.
-                    self.worktree = None;
-                }
                 if let Some(cwd) = cwd {
                     self.set_work_dir(PathBuf::from(cwd), cx);
                 }
-                self.session_id = Some(session_id);
-                self.bind();
+                if reported == account_move::Reported::Take {
+                    self.take_session_id(session_id);
+                }
                 let mut meta_changed = false;
                 if self.resolved_model != model {
                     self.resolved_model.clone_from(&model);
@@ -5439,7 +5564,7 @@ impl Thread {
                         // goes back to the queue (proven unread).
                         let mut back = false;
                         if self.active_turn.as_deref() == Some(turn_id.as_str()) {
-                            self.session = None;
+                            self.let_go_session();
                             self.session_reconciling = false;
                             self._events = None;
                             self.recap_in_flight = false;
@@ -5632,6 +5757,8 @@ impl Thread {
                     let batch = self.take_queued_batch();
                     self.dispatch_all(batch, Place::First, Foreground::Keep, cx);
                 }
+                // A move waiting for this turn to end goes on.
+                self.move_retiring_went_on(cx);
             }
             AgentEvent::Task(event) => {
                 let running = (
@@ -5663,7 +5790,7 @@ impl Thread {
             AgentEvent::Skills { names } => self.session_skills = Some(names),
             AgentEvent::ProcessStarted { .. } => {}
             AgentEvent::Exited { code } => {
-                self.session = None;
+                self.let_go_session();
                 self.session_reconciling = false;
                 self.recap_in_flight = false;
                 self.session_skills = None;
@@ -5709,6 +5836,8 @@ impl Thread {
                 if was_running {
                     self.set_running(false, cx);
                 }
+                // A move waiting for this process goes on.
+                self.move_retiring_went_on(cx);
             }
         }
     }
@@ -6369,6 +6498,8 @@ enum Busy {
     /// Its session has a cron job or wakeup still to run, which ending the
     /// process would drop.
     Scheduled,
+    /// It's moving to another account.
+    AccountMove,
 }
 
 impl Busy {
@@ -6387,6 +6518,7 @@ impl Busy {
                     .to_owned();
             }
             Busy::Worktree => "git is still making its worktree".to_owned(),
+            Busy::AccountMove => "it's moving to another account".to_owned(),
             Busy::Scheduled => {
                 return "Its session has a cron job or wakeup scheduled, which moving would \
                         cancel: move it once that's run or been cancelled."
@@ -6716,8 +6848,8 @@ mod tests {
     }
 
     /// §3: the same model on another account is a change, and the user's
-    /// alone; the answer must name that very account; a started thread's
-    /// move refuses in this build and leaves it where it was.
+    /// alone; the answer must name that very account, which starts the
+    /// move.
     #[test]
     fn another_account_is_asked_for_and_answered_exactly() {
         claude_accounts(1, "main");
@@ -6736,15 +6868,16 @@ mod tests {
                 let other = t.set_model_account(opus(), on("personal"), Handover::Answer, cx);
                 assert!(matches!(other, Ok(ModelChange::Asks(_, Some(ref a))) if a == "personal"));
                 assert_eq!(t.account(), Some("main"));
-                // Answered: a started thread would move, which isn't here yet.
+                // Answered: a started thread moves (`account_move`), still
+                // bound to Main until Work resumes its session, and a question
+                // from before is stale.
                 t.set_model_account(opus(), on("work"), Handover::UserPick, cx).unwrap();
                 let generation = t.binding_gen();
                 let done = t.set_model_account(opus(), on("work"), Handover::Answer, cx);
                 assert_eq!(done, Ok(ModelChange::Done));
-                assert_eq!(t.account(), Some("main"), "not moved");
-                assert_eq!(t.binding_gen(), generation);
-                assert!(t.items.iter().any(|i| matches!(&i.kind,
-                    ItemKind::Notice { text, .. } if text.contains("isn't available yet"))));
+                assert_eq!(t.account(), Some("main"), "not moved yet");
+                assert_eq!(t.account_move().map(|m| m.to.as_str()), Some("work"));
+                assert_eq!(t.binding_gen(), generation + 1);
                 // A name nobody has is refused, never a fallback.
                 let err = t.set_model_account(opus(), on("nobody"), Handover::UserPick, cx);
                 assert!(err.unwrap_err().contains("no account"));

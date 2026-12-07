@@ -54,6 +54,11 @@ const HOST_EVENTS_ONLY: &[(&str, &str)] = &[
     ("src/skills.rs", "the skills index: no plugin call"),
     ("src/stall.rs", "the stall watchdog: no plugin call"),
     ("src/thread.rs", "an agent thread's own work: reaches plugins as host events"),
+    (
+        "src/thread/account_move.rs",
+        "a thread's move to another account: its copy, retries and process exits are the \
+         host's own, and its new session starts through the thread's start",
+    ),
     ("src/ui/", "drawing and loading images, files and pages (webview aside): no plugin decision"),
     ("src/updater.rs", "updates: the host's own"),
 ];

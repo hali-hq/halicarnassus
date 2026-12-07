@@ -55,6 +55,20 @@ use libc::{TIOCGWINSZ, TIOCSCTTY, TIOCSWINSZ};
 
 pub struct Registry {
     procs: Mutex<HashMap<Key, Arc<Proc>>>,
+    /// Processes forgotten or ended with their plugin that hadn't exited
+    /// then: until they have, they still run ([`Registry::running`]).
+    /// Weak: the process's threads keep it until it's gone.
+    leaving: Mutex<Vec<std::sync::Weak<Shared>>>,
+    /// The last build's processes haven't been adopted yet.
+    adopting: AtomicBool,
+    /// Processes the last build handed over that couldn't be taken over.
+    /// Nothing reads them or sees them go, and their group's id can't be
+    /// trusted enough to signal: they count as running
+    /// ([`Registry::running`]) until the app quits.
+    unadopted: Mutex<std::collections::HashSet<Key>>,
+    /// Tests: every adoption fails.
+    #[cfg(test)]
+    fail_adoption: AtomicBool,
     notify: Notifier,
     serial: AtomicU64,
     /// The theme's terminal colours, which new terminal cores answer
@@ -179,7 +193,19 @@ struct Output {
     exit: Option<Option<i32>>,
 }
 
+/// Forget the leaving processes that are gone.
+fn prune_leaving(leaving: &mut Vec<std::sync::Weak<Shared>>) {
+    leaving.retain(|shared| shared.upgrade().is_some_and(|shared| !shared.gone()));
+}
+
 impl Shared {
+    /// Whether the process and every other process of its group are gone
+    /// (it's reaped then), not only the process itself: what it started may
+    /// still be writing after it exited.
+    fn gone(&self) -> bool {
+        self.reaped.load(Ordering::Acquire)
+    }
+
     fn poke(&self) {
         if !self.poked.swap(true, Ordering::AcqRel) {
             (self.notify)(&self.key);
@@ -194,6 +220,8 @@ pub struct Status {
     pub end: u64,
     pub title: String,
     pub exit: Option<Option<i32>>,
+    /// Its group is gone too ([`Registry::running`]).
+    pub gone: bool,
 }
 
 /// One row of `hal processes`.
@@ -207,6 +235,11 @@ impl Registry {
     pub fn new(notify: Notifier) -> Self {
         Registry {
             procs: Mutex::default(),
+            leaving: Mutex::default(),
+            adopting: AtomicBool::new(false),
+            unadopted: Mutex::default(),
+            #[cfg(test)]
+            fail_adoption: AtomicBool::new(false),
             notify,
             serial: AtomicU64::new(1),
             palette: Mutex::new(None),
@@ -292,6 +325,57 @@ impl Registry {
 
     pub fn info(&self, plugin: &str, id: &str) -> Option<t::ProcessInfo> {
         self.get(plugin, id).map(|p| p.info(id.to_owned()))
+    }
+
+    /// Whether process `id` of `plugin`, or anything left in its process
+    /// group, still runs: until the group is gone, not just until the
+    /// process exits (see [`t::ProcessInfo::running`] for that). With that
+    /// id unknown, nothing runs. One forgotten (or ended with its plugin)
+    /// runs until its group is gone, though it's no longer listed. While a
+    /// restart in place hasn't adopted what the last build handed over, any
+    /// process may still be among them: every one runs. One handed over that
+    /// couldn't be taken over runs until the app quits.
+    pub fn running(&self, plugin: &str, id: &str) -> bool {
+        if let Some(proc) = self.get(plugin, id) {
+            return !proc.shared.gone();
+        }
+        if self.adopting.load(Ordering::Acquire) {
+            return true;
+        }
+        if self.unadopted(plugin, id) {
+            return true;
+        }
+        let mut leaving = super::lock(&self.leaving);
+        prune_leaving(&mut leaving);
+        leaving
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .any(|shared| !shared.gone() && shared.key.0 == plugin && shared.key.1 == id)
+    }
+
+    /// Processes handed over by the last build are on their way: until
+    /// [`Registry::adopt`] takes them, [`Registry::running`] counts any
+    /// process as running.
+    pub fn expect_adoption(&self) {
+        self.adopting.store(true, Ordering::Release);
+    }
+
+    /// A process let go (forgotten, or ended with its plugin) whose group
+    /// still runs, if there's one: a restart in place waits for it, as
+    /// nothing would see it go after the `exec`.
+    pub fn still_leaving(&self) -> Option<Key> {
+        let mut leaving = super::lock(&self.leaving);
+        prune_leaving(&mut leaving);
+        leaving.iter().filter_map(std::sync::Weak::upgrade).map(|shared| shared.key.clone()).next()
+    }
+
+    /// `proc`, no longer listed, runs until it exits.
+    fn leave(&self, proc: &Proc) {
+        if !proc.shared.gone() {
+            let mut leaving = super::lock(&self.leaving);
+            prune_leaving(&mut leaving);
+            leaving.push(Arc::downgrade(&proc.shared));
+        }
     }
 
     pub fn pid(&self, plugin: &str, id: &str) -> Option<i32> {
@@ -513,6 +597,7 @@ impl Registry {
         let proc = self.procs.lock().unwrap().remove(&(plugin.to_owned(), id.to_owned()));
         if let Some(proc) = proc {
             proc.signal(libc::SIGKILL);
+            self.leave(&proc);
         }
     }
 
@@ -520,10 +605,16 @@ impl Registry {
     pub fn kill_plugin(&self, plugin: &str) {
         let mut procs = self.procs.lock().unwrap();
         let keys: Vec<Key> = procs.keys().filter(|(p, _)| p == plugin).cloned().collect();
+        let mut gone = Vec::new();
         for key in keys {
             if let Some(proc) = procs.remove(&key) {
                 proc.terminate();
+                gone.push(proc);
             }
+        }
+        drop(procs);
+        for proc in &gone {
+            self.leave(proc);
         }
     }
 
@@ -632,14 +723,55 @@ impl Registry {
             let data = std::fs::read(&h.ring_file).unwrap_or_default();
             let _ = std::fs::remove_file(&h.ring_file);
             let key: Key = (h.plugin.clone(), h.id.clone());
+            // Unless the last build saw its group gone, it may still run.
+            let may_run = h.reaped.is_none();
+            #[cfg(test)]
+            if self.fail_adoption.load(Ordering::Relaxed) {
+                if may_run {
+                    self.note_unadopted(key);
+                }
+                continue;
+            }
             match adopt_one(key.clone(), h, data, &self.palette(), self.notify.clone()) {
                 Ok(proc) => {
                     proc.shared.poke();
                     procs.insert(key, Arc::new(proc));
                 }
-                Err(err) => log!("[processes] couldn't take over {}/{}: {err}", key.0, key.1),
+                Err(err) => {
+                    log!("[processes] couldn't take over {}/{}: {err}", key.0, key.1);
+                    if may_run {
+                        self.note_unadopted(key);
+                    }
+                }
             }
         }
+        // Listed now (under the lock): what isn't, isn't running.
+        self.adopting.store(false, Ordering::Release);
+    }
+
+    /// `key`, a process the last build handed over (or an earlier build,
+    /// and then each since), couldn't be taken over: it counts as running
+    /// until the app quits (see [`Registry::unadopted`]). Nothing
+    /// signals it: its group's id isn't known to still be its own. It
+    /// usually ends soon anyway: a failed adoption closes the descriptors
+    /// handed over, so the CLI reads EOF on its input, gets EPIPE on its
+    /// output, and exits on its own. Nothing here sees that, so the hold
+    /// lasts until the app quits (a restart in place hands it on).
+    pub(crate) fn note_unadopted(&self, key: Key) {
+        super::lock(&self.unadopted).insert(key);
+    }
+
+    /// The processes this run couldn't take over, for the next build across
+    /// a restart in place: they may still run there too.
+    pub fn unadopted_keys(&self) -> Vec<Key> {
+        super::lock(&self.unadopted).iter().cloned().collect()
+    }
+
+    /// Whether process `id` of `plugin` was handed over by an earlier build
+    /// and couldn't be taken over: it may still be running, unseen, until
+    /// the app quits (each restart in place hands it on).
+    pub fn unadopted(&self, plugin: &str, id: &str) -> bool {
+        super::lock(&self.unadopted).contains(&(plugin.to_owned(), id.to_owned()))
     }
 
     /// The process's state for the event pump; re-arms its notifications.
@@ -653,6 +785,7 @@ impl Registry {
             end: out.ring.end(),
             title: out.title.clone(),
             exit: out.exit,
+            gone: proc.shared.gone(),
         })
     }
 }
@@ -1101,6 +1234,10 @@ fn run(
             *reaped = Some(code);
             waiter_shared.reaped.store(true, Ordering::Release);
             drop(reaped);
+            // Those waiting for the group to go hear of it, even if an
+            // earlier wakeup was never taken (a forgotten process's).
+            waiter_shared.poked.store(false, Ordering::Release);
+            waiter_shared.poke();
             crate::live::unregister(pid);
         }
     })?;
@@ -1496,7 +1633,13 @@ mod tests {
         std::mem::forget(old);
 
         let (new, _) = registry();
+        // Until it adopts them, the next build counts any process as running:
+        // threads restored first may be waiting for one of them.
+        new.expect_adoption();
+        assert!(new.running("p", "cat") && new.running("p", "other"));
         new.adopt(handed);
+        assert!(new.running("p", "cat"));
+        assert!(!new.running("p", "other"), "what isn't listed now doesn't run");
         assert_eq!(new.list_all()[0].pid, pid);
         assert_eq!(all_output(&new, "p", "cat"), "before\n");
         new.write("p", "cat", b"after\n").unwrap();
@@ -1885,6 +2028,124 @@ mod tests {
             assert!(Instant::now() < deadline, "orphan {child_pid} survived");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// A process handed over that this build can't take over isn't
+    /// signalled (its group's id can't be trusted), and counts as running
+    /// for the rest of the run, even after it has in fact ended: nothing
+    /// would see it go. A restart in place doesn't wait for it.
+    #[test]
+    fn a_process_not_taken_over_runs_for_the_rest_of_the_run() {
+        let (old, _) = registry();
+        let marker = std::env::temp_dir().join(format!("hal-unadopted-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let script = format!("(sleep 0.5; touch {}) >/dev/null 2>&1 & exit 0", marker.display());
+        old.spawn("p", "w", opts(&["sh", "-c", &script], None)).unwrap();
+        wait_exit(&old, "p", "w");
+        old.pause_readers(true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !old.readers_parked() {
+            assert!(Instant::now() < deadline, "reader didn't pause");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let dir = std::env::temp_dir().join(format!("hal-unadopted-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handed = old.handoff(&dir).unwrap();
+        #[expect(clippy::mem_forget, reason = "stands in for `exec`, which runs no destructors")]
+        std::mem::forget(old);
+
+        let (new, _) = registry();
+        new.fail_adoption.store(true, Ordering::Relaxed);
+        new.expect_adoption();
+        new.adopt(handed);
+        assert!(new.list_all().is_empty(), "not taken over");
+        assert!(new.unadopted("p", "w"));
+        assert!(new.running("p", "w"));
+        assert!(!new.running("p", "other"), "only that one");
+        assert_eq!(new.still_leaving(), None, "a restart doesn't wait for it");
+        // Not signalled: its child goes on and finishes its write.
+        while !marker.exists() {
+            assert!(Instant::now() < deadline, "the child never wrote");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(new.running("p", "w"), "still counted, though it has ended");
+        let _ = std::fs::remove_file(&marker);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A forgotten process's last wakeup, once its group is gone, isn't
+    /// lost behind an earlier one nobody took (it's no longer listed, so
+    /// nothing takes its status).
+    #[test]
+    fn a_forgotten_process_says_when_its_group_is_gone() {
+        let (r, pokes) = registry();
+        r.spawn("p", "f", opts(&["sh", "-c", "echo hi; sleep 30"], None)).unwrap();
+        let key: Key = ("p".into(), "f".into());
+        let count = || pokes.lock().unwrap().iter().filter(|k| **k == key).count();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while count() == 0 {
+            assert!(Instant::now() < deadline, "no output");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Never taken: the wakeup stays outstanding.
+        let before = count();
+        r.forget("p", "f");
+        while r.running("p", "f") {
+            assert!(Instant::now() < deadline, "never went");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        while count() == before {
+            assert!(Instant::now() < deadline, "its going went unheard");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A process whose leader exits before what it started: it still runs
+    /// (for a writer, a copy or a restart) until its whole group is gone,
+    /// though the leader's exit is reported at once.
+    #[test]
+    fn a_process_runs_until_its_group_is_gone() {
+        let (r, _) = registry();
+        let marker = std::env::temp_dir().join(format!("hal-group-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let script = format!("(sleep 1; touch {}) >/dev/null 2>&1 & exit 0", marker.display());
+        r.spawn("p", "g", opts(&["sh", "-c", &script], None)).unwrap();
+        wait_exit(&r, "p", "g");
+        assert!(!marker.exists(), "the child is still at work");
+        assert!(r.running("p", "g"), "its group isn't gone");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while r.running("p", "g") {
+            assert!(Instant::now() < deadline, "the group never went");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(marker.exists(), "only after the child's last write");
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    /// A process forgotten or ended with its plugin runs until it has
+    /// exited, though it's no longer listed: only its exit ends it.
+    #[test]
+    fn a_process_let_go_runs_until_it_exits() {
+        let (r, _) = registry();
+        // Ignores SIGTERM: ended with its plugin, it lives out the grace.
+        r.spawn("p", "a", opts(&["sh", "-c", "trap '' TERM; sleep 100"], None)).unwrap();
+        r.spawn("p", "b", opts(&["sleep", "100"], None)).unwrap();
+        r.spawn("q", "c", opts(&["sleep", "100"], None)).unwrap();
+        // Let the shell set its trap.
+        std::thread::sleep(Duration::from_millis(200));
+        r.kill_plugin("p");
+        r.forget("q", "c");
+        assert!(r.list("p").is_empty());
+        assert!(r.running("p", "a"), "not listed, but still running");
+        assert!(r.still_leaving().is_some());
+        assert!(!r.running("p", "nobody"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while r.running("p", "a") || r.running("p", "b") || r.running("q", "c") {
+            assert!(Instant::now() < deadline, "a let-go process never exited");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(r.still_leaving(), None);
     }
 
     #[test]

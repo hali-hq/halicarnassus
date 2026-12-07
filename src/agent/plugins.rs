@@ -320,6 +320,11 @@ fn admit(
 }
 
 fn queue(delivery: Delivery) -> anyhow::Result<()> {
+    #[cfg(test)]
+    if SWALLOW_FOR_TEST.get() {
+        drop(delivery);
+        return Ok(());
+    }
     let outbox = OUTBOX.get().ok_or_else(|| anyhow::anyhow!("provider plugins aren't running"))?;
     PENDING.fetch_add(1, Ordering::AcqRel);
     outbox.unbounded_send(delivery).map_err(|err| {
@@ -1187,6 +1192,19 @@ thread_local! {
 #[cfg(test)]
 pub fn load_for_test(plugin: &str) {
     LOADED_FOR_TEST.with(|ids| ids.borrow_mut().insert(plugin.to_owned()));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Deliveries tests take as made, without a provider to make them to.
+    static SWALLOW_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Have commands for providers count as delivered on this test thread,
+/// though nothing receives them (`false`: as the app does).
+#[cfg(test)]
+pub fn swallow_deliveries_for_test(on: bool) {
+    SWALLOW_FOR_TEST.set(on);
 }
 
 /// Remove `plugin` from the test-loaded set.

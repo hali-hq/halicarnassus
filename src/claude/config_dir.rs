@@ -350,6 +350,595 @@ fn copy_session(source: &Path, transcript: &Path, session_id: &str, target: &Pat
     Ok(())
 }
 
+/// What [`copy_for_move`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MoveCopy {
+    /// The session's newer files are in place in the destination, and what
+    /// they replaced is kept until the caller decides
+    /// ([`Published::keep`] or [`Published::undo`]).
+    Published(Published),
+    /// The destination has everything the source has, as new or newer:
+    /// nothing was written.
+    AlreadyThere,
+}
+
+/// A copy in place in the destination, with what it replaced set aside:
+/// the move's owner keeps it or undoes it, once, off the main thread.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a publication is kept or undone"]
+pub struct Published {
+    stage: PathBuf,
+    /// (destination, where what it had went), in the order they were put
+    /// in place.
+    done: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl Published {
+    /// The move took it: what it replaced (older copies) goes.
+    pub fn keep(self) {
+        remove_stage(&self.stage);
+    }
+
+    /// The move didn't take it (it was cancelled, or its thread went):
+    /// put back what the destination had. If that fails, what it had stays
+    /// in the staging folder, and the error says where.
+    pub fn undo(self) -> anyhow::Result<()> {
+        match undo(&self.stage, &self.done, MoveCopyError::Checked(MoveCheck::Stale)) {
+            Publish::Undone(_) => {
+                remove_stage(&self.stage);
+                Ok(())
+            }
+            Publish::Kept(err) => Err(anyhow::anyhow!("{err:?}")),
+        }
+    }
+}
+
+/// Why [`copy_for_move`] copied nothing into place.
+#[derive(Debug)]
+pub enum MoveCopyError {
+    /// The recorded folder doesn't have the session.
+    SourceMissing(PathBuf),
+    /// The recorded folder is another account's: never read.
+    OtherAccount(PathBuf),
+    /// A file of the destination's copy of the session (this one) has what
+    /// the source's doesn't: it's never written over.
+    Diverged(PathBuf),
+    /// What [`MoveCheck`] said when it stopped the copy.
+    Checked(MoveCheck),
+    /// Reading, copying or publishing failed (a disk error). Whatever the
+    /// destination had is back in place, unless the message says where
+    /// it's kept.
+    Failed(anyhow::Error),
+}
+
+/// Whether a copy may still publish, asked before each step of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveCheck {
+    /// It may.
+    Current,
+    /// The move it was for is over (another pick, a cancel, a newer copy).
+    Stale,
+    /// The destination account can't take it now, for this reason (it's
+    /// held, gone, or its folder changed).
+    Held(String),
+    /// The destination's provider isn't ready (just restarted).
+    NotReady,
+}
+
+/// Most files and folders [`copy_for_move`] takes from one session's
+/// subtrees, and how deep it goes: a session's own folders hold subagent
+/// transcripts, large tool results and file history, far fewer.
+const MOVE_MAX_ENTRIES: usize = 100_000;
+const MOVE_MAX_DEPTH: usize = 16;
+
+/// Copy session `session_id` for an account move
+/// (docs/design/provider-accounts.md §3 "The copy"): from the folder it
+/// was recorded in (`from`) only, never scanning others, into `target`.
+///
+/// - `from` must not be one of `others` (other accounts' folders, links
+///   resolved): it's never read then. If it's `target` itself, there's
+///   nothing to copy.
+/// - No link is followed, at any depth: each folder on the way to the
+///   files read or written, in either account, must be a real one.
+/// - One rule for every file, the transcript
+///   `projects/<project>/<id>.jsonl` and each regular file under
+///   `projects/<project>/<id>/` and `file-history/<id>/` alike: the
+///   destination's is replaced only when it's an older copy of the
+///   source's (a prefix of it); one that's as new or newer stays; one with
+///   what the source's doesn't have refuses the whole copy. Files only the
+///   destination has stay; files only the source has are added.
+/// - Files are staged in `target` first (`stage_tag` makes the folder this
+///   copy's alone), each checked against its source's size. Then, under
+///   the (session, destination) lock, each step of the publication asks
+///   `check` first, and moves what it replaces aside; a step that fails
+///   or is stopped puts everything back. The transcript goes in last.
+/// - What's replaced stays aside until the caller keeps or undoes the
+///   publication ([`Published`]): that's the move's decision, not this.
+///
+/// No process writes the session meanwhile, in either folder: the caller
+/// makes sure of that. Reads and writes the filesystem: never on the main
+/// thread.
+pub fn copy_for_move(
+    session_id: &str,
+    from: &Path,
+    target: &Path,
+    others: &[PathBuf],
+    stage_tag: &str,
+    check: &dyn Fn() -> MoveCheck,
+) -> Result<MoveCopy, MoveCopyError> {
+    let failed = MoveCopyError::Failed;
+    match check() {
+        MoveCheck::Current => {}
+        stop => return Err(MoveCopyError::Checked(stop)),
+    }
+    if !valid_session_id(session_id) {
+        return Err(failed(anyhow::anyhow!("“{session_id}” isn't a Claude Code session id")));
+    }
+    let from_real = real(from);
+    let target_real = real(target);
+    if from_real == target_real {
+        return match find_transcript(&from_real, session_id).map_err(failed)? {
+            Some(_) => Ok(MoveCopy::AlreadyThere),
+            None => Err(MoveCopyError::SourceMissing(from.to_owned())),
+        };
+    }
+    if others.iter().any(|o| real(o) == from_real) {
+        return Err(MoveCopyError::OtherAccount(from.to_owned()));
+    }
+    let Some(transcript) = find_transcript(&from_real, session_id).map_err(failed)? else {
+        return Err(MoveCopyError::SourceMissing(from.to_owned()));
+    };
+    let project = transcript
+        .parent()
+        .and_then(Path::file_name)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| failed(anyhow::anyhow!("transcript has no project")))?;
+    // The source's extras, in real folders only.
+    let source_session = real_dir(&transcript.with_file_name(session_id)).map_err(failed)?;
+    let source_history = match real_dir(&from_real.join("file-history")).map_err(failed)? {
+        Some(root) => real_dir(&root.join(session_id)).map_err(failed)?,
+        None => None,
+    };
+    let dest_project =
+        real_dirs(&target_real, &[Path::new("projects"), Path::new(&project)]).map_err(failed)?;
+    let dest_transcript = dest_project.join(format!("{session_id}.jsonl"));
+    let take_transcript = match relation(&transcript, &dest_transcript).map_err(failed)? {
+        Relation::Absent | Relation::Older => true,
+        Relation::Same | Relation::Newer => false,
+        Relation::Diverged => return Err(MoveCopyError::Diverged(dest_transcript)),
+    };
+    // The destination's history root, if it has one: a real folder.
+    let dest_history_root = real_dir(&target_real.join("file-history")).map_err(failed)?;
+    let dest_session = dest_project.join(session_id);
+    let dest_history = target_real.join("file-history").join(session_id);
+    // Inside the destination, so publishing is a rename on one disk.
+    let stage = dest_project.join(format!(".hal-move-{session_id}-{stage_tag}"));
+    std::fs::create_dir(&stage)
+        .with_context(|| format!("creating {}", stage.display()))
+        .map_err(failed)?;
+    let mut parts = vec![];
+    let mut entries = 0;
+    let staging = || -> Result<(), MoveCopyError> {
+        let subtrees = [
+            (source_session, &dest_session, "session"),
+            (source_history, &dest_history, "history"),
+        ];
+        for (source, dest, name) in subtrees {
+            let Some(source) = source else { continue };
+            let staged = stage.join(name);
+            // The destination's own, with the source's newer files over it.
+            let existing = match name {
+                "history" if dest_history_root.is_none() => None,
+                _ => real_dir(dest).map_err(failed)?,
+            };
+            if let Some(existing) = existing {
+                copy_tree(&existing, &staged, 0, &mut entries).map_err(failed)?;
+            }
+            if overlay(&source, &staged, 0, &mut entries)? {
+                parts.push((staged, dest.clone()));
+            }
+        }
+        if take_transcript {
+            let staged = stage.join("transcript.jsonl");
+            copy_checked(&transcript, &staged).map_err(failed)?;
+            parts.push((staged, dest_transcript.clone()));
+        }
+        Ok(())
+    };
+    let result = match staging() {
+        Ok(()) if parts.is_empty() => match check() {
+            MoveCheck::Current => Ok(MoveCopy::AlreadyThere),
+            stop => Err(Publish::Undone(MoveCopyError::Checked(stop))),
+        },
+        Ok(()) => {
+            publish_move(session_id, &target_real, &stage, &parts, check).map(MoveCopy::Published)
+        }
+        Err(err) => Err(Publish::Undone(err)),
+    };
+    match result {
+        // What it replaced stays in the staging folder until it's decided.
+        Ok(MoveCopy::Published(published)) => Ok(MoveCopy::Published(published)),
+        Ok(MoveCopy::AlreadyThere) => {
+            remove_stage(&stage);
+            Ok(MoveCopy::AlreadyThere)
+        }
+        Err(Publish::Undone(err)) => {
+            remove_stage(&stage);
+            Err(err)
+        }
+        // What the destination had is in the staging folder: it stays.
+        Err(Publish::Kept(err)) => Err(err),
+    }
+}
+
+/// Put the source's regular files under `from` over the staged copy of
+/// the destination's (`to`), file by file: a file `to` lacks, or has an
+/// older copy of (a prefix), is taken; one as new or newer stays; one
+/// with what the source's doesn't have refuses. Whether anything was
+/// taken. Not following links, bounded like [`copy_tree`].
+fn overlay(
+    from: &Path,
+    to: &Path,
+    depth: usize,
+    entries: &mut usize,
+) -> Result<bool, MoveCopyError> {
+    let failed = MoveCopyError::Failed;
+    if depth > MOVE_MAX_DEPTH {
+        return Err(failed(anyhow::anyhow!("{} is nested too deeply", from.display())));
+    }
+    std::fs::create_dir_all(to)
+        .with_context(|| format!("creating {}", to.display()))
+        .map_err(failed)?;
+    let listing = std::fs::read_dir(from)
+        .with_context(|| format!("listing {}", from.display()))
+        .map_err(failed)?;
+    let mut taken = false;
+    for entry in listing {
+        let entry = entry.with_context(|| format!("listing {}", from.display())).map_err(failed)?;
+        *entries += 1;
+        if *entries > MOVE_MAX_ENTRIES {
+            return Err(failed(anyhow::anyhow!("the session has too many files")));
+        }
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("reading {}", entry.path().display()))
+            .map_err(failed)?;
+        let dest = to.join(entry.file_name());
+        if kind.is_dir() {
+            taken |= overlay(&entry.path(), &dest, depth + 1, entries)?;
+        } else if kind.is_file() {
+            match relation(&entry.path(), &dest).map_err(failed)? {
+                Relation::Absent | Relation::Older => {
+                    copy_checked(&entry.path(), &dest).map_err(failed)?;
+                    taken = true;
+                }
+                Relation::Same | Relation::Newer => {}
+                Relation::Diverged => return Err(MoveCopyError::Diverged(dest)),
+            }
+        }
+        // Links and anything else stay behind.
+    }
+    Ok(taken)
+}
+
+/// Remove a copy's staging folder, saying so if it can't.
+fn remove_stage(stage: &Path) {
+    if let Err(err) = std::fs::remove_dir_all(stage) {
+        log!("[config-dir] couldn't remove {}: {err}", stage.display());
+    }
+}
+
+/// A Claude Code session id: what goes into a file name, and nothing that
+/// leaves its folder.
+fn valid_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `path`, if it's a real folder; `None` if there's nothing there. A link,
+/// a file or an error reading it is an error.
+fn real_dir(path: &Path) -> anyhow::Result<Option<PathBuf>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(Some(path.to_owned())),
+        Ok(meta) if meta.is_symlink() => {
+            anyhow::bail!("{} is a link, which isn't followed", path.display())
+        }
+        Ok(_) => anyhow::bail!("{} isn't a folder", path.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// `root` joined with `parts`, each a real folder, made if missing.
+fn real_dirs(root: &Path, parts: &[&Path]) -> anyhow::Result<PathBuf> {
+    let mut path = root.to_owned();
+    for part in parts {
+        path.push(part);
+        if real_dir(&path)?.is_none() {
+            match std::fs::create_dir(&path) {
+                Ok(()) => {}
+                // Made meanwhile: it must be a real folder all the same.
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    real_dir(&path)?;
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| format!("creating {}", path.display()));
+                }
+            }
+        }
+    }
+    Ok(path)
+}
+
+/// [`find_session`] for a move: the transcript must be a regular file in a
+/// real project folder of a real `projects` folder (links aren't followed).
+/// An error reading the folders is an error, not a missing session.
+fn find_transcript(config: &Path, session_id: &str) -> anyhow::Result<Option<PathBuf>> {
+    let file = format!("{session_id}.jsonl");
+    let Some(projects) = real_dir(&config.join("projects"))? else { return Ok(None) };
+    let listing =
+        std::fs::read_dir(&projects).with_context(|| format!("listing {}", projects.display()))?;
+    for entry in listing {
+        let entry = entry.with_context(|| format!("listing {}", projects.display()))?;
+        let kind =
+            entry.file_type().with_context(|| format!("reading {}", entry.path().display()))?;
+        if !kind.is_dir() {
+            continue;
+        }
+        let path = entry.path().join(&file);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => return Ok(Some(path)),
+            Ok(_) => anyhow::bail!("{} isn't a regular file", path.display()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+    Ok(None)
+}
+
+/// How the destination's transcript stands to the source's.
+#[derive(Debug, PartialEq, Eq)]
+enum Relation {
+    /// There's none.
+    Absent,
+    /// An older copy: the source's begins with it.
+    Older,
+    Same,
+    /// Newer: it begins with the source's, and went on.
+    Newer,
+    /// Each has what the other doesn't.
+    Diverged,
+}
+
+/// How transcript `dest` stands to `source` (append-only files: one
+/// that's a prefix of the other is older).
+fn relation(source: &Path, dest: &Path) -> anyhow::Result<Relation> {
+    use std::io::BufRead as _;
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => anyhow::bail!("{} isn't a regular file", dest.display()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Relation::Absent),
+        Err(err) => return Err(err).with_context(|| format!("reading {}", dest.display())),
+    }
+    let open = |path: &Path| {
+        std::fs::File::open(path)
+            .map(std::io::BufReader::new)
+            .with_context(|| format!("reading {}", path.display()))
+    };
+    let (mut a, mut b) = (open(source)?, open(dest)?);
+    loop {
+        let read_a = a.fill_buf().with_context(|| format!("reading {}", source.display()))?;
+        let read_b = b.fill_buf().with_context(|| format!("reading {}", dest.display()))?;
+        let n = match (read_a.len(), read_b.len()) {
+            (0, 0) => return Ok(Relation::Same),
+            (0, _) => return Ok(Relation::Newer),
+            (_, 0) => return Ok(Relation::Older),
+            (x, y) => x.min(y),
+        };
+        if read_a[..n] != read_b[..n] {
+            return Ok(Relation::Diverged);
+        }
+        a.consume(n);
+        b.consume(n);
+    }
+}
+
+/// Copy the regular files and folders under `from` into `to`, not
+/// following links, at most [`MOVE_MAX_DEPTH`] deep and
+/// [`MOVE_MAX_ENTRIES`] in all.
+fn copy_tree(from: &Path, to: &Path, depth: usize, entries: &mut usize) -> anyhow::Result<()> {
+    anyhow::ensure!(depth <= MOVE_MAX_DEPTH, "{} is nested too deeply", from.display());
+    std::fs::create_dir_all(to).with_context(|| format!("creating {}", to.display()))?;
+    let listing = std::fs::read_dir(from).with_context(|| format!("listing {}", from.display()))?;
+    for entry in listing {
+        let entry = entry.with_context(|| format!("listing {}", from.display()))?;
+        *entries += 1;
+        anyhow::ensure!(*entries <= MOVE_MAX_ENTRIES, "the session has too many files");
+        let kind =
+            entry.file_type().with_context(|| format!("reading {}", entry.path().display()))?;
+        let dest = to.join(entry.file_name());
+        if kind.is_dir() {
+            copy_tree(&entry.path(), &dest, depth + 1, entries)?;
+        } else if kind.is_file() {
+            copy_checked(&entry.path(), &dest)?;
+        }
+        // Links and anything else stay behind.
+    }
+    Ok(())
+}
+
+/// Copy one file, and check the copy is as long as the source was.
+fn copy_checked(from: &Path, to: &Path) -> anyhow::Result<()> {
+    let expected = std::fs::symlink_metadata(from)
+        .with_context(|| format!("reading {}", from.display()))?
+        .len();
+    std::fs::copy(from, to).with_context(|| format!("copying to {}", to.display()))?;
+    let copied = std::fs::metadata(to).with_context(|| format!("reading {}", to.display()))?.len();
+    anyhow::ensure!(
+        copied == expected,
+        "{} came out {copied} bytes long, not {expected}",
+        to.display()
+    );
+    Ok(())
+}
+
+/// One copy at a time per (session, destination folder).
+fn move_lock(session_id: &str, target: &Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    type Locks =
+        std::collections::HashMap<(String, PathBuf), std::sync::Weak<std::sync::Mutex<()>>>;
+    static LOCKS: std::sync::Mutex<Option<Locks>> = std::sync::Mutex::new(None);
+    let mut guard = LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let locks = guard.get_or_insert_with(Default::default);
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let slot = locks.entry((session_id.to_owned(), target.to_owned())).or_default();
+    let lock = slot.upgrade().unwrap_or_else(|| {
+        let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+        *slot = std::sync::Arc::downgrade(&lock);
+        lock
+    });
+    drop(guard);
+    lock
+}
+
+/// How a publication that didn't finish left the destination.
+enum Publish {
+    /// As it was: the staging folder can go.
+    Undone(MoveCopyError),
+    /// Not quite: what it had is in the staging folder, which stays.
+    Kept(MoveCopyError),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A publication step that fails, for tests.
+    static FAIL_STEP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Make publication step `step` fail on this test thread (`None`: none).
+#[cfg(test)]
+pub fn fail_publish_step_for_test(step: Option<usize>) {
+    FAIL_STEP.set(step);
+}
+
+/// Put the staged `parts` (staged, destination) in place, under the
+/// (session, destination) lock: each step asks `check` first and moves
+/// what it replaces aside into `stage`; if one fails or is stopped, the
+/// steps before it are undone. The transcript, if it's a part, is the
+/// last. What was replaced stays aside: see [`Published`].
+#[cfg_attr(
+    dylint_lib = "hal_lints",
+    expect(dyn_fn_in_loop, reason = "three steps of file renames, at most")
+)]
+fn publish_move(
+    session_id: &str,
+    target_real: &Path,
+    stage: &Path,
+    parts: &[(PathBuf, PathBuf)],
+    check: &dyn Fn() -> MoveCheck,
+) -> Result<Published, Publish> {
+    let lock = move_lock(session_id, target_real);
+    let _held = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let undone = |err| Publish::Undone(MoveCopyError::Failed(err));
+    // Again, now that no other copy of the session publishes here: if the
+    // destination's transcript went on since it was looked at, nothing goes.
+    let transcript = format!("{session_id}.jsonl");
+    for (staged, dest) in parts {
+        if dest.file_name().is_some_and(|n| *n == *transcript)
+            && !matches!(
+                relation(staged, dest).map_err(undone)?,
+                Relation::Absent | Relation::Older
+            )
+        {
+            return Err(Publish::Undone(MoveCopyError::Diverged(dest.clone())));
+        }
+    }
+    let previous = stage.join("previous");
+    std::fs::create_dir(&previous)
+        .with_context(|| format!("creating {}", previous.display()))
+        .map_err(undone)?;
+    // (destination, where what it had went), for the steps taken.
+    let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    for (step, (staged, dest)) in parts.iter().enumerate() {
+        let taken = (|| -> Result<(), MoveCopyError> {
+            match check() {
+                MoveCheck::Current => {}
+                stop => return Err(MoveCopyError::Checked(stop)),
+            }
+            #[cfg(test)]
+            if FAIL_STEP.get() == Some(step) {
+                return Err(MoveCopyError::Failed(anyhow::anyhow!("step {step} failed (test)")));
+            }
+            // The history root may not be there yet; nothing on the way
+            // may be a link.
+            if let Some(parent) = dest.parent()
+                && real_dir(parent).map_err(MoveCopyError::Failed)?.is_none()
+            {
+                std::fs::create_dir(parent)
+                    .with_context(|| format!("creating {}", parent.display()))
+                    .map_err(MoveCopyError::Failed)?;
+            }
+            let aside = previous.join(step.to_string());
+            let had = match std::fs::symlink_metadata(dest) {
+                Ok(_) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    return Err(MoveCopyError::Failed(
+                        anyhow::Error::new(err).context(format!("reading {}", dest.display())),
+                    ));
+                }
+            };
+            if had {
+                std::fs::rename(dest, &aside)
+                    .with_context(|| format!("moving {} aside", dest.display()))
+                    .map_err(MoveCopyError::Failed)?;
+            }
+            done.push((dest.clone(), had.then_some(aside)));
+            std::fs::rename(staged, dest)
+                .with_context(|| format!("moving {} into place", dest.display()))
+                .map_err(MoveCopyError::Failed)
+        })();
+        if let Err(err) = taken {
+            return Err(undo(stage, &done, err));
+        }
+    }
+    Ok(Published { stage: stage.to_owned(), done })
+}
+
+/// Put back what publication steps `done` replaced, newest first, after
+/// `err` stopped it.
+fn undo(stage: &Path, done: &[(PathBuf, Option<PathBuf>)], err: MoveCopyError) -> Publish {
+    let discarded = stage.join("discarded");
+    let mut kept = false;
+    for (step, (dest, aside)) in done.iter().enumerate().rev() {
+        let put_back = || -> std::io::Result<()> {
+            if std::fs::symlink_metadata(dest).is_ok() {
+                std::fs::create_dir_all(&discarded)?;
+                std::fs::rename(dest, discarded.join(step.to_string()))?;
+            }
+            if let Some(aside) = aside {
+                std::fs::rename(aside, dest)?;
+            }
+            Ok(())
+        };
+        if let Err(undo_err) = put_back() {
+            log!("[config-dir] couldn't put {} back: {undo_err}", dest.display());
+            kept = true;
+        }
+    }
+    if !kept {
+        return Publish::Undone(err);
+    }
+    Publish::Kept(MoveCopyError::Failed(anyhow::anyhow!(
+        "{}; what the destination had is kept in {}",
+        match err {
+            MoveCopyError::Failed(err) => format!("{err:#}"),
+            other => format!("{other:?}"),
+        },
+        stage.join("previous").display()
+    )))
+}
+
 fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
@@ -568,6 +1157,312 @@ mod tests {
             prepare_resume("abc", Some(&b), &a, &Sources::default()).unwrap(),
             Resume::SourceMissing(b.clone())
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn current() -> MoveCheck {
+        MoveCheck::Current
+    }
+
+    /// The names of what's in `dir`, sorted.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// A move's copy replaces an older destination copy with the source's,
+    /// keeps the destination's extras with the source's over them, leaves
+    /// no staging behind, and takes nothing through links.
+    #[cfg(unix)]
+    #[test]
+    fn a_move_copies_over_an_older_destination() {
+        let root = scratch("move-copy");
+        let (a, b, outside) = (root.join("a"), root.join("b"), root.join("outside"));
+        write(&a.join("projects/-x/abc.jsonl"), "t1\nt2\n");
+        write(&a.join("projects/-x/abc/subagents/s.jsonl"), "sub");
+        write(&a.join("file-history/abc/f@v2"), "v2");
+        write(&outside.join("secret"), "not the session's");
+        std::os::unix::fs::symlink(&outside, a.join("projects/-x/abc/linked")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret"), a.join("projects/-x/abc/l.txt"))
+            .unwrap();
+        write(&b.join("projects/-x/abc.jsonl"), "t1\n");
+        write(&b.join("projects/-x/abc/old.jsonl"), "old extra");
+        // Someone's own folder that looks like a staging one: never touched.
+        write(&b.join("projects/-x/.hal-move-abc-backup/kept"), "mine");
+        write(&b.join("file-history/abc/f@v1"), "v1");
+        let MoveCopy::Published(published) =
+            copy_for_move("abc", &a, &b, &[], "1", &current).unwrap()
+        else {
+            panic!("nothing published");
+        };
+        published.keep();
+        let read = |p: &str| std::fs::read_to_string(b.join(p)).ok();
+        assert_eq!(read("projects/-x/abc.jsonl").as_deref(), Some("t1\nt2\n"));
+        assert_eq!(read("projects/-x/abc/subagents/s.jsonl").as_deref(), Some("sub"));
+        assert_eq!(read("projects/-x/abc/old.jsonl").as_deref(), Some("old extra"), "kept");
+        assert_eq!(read("file-history/abc/f@v1").as_deref(), Some("v1"));
+        assert_eq!(read("file-history/abc/f@v2").as_deref(), Some("v2"));
+        assert!(!b.join("projects/-x/abc/linked").exists(), "links aren't followed");
+        assert!(!b.join("projects/-x/abc/l.txt").exists());
+        assert_eq!(
+            names(&b.join("projects/-x")),
+            [".hal-move-abc-backup", "abc", "abc.jsonl"],
+            "no staging left, and nothing else gone"
+        );
+        // The source is left alone.
+        assert_eq!(std::fs::read_to_string(a.join("projects/-x/abc.jsonl")).unwrap(), "t1\nt2\n");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A destination that went on past the source is used as it is; one
+    /// with turns the source doesn't have is never written over.
+    #[test]
+    fn a_newer_or_diverged_destination_is_never_written_over() {
+        let root = scratch("move-newer");
+        let (a, b) = (root.join("a"), root.join("b"));
+        write(&a.join("projects/-x/abc.jsonl"), "t1\n");
+        write(&a.join("projects/-x/abc/s.jsonl"), "new");
+        write(&b.join("projects/-x/abc.jsonl"), "t1\nt2\n");
+        write(&b.join("projects/-x/abc/s.jsonl"), "newer");
+        let there = copy_for_move("abc", &a, &b, &[], "1", &current).unwrap();
+        assert_eq!(there, MoveCopy::AlreadyThere);
+        let read = |p: &str| std::fs::read_to_string(b.join(p)).unwrap();
+        assert_eq!(read("projects/-x/abc.jsonl"), "t1\nt2\n");
+        assert_eq!(read("projects/-x/abc/s.jsonl"), "newer");
+        write(&b.join("projects/-x/abc.jsonl"), "t1\nother\n");
+        write(&a.join("projects/-x/abc.jsonl"), "t1\nt2\n");
+        let diverged = copy_for_move("abc", &a, &b, &[], "2", &current);
+        assert!(matches!(diverged, Err(MoveCopyError::Diverged(_))), "{diverged:?}");
+        assert_eq!(read("projects/-x/abc.jsonl"), "t1\nother\n");
+        assert_eq!(read("projects/-x/abc/s.jsonl"), "newer");
+        assert_eq!(names(&b.join("projects/-x")), ["abc", "abc.jsonl"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A move's copy reads only the recorded folder: missing there is
+    /// missing (a copy elsewhere isn't used), another account's is never
+    /// read, a link standing in for the transcript isn't one, and its own
+    /// destination is already there.
+    #[cfg(unix)]
+    #[test]
+    fn a_move_copies_only_from_the_recorded_folder() {
+        let root = scratch("move-source");
+        let (a, b, work) = (root.join("a"), root.join("b"), root.join("work"));
+        std::fs::create_dir_all(&a).unwrap();
+        write(&b.join("projects/-x/abc.jsonl"), "older copy");
+        write(&work.join("projects/-x/abc.jsonl"), "work's");
+        let missing = copy_for_move("abc", &a, &b, &[], "1", &current);
+        assert!(matches!(missing, Err(MoveCopyError::SourceMissing(ref d)) if *d == a));
+        let others = [work.clone()];
+        let other = copy_for_move("abc", &work, &b, &others, "1", &current);
+        assert!(matches!(other, Err(MoveCopyError::OtherAccount(_))));
+        assert_eq!(std::fs::read_to_string(b.join("projects/-x/abc.jsonl")).unwrap(), "older copy");
+        write(&root.join("elsewhere.jsonl"), "x");
+        std::fs::create_dir_all(a.join("projects/-x")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere.jsonl"), a.join("projects/-x/abc.jsonl"))
+            .unwrap();
+        let linked = copy_for_move("abc", &a, &b, &[], "1", &current);
+        assert!(matches!(linked, Err(MoveCopyError::Failed(_))), "{linked:?}");
+        assert_eq!(std::fs::read_to_string(b.join("projects/-x/abc.jsonl")).unwrap(), "older copy");
+        assert_eq!(
+            copy_for_move("abc", &b, &b, &[], "1", &current).unwrap(),
+            MoveCopy::AlreadyThere
+        );
+        let bad = copy_for_move("../abc", &b, &a, &[], "1", &current);
+        assert!(matches!(bad, Err(MoveCopyError::Failed(_))));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A link anywhere on the way, in the source or the destination, stops
+    /// the copy before it writes or removes anything, and what's behind the
+    /// link is left as it was.
+    #[cfg(unix)]
+    #[test]
+    fn links_on_the_way_stop_the_copy() {
+        use std::os::unix::fs::symlink;
+        let root = scratch("move-links");
+        let (a, outside) = (root.join("a"), root.join("outside"));
+        write(&a.join("projects/-x/abc.jsonl"), "t1\n");
+        write(&outside.join("abc/secret"), "not the session's");
+        write(&outside.join("-x/abc.jsonl"), "outside's");
+        let outside_names = || (names(&outside), names(&outside.join("abc")));
+        let before = outside_names();
+        let refused = |b: &Path| {
+            let result = copy_for_move("abc", &a, b, &[], "1", &current);
+            assert!(matches!(result, Err(MoveCopyError::Failed(_))), "{result:?}");
+            assert_eq!(outside_names(), before);
+            assert_eq!(std::fs::read_to_string(outside.join("-x/abc.jsonl")).unwrap(), "outside's");
+        };
+        // The source's history root is a link.
+        symlink(&outside, a.join("file-history")).unwrap();
+        refused(&root.join("b1"));
+        std::fs::remove_file(a.join("file-history")).unwrap();
+        // The source's session folder is a link.
+        symlink(outside.join("abc"), a.join("projects/-x/abc")).unwrap();
+        refused(&root.join("b2"));
+        std::fs::remove_file(a.join("projects/-x/abc")).unwrap();
+        // The destination's `projects`, its project, its history root.
+        let b = root.join("b3");
+        std::fs::create_dir_all(&b).unwrap();
+        symlink(&outside, b.join("projects")).unwrap();
+        refused(&b);
+        let b = root.join("b4");
+        std::fs::create_dir_all(b.join("projects")).unwrap();
+        symlink(outside.join("-x"), b.join("projects/-x")).unwrap();
+        refused(&b);
+        write(&a.join("file-history/abc/f@v1"), "v1");
+        let b = root.join("b5");
+        std::fs::create_dir_all(&b).unwrap();
+        symlink(&outside, b.join("file-history")).unwrap();
+        refused(&b);
+        assert!(!outside.join("f@v1").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A move that's stopped (no longer current, or its destination held)
+    /// publishes nothing; a source whose session folder can't be walked is
+    /// an error, not a session without extras.
+    #[test]
+    fn a_stopped_or_unreadable_move_copy_publishes_nothing() {
+        let root = scratch("move-fence");
+        let (a, b) = (root.join("a"), root.join("b"));
+        write(&a.join("projects/-x/abc.jsonl"), "t1\nt2\n");
+        write(&b.join("projects/-x/abc.jsonl"), "t1\n");
+        write(&b.join("projects/-x/abc/kept"), "b's");
+        for stop in [MoveCheck::Stale, MoveCheck::Held("held".into()), MoveCheck::NotReady] {
+            let result = copy_for_move("abc", &a, &b, &[], "2", &|| stop.clone());
+            assert!(matches!(&result, Err(MoveCopyError::Checked(s)) if *s == stop), "{result:?}");
+            assert_eq!(std::fs::read_to_string(b.join("projects/-x/abc.jsonl")).unwrap(), "t1\n");
+        }
+        let c = root.join("c");
+        write(&c.join("projects"), "not a folder");
+        let failed = copy_for_move("abc", &a, &c, &[], "3", &current);
+        assert!(matches!(failed, Err(MoveCopyError::Failed(_))));
+        // The source's session "folder" is a file.
+        write(&a.join("projects/-x/abc"), "not a folder");
+        let failed = copy_for_move("abc", &a, &b, &[], "4", &current);
+        assert!(matches!(failed, Err(MoveCopyError::Failed(_))), "{failed:?}");
+        assert_eq!(std::fs::read_to_string(b.join("projects/-x/abc/kept")).unwrap(), "b's");
+        assert_eq!(names(&b.join("projects/-x")), ["abc", "abc.jsonl"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A publication that fails after its first replacement puts back what
+    /// the destination had, at every step.
+    #[test]
+    fn a_failed_publication_puts_the_destination_back() {
+        let root = scratch("move-undo");
+        let (a, b) = (root.join("a"), root.join("b"));
+        write(&a.join("projects/-x/abc.jsonl"), "t1\nt2\n");
+        write(&a.join("projects/-x/abc/s"), "s1\ns2\n");
+        write(&a.join("file-history/abc/f@v2"), "v2");
+        write(&b.join("projects/-x/abc.jsonl"), "t1\n");
+        write(&b.join("projects/-x/abc/s"), "s1\n");
+        write(&b.join("file-history/abc/f@v1"), "v1");
+        for step in 1..=2 {
+            fail_publish_step_for_test(Some(step));
+            let result = copy_for_move("abc", &a, &b, &[], &format!("u{step}"), &current);
+            fail_publish_step_for_test(None);
+            assert!(matches!(result, Err(MoveCopyError::Failed(_))), "{result:?}");
+            let read = |p: &str| std::fs::read_to_string(b.join(p)).ok();
+            assert_eq!(read("projects/-x/abc.jsonl").as_deref(), Some("t1\n"));
+            assert_eq!(read("projects/-x/abc/s").as_deref(), Some("s1\n"));
+            assert_eq!(names(&b.join("file-history/abc")), ["f@v1"]);
+            assert_eq!(names(&b.join("projects/-x")), ["abc", "abc.jsonl"]);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every file follows the transcript's rule: a destination subagent
+    /// transcript that went further than the source's stays even when the
+    /// main transcript is older, one that went another way refuses the
+    /// copy, as does a history entry of the same name with other contents.
+    #[test]
+    fn each_file_is_kept_if_its_newer_and_refused_if_it_diverged() {
+        let root = scratch("move-files");
+        let (a, b) = (root.join("a"), root.join("b"));
+        write(&a.join("projects/-x/abc.jsonl"), "t1\nt2\n");
+        write(&a.join("projects/-x/abc/subagents/s.jsonl"), "x\n");
+        write(&b.join("projects/-x/abc.jsonl"), "t1\n");
+        write(&b.join("projects/-x/abc/subagents/s.jsonl"), "x\ny\n");
+        let read = |p: &str| std::fs::read_to_string(b.join(p)).unwrap();
+        let MoveCopy::Published(published) =
+            copy_for_move("abc", &a, &b, &[], "1", &current).unwrap()
+        else {
+            panic!("the transcript is newer");
+        };
+        published.keep();
+        assert_eq!(read("projects/-x/abc.jsonl"), "t1\nt2\n");
+        assert_eq!(read("projects/-x/abc/subagents/s.jsonl"), "x\ny\n", "the newer child stays");
+        write(&a.join("projects/-x/abc.jsonl"), "t1\nt2\nt3\n");
+        write(&b.join("projects/-x/abc/subagents/s.jsonl"), "z\n");
+        let diverged = copy_for_move("abc", &a, &b, &[], "2", &current);
+        assert!(matches!(diverged, Err(MoveCopyError::Diverged(ref f)) if f.ends_with("s.jsonl")));
+        assert_eq!(read("projects/-x/abc.jsonl"), "t1\nt2\n", "nothing went in");
+        write(&b.join("projects/-x/abc/subagents/s.jsonl"), "x\n");
+        write(&a.join("file-history/abc/f@v1"), "one");
+        write(&b.join("file-history/abc/f@v1"), "two");
+        let diverged = copy_for_move("abc", &a, &b, &[], "3", &current);
+        assert!(matches!(diverged, Err(MoveCopyError::Diverged(ref f)) if f.ends_with("f@v1")));
+        assert_eq!(read("file-history/abc/f@v1"), "two");
+        assert_eq!(names(&b.join("projects/-x")), ["abc", "abc.jsonl"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Equal transcripts don't hide missing extras: what only the source
+    /// has goes in, and what only the destination has stays.
+    #[test]
+    fn equal_transcripts_still_bring_missing_extras() {
+        let root = scratch("move-extras");
+        let (a, b) = (root.join("a"), root.join("b"));
+        write(&a.join("projects/-x/abc.jsonl"), "t1\n");
+        write(&a.join("projects/-x/abc/subagents/s.jsonl"), "sub\n");
+        write(&a.join("file-history/abc/f@v1"), "v1");
+        write(&b.join("projects/-x/abc.jsonl"), "t1\n");
+        write(&b.join("projects/-x/abc/b-only"), "b's");
+        let MoveCopy::Published(published) =
+            copy_for_move("abc", &a, &b, &[], "1", &current).unwrap()
+        else {
+            panic!("the extras are missing");
+        };
+        published.keep();
+        let read = |p: &str| std::fs::read_to_string(b.join(p)).unwrap();
+        assert_eq!(read("projects/-x/abc/subagents/s.jsonl"), "sub\n");
+        assert_eq!(read("file-history/abc/f@v1"), "v1");
+        assert_eq!(read("projects/-x/abc/b-only"), "b's");
+        // Now everything's there: nothing to do.
+        let again = copy_for_move("abc", &a, &b, &[], "2", &current).unwrap();
+        assert_eq!(again, MoveCopy::AlreadyThere);
+        assert_eq!(names(&b.join("projects/-x")), ["abc", "abc.jsonl"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A publication the move doesn't take is undone exactly: what the
+    /// destination had is back, and what it lacked is gone again.
+    #[test]
+    fn an_undone_publication_leaves_the_destination_as_it_was() {
+        let root = scratch("move-undone");
+        let (a, b) = (root.join("a"), root.join("b"));
+        write(&a.join("projects/-x/abc.jsonl"), "t1\nt2\n");
+        write(&a.join("projects/-x/abc/s"), "s1\ns2\n");
+        write(&a.join("file-history/abc/f@v2"), "v2");
+        write(&b.join("projects/-x/abc.jsonl"), "t1\n");
+        write(&b.join("projects/-x/abc/s"), "s1\n");
+        let MoveCopy::Published(published) =
+            copy_for_move("abc", &a, &b, &[], "1", &current).unwrap()
+        else {
+            panic!("nothing published");
+        };
+        assert_eq!(std::fs::read_to_string(b.join("projects/-x/abc.jsonl")).unwrap(), "t1\nt2\n");
+        published.undo().unwrap();
+        let read = |p: &str| std::fs::read_to_string(b.join(p)).ok();
+        assert_eq!(read("projects/-x/abc.jsonl").as_deref(), Some("t1\n"));
+        assert_eq!(read("projects/-x/abc/s").as_deref(), Some("s1\n"));
+        assert!(!b.join("file-history/abc").exists());
+        assert_eq!(names(&b.join("projects/-x")), ["abc", "abc.jsonl"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

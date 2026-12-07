@@ -24,8 +24,8 @@ use crate::{
     background::Tasks,
     import::ImportOrigin,
     thread::{
-        AwaitedBinding, CacheState, InFlight, Item, Outgoing, PastSession, PermissionRules,
-        ResumePoint, ThreadParent,
+        AccountMove, AwaitedBinding, CacheState, InFlight, Item, Outgoing, PastSession,
+        PermissionRules, ResumePoint, ThreadParent,
     },
     tokens::{TokenLog, TurnRecord},
 };
@@ -195,6 +195,13 @@ pub struct ThreadSnapshot {
     /// that account once it is (`Thread::bind_account`).
     #[serde(default)]
     pub account_from_folder: bool,
+    /// An unfinished move to another account (`Thread::account_move`).
+    #[serde(default)]
+    pub account_move: Option<AccountMove>,
+    /// Counts every account picked for a move (`Thread::move_op`), never
+    /// going back. 0 for threads saved before moves.
+    #[serde(default)]
+    pub move_op: u64,
     /// Written by a build that binds threads to accounts. A bound Claude
     /// Code or Codex thread saved before that binds to `main`.
     #[serde(default)]
@@ -335,6 +342,10 @@ pub struct ThreadSnapshotRef<'a> {
     pub account_revision: Option<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub account_from_folder: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_move: Option<&'a AccountMove>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub move_op: u64,
     /// Always written (see [`ThreadSnapshot::knows_accounts`]).
     pub knows_accounts: bool,
     #[serde(skip_serializing_if = "Option::is_none")]

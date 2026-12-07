@@ -617,7 +617,6 @@ fn collisions(real: &[(String, PathBuf)]) -> BTreeMap<String, String> {
 /// account's, links resolved (off the main thread), before the provider
 /// hears of it; it's given the folder's real path. The provider's answer:
 /// the new account's id. The ack checks the list again ([`send_ack`]).
-#[expect(dead_code, reason = "Settings' accounts call it (stage 1c)")]
 pub fn add_account(
     provider: &str,
     name: String,
@@ -979,6 +978,14 @@ pub enum Admission {
 /// start or helper is delivered.
 pub fn admission(provider: &str, account: &str, cx: &App) -> Admission {
     admission_at(provider, account, crate::plugins::registry::serving_serial(provider, cx))
+}
+
+/// [`admission`] off the main thread, against the instance that served
+/// `provider` when `serving` was read there
+/// ([`crate::plugins::registry::serving_serial`]): another one since is
+/// [`Admission::Pending`].
+pub fn admission_for(provider: &str, account: &str, serving: Option<u64>) -> Admission {
+    admission_at(provider, account, serving)
 }
 
 /// [`admission`], with the instance serving `provider` now (`serving`).

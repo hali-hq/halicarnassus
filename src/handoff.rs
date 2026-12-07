@@ -87,6 +87,7 @@ const ONE_SHOT_HOOKS: &[&str] = &[
     "HAL_CREATE",
     "HAL_INSTALL_TOOLCHAIN_AT",
     "HAL_RESTART_AT",
+    "HAL_ADD_ACCOUNT",
     // The frames test can restart in place itself: again after it, for ever.
     "HAL_FRAMES_TEST_AT",
     "HAL_STALL_AT",
@@ -134,6 +135,50 @@ pub struct Handoff {
     /// builds didn't hand it over.
     #[serde(default)]
     boot: Option<String>,
+    /// Processes that may still write a session though no thread has them
+    /// (see `thread::writers`). Older builds didn't hand them over. Read
+    /// leniently: one that doesn't read is dropped, not the handoff.
+    #[serde(default, deserialize_with = "lenient_list")]
+    writers: Vec<crate::thread::Writer>,
+    /// Processes an earlier build couldn't take over, (plugin, id): they may
+    /// still run, unseen, and their sessions stay held (see
+    /// `Registry::unadopted`). Older builds didn't hand them over. Read
+    /// leniently, as `writers`.
+    #[serde(default, deserialize_with = "lenient_list")]
+    unadopted: Vec<processes::Key>,
+}
+
+/// Processes an earlier build couldn't take over stay held in `registry`
+/// too, from before any thread is restored: they may still run (and the
+/// next restart hands them on again).
+fn hold_unadopted(keys: Vec<processes::Key>, registry: &processes::Registry) {
+    for key in keys {
+        registry.note_unadopted(key);
+    }
+}
+
+/// A list in the handoff ([`Handoff::writers`], [`Handoff::unadopted`]),
+/// each item that reads: the rest of the handoff (every conversation and
+/// process) matters more than a malformed one.
+fn lenient_list<'de, D, T>(de: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let items = match serde_json::Value::deserialize(de)? {
+        serde_json::Value::Array(items) => items,
+        other => {
+            log!("[handoff] a list isn't one ({other}); none of it taken over");
+            return Ok(Vec::new());
+        }
+    };
+    let count = items.len();
+    let read: Vec<T> =
+        items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect();
+    if read.len() < count {
+        log!("[handoff] {} of {count} items didn't read", count - read.len());
+    }
+    Ok(read)
 }
 
 /// Transition compatibility for an upgrade restart from an older build that
@@ -305,6 +350,13 @@ pub fn take_from_env() {
             crate::log::import(std::mem::take(&mut handoff.log));
             ARRIVING.store(true, Ordering::Relaxed);
             adopt_legacy_curtain(handoff.curtain.take());
+            crate::thread::adopt_writers(std::mem::take(&mut handoff.writers));
+            hold_unadopted(std::mem::take(&mut handoff.unadopted), processes::global());
+            // Until they're adopted, threads restored first (a move waiting
+            // for a process to exit) count every process as running.
+            if !handoff.processes.is_empty() {
+                processes::global().expect_adoption();
+            }
             log!(
                 "[handoff] restarted in place: {} conversation(s), {} process(es)",
                 handoff.threads.len(),
@@ -1015,7 +1067,13 @@ fn restart_inner(
                 break err;
             }
             if Instant::now() > deadline {
-                break "output didn't settle in time; not restarting".to_owned();
+                break match processes::global().still_leaving() {
+                    Some((plugin, id)) => format!(
+                        "{plugin}'s process {id} was let go but hasn't exited (it may still be \
+                         writing); not restarting"
+                    ),
+                    None => "output didn't settle in time; not restarting".to_owned(),
+                };
             }
             cx.background_executor().timer(Duration::from_millis(10)).await;
         };
@@ -1069,14 +1127,17 @@ fn resume_all(cx: &mut App) {
 /// Pause what isn't paused yet (a conversation or process started since the
 /// last call) and say whether everything is ready to hand over: every reader
 /// parked, every event read handled, every line for a Claude CLI written out
-/// whole by its stdin thread (`ClaudeSession::is_quiet`), and no command still
-/// on its way to a provider plugin (only this build would deliver it). Lines
+/// whole by its stdin thread (`ClaudeSession::is_quiet`), no process let go
+/// that hasn't exited yet (nothing after the `exec` would see it exit, and
+/// it may still write a session; see `Registry::running`), and no command
+/// still on its way to a provider plugin (only this build would deliver it). Lines
 /// are only queued on the main thread, so a check in the same update as the
 /// `exec` leaves none behind.
 fn settled(cx: &mut App) -> bool {
     pause_all(cx);
     threads(cx).iter().all(|t| t.read(cx).is_quiet())
         && processes::global().readers_parked()
+        && processes::global().still_leaving().is_none()
         && !crate::agent::plugins::commands_pending()
 }
 
@@ -1150,6 +1211,8 @@ fn hand_over_and_exec(
         curtain: None,
         remote_active: app_state::get(cx).read(cx).remote_active().map(str::to_owned),
         boot: Some(boot_id().to_owned()),
+        writers: crate::thread::writers(),
+        unadopted: processes::global().unadopted_keys(),
     };
     let path = dir.join("handoff.json");
     let json = serde_json::to_vec(&handoff).map_err(|err| err.to_string())?;
@@ -1202,6 +1265,48 @@ mod tests {
         let handoff: Handoff = serde_json::from_str(old).unwrap();
         assert!(handoff.plugin_states_by_source.is_none());
         assert_eq!(handoff.plugin_states.len(), 1);
+    }
+
+    /// A writer list that doesn't read (another build's shape) loses only
+    /// what doesn't read: the conversations and processes still come.
+    #[test]
+    fn malformed_writers_dont_fail_the_handoff() {
+        let base = r#""version": 1, "threads": [], "processes": [],
+            "plugin_states": {}, "session_store": {}, "window": null"#;
+        let writer = r#"{"provider": "p", "session": "s", "process": "x", "thread": "t"}"#;
+        for (writers, expected) in [
+            (format!("[{writer}, {{\"provider\": 3}}, \"what\"]"), 1),
+            ("{\"not\": \"a list\"}".to_owned(), 0),
+            ("null".to_owned(), 0),
+        ] {
+            let text =
+                format!("{{{base}, \"writers\": {writers}, \"unadopted\": [[\"p\", \"x\"], 7]}}");
+            let handoff: Handoff = serde_json::from_str(&text).unwrap();
+            assert_eq!(handoff.writers.len(), expected, "{writers}");
+            assert_eq!(handoff.unadopted, [("p".to_owned(), "x".to_owned())]);
+        }
+    }
+
+    /// A process no build could take over stays held across restarts in
+    /// place, one after another: each build hands it to the next, and
+    /// none waits for it.
+    #[test]
+    fn unadopted_processes_stay_held_across_restarts() {
+        let key: processes::Key = ("p".into(), "lost".into());
+        let registry = || processes::Registry::new(std::sync::Arc::new(|_: &processes::Key| {}));
+        let mut current = registry();
+        current.note_unadopted(key.clone());
+        for restart in 0..2 {
+            let handoff = Handoff { unadopted: current.unadopted_keys(), ..Default::default() };
+            let text = serde_json::to_string(&handoff).unwrap();
+            let received: Handoff = serde_json::from_str(&text).unwrap();
+            let next = registry();
+            hold_unadopted(received.unadopted, &next);
+            assert!(next.unadopted(&key.0, &key.1), "restart {restart}");
+            assert!(next.running(&key.0, &key.1), "restart {restart}");
+            assert_eq!(next.still_leaving(), None, "restart {restart} doesn't wait");
+            current = next;
+        }
     }
 
     #[test]

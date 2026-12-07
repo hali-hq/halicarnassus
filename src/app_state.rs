@@ -715,6 +715,8 @@ impl AppState {
             if let Some(handoff) = crate::handoff::take_thread(id) {
                 thread.adopt(handoff, cx);
             }
+            // A move to another account carries on from where it was.
+            thread.resume_account_move(cx);
             thread
         })))
     }
@@ -1957,7 +1959,11 @@ impl AppState {
         self.auto_archive_spared.insert(id.to_owned());
         let entry = self.archived.remove(ix);
         self.archive_rev += 1;
-        let thread = cx.new(|_| Thread::from_snapshot(snapshot));
+        let thread = cx.new(|cx| {
+            let mut thread = Thread::from_snapshot(snapshot);
+            thread.resume_account_move(cx);
+            thread
+        });
         self.register_thread(&thread, cx);
         let project = (!entry.projectless).then(|| self.ensure_project(entry.project.clone()));
         let group = if let Some(Some(ix)) = project {
@@ -2324,6 +2330,10 @@ impl AppState {
     fn detach_thread(&mut self, id: &str, cx: &mut Context<Self>) -> Option<Group> {
         let thread = self.thread(id, cx)?;
         let pix = self.group_of(&thread)?;
+        // A copy its move runs doesn't publish for an entity that's going,
+        // and one that has is undone: a thread brought back from the archive
+        // starts its copy again.
+        thread.update(cx, |t, _| t.detach_moves());
         self.group_mut(pix).threads.retain(|t| t != &thread);
         self.group_mut(pix).pinned.retain(|p| p != id);
         thread.update(cx, |t, cx| t.interrupt(cx)).ok();
@@ -3417,6 +3427,9 @@ fn as_fork(snapshot: &mut store::ThreadSnapshot, title: &str, now: u64) {
     }
     snapshot.outbox.clear();
     snapshot.in_flight.clear();
+    // Its own thread, on the account the original is bound to: a move the
+    // original is making stays the original's.
+    snapshot.account_move = None;
     snapshot.fork_pending = true;
     // The original stands for the import; a fork is a thread of its own.
     snapshot.imported = None;
@@ -3676,6 +3689,55 @@ mod tests {
         let old = fork(&original, 0);
         assert_eq!(old.account.as_deref(), Some("main"));
         assert_eq!(old.session_dir, None);
+    }
+
+    /// A fork made while its original moves to another account runs on the
+    /// account and folder the original is still bound to (the move commits
+    /// only once the destination resumes the session), and the move stays
+    /// the original's: whether it's under way, failed or being cancelled.
+    #[test]
+    fn a_fork_during_a_move_stays_on_the_source() {
+        use crate::thread::Item;
+        // Under way, failed, and cancelled (back to its own account).
+        let moves = [
+            serde_json::json!({"to": "work", "stage": "copying"}),
+            serde_json::json!({"to": "work", "stage": "copying", "failed": "its source is gone"}),
+            serde_json::json!({"to": "main", "stage": "retiring", "retiring": ["p-1"]}),
+        ];
+        for shape in moves {
+            let mut original = Thread::new("/repo".into(), None, None, PermissionMode::Auto);
+            original.provider = Some("hal.claude".into());
+            original.model = Some("hal.claude:opus".into());
+            original.session_id = Some("s1".into());
+            let original = original.with_account(Some("main".into()));
+            let bytes = store::encode_thread(&original.snapshot().unwrap()).unwrap();
+            let mut original: store::ThreadSnapshot = serde_json::from_slice(&bytes).unwrap();
+            let main_dir = std::path::PathBuf::from("/Users/me/.claude");
+            original.session_dir = Some(main_dir.clone());
+            original.move_op = 4;
+            let mut m = serde_json::json!({
+                "op": 4, "from": "main", "from_dir": main_dir, "revision": 2, "kind": "resume",
+            });
+            m.as_object_mut().unwrap().extend(shape.as_object().unwrap().clone());
+            original.account_move = Some(serde_json::from_value(m).unwrap());
+            original.items.push(Item {
+                id: 0,
+                kind: ItemKind::TurnEnd { result: Default::default(), turn_cost: None },
+                at: None,
+                fork_from: Some(ResumePoint::At { session: "s1".into(), at: "a1".into() }),
+                message: None,
+                git: None,
+                turn_id: None,
+            });
+            as_fork(&mut original, "T", 20);
+            cut_at(&mut original, 0).unwrap();
+            assert!(original.account_move.is_none(), "{shape}");
+            assert_eq!(original.account.as_deref(), Some("main"));
+            assert_eq!(original.session_dir.as_deref(), Some(main_dir.as_path()));
+            let loaded = Thread::from_snapshot(original);
+            assert_eq!(loaded.account(), Some("main"));
+            assert!(loaded.account_move().is_none());
+        }
     }
 
     /// §2: a sub-thread takes its parent's account for the parent's

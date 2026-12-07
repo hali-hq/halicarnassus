@@ -4,6 +4,7 @@
 //! with the thread that sent them (see [`crate::thread::Sender`]).
 
 use std::{
+    fmt::Write as _,
     path::Path,
     time::{Duration, Instant},
 };
@@ -219,6 +220,28 @@ pub async fn run(
                 })
             })
         }
+        // Test instances only (`HAL_DEV_ACCOUNTS=1`): move a thread to
+        // another account as if the user had picked it in its model menu and
+        // confirmed. Outside them, only the user moves a thread (§8).
+        Some("move-account") if dev_accounts(std::env::var("HAL_DEV_ACCOUNTS").ok().as_deref()) => {
+            let (Some(id), Some(account)) = (opts.take_id(), opts.take_id()) else {
+                return fail("Usage: hal thread move-account <id> <account>");
+            };
+            cx.update(|cx| {
+                let thread = match find(&id, cx) {
+                    Ok(thread) => thread,
+                    Err(err) => return fail(err),
+                };
+                thread.update(cx, |t, cx| {
+                    let model = t.model.clone();
+                    let confirmed = crate::thread::Handover::Confirmed;
+                    match t.set_model_account(model, Some(account), confirmed, cx) {
+                        Ok(_) => ok(t.move_status().unwrap_or_else(|| t.binding_label())),
+                        Err(err) => fail(err),
+                    }
+                })
+            })
+        }
         Some("fork") => {
             let Some(id) = opts.take_id() else {
                 return fail("Which thread? `hal thread fork <id>`");
@@ -371,6 +394,12 @@ pub async fn run(
 /// `--account` for `hal thread new` (§2 "Naming an account"): only with
 /// `--model`, and one of that model's provider's accounts (`model` is
 /// resolved and qualified already).
+/// Whether `HAL_DEV_ACCOUNTS` (its `value`) lets `hal thread move-account`
+/// run: exactly `1`, never just set.
+fn dev_accounts(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 fn check_account(model: Option<&str>, account: &str) -> Result<(), String> {
     let model = model.ok_or("`--account` goes with `--model`: name the model too.")?;
     let provider = crate::agent::plugins::provider_of(model)
@@ -1131,6 +1160,9 @@ fn show(thread: &Entity<Thread>, last: usize, cx: &App) -> String {
     if t.account().is_some() {
         out.push('\n');
         out.push_str(&t.binding_label());
+        if let Some(moving) = t.move_status() {
+            let _ = write!(out, "  ·  {moving}");
+        }
     }
     if let Some(checkout) = &t.checkout {
         let head = checkout.branch.as_deref().or(checkout.commit.as_deref()).unwrap_or("?");
@@ -1343,6 +1375,14 @@ fn age(secs: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_hal_dev_accounts_1_opens_move_account() {
+        assert!(super::dev_accounts(Some("1")));
+        for value in [None, Some(""), Some("0"), Some("true"), Some("1 "), Some("01")] {
+            assert!(!super::dev_accounts(value), "{value:?}");
+        }
+    }
+
     use super::*;
 
     /// `hal thread new --account`: with `--model`, one of that model's

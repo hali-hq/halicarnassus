@@ -126,6 +126,7 @@ pub fn init(cx: &mut App) {
     sync_palette();
     // Processes an earlier build handed over (a restart in place).
     global().adopt(crate::handoff::take_processes());
+    adopted(cx);
     cx.on_app_quit(|_| {
         global().kill_all_blocking(Duration::from_millis(500));
         async {}
@@ -140,6 +141,7 @@ struct Delivered {
     end: u64,
     title: String,
     exited: bool,
+    gone: bool,
 }
 
 /// [`deliver`] as host events: this computer's own, as nothing remote
@@ -156,7 +158,11 @@ fn deliver(dirty: HashSet<Key>, delivered: &mut HashMap<Key, Delivered>, cx: &mu
     for key in dirty {
         // Read the state with no locks held while plugins run.
         let Some(now) = global().take_status(&key) else {
+            // Forgotten: its group going is all there's left to hear.
             delivered.remove(&key);
+            if !global().running(&key.0, &key.1) {
+                tell_gone(&key, cx);
+            }
             continue;
         };
         let last = delivered.entry(key.clone()).or_default();
@@ -167,6 +173,7 @@ fn deliver(dirty: HashSet<Key>, delivered: &mut HashMap<Key, Delivered>, cx: &mu
         let mut events = Vec::new();
         let grew = now.end > last.end;
         let exited_now = now.exit.is_some() && !last.exited;
+        let gone_now = now.gone && !last.gone;
         if grew {
             events.push(t::HostEvent::ProcessOutput((id.clone(), now.end)));
         }
@@ -181,10 +188,14 @@ fn deliver(dirty: HashSet<Key>, delivered: &mut HashMap<Key, Delivered>, cx: &mu
         last.end = now.end;
         last.title = now.title;
         last.exited = now.exit.is_some();
+        last.gone = now.gone;
         if grew || exited_now {
             for listener in &listeners {
                 listener(plugin, id, now.end, cx);
             }
+        }
+        if gone_now {
+            tell_gone(&key, cx);
         }
         if let Some(write) = global().take_clipboard(&key) {
             deliver_clipboard(&key, write, cx);
@@ -513,6 +524,60 @@ pub fn on_output(cx: &mut App, listener: impl Fn(&str, &str, u64, &mut App) + 's
     cx.global_mut::<Listeners>().0.push(Rc::new(listener));
 }
 
+/// Who looks again once the last build's processes are adopted.
+type Recheck = Box<dyn FnOnce(&mut App)>;
+
+#[derive(Default)]
+struct Adopted {
+    waiting: Vec<Recheck>,
+    done: bool,
+}
+
+impl Global for Adopted {}
+
+/// Call `recheck` on the main thread once what the last build handed over
+/// is adopted (see [`Registry::running`], which counts every process as
+/// running till then); not at all if that's done already.
+pub fn after_adoption(cx: &mut App, recheck: impl FnOnce(&mut App) + 'static) {
+    let adopted = cx.default_global::<Adopted>();
+    if !adopted.done {
+        adopted.waiting.push(Box::new(recheck));
+    }
+}
+
+/// What the last build handed over is adopted: what waited on a process
+/// since startup looks again (one that wasn't handed over is gone, and
+/// nothing else would say so).
+pub(crate) fn adopted(cx: &mut App) {
+    let adopted = cx.default_global::<Adopted>();
+    adopted.done = true;
+    for recheck in std::mem::take(&mut adopted.waiting) {
+        recheck(cx);
+    }
+}
+
+type GoneListener = dyn Fn(&str, &str, &mut App);
+
+#[derive(Default)]
+struct GoneListeners(Vec<Rc<GoneListener>>);
+
+impl Global for GoneListeners {}
+
+/// Called on the main thread with (plugin, id) once a process and every
+/// other process of its group are gone (see [`Registry::running`]), listed
+/// or forgotten; maybe more than once.
+pub fn on_gone(cx: &mut App, listener: impl Fn(&str, &str, &mut App) + 'static) {
+    cx.default_global::<GoneListeners>().0.push(Rc::new(listener));
+}
+
+fn tell_gone(key: &Key, cx: &mut App) {
+    let listeners: Vec<Rc<GoneListener>> =
+        cx.try_global::<GoneListeners>().map(|l| l.0.clone()).unwrap_or_default();
+    for listener in listeners {
+        listener(&key.0, &key.1, cx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -546,5 +611,50 @@ mod tests {
         assert!(!seen.borrow().is_empty(), "heard");
         assert!(seen.borrow().iter().all(|p| *p == Provenance::Local), "{:?}", seen.borrow());
         global().forget("t-provenance", "echo");
+    }
+
+    /// A process whose leader exits before what it started is heard of as
+    /// gone only once its group is, listed or forgotten.
+    #[test]
+    fn a_group_is_heard_of_once_gone() {
+        let app = gpui::TestAppContext::single();
+        let gone = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let heard = gone.clone();
+        app.update(|cx| {
+            on_gone(cx, move |plugin, id, _| {
+                if plugin == "t-gone" {
+                    heard.borrow_mut().push(id.to_owned());
+                }
+            });
+        });
+        let opts = |script: &str| t::SpawnOptions {
+            command: vec!["sh".into(), "-c".into(), script.into()],
+            cwd: std::env::temp_dir().display().to_string(),
+            env: Vec::new(),
+            pty: None,
+        };
+        let child = "sleep 1 >/dev/null 2>&1 & exit 0";
+        global().spawn("t-gone", "listed", opts(child)).unwrap();
+        global().spawn("t-gone", "forgotten", opts(child)).unwrap();
+        let keys = || {
+            HashSet::from([
+                ("t-gone".to_owned(), "listed".to_owned()),
+                ("t-gone".to_owned(), "forgotten".to_owned()),
+            ])
+        };
+        let mut delivered = HashMap::new();
+        eventually("the leaders exit", || global().list("t-gone").iter().all(|p| !p.running));
+        app.update(|cx| deliver_local(keys(), &mut delivered, cx));
+        assert!(gone.borrow().is_empty(), "their children live on");
+        // Not killed: forgetting signals, so leave the forgotten one be
+        // until its group has gone on its own.
+        eventually("the groups go", || !global().running("t-gone", "listed"));
+        eventually("both", || !global().running("t-gone", "forgotten"));
+        global().forget("t-gone", "forgotten");
+        app.update(|cx| deliver_local(keys(), &mut delivered, cx));
+        let mut heard = gone.borrow().clone();
+        heard.sort();
+        assert_eq!(heard, ["forgotten", "listed"]);
+        global().forget("t-gone", "listed");
     }
 }
