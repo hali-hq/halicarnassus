@@ -3165,7 +3165,11 @@ fn row_menu(thread: &ThreadSummary, place: Place) -> El {
         .child(item("Move to project…", "", action("move-menu", id)))
         // Its folder is the app's, not one the user picked: this finds it.
         .when(place.projectless, |d| {
-            d.child(item("Show folder in Finder", "", action("reveal-folder", id)))
+            d.child(item(
+                &format!("Show folder in {}", hal_sdk::util::file_manager()),
+                "",
+                action("reveal-folder", id),
+            ))
         })
         .child(item("Archive", "", action("archive", id)))
 }

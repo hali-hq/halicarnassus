@@ -285,7 +285,10 @@ impl Plugin for Browser {
             );
         SCOPED_COMMANDS
             .iter()
-            .fold(manifest, |m, (name, title, default)| m.command(name, title, *default))
+            // "Finder" is the Mac's word; off it, the system's file manager.
+            .fold(manifest, |m, (name, title, default)| {
+                m.command(name, &title.replace("Finder", util::file_manager()), *default)
+            })
             .build()
     }
 
@@ -2024,7 +2027,10 @@ fn download_row(d: &WebviewDownload) -> El {
                 .child(div().flex_none().text_xs().text_color("text-muted").child(text(status))),
         )
         .when(d.state == "done", |r| {
-            r.child(ghost_button("Show in Finder").on_click(format!("download-reveal:{id}")))
+            r.child(
+                ghost_button(format!("Show in {}", util::file_manager()))
+                    .on_click(format!("download-reveal:{id}")),
+            )
         })
         .when(running, |r| {
             r.child(ghost_button("Cancel").on_click(format!("download-cancel:{id}")))

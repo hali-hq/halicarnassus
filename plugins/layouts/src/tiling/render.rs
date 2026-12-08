@@ -462,7 +462,11 @@ impl Tiling {
             .when(!cx.previewing_reference(), |d| d.reference_drop_target(action("tile-drop", id)))
             // With tabs, their strip is the top row (the title bar's, in the
             // top row of panes) and the header sits under it.
-            .when(pane.tab_count() > 1, |d| d.child(self.tab_strip(pane, top, left, cx)))
+            .when(pane.tab_count() > 1, |d| {
+                // A pane along the window's top touches its right edge too.
+                let right = if top && left { title_row_right(0.) } else { 0. };
+                d.child(self.tab_strip(pane, top, left, right, cx))
+            })
             .child(self.header(pane, top && pane.tab_count() < 2, left, cx))
             .child({
                 // Tell what it shows that it's in an island, so it can
@@ -514,7 +518,9 @@ impl Tiling {
     /// name), middle-click to close it, drag to reorder, drop something on the strip (or the header
     /// under it) for a new tab.
     /// Each says what's going on in it.
-    pub(super) fn tab_strip(&self, pane: &Pane, top: bool, left: bool, cx: &Ctx) -> El {
+    /// `right`: room it leaves at its right for the window's buttons (off
+    /// the Mac, along the window's top).
+    pub(super) fn tab_strip(&self, pane: &Pane, top: bool, left: bool, right: f32, cx: &Ctx) -> El {
         let id = pane.id;
         let height = TAB_STRIP_H;
         let strip = div()
@@ -523,8 +529,8 @@ impl Tiling {
             .flex_row()
             .items_center()
             .gap(2.)
-            .pl(if top && left { TRAFFIC_LIGHTS_W } else { TAB_STRIP_INSET })
-            .pr(TAB_STRIP_INSET)
+            .pl(if top && left { title_row_left(TAB_STRIP_INSET) } else { TAB_STRIP_INSET })
+            .pr(TAB_STRIP_INSET + right)
             // No line under it, and no fill over the frame's corners.
             .overflow_hidden()
             .when(top, |d| d.window_drag())
@@ -657,7 +663,7 @@ impl Tiling {
         let tab_list_open = self.tab_list_open(id);
         let overflows = cx
             .width(id)
-            .is_some_and(|w| tab_strip_overflows(w, top && left, cx.bare, needed_tabs_w));
+            .is_some_and(|w| tab_strip_overflows(w, top && left, right, cx.bare, needed_tabs_w));
         let strip = strip
             .child(tabs)
             // When overflowing, visually separate the scrolling tab area from
@@ -989,7 +995,7 @@ impl Tiling {
             .items_start()
             .gap(2.)
             .pl(if top && left {
-                TRAFFIC_LIGHTS_W
+                title_row_left(16.)
             } else if sliver {
                 2.
             } else if sidebar {
@@ -999,7 +1005,13 @@ impl Tiling {
                 // its first tab's name), so the title lines up with it.
                 16.
             })
-            .pr(if sliver { 2. } else { 8. })
+            .pr(if sliver {
+                2.
+            } else if top && left {
+                title_row_right(8.)
+            } else {
+                8.
+            })
             .when(top, |d| d.window_drag())
             .when(finished, |d| d.bg(faded("success", 0.06)))
             .child(title)
@@ -1287,14 +1299,17 @@ impl Tiling {
 
 /// Whether `needed_tabs_w` (sum of tab minimum widths plus inter-tab gaps)
 /// exceeds the width available for tabs in a pane of width `pane_w`.
+/// `title_row`: the strip starts at the window's top left, beside its
+/// controls; `right`: the room it leaves for them at its right.
 pub(super) fn tab_strip_overflows(
     pane_w: f32,
-    traffic_lights: bool,
+    title_row: bool,
+    right: f32,
     bare: bool,
     needed_tabs_w: f32,
 ) -> bool {
-    let pl = if traffic_lights { TRAFFIC_LIGHTS_W } else { TAB_STRIP_INSET };
-    let pr = TAB_STRIP_INSET;
+    let pl = if title_row { title_row_left(TAB_STRIP_INSET) } else { TAB_STRIP_INSET };
+    let pr = TAB_STRIP_INSET + right;
     let plus_w = 22. + 2.;
     let bare_w = if bare { 24. + 2. } else { 0. };
     // Non-bare panes sit inside a 1 px border on each side, plus up to a few

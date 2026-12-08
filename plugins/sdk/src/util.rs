@@ -12,17 +12,53 @@ pub fn restore<T: Persist>(previous: Option<String>) -> Option<T> {
     T::from_json(&Value::parse(&previous?)?)
 }
 
-/// Whether keys are shown the Mac's way ("⌘⇧F") rather than the PC's
-/// ("Ctrl+Shift+F"): whether the app runs on macOS (`host::host_os`).
-pub fn mac_keys() -> bool {
+/// The OS the app runs on (`host::host_os`): "macos", "windows", "linux"….
+/// Natively (plugins' unit tests) there's no host: the Mac.
+pub fn host_os() -> &'static str {
     #[cfg(target_arch = "wasm32")]
     {
-        static MAC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *MAC.get_or_init(|| crate::host::host_os() == "macos")
+        static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        OS.get_or_init(crate::host::host_os).as_str()
     }
-    // Natively (plugins' unit tests) there's no host: the Mac.
     #[cfg(not(target_arch = "wasm32"))]
-    true
+    "macos"
+}
+
+/// Whether the app runs on macOS: the traffic lights at the window's top
+/// left, Finder and the Dock.
+pub fn on_mac() -> bool {
+    host_os() == "macos"
+}
+
+/// Whether keys are shown the Mac's way ("⌘⇧F") rather than the PC's
+/// ("Ctrl+Shift+F"): whether the app runs on macOS.
+pub fn mac_keys() -> bool {
+    on_mac()
+}
+
+/// The system's file manager, for "Show in …": Finder, Explorer, else
+/// "the file manager".
+pub fn file_manager() -> &'static str {
+    file_manager_on(host_os())
+}
+
+fn file_manager_on(os: &str) -> &'static str {
+    match os {
+        "macos" => "Finder",
+        "windows" => "Explorer",
+        _ => "the file manager",
+    }
+}
+
+/// Room for the window's own controls in a row along its top, (left,
+/// right) px: the traffic lights' on the Mac; elsewhere the app's three
+/// 46 px buttons at the right, and a strip beside them to drag the window by.
+pub fn window_controls_room() -> (f32, f32) {
+    window_controls_room_on(on_mac())
+}
+
+fn window_controls_room_on(mac: bool) -> (f32, f32) {
+    if mac { (88., 0.) } else { (0., 3. * 46. + 48.) }
 }
 
 /// Keys as this computer shows them: "cmd-shift-f" → "⌘⇧F" on the Mac and
@@ -480,6 +516,16 @@ pub fn file_url(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_manager_and_title_row_room_follow_the_os() {
+        assert_eq!(file_manager_on("macos"), "Finder");
+        assert_eq!(file_manager_on("windows"), "Explorer");
+        assert_eq!(file_manager_on("linux"), "the file manager");
+        // Traffic lights at the left on the Mac; buttons and a drag strip at the right elsewhere.
+        assert_eq!(window_controls_room_on(true), (88., 0.));
+        assert_eq!(window_controls_room_on(false), (0., 186.));
+    }
 
     #[test]
     fn pretty_keys_for_the_mac_and_the_pc() {

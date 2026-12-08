@@ -25,8 +25,20 @@ use settings::{OPEN_THREAD_PLACEMENT, OpenThreadPlacement};
 const ID: &str = "hal.layouts";
 const LAYOUT: &str = "hal.layouts/tiling";
 const TITLEBAR_H: f32 = 44.;
-/// Room for the window's traffic lights when nothing else is at the top left.
-const TRAFFIC_LIGHTS_W: f32 = 88.;
+/// Where a row along the window's top starts: past the Mac's traffic
+/// lights, else `inset` in.
+fn title_row_left(inset: f32) -> f32 {
+    match hal_sdk::util::window_controls_room() {
+        (0., _) => inset,
+        (lights, _) => lights,
+    }
+}
+
+/// How far in a row along the window's top ends: `inset`, plus room for the
+/// window buttons off the Mac.
+fn title_row_right(inset: f32) -> f32 {
+    inset + hal_sdk::util::window_controls_room().1
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenOrigin {

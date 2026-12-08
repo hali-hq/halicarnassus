@@ -171,8 +171,11 @@ impl Plugin for Preview {
                  (`hal call preview show <path>`), e.g. a screenshot or chart you made.",
                 SKILL,
             );
+        // "Finder" is the Mac's word; off it, the system's file manager.
         KEYS.iter()
-            .fold(manifest, |m, (name, title, defaults)| m.key(name, title, defaults))
+            .fold(manifest, |m, (name, title, defaults)| {
+                m.key(name, &title.replace("Finder", util::file_manager()), defaults)
+            })
             .build()
     }
 
@@ -482,7 +485,7 @@ impl Preview {
             }
             ("reveal", Some(path)) if !hal_sdk::is_remote(&path) => {
                 host::open_url(&file_url(parent(&path)));
-                self.say("Shown in Finder");
+                self.say(&format!("Shown in {}", util::file_manager()));
             }
             ("copy-path", Some(path)) if !hal_sdk::is_remote(&path) => {
                 host::copy_to_clipboard(&path);
@@ -567,6 +570,8 @@ impl Preview {
             Some(title) => (title.clone(), format!("{name} · {place}")),
             None => (name, place),
         };
+        let room = hal_sdk::util::window_controls_room();
+        let centred = room.0 > 0.;
         div()
             .flex_none()
             .flex_row()
@@ -575,22 +580,26 @@ impl Preview {
             // Taller with large text, rather than cut.
             .min_h(52.)
             .py(6.)
-            // Clear of the window's traffic lights.
-            .pl(84.)
-            .pr(12.)
+            // Clear of the window's controls: the traffic lights, or the
+            // buttons at the right off the Mac.
+            .pl(if room.0 > 0. { 84. } else { 12. })
+            .pr(12. + room.1)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex_col()
-                    .items_center()
+                    // Centred on the Mac; off it, at the left as diagrams has
+                    // it, since the buttons' room would push a centred title
+                    // off the window's middle.
+                    .when(centred, El::items_center)
                     .child(
                         // As wide as the column, so a long title truncates
                         // before "2 of 5" rather than pushing it out.
                         div()
                             .w_full()
                             .flex_row()
-                            .justify_center()
+                            .when(centred, El::justify_center)
                             .gap(8.)
                             .items_baseline()
                             .min_w_0()
@@ -616,7 +625,7 @@ impl Preview {
                             .w_full()
                             .min_w_0()
                             .flex_row()
-                            .justify_center()
+                            .when(centred, El::justify_center)
                             .items_center()
                             .gap(6.)
                             .when_some(computer, El::child)
@@ -666,7 +675,10 @@ impl Preview {
                         .child(bar_button(
                             "folder-open",
                             "reveal",
-                            &self.tip("Show in Finder", "preview-reveal"),
+                            &self.tip(
+                                &format!("Show in {}", util::file_manager()),
+                                "preview-reveal",
+                            ),
                         ))
                         .child(bar_button(
                             "arrow-up",
@@ -729,7 +741,7 @@ impl Preview {
         parts.push(format!("{} or Esc close", key("preview-close")));
         if !remote {
             parts.push(format!("{} open", key("preview-open")));
-            parts.push(format!("{} Finder", key("preview-reveal")));
+            parts.push(format!("{} {}", key("preview-reveal"), util::file_manager()));
             parts.push(format!("{} copy path", key("preview-copy-path")));
         }
         div()
@@ -848,7 +860,7 @@ fn no_preview(path: &str, error: Option<&str>) -> El {
                 .flex_row()
                 .gap(8.)
                 .child(button("Open in its app").on_click("open"))
-                .child(button("Show in Finder").on_click("reveal")),
+                .child(button(format!("Show in {}", util::file_manager())).on_click("reveal")),
         )
 }
 

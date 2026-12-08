@@ -38,8 +38,9 @@ use hal_sdk::{
 };
 
 use crate::{
-    TITLEBAR_H, TRAFFIC_LIGHTS_W,
+    TITLEBAR_H,
     tiling::{GHOST_INPUT, How, Landed, Tiling},
+    title_row_left, title_row_right,
 };
 
 /// How many workspaces ⇧⌘-digit reaches: ⇧⌘1…⇧⌘9, then ⇧⌘0 for the tenth.
@@ -1188,8 +1189,9 @@ impl Workspaces {
             .flex_row()
             .items_center()
             .gap(4.)
-            .pl(TRAFFIC_LIGHTS_W)
-            .pr(8.)
+            // Off the Mac the first tab lines up with the sidebar.
+            .pl(title_row_left(8.))
+            .pr(title_row_right(8.))
             // No fill: the window shows, and the focused pane's glow fades
             // out over it rather than stopping at the bar.
             .window_drag()

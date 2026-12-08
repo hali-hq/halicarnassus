@@ -34,7 +34,7 @@ use hal_sdk::{
     *,
 };
 
-use crate::{TITLEBAR_H, TRAFFIC_LIGHTS_W};
+use crate::{TITLEBAR_H, title_row_left, title_row_right};
 
 mod drag;
 mod events;

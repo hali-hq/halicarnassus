@@ -58,8 +58,11 @@ impl Tiling {
     pub(super) fn focus_mode_view(&self, pane: &Pane, width: f32, cx: &mut Ctx) -> El {
         let id = pane.id;
         let w = if width > 0. { width.min(FOCUS_MAX_W) } else { FOCUS_MAX_W };
-        // Only a column as wide as the window starts under the traffic lights.
+        // Only a column as wide as the window runs beside the window's controls
+        // (the traffic lights, or the buttons at the right off the Mac).
         let left = width <= FOCUS_MAX_W;
+        // The buttons' room, less the margin beside the centred column.
+        let right = (title_row_right(0.) - ((width - w) / 2.).max(0.)).max(0.);
         cx.panes = 1;
         cx.bare = true;
         cx.widths = vec![(id, w)];
@@ -79,7 +82,7 @@ impl Tiling {
             .flex_none()
             .flex_col()
             .when(pane.show == SIDEBAR, |d| d.bg("sidebar-bg"))
-            .child(self.tab_strip(pane, true, left, cx))
+            .child(self.tab_strip(pane, true, left, right, cx))
             .child(content);
         div()
             .size_full()

@@ -34,6 +34,13 @@ const UI_FONTS: [FontChoice; 4] = [
     ("Geist", "Geist", "Geist"),
     ("IBM Plex Sans", "IBM Plex Sans", "IBM Plex Sans"),
 ];
+/// [`UI_FONTS`] off the Mac, where the system's font isn't SF Pro.
+const UI_FONTS_PC: [FontChoice; 4] = [
+    ("", "System", ".SystemUIFont"),
+    ("Inter", "Inter", "Inter"),
+    ("Geist", "Geist", "Geist"),
+    ("IBM Plex Sans", "IBM Plex Sans", "IBM Plex Sans"),
+];
 /// For code, diffs, file views and terminals. The host bundles these but
 /// Menlo, and loads SF Mono from macOS.
 const MONO_FONTS: [FontChoice; 6] = [
@@ -44,6 +51,50 @@ const MONO_FONTS: [FontChoice; 6] = [
     ("CommitMono", "Commit Mono", "CommitMono"),
     ("IBM Plex Mono", "IBM Plex Mono", "IBM Plex Mono"),
 ];
+/// [`MONO_FONTS`] off the Mac, where the app's own is JetBrains Mono (so it
+/// isn't offered twice) and there's no SF Mono to load.
+const MONO_FONTS_PC: [FontChoice; 4] = [
+    ("", "JetBrains Mono", "JetBrains Mono"),
+    ("Geist Mono", "Geist Mono", "Geist Mono"),
+    ("CommitMono", "Commit Mono", "CommitMono"),
+    ("IBM Plex Mono", "IBM Plex Mono", "IBM Plex Mono"),
+];
+
+/// Whether a translucent theme shows the desktop through the window: the
+/// host keeps it opaque on Windows (`hal.root`), where it would show the
+/// desktop unblurred.
+fn can_see_through() -> bool {
+    hal_sdk::util::host_os() != "windows"
+}
+
+/// Whether the host blurs what shows through: only the Mac's has a backdrop
+/// to blur (`ui::backdrop`).
+fn can_blur() -> bool {
+    hal_sdk::util::on_mac()
+}
+
+/// What a theme's card says. Glass's see-through and blur hold only where
+/// the host does them ([`can_see_through`], [`can_blur`]).
+fn theme_description(theme: &Theme) -> &'static str {
+    match theme.id {
+        "glass" if !can_see_through() => {
+            "Cool slate panels with light-catching edges and a sand accent"
+        }
+        "glass" if !can_blur() => "Translucent slate panels over your desktop",
+        _ => theme.description,
+    }
+}
+
+/// Where the app icon shows, under the icons. Only the Mac's host sets the
+/// running app's icon (`set_dock_icon`); elsewhere it's the app's own.
+fn app_icon_note() -> &'static str {
+    if hal_sdk::util::on_mac() {
+        "In the Dock and ⌘Tab while the app runs, and in the app. Auto follows the local clock \
+         (Midday, Golden hour, Night). Finder keeps the one the app came with."
+    } else {
+        "Shown inside the app only. Auto follows the local clock (Midday, Golden hour, Night)."
+    }
+}
 
 /// Which font a picker sets.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,8 +121,10 @@ impl Slot {
 
     fn choices(self) -> &'static [FontChoice] {
         match self {
-            Slot::Ui => &UI_FONTS,
-            Slot::Mono => &MONO_FONTS,
+            Slot::Ui if hal_sdk::util::on_mac() => &UI_FONTS,
+            Slot::Ui => &UI_FONTS_PC,
+            Slot::Mono if hal_sdk::util::on_mac() => &MONO_FONTS,
+            Slot::Mono => &MONO_FONTS_PC,
         }
     }
 
@@ -677,7 +730,7 @@ impl Themes {
                     .grow(1.)
                     .gap(2.)
                     .child(text(theme.name).text_sm().medium().text_color("text"))
-                    .child(text(theme.description).text_xs().text_color("text-muted")),
+                    .child(text(theme_description(theme)).text_xs().text_color("text-muted")),
             )
             .when(on, |d| d.child(icon("check").size(14.).text_color("accent")))
     }
@@ -688,13 +741,18 @@ impl Plugin for Themes {
         let mut m = manifest("hal.themes", "Themes")
             .description("Color themes: Dark, Light, OLED Black and Glass. Settings → Appearance")
             .settings("themes", "Appearance", "palette")
-            .setting("theme", "Theme", "dark light oled black glass colors")
-            .setting(
+            .setting("theme", "Theme", "dark light oled black glass colors");
+        if can_see_through() {
+            m = m.setting(
                 "transparency",
                 "Transparency",
                 "see-through transparent translucent opacity window desktop",
-            )
-            .setting("blur", "Blur", "frosted glass backdrop")
+            );
+        }
+        if can_blur() {
+            m = m.setting("blur", "Blur", "frosted glass backdrop");
+        }
+        m = m
             .setting("motion", "Motion", "animation animate transitions fade glide reduce motion")
             .setting(
                 "fonts",
@@ -738,11 +796,21 @@ impl Plugin for Themes {
                     None,
                 );
         }
-        m.command("clearer", "Appearance: more transparency", None)
-            .command("frostier", "Appearance: less transparency", None)
-            .command("more-blur", "Appearance: more blur", None)
-            .command("less-blur", "Appearance: less blur", None)
-            .build()
+        if can_see_through() {
+            m = m.command("clearer", "Appearance: more transparency", None).command(
+                "frostier",
+                "Appearance: less transparency",
+                None,
+            );
+        }
+        if can_blur() {
+            m = m.command("more-blur", "Appearance: more blur", None).command(
+                "less-blur",
+                "Appearance: less blur",
+                None,
+            );
+        }
+        m.build()
     }
 
     fn init(&mut self, _previous: Option<String>) {
@@ -798,18 +866,24 @@ impl Plugin for Themes {
             .child(div().pt(8.).child(settings_heading("Fonts", hl == Some("fonts"))))
             .child(self.font_picker("Interface", Slot::Ui))
             .child(self.font_picker("Code and terminal", Slot::Mono))
-            .child(div().pt(8.).child(settings_heading("Appearance", matches!(hl, Some("transparency" | "blur")))))
-            .child(Self::slider_row("Transparency", SEE_THROUGH_KEY, self.see_through, "%"))
-            .child(Self::slider_row("Blur", BLUR_KEY, self.blur, " pt"))
+            .when(can_see_through(), |d| {
+                d.child(div().pt(8.).child(settings_heading(
+                    "Appearance",
+                    matches!(hl, Some("transparency" | "blur")),
+                )))
+                .child(Self::slider_row(
+                    "Transparency",
+                    SEE_THROUGH_KEY,
+                    self.see_through,
+                    "%",
+                ))
+            })
+            .when(can_blur(), |d| d.child(Self::slider_row("Blur", BLUR_KEY, self.blur, " pt")))
             .child(div().pt(8.).child(settings_heading("Motion", hl == Some("motion"))))
             .child(Self::levels("Motion", &MOTION.map(|(name, ..)| name), self.motion, "motion"))
             .child(div().pt(8.).child(settings_heading("App icon", hl == Some("app-icon"))))
             .child(Self::app_icons())
-            .child(
-                text("In the Dock and ⌘Tab while the app runs, and in the app. Auto follows the local clock (Midday, Golden hour, Night). Finder keeps the one the app came with.")
-                    .text_xs()
-                    .text_color("text-faint"),
-            )
+            .child(text(app_icon_note()).text_xs().text_color("text-faint"))
     }
 
     fn on_host_event(&mut self, event: HostEvent) {

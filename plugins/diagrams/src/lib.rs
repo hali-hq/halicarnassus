@@ -746,15 +746,17 @@ fn thumb(entry: &Entry, current: bool, make_picture: impl FnOnce(&Diagram) -> El
 /// (`position`: index and count, when there's more than one), and a close
 /// button (a fullscreen panel has no frame of its own).
 fn top_bar(entry: &Entry, position: Option<(usize, usize)>) -> El {
+    let room = hal_sdk::util::window_controls_room();
     div()
         .flex_none()
         .flex_row()
         .items_center()
         .gap(12.)
         .h(44.)
-        // Clear of the window's traffic lights.
-        .pl(84.)
-        .pr(12.)
+        // Clear of the window's controls: the traffic lights, or the
+        // buttons at the right off the Mac.
+        .pl(if room.0 > 0. { 84. } else { 12. })
+        .pr(12. + room.1)
         .border_b(1.)
         .border_color("border")
         .child(

@@ -275,7 +275,7 @@ fn tab_strip_tooltips_show_cmd_digits_up_to_ten() {
         workspace: 0,
         dragging: None,
     };
-    let nodes = t.tab_strip(&pane, false, false, &cx).into_nodes();
+    let nodes = t.tab_strip(&pane, false, false, 0., &cx).into_nodes();
     let tooltips: Vec<&str> = nodes
         .iter()
         .filter(|n| {
@@ -333,7 +333,7 @@ fn tab_strip_scroll_box_holds_tabs_in_strip_order_for_scroll_to_child() {
     pane.id = 3;
     *t.root.pane_mut(3).unwrap() = pane.clone();
     let cx = empty_ctx(vec![(3, 600.)]);
-    let nodes = t.tab_strip(&pane, false, false, &cx).into_nodes();
+    let nodes = t.tab_strip(&pane, false, false, 0., &cx).into_nodes();
 
     let scroll = nodes
         .iter()
@@ -359,7 +359,7 @@ fn tab_strip_overflow_button_appears_only_when_tabs_overflow() {
     *t.root.pane_mut(3).unwrap() = pane.clone();
 
     // Wide pane: 8 * 96 + 7 * 2 = 782 px fits easily in 900 px.
-    let wide = t.tab_strip(&pane, false, false, &empty_ctx(vec![(3, 900.)])).into_nodes();
+    let wide = t.tab_strip(&pane, false, false, 0., &empty_ctx(vec![(3, 900.)])).into_nodes();
     assert!(
         !wide
             .iter()
@@ -368,7 +368,7 @@ fn tab_strip_overflow_button_appears_only_when_tabs_overflow() {
     );
 
     // Narrow pane: 782 px > 600 - 20 - 24 = 556 px -> overflows.
-    let narrow = t.tab_strip(&pane, false, false, &empty_ctx(vec![(3, 600.)])).into_nodes();
+    let narrow = t.tab_strip(&pane, false, false, 0., &empty_ctx(vec![(3, 600.)])).into_nodes();
     let overflow_btn = narrow
         .iter()
         .find(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == "tab-list:3"))
@@ -381,13 +381,15 @@ fn tab_strip_overflows_accounts_for_traffic_lights_and_bare_mode() {
     // 4 local tabs: 4 * 96 + 3 * 2 = 390 px.
     let needed = 4. * LOCAL_TAB_MIN_W + 3. * 2.;
     // 450 px without traffic lights: 450 - 10 - 10 - 24 - 2 (border) - 4 (slack) = 400 px -> fits.
-    assert!(!tab_strip_overflows(450., false, false, needed));
+    assert!(!tab_strip_overflows(450., false, 0., false, needed));
     // Within 4 px of the raw inner width (438 - 44 = 394 px): border + slack tips it into overflow.
-    assert!(tab_strip_overflows(438., false, false, needed));
+    assert!(tab_strip_overflows(438., false, 0., false, needed));
     // With traffic lights (88 px left): 450 - 88 - 10 - 24 - 2 - 4 = 322 px -> overflows.
-    assert!(tab_strip_overflows(450., true, false, needed));
+    assert!(tab_strip_overflows(450., true, 0., false, needed));
     // In focus mode (bare, 26 px exit button): 450 - 10 - 10 - 24 - 26 - 4 = 376 px -> overflows.
-    assert!(tab_strip_overflows(450., false, true, needed));
+    assert!(tab_strip_overflows(450., false, 0., true, needed));
+    // Room left at the right for the window's buttons (off the Mac) takes from the tabs too.
+    assert!(tab_strip_overflows(450., false, 186., false, needed));
 }
 
 #[test]

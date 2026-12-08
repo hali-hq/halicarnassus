@@ -448,7 +448,7 @@ fn tab_strip_empty_space_focuses_its_pane_with_the_arrow_cursor() {
         dragging: None,
     };
     let click_and_cursor = |top: bool| {
-        let nodes = t.tab_strip(t.root.pane(10).unwrap(), top, false, &cx).into_nodes();
+        let nodes = t.tab_strip(t.root.pane(10).unwrap(), top, false, 0., &cx).into_nodes();
         let root = nodes.last().unwrap();
         assert_eq!(root.id.as_deref(), Some("tabs"));
         let click = root.on.iter().find(|h| h.event == EventKind::Click).map(|h| h.action.clone());

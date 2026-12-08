@@ -1393,8 +1393,9 @@ impl Pane {
             .when(here, |m| m.child(item("Mention in composer", action("mention", path))));
         menu = menu.child(menu_separator());
         if here {
+            let open_in = format!("Open in {}", hal_sdk::util::file_manager());
             menu = menu.child(item(
-                if dir { "Open in Finder" } else { "Open with default app" },
+                if dir { &open_in } else { "Open with default app" },
                 action("open", path),
             ));
         }
