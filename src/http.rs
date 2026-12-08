@@ -605,7 +605,10 @@ fn system_lookup(uri: &Uri) -> Result<ResolvedSocketAddrs, ureq::Error> {
     let port =
         uri.port_u16().unwrap_or_else(|| if uri.scheme_str() == Some("https") { 443 } else { 80 });
     let mut addrs = ResolvedSocketAddrs::from_fn(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
-    for addr in (host, port).to_socket_addrs()? {
+    let found = (host, port).to_socket_addrs().map_err(|err| {
+        ureq::Error::Io(std::io::Error::new(err.kind(), format!("couldn't look up {host}: {err}")))
+    })?;
+    for addr in found {
         if addrs.try_push(addr).is_err() {
             break;
         }
@@ -710,6 +713,13 @@ pub fn init(cx: &mut App) {
 }
 
 /// Tell each plugin whose requests changed, once per `on-change`.
+#[cfg_attr(
+    dylint_lib = "hal_lints",
+    expect(
+        non_local_effect_before_unhandled_error,
+        reason = "a plugin that misses the event reads its requests again once it's back"
+    )
+)]
 fn deliver(dirty: HashSet<Key>, cx: &mut App) {
     let mut targets: Vec<(String, String)> =
         dirty.into_iter().filter_map(|key| global().take_poke(&key)).collect();

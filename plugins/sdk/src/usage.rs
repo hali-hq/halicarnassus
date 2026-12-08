@@ -871,17 +871,13 @@ fn assign_records<'a>(input: &'a ReconcileInput, slots: &mut Vec<TurnSlot<'a>>) 
 
     let mut unassigned_users = Vec::new();
     for user in &input.users {
-        if used_users.contains(&user.item) {
-            continue;
-        }
         if let Some(tid) = user.turn_id.as_deref()
             && let Some(&slot_ix) = slot_by_turn_id.get(tid)
         {
-            if slots[slot_ix].user.is_none() {
+            if used_users.insert(user.item) && slots[slot_ix].user.is_none() {
                 slots[slot_ix].user = Some(user);
             }
-            used_users.insert(user.item);
-        } else {
+        } else if !used_users.contains(&user.item) {
             unassigned_users.push(user);
         }
     }

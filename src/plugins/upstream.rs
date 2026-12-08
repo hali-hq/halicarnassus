@@ -267,10 +267,9 @@ pub fn repoint_sdk(manifest: &Path, sdk: &Path) -> std::io::Result<bool> {
 /// A built-in's files as they'd look in a user copy (the manifest made
 /// standalone), so they compare and merge with the copy line for line.
 fn as_user_copy(mut files: Files, sdk: &Path) -> Files {
-    let manifest = PathBuf::from("Cargo.toml");
-    if let Some(bytes) = files.get(&manifest) {
+    if let Some(bytes) = files.get_mut(Path::new("Cargo.toml")) {
         let text = standalone_manifest(&String::from_utf8_lossy(bytes), sdk);
-        files.insert(manifest, text.into_bytes());
+        *bytes = text.into_bytes();
     }
     files
 }
@@ -292,10 +291,9 @@ pub fn sync_sdk() -> anyhow::Result<()> {
     let mut files = read_files(&from);
     // The bindings generator is a dev tool for changing the contract.
     files.retain(|rel, _| !rel.starts_with("gen"));
-    let manifest = PathBuf::from("Cargo.toml");
-    if let Some(bytes) = files.get(&manifest) {
+    if let Some(bytes) = files.get_mut(Path::new("Cargo.toml")) {
         let text = inline_workspace_fields(&String::from_utf8_lossy(bytes), |_| None);
-        files.insert(manifest, text.into_bytes());
+        *bytes = text.into_bytes();
     }
     if read_files(&to) != files {
         std::fs::create_dir_all(&to)

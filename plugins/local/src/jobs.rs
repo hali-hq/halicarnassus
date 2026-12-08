@@ -422,7 +422,7 @@ pub fn finish(
     process: &str,
     code: Option<i32>,
     job: Option<&Job>,
-    hidden: &dyn Fn(&str, Option<&str>) -> bool,
+    hidden: &impl Fn(&str, Option<&str>) -> bool,
     check: &dyn Fn(&str, &Found<'_>) -> Option<String>,
 ) -> (String, bool) {
     let output = Output::new(process).read_string();
@@ -450,7 +450,7 @@ fn search_result(
     output: &str,
     code: Option<i32>,
     files: &[String],
-    hidden: &dyn Fn(&str, Option<&str>) -> bool,
+    hidden: &impl Fn(&str, Option<&str>) -> bool,
     check: &dyn Fn(&str, &Found<'_>) -> Option<String>,
 ) -> (String, bool) {
     // The folder grep searched (links followed) and the folders resolved

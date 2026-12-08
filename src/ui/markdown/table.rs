@@ -9,6 +9,7 @@
 use std::{
     cell::RefCell,
     cmp::Ordering,
+    collections::hash_map,
     rc::Rc,
     sync::{Arc, LazyLock},
 };
@@ -670,15 +671,20 @@ fn header_cell(
                 }
             }
             let mut state = state.borrow_mut();
-            let current = state
-                .tables
-                .get(&key)
-                .filter(|(drawn, _)| *drawn == fingerprint)
-                .map(|&(_, sort)| sort);
-            match TableSort::after_click(current, column) {
-                Some(sort) => state.tables.insert(key, (fingerprint, sort)),
-                None => state.tables.remove(&key),
+            let entry = state.tables.entry(key);
+            let current = match &entry {
+                hash_map::Entry::Occupied(e) if e.get().0 == fingerprint => Some(e.get().1),
+                _ => None,
             };
+            match (TableSort::after_click(current, column), entry) {
+                (Some(sort), entry) => {
+                    entry.insert_entry((fingerprint, sort));
+                }
+                (None, hash_map::Entry::Occupied(e)) => {
+                    e.remove();
+                }
+                (None, hash_map::Entry::Vacant(_)) => {}
+            }
             match state.owner {
                 Some(owner) => cx.notify(owner),
                 None => window.refresh(),

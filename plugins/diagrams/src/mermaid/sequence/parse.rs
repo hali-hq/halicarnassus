@@ -1,6 +1,6 @@
 //! Reading a `sequenceDiagram`'s statements.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use hal_sdk::Color;
 
@@ -352,23 +352,24 @@ impl Parser {
 
     /// The participant `id`, made if it's new (in the open `box`).
     fn participant(&mut self, id: &str) -> usize {
-        let id = unquote(id);
-        if let Some(&ix) = self.ids.get(&id) {
-            return ix;
-        }
+        let slot = match self.ids.entry(unquote(id)) {
+            Entry::Occupied(known) => return *known.get(),
+            Entry::Vacant(slot) => slot,
+        };
         if self.seq.participants.len() >= MAX_PARTICIPANTS {
             // A stand-in: `parse` stops after this statement.
             self.too_big = Some(format!("at most {MAX_PARTICIPANTS} participants"));
             return 0;
         }
+        let ix = self.seq.participants.len();
         self.seq.participants.push(Participant {
-            label: clean_text(&id),
-            id: id.clone(),
+            label: clean_text(slot.key()),
+            id: slot.key().clone(),
             figure: Figure::Box,
             group: self.group,
         });
-        self.ids.insert(id, self.seq.participants.len() - 1);
-        self.seq.participants.len() - 1
+        slot.insert(ix);
+        ix
     }
 
     fn push(&mut self, event: Event) {

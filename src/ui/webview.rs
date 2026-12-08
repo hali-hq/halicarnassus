@@ -22,7 +22,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, VecDeque, btree_map},
     ptr::NonNull,
 };
 
@@ -1051,12 +1051,9 @@ pub fn find(plugin: &str, handle: u32, query: &str, forward: bool) {
 }
 
 pub fn close(plugin: &str, handle: u32) {
-    let page = PAGES.with_borrow_mut(|pages| {
-        if pages.get(&handle).is_some_and(|p| p.plugin == plugin) {
-            pages.remove(&handle)
-        } else {
-            None
-        }
+    let page = PAGES.with_borrow_mut(|pages| match pages.entry(handle) {
+        btree_map::Entry::Occupied(e) if e.get().plugin == plugin => Some(e.remove()),
+        _ => None,
     });
     // Dropped outside the borrow: WebKit may call back while it stops, and
     // GPUI hands the keyboard back to its own view as the page leaves.

@@ -430,9 +430,8 @@ impl Prs {
         }
         for key in keys {
             let name = key.to_string();
-            let reading = self.prs.get(&name).is_some_and(|st| st.reading.is_some());
-            if !reading {
-                self.prs.entry(name).or_insert_with(|| stored_pr(&key.to_string()));
+            let pr = self.prs.entry(name).or_insert_with(|| stored_pr(&key.to_string()));
+            if pr.reading.is_none() {
                 self.fetch(&key);
             }
         }
@@ -440,6 +439,13 @@ impl Prs {
         host::request_render();
     }
 
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(
+            non_local_effect_before_unhandled_error,
+            reason = "while waiting for the process grant the pane says so; any other failure marks the branch as checked"
+        )
+    )]
     fn resolve_thread_branch(&mut self, thread: &str, dir: String, branch: String) {
         let now = host::now();
         let job = Job::ThreadBranch(thread.to_owned(), dir.clone(), branch.clone());

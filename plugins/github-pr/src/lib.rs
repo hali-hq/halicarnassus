@@ -1386,6 +1386,13 @@ impl Prs {
         self.fetch_pr(key, false);
     }
 
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(
+            non_local_effect_before_unhandled_error,
+            reason = "while waiting for the process grant the pane says so; a pull request closed meanwhile has nowhere to show the error"
+        )
+    )]
     fn fetch_pr(&mut self, key: &Key, mut check_reviews: bool) {
         let name = key.to_string();
         if let Some(st) = self.prs.get_mut(&name) {
@@ -1408,6 +1415,13 @@ impl Prs {
         }
     }
 
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(
+            non_local_effect_before_unhandled_error,
+            reason = "a pull request closed meanwhile has nowhere to show the error"
+        )
+    )]
     fn fetch_files(&mut self, key: &Key) {
         let name = key.to_string();
         let generation = self.prs.get(&name).map_or(0, |st| st.generation);
@@ -1419,6 +1433,13 @@ impl Prs {
         });
     }
 
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(
+            non_local_effect_before_unhandled_error,
+            reason = "a pull request closed meanwhile has nowhere to show the error"
+        )
+    )]
     fn fetch_patch(&mut self, key: &Key, path: &str) {
         let name = key.to_string();
         if self.prs.get(&name).is_none_or(|st| st.patches.contains_key(path)) {
@@ -1946,6 +1967,13 @@ impl Prs {
 
     /// A launcher view: look for the pull request of the branch checked out
     /// in the workspace you're in, else ask.
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(
+            non_local_effect_before_unhandled_error,
+            reason = "an ask box closed meanwhile has nowhere to show the error"
+        )
+    )]
     fn launch(&mut self, view: &ViewInfo) {
         let Some(slot) = self.panes.slot(view.id).map(str::to_owned) else { return };
         let folder = self
@@ -2929,6 +2957,13 @@ impl Prs {
         }
     }
 
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(
+            non_local_effect_before_unhandled_error,
+            reason = "a pull request closed meanwhile has nowhere to show the error"
+        )
+    )]
     fn start_mutation(&mut self, view_id: u64, key: &Key, kind: MutationKind, args: Vec<String>) {
         let name = key.to_string();
         let slot = self.panes.key(view_id);

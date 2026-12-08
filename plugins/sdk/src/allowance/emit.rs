@@ -453,26 +453,20 @@ impl Attempts {
 
     /// The commit `token` was answered with `result` (`kv-commit-result`).
     pub fn saved(&mut self, token: &str, result: Option<Result<(), String>>) -> Saved {
-        let Some((source, begun)) = self.saving.get(token).cloned() else {
+        let Some((key, (source, begun))) = self.saving.remove_entry(token) else {
             return Saved::NotOurs;
         };
         let record = self.ledger.record(&source).filter(|r| r.state == AttemptState::Pending);
-        let Some(record) = record.cloned() else {
-            // Settled meanwhile: nothing to send.
-            self.saving.remove(token);
-            return Saved::NotOurs;
-        };
+        // Settled meanwhile: nothing to send.
+        let Some(record) = record.cloned() else { return Saved::NotOurs };
         match result {
             // Not answered (an earlier instance committed it): again.
-            None => Saved::CommitAgain,
-            Some(Ok(())) => {
-                self.saving.remove(token);
-                Saved::Send(record, begun)
+            None => {
+                self.saving.insert(key, (source, begun));
+                Saved::CommitAgain
             }
-            Some(Err(why)) => {
-                self.saving.remove(token);
-                Saved::NotSaved(record, begun, why)
-            }
+            Some(Ok(())) => Saved::Send(record, begun),
+            Some(Err(why)) => Saved::NotSaved(record, begun, why),
         }
     }
 

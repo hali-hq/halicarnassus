@@ -40,7 +40,7 @@ mod files;
 mod flow;
 mod policy;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
 use files::File;
 use hal_sdk::{
@@ -1213,12 +1213,14 @@ answers about the user's threads.{earlier}",
         let mut parts = Vec::new();
         let mut questions = 0;
         for key in host::thread_items(thread) {
-            if !matches!(cache.by_item.get(&key.id), Some((rev, _)) if *rev == key.rev) {
-                let Some(item) = host::thread_item(thread, key.id) else { continue };
-                let reads = (!local).then_some(self.cli.as_str());
-                cache.by_item.insert(key.id, (key.rev, to_part(item, reads, thread)));
-            }
-            let Some((_, part)) = cache.by_item.get(&key.id) else { continue };
+            let (_, part) = &*match cache.by_item.entry(key.id) {
+                Entry::Occupied(known) if known.get().0 == key.rev => known.into_mut(),
+                slot => {
+                    let Some(item) = host::thread_item(thread, key.id) else { continue };
+                    let reads = (!local).then_some(self.cli.as_str());
+                    slot.insert_entry((key.rev, to_part(item, reads, thread))).into_mut()
+                }
+            };
             if matches!(part, Part::Question(..)) {
                 questions += 1;
             }
@@ -1240,12 +1242,12 @@ answers about the user's threads.{earlier}",
         let mut questions = 0;
         let mut start = 0;
         for (ix, key) in keys.iter().enumerate().rev() {
-            let part = match cache.by_item.get(&key.id) {
-                Some((rev, part)) if *rev == key.rev => part.clone(),
-                _ => {
+            let part = match cache.by_item.entry(key.id) {
+                Entry::Occupied(known) if known.get().0 == key.rev => known.get().1.clone(),
+                slot => {
                     let Some(item) = host::thread_item(thread, key.id) else { continue };
                     let part = to_part(item, (!local).then_some(self.cli.as_str()), thread);
-                    cache.by_item.insert(key.id, (key.rev, part.clone()));
+                    slot.insert_entry((key.rev, part.clone()));
                     part
                 }
             };

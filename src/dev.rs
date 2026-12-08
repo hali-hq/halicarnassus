@@ -559,6 +559,13 @@ pub fn render_window(
 /// `HAL_PUMP_FRAMES`: draw the frames that were asked for, as the display
 /// would, logging each one's time (see the module docs).
 #[cfg(feature = "window-capture")]
+#[cfg_attr(
+    dylint_lib = "hal_lints",
+    expect(
+        blocking_io_on_foreground,
+        reason = "the HAL_PUMP_FRAMES test hook sleeps between frames on purpose"
+    )
+)]
 pub fn pump_frames(window: &mut gpui::Window, cx: &mut App) {
     if std::env::var_os("HAL_PUMP_FRAMES").is_none_or(|v| v != "1") {
         return;

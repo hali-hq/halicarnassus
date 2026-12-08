@@ -100,6 +100,10 @@ pub(super) fn fail(output: impl Into<String>) -> Reply {
 }
 
 /// Start listening, unless another instance of the app already is.
+#[cfg_attr(
+    dylint_lib = "hal_lints",
+    expect(blocking_io_on_foreground, reason = "startup: sets up the hal socket once")
+)]
 pub fn start(cx: &mut App) {
     let path = socket_path();
     if UnixStream::connect(&path).is_ok() {
@@ -1125,6 +1129,13 @@ pub(super) const AGENT_REMOTE_TERMINAL: &str = "A thread can't open a terminal o
 /// (`thread`), it goes to that thread's workspace, just as quietly (see
 /// [`registry::open_near`]). Otherwise it goes where `host::open` puts
 /// things. Returns what to say.
+#[cfg_attr(
+    dylint_lib = "hal_lints",
+    expect(
+        non_local_effect_before_unhandled_error,
+        reason = "a reference that can't open near the thread opens elsewhere instead"
+    )
+)]
 pub(super) fn open(opts: &OpenArgs, thread: Option<&str>, cx: &mut App) -> Result<String, String> {
     // A web link a plugin shows itself (a GitHub pull request, say).
     let claimed;

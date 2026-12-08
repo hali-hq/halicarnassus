@@ -8,7 +8,7 @@
 //! Back-to-back tool calls fold into one row as they arrive (`groups`):
 //! a folded group is one row in the list, keyed by its first item and last call.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 
 use groups::{Call, Kind, Row};
 use hal_sdk::interests::{self, Interest, Topic};
@@ -293,11 +293,14 @@ impl Plugin for Conversation {
             return el;
         }
         self.load_keys();
-        if let Some(thread) = &thread
-            && self.views.get(&view.id) != Some(thread)
-        {
-            self.views.insert(view.id, thread.clone());
-            self.sync_keyboard();
+        if let Some(thread) = &thread {
+            match self.views.entry(view.id) {
+                Entry::Occupied(shown) if shown.get() == thread => {}
+                slot => {
+                    slot.insert_entry(thread.clone());
+                    self.sync_keyboard();
+                }
+            }
         }
         match view.surface.as_str() {
             "header" => {
@@ -1207,6 +1210,10 @@ impl Conversation {
     }
 
     /// What else an item's row depends on, and what it is to `groups`.
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(hash_twice, reason = "the slot is read by the cards, images and landmarks first")
+    )]
     fn item_info(&mut self, thread: &str, key: &ItemKey) -> (Follows, Kind) {
         let slot = format!("{thread}|{}", key.id);
         if let Some(&(rev, follows, kind)) = self.live.get(&slot)
@@ -1342,12 +1349,10 @@ impl Conversation {
             // panel>": opens the drawer at it, or closes the drawer if it shows it.
             "drawer-summary" => {
                 if let Some((thread, section)) = arg.split_once('|') {
-                    let showing = self.drawers.get(thread).is_some_and(|picked| {
-                        drawer::shown_panel(thread, picked).as_deref() == Some(section)
+                    let showing = self.drawers.remove(thread).is_some_and(|picked| {
+                        drawer::shown_panel(thread, &picked).as_deref() == Some(section)
                     });
-                    if showing {
-                        self.drawers.remove(thread);
-                    } else {
+                    if !showing {
                         self.drawers.insert(thread.to_owned(), section.to_owned());
                         self.want_drawer_focus(thread);
                     }

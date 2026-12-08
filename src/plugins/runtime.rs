@@ -676,7 +676,10 @@ impl Runtime {
 
         // Drives call time limits.
         let ticker = engine.weak();
-        std::thread::Builder::new().name("plugin-epoch".into()).spawn(move || tick(&ticker))?;
+        std::thread::Builder::new()
+            .name("plugin-epoch".into())
+            .spawn(move || tick(&ticker))
+            .context("couldn't start the plugin-epoch thread")?;
         Ok(Runtime { engine, linker })
     }
 

@@ -3076,11 +3076,13 @@ fn subtree_latest<'a>(
     children: &std::collections::HashMap<&str, Vec<&'a ThreadSummary>>,
     latest: &mut std::collections::HashMap<&'a str, u64>,
 ) -> u64 {
-    if let Some(at) = latest.get(thread.id.as_str()) {
-        return *at;
+    match latest.entry(thread.id.as_str()) {
+        std::collections::hash_map::Entry::Occupied(at) => return *at.get(),
+        // In first, so a cycle stops here.
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(thread.updated_at);
+        }
     }
-    // In first, so a cycle stops here.
-    latest.insert(thread.id.as_str(), thread.updated_at);
     let at = children
         .get(thread.id.as_str())
         .into_iter()

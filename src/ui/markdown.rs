@@ -1188,6 +1188,13 @@ fn on_disk(gallery: &[String], index: usize) -> (Vec<String>, usize) {
 
 /// How `inline` is drawn, run by run: what drawing it lays out, and what
 /// measuring it should.
+#[cfg_attr(
+    dylint_lib = "hal_lints",
+    expect(
+        dyn_fn_in_loop,
+        reason = "`adjust` comes through the render functions as `dyn`; generics would copy them all"
+    )
+)]
 fn text_runs(inline: &Inline, color: Hsla, adjust: &dyn Fn(&mut Font)) -> Vec<TextRun> {
     let mut runs = Vec::with_capacity(inline.spans.len());
     for &(len, style) in &inline.spans {

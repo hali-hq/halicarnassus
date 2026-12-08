@@ -111,11 +111,13 @@ pub(super) async fn run(
 /// whoever sent message `op` there.
 pub(super) fn result(conn: u64, op: &str, error: Option<String>, cx: &mut App) {
     let replies = &mut cx.global_mut::<Remote>().hal.replies;
-    if replies.get(op).is_some_and(|(c, _)| *c == conn)
-        && let Some((_, answer)) = replies.remove(op)
-    {
+    let Some((op, (c, answer))) = replies.remove_entry(op) else { return };
+    if c == conn {
         // Whoever sent it stopped waiting: nothing to tell.
         let _ = answer.send(error);
+    } else {
+        // Another connection's message of the same id.
+        replies.insert(op, (c, answer));
     }
 }
 

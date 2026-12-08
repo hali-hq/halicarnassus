@@ -11,7 +11,7 @@
 //! Reading a transcript whole can mean tens of MB, so a listing reads only
 //! the start and end of each (see [`summarize`]), a few files per timer tick.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
 use hal_sdk::{host, import::Offer, json::Value};
 
@@ -293,8 +293,9 @@ impl Scanner {
                 ..AppRecord::default()
             };
             // Claude Desktop's record wins: it's where the session came from.
-            if self.records.get(&session).is_none_or(|r| r.app != "Claude Desktop") {
-                self.records.insert(session, record);
+            let slot = self.records.entry(session);
+            if !matches!(&slot, Entry::Occupied(r) if r.get().app == "Claude Desktop") {
+                slot.insert_entry(record);
             }
         }
     }
@@ -313,12 +314,14 @@ impl Scanner {
     fn latest(&self) -> HashMap<&str, &Session> {
         let mut latest: HashMap<&str, &Session> = HashMap::new();
         for session in self.sessions.values() {
-            let newer = latest
-                .get(session.id.as_str())
-                .is_none_or(|s| (session.modified, session.size) > (s.modified, s.size));
-            if newer {
-                latest.insert(&session.id, session);
-            }
+            latest
+                .entry(&session.id)
+                .and_modify(|s| {
+                    if (session.modified, session.size) > (s.modified, s.size) {
+                        *s = session;
+                    }
+                })
+                .or_insert(session);
         }
         latest
     }

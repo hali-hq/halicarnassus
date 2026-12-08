@@ -1156,8 +1156,8 @@ impl<'a> Lay<'a> {
         depth: usize,
         items: &[usize],
         empty: &[usize],
-        key: &dyn Fn(usize) -> f32,
-        ckey: &dyn Fn(usize, Option<f32>) -> f32,
+        key: &impl Fn(usize) -> f32,
+        ckey: &impl Fn(usize, Option<f32>) -> f32,
         out: &mut Vec<Tok>,
     ) {
         enum Entry {

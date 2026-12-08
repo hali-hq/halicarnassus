@@ -29,7 +29,7 @@
 //! Scans and diffs are kept per *subject*: a thread (its id) for the drawer
 //! and the diff view, a checkout (its top folder, absolute) for the pane.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::Entry};
 
 use hal_sdk::{
     interests::{self, Interest, Topic},
@@ -682,18 +682,15 @@ impl Changes {
     fn read_edits(&mut self, thread: &str) {
         let Some(state) = self.subjects.get_mut(thread) else { return };
         for key in host::thread_items(thread) {
-            if state.read.contains(&key.id) {
+            if !state.read.insert(key.id) {
                 continue;
             }
-            let Some(Item::Tool(tool)) = host::thread_item(thread, key.id) else {
-                state.read.insert(key.id);
-                continue;
-            };
-            // Until it has run, its input may still be streaming in.
+            let Some(Item::Tool(tool)) = host::thread_item(thread, key.id) else { continue };
+            // Until it has run, its input may still be streaming in: read it again later.
             if tool.output.is_none() {
+                state.read.remove(&key.id);
                 continue;
             }
-            state.read.insert(key.id);
             if !EDITORS.contains(&tool.name.as_str()) {
                 continue;
             }
@@ -793,11 +790,12 @@ impl Changes {
                 self.next += 1;
                 let rev = self.next;
                 let key = (thread, path);
-                if let Some(DiffState::Ready { rev: old, .. }) = self.diffs.get(&key) {
-                    self.revs.remove(old);
-                }
                 self.revs.insert(rev, key.clone());
-                self.diffs.insert(key, DiffState::Ready { lines, rev, cut });
+                if let Some(DiffState::Ready { rev: old, .. }) =
+                    self.diffs.insert(key, DiffState::Ready { lines, rev, cut })
+                {
+                    self.revs.remove(&old);
+                }
                 host::request_render();
             }
         }
@@ -1037,19 +1035,15 @@ impl Changes {
     fn fold(&mut self, subject: &str, pane: Option<u64>, folder: &str, open: Option<bool>) {
         if let Some(view) = pane {
             let Some(p) = self.panes.get_mut(view) else { return };
-            let open = open.unwrap_or_else(|| p.collapsed.contains(folder));
-            if open {
-                p.collapsed.remove(folder);
-            } else {
+            let was_collapsed = p.collapsed.remove(folder);
+            if !open.unwrap_or(was_collapsed) {
                 p.collapsed.insert(folder.to_owned());
             }
             p.cursor = Some(folder.to_owned());
         } else {
             let Some(state) = self.subjects.get_mut(subject) else { return };
-            let open = open.unwrap_or_else(|| state.collapsed.contains(folder));
-            if open {
-                state.collapsed.remove(folder);
-            } else {
+            let was_collapsed = state.collapsed.remove(folder);
+            if !open.unwrap_or(was_collapsed) {
                 state.collapsed.insert(folder.to_owned());
             }
             state.cursor = Some(folder.to_owned());
@@ -1164,8 +1158,12 @@ impl Changes {
         let key = (subject.to_owned(), path.clone());
         let loading =
             self.jobs.values().any(|j| matches!(j, Job::Diff(t, p) if (t, p) == (&key.0, &key.1)));
-        if !loading && !matches!(self.diffs.get(&key), Some(DiffState::Ready { .. })) {
-            self.diffs.insert(key, DiffState::Loading);
+        if loading {
+            return;
+        }
+        let slot = self.diffs.entry(key);
+        if !matches!(&slot, Entry::Occupied(d) if matches!(d.get(), DiffState::Ready { .. })) {
+            slot.insert_entry(DiffState::Loading);
             self.load_diff(subject, &path);
         }
     }

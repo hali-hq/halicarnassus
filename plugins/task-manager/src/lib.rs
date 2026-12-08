@@ -1003,7 +1003,7 @@ fn flatten(
     mut nodes: Vec<Node>,
     depth: usize,
     sort: Sort,
-    is_open: &dyn Fn(&Node) -> bool,
+    is_open: &impl Fn(&Node) -> bool,
     out: &mut Vec<Row>,
 ) {
     if depth == 0 {

@@ -956,6 +956,13 @@ pub fn restart_after(
     restart_inner(Some(reply_flushed), force, cx)
 }
 
+#[cfg_attr(
+    dylint_lib = "hal_lints",
+    expect(
+        blocking_io_on_foreground,
+        reason = "one check that the new binary exists, on a restart the user asked for"
+    )
+)]
 fn restart_inner(
     reply_flushed: Option<futures::channel::oneshot::Receiver<()>>,
     force: bool,
@@ -1065,6 +1072,13 @@ impl Drop for Inheritable {
 
 /// Write the handoff and `exec` the new binary. Only returns on failure; then
 /// nothing has been given up (descriptors are made close-on-exec again).
+#[cfg_attr(
+    dylint_lib = "hal_lints",
+    expect(
+        blocking_io_on_foreground,
+        reason = "restart in place: the handoff is written and the new build exec'd from the main thread, which stops here"
+    )
+)]
 fn hand_over_and_exec(
     exe: &std::path::Path,
     focus: Option<plugins::screen::FocusHandoff>,

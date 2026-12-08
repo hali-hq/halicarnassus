@@ -492,6 +492,13 @@ impl AppState {
         }
     }
 
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(
+            blocking_io_on_foreground,
+            reason = "startup: checks once which saved project folders still exist"
+        )
+    )]
     fn restore(&mut self, index: &Index, cx: &mut Context<Self>) {
         // Projects made for a worktree folder that's gone since (by mistake:
         // a worktree belongs to its repository's project), to fold into that.

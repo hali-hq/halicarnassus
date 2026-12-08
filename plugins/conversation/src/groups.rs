@@ -84,7 +84,7 @@ pub enum Row {
 /// The transcript's rows, for `len` items with these groups. `folded`
 /// says whether a group is folded, given whether it would start
 /// folded and the index of its first item.
-pub fn rows(len: usize, groups: &[Group], folded: &dyn Fn(usize, bool) -> bool) -> Vec<Row> {
+pub fn rows(len: usize, groups: &[Group], folded: &impl Fn(usize, bool) -> bool) -> Vec<Row> {
     let mut rows = Vec::with_capacity(len);
     let mut groups = groups.iter().peekable();
     let mut at = 0;

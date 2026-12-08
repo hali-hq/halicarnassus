@@ -55,6 +55,13 @@ fn path() -> std::path::PathBuf {
 }
 
 /// Read the saved list (at startup), and save what's pending on quit.
+#[cfg_attr(
+    dylint_lib = "hal_lints",
+    expect(
+        blocking_io_on_foreground,
+        reason = "startup: reads the saved list once, before anything shows it"
+    )
+)]
 pub fn init(cx: &mut App) {
     let keys = match std::fs::read(path()) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {

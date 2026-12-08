@@ -20,7 +20,7 @@
 //! goes stale only with them is missing an interest.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, hash_map::Entry},
     sync::Arc,
 };
 
@@ -291,18 +291,20 @@ impl Views {
         if self.owners.get(&view).is_none_or(|owner| owner != plugin) {
             return false;
         }
-        match self.declared.get_mut(&view) {
-            Some(v) if *v.declared == declared => {}
-            Some(v) => {
+        match self.declared.entry(view) {
+            Entry::Occupied(o) if *o.get().declared == declared => {}
+            Entry::Occupied(mut o) => {
+                let v = o.get_mut();
                 v.declared = Arc::new(declared);
                 v.changed_at = epoch;
             }
-            None => {
+            Entry::Vacant(slot) => {
                 let declared = Arc::new(declared);
-                self.declared.insert(
-                    view,
-                    ViewInterest { plugin: plugin.to_owned(), declared, changed_at: epoch },
-                );
+                slot.insert(ViewInterest {
+                    plugin: plugin.to_owned(),
+                    declared,
+                    changed_at: epoch,
+                });
             }
         }
         true

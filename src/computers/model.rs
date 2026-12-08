@@ -182,6 +182,10 @@ const SAVE_RETRIES: [std::time::Duration; 2] =
     [std::time::Duration::from_secs(1), std::time::Duration::from_secs(4)];
 
 /// [`Shelf::put`], tried again after each of [`SAVE_RETRIES`] while it fails.
+#[cfg_attr(
+    dylint_lib = "hal_lints",
+    expect(dyn_fn_in_loop, reason = "`wait` sleeps for seconds; `run_job` hands it on as `dyn`")
+)]
 fn put(shelf: &dyn Shelf, saved: &Saved, wait: &dyn Fn(std::time::Duration)) -> Result<(), String> {
     let mut result = shelf.put(saved);
     for delay in SAVE_RETRIES {

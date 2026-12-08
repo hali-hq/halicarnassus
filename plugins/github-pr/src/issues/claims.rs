@@ -98,6 +98,10 @@ impl Claims {
 
     /// The label change for `issue` was confirmed as `on`. A change wanted
     /// since (a claim dropped while adding it) stays pending.
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(hash_twice, reason = "`entry` needs an owned key; runs once per confirmed label")
+    )]
     pub(crate) fn label_done(&mut self, issue: &str, on: bool) {
         if self.labels.get(issue) == Some(&on) {
             self.labels.remove(issue);

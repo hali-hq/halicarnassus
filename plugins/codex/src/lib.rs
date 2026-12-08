@@ -221,6 +221,10 @@ enum StopPlan {
 }
 
 impl Sess {
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(hash_twice, reason = "the question stays if the answer can't be written")
+    )]
     fn answer_question(&mut self, id: &str, command: &Command) -> Result<bool, String> {
         let (request, input) = match command {
             Command::Allow { request, input, .. } => (request, input.as_ref()),

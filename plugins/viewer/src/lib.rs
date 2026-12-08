@@ -25,7 +25,7 @@
 
 mod preview;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use hal_sdk::util::file_url;
 use hal_sdk::{
@@ -529,15 +529,15 @@ impl Viewer {
     /// The file view `id` shows: as of its last render, else as the host
     /// lists it (just after a reload, before it has drawn).
     fn path_of(&mut self, id: u64) -> Option<String> {
-        if let Some(path) = self.views.get(&id) {
-            return Some(path.clone());
-        }
+        let slot = match self.views.entry(id) {
+            Entry::Occupied(path) => return Some(path.get().clone()),
+            Entry::Vacant(slot) => slot,
+        };
         let view =
             hal_sdk::panes::all_views().into_iter().find(|v| v.id == id && v.plugin == ID)?;
         let r = Ref::parse(&view.reference)?;
         let path = markdown_location(r.id_of(Ref::FILE)?).0.to_owned();
-        self.views.insert(id, path.clone());
-        Some(path)
+        Some(slot.insert(path).clone())
     }
 
     fn handle_of(&self, view: u64) -> Option<u32> {
@@ -745,6 +745,10 @@ impl Viewer {
     }
 
     /// The handle `path` is shown with, opening it the first time.
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(hash_twice, reason = "a hit keeps the handle; only a lost one is removed")
+    )]
     fn handle(&mut self, path: &str) -> Option<u32> {
         if let Some(&handle) = self.files.get(path) {
             if host::file(handle).is_some_and(|i| i.path == path) {

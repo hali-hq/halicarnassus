@@ -4,7 +4,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -2470,34 +2470,36 @@ impl PluginView {
         // Worked out once per block, not on every frame: the props hold the
         // whole source.
         let at = source.as_ptr() as usize;
-        let fresh = self
-            .fence_memo
-            .get(&at)
-            .is_some_and(|m| m.lang == lang && m.panel == panel && m.source == *source);
-        if !fresh {
-            let props = serde_json::json!({ "lang": lang, "source": &**source }).to_string();
-            let key = {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                props.hash(&mut hasher);
-                hasher.finish()
-            };
-            let spec = t::SlotSpec {
-                show: format!("panel:{panel}"),
-                id: format!("fence:{key:016x}:0"),
-                props,
-            };
-            let memo = FenceMemo {
-                source: source.clone(),
-                lang: lang.to_owned(),
-                panel,
-                key,
-                spec: Rc::new(spec),
-                used: false,
-            };
-            self.fence_memo.insert(at, memo);
-        }
-        let memo = self.fence_memo.get_mut(&at)?;
+        let memo = match self.fence_memo.entry(at) {
+            hash_map::Entry::Occupied(e)
+                if e.get().lang == lang && e.get().panel == panel && e.get().source == *source =>
+            {
+                e.into_mut()
+            }
+            entry => {
+                let props = serde_json::json!({ "lang": lang, "source": &**source }).to_string();
+                let key = {
+                    use std::hash::{Hash, Hasher};
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    props.hash(&mut hasher);
+                    hasher.finish()
+                };
+                let spec = t::SlotSpec {
+                    show: format!("panel:{panel}"),
+                    id: format!("fence:{key:016x}:0"),
+                    props,
+                };
+                let memo = FenceMemo {
+                    source: source.clone(),
+                    lang: lang.to_owned(),
+                    panel,
+                    key,
+                    spec: Rc::new(spec),
+                    used: false,
+                };
+                entry.insert_entry(memo).into_mut()
+            }
+        };
         memo.used = true;
         let (key, mut spec) = (memo.key, memo.spec.clone());
         // The same block twice in the view gets a slot each.

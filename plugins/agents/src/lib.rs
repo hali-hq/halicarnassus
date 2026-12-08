@@ -11,7 +11,7 @@
 
 mod phone;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use hal_sdk::{
     interests::{Interest, Topic},
@@ -288,11 +288,14 @@ impl Agents {
         let transcript = self.transcripts.entry(thread.to_owned()).or_default();
         let keys = host::thread_items(thread);
         for key in &keys {
-            match transcript.seen.get(&key.id) {
-                // Not an agent call: an item's kind doesn't change.
-                Some((_, None)) if !child_items.contains(&key.id) => continue,
-                Some((rev, Some(_))) if *rev == key.rev => continue,
-                _ => {}
+            let slot = transcript.seen.entry(key.id);
+            if let Entry::Occupied(seen) = &slot {
+                match seen.get() {
+                    // Not an agent call: an item's kind doesn't change.
+                    (_, None) if !child_items.contains(&key.id) => continue,
+                    (rev, Some(_)) if *rev == key.rev => continue,
+                    _ => {}
+                }
             }
             let call = match host::thread_item(thread, key.id) {
                 Some(Item::Tool(tool))
@@ -309,7 +312,7 @@ impl Agents {
                 }
                 _ => None,
             };
-            transcript.seen.insert(key.id, (key.rev, call));
+            slot.insert_entry((key.rev, call));
         }
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
         let mut calls: Vec<&Call> =
@@ -442,8 +445,7 @@ impl Agents {
         let Some((thread, item)) = arg.split_once('|') else { return };
         let Ok(item) = item.parse::<u64>() else { return };
         // Clicking the open agent closes it; anything else opens the one acted on.
-        if name == "select" && self.open.get(thread) == Some(&item) {
-            self.open.remove(thread);
+        if name == "select" && self.open.remove(thread) == Some(item) {
             return;
         }
         self.open.insert(thread.to_owned(), item);

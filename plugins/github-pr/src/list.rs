@@ -383,6 +383,13 @@ impl Prs {
     }
 
     /// Read a list: never read, or `force`d. A `typed` search isn't stored.
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(
+            non_local_effect_before_unhandled_error,
+            reason = "while waiting for the process grant the pane says so; a list closed meanwhile has nowhere to show the error"
+        )
+    )]
     fn fetch_list(&mut self, query: &str, typed: bool, force: bool) {
         let now = host::now();
         let list = self.lists.entry(query.to_owned()).or_insert_with(|| {
@@ -717,6 +724,13 @@ impl Prs {
     /// timeout ([`REPO_PROBE_TIMEOUT_SECS`]). Passive renders skip `NoRemote`
     /// and `Failed`; focus/new-pane retries `Failed`; explicit refresh (`r`)
     /// retries both `Failed` and `NoRemote`.
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(
+            non_local_effect_before_unhandled_error,
+            reason = "while waiting for the process grant the pane says so"
+        )
+    )]
     pub(crate) fn probe_repo(&mut self, folder: &str, retry: ProbeRetry) {
         let now = host::now();
         self.expire_repo_probe_with(folder, now, |id| {

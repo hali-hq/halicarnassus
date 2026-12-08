@@ -30,7 +30,7 @@
 //!   undelivered, so neither the main thread nor the queue is swamped.
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque, hash_map},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -218,15 +218,12 @@ pub fn post(
 ) -> Result<(), String> {
     let job = Job { message, allowed, origin: registry::remote_origin() };
     // A worker whose thread is gone (it panicked) is started again.
-    let job = match host.workers.0.get(&name) {
-        Some(handle) => match handle.jobs.send(job) {
+    let (name, job) = match host.workers.0.entry(name) {
+        hash_map::Entry::Occupied(e) => match e.get().jobs.send(job) {
             Ok(()) => return Ok(()),
-            Err(mpsc::SendError(job)) => {
-                host.workers.0.remove(&name);
-                job
-            }
+            Err(mpsc::SendError(job)) => (e.remove_entry().0, job),
         },
-        None => job,
+        hash_map::Entry::Vacant(e) => (e.into_key(), job),
     };
     if host.workers.0.len() >= MAX_WORKERS {
         return Err(format!(
@@ -319,6 +316,13 @@ struct Live {
 }
 
 impl Thread {
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(
+            non_local_effect_before_unhandled_error,
+            reason = "a job's error is reported unless the worker was stopped meanwhile"
+        )
+    )]
     fn run(self, queue: &mpsc::Receiver<Job>) {
         let mut live: Option<Live> = None;
         while let Ok(job) = queue.recv() {

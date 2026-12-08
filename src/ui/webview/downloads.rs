@@ -19,7 +19,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, btree_map},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -566,12 +566,9 @@ pub fn cancel(plugin: &str, id: u32) {
 /// `webview-download-forget`.
 pub fn forget(plugin: &str, id: u32) {
     let running = take_running(plugin, id);
-    let removed = DOWNLOADS.with_borrow_mut(|downloads| {
-        if downloads.get(&id).is_some_and(|d| d.plugin == plugin) {
-            downloads.remove(&id)
-        } else {
-            None
-        }
+    let removed = DOWNLOADS.with_borrow_mut(|downloads| match downloads.entry(id) {
+        btree_map::Entry::Occupied(e) if e.get().plugin == plugin => Some(e.remove()),
+        _ => None,
     });
     if let Some((download, path, _)) = running {
         stop(&download, path);

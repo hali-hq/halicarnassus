@@ -49,10 +49,9 @@ impl TranscriptLinks {
     /// Scan any new or updated items of `thread`.
     pub fn scan(&mut self, thread: &str) {
         for item_key in host::thread_items(thread) {
-            if self.seen.get(&item_key.id) == Some(&item_key.rev) {
+            if self.seen.insert(item_key.id, item_key.rev) == Some(item_key.rev) {
                 continue;
             }
-            self.seen.insert(item_key.id, item_key.rev);
             let Some(item) = host::thread_item(thread, item_key.id) else {
                 continue;
             };

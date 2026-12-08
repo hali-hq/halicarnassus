@@ -452,6 +452,13 @@ impl TextFile {
     /// still be being written, or a match may run past the size). If the
     /// file grew meanwhile, another pass carries on from there; the size is
     /// checked under the progress lock, where `resume_search` looks.
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(
+            non_local_effect_before_unhandled_error,
+            reason = "a read that fails ends the search: what's found so far stands"
+        )
+    )]
     fn search(&self, find: &Find) {
         let mut needle = find.query.as_bytes().to_vec();
         if !find.case_sensitive {

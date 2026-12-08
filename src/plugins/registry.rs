@@ -2058,6 +2058,13 @@ pub fn open_link(reference: &str, cx: &mut App) {
 
 /// Ask the layout to show `new` in the pane that shows `old` (its
 /// `show-instead`); a layout that can't opens `new` beside.
+#[cfg_attr(
+    dylint_lib = "hal_lints",
+    expect(
+        non_local_effect_before_unhandled_error,
+        reason = "a layout that can't show-instead gets a plain open"
+    )
+)]
 pub fn show_instead(old: String, new: String, from: &str, cx: &mut App) {
     let Some((plugin, _)) = layout_surface(cx) else { return };
     let caller = t::Caller { plugin: None, thread: None, cwd: String::new() };
@@ -2443,6 +2450,13 @@ pub fn dispatch(plugin_id: &str, view: Option<&t::ViewInfo>, event: t::UiEvent, 
 }
 
 /// Tell the plugins that care (see `interests`) about a host event.
+#[cfg_attr(
+    dylint_lib = "hal_lints",
+    expect(
+        non_local_effect_before_unhandled_error,
+        reason = "a plugin's failure on a host event is reported where its panel is"
+    )
+)]
 pub fn broadcast(event: t::HostEvent, cx: &mut App) {
     // A loop of events waits for the run loop to turn (see `storm`).
     if super::storm::hold(&event, cx) {

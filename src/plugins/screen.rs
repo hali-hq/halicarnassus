@@ -667,11 +667,16 @@ pub fn set_offscreen(plugin: &str, mut references: Vec<String>, cx: &mut App) {
     references.sort_unstable();
     references.dedup();
     let screen = cx.default_global::<Screen>();
-    if screen.offscreen.get(plugin).map_or(references.is_empty(), |old| *old == references) {
-        return;
-    }
+    // Only non-empty lists are kept.
     if references.is_empty() {
-        screen.offscreen.remove(plugin);
+        if screen.offscreen.remove(plugin).is_none() {
+            return;
+        }
+    } else if let Some(old) = screen.offscreen.get_mut(plugin) {
+        if *old == references {
+            return;
+        }
+        *old = references;
     } else {
         screen.offscreen.insert(plugin.to_owned(), references);
     }
@@ -771,20 +776,21 @@ pub fn shown_threads(cx: &App) -> Vec<String> {
 /// A plugin replaced its catalog entries.
 pub fn publish(plugin: &str, entries: Vec<t::CatalogEntry>, cx: &mut App) {
     let screen = cx.default_global::<Screen>();
-    let same = screen.catalogs.get(plugin).is_some_and(|old| {
-        old.len() == entries.len()
+    // Only non-empty lists are kept, so an empty one always changes something.
+    if entries.is_empty() {
+        screen.catalogs.remove(plugin);
+    } else if let Some(old) = screen.catalogs.get_mut(plugin) {
+        let same = old.len() == entries.len()
             && old.iter().zip(&entries).all(|(a, b)| {
                 (&a.reference, &a.title, &a.icon, &a.detail, a.busy)
                     == (&b.reference, &b.title, &b.icon, &b.detail, b.busy)
                     && a.resolves_in_place == b.resolves_in_place
                     && same_status(a.status.as_ref(), b.status.as_ref())
-            })
-    });
-    if same {
-        return;
-    }
-    if entries.is_empty() {
-        screen.catalogs.remove(plugin);
+            });
+        if same {
+            return;
+        }
+        *old = entries;
     } else {
         screen.catalogs.insert(plugin.to_owned(), entries);
     }

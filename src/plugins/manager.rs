@@ -14,7 +14,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, hash_map},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{LazyLock, Mutex, PoisonError},
@@ -1882,11 +1882,11 @@ impl FolderWatches {
         });
         let mut running = true;
         for (path, scope) in wanted {
-            if self.0.contains_key(&path) {
+            let hash_map::Entry::Vacant(slot) = self.0.entry(path) else {
                 continue;
-            }
+            };
             let (pass, probe) = (wakes.pass.clone(), wakes.probe.clone());
-            let shown = path.display().to_string();
+            let shown = slot.key().display().to_string();
             let handler: watcher::Handler = Rc::new(move |change, _| match change {
                 Ok(change) => {
                     // A commit or checkout elsewhere in the repository moves
@@ -1900,9 +1900,9 @@ impl FolderWatches {
                 // there show on the next pass something else starts.
                 Err(err) => log!("[plugins] can't watch {shown} for changes: {err}"),
             });
-            match watcher::watch(&path, scope, handler, cx) {
+            match watcher::watch(slot.key(), scope, handler, cx) {
                 Ok(id) => {
-                    self.0.insert(path, id);
+                    slot.insert(id);
                 }
                 Err(_) => running = false,
             }

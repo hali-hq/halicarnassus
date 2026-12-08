@@ -24,7 +24,7 @@
 //! until a request lands. `hal call hal.usage stats` counts both.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::Entry},
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
@@ -595,9 +595,7 @@ impl UsagePlugin {
         }
         data.stamp = Some(stamp);
         for key in &keys {
-            if data.seen.contains_key(&key.id) {
-                continue;
-            }
+            let Entry::Vacant(slot) = data.seen.entry(key.id) else { continue };
             let seen = match host::thread_item(thread, key.id) {
                 // A subagent's report handed back to Claude isn't the user's.
                 Some(Item::User((text, _))) if text.starts_with(HANDBACK) => Seen::Other,
@@ -616,7 +614,7 @@ impl UsagePlugin {
                 }),
                 _ => Seen::Other,
             };
-            data.seen.insert(key.id, seen);
+            slot.insert(seen);
         }
         let mut users: Vec<UserIn> = Vec::new();
         let mut ends: Vec<(u64, SeenEnd)> = Vec::new();

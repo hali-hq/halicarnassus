@@ -44,7 +44,7 @@
 //! so this needs the "process" capability; without it there are no marks
 //! and no worktrees in the menu.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 use hal_sdk::util::file_url;
 use hal_sdk::{
@@ -443,13 +443,13 @@ impl Files {
 
     /// The pane view `id` shows, once the host lists the view.
     fn key_of(&mut self, id: u64) -> Option<String> {
-        if let Some(key) = self.keys.get(&id) {
-            return Some(key.clone());
-        }
+        let slot = match self.keys.entry(id) {
+            Entry::Occupied(known) => return Some(known.get().clone()),
+            Entry::Vacant(slot) => slot,
+        };
         let key =
             pane_key(&host::views(), id).or_else(|| remote_pane_key(&host::phone_views(), id))?;
-        self.keys.insert(id, key.clone());
-        Some(key)
+        Some(slot.insert(key).clone())
     }
 
     /// Forget the panes of remote views that were unmounted.

@@ -605,7 +605,7 @@ fn fetch_cached(
         resp.headers().get("etag").and_then(|v| v.to_str().ok()).map(str::to_owned).or(meta.etag);
     let mut buf = Vec::new();
     let mut reader = resp.body_mut().as_reader().take((max_bytes as u64).saturating_add(1));
-    reader.read_to_end(&mut buf)?;
+    reader.read_to_end(&mut buf).with_context(|| format!("reading the response from {url}"))?;
     if buf.len() > max_bytes {
         bail!("response from {url} exceeded {max_bytes} bytes");
     }

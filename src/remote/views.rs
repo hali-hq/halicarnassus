@@ -1851,6 +1851,10 @@ fn stamp_inputs(nodes: &mut [wire::ViewNode], inputs: &HashMap<String, PhoneInpu
 
 /// The `Event::Scene`s of `names` the phone lacks (by `scene`, which looks
 /// one up). Records what's sent.
+#[cfg_attr(
+    dylint_lib = "hal_lints",
+    expect(dyn_fn_in_loop, reason = "called once per scene; the caller hands `scene` on as `dyn`")
+)]
 fn scene_messages(
     view: &mut RemoteView,
     names: &[String],

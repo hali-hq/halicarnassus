@@ -2,7 +2,7 @@
 //! says (numbers, times cut to their unit, bins), aggregated when a
 //! channel aggregates, plus what its tooltip shows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 
 use super::data::{self, Datum, Op, Row};
 use super::format;
@@ -178,10 +178,10 @@ fn aggregate(recs: impl Iterator<Item = Rec>, defs: &[Option<&Def>], tips: &[Tip
                 rec.tips.iter().zip(&tip_agg).filter(|(_, a)| a.is_none()).map(|(v, _)| v.clone()),
             )
             .collect();
-        match index.get(&key) {
-            Some(&ix) => groups[ix].push(rec),
-            None => {
-                index.insert(key, groups.len());
+        match index.entry(key) {
+            Entry::Occupied(ix) => groups[*ix.get()].push(rec),
+            Entry::Vacant(slot) => {
+                slot.insert(groups.len());
                 groups.push(vec![rec]);
             }
         }

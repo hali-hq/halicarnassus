@@ -60,6 +60,13 @@ impl Prs {
         }
     }
 
+    #[cfg_attr(
+        dylint_lib = "hal_lints",
+        expect(
+            non_local_effect_before_unhandled_error,
+            reason = "the pane shows the error held in `repo` below"
+        )
+    )]
     pub(crate) fn render_issues(&mut self, view: &ViewInfo) -> El {
         interests::subscribe_view(
             view.id,
@@ -74,18 +81,19 @@ impl Prs {
         if !phone {
             self.sync_keys();
         }
-        let first = !self.issues.views.contains_key(&view.id);
         let folder = Self::issues_folder(view);
         let pending = if phone { None } else { self.issues.pending_open.take() };
         // Asked for a while ago and no pane drew it then: not now either.
         let pending = pending.filter(|(_, at)| host::now() <= at + 5).map(|(n, _)| n);
-        let ui = {
-            let ui = self.issues.views.entry(view.id).or_default();
+        let (first, ui) = {
+            let slot = self.issues.views.entry(view.id);
+            let first = matches!(slot, std::collections::hash_map::Entry::Vacant(_));
+            let ui = slot.or_default();
             ui.folder.clone_from(&folder);
             if let Some(n) = pending {
                 open_in(ui, n);
             }
-            ui.clone()
+            (first, ui.clone())
         };
         let repo = self.issues_repo(folder.as_deref(), first);
         if let Ok(repo) = &repo {

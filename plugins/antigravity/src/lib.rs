@@ -423,15 +423,16 @@ impl Sess {
         }
         let is_ask = str_field(update, "name").as_deref() == Some("ask_question");
         let is_subagent = str_field(update, "name").as_deref() == Some("invoke_subagent");
-        let deferred = if !self.tools.contains_key(&id)
-            && (is_ask || self.deferred_questions.contains_key(&id))
-        {
-            if !acp::finished(update) {
-                self.deferred_questions.entry(id).or_insert_with(|| update.clone());
-                return Vec::new();
-            }
+        let deferred = if self.tools.contains_key(&id) {
+            None
+        } else if acp::finished(update) {
             // Finished without an `elicitation/create`: fall back to showing it normally.
             self.deferred_questions.remove(&id)
+        } else if is_ask {
+            self.deferred_questions.entry(id).or_insert_with(|| update.clone());
+            return Vec::new();
+        } else if self.deferred_questions.contains_key(&id) {
+            return Vec::new();
         } else {
             None
         };

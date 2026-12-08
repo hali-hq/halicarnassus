@@ -18,7 +18,7 @@
 
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
 };
 
 use hal_sdk::{
@@ -813,12 +813,15 @@ fn try_resolve_launcher(
     view: u64,
     ctx: impl FnOnce() -> RepoContext,
 ) -> LaunchOutcome {
-    if let Some(dir) = launched.get(&view).filter(|d| !d.is_empty()) {
-        return LaunchOutcome::AlreadyLaunched(dir.clone());
+    let slot = launched.entry(view);
+    if let Entry::Occupied(dir) = &slot
+        && !dir.get().is_empty()
+    {
+        return LaunchOutcome::AlreadyLaunched(dir.get().clone());
     }
     match ctx() {
         RepoContext::Local(dir) => {
-            launched.insert(view, dir.clone());
+            slot.insert_entry(dir.clone());
             LaunchOutcome::Resolved(dir)
         }
         RepoContext::Remote(detail) => LaunchOutcome::Remote(detail),
@@ -1181,16 +1184,15 @@ impl History {
                 self.next += 1;
                 let rev = self.next;
                 let key = (hash, file);
-                if let Some(Loaded::Ready(old)) = repo.diffs.get(&key) {
-                    self.revs.remove(&old.rev);
-                }
                 let state = if ok {
                     Loaded::Ready(Diff { lines, rev, cut })
                 } else {
                     Loaded::Failed(git::failure(&out))
                 };
                 self.revs.insert(rev, (dir, key.0.clone(), key.1));
-                repo.diffs.insert(key, state);
+                if let Some(Loaded::Ready(old)) = repo.diffs.insert(key, state) {
+                    self.revs.remove(&old.rev);
+                }
             }
         }
         // Diffs dropped from the cache leave their revs behind.
