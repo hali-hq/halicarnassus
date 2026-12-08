@@ -601,11 +601,13 @@ impl Axis {
     }
 
     /// How wide the whole axis is at a scale.
+    #[cfg(test)]
     pub fn width(&self, scale: Scale) -> f64 {
         self.x(self.end_ms, scale)
     }
 
     /// `pps` pixels per active second, each gap its usual width.
+    #[cfg(test)]
     pub fn at(&self, pps: f64) -> Scale {
         Scale { pps, gap: self.gap_px }
     }
@@ -641,40 +643,6 @@ impl Axis {
 pub struct BarId {
     pub turn: usize,
     pub request: Option<usize>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Bar {
-    pub id: BarId,
-    pub from_ms: u64,
-    pub to_ms: u64,
-}
-
-/// The bars, oldest first: one per turn, or for each turn in `expanded`
-/// one per main request (a turn with none keeps its bar).
-pub fn bars(usage: &Usage, expanded: &dyn Fn(usize) -> bool) -> Vec<Bar> {
-    let mut out = Vec::new();
-    for (ti, turn) in usage.turns.iter().enumerate() {
-        let mut main = turn.main_requests().peekable();
-        if expanded(ti) && main.peek().is_some() {
-            let mut from = turn.start_ms;
-            for (ri, req) in main {
-                out.push(Bar {
-                    id: BarId { turn: ti, request: Some(ri) },
-                    from_ms: from,
-                    to_ms: req.at_ms,
-                });
-                from = req.at_ms;
-            }
-        } else {
-            out.push(Bar {
-                id: BarId { turn: ti, request: None },
-                from_ms: turn.start_ms,
-                to_ms: turn.end_ms,
-            });
-        }
-    }
-    out
 }
 
 /// What a bar stands for: (tokens, cost, saved), main agent only.
@@ -1121,40 +1089,6 @@ mod tests {
         assert_eq!(usage.gaps.len(), 1);
         assert!(!usage.gaps[0].expired);
         assert_eq!(usage.gaps[0].label(), "idle 30m");
-    }
-
-    #[test]
-    fn expanded_turns_have_a_bar_per_main_request() {
-        let t = tokens(1, 0, 0, 0, 1);
-        let mut sub = req(150, t);
-        sub.subagent = Some("x".into());
-        let input = Input {
-            requests: vec![req(100, t), sub, req(200, t), req(400, t)],
-            turns: vec![
-                TurnIn {
-                    item: end_item(300),
-                    at_ms: Some(300),
-                    cost: Some(0.3),
-                    ..TurnIn::default()
-                },
-                TurnIn {
-                    item: end_item(500),
-                    at_ms: Some(500),
-                    cost: Some(0.1),
-                    ..TurnIn::default()
-                },
-            ],
-            users: vec![],
-            ..Input::default()
-        };
-        let usage = build(&input);
-        assert_eq!(bars(&usage, &|_| false).len(), 2);
-        let open = bars(&usage, &|t| t == 0);
-        assert_eq!(open.len(), 3);
-        assert_eq!(open[0].id, BarId { turn: 0, request: Some(0) });
-        // The subagent's request (index 1) has no bar of its own.
-        assert_eq!(open[1].id, BarId { turn: 0, request: Some(2) });
-        assert_eq!(open[2].id, BarId { turn: 1, request: None });
     }
 
     #[test]

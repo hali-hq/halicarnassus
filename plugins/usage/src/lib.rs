@@ -41,6 +41,7 @@ mod model;
 mod overview;
 mod pane;
 mod phone;
+mod timeline;
 
 use model::{
     Axis, Input, ModelIn, ModelPriceEntry, ModelRate, RequestIn, Tokens, TurnIn, TurnMetaInput,
@@ -73,18 +74,13 @@ const FAKE_NOTE: &str = "Made-up usage (fixture)";
 const GAP_PX: f64 = 28.;
 
 /// Keys taken while a pane has the keyboard: (name, title, defaults).
-const KEYS: [(&str, &str, &[&str]); 33] = [
+const KEYS: [(&str, &str, &[&str]); 28] = [
     ("prev", "Token usage: Previous bar", &["left", "h"]),
     ("next", "Token usage: Next bar", &["right", "l"]),
     ("first", "Token usage: First bar", &["home"]),
     ("last", "Token usage: Last bar", &["end"]),
     ("expand", "Token usage: Expand turn, open thread or confirm reset", &["enter"]),
     ("goto", "Token usage: Go to the conversation", &["g"]),
-    ("zoom-in", "Token usage: Zoom in", &["=", "+"]),
-    ("zoom-out", "Token usage: Zoom out", &["-"]),
-    ("fit", "Token usage: Fit the whole thread", &["0"]),
-    ("pan-left", "Token usage: Scroll back", &["shift-left", "["]),
-    ("pan-right", "Token usage: Scroll on", &["shift-right", "]"]),
     ("units", "Token usage: Show dollars or tokens", &["t"]),
     ("follow", "Token usage: Follow the thread you're in", &["f"]),
     ("this-thread", "Token usage: Stay on this thread", &["p"]),
@@ -98,8 +94,8 @@ const KEYS: [(&str, &str, &[&str]); 33] = [
     ("prev-marker", "Token usage: Previous marker (message, compaction, model)", &[","]),
     ("next-marker", "Token usage: Next marker (message, compaction, model)", &["."]),
     ("menu", "Token usage: Pick a thread or view", &["m"]),
-    // Only while the thread menu or Allowance tab is open (or Esc clears a
-    // filter / cancels confirm): otherwise the arrows scroll the pane.
+    // Only while the thread menu, Thread timeline or Allowance tab is open
+    // (or Esc clears a filter / cancels confirm): otherwise the arrows scroll the pane.
     ("menu-up", "Token usage: Previous item (arrow)", &["up"]),
     ("menu-down", "Token usage: Next item (arrow)", &["down"]),
     ("close-menu", "Token usage: Close menu, clear filters or cancel confirm", &["escape"]),
@@ -154,7 +150,7 @@ struct Stamp {
     running: bool,
     revision: u64,
     pricing_revision: u64,
-    fixture: bool,
+    fixture: FixtureMode,
 }
 
 /// A `turn-end` item's fields relevant to usage reconciliation.
@@ -175,6 +171,15 @@ enum Seen {
     Other,
 }
 
+/// Dev fixture mode (`hal call hal.usage fixture on|long|off`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FixtureMode {
+    #[default]
+    Off,
+    Short,
+    Long,
+}
+
 #[derive(Default)]
 struct UsagePlugin {
     threads: HashMap<String, ThreadData>,
@@ -190,11 +195,11 @@ struct UsagePlugin {
     published: Option<Vec<(String, String, String)>>,
     /// The pane command's key, as shown (none until read; cleared when keys change).
     open_key: Option<String>,
-    /// Made-up usage for threads the host has none for (`fixture on`): a
+    /// Made-up usage for threads the host has none for (`fixture on|long`): a
     /// dev switch, kept in memory only, so a reload turns it off.
-    fixture: bool,
-    /// Last `(menu, filter, allowance, confirm)` flags used to claim conditional keys.
-    claimed_keys: Option<(bool, bool, bool, bool)>,
+    fixture: FixtureMode,
+    /// Last `(menu, filter, allowance, confirm, thread_tab)` flags used to claim conditional keys.
+    claimed_keys: Option<(bool, bool, bool, bool, bool)>,
     /// Per-view state for remote phone/tablet mounts, isolated from desktop's
     /// `host::views()` / `ViewsChanged` pruning.
     remote_panes: HashMap<u64, phone::RemotePane>,
@@ -276,14 +281,19 @@ impl Plugin for UsagePlugin {
     ) -> Result<String, String> {
         match (method, args.as_slice()) {
             // A dev switch: made-up usage for threads the host has none for.
-            ("fixture", [on]) => {
-                let on = on == "on";
-                self.fixture = on;
+            ("fixture", [mode]) => {
+                let (next, label) = match mode.as_str() {
+                    "on" => (FixtureMode::Short, "on"),
+                    "long" => (FixtureMode::Long, "long"),
+                    "off" => (FixtureMode::Off, "off"),
+                    _ => return Err("Usage: fixture on|long|off".into()),
+                };
+                self.fixture = next;
                 self.threads.clear();
                 host::request_render();
-                Ok(format!("Fixture {}.", if on { "on" } else { "off" }))
+                Ok(format!("Fixture {label}."))
             }
-            ("fixture", _) => Err("Usage: fixture on|off".into()),
+            ("fixture", _) => Err("Usage: fixture on|long|off".into()),
             // `hal quota`: every account's allowance, as text or JSON.
             ("quota", args) => Self::quota(args),
             ("turns", [thread]) => Ok(self.turns_report(thread)),
@@ -345,7 +355,11 @@ impl Plugin for UsagePlugin {
         }
         if let Some(view) = view.filter(|v| v.surface == PANE) {
             self.panes.learn(view.id);
+            let switched = self.view != Some(view.id);
             self.view = Some(view.id);
+            if switched {
+                self.sync_keys();
+            }
         }
         match event {
             UiEvent::Action(action) => self.action(view, &action),
@@ -566,14 +580,14 @@ impl UsagePlugin {
         let running = host::thread(thread).is_some_and(|t| t.status == ThreadStatus::Running);
         // `token-usage` copies the whole log: read it only when its
         // revision moved (or the transcript did).
-        let fixture_on = self.fixture;
+        let fixture_mode = self.fixture;
         let stamp = Stamp {
             items: keys.len(),
             last_item: keys.last().map_or(0, |k| k.id),
             running,
             revision: host::token_usage_revision(thread),
             pricing_revision: host::pricing_revision(),
-            fixture: fixture_on,
+            fixture: fixture_mode,
         };
         let data = self.threads.entry(thread.to_owned()).or_default();
         if data.stamp == Some(stamp) {
@@ -627,12 +641,18 @@ impl UsagePlugin {
         let mut recorded = host::token_usage(thread);
         let mut turn_log = host::thread_turns(thread);
         let provider = host::thread_provider(thread).unwrap_or_else(|| "hal.claude".into());
-        data.fake = fixture_on && recorded.requests.is_empty() && recorded.turns.is_empty();
+        data.fake = fixture_mode != FixtureMode::Off
+            && recorded.requests.is_empty()
+            && recorded.turns.is_empty();
         if data.fake {
+            let lookback = if fixture_mode == FixtureMode::Long { 14 * 3600 } else { 3 * 3600 };
             let t0 = *data
                 .fixture
-                .get_or_insert_with(|| host::now().saturating_sub(3 * 3600).saturating_mul(1000));
-            let (fake, fake_users) = fixture::build(t0);
+                .get_or_insert_with(|| host::now().saturating_sub(lookback).saturating_mul(1000));
+            let (fake, fake_users) = match fixture_mode {
+                FixtureMode::Long => fixture::build_long(t0),
+                FixtureMode::Short | FixtureMode::Off => fixture::build(t0),
+            };
             recorded = fake;
             turn_log = ThreadTurnLog {
                 turns: Vec::new(),
@@ -881,26 +901,34 @@ impl UsagePlugin {
         self.published = Some(shown);
     }
 
-    /// Read our keys and claim them (the menu's arrows only while a menu or
-    /// Allowance is open; `escape` also while an overview filter or reset
-    /// confirm is active; Allowance keys only while an Allowance tab is active).
+    /// Read our keys and claim them (the menu's arrows only while a menu,
+    /// Thread timeline, or Allowance is open; `escape` also while an overview
+    /// filter or reset confirm is active; Allowance keys only while an
+    /// Allowance tab is active).
     fn sync_keys(&mut self) {
         let menu = self.panes.values().any(|p| p.menu);
         let filter =
             self.panes.values().any(|p| p.source == Source::Overview && p.overview.has_filter());
-        let allowance_tab = self.view.and_then(|v| self.panes.get(v)).map_or_else(
+        let active_pane = host::focused_view()
+            .and_then(|v| self.panes.get(v))
+            .or_else(|| self.view.and_then(|v| self.panes.get(v)));
+        let allowance_tab = active_pane.map_or_else(
             || self.panes.values().any(|p| p.source == Source::Allowance),
             |p| p.source == Source::Allowance,
         );
+        let thread_tab = active_pane.map_or_else(
+            || self.panes.values().any(|p| matches!(p.source, Source::Thread(_) | Source::Follow)),
+            |p| matches!(p.source, Source::Thread(_) | Source::Follow),
+        );
         let allowance_confirm = self.allowance.confirm.is_some();
-        let state = (menu, filter, allowance_tab, allowance_confirm);
+        let state = (menu, filter, allowance_tab, allowance_confirm, thread_tab);
         if self.claimed_keys != Some(state) {
             self.claimed_keys = Some(state);
             self.keys.sync_filtered(&KEYS, |name| {
                 if name == "close-menu" {
                     menu || filter || allowance_confirm
                 } else if MENU_ONLY.contains(&name) {
-                    menu || allowance_tab
+                    menu || allowance_tab || thread_tab
                 } else if ALLOWANCE_ONLY.contains(&name) {
                     allowance_tab
                 } else {

@@ -180,6 +180,106 @@ pub fn build(t0: u64) -> (ThreadTokenUsage, Vec<UserIn>) {
     (b.usage, b.users)
 }
 
+/// A longer 22-turn multi-session fixture with several idle gaps, cache expiries,
+/// subagents, two compactions and a model switch, for verifying scrolling overflow.
+pub fn build_long(t0: u64) -> (ThreadTokenUsage, Vec<UserIn>) {
+    let opus = "claude-opus-4-5";
+    let sonnet = "claude-sonnet-4-5";
+    let mut b = Builder {
+        usage: ThreadTokenUsage { requests: Vec::new(), turns: Vec::new() },
+        users: Vec::new(),
+        item: 0,
+        cached: 0,
+        turn_from: 0,
+    };
+    let s = 1000;
+    let prompts = [
+        "Inspect the parser crate and list the failing edge cases",
+        "Check how streaming headers are buffered across chunks",
+        "Have an agent search for every caller of decode_frame",
+        "Sketch a zero-copy slice design for header tokens",
+        "Implement the zero-copy parser in src/parser.rs",
+        "Add unit tests for split UTF-8 boundaries and empty lines",
+        "Run the benchmark suite and compare allocations",
+        "Tighten the hot loop so it avoids cloning header names",
+        "Back after lunch: review the diff and check clippy warnings",
+        "Wire the new decoder into the connection pool",
+        "Trace why the keep-alive test timed out on chunked bodies",
+        "Fix the EOF flush path and add a regression test",
+        "Have an agent audit error messages for consistency",
+        "/compact",
+        "Continue with the streaming trailer implementation",
+        "Add fuzz targets for malformed chunk lengths",
+        "Morning check-in: inspect yesterday's fuzz findings",
+        "Clamp oversized chunk headers before allocating",
+        "Switch to Sonnet for the changelog and migration guide",
+        "Update examples in README to show the streaming API",
+        "/compact",
+        "Run the full test suite and verify release build",
+    ];
+    let mut t = t0;
+    let mut model = opus;
+    for (i, prompt) in prompts.iter().enumerate() {
+        // Insert realistic idle gaps (both short warm gaps and long cache-expired ones).
+        let gap_min = match i {
+            0 => 0,
+            3 | 6 | 11 | 15 | 19 => 12,
+            8 => 55,
+            16 => 540, // 9h overnight break -> cache expired
+            _ => 3,
+        };
+        t += gap_min * MIN;
+        if i == 18 {
+            model = sonnet;
+        }
+        let is_compact = *prompt == "/compact";
+        let before = b.cached;
+        b.user(t, prompt);
+        if is_compact {
+            if let Some(u) = b.users.last_mut() {
+                u.compact = Some((Some(before), Some(28_000)));
+            }
+            b.cached = 0;
+            b.request(t + 18 * s, model, 28_000, 1_800);
+            b.end(t + 26 * s);
+            t += 30 * s;
+            continue;
+        }
+        // On the first turn after a long expired break, rewrite the whole cache.
+        if gap_min >= 50 {
+            let size = b.cached.max(48_000);
+            b.cached = 0;
+            b.request(t + 5 * s, model, size, 450);
+        } else if i == 0 {
+            b.request(t + 4 * s, model, 36_000, 350);
+        }
+        let reqs = match i % 5 {
+            0 => 4,
+            1 => 2,
+            2 => 6,
+            3 => 3,
+            _ => 9,
+        };
+        for r in 0..reqs {
+            b.request(
+                t + (10 + 11 * r) * s,
+                model,
+                1_400 + 600 * ((i as u64 + r) % 4),
+                320 + 180 * r,
+            );
+        }
+        if i == 2 || i == 12 {
+            for k in 0..3u64 {
+                b.subagent(t + (15 + 16 * k) * s, "toolu_explore", 9_000 * k, 11_000, 850);
+            }
+        }
+        let dur = (16 + 11 * reqs) * s;
+        b.end(t + dur);
+        t += dur;
+    }
+    (b.usage, b.users)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
