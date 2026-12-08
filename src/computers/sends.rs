@@ -200,6 +200,9 @@ pub struct Draft {
     /// The project's folder there.
     pub project: String,
     pub model: Option<String>,
+    /// The Claude account it starts on, picked with its model as one row
+    /// ([`Draft::pick`]); none: the computer's default.
+    pub account: Option<String>,
     pub effort: Option<String>,
     pub mode: Option<proto::PermissionMode>,
     /// The thread its first message started (the server's id), once the
@@ -211,6 +214,19 @@ pub struct Draft {
     pub listed: bool,
     /// For dropping the oldest.
     made: u64,
+}
+
+impl Draft {
+    /// The user picked `model` on `account` (a model menu's row): both are
+    /// the draft's now. A model other than the one it starts on (`current`,
+    /// the computer's default when it names none) takes its own efforts.
+    pub fn pick(&mut self, model: String, account: Option<String>, current: Option<&str>) {
+        if current != Some(model.as_str()) {
+            self.effort = None;
+        }
+        self.model = Some(model);
+        self.account = account;
+    }
 }
 
 /// Whether a new thread's first message may go to its computer now: the
@@ -323,8 +339,23 @@ impl Sends {
         self.drafts.get(id)
     }
 
+    #[cfg(test)]
     pub fn draft_mut(&mut self, id: &str) -> Option<&mut Draft> {
         self.drafts.get_mut(id)
+    }
+
+    /// The folders of `server`'s drafts whose thread hasn't started.
+    pub fn draft_folders(&self, server: &str) -> Vec<String> {
+        let open = self.drafts.values().filter(|d| d.server == server && d.thread.is_none());
+        open.map(|d| d.project.clone()).collect()
+    }
+
+    /// Draft `id`, while what it starts with can still change: its thread
+    /// hasn't started and its first message isn't on its way (only a
+    /// failed one is, which can be dismissed).
+    pub fn editable_draft(&mut self, id: &str) -> Option<&mut Draft> {
+        let sending = self.of(id).any(|s| s.state != State::Failed);
+        self.drafts.get_mut(id).filter(|d| d.thread.is_none() && !sending)
     }
 
     /// Whether a draft on `server` started remote thread `thread` and `server`'s
@@ -589,6 +620,7 @@ impl Sends {
                     prompt: send.text.clone(),
                     images: uploads,
                     model: draft.model.clone(),
+                    account: draft.account.clone(),
                     effort: draft.effort.clone(),
                     mode: draft.mode,
                     op: Some(send.op.clone()),

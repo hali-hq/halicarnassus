@@ -3015,6 +3015,7 @@ fn reach(effect: &Effect) -> Reach {
         | Effect::SetCommandState(..)
         | Effect::SetEffort(..)
         | Effect::SetAccount(..)
+        | Effect::SetModelAndAccount { .. }
         | Effect::SetThreadEnv(..)
         | Effect::SetKeybinding(..)
         | Effect::SetLayout(..)
@@ -3217,6 +3218,14 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
             }),
             Effect::SetAccount(id, account) => {
                 with_thread(&id, cx, |t, cx| t.set_account(account, cx));
+            }
+            // `set-model-and-account` gives a local thread the two above;
+            // this one is a remote thread's ([`crate::computers::routing`]).
+            Effect::SetModelAndAccount { thread, .. } => {
+                plugin_log!(
+                    plugin_id,
+                    "[plugins] set-model-and-account: no remote thread {thread}"
+                );
             }
             Effect::SetThreadEnv(id, env) => with_thread(&id, cx, |t, cx| {
                 if let Err(err) = t.set_env(env, cx) {

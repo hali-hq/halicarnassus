@@ -1388,7 +1388,12 @@ impl Composer {
                     Menu::Project => return self.toggle_project_menu(thread),
                     Menu::Worktree => return self.toggle_worktree_menu(thread),
                     Menu::Model => return self.toggle_model_menu(thread),
-                    Menu::Mode if !hal_sdk::remote::supports(thread, "settings") => return,
+                    Menu::Mode
+                        if !hal_sdk::remote::supports(thread, "settings")
+                            || model_menu::draft_locked(thread) =>
+                    {
+                        return;
+                    }
                     _ => {}
                 }
                 let same = self.menu.as_ref().is_some_and(|(t, m)| t == thread && *m == menu);
@@ -2405,15 +2410,18 @@ impl Composer {
             Some(effort) => format!("{model_label} · {effort}"),
             None => model_label.clone(),
         };
-        // The Claude account it runs on, once there's more than one.
-        let account = (!is_remote
-            && selected_model.as_deref().is_none_or(|m| provider_of(m) == CLAUDE))
-        .then_some(&self.accounts)
-        .filter(|a| a.several())
-        .and_then(|a| {
-            let named = host::thread_account(thread);
-            a.resolve(named.as_deref()).map(|a| (a.initials.clone(), a.name.clone()))
-        });
+        // The Claude account it runs on, once there's more than one (on
+        // another computer, that computer's, as its list says).
+        let account = selected_model
+            .as_deref()
+            .is_none_or(|m| model_menu::provider_in(info, m) == CLAUDE)
+            .then(|| self.accounts_of(thread))
+            .filter(|a| a.several())
+            .and_then(|a| {
+                let id = model_menu::current_account(info, &a)?;
+                let a = a.list.iter().find(|a| a.id == id)?;
+                Some((a.initials.clone(), a.name.clone()))
+            });
         let model_glyph = if is_remote {
             // The server's model, by the provider its id names; nothing of
             // this computer's providers.
@@ -2520,9 +2528,13 @@ impl Composer {
                 d.child(
                     ui::menu_trigger(if icons_only { String::new() } else { model_label })
                         .icon(model_glyph)
+                        // Only the icon when that's all that fits (with an
+                        // account badge, the effort pushed Send out): the
+                        // tooltip still names both.
                         .suffix(
                             effort
-                                .map(|e| if icons_only { e } else { format!("· {e}") })
+                                .filter(|_| !icons_only)
+                                .map(|e| format!("· {e}"))
                                 .unwrap_or_default(),
                         )
                         .on_click(format!("menu:model:{thread}"))

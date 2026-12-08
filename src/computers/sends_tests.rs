@@ -847,3 +847,43 @@ fn a_host_rejection_settles_a_sent_op_for_a_late_retry() {
     let (op, _) = unconfirmed_new_thread(&mut sends, 0);
     assert!(sends.retry(&op, late).is_err());
 }
+
+/// A draft holds the picked row as a pair: another provider's row clears
+/// the account, an account-only change keeps the effort, and the first
+/// message carries the final pair. Once it's on its way, nothing changes.
+#[test]
+fn a_draft_keeps_its_model_and_account_as_a_pair_until_it_goes() {
+    let mut sends = Sends::default();
+    let draft = sends.new_draft(S, "/srv/project");
+    let inner = draft.strip_prefix(&format!("remote:{S}:")).unwrap().to_owned();
+    let opus = "hal.claude:claude-opus-5-5";
+    let d = sends.editable_draft(&draft).unwrap();
+    // The default model, on Work, at high.
+    d.effort = Some("high".into());
+    d.pick(opus.into(), Some("work".into()), Some(opus));
+    assert_eq!((d.account.as_deref(), d.effort.as_deref()), (Some("work"), Some("high")));
+    // Only the account changes: the effort stays.
+    d.pick(opus.into(), Some("home".into()), Some(opus));
+    assert_eq!((d.account.as_deref(), d.effort.as_deref()), (Some("home"), Some("high")));
+    // Codex: no account, and its own efforts.
+    d.pick("hal.codex:gpt-6".into(), None, Some(opus));
+    assert_eq!((d.account.as_deref(), d.effort.as_deref()), (None, None));
+    // Back to Opus on Home: that's what the first message starts with.
+    d.pick(opus.into(), Some("home".into()), Some("hal.codex:gpt-6"));
+    let op = sends.add(S, &inner, "start".into(), 0, false, NOW).unwrap();
+    // On its way (waiting, then handed out): locked.
+    assert!(sends.editable_draft(&draft).is_none());
+    let (_, attempt, request) = call(&pump(&mut sends, true));
+    assert!(sends.editable_draft(&draft).is_none());
+    let Request::NewThread(new) = request else { panic!("not a new thread") };
+    assert_eq!((new.model.as_deref(), new.account.as_deref()), (Some(opus), Some("home")));
+    // Refused: it can change again before a retry.
+    let refused = Error::Host { reason: "No such project".into() };
+    assert!(sends.answered(&op, attempt, Err(refused)).is_none());
+    assert!(sends.editable_draft(&draft).is_some());
+    // Started: locked for good (set them on the thread).
+    sends.retry(&op, NOW).unwrap();
+    let (op, attempt, _) = call(&pump(&mut sends, true));
+    sends.answered(&op, attempt, Ok(Response::ThreadStarted { thread: "t9".into() }));
+    assert!(sends.editable_draft(&draft).is_none());
+}

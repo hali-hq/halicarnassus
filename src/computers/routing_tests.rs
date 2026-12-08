@@ -922,3 +922,252 @@ fn a_removed_remote_worker_tells_its_local_coordinator() {
         assert!(!interests::changed_since("user.other", 0, before, cx));
     });
 }
+
+// ---- Claude accounts on another computer (#566) ----
+
+const OPUS: &str = "hal.claude:claude-opus-5-5";
+
+fn account(id: &str, name: &str) -> proto::Account {
+    proto::Account {
+        id: id.into(),
+        name: name.into(),
+        initials: name.chars().take(1).collect(),
+        models: Vec::new(),
+    }
+}
+
+/// Server A's catalog for the shared folder: Opus (its default) and
+/// Codex, on `accounts`.
+fn catalog(accounts: &[(&str, &str)], cx: &mut App) {
+    let model = |value: &str, default| proto::Model {
+        value: value.into(),
+        display_name: value.into(),
+        description: String::new(),
+        provider: String::new(),
+        effort_levels: vec!["low".into(), "high".into()],
+        default,
+    };
+    let accounts = accounts.iter().map(|(id, name)| account(id, name)).collect();
+    let models = vec![model(OPUS, true), model("hal.codex:gpt-6", false)];
+    actions::set_catalog(A, SHARED_PATH, models, accounts, cx);
+}
+
+/// What server A's list says of the shared thread now.
+fn say(change: impl FnOnce(&mut proto::ThreadSummary), cx: &mut App) {
+    let mut s = summary(SHARED_ID, SHARED_PATH);
+    change(&mut s);
+    let applied = cx
+        .global_mut::<Remotes>()
+        .mirror
+        .apply(A, Changes { threads: vec![s], ..Default::default() });
+    tell(applied, cx);
+}
+
+#[test]
+fn a_remote_threads_accounts_come_with_its_models() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let mut host = host(cx);
+        // Before the catalog came: none.
+        assert!(host.remote_accounts(remote_id()).is_empty());
+        catalog(&[("work", "Work"), ("home", "Home")], cx);
+        let ids: Vec<String> =
+            host.remote_accounts(remote_id()).into_iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["work", "home"], "the default first");
+        // Under two: nothing to choose.
+        catalog(&[("work", "Work")], cx);
+        assert!(host.remote_accounts(remote_id()).is_empty());
+        assert_eq!(host.remote_models(remote_id()).unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn a_reconnect_asks_again_for_models_and_accounts() {
+    let app = colliding_app();
+    app.update(|cx| {
+        catalog(&[("work", "Work"), ("home", "Home")], cx);
+        // A draft made while it was offline: never asked for.
+        let other = "/srv/other";
+        cx.global_mut::<Remotes>().acting.sends.new_draft(A, other);
+        assert!(!actions::catalog_asked(A, other, cx));
+        let extra = actions::Extra {
+            held: None,
+            notifications: Vec::new(),
+            withdrawn: Vec::new(),
+            details: Vec::new(),
+            connected: true,
+        };
+        actions::drained(A, extra, &Default::default(), cx);
+        // Asked again (an account added meanwhile shows when the answer
+        // comes); what came stays until then, so nothing flashes.
+        let mut host = host(cx);
+        assert_eq!(host.remote_models(remote_id()).unwrap().len(), 2);
+        assert_eq!(host.remote_accounts(remote_id()).len(), 2);
+        assert!(actions::catalog_asked(A, SHARED_PATH, cx));
+        assert!(actions::catalog_asked(A, other, cx), "the draft's folder too");
+    });
+}
+
+/// `want_models(again)`: a list that came is asked for again, and stays
+/// until the answer; a failed answer keeps it.
+#[test]
+fn asking_again_keeps_the_list_until_the_answer() {
+    let app = colliding_app();
+    app.update(|cx| {
+        catalog(&[("work", "Work"), ("home", "Home")], cx);
+        actions::want_models(A, SHARED_PATH, false, cx);
+        assert!(!actions::catalog_asked(A, SHARED_PATH, cx), "it came already");
+        actions::want_models(A, SHARED_PATH, true, cx);
+        assert!(actions::catalog_asked(A, SHARED_PATH, cx));
+        assert_eq!(host(cx).remote_accounts(remote_id()).len(), 2);
+    });
+    // No link here: the answer is "disconnected".
+    app.run_until_parked();
+    app.update(|cx| {
+        assert!(!actions::catalog_asked(A, SHARED_PATH, cx), "answered");
+        assert_eq!(host(cx).remote_accounts(remote_id()).len(), 2, "the list stays");
+    });
+}
+
+#[test]
+fn a_remote_threads_account_is_what_its_list_says() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let mut host = host(cx);
+        catalog(&[("work", "Work"), ("home", "Home")], cx);
+        // No account said (an older computer, or off Claude): none, not a
+        // guessed default.
+        assert_eq!(host.thread_account(remote_id()), None);
+        say(|s| s.account = Some(account("home", "Home")), cx);
+        assert_eq!(host.thread_account(remote_id()).as_deref(), Some("home"));
+    });
+}
+
+/// The phones match `model_id` first: an alias the computer stores still
+/// finds its catalog row.
+#[test]
+fn a_remote_threads_model_is_its_catalog_value_first() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let mut host = host(cx);
+        say(
+            |s| {
+                s.model = Some("hal.claude:opus".into());
+                s.model_id = Some(OPUS.into());
+            },
+            cx,
+        );
+        assert_eq!(host.thread(remote_id()).unwrap().model.as_deref(), Some(OPUS));
+        say(|s| s.model = Some("hal.claude:opus".into()), cx);
+        assert_eq!(host.thread(remote_id()).unwrap().model.as_deref(), Some("hal.claude:opus"));
+    });
+}
+
+/// `set-model-and-account`: one effect for a remote thread, `set-account`
+/// then `set-model` for a local one; an account needs the threads grant.
+#[test]
+fn set_model_and_account_goes_as_one_choice() {
+    let app = colliding_app();
+    app.update(|cx| {
+        let mut host = host(cx);
+        host.set_model_and_account(remote_id(), OPUS.into(), Some("home".into()));
+        let want = Effect::SetModelAndAccount {
+            thread: remote_id(),
+            model: OPUS.into(),
+            account: Some("home".into()),
+        };
+        assert!(matches!(host.effects.as_slice(), [e] if format!("{e:?}") == format!("{want:?}")));
+        assert_eq!(route(&want), Route::Remote);
+        host.effects.clear();
+        host.set_model_and_account(SHARED_ID.into(), OPUS.into(), Some("home".into()));
+        assert!(matches!(
+            host.effects.as_slice(),
+            [Effect::SetAccount(_, Some(a)), Effect::SetModel(_, Some(m))] if a == "home" && m == OPUS
+        ));
+        host.effects.clear();
+        // A third-party plugin without the grant moves no account.
+        let mut other = HostState::new(Default::default(), cx as *mut App, None);
+        other.plugin_id = "user.mover".into();
+        other.source = Some((registry::Origin::User, "mover".into()));
+        other.set_model_and_account(remote_id(), OPUS.into(), Some("home".into()));
+        assert!(other.effects.is_empty(), "{:?}", other.effects);
+        // On that account already, a model change isn't a move: it goes.
+        say(|s| s.account = Some(account("home", "Home")), cx);
+        other.set_model_and_account(remote_id(), OPUS.into(), Some("home".into()));
+        assert!(matches!(other.effects.as_slice(), [Effect::SetModelAndAccount { .. }]));
+        other.effects.clear();
+        let local = app_state::get(cx).read(cx).thread(SHARED_ID, cx);
+        local.unwrap().update(cx, |t, _| t.account = Some("work".into()));
+        other.set_model_and_account(SHARED_ID.into(), OPUS.into(), Some("work".into()));
+        assert!(
+            matches!(other.effects.as_slice(), [Effect::SetModel(_, Some(m))] if m == OPUS),
+            "{:?}",
+            other.effects
+        );
+        other.effects.clear();
+        other.set_model_and_account(SHARED_ID.into(), OPUS.into(), Some("home".into()));
+        assert!(other.effects.is_empty(), "{:?}", other.effects);
+    });
+}
+
+/// A draft keeps the picked row; its started thread's account is the
+/// computer's to say, in either order of ThreadStarted and its summary.
+#[test]
+fn a_remote_drafts_account_hands_over_to_its_thread() {
+    for summary_first in [false, true] {
+        let app = colliding_app();
+        app.update(|cx| {
+            catalog(&[("work", "Work"), ("home", "Home")], cx);
+            registry::apply_effects(
+                "hal.sidebar",
+                vec![Effect::NewThread(Some(remote_path()))],
+                cx,
+            );
+            let draft = app_state::get(cx).read(cx).active_id(cx).unwrap();
+            let pick = Effect::SetModelAndAccount {
+                thread: draft.clone(),
+                model: OPUS.into(),
+                account: Some("home".into()),
+            };
+            // A plugin without the threads grant may change a draft's model
+            // on the default account (Work, the first) it starts on, not
+            // move it.
+            let mut other = HostState::new(Default::default(), cx as *mut App, None);
+            other.plugin_id = "user.mover".into();
+            other.source = Some((registry::Origin::User, "mover".into()));
+            other.set_model_and_account(draft.clone(), OPUS.into(), Some("work".into()));
+            assert!(matches!(other.effects.as_slice(), [Effect::SetModelAndAccount { .. }]));
+            other.effects.clear();
+            other.set_model_and_account(draft.clone(), OPUS.into(), Some("home".into()));
+            assert!(other.effects.is_empty(), "{:?}", other.effects);
+            registry::apply_effects("hal.composer", vec![pick], cx);
+            let mut host = host(cx);
+            assert_eq!(host.thread_account(draft.clone()).as_deref(), Some("home"));
+            assert_eq!(host.remote_draft(draft.clone()).unwrap().model.as_deref(), Some(OPUS));
+            let started = qualify(A, SHARED_ID);
+            let list = |cx: &mut App| say(|s| s.account = Some(account("home", "Home")), cx);
+            if summary_first {
+                list(cx);
+            }
+            cx.global_mut::<Remotes>().acting.sends.draft_mut(&draft).unwrap().thread =
+                Some(SHARED_ID.into());
+            if !summary_first {
+                // Its list says no account yet: nothing, not the draft's
+                // guess.
+                say(|s| s.account = None, cx);
+                assert_eq!(host.thread_account(started.clone()), None);
+                list(cx);
+            }
+            assert_eq!(host.thread_account(started).as_deref(), Some("home"));
+            // The draft's started: its pair can't change any more.
+            let late = Effect::SetModelAndAccount {
+                thread: draft.clone(),
+                model: "hal.codex:gpt-6".into(),
+                account: None,
+            };
+            registry::apply_effects("hal.composer", vec![late], cx);
+            assert_eq!(host.remote_draft(draft.clone()).unwrap().model.as_deref(), Some(OPUS));
+            assert_eq!(host.thread_account(draft).as_deref(), Some("home"));
+        });
+    }
+}

@@ -154,6 +154,14 @@ pub enum Effect {
     SetModel(String, Option<String>),
     SetEffort(String, Option<String>),
     SetAccount(String, Option<String>),
+    /// A remote thread's model and Claude account as one choice
+    /// (`set-model-and-account`); a local one's go as `SetAccount` and
+    /// `SetModel`.
+    SetModelAndAccount {
+        thread: String,
+        model: String,
+        account: Option<String>,
+    },
     SetThreadEnv(String, std::collections::BTreeMap<String, String>),
     RenameThread(String, String),
     SetThreadBackground(String, bool),

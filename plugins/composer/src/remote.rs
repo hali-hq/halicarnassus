@@ -351,7 +351,7 @@ pub(crate) fn model_glyph(id: Option<&str>) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn send(id: &str, text: &str, images: u32, state: RemoteSendState) -> RemoteSend {
@@ -372,7 +372,7 @@ mod tests {
         Att { path: format!("/att/{name}"), media_type: "image/png".into(), name: name.into() }
     }
 
-    fn info(model: Option<&str>, effort: Option<&str>, levels: &[&str]) -> ThreadInfo {
+    pub(crate) fn info(model: Option<&str>, effort: Option<&str>, levels: &[&str]) -> ThreadInfo {
         ThreadInfo {
             id: "remote:0123456789abcdef:new-1".into(),
             title: None,

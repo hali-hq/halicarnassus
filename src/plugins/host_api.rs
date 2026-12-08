@@ -74,6 +74,23 @@ impl HostState {
     }
 }
 
+impl HostState {
+    /// Whether `thread` runs on Claude account `account` already: a remote
+    /// one as its list (or its draft) says, a local one as
+    /// [`crate::thread::Thread::set_account`] counts it (so moving there
+    /// would do nothing).
+    fn on_account(&self, thread: &str, account: Option<&str>) -> bool {
+        let cx = self.app();
+        if ids::is_remote(thread) {
+            return crate::computers::actions::runs_on(thread, cx).as_deref() == account;
+        }
+        let Some(t) = app_state::get(cx).read(cx).thread(thread, cx) else { return false };
+        let t = t.read(cx);
+        t.account.as_deref() == account
+            || (t.account.is_none() && t.account_id(cx).as_deref() == account)
+    }
+}
+
 impl Host for HostState {
     fn log(&mut self, message: String) {
         // In order with what it printed, and kept until it has an id.
@@ -929,9 +946,28 @@ impl Host for HostState {
         }
         self.effects.push(Effect::SetAccount(thread, account));
     }
+    fn set_model_and_account(&mut self, thread: String, model: String, account: Option<String>) {
+        // Only a real move needs the grant: a model change on the account
+        // the thread is on already goes through as `set-model` does.
+        let moves = account.is_some() && !self.on_account(&thread, account.as_deref());
+        if moves && self.drive_threads("move threads to another Claude account").is_err() {
+            return;
+        }
+        if ids::is_remote(&thread) {
+            self.effects.push(Effect::SetModelAndAccount { thread, model, account });
+            return;
+        }
+        if moves {
+            self.effects.push(Effect::SetAccount(thread.clone(), account));
+        }
+        self.effects.push(Effect::SetModel(thread, Some(model)));
+    }
     fn thread_account(&mut self, thread: String) -> Option<String> {
         self.reads("thread-account", &[Topic::Threads], Read::Thread(&thread));
         let cx = self.app();
+        if ids::is_remote(&thread) {
+            return crate::computers::actions::account(&thread, cx);
+        }
         let thread = app_state::get(cx).read(cx).thread(&thread, cx)?;
         thread.read(cx).account_id(cx)
     }
@@ -2368,6 +2404,11 @@ impl Host for HostState {
     fn remote_models(&mut self, thread: String) -> Option<Vec<h::RemoteModel>> {
         self.reads("remote-models", &[Topic::Models], Read::List);
         crate::computers::actions::models(&thread, self.app())
+    }
+
+    fn remote_accounts(&mut self, thread: String) -> Vec<h::RemoteAccount> {
+        self.reads("remote-accounts", &[Topic::Models], Read::List);
+        crate::computers::actions::accounts(&thread, self.app())
     }
 
     fn remote_item_detail(&mut self, thread: String, item: u64) -> Option<h::RemoteDetail> {

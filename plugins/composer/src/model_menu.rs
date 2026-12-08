@@ -10,18 +10,32 @@
 //!
 //! The models are grouped under a heading per provider and account
 //! ("Claude Code · Work", "Claude Code · Personal", "Codex"), each account's
-//! section with the models its own folder lists. Picking another account
-//! for a thread that has started moves it there, so that asks first too.
+//! section with the models its own folder lists. A thread on another
+//! computer lists that computer's accounts. Picking another account for a
+//! thread that has started moves it there, so that asks first too. A row's
+//! model and account go as one choice (`set-model-and-account`).
 //!
 //! A new local thread's menu ends with Environment…: variables for every
 //! process the thread starts (`set-thread-env`), typed as `KEY=VALUE`
 //! words in the filter field. Enter saves and closes the menu, Escape goes
 //! back to the models.
 
+use std::borrow::Cow;
+
 use hal_sdk::ui::{self, FilterAction};
 
 use super::*;
 use crate::accounts::{self, Accounts};
+
+/// The provider model `value` names for `info`'s thread: another
+/// computer's by its prefix (its providers needn't be installed here).
+pub(crate) fn provider_in(info: &ThreadInfo, value: &str) -> String {
+    if hal_sdk::is_remote(&info.id) {
+        value.split_once(':').map_or(CLAUDE, |(provider, _)| provider).to_owned()
+    } else {
+        provider_of(value)
+    }
+}
 
 /// The menu's filter field for `thread`.
 pub(crate) fn filter_id(thread: &str) -> String {
@@ -66,24 +80,7 @@ fn menu_models(
         let current = choice.id;
         let levels = choice.effort_levels;
         let effort = hal_sdk::remote::effort(info, &levels);
-        let rows = fetched
-            .unwrap_or_default()
-            .into_iter()
-            .map(|m| {
-                let provider_id = provider_of(&m.value);
-                let provider_name =
-                    if m.provider.is_empty() { provider_id.clone() } else { m.provider };
-                MenuModel {
-                    id: m.value.clone(),
-                    model: m.value,
-                    account: None,
-                    display_name: m.display_name,
-                    provider_id,
-                    section: provider_name.clone(),
-                    provider_name,
-                }
-            })
-            .collect();
+        let rows = remote_rows(info, fetched.unwrap_or_default(), accounts);
         return (current, rows, levels, effort, loading);
     }
     let models = all_models();
@@ -121,9 +118,56 @@ fn menu_models(
     (current, rows, levels, effort, false)
 }
 
-/// The account `info`'s thread runs on, if Claude has accounts.
-fn current_account(info: &ThreadInfo, accounts: &Accounts) -> Option<String> {
-    accounts.resolve(host::thread_account(&info.id).as_deref()).map(|a| a.id.clone())
+/// A remote thread's menu rows from its computer's models: Claude's once
+/// per account (each with the models it offers), when it has several.
+fn remote_rows(
+    info: &ThreadInfo,
+    models: Vec<host::RemoteModel>,
+    accounts: &Accounts,
+) -> Vec<MenuModel> {
+    models
+        .into_iter()
+        .flat_map(|m| {
+            let provider_id = provider_in(info, &m.value);
+            let provider_name =
+                if m.provider.is_empty() { provider_id.clone() } else { m.provider.clone() };
+            let row = |account: Option<&accounts::Account>| MenuModel {
+                id: account.map_or_else(|| m.value.clone(), |a| accounts::row_id(&m.value, &a.id)),
+                model: m.value.clone(),
+                account: account.map(|a| a.id.clone()),
+                display_name: m.display_name.clone(),
+                provider_id: provider_id.clone(),
+                provider_name: provider_name.clone(),
+                section: match account {
+                    Some(a) => format!("{provider_name} · {}", a.name),
+                    None => provider_name.clone(),
+                },
+            };
+            if provider_id == CLAUDE && accounts.several() {
+                accounts.list.iter().filter(|a| a.offers(&m.value)).map(|a| row(Some(a))).collect()
+            } else {
+                vec![row(None)]
+            }
+        })
+        .collect()
+}
+
+/// The account `info`'s thread runs on, if Claude has accounts. Another
+/// computer's started thread: what its list says, never a guessed default
+/// (none until it says, or off Claude).
+pub(crate) fn current_account(info: &ThreadInfo, accounts: &Accounts) -> Option<String> {
+    let named = host::thread_account(&info.id);
+    if hal_sdk::is_remote(&info.id) && !hal_sdk::remote::is_draft(&info.id) {
+        return named.filter(|_| accounts.several());
+    }
+    accounts.resolve(named.as_deref()).map(|a| a.id.clone())
+}
+
+/// Whether remote draft `thread`'s first message is on its way: what it
+/// starts with can't change any more.
+pub(crate) fn draft_locked(thread: &str) -> bool {
+    hal_sdk::remote::is_draft(thread)
+        && host::remote_sends(thread).iter().any(|s| s.new_thread && starting(s))
 }
 
 /// Whether row `m` is what the thread runs now.
@@ -222,6 +266,16 @@ pub(crate) fn matching(models: &[ModelInfo], query: &str) -> Vec<usize> {
 }
 
 impl Composer {
+    /// The Claude accounts `thread` can run on: this Mac's, or for a
+    /// thread on another computer, that computer's.
+    pub(crate) fn accounts_of(&self, thread: &str) -> Cow<'_, Accounts> {
+        if hal_sdk::is_remote(thread) {
+            Cow::Owned(Accounts::remote(thread))
+        } else {
+            Cow::Borrowed(&self.accounts)
+        }
+    }
+
     /// Open (or, if it's open, close) `thread`'s model menu, its model
     /// highlighted and the filter focused once it's drawn.
     pub(crate) fn toggle_model_menu(&mut self, thread: &str) {
@@ -229,12 +283,14 @@ impl Composer {
             self.close_model_menu(thread);
             return;
         }
-        if !hal_sdk::remote::supports(thread, "settings") {
+        if !hal_sdk::remote::supports(thread, "settings") || draft_locked(thread) {
             return;
         }
         let Some(info) = host::thread(thread) else { return };
-        let (current, listed, _, _, _) = menu_models(&info, &self.accounts);
-        let account = current_account(&info, &self.accounts);
+        let accounts = self.accounts_of(thread);
+        let (current, listed, _, _, _) = menu_models(&info, &accounts);
+        let account = current_account(&info, &accounts);
+        drop(accounts);
         let sections = sections(&listed, "");
         let initial = flat(&sections)
             .iter()
@@ -269,10 +325,11 @@ impl Composer {
             }
             return;
         }
-        if let Some(model) = self.handover_for(thread).map(str::to_owned) {
-            // Two rows: hand over, cancel.
+        if let Some(row) = self.handover_for(thread).map(str::to_owned) {
+            // Two rows: hand over (or move), cancel. The row keeps its
+            // account.
             match self.model_menu.on_key(state, key, 2) {
-                FilterAction::Submit(0) => self.pick_model(thread, &info, &model),
+                FilterAction::Submit(0) => self.pick_model(thread, &info, &row),
                 FilterAction::Submit(_) | FilterAction::SubmitEmpty | FilterAction::Close => {
                     self.back_to_models(thread);
                 }
@@ -280,7 +337,7 @@ impl Composer {
             }
             return;
         }
-        let (_, listed, levels, current_effort, _) = menu_models(&info, &self.accounts);
+        let (_, listed, levels, current_effort, _) = menu_models(&info, &self.accounts_of(thread));
         let sections = sections(&listed, self.model_menu.query());
         let rows = flat(&sections);
         // Environment… is a row after the models.
@@ -343,7 +400,8 @@ impl Composer {
         self.close_model_menu(thread);
     }
 
-    /// The model the menu is asking to hand `thread` over to, if it is.
+    /// The row (model and account) the menu is asking to hand `thread`
+    /// over or move it to, if it is.
     fn handover_for(&self, thread: &str) -> Option<&str> {
         self.handover.as_ref().filter(|(t, _)| t == thread).map(|(_, m)| m.as_str())
     }
@@ -361,24 +419,21 @@ impl Composer {
         } else {
             model_name(info, &all_models()).0
         };
-        let accounts = &self.accounts;
-        let moves = moves_account(info, accounts, account);
-        if (crosses_providers(info, current.as_deref(), id) || moves)
-            && self.handover_for(thread) != Some(row)
-        {
-            self.handover = Some((thread.to_owned(), row.to_owned()));
-            // The question's rows, Hand over first, and nothing typed.
-            self.model_menu.open(filter_id(thread), 0);
-            return;
+        let now = current_account(info, &self.accounts_of(thread));
+        let asked = self.handover_for(thread) == Some(row);
+        match pick_plan(info, row, current.as_deref(), now.as_deref(), asked) {
+            Pick::Ask => {
+                self.handover = Some((thread.to_owned(), row.to_owned()));
+                // The question's rows, Hand over first, and nothing typed.
+                self.model_menu.open(filter_id(thread), 0);
+                return;
+            }
+            Pick::Set => host::set_model_and_account(thread, id, account),
+            Pick::Nothing => {}
         }
         self.handover = None;
-        if let Some(account) = account
-            && current_account(info, accounts).as_deref() != Some(account)
-        {
-            host::set_account(thread, Some(account));
-        }
-        if current.as_deref() != Some(id) {
-            host::set_model(thread, Some(id));
+        let model_changes = current.as_deref() != Some(id);
+        if model_changes {
             if !hal_sdk::is_remote(thread) {
                 pin_effort(thread);
             }
@@ -395,9 +450,10 @@ impl Composer {
         if self.env_edit.as_deref() == Some(info.id.as_str()) {
             return self.env_menu();
         }
-        let (current, listed, levels, effort, loading) = menu_models(info, &self.accounts);
-        if let Some(model) = self.handover_for(&info.id) {
-            return self.handover_question(info, &listed, model);
+        let accounts = self.accounts_of(&info.id);
+        let (current, listed, levels, effort, loading) = menu_models(info, &accounts);
+        if let Some(row) = self.handover_for(&info.id) {
+            return self.handover_question(info, &listed, row);
         }
         let sections = sections(&listed, self.model_menu.query());
         let picked = self.model_menu.picked();
@@ -410,7 +466,7 @@ impl Composer {
             "No model matches".to_owned()
         };
 
-        let account = current_account(info, &self.accounts);
+        let account = current_account(info, &accounts);
         let mut items = Vec::new();
         let mut ix = 0;
         for section in &sections {
@@ -522,24 +578,24 @@ fn env_summary(env: &[(String, String)]) -> String {
 }
 
 impl Composer {
-    /// The menu asking whether to hand the thread over to `model`, another
-    /// provider's: Hand over (Enter) and Cancel.
-    fn handover_question(&self, info: &ThreadInfo, listed: &[MenuModel], model: &str) -> El {
-        let (bare, account) = accounts::split(model);
-        let accounts = &self.accounts;
-        if moves_account(info, accounts, account)
-            && provider_of(bare) == CLAUDE
+    /// The menu asking whether to hand the thread over to row `row`'s
+    /// model, another provider's (or move it to the row's account): Hand
+    /// over (Enter) and Cancel. Both keep the whole row, its account too.
+    fn handover_question(&self, info: &ThreadInfo, listed: &[MenuModel], row: &str) -> El {
+        let (bare, account) = accounts::split(row);
+        let accounts = self.accounts_of(&info.id);
+        if moves_account(info, current_account(info, &accounts).as_deref(), account)
+            && provider_in(info, bare) == CLAUDE
             && let Some(to) = accounts.resolve(account)
         {
-            return self.move_question(info, model, &to.name);
+            return self.move_question(info, row, &to.name);
         }
-        let model = bare;
-        let to = listed.iter().find(|m| m.id == model);
-        let to_provider = to.map_or_else(|| provider_of(model), |m| m.provider_name.clone());
-        let to_model = to.map_or_else(|| model.to_owned(), |m| m.display_name.clone());
+        let to = listed.iter().find(|m| m.id == row);
+        let to_provider = to.map_or_else(|| provider_in(info, bare), |m| m.provider_name.clone());
+        let to_model = to.map_or_else(|| bare.to_owned(), |m| m.display_name.clone());
         let picked = self.model_menu.picked();
         let glyph = models::provider_icon(
-            &to.map_or_else(|| provider_of(model), |m| m.provider_id.clone()),
+            &to.map_or_else(|| provider_in(info, bare), |m| m.provider_id.clone()),
         );
         self.model_menu
             .view_ref(OverlayAnchor::AboveLeft, "close-menu", "Hand over?")
@@ -559,7 +615,7 @@ impl Composer {
                     .icon(glyph)
                     .hint("↵")
                     .highlighted(picked == 0)
-                    .on_click(action("model", model)),
+                    .on_click(action("model", row)),
             )
             .row(
                 ui::menu_item("Cancel")
@@ -601,26 +657,61 @@ impl Composer {
     }
 }
 
-/// Whether picking `account` moves `info`'s started Claude thread to
-/// another account.
-fn moves_account(info: &ThreadInfo, accounts: &Accounts, account: Option<&str>) -> bool {
+/// What picking a row does ([`pick_plan`]).
+#[derive(Debug, PartialEq)]
+enum Pick {
+    /// Ask first: it hands the thread over or moves its account.
+    Ask,
+    /// Send the row's model and account as one choice
+    /// (`set-model-and-account`; a draft keeps the pair, so a row without
+    /// an account clears it).
+    Set,
+    /// It's what the thread runs already.
+    Nothing,
+}
+
+/// What picking row `row` does for `info`'s thread, on model `current` and
+/// account `now` ([`current_account`]); `asked`: the user said yes to the
+/// question about this very row.
+fn pick_plan(
+    info: &ThreadInfo,
+    row: &str,
+    current: Option<&str>,
+    now: Option<&str>,
+    asked: bool,
+) -> Pick {
+    let (model, account) = accounts::split(row);
+    if (crosses_providers(info, current, model) || moves_account(info, now, account)) && !asked {
+        return Pick::Ask;
+    }
+    if current != Some(model) || account.is_some_and(|a| now != Some(a)) {
+        Pick::Set
+    } else {
+        Pick::Nothing
+    }
+}
+
+/// Whether picking `account` moves `info`'s started Claude thread, on
+/// account `now`, to another account.
+fn moves_account(info: &ThreadInfo, now: Option<&str>, account: Option<&str>) -> bool {
     let Some(account) = account else { return false };
     info.session_id.is_some()
-        && info.model.as_deref().is_none_or(|m| provider_of(m) == CLAUDE)
-        && current_account(info, accounts).as_deref() != Some(account)
+        && info.model.as_deref().is_none_or(|m| provider_in(info, m) == CLAUDE)
+        && now != Some(account)
 }
 
 /// Whether picking `id` for `info`'s thread, now on `current`, moves a
 /// thread that has started to another provider (a handover).
 fn crosses_providers(info: &ThreadInfo, current: Option<&str>, id: &str) -> bool {
     let Some(current) = current else { return false };
-    info.session_id.is_some() && provider_of(current) != provider_of(id)
+    info.session_id.is_some() && provider_in(info, current) != provider_in(info, id)
 }
 
 /// The effort levels the thread's model takes, as a row of small chips,
 /// the current one lit (or a note when it takes none).
 fn effort_row(levels: &[String], effort: Option<&str>) -> El {
-    let row = div().flex_row().items_center().gap(4.).px(6.).pb(2.).text_xs();
+    // Wraps at the largest text sizes rather than spill out of the menu.
+    let row = div().flex_row().flex_wrap().items_center().gap(4.).px(6.).pb(2.).text_xs();
     if levels.is_empty() {
         return row.text_color("text-muted").child("No effort levels for this model");
     }
@@ -747,6 +838,102 @@ mod tests {
         // Moving up onto a section's first row shows its heading.
         assert_eq!(child_of(&got, 2, true), 3);
         assert_eq!(child_of(&got, 3, true), 5);
+    }
+
+    fn remote_info(model: &str, started: bool) -> ThreadInfo {
+        let mut info = crate::remote::tests::info(Some(model), None, &[]);
+        info.id = "remote:0123456789abcdef:t1".into();
+        info.session_id = started.then(String::new);
+        info
+    }
+
+    fn two_accounts() -> Accounts {
+        let account = |id: &str, name: &str, models: &[&str]| accounts::Account {
+            id: id.into(),
+            name: name.into(),
+            initials: name.chars().take(1).collect(),
+            models: models.iter().map(|m| (*m).to_owned()).collect(),
+        };
+        Accounts {
+            default: "work".into(),
+            list: vec![
+                account("work", "Work", &[]),
+                account("home", "Home", &["hal.claude:claude-sonnet-5-5"]),
+            ],
+        }
+    }
+
+    fn remote_model(value: &str, name: &str, provider: &str) -> host::RemoteModel {
+        host::RemoteModel {
+            value: value.into(),
+            display_name: name.into(),
+            description: String::new(),
+            provider: provider.into(),
+            effort_levels: Vec::new(),
+            default: false,
+        }
+    }
+
+    #[test]
+    fn a_remote_threads_claude_rows_are_grouped_by_its_computers_accounts() {
+        let info = remote_info("hal.claude:claude-opus-5-5", false);
+        let models = vec![
+            remote_model("hal.claude:claude-opus-5-5", "Opus 5.5", "Claude Code"),
+            remote_model("hal.claude:claude-sonnet-5-5", "Sonnet 5.5", "Claude Code"),
+            remote_model("hal.codex:gpt-6", "GPT-6", "Codex"),
+        ];
+        let rows = remote_rows(&info, models.clone(), &two_accounts());
+        let got: Vec<(&str, &str)> =
+            rows.iter().map(|m| (m.id.as_str(), m.section.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                ("hal.claude:claude-opus-5-5\twork", "Claude Code · Work"),
+                ("hal.claude:claude-sonnet-5-5\twork", "Claude Code · Work"),
+                // Home offers only what it lists, by full value.
+                ("hal.claude:claude-sonnet-5-5\thome", "Claude Code · Home"),
+                ("hal.codex:gpt-6", "Codex"),
+            ]
+        );
+        // One account (or an older computer): no accounts on the rows.
+        let rows = remote_rows(&info, models, &Accounts::default());
+        assert!(rows.iter().all(|m| m.account.is_none() && !m.id.contains('\t')));
+        // Codex is Codex there, whatever is installed here.
+        assert_eq!(rows[2].provider_id, "hal.codex");
+    }
+
+    #[test]
+    fn the_question_keeps_the_rows_account() {
+        // A started Codex thread picks "Claude Code · Home": it asks first
+        // (a handover), and saying yes (Enter or a click, both with the
+        // whole row) sends the model with Home.
+        let info = remote_info("hal.codex:gpt-6", true);
+        let row = "hal.claude:claude-sonnet-5-5\thome";
+        let current = Some("hal.codex:gpt-6");
+        assert_eq!(pick_plan(&info, row, current, None, false), Pick::Ask);
+        assert_eq!(pick_plan(&info, row, current, None, true), Pick::Set);
+        // A started Claude thread on Work moving to Home asks too.
+        let info = remote_info("hal.claude:claude-sonnet-5-5", true);
+        let current = Some("hal.claude:claude-sonnet-5-5");
+        assert_eq!(pick_plan(&info, row, current, Some("work"), false), Pick::Ask);
+        assert_eq!(pick_plan(&info, row, current, Some("work"), true), Pick::Set);
+        // Already on it: nothing.
+        assert_eq!(pick_plan(&info, row, current, Some("home"), false), Pick::Nothing);
+    }
+
+    #[test]
+    fn a_non_claude_thread_picking_the_default_accounts_row_sends_it() {
+        // Its list names no account (it's not on Claude): the default's row
+        // is still a change, with its account.
+        let info = remote_info("hal.codex:gpt-6", false);
+        let row = "hal.claude:claude-opus-5-5\twork";
+        assert_eq!(pick_plan(&info, row, Some("hal.codex:gpt-6"), None, false), Pick::Set);
+        // A draft (not started) on the default model picking another
+        // account of it: a change, no question.
+        let info = remote_info("hal.claude:claude-opus-5-5", false);
+        let current = Some("hal.claude:claude-opus-5-5");
+        let home = "hal.claude:claude-opus-5-5\thome";
+        assert_eq!(pick_plan(&info, home, current, Some("work"), false), Pick::Set);
     }
 
     #[test]

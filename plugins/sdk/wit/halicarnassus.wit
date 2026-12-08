@@ -2796,10 +2796,23 @@ interface host {
     /// `hal.claude.accounts/v1`; none: the default). A started thread moves
     /// at once: its process (and any running turn) stops and its session is
     /// copied into the account's folder; if that fails it says so in the
-    /// thread and stays where it was.
+    /// thread and stays where it was. Local threads only: another
+    /// computer's thread changes account with `set-model-and-account`.
     set-account: func(thread: string, account: option<string>);
-    /// The Claude account local thread `thread` names (`set-account`);
-    /// none: the default (or no such thread).
+    /// Switch `thread` to `model` and, if `account` names one, to that
+    /// Claude account too, as one choice (a model menu's row). A local
+    /// thread gets `set-account` then `set-model`. Another computer's
+    /// started thread gets one request there, which moves the account (an
+    /// id from `remote-accounts`) and changes the model; its account shows
+    /// once the computer's list says so. A remote draft keeps the pair for
+    /// its first message (none: the computer's default account). With an
+    /// account the thread isn't on already, needs "threads", as
+    /// `set-account` does; a model change on its own account doesn't.
+    set-model-and-account: func(thread: string, model: string, account: option<string>);
+    /// The Claude account thread `thread` names: a local thread's
+    /// (`set-account`; none: the default, or no such thread), another
+    /// computer's thread's as its list last said (none until it says, or
+    /// when it doesn't run on Claude), or a remote draft's chosen one.
     thread-account: func(thread: string) -> option<string>;
     /// Replace local thread `thread`'s extra environment: variables set for
     /// every process it starts, resumes and forks included (`hal thread
@@ -4803,13 +4816,15 @@ interface host {
     //   message starts the thread there; the draft then names it
     //   (`remote-draft.thread`), the app selects it if the draft was
     //   selected, and a pane showing the draft should show it instead.
-    //   `set-model`, `set-effort` and `set-mode` on a draft choose what the
-    //   new thread starts with. Drafts live in memory only.
+    //   `set-model`, `set-model-and-account`, `set-effort` and `set-mode`
+    //   on a draft choose what the new thread starts with, until its first
+    //   message goes (then they're refused). Drafts live in memory only.
     // - Answers (`answer-permission`, `answer-question`) go to the item
     //   (by the tool id `thread-item` gives) only while its prompt is
     //   pending as last heard; an answered one is refused, with a toast.
-    // - Models, efforts and modes come from that computer: `remote-models`,
-    //   not `models`. `set-model` and `set-effort` to none (the default)
+    // - Models, accounts, efforts and modes come from that computer:
+    //   `remote-models` and `remote-accounts`, not `models` and
+    //   `hal.claude.accounts/v1`. `set-model` and `set-effort` to none (the default)
     //   are `reset-settings`, which remote threads don't support.
     // - Expanding a tool item (`toggle-expanded`) fetches the rest of its
     //   input and output when the eager item cut them short;
@@ -4905,6 +4920,18 @@ interface host {
         default: bool,
     }
 
+    /// A Claude account on another computer (`remote-accounts`).
+    record remote-account {
+        /// What `set-model-and-account` takes.
+        id: string,
+        /// What the user called it there ("Work").
+        name: string,
+        /// Its badge ("W").
+        initials: string,
+        /// The `remote-model.value`s it offers; empty: all of Claude's.
+        models: list<string>,
+    }
+
     /// How fetching the rest of a remote item stands (`remote-item-detail`).
     record remote-detail {
         loading: bool,
@@ -4926,6 +4953,10 @@ interface host {
     /// they've come (they're asked for when a view shows the thread, and
     /// views drawn with this draw again when they do).
     remote-models: func(thread: string) -> option<list<remote-model>>;
+    /// The Claude accounts of remote thread (or draft) `thread`'s computer,
+    /// the default first: empty when it has fewer than two, or until its
+    /// models have come (`remote-models`), or from an older computer.
+    remote-accounts: func(thread: string) -> list<remote-account>;
     /// How fetching the rest of item `item` of remote thread `thread`
     /// stands, once expanding it asked: none if nothing was asked.
     remote-item-detail: func(thread: string, item: u64) -> option<remote-detail>;

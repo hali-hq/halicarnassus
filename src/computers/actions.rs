@@ -9,9 +9,9 @@
 //! - **Answers, interrupts, settings, unqueueing, details** are one request
 //!   each: refused here when stale or unsupported, and a failure the
 //!   computer reports shows as a toast.
-//! - **Models** are the computer's, for the thread's project, asked for
-//!   when a view shows the thread or a draft is made, and kept per
-//!   connection.
+//! - **Models** and Claude accounts are the computer's, for the thread's
+//!   project, asked for when a view shows the thread or a draft is made,
+//!   and kept per connection: a reconnect asks again.
 //! - **Seen** is the computer's: a visit here tells it.
 //! - **Alerts** come from the computer's own notifications ([`Alerts`]).
 //! - **Pictures** come when drawn, into memory (`images.rs`).
@@ -56,13 +56,19 @@ use crate::{
 /// Where the app's alerts and toasts about other computers come from.
 pub const SOURCE: &str = "hal.remote";
 
-/// The models a computer offers for a folder there.
+/// The models a computer offers for a folder there, with its Claude
+/// accounts (the default first; empty under two).
 #[derive(Debug)]
 enum Models {
+    /// Asked, no answer yet (nothing came before).
     Loading,
-    /// The models, and the effort a new thread starts at with none given
-    /// ([`Response::Models::effort`]).
-    Ready(Vec<proto::Model>, Option<String>),
+    /// The models, the Claude accounts, and the effort a new thread starts
+    /// at with none given ([`Response::Models::effort`]).
+    Ready {
+        models: Vec<proto::Model>,
+        accounts: Vec<proto::Account>,
+        effort: Option<String>,
+    },
     Failed,
 }
 
@@ -73,6 +79,9 @@ pub struct Acting {
     alerts: Alerts,
     /// By (server, folder there).
     models: HashMap<(String, String), Models>,
+    /// The request each folder's catalog waits for, by number: only its
+    /// answer is kept.
+    asked: HashMap<(String, String), u64>,
     /// Pinned threads by qualified project, in order (qualified ids).
     pins: BTreeMap<String, Vec<String>>,
     /// The timer for the earliest send waiting here to run out, and when.
@@ -83,6 +92,39 @@ impl Acting {
     /// What Settings kept: the pins.
     pub fn load(pins: BTreeMap<String, Vec<String>>) -> Self {
         Acting { pins, ..Acting::default() }
+    }
+
+    /// Server `server` connected again: the folders to ask again, those
+    /// its catalogs are for and its drafts' (one made while it was offline
+    /// was never asked). The catalogs stay until the answers come.
+    fn reconnected(&mut self, server: &str) -> Vec<String> {
+        let ours = |(s, _): &(String, String)| s == server;
+        let mut folders: Vec<String> =
+            self.models.keys().filter(|k| ours(k)).map(|(_, cwd)| cwd.clone()).collect();
+        // The last connection's requests are answered no more.
+        self.asked.retain(|k, _| !ours(k));
+        folders.extend(self.sends.draft_folders(server));
+        folders.sort();
+        folders.dedup();
+        folders
+    }
+
+    /// Request `asked` for `key`'s catalog answered `models`. Kept only if
+    /// it's the request still waited for: a later ask (after a reconnect)
+    /// wins over an earlier one's late answer.
+    /// A failed answer leaves a list that came before as it is.
+    fn answered(&mut self, key: &(String, String), asked: u64, models: Models) -> bool {
+        match self.asked.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) if *e.get() == asked => {
+                e.remove();
+            }
+            _ => return false,
+        }
+        let Some(entry) = self.models.get_mut(key) else { return false };
+        if !(matches!(models, Models::Failed) && matches!(entry, Models::Ready { .. })) {
+            *entry = models;
+        }
+        true
     }
 }
 
@@ -666,7 +708,7 @@ pub fn draft_info(id: &str, cx: &App) -> Option<t::ThreadInfo> {
     let effort = d.effort.or_else(|| {
         let remotes = cx.try_global::<Remotes>()?;
         match remotes.acting.models.get(&(d.server.clone(), d.path.clone()))? {
-            Models::Ready(_, effort) if d.model.is_none() => effort.clone(),
+            Models::Ready { effort, .. } if d.model.is_none() => effort.clone(),
             _ => None,
         }
     });
@@ -725,20 +767,73 @@ fn from_mode(mode: proto::PermissionMode) -> Option<t::PermissionMode> {
 /// A setting for a remote thread or a draft.
 pub enum Setting {
     Model(Option<String>),
+    /// A model menu's row: a model, on a Claude account if it names one.
+    ModelAndAccount {
+        model: String,
+        account: Option<String>,
+    },
     Effort(Option<String>),
     Mode(t::PermissionMode),
 }
 
+/// Whether `model` (a `Model::value`) runs on Claude, so an account goes
+/// with it.
+fn on_claude(model: &str) -> bool {
+    model.starts_with("hal.claude:")
+}
+
+/// What setting `setting` on started thread `id` asks of its computer,
+/// and what it's called for a toast; `now`: the Claude account its list
+/// last said. None: going back to the default, which remote threads can't.
+fn setting_request(
+    id: &str,
+    setting: Setting,
+    now: Option<&str>,
+) -> Option<(Request, &'static str)> {
+    let thread = id.to_owned();
+    Some(match setting {
+        // The composer asks before a started thread goes to another
+        // provider, so a provider change here is a confirmed handover.
+        Setting::Model(Some(model)) => (
+            Request::SetModel { thread, model, effort: None, handover: true, account: None },
+            "change the model",
+        ),
+        // One request: the computer moves the account, then changes the
+        // model. The account shows once its list says so.
+        Setting::ModelAndAccount { model, account } => {
+            let account = account.filter(|a| now != Some(a.as_str()));
+            (
+                Request::SetModel { thread, model, effort: None, handover: true, account },
+                "change the model",
+            )
+        }
+        Setting::Effort(Some(effort)) => {
+            (Request::SetEffort { thread, effort }, "change the effort")
+        }
+        Setting::Mode(mode) => {
+            (Request::SetMode { thread, mode: to_mode(mode) }, "change the mode")
+        }
+        Setting::Model(None) | Setting::Effort(None) => return None,
+    })
+}
+
 pub fn set(plugin: &str, thread: Remote, setting: Setting, cx: &mut App) {
     let qualified = thread.qualified();
-    if let Some(draft) = acting_of(cx).and_then(|a| a.sends.draft_mut(&qualified))
-        && draft.thread.is_none()
-    {
+    let default = default_model(&qualified, cx);
+    if let Some(draft) = acting_of(cx).and_then(|a| a.sends.editable_draft(&qualified)) {
         match setting {
             Setting::Model(model) => {
-                // A new model takes its own efforts.
+                // A new model takes its own efforts; another provider's
+                // runs on no account.
                 draft.effort = None;
+                if !model.as_deref().is_some_and(on_claude) {
+                    draft.account = None;
+                }
                 draft.model = model;
+            }
+            Setting::ModelAndAccount { model, account } => {
+                let current = draft.model.clone().or(default);
+                draft.pick(model, account, current.as_deref());
             }
             Setting::Effort(effort) => draft.effort = effort,
             Setting::Mode(mode) => draft.mode = Some(to_mode(mode)),
@@ -747,31 +842,29 @@ pub fn set(plugin: &str, thread: Remote, setting: Setting, cx: &mut App) {
         return;
     }
     if sends::is_draft(thread.id) {
-        plugin_log!(plugin, "[remote] settings: the new thread started; set them on it");
+        let waiting = cx
+            .try_global::<Remotes>()
+            .and_then(|r| r.acting.sends.draft(&qualified))
+            .is_some_and(|d| d.thread.is_none());
+        let why = if waiting {
+            "its first message is on its way"
+        } else {
+            "the new thread started; set them on it"
+        };
+        plugin_log!(plugin, "[remote] settings: {why} ({qualified})");
         return;
     }
-    let id = thread.id.to_owned();
-    let (request, what) = match setting {
-        // The composer asks before a started thread goes to another
-        // provider, so a provider change here is a confirmed handover.
-        Setting::Model(Some(model)) => (
-            Request::SetModel { thread: id, model, effort: None, handover: true, account: None },
-            "change the model",
-        ),
-        Setting::Effort(Some(effort)) => {
-            (Request::SetEffort { thread: id, effort }, "change the effort")
-        }
-        Setting::Mode(mode) => {
-            (Request::SetMode { thread: id, mode: to_mode(mode) }, "change the mode")
-        }
-        Setting::Model(None) | Setting::Effort(None) => {
-            plugin_log!(
-                plugin,
-                "[remote] settings: going back to the default isn't available on another \
-                 computer ({qualified})"
-            );
-            return;
-        }
+    let now = super::mirror(cx)
+        .and_then(|m| m.summary(thread))
+        .and_then(|s| s.account.as_ref())
+        .map(|a| a.id.clone());
+    let Some((request, what)) = setting_request(thread.id, setting, now.as_deref()) else {
+        plugin_log!(
+            plugin,
+            "[remote] settings: going back to the default isn't available on another \
+             computer ({qualified})"
+        );
+        return;
     };
     tell(thread.server, request, what, cx);
 }
@@ -938,49 +1031,107 @@ pub fn want_models(server: &str, cwd: &str, again: bool, cx: &mut App) {
     match acting.models.get(&key) {
         _ if !connected => return,
         Some(Models::Loading) => return,
-        Some(Models::Ready(..)) if !again => return,
-        Some(Models::Ready(..)) => {}
-        Some(Models::Failed) | None => {
-            acting.models.insert(key.clone(), Models::Loading);
-        }
+        Some(Models::Ready { .. }) if !again => return,
+        Some(Models::Ready { .. } | Models::Failed) | None => {}
     }
-    let request = Request::Models { cwd: Some(cwd.to_owned()) };
+    fetch_models(key, cx);
+}
+
+/// Ask `key`'s server for its models and accounts for `key`'s folder. What
+/// came before stays until the answer does.
+fn fetch_models(key: (String, String), cx: &mut App) {
+    static ASKED: AtomicU64 = AtomicU64::new(0);
+    let asked = ASKED.fetch_add(1, Ordering::Relaxed);
+    let Some(acting) = acting_of(cx) else { return };
+    acting.asked.insert(key.clone(), asked);
+    if !matches!(acting.models.get(&key), Some(Models::Ready { .. })) {
+        acting.models.insert(key.clone(), Models::Loading);
+    }
+    let server = key.0.clone();
+    let request = Request::Models { cwd: Some(key.1.clone()) };
     ask(
-        server,
+        &server,
         request,
         None,
         move |result, cx| {
-            let Some(acting) = acting_of(cx) else { return };
-            match result {
-                Ok(Response::Models { models, effort, .. }) => {
-                    acting.models.insert(key, Models::Ready(models, effort));
+            let models = match result {
+                Ok(Response::Models { models, accounts, effort }) => {
+                    Models::Ready { models, accounts, effort }
                 }
-                _ => {
-                    let models = acting.models.entry(key).or_insert(Models::Failed);
-                    // A list that came before stays.
-                    if !matches!(models, Models::Ready(..)) {
-                        *models = Models::Failed;
-                    }
-                }
+                _ => Models::Failed,
+            };
+            let kept = acting_of(cx).is_some_and(|a| a.answered(&key, asked, models));
+            if kept {
+                interests::bump(Change::topics(Topics::of(Topic::Models).with(Topic::Threads)), cx);
             }
-            interests::bump(Change::topics(Topics::of(Topic::Models).with(Topic::Threads)), cx);
         },
         cx,
     );
 }
 
-/// The models remote thread (or draft) `thread` can use, once they came.
-pub fn models(thread: &str, cx: &App) -> Option<Vec<h::RemoteModel>> {
+/// The models and Claude accounts remote thread (or draft) `thread`'s
+/// computer offers for its folder, once they came.
+fn catalog<'a>(thread: &str, cx: &'a App) -> Option<(&'a [proto::Model], &'a [proto::Account])> {
     let remote = ids::remote(thread)?;
     let remotes = cx.try_global::<Remotes>()?;
     let cwd = match remotes.acting.sends.draft(thread) {
         Some(d) => d.project.clone(),
         None => remotes.mirror.summary(remote)?.cwd.clone(),
     };
-    let Models::Ready(models, _) = remotes.acting.models.get(&(remote.server.to_owned(), cwd))?
-    else {
-        return None;
-    };
+    match remotes.acting.models.get(&(remote.server.to_owned(), cwd))? {
+        Models::Ready { models, accounts, .. } => Some((models, accounts)),
+        Models::Loading | Models::Failed => None,
+    }
+}
+
+/// The model a new thread in `thread`'s folder gets when it names none.
+fn default_model(thread: &str, cx: &App) -> Option<String> {
+    let (models, _) = catalog(thread, cx)?;
+    models.iter().find(|m| m.default).or_else(|| models.first()).map(|m| m.value.clone())
+}
+
+/// The Claude accounts of remote thread (or draft) `thread`'s computer,
+/// the default first: none under two, or before its models came.
+pub fn accounts(thread: &str, cx: &App) -> Vec<h::RemoteAccount> {
+    let Some((_, accounts)) = catalog(thread, cx) else { return Vec::new() };
+    if accounts.len() < 2 {
+        return Vec::new();
+    }
+    accounts
+        .iter()
+        .map(|a| h::RemoteAccount {
+            id: a.id.clone(),
+            name: a.name.clone(),
+            initials: a.initials.clone(),
+            models: a.models.clone(),
+        })
+        .collect()
+}
+
+/// The Claude account remote thread (or draft) `thread` runs on: a
+/// draft's pick, a started thread's as its computer's list last said
+/// (none until it says, never a guessed default).
+pub fn account(thread: &str, cx: &App) -> Option<String> {
+    let remote = ids::remote(thread)?;
+    let remotes = cx.try_global::<Remotes>()?;
+    if sends::is_draft(remote.id) {
+        return remotes.acting.sends.draft(thread)?.account.clone();
+    }
+    Some(remotes.mirror.summary(remote)?.account.as_ref()?.id.clone())
+}
+
+/// The Claude account remote thread (or draft) `thread` is on, for
+/// telling a move from a model change: [`account`], and for a draft that
+/// names none, its computer's default (the first of [`accounts`]).
+pub fn runs_on(thread: &str, cx: &App) -> Option<String> {
+    let draft = ids::remote(thread).is_some_and(|r| sends::is_draft(r.id));
+    account(thread, cx)
+        .or_else(|| draft.then(|| accounts(thread, cx).into_iter().next())?.map(|a| a.id))
+}
+
+/// The models remote thread (or draft) `thread` can use, once they came.
+pub fn models(thread: &str, cx: &App) -> Option<Vec<h::RemoteModel>> {
+    let (models, _) = catalog(thread, cx)?;
     Some(
         models
             .iter()
@@ -1022,9 +1173,13 @@ pub struct Extra {
 /// what else came with them.
 pub fn drained(server: &str, extra: Extra, applied: &Applied, cx: &mut App) {
     if extra.connected {
-        // Models, and pictures that failed, are asked again on this connection.
-        if let Some(acting) = acting_of(cx) {
-            acting.models.retain(|(s, _), m| s != server || matches!(m, Models::Ready(..)));
+        // Models and accounts (which the computer may have changed while
+        // away), and pictures that failed, are asked again on this
+        // connection: the folders asked for before, which views showed.
+        // What came stays until the answer does (no flash of "loading").
+        let folders = acting_of(cx).map(|a| a.reconnected(server)).unwrap_or_default();
+        for cwd in folders {
+            fetch_models((server.to_owned(), cwd), cx);
         }
         cx.global_mut::<Remotes>().pictures.reconnected(server);
     }
@@ -1147,6 +1302,7 @@ pub fn forgotten(server: &str, cx: &mut App) {
     let Some(acting) = acting_of(cx) else { return };
     acting.sends.forget_server(server);
     acting.models.retain(|(s, _), _| s != server);
+    acting.asked.retain(|(s, _), _| s != server);
     let prefix = qualify(server, "");
     let before = acting.pins.len();
     acting.pins.retain(|project, _| !project.starts_with(&prefix));
@@ -1214,4 +1370,81 @@ fn save_pins(cx: &mut App) {
         }
     })
     .detach();
+}
+
+/// Give `server`'s folder `cwd` a catalog, as if the computer sent it.
+#[cfg(test)]
+pub(crate) fn set_catalog(
+    server: &str,
+    cwd: &str,
+    models: Vec<proto::Model>,
+    accounts: Vec<proto::Account>,
+    cx: &mut App,
+) {
+    let key = (server.to_owned(), cwd.to_owned());
+    acting_of(cx).unwrap().models.insert(key, Models::Ready { models, accounts, effort: None });
+}
+
+/// Whether `server`'s folder `cwd` has its catalog asked for (no answer yet).
+#[cfg(test)]
+pub(crate) fn catalog_asked(server: &str, cwd: &str, cx: &App) -> bool {
+    let key = (server.to_owned(), cwd.to_owned());
+    cx.global::<Remotes>().acting.asked.contains_key(&key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_model(request: Request) -> (String, Option<String>, bool) {
+        let Request::SetModel { model, account, handover, .. } = request else {
+            panic!("not a set-model: {request:?}")
+        };
+        (model, account, handover)
+    }
+
+    /// Only the answer to the request waited for is kept: the old
+    /// connection's late one leaves the new ask waiting.
+    #[test]
+    fn a_late_answer_from_an_earlier_ask_is_dropped() {
+        let mut acting = Acting::default();
+        let key = ("s".to_owned(), "/p".to_owned());
+        let ready = || Models::Ready { models: Vec::new(), accounts: Vec::new(), effort: None };
+        acting.models.insert(key.clone(), Models::Loading);
+        acting.asked.insert(key.clone(), 2);
+        assert!(!acting.answered(&key, 1, Models::Failed));
+        assert!(matches!(acting.models.get(&key), Some(Models::Loading)));
+        assert!(acting.answered(&key, 2, ready()));
+        assert!(matches!(acting.models.get(&key), Some(Models::Ready { .. })));
+        // Asked again (`again`): a failure keeps the list that came.
+        acting.asked.insert(key.clone(), 3);
+        assert!(acting.answered(&key, 3, Models::Failed));
+        assert!(matches!(acting.models.get(&key), Some(Models::Ready { .. })));
+        // Gone meanwhile (the computer was forgotten): not put back.
+        let gone = ("s".to_owned(), "/q".to_owned());
+        assert!(!acting.answered(&gone, 4, ready()));
+        assert!(!acting.models.contains_key(&gone));
+    }
+
+    /// A row's model and account go as one SetModel; the account is left
+    /// out when the thread's list says it's on it already.
+    #[test]
+    fn a_started_thread_gets_one_request_for_its_model_and_account() {
+        let opus = "hal.claude:claude-opus-5-5";
+        let pick = |account: Option<&str>| Setting::ModelAndAccount {
+            model: opus.into(),
+            account: account.map(str::to_owned),
+        };
+        let (request, _) = setting_request("t1", pick(Some("home")), Some("work")).unwrap();
+        assert_eq!(set_model(request), (opus.into(), Some("home".into()), true));
+        let (request, _) = setting_request("t1", pick(Some("work")), Some("work")).unwrap();
+        assert_eq!(set_model(request), (opus.into(), None, true));
+        // A thread off Claude (its list names no account) still sends it.
+        let (request, _) = setting_request("t1", pick(Some("work")), None).unwrap();
+        assert_eq!(set_model(request), (opus.into(), Some("work".into()), true));
+        let (request, _) = setting_request("t1", pick(None), Some("work")).unwrap();
+        assert_eq!(set_model(request), (opus.into(), None, true));
+        // Back to the default isn't a request there.
+        assert!(setting_request("t1", Setting::Model(None), None).is_none());
+    }
 }

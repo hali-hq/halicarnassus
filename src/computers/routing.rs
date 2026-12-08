@@ -407,7 +407,9 @@ pub fn info(thread: Remote, cx: &App) -> Option<t::ThreadInfo> {
         title: s.title.clone(),
         cwd: qualify(server, &s.cwd),
         status: status(s.status),
-        model: s.model.clone(),
+        // The catalog's value first, so it matches `remote-models` (an
+        // alias, `hal.claude:opus`, may not), as the phones do.
+        model: s.model_id.clone().or_else(|| s.model.clone()),
         model_label: s.model_name.clone().or_else(|| s.model.clone()).unwrap_or_default(),
         resolved_model: None,
         effort: s.effort.clone(),
@@ -719,7 +721,8 @@ fn effect_thread(effect: &Effect) -> Option<&str> {
         | Effect::ForkThreadAt { thread, .. }
         | Effect::AnswerPermission { thread, .. }
         | Effect::AnswerQuestion { thread, .. }
-        | Effect::MoveToWorktree { thread, .. } => thread,
+        | Effect::MoveToWorktree { thread, .. }
+        | Effect::SetModelAndAccount { thread, .. } => thread,
         _ => return None,
     })
 }
@@ -742,6 +745,7 @@ fn effect_name(effect: &Effect) -> &'static str {
         Effect::SendQueued(..) => "send-queued",
         Effect::ForkThread(_) | Effect::ForkThreadAt { .. } => "fork-thread",
         Effect::SetModel(..) => "set-model",
+        Effect::SetModelAndAccount { .. } => "set-model-and-account",
         Effect::SetEffort(..) => "set-effort",
         Effect::RenameThread(..) => "rename-thread",
         Effect::SetThreadBackground(..) => "set-thread-background",
@@ -866,6 +870,11 @@ pub fn apply(plugin: &str, effect: &Effect, cx: &mut App) {
         Effect::Unqueue(_, message) => actions::unqueue(remote, *message, cx),
         Effect::SetModel(_, model) => {
             actions::set(plugin, remote, Setting::Model(model.clone()), cx)
+        }
+        Effect::SetModelAndAccount { model, account, .. } => {
+            let setting =
+                Setting::ModelAndAccount { model: model.clone(), account: account.clone() };
+            actions::set(plugin, remote, setting, cx);
         }
         Effect::SetEffort(_, effort) => {
             actions::set(plugin, remote, Setting::Effort(effort.clone()), cx);
