@@ -32,12 +32,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ViewSidebar
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -62,6 +64,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -352,6 +355,19 @@ class ThreadViewModel(
 
     override fun answerQuestion(item: Long, answers: List<AnswerInfo>) =
         call { machine.answerQuestion(thread, item, answers) }
+
+    /** Answer secret request `id` (`value` null: decline); `done` gets the error, if any. */
+    fun answerSecret(id: String, value: String?, done: (String?) -> Unit) {
+        viewModelScope.launch {
+            try {
+                machine.answerSecret(thread, id, value)
+                done(null)
+            } catch (e: ClientException) {
+                failures++
+                done(e.message.orEmpty())
+            }
+        }
+    }
 
     private fun call(action: suspend () -> Unit) {
         viewModelScope.launch {
@@ -777,6 +793,13 @@ fun ThreadScreen(
                         HalHaptics.click(view)
                         vm.openContextSheet()
                     },
+                    above = thread?.secretRequests?.takeIf { it.isNotEmpty() }?.let { requests ->
+                        {
+                            requests.forEach { request ->
+                                key(request.id) { SecretCard(request, onAnswer = vm::answerSecret) }
+                            }
+                        }
+                    },
                 )
                 HalSnackbarHost(
                     snackbar,
@@ -850,6 +873,8 @@ private fun Composer(
     onModel: () -> Unit,
     onContext: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Cards above the composer's own (secret requests): they scroll when there's no room. */
+    above: (@Composable () -> Unit)? = null,
 ) {
     val colors = HalTheme.colors
     val interactionSource = remember { MutableInteractionSource() }
@@ -866,6 +891,12 @@ private fun Composer(
             .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        if (above != null) {
+            Column(
+                Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) { above() }
+        }
         // What's on its way (and any warning), in a floating card of its own above the composer.
         if (warning != null || outbox.isNotEmpty() || waiting.isNotEmpty()) {
             val shape = HalTheme.shapes.menu

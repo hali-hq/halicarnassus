@@ -93,6 +93,23 @@ fn requests_carry_their_id_beside_the_kind() {
 }
 
 #[test]
+fn a_secret_answer_keeps_its_value_out_of_debug() {
+    let answer = ClientMessage {
+        id: 3,
+        request: Request::AnswerSecret {
+            thread: "t".into(),
+            secret: "7".into(),
+            value: Some(SecretValue("s3ntinel".into())),
+        },
+    };
+    assert_eq!(
+        round_trip(&answer),
+        json!({"id": 3, "request": "answer_secret", "thread": "t", "secret": "7", "value": "s3ntinel"})
+    );
+    assert!(!format!("{answer:?}").contains("s3ntinel"));
+}
+
+#[test]
 fn replies_are_ok_or_error() {
     let ok = ServerMessage::Reply {
         id: 7,
@@ -509,6 +526,7 @@ fn plain_summary() -> ThreadSummary {
         mode: None,
         context: None,
         outbox: vec![],
+        secret_requests: vec![],
         archived_at: None,
         archive_gen: None,
     }
@@ -1400,7 +1418,8 @@ fn another_computer_says_so_and_older_peers_take_it_for_a_phone() {
             "desktop_events",
             "thread_archive",
             "projectless",
-            "hal_commands"
+            "hal_commands",
+            "secret_requests"
         ])
     );
     // An older host reads it as a feature it doesn't know, and grants it

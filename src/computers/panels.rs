@@ -3224,6 +3224,11 @@ fn carry_out(server: &str, effect: Effect, touched: &mut HashSet<u64>, cx: &mut 
         Effect::Open { view, reference, tab, props } => {
             // Mounted with the context of the view it came from.
             let Some(context) = held(view, cx) else { return };
+            // A secret request's card: answered here, stored there.
+            if let Some(id) = reference.strip_prefix("secret:") {
+                crate::secrets::editor::open_on(server, id, cx);
+                return;
+            }
             let remote = RemoteRef::new(server, &reference, RemoteProps { props, ..context });
             // Only what reads back as one of the computer's references.
             let Some(remote) = parse(&remote.qualified()).filter(|r| *r == remote) else { return };

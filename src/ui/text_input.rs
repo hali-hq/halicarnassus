@@ -284,6 +284,9 @@ pub struct TextInput {
     pressed_span: Option<Range<usize>>,
     /// The user's edits, for ⌘Z and ⌘⇧Z.
     history: EditHistory,
+    /// A password field: drawn as dots, never copied or cut (see
+    /// [`TextInput::set_masked`]).
+    masked: bool,
     /// Bumped whenever `content`, `spans` or `placeholder` changes, so
     /// `InputElement`'s keyed measured layout invalidates Taffy's cached size.
     text_version: u64,
@@ -369,6 +372,19 @@ fn display_text(content: &str, spans: &[Span]) -> (String, DisplayMap) {
         at = span.range.end;
     }
     text.push_str(content.get(at..).unwrap_or_default());
+    (text, map)
+}
+
+/// A password field's text: a dot for each character but line breaks, each
+/// mapped to the character it stands for.
+fn masked_text(content: &str) -> (String, DisplayMap) {
+    let mut text = String::with_capacity(content.len());
+    let mut map = DisplayMap::default();
+    for (at, c) in content.char_indices() {
+        let start = text.len();
+        text.push(if c == '\n' { '\n' } else { '•' });
+        map.chips.push((at..at + c.len_utf8(), start..text.len()));
+    }
     (text, map)
 }
 
@@ -458,6 +474,7 @@ impl TextInput {
             spans: Vec::new(),
             pressed_span: None,
             history: EditHistory::default(),
+            masked: false,
             text_version: 0,
             #[cfg(test)]
             measure_calls: std::cell::Cell::new(0),
@@ -634,6 +651,21 @@ impl TextInput {
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(TextInputEvent::Changed);
         cx.notify();
+    }
+
+    /// Make it a password field: each character is drawn as a dot (line
+    /// breaks stay), and ⌘C and ⌘X copy nothing.
+    pub fn set_masked(&mut self) {
+        self.masked = true;
+    }
+
+    /// The text to draw for the content (see [`display_text`]).
+    fn shown(&self) -> (String, DisplayMap) {
+        if self.masked {
+            masked_text(&self.content)
+        } else {
+            display_text(&self.content, &self.spans)
+        }
     }
 
     fn single_line(&self) -> bool {
@@ -860,6 +892,9 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.masked {
+            return;
+        }
         if self.selected_range.is_empty() {
             // Let the chat view copy its transcript selection instead.
             cx.propagate();
@@ -871,7 +906,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.masked && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -1702,7 +1737,7 @@ impl Element for InputElement {
                 let (text, map) = if input.content.is_empty() {
                     (input.placeholder.to_string(), DisplayMap::default())
                 } else {
-                    display_text(&input.content, &input.spans)
+                    input.shown()
                 };
                 let base = TextRun {
                     len: 0,
@@ -1745,7 +1780,7 @@ impl Element for InputElement {
         let ((text, map), color) = if is_placeholder {
             ((input.placeholder.to_string(), DisplayMap::default()), theme::text_faint())
         } else {
-            (display_text(&input.content, &input.spans), style.color)
+            (input.shown(), style.color)
         };
         let base = TextRun {
             len: 0,
@@ -2150,6 +2185,15 @@ mod tests {
         // Without labels, nothing moves.
         let (plain, map) = display_text(content, &[span(4..18)]);
         assert_eq!((plain.as_str(), map), (content, DisplayMap::default()));
+    }
+
+    #[test]
+    fn a_masked_field_draws_dots_that_map_back_to_each_character() {
+        let (text, map) = masked_text("aé\nb");
+        assert_eq!(text, "••\n•");
+        assert_eq!(map.to_display(1), "•".len(), "after the a");
+        assert_eq!(map.to_content("••".len()), 3, "after the é");
+        assert_eq!(map.to_content(text.len()), 5);
     }
 
     #[test]

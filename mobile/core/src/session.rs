@@ -23,17 +23,27 @@ pub(crate) type Session = client::Session<Phone>;
 /// ([`proto::Feature::ThreadArchive`]), so the Mac talks to it about threads
 /// as it always has (opening a thread marks it seen, items come without
 /// their rich fields).
-pub(crate) fn session(device_name: String, mode: proto::Mode, hosts: proto::Hosts) -> Session {
-    Session::new(options(device_name, mode, hosts), Phone::default())
+/// `secrets`: the app shows secret requests ([`proto::Feature::SecretRequests`]).
+pub(crate) fn session(
+    device_name: String,
+    mode: proto::Mode,
+    hosts: proto::Hosts,
+    secrets: bool,
+) -> Session {
+    Session::new(options(device_name, mode, hosts, secrets), Phone::default())
 }
 
-fn options(device_name: String, mode: proto::Mode, hosts: proto::Hosts) -> client::Options {
-    client::Options {
-        device_name,
-        mode,
-        hosts,
-        features: vec![proto::Feature::ThreadArchive, proto::Feature::Projectless],
+fn options(
+    device_name: String,
+    mode: proto::Mode,
+    hosts: proto::Hosts,
+    secrets: bool,
+) -> client::Options {
+    let mut features = vec![proto::Feature::ThreadArchive, proto::Feature::Projectless];
+    if secrets {
+        features.push(proto::Feature::SecretRequests);
     }
+    client::Options { device_name, mode, hosts, features }
 }
 
 /// The secret this device's connections are keyed by. Neither is ever sent:

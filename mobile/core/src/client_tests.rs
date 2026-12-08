@@ -220,7 +220,7 @@ const MAC_ID: &str = "0123456789abcdef";
 #[test]
 fn pairs_then_answers_requests() {
     let fake = Arc::new(Fake::default());
-    let client = HalClient::new(fake.clone(), "Pixel".into(), false, false);
+    let client = HalClient::new(fake.clone(), "Pixel".into(), false, false, false);
     let text = format!("HAL-PAIR-3 id={MAC_ID} code={CODE} ts=mac.tail.ts.net:7841");
     let link = parse_pairing_link(text, false).unwrap();
     client.set_server(link.paths.clone(), Credentials::PairingCode { code: link.code });
@@ -388,7 +388,7 @@ fn reentrant_calls_queue_behind_the_drain() {
         }
     }
     let platform = Arc::new(Reenter { client: Mutex::new(None), log: Mutex::new(Vec::new()) });
-    let client = HalClient::new(platform.clone(), "Pixel".into(), false, false);
+    let client = HalClient::new(platform.clone(), "Pixel".into(), false, false, false);
     *platform.client.lock().unwrap() = Some(client.clone());
     let code = Secret::new(CODE.into());
     let paths =
@@ -418,7 +418,7 @@ fn pairing_text_is_read_by_the_protocols_rules() {
 
 /// A paired client dialling the Mac by its local address then Tailscale.
 fn dialling(fake: &Arc<Fake>) -> Arc<HalClient> {
-    let client = HalClient::new(fake.clone(), "Pixel".into(), false, false);
+    let client = HalClient::new(fake.clone(), "Pixel".into(), false, false, false);
     let paths = MacPaths {
         mac_id: MAC_ID.into(),
         tailnet: Some("mac.tail.ts.net:7841".into()),
@@ -604,7 +604,7 @@ fn a_big_upload_over_a_slow_network_goes_out_as_writes_finish() {
 /// A client paired with a Mac that grants `features`, ready for requests.
 fn paired(features: Vec<proto::Feature>) -> (Arc<Fake>, Arc<HalClient>, Mac) {
     let fake = Arc::new(Fake::default());
-    let client = HalClient::new(fake.clone(), "Pixel".into(), false, false);
+    let client = HalClient::new(fake.clone(), "Pixel".into(), false, false, false);
     let text = format!("HAL-PAIR-3 id={MAC_ID} code={CODE} ts=mac.tail.ts.net:7841");
     let link = parse_pairing_link(text, false).unwrap();
     client.set_server(link.paths.clone(), Credentials::PairingCode { code: link.code });

@@ -263,6 +263,7 @@ impl Root {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.default_global::<Modal>();
         cx.default_global::<PendingApprovals>();
+        cx.default_global::<crate::secrets::editor::Open>();
         cx.default_global::<hint::ModifierHint>();
         cx.default_global::<quit::QuitPrompt>();
         cx.default_global::<Notifications>();
@@ -297,6 +298,7 @@ impl Root {
                 cx.observe_global::<Modal>(|_, cx| cx.notify()),
                 cx.observe_global::<super::config::UiConfig>(|_, cx| cx.notify()),
                 cx.observe_global::<PendingApprovals>(|_, cx| cx.notify()),
+                cx.observe_global::<crate::secrets::editor::Open>(|_, cx| cx.notify()),
                 cx.observe_global::<hint::ModifierHint>(|_, cx| cx.notify()),
                 cx.observe_global::<quit::QuitPrompt>(|_, cx| cx.notify()),
                 cx.observe_global::<Notifications>(|_, cx| cx.notify()),
@@ -1170,6 +1172,35 @@ impl Render for Root {
                     .first()
                     .map(|q| deferred(render_approval(q, viewport)).priority(5)),
             )
+            .children(crate::secrets::editor::shown(cx).map(|editor| {
+                deferred(
+                    div()
+                        .id("secret-layer")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(viewport.width)
+                        .h(viewport.height)
+                        .occlude()
+                        .bg(gpui::rgba(0x00000066))
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.defer(crate::secrets::editor::close);
+                        })
+                        .flex()
+                        .justify_center()
+                        .pt(viewport.height * 0.14)
+                        .child(
+                            div()
+                                .h_auto()
+                                .self_start()
+                                .w((viewport.width - px(32.)).min(px(460.)))
+                                .max_h(viewport.height * 0.7)
+                                .flex()
+                                .child(editor),
+                        ),
+                )
+                .priority(5)
+            }))
             .children(window_controls(window))
     }
 }

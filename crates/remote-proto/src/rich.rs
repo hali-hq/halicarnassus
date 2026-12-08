@@ -100,6 +100,10 @@ pub enum Feature {
     /// [`Feature::DesktopViews`]**, so only to a device paired as a
     /// computer; an older host never grants it.
     HalCommands,
+    /// [`crate::ThreadSummary::secret_requests`] shown as a password box,
+    /// answered with [`crate::Request::AnswerSecret`]. Granted to any client
+    /// that asks; an older host never grants it.
+    SecretRequests,
     /// One this peer doesn't know (from a newer one): never granted.
     #[serde(other)]
     Unknown,
@@ -107,7 +111,7 @@ pub enum Feature {
 
 impl Feature {
     /// Every feature this build knows, which a host grants when asked.
-    pub const ALL: [Feature; 13] = [
+    pub const ALL: [Feature; 14] = [
         Feature::RichItems,
         Feature::ItemDetail,
         Feature::SeenApart,
@@ -121,6 +125,7 @@ impl Feature {
         Feature::ThreadArchive,
         Feature::Projectless,
         Feature::HalCommands,
+        Feature::SecretRequests,
     ];
 
     /// The features of `asked` that `known` has too, once each, in

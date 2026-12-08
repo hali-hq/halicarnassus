@@ -202,6 +202,7 @@ mod tests {
             mode: None,
             context: None,
             outbox: Vec::new(),
+            secret_requests: Vec::new(),
             archived_at: None,
             archive_gen: None,
         }

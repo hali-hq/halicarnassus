@@ -140,6 +140,10 @@ pub fn start(cx: &mut App) {
                     .filter(|decision| matches!(decision, Decision::Deny(_)));
                 let reply = match refused {
                     Some(decision) => fail(decision.reason()),
+                    // Its result would go straight to the model.
+                    None if request.tool && super::cli_secret::is_get(&request.args) => {
+                        fail(super::cli_secret::TOOL_REFUSAL)
+                    }
                     None => {
                         run(&request.args, &request.cwd, request.thread, &request.progress, cx)
                             .await
@@ -297,6 +301,20 @@ hal: drive the running Halicarnassus app.
                                     computers` lists them, for `hal thread new --cwd` there)
   hal project add <folder>          open a folder as a project, so clients can start threads in it
   hal project remove <folder|name>  close a project, archiving its threads
+  hal secret ask <NAME> --why <reason…> [--replace]
+                                    ask the user for a secret the calling thread needs (a token,
+                                    a password): a password box shows in the thread, on the
+                                    desktop and the phone. Answers `pending` at once: end your
+                                    turn, and a message says `NAME provided` or `NAME declined`.
+                                    `exists` if this project has NAME already; --replace asks
+                                    for a new value anyway. Kept per project, never in the
+                                    conversation
+  hal secret get <NAME>             print this project's secret NAME, exactly, with no newline.
+                                    Only in a shell, and only inside $(…) or into a file, never
+                                    bare (what a command prints goes into the conversation):
+                                    TOKEN=\"$(hal secret get API_TOKEN)\" some-command, or
+                                    hal secret get API_TOKEN > .secrets/token. The hal tool
+                                    refuses it
   hal call <plugin> <method> [args…]  run a plugin's own command (e.g. `hal call github-pr help`)
   hal status [id]                   plugins: state, source, which build (when, git commit, worktree), errors
   hal panels                        layouts, panels, and the kinds of reference plugins show
@@ -448,6 +466,7 @@ fn known_options(command: &str) -> &'static [&'static str] {
         "notify" => &["--body", "--level", "--open", "--key", "--kind", "--sticky"],
         // `--after` and `--cursor`: how `hal log --follow` asks for what's new.
         "log" => &["--follow", "--lines", "--disk", "--after", "--cursor"],
+        "secret" => &["--why", "--replace"],
         _ => &[],
     }
 }
@@ -522,6 +541,9 @@ async fn run(
             usage(HELP, "hal models").unwrap_or_default()
         )),
         (Some("quota"), _) => super::cli_quota::run(&args[1..], cx).await,
+        (Some("secret"), _) => {
+            super::cli_secret::run(&args[1..], cwd, thread.as_deref(), cx).await
+        }
         (Some("thread"), _) => {
             let caller = super::cli_thread::Caller::of(thread.as_deref());
             super::cli_thread::run(&args[1..], cwd, caller, progress, cx).await

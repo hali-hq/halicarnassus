@@ -251,7 +251,8 @@ struct Revs {
     unseen: bool,
     /// [`Thread::background`], as last told to plugins.
     background: bool,
-    /// [`Thread::has_unconfirmed`], as last told to plugins.
+    /// [`Thread::has_unconfirmed`] or an open secret request, as last told
+    /// to plugins: either waits on the user too.
     unconfirmed: bool,
 }
 
@@ -842,7 +843,7 @@ impl AppState {
                     unseen,
                     t.background(),
                     tokens,
-                    t.has_unconfirmed(),
+                    t.has_unconfirmed() || t.secret_requests > 0,
                 )
             });
         let entry = self.revs.entry(id.clone()).or_default();
@@ -861,7 +862,8 @@ impl AppState {
         let items_changed = items_changed || tokens;
 
         let mut events = Vec::new();
-        // A message that may have been delivered waits on the user too.
+        // A message that may have been delivered, or a secret asked for, waits
+        // on the user too.
         let had_input = !entry.pending.is_empty() || entry.unconfirmed;
         entry.unconfirmed = unconfirmed;
         if let Some(pending) = pending
@@ -2252,7 +2254,7 @@ impl AppState {
     }
 
     /// The project path a live thread belongs to.
-    fn project_of(&self, thread: &Entity<Thread>) -> Option<PathBuf> {
+    pub fn project_of(&self, thread: &Entity<Thread>) -> Option<PathBuf> {
         self.projects.iter().find(|p| p.threads.contains(thread)).map(|p| p.path.clone())
     }
 
@@ -2266,6 +2268,9 @@ impl AppState {
         thread.update(cx, |t, cx| t.interrupt(cx)).ok();
         self.revs.remove(id);
         cx.emit(AppEvent::ThreadDeleted(id.to_owned()));
+        // Its secret requests go with it (archived or deleted).
+        let gone = id.to_owned();
+        cx.defer(move |cx| crate::secrets::forget_thread(&gone, cx));
         if self.active.as_ref() == Some(&thread) {
             self.active = None;
             if self.remote_active.is_some() {

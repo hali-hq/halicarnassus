@@ -153,7 +153,7 @@ class Machine internal constructor(
     val icons: StateFlow<Map<String, SceneData>> = _icons.asStateFlow()
 
     // Debug builds also take test hosts outside the tailnet's rules (see `HalClient::new`).
-    private val client = HalClient(this, deviceName, false, BuildConfig.DEBUG)
+    private val client = HalClient(this, deviceName, false, BuildConfig.DEBUG, secretRequests = true)
     private val transport = SocketTransport(app, client, threadPrefix = "hal")
     private var started = false
 
@@ -910,6 +910,10 @@ class Machine internal constructor(
 
     suspend fun answerQuestion(thread: String, item: Long, answers: List<AnswerInfo>) =
         live { client.answerQuestion(thread, item, answers) }
+
+    /** The value goes only in this request; null declines. */
+    suspend fun answerSecret(thread: String, id: String, value: String?) =
+        live { client.answerSecret(thread, id, value) }
 
     suspend fun image(ref: String): ImageData = live { client.image(ref) }
 

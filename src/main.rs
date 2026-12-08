@@ -38,6 +38,7 @@ mod project;
 mod project_icon;
 mod remote;
 mod scratch;
+mod secrets;
 mod settings;
 mod skill_front;
 mod skills;

@@ -398,7 +398,11 @@ pub fn prompt() -> String {
          the user's: don't suggest `hal` commands or thread ids to them unless they ask about \
          it, point them to the app instead. Don't quit or \
          restart it, or rebuild or replace {}, unless the user asks: this conversation runs \
-         inside it.",
+         inside it. When you need a secret the user hasn't given you (a token, a password), \
+         run `hal secret ask NAME --why <reason>` and end your turn: a message tells you once \
+         it's provided. Then read it in a shell (the tool refuses), only inside `$(hal secret \
+         get NAME)` or with a redirect (`hal secret get NAME > file`), never bare: what a \
+         command prints goes into the conversation.",
         build(),
         app.display(),
         kind(&app),

@@ -32,6 +32,7 @@ pub mod cli;
 mod cli_log;
 mod cli_pending;
 mod cli_quota;
+pub(crate) mod cli_secret;
 mod cli_server;
 pub(crate) mod cli_thread;
 pub(crate) mod compile_cache;

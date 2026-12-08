@@ -18,7 +18,7 @@ const TOKEN: &str = "fedcba9876543210fedcba9876543210";
 const MAC_ID: &str = "0123456789abcdef";
 
 fn session() -> Session {
-    super::session("Pixel".into(), proto::Mode::Full, proto::Hosts::Strict)
+    super::session("Pixel".into(), proto::Mode::Full, proto::Hosts::Strict, false)
 }
 
 fn device() -> Credentials {

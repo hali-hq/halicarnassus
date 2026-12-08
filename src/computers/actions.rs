@@ -821,6 +821,38 @@ pub fn answer(thread: Remote, tool: &str, answer: Answer, cx: &mut App) {
     tell(thread.server, request, "answer the prompt", cx);
 }
 
+/// Secret request `id` on one of `server`'s threads, as last heard: its
+/// thread and the request.
+pub fn secret_request(server: &str, id: &str, cx: &App) -> Option<(String, proto::SecretRequest)> {
+    let threads = &super::mirror(cx)?.server(server)?.threads;
+    threads.iter().find_map(|(thread, summary)| {
+        let request = summary.secret_requests.iter().find(|r| r.id == id)?;
+        Some((thread.clone(), request.clone()))
+    })
+}
+
+/// Answer secret request `id` on `server`'s thread `thread` (none:
+/// decline), as a phone does: the value goes only to that computer, which
+/// stores it. `then` gets the computer's reason if it didn't take it.
+pub fn answer_secret(
+    server: &str,
+    thread: String,
+    id: String,
+    value: Option<String>,
+    cx: &mut App,
+    then: impl FnOnce(Result<(), String>, &mut App) + 'static,
+) {
+    let value = value.map(proto::SecretValue);
+    let request = Request::AnswerSecret { thread, secret: id, value };
+    ask(
+        server,
+        request,
+        None,
+        move |result, cx| then(result.map(drop).map_err(|e| e.to_string()), cx),
+        cx,
+    );
+}
+
 // ---- Seen, details, models -----------------------------------------------------------------
 
 /// The user looked at qualified thread `thread`: tell its computer, if its
@@ -991,6 +1023,9 @@ pub fn drained(server: &str, extra: Extra, applied: &Applied, cx: &mut App) {
             super::routing::items_changed(qualify(server, &thread), count, cx);
         }
     }
+    if !applied.threads.is_empty() {
+        crate::secrets::mirror_cards(server, cx);
+    }
     // What the lists say settles alerts first: a notification in the same
     // batch is newer than they are.
     let mut alerts = Vec::new();
@@ -1082,6 +1117,7 @@ pub fn forgotten(server: &str, cx: &mut App) {
             || key.split_once(':').is_some_and(|(_, rest)| rest.starts_with(&qualified))
     };
     crate::plugins::recent::forget(names_it, cx);
+    crate::secrets::mirror_cards(server, cx);
     let Some(acting) = acting_of(cx) else { return };
     acting.sends.forget_server(server);
     acting.models.retain(|(s, _), _| s != server);

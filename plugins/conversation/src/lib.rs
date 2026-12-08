@@ -25,6 +25,7 @@ mod images;
 mod landmarks;
 mod preview_card;
 mod remote;
+mod secret;
 mod subthreads;
 mod time;
 
@@ -389,6 +390,7 @@ impl Plugin for Conversation {
                     .size_full()
                     .flex_col()
                     .child(div().flex_1().min_h_0().child(body))
+                    .children(thread.as_deref().and_then(|t| secret::cards(t, view.width)))
                     .child(div().flex_none().child(composer))
                     .when_some(thread.as_deref(), |d, thread| {
                         d.child(place_line(thread, view.width))
@@ -803,8 +805,9 @@ impl Conversation {
             Interest::all(Topic::Mentionables),
             // The Session section's model.
             Interest::all(Topic::Models),
-            // Paired computers' state and names (header badge, offline/sync banners).
-            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL]),
+            // Paired computers' state and names (header badge, offline/sync
+            // banners), and secrets agents asked for (cards above the composer).
+            Interest::channels([hal_sdk::remote::SERVERS_CHANNEL, secret::CHANNEL]),
         ];
         if has_remote {
             // `remote_computers()` (for the `unknown` / "Not recognised" flag),
@@ -1311,6 +1314,11 @@ impl Conversation {
             }
             "open-computers" => {
                 open_settings(Some(hal_sdk::remote::REMOTE_SETTINGS));
+                return;
+            }
+            // The host's password box takes it from here.
+            "secret-open" => {
+                host::open(&format!("secret:{arg}"), host::Placement::Auto);
                 return;
             }
             "load-earlier" => {

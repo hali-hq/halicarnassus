@@ -336,6 +336,10 @@ fn summary(
         mode: Some(mode(t.mode)),
         context: t.context.as_ref().map(context),
         outbox: t.outbox.iter().map(outgoing).collect(),
+        secret_requests: crate::secrets::requests_for(&t.id, cx)
+            .into_iter()
+            .map(|r| proto::SecretRequest { id: r.id, name: r.name, why: r.why })
+            .collect(),
         archived_at: None,
         archive_gen: None,
     }
@@ -557,6 +561,7 @@ pub fn archived(entry: &ArchivedEntry) -> proto::ThreadSummary {
         mode: None,
         context: None,
         outbox: Vec::new(),
+        secret_requests: Vec::new(),
         archived_at: Some(entry.archived_at),
         archive_gen: Some(entry.archive_gen),
     }
@@ -1222,7 +1227,7 @@ pub fn needs_input(thread: &Thread, item: u64, project: &str) -> Option<proto::N
     })
 }
 
-fn title(thread: &Thread, project: &str) -> String {
+pub(super) fn title(thread: &Thread, project: &str) -> String {
     thread.title.as_ref().map_or_else(|| project.to_owned(), ToString::to_string)
 }
 

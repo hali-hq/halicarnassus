@@ -54,6 +54,9 @@ pub(super) struct Granted {
     /// Forwarded `hal` commands and replies back ([`Feature::HalCommands`],
     /// only with `desktop`).
     pub hal: bool,
+    /// Secret requests shown as a password box
+    /// ([`Feature::SecretRequests`]).
+    pub secrets: bool,
 }
 
 impl Granted {
@@ -71,6 +74,7 @@ impl Granted {
             archive: features.contains(&Feature::ThreadArchive),
             projectless: features.contains(&Feature::Projectless),
             hal: features.contains(&Feature::HalCommands),
+            secrets: features.contains(&Feature::SecretRequests),
         }
     }
 

@@ -418,6 +418,11 @@ pub fn any_input_age(cx: &App) -> Option<Duration> {
 /// moves the mouse.
 /// One quick call into the window server; it needs no permission.
 pub fn mac_input_age(cx: &App) -> Option<Duration> {
+    // Tests never read the machine's own input: whether its user happens to
+    // be typing mustn't change what they see (nobody is at it).
+    if cfg!(test) {
+        return None;
+    }
     #[cfg(target_os = "macos")]
     {
         use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};

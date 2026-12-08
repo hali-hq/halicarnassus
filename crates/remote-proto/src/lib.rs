@@ -203,6 +203,10 @@
 //!   thread here replies to the client's thread that wrote to it
 //!   ([`Event::ThreadMessage`], answered with
 //!   [`Request::ThreadMessageResult`]). Only with [`Feature::DesktopViews`].
+//! - [`Feature::SecretRequests`]: the client shows a thread's
+//!   [`ThreadSummary::secret_requests`] as a password box and answers with
+//!   [`Request::AnswerSecret`]. A client without it is told only to update
+//!   the app or answer on the desktop.
 //!
 //! # Archived threads
 //!
@@ -515,6 +519,17 @@ pub enum Request {
     /// Answer the questions on a tool item ([`Tool::questions`]): one per
     /// question, the chosen labels joined with ", " (or the user's own words).
     AnswerQuestion { thread: String, item: u64, answers: Vec<Answer> },
+    /// Answer a [`SecretRequest`] (`secret`: its [`SecretRequest::id`]) on
+    /// `thread`: the
+    /// value the user pasted, or none to decline. Answered with
+    /// [`Response::Done`], or an error if it was answered already or
+    /// couldn't be stored (the request stays open then).
+    AnswerSecret {
+        thread: String,
+        secret: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        value: Option<SecretValue>,
+    },
     /// An image's bytes. Answered with [`Response::Image`].
     Image { image: ImageRef },
     /// Hand the host an image to attach to a later [`Request::Send`] or
@@ -1433,6 +1448,29 @@ pub enum WorktreeStatus {
     Unknown,
 }
 
+/// A secret an agent asked the user for, waiting on an answer
+/// ([`ThreadSummary::secret_requests`]). Never holds the value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretRequest {
+    /// What [`Request::AnswerSecret`] names.
+    pub id: String,
+    /// The secret's name (`API_TOKEN`).
+    pub name: String,
+    /// Why the agent needs it, in its words.
+    pub why: String,
+}
+
+/// A secret's value, kept out of `Debug` output (and so out of logs).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretValue(pub String);
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretValue(<hidden>)")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {
     pub id: String,
@@ -1521,6 +1559,10 @@ pub struct ThreadSummary {
     /// steering not yet read by the agent). Empty from an older Mac.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outbox: Vec<Outgoing>,
+    /// Secrets an agent asked the user for (`hal secret ask`), oldest
+    /// first. Empty from an older host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_requests: Vec<SecretRequest>,
     /// When it was archived (Unix seconds): only in
     /// [`Response::Archived`]'s list. None for a live thread, and from an
     /// older host.

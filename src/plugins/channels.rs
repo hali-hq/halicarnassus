@@ -425,6 +425,23 @@ pub fn announce(plugin: &str, cx: &mut App) {
     changed(names, 1, None, cx);
 }
 
+/// Publish `value` on `channel` as the host's own, for `key` (empty:
+/// withdraw it), seen everywhere, and tell readers. For what the host has
+/// for plugins to draw without a host function of its own (secret
+/// requests).
+pub fn host_publish(channel: &str, key: &str, value: &str, cx: &mut App) {
+    let store = &mut cx.default_global::<Channels>().store;
+    store.adopt(HOST, 0, Visibility::App);
+    match store.publish(HOST, 0, channel, key, value) {
+        Ok(true) => host_changed(channel, cx),
+        Ok(false) => {}
+        Err(why) => log!("[channels] the host's value on {channel} was refused: {why}"),
+    }
+}
+
+/// Whose values [`host_publish`] keeps: no plugin's id.
+const HOST: &str = "hal.host";
+
 /// Something the host itself says on channel `name` changed (it has no
 /// values; `channel-changed` is the news): tell those who listen, a frame
 /// from now.

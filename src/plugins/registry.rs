@@ -3591,6 +3591,9 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 super::view::scroll_to_child(plugin_id, id, child, cx)
             }
             Effect::ScrollToNode(id) => super::view::scroll_to_node(plugin_id, id, cx),
+            Effect::Open(ref reference, _) if let Some(id) = reference.strip_prefix("secret:") => {
+                crate::secrets::editor::open(id, cx);
+            }
             Effect::Open(reference, placement) => {
                 let how = match placement {
                     t::Placement::Auto => None,

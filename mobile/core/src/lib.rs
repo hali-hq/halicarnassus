@@ -247,19 +247,22 @@ impl HalClient {
     /// `notifications_only`: a background connection that gets only
     /// notifications. `any_host`: debug builds only, as for
     /// [`parse_pairing_link`]: also accept Tailscale names outside `.ts.net`
-    /// from the Mac.
-    #[uniffi::constructor]
+    /// from the Mac. `secret_requests`: the app shows a thread's secret
+    /// requests as a password box (else the Mac tells the user to update it
+    /// or answer on the desktop).
+    #[uniffi::constructor(default(secret_requests = false))]
     pub fn new(
         platform: Arc<dyn Platform>,
         device_name: String,
         notifications_only: bool,
         any_host: bool,
+        secret_requests: bool,
     ) -> Arc<Self> {
         let mode = if notifications_only { proto::Mode::Notifications } else { proto::Mode::Full };
         let hosts = if any_host { proto::Hosts::Any } else { proto::Hosts::Strict };
         Arc::new(HalClient {
             state: Mutex::new(State {
-                client: Client::new(session::session(device_name, mode, hosts)),
+                client: Client::new(session::session(device_name, mode, hosts, secret_requests)),
                 draining: false,
             }),
             platform,
@@ -586,6 +589,18 @@ impl HalClient {
         let item = u64::try_from(item).map_err(|_| ClientError::Unexpected)?;
         let answers = answers.into_iter().map(Into::into).collect();
         self.done(Request::AnswerQuestion { thread, item, answers }).await
+    }
+
+    /// Answer a secret request on `thread` with the value the user pasted,
+    /// or none to decline. The value goes only in this request.
+    pub async fn answer_secret(
+        &self,
+        thread: String,
+        id: String,
+        value: Option<String>,
+    ) -> Result<(), ClientError> {
+        let value = value.map(proto::SecretValue);
+        self.done(Request::AnswerSecret { thread, secret: id, value }).await
     }
 
     /// An image's bytes (an attachment, a project's icon, a web picture a

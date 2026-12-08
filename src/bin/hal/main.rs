@@ -75,6 +75,14 @@ fn main() -> ExitCode {
         return remote_pair::run();
     }
     match ask(&args) {
+        // A secret, exactly: no newline added.
+        Ok((true, output)) if is_secret_get(&args) => {
+            let mut out = std::io::stdout();
+            match out.write_all(output.as_bytes()).and_then(|()| out.flush()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(_) => ExitCode::FAILURE,
+            }
+        }
         Ok((true, output)) => {
             if !output.is_empty() {
                 println!("{output}");
@@ -104,6 +112,11 @@ pub fn ask(args: &[String]) -> Result<(bool, String), String> {
 /// rules for `hal` commands (it refuses what they deny).
 pub fn ask_as_tool(args: &[String]) -> Result<(bool, String), String> {
     ask_at(&socket(), args, true)
+}
+
+/// `hal secret get …`: its output is a secret's value, kept exactly as it is.
+pub fn is_secret_get(args: &[String]) -> bool {
+    matches!(args, [secret, get, ..] if secret == "secret" && get == "get")
 }
 
 /// How often `hal log --follow` asks for new lines.
@@ -299,7 +312,9 @@ fn exchange(socket: &Path, args: &[String], tool: bool) -> Exchange {
             waiting = Some((thread.to_owned(), timeout, output));
             continue;
         }
-        let output = reply["output"].as_str().unwrap_or_default().trim_end().to_owned();
+        let output = reply["output"].as_str().unwrap_or_default();
+        let output =
+            if is_secret_get(args) { output.to_owned() } else { output.trim_end().to_owned() };
         if reply["shutdown"].as_bool() == Some(true) {
             return Exchange::Dropped { waiting, why: output };
         }

@@ -40,7 +40,7 @@ internal class NotificationClient(
     val hostId: String get() = pairing.paths.macId
     val hostName: String get() = pairing.hostName
 
-    private val client = HalClient(this, deviceName, true, BuildConfig.DEBUG)
+    private val client = HalClient(this, deviceName, true, BuildConfig.DEBUG, secretRequests = true)
     private val transport = SocketTransport(
         app,
         client,

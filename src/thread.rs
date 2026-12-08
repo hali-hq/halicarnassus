@@ -790,6 +790,10 @@ pub struct Thread {
     /// A turn ended that the user hasn't looked at yet (see
     /// [`Thread::set_finished_unseen`]).
     finished_unseen: bool,
+    /// Secrets its agent asked for that the user hasn't answered
+    /// ([`crate::secrets`]): it waits on the user meanwhile. Not saved: the
+    /// requests aren't either.
+    pub secret_requests: usize,
     /// Running in the background: finished/error alerts and unseen badges are
     /// muted, while needs-input prompts still alert and direct user messages
     /// move it back to the foreground.
@@ -1134,6 +1138,7 @@ impl Thread {
             compactions: 0,
             tasks: Tasks::default(),
             finished_unseen: false,
+            secret_requests: 0,
             background: false,
             context_poll: ContextPoll::default(),
             claude_config_dir: None,
@@ -1956,11 +1961,11 @@ impl Thread {
         self.pending_prompts().next().is_some()
     }
 
-    /// Waiting on the user: a permission prompt or question, or a queued
-    /// message that may have been delivered (the queue waits behind it until
-    /// the user sends it again or removes it).
+    /// Waiting on the user: a permission prompt or question, a secret its
+    /// agent asked for, or a queued message that may have been delivered (the
+    /// queue waits behind it until the user sends it again or removes it).
     pub fn needs_user(&self) -> bool {
-        self.has_unconfirmed() || self.has_pending_permission()
+        self.has_unconfirmed() || self.secret_requests > 0 || self.has_pending_permission()
     }
 
     /// Whether the newest pending prompt is an `AskUserQuestion` card rather

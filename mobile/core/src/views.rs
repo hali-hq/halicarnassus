@@ -158,6 +158,19 @@ pub struct ThreadInfo {
     /// Swift.
     #[uniffi(default = None)]
     pub archive_gen: Option<u64>,
+    /// Secrets its agent asked for, oldest first: each a password box in
+    /// the thread, answered with [`crate::HalClient::answer_secret`]. Empty
+    /// from an older Mac; defaults to empty in Kotlin and Swift.
+    #[uniffi(default = [])]
+    pub secret_requests: Vec<SecretRequestInfo>,
+}
+
+/// A secret an agent asked the user for: its name and why. Never the value.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SecretRequestInfo {
+    pub id: String,
+    pub name: String,
+    pub why: String,
 }
 
 /// How a thread's worktree branch stands against its repository's default
@@ -272,6 +285,11 @@ impl From<proto::ThreadSummary> for ThreadInfo {
             outbox: t.outbox.into_iter().filter_map(OutgoingMessage::from_wire).collect(),
             archived_at: t.archived_at.map(to_i64),
             archive_gen: t.archive_gen,
+            secret_requests: t
+                .secret_requests
+                .into_iter()
+                .map(|r| SecretRequestInfo { id: r.id, name: r.name, why: r.why })
+                .collect(),
         }
     }
 }

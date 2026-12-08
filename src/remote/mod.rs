@@ -52,6 +52,8 @@ pub fn terminal_counters(cx: &App) -> Vec<serde_json::Value> {
 #[cfg(test)]
 mod projectless_tests;
 #[cfg(test)]
+mod secret_tests;
+#[cfg(test)]
 mod terminals_bench;
 mod view_nodes;
 mod view_pace;
@@ -2758,6 +2760,21 @@ fn broadcast_withdraw(thread_id: &str, cx: &App) {
     }
 }
 
+/// An agent asked the user for a secret on `thread_id` ([`crate::secrets`]):
+/// alert those that would hear of a prompt there ([`alert`]).
+pub fn secret_requested(thread_id: &str, cx: &App) {
+    if cx.has_global::<Remote>() {
+        alert(thread_id, None, cx);
+    }
+}
+
+/// A secret request on `thread_id` was answered: take its alert back.
+pub fn secret_settled(thread_id: &str, cx: &App) {
+    if cx.has_global::<Remote>() {
+        broadcast_withdraw(thread_id, cx);
+    }
+}
+
 /// Which [`AppEvent`]s may post or withdraw a phone notification.
 fn wants_notify_event(event: &AppEvent) -> bool {
     matches!(
@@ -2802,7 +2819,15 @@ fn notify(event: &AppEvent, cx: &mut App) {
         }
         _ => return,
     };
-    let state = state.read(cx);
+    alert(thread_id, item, cx);
+}
+
+/// Alert those that hear of `thread_id`'s news: of prompt `item`, else that
+/// its turn finished, or (while it waits on a secret) the fixed "Secret
+/// requested", never the secret's name or reason. An app that can't show the
+/// request ([`proto::Feature::SecretRequests`]) is told where to answer it.
+fn alert(thread_id: &str, item: Option<u64>, cx: &App) {
+    let state = app_state::get(cx).read(cx);
     let Some(project) = (state.projects.iter().chain([&state.projectless]))
         .find(|p| p.threads.iter().any(|t| t.read(cx).id == thread_id))
     else {
@@ -2822,6 +2847,23 @@ fn notify(event: &AppEvent, cx: &mut App) {
         |c: &Conn| hears_alert(c.granted, phones) && (!projectless || c.granted.projectless);
     let conns = &cx.global::<Remote>().conns;
     if !conns.values().any(hears) {
+        return;
+    }
+    let secret = item.is_none() && !crate::secrets::requests_for(thread_id, cx).is_empty();
+    if secret {
+        for conn in conns.values().filter(|c| hears(c)) {
+            let body = if conn.granted.secrets {
+                "Secret requested"
+            } else {
+                "Secret requested. Update the app to answer it here, or answer on the desktop."
+            };
+            conn.out.send(&ServerMessage::Event(proto::Event::Notify(proto::Notification {
+                thread: thread_id.to_owned(),
+                kind: proto::NotificationKind::NeedsInput,
+                title: convert::title(thread, &project.name),
+                body: body.to_owned(),
+            })));
+        }
         return;
     }
     let notification = match item {
@@ -3327,6 +3369,11 @@ async fn answer(
                     Ok(Response::Done)
                 })
             })
+        }
+        Request::AnswerSecret { thread, secret, value } => {
+            cx.update(|cx| allowed(conn, &device, cx))?;
+            crate::secrets::answer(&thread, &secret, value.map(|v| v.0), cx).await?;
+            Ok(Response::Done)
         }
         Request::AnswerQuestion { thread, item, answers } => {
             let entity = loaded(conn, &thread, cx).await?;
