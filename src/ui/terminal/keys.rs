@@ -34,6 +34,46 @@ pub fn from_wire(m: wire::Modifiers) -> Modifiers {
     }
 }
 
+/// A terminal's clipboard keys.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Clip {
+    /// Copy the selection. `always`: even with none, the key is the
+    /// terminal's (else it goes on: ⌘C to the app, Ctrl+C as ^C).
+    Copy {
+        always: bool,
+    },
+    Paste,
+}
+
+/// Whether `keystroke` is a clipboard key in a terminal. On the Mac ⌘C and
+/// ⌘V. Elsewhere as in Windows Terminal: Ctrl+C copies a selection (and
+/// without one is ^C), Ctrl+V pastes, and so do Ctrl+Shift+C and V.
+pub fn clipboard(keystroke: &Keystroke) -> Option<Clip> {
+    let m = &keystroke.modifiers;
+    let key = keystroke.key.to_ascii_lowercase();
+    if m.alt || m.function {
+        return None;
+    }
+    if cfg!(target_os = "macos") {
+        if !m.platform || m.control || m.shift {
+            return None;
+        }
+        return match key.as_str() {
+            "c" => Some(Clip::Copy { always: false }),
+            "v" => Some(Clip::Paste),
+            _ => None,
+        };
+    }
+    if !m.control || m.platform {
+        return None;
+    }
+    match key.as_str() {
+        "c" => Some(Clip::Copy { always: m.shift }),
+        "v" => Some(Clip::Paste),
+        _ => None,
+    }
+}
+
 /// The bytes for `keystroke`, or `None` if it isn't a terminal key (plain
 /// text, ⌘ shortcuts, unbound ctrl combinations like the app's ctrl-`).
 pub fn to_esc(
@@ -241,6 +281,27 @@ mod tests {
 
     fn n(keys: &str) -> Option<String> {
         esc(keys, TermMode::NONE)
+    }
+
+    #[test]
+    fn clipboard_keys_follow_the_platform() {
+        fn clip(keys: &'static str) -> Option<Clip> {
+            clipboard(&Keystroke::parse(keys).unwrap())
+        }
+        let copy = |always| Some(Clip::Copy { always });
+        if cfg!(target_os = "macos") {
+            assert_eq!(clip("cmd-c"), copy(false));
+            assert_eq!(clip("cmd-v"), Some(Clip::Paste));
+            assert_eq!(clip("ctrl-c"), None, "^C");
+            assert_eq!(clip("cmd-shift-c"), None);
+        } else {
+            assert_eq!(clip("ctrl-c"), copy(false), "^C without a selection");
+            assert_eq!(clip("ctrl-shift-c"), copy(true));
+            assert_eq!(clip("ctrl-v"), Some(Clip::Paste));
+            assert_eq!(clip("ctrl-shift-v"), Some(Clip::Paste));
+            assert_eq!(clip("ctrl-a"), None);
+            assert_eq!(clip("ctrl-alt-c"), None);
+        }
     }
 
     #[test]

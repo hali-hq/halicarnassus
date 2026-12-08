@@ -332,22 +332,28 @@ impl RemoteTerminalView {
     }
 
     fn keystroke(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        match keys::clipboard(keystroke) {
+            Some(keys::Clip::Paste) => {
+                self.paste(cx);
+                return true;
+            }
+            Some(keys::Clip::Copy { always }) => {
+                match self.selection_text().filter(|s| !s.is_empty()) {
+                    Some(text) => {
+                        crate::dev_terminals::write_clipboard(text, cx);
+                        return true;
+                    }
+                    None if always => return true,
+                    // ⌘C goes on to the app; Ctrl+C to the program, as ^C.
+                    None if keystroke.modifiers.platform => return false,
+                    None => {}
+                }
+            }
+            None => {}
+        }
         let m = &keystroke.modifiers;
         if m.platform && !(m.control || m.alt || m.shift) {
             match keystroke.key.as_str() {
-                "v" => {
-                    self.paste(cx);
-                    return true;
-                }
-                "c" => {
-                    return match self.selection_text().filter(|s| !s.is_empty()) {
-                        Some(text) => {
-                            crate::dev_terminals::write_clipboard(text, cx);
-                            true
-                        }
-                        None => false,
-                    };
-                }
                 "up" | "down" => {
                     self.scroll = if keystroke.key == "up" { self.history_len() } else { 0 };
                     cx.notify();

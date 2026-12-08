@@ -61,6 +61,15 @@ pub fn cell_size(font_size: Pixels, window: &Window) -> (Pixels, Pixels) {
     let font_id = text_system.resolve_font(&font());
     let width =
         text_system.advance(font_id, font_size, 'm').map(|s| s.width).unwrap_or(font_size * 0.6);
+    // Off the Mac, columns on whole device pixels: at 1x a 7.5 px cell puts
+    // the cursor over the glyph before it on odd columns. (On the Mac's
+    // Retina screens it's sharp as it is, and snapping would move columns.)
+    let width = if cfg!(target_os = "macos") {
+        width
+    } else {
+        let scale = window.scale_factor();
+        px((f32::from(width) * scale).round() / scale)
+    };
     // Whole pixels, so rows don't drift.
     (width, (font_size * LINE_HEIGHT).round())
 }

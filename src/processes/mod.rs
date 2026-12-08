@@ -21,6 +21,8 @@
 //!   or started from a setting it changed, it would run commands a thread's
 //!   Bash rules may not allow.
 
+#[cfg(windows)]
+mod conpty;
 pub mod grants;
 mod registry;
 pub(crate) mod ring;

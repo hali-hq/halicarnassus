@@ -64,7 +64,8 @@ fn connect(conn: u64, computer: bool, cx: &mut App) -> (Receiver<Out>, String) {
 /// A PTY process `id` of `plugin` that stays up a while.
 fn pty(plugin: &str, id: &str) {
     let opts = t::SpawnOptions {
-        command: vec!["sleep".into(), "30".into()],
+        // Through `sh`: Windows has no `sleep` on its PATH.
+        command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
         cwd: std::env::temp_dir().display().to_string(),
         env: Vec::new(),
         pty: Some((10, 40)),
@@ -74,7 +75,8 @@ fn pty(plugin: &str, id: &str) {
 
 fn piped(plugin: &str, id: &str) {
     let opts = t::SpawnOptions {
-        command: vec!["sleep".into(), "30".into()],
+        // Through `sh`: Windows has no `sleep` on its PATH.
+        command: vec!["sh".into(), "-c".into(), "sleep 30".into()],
         cwd: std::env::temp_dir().display().to_string(),
         env: Vec::new(),
         pty: None,

@@ -4,7 +4,6 @@
 
 use std::{
     collections::HashMap,
-    io::Read as _,
     path::PathBuf,
     process::Command,
     sync::{
@@ -65,7 +64,14 @@ struct Proc {
     cwd: String,
     started_at: u64,
     pid: i32,
+    /// On a PTY (a pseudoconsole on Windows).
+    pty: bool,
+    /// Its pseudoconsole's size (rows, cols) as last set, which outlives the
+    /// pseudoconsole (Unix asks the PTY).
+    #[cfg(windows)]
+    size: Mutex<(u16, u16)>,
     /// The PTY master (for resizing and finding the foreground job), if any.
+    /// Windows keeps its pseudoconsole with the process (`sys::resize_console`).
     master: Option<OwnedFd>,
     /// Our own copy of the reader thread's descriptor, handed to the next build. A copy, so
     /// it stays open (and its number ours) after the reader ends and closes its own.
@@ -300,7 +306,7 @@ impl Registry {
     }
 
     pub fn is_pty(&self, plugin: &str, id: &str) -> Option<bool> {
-        self.get(plugin, id).map(|p| p.master.is_some())
+        self.get(plugin, id).map(|p| p.pty)
     }
 
     pub fn read(&self, plugin: &str, id: &str, offset: u64, max_bytes: usize) -> Option<Chunk> {
@@ -434,8 +440,8 @@ impl Registry {
         let proc = self.get(plugin, id)?;
         let term = proc.shared.term.as_ref()?;
         let (result, apply) = term.arbitrate(f);
-        if let (Some(apply), Some(master)) = (apply, &proc.master) {
-            set_winsize(master.as_raw_fd(), apply.size.rows, apply.size.cols);
+        if let Some(apply) = apply {
+            proc.set_size(apply.size.rows, apply.size.cols);
         }
         Some(result)
     }
@@ -459,7 +465,7 @@ impl Registry {
     pub fn close_stdin(&self, plugin: &str, id: &str) {
         let Some(proc) = self.get(plugin, id) else { return };
         let input = super::lock(&proc.shared.input).clone();
-        if proc.master.is_some() {
+        if proc.pty {
             if let Some(lanes) = input {
                 // Busy: the ^D is dropped, as a key would be.
                 lanes.user(&[0x04]).ok();
@@ -474,8 +480,7 @@ impl Registry {
 
     /// The PTY's size as last set (rows, cols), if it's on a PTY.
     pub fn pty_size(&self, plugin: &str, id: &str) -> Option<(u16, u16)> {
-        let proc = self.get(plugin, id)?;
-        winsize_of(proc.master.as_ref()?.as_raw_fd())
+        self.get(plugin, id)?.size()
     }
 
     /// A plugin's own resize (`process-resize`). A terminal's size is its
@@ -489,9 +494,7 @@ impl Registry {
             self.size_prefer(plugin, id, Side::Local, pref);
             return;
         }
-        if let Some(master) = &proc.master {
-            set_winsize(master.as_raw_fd(), rows, cols);
-        }
+        proc.set_size(rows, cols);
     }
 
     /// Send `signal`, or by default SIGTERM (and SIGHUP on a PTY, which
@@ -662,7 +665,7 @@ impl Proc {
             id,
             command: self.command.clone(),
             cwd: self.cwd.clone(),
-            pty: self.master.is_some(),
+            pty: self.pty,
             running: out.exit.is_none(),
             exit_code: out.exit.flatten(),
             output_len: out.ring.end(),
@@ -695,8 +698,29 @@ impl Proc {
         }
     }
 
+    /// Resize its PTY, if it's on one.
+    fn set_size(&self, rows: u16, cols: u16) {
+        #[cfg(unix)]
+        if let Some(master) = &self.master {
+            set_winsize(master.as_raw_fd(), rows, cols);
+        }
+        #[cfg(windows)]
+        if self.pty {
+            *super::lock(&self.size) = (rows, cols);
+            sys::resize_console(self.pid, rows, cols);
+        }
+    }
+
+    /// Its PTY's size as last set (rows, cols), if it's on one.
+    fn size(&self) -> Option<(u16, u16)> {
+        #[cfg(unix)]
+        return winsize_of(self.master.as_ref()?.as_raw_fd());
+        #[cfg(windows)]
+        return self.pty.then(|| *super::lock(&self.size));
+    }
+
     fn signal_terminate(&self) {
-        if self.master.is_some() {
+        if self.pty {
             self.signal(sys::SIGHUP);
         }
         self.signal(sys::SIGTERM);
@@ -732,18 +756,7 @@ fn start(
     palette: &Palette,
     notify: Notifier,
 ) -> Result<Proc, String> {
-    let command = if opts.command.is_empty() {
-        let shell = std::env::var("SHELL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            // A Linux server may have no zsh (and a service no SHELL).
-            .unwrap_or_else(|| {
-                if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" }.into()
-            });
-        vec![shell, "-l".into()]
-    } else {
-        opts.command.clone()
-    };
+    let command = if opts.command.is_empty() { default_shell() } else { opts.command.clone() };
     let cwd = if opts.cwd.is_empty() {
         crate::locations::home().unwrap_or_else(|| PathBuf::from("/"))
     } else {
@@ -799,10 +812,8 @@ fn start(
         notify,
     });
 
-    let (child, output, input, master) = spawn(cmd, opts.pty).map_err(describe)?;
-    let pid = child.id() as i32;
     // Tracked by pid from here on (so a later build can take it over).
-    drop(child);
+    let (pid, output, input, master) = spawn(cmd, opts.pty).map_err(describe)?;
     let started_at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let program = command[0].clone();
     let describe = |err: std::io::Error| format!("Couldn't start {program}: {err}");
@@ -814,6 +825,9 @@ fn start(
             pid,
             out_fd: output.try_clone().map_err(describe)?.into(),
             in_fd: input.as_raw_fd(),
+            pty: opts.pty.is_some(),
+            #[cfg(windows)]
+            size: Mutex::new(opts.pty.unwrap_or((24, 80))),
             master,
             shared,
         },
@@ -825,13 +839,31 @@ fn start(
     .map_err(describe)
 }
 
-/// Start `cmd`, on a new PTY of `pty`'s size or with piped stdio (stdout and
-/// stderr on one pipe): the child, its output and input, and the PTY's master.
+/// A terminal's shell when the plugin names none: the user's login shell.
 #[cfg(unix)]
+fn default_shell() -> Vec<String> {
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        // A Linux server may have no zsh (and a service no SHELL).
+        .unwrap_or_else(|| if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" }.into());
+    vec![shell, "-l".into()]
+}
+
+/// On Windows, PowerShell.
+#[cfg(windows)]
+fn default_shell() -> Vec<String> {
+    vec![sys::default_shell()]
+}
+
+/// Start `cmd`, on a new PTY of `pty`'s size or with piped stdio (stdout and
+/// stderr on one pipe): its pid, its output and input, and the PTY's master.
+#[cfg(unix)]
+#[expect(clippy::cast_possible_wrap, reason = "process ids fit in 31 bits")]
 fn spawn(
     mut cmd: Command,
     pty: Option<(u16, u16)>,
-) -> std::io::Result<(std::process::Child, std::fs::File, std::fs::File, Option<OwnedFd>)> {
+) -> std::io::Result<(i32, std::fs::File, std::fs::File, Option<OwnedFd>)> {
     use std::{os::unix::process::CommandExt as _, process::Stdio};
     Ok(match pty {
         Some((rows, cols)) => {
@@ -858,7 +890,7 @@ fn spawn(
             drop(cmd);
             let reader = std::fs::File::from(master.try_clone()?);
             let writer = std::fs::File::from(master.try_clone()?);
-            (child, reader, writer, Some(master))
+            (child.id() as i32, reader, writer, Some(master))
         }
         None => {
             // stdout and stderr share one pipe: one stream, in order.
@@ -868,7 +900,7 @@ fn spawn(
             drop(cmd);
             let stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("no stdin"))?;
             (
-                child,
+                child.id() as i32,
                 std::fs::File::from(OwnedFd::from(reader)),
                 std::fs::File::from(OwnedFd::from(stdin)),
                 None,
@@ -877,16 +909,20 @@ fn spawn(
     })
 }
 
-/// On Windows only piped (terminals come with ConPTY): in a job of its own
-/// (see `sys::track`), so stopping it ends everything it started.
+/// On Windows a terminal runs on a pseudoconsole (see `conpty`). Either
+/// way it's in a job of its own (see `sys::track`), so stopping it ends
+/// everything it started.
 #[cfg(windows)]
 fn spawn(
     mut cmd: Command,
     pty: Option<(u16, u16)>,
-) -> std::io::Result<(std::process::Child, std::fs::File, std::fs::File, Option<OwnedFd>)> {
-    use std::{os::windows::process::CommandExt as _, process::Stdio};
-    if pty.is_some() {
-        return Err(sys::unsupported());
+) -> std::io::Result<(i32, std::fs::File, std::fs::File, Option<OwnedFd>)> {
+    use std::{
+        os::windows::io::AsHandle as _, os::windows::process::CommandExt as _, process::Stdio,
+    };
+    if let Some((rows, cols)) = pty {
+        let (pid, output, input) = super::conpty::spawn(&cmd, rows, cols)?;
+        return Ok((pid, output, input, None));
     }
     // stdout and stderr share one pipe: one stream, in order.
     let (reader, writer) = std::io::pipe()?;
@@ -896,14 +932,17 @@ fn spawn(
         .creation_flags(sys::CREATION_FLAGS);
     let mut child = cmd.spawn()?;
     drop(cmd);
-    if let Err(err) = sys::track(&child) {
+    let process = child.as_handle().try_clone_to_owned()?;
+    if let Err(err) = sys::track(process, child.id(), None, None) {
         let _ = child.kill();
         let _ = child.wait();
         return Err(err);
     }
     let stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("no stdin"))?;
+    #[expect(clippy::cast_possible_wrap, reason = "process ids fit in 31 bits")]
+    let pid = child.id() as i32;
     Ok((
-        child,
+        pid,
         std::fs::File::from(OwnedFd::from(reader)),
         std::fs::File::from(OwnedFd::from(stdin)),
         None,
@@ -977,6 +1016,9 @@ fn adopt_one(
             pid: h.pid,
             out_fd: output.try_clone()?.into(),
             in_fd: h.in_fd.unwrap_or(-1),
+            pty: master.is_some(),
+            #[cfg(windows)]
+            size: Mutex::new((24, 80)),
             master,
             shared,
         },
@@ -1052,7 +1094,7 @@ fn run(
     reaped: Option<Option<i32>>,
     core: Option<NewCore>,
 ) -> std::io::Result<Proc> {
-    let is_pty = proc.master.is_some();
+    let is_pty = proc.pty;
     // The writer (and its reply lane) first: the core answers queries from
     // the first output on.
     if let Some(input) = input {
@@ -1075,9 +1117,13 @@ fn run(
         }
         _ => None,
     };
+    #[cfg(unix)]
+    let (fd, output) = (output.as_raw_fd(), output);
+    #[cfg(windows)]
+    let (fd, output) = (-1, proc.shared.wake.pump(output)?);
     std::thread::Builder::new().name("process-out".into()).spawn(move || {
         let reader_term = reader_core.map(|(core, shared)| core.build(&shared));
-        read_output(output, is_pty, &reader_shared, &done_tx, reader_term);
+        read_output(output, fd, is_pty, &reader_shared, &done_tx, reader_term);
     })?;
 
     let waiter_shared = proc.shared.clone();
@@ -1103,6 +1149,12 @@ fn run(
                 }
             },
         };
+        // Nothing else will write to a pseudoconsole, which holds the output
+        // open until it's closed: close it, so the reader sees the end.
+        #[cfg(windows)]
+        if zombie && !group_has_others(pid, &mut None) {
+            sys::close_console(pid);
+        }
         // Let the reader catch the last output first, unless something
         // (a background job) keeps the stream open.
         let _ = done_rx.recv_timeout(DRAIN_WAIT);
@@ -1284,15 +1336,15 @@ fn reply(shared: &Shared, data: &[u8]) -> bool {
     input.is_some_and(|input| input.reply(data))
 }
 
+/// Read the output, `fd` (polled beside the wake on Unix), until it ends.
 fn read_output(
-    mut output: std::fs::File,
+    mut output: impl std::io::Read,
+    fd: RawFd,
     is_pty: bool,
     shared: &Shared,
     done: &mpsc::Sender<()>,
     mut term: Option<ReaderTerm>,
 ) {
-    let fd = output.as_raw_fd();
-    let wake = shared.wake.fd();
     let mut buf = vec![0u8; 64 * 1024];
     let mut publish_in = None;
     // Answers are being dropped (logged once a run).
@@ -1314,7 +1366,7 @@ fn read_output(
         // Quiet output is waited on for as long as it's quiet: whatever else
         // needs the reader wakes it.
         let timeout = term.as_ref().and_then(|t| t.timeout(publish_in));
-        let (readable, woken) = match poll_two(fd, Some(wake), timeout) {
+        let (readable, woken) = match poll_two(fd, &shared.wake, timeout) {
             Ok(ready) => ready,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
@@ -1380,34 +1432,25 @@ fn read_output(
 /// (output) or `wake` to be readable. Returns which are (EOF and errors
 /// count as readable).
 #[cfg(unix)]
-fn poll_two(
-    fd: RawFd,
-    wake: Option<RawFd>,
-    timeout: Option<Duration>,
-) -> std::io::Result<(bool, bool)> {
+fn poll_two(fd: RawFd, wake: &Wake, timeout: Option<Duration>) -> std::io::Result<(bool, bool)> {
     let mut fds = [
         libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
-        libc::pollfd { fd: wake.unwrap_or(-1), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: wake.fd(), events: libc::POLLIN, revents: 0 },
     ];
-    let count: libc::nfds_t = if wake.is_some() { 2 } else { 1 };
     let ms = timeout.map_or(-1, |t| i32::try_from(t.as_millis()).unwrap_or(i32::MAX));
-    // SAFETY: `count` valid pollfds.
-    match unsafe { libc::poll(fds.as_mut_ptr(), count, ms) } {
+    // SAFETY: two valid pollfds.
+    match unsafe { libc::poll(fds.as_mut_ptr(), 2, ms) } {
         -1 => Err(std::io::Error::last_os_error()),
         0 => Ok((false, false)),
-        _ => Ok((fds[0].revents != 0, wake.is_some() && fds[1].revents != 0)),
+        _ => Ok((fds[0].revents != 0, fds[1].revents != 0)),
     }
 }
 
-/// On Windows only piped processes run, whose reader has nothing but its
-/// output to wait for: it blocks in the read.
+/// On Windows the output comes through the wake (see `Wake::pump`).
 #[cfg(windows)]
-fn poll_two(
-    _fd: RawFd,
-    _wake: Option<RawFd>,
-    _timeout: Option<Duration>,
-) -> std::io::Result<(bool, bool)> {
-    Ok((true, false))
+#[expect(clippy::unnecessary_wraps, reason = "as on Unix")]
+fn poll_two(_fd: RawFd, wake: &Wake, timeout: Option<Duration>) -> std::io::Result<(bool, bool)> {
+    Ok(wake.poll(timeout))
 }
 
 /// A new PTY pair at the given size. Both ends are close-on-exec, so only
@@ -1461,9 +1504,6 @@ fn set_winsize(fd: libc::c_int, rows: u16, cols: u16) {
 fn winsize_of(_fd: RawFd) -> Option<(u16, u16)> {
     None
 }
-
-#[cfg(windows)]
-fn set_winsize(_fd: RawFd, _rows: u16, _cols: u16) {}
 
 #[cfg(test)]
 mod tests {
@@ -2113,5 +2153,50 @@ mod tests {
         r.forget("p", "s");
         std::thread::sleep(Duration::from_secs(4));
         assert!(!path.exists(), "the background job outlived being forgotten");
+    }
+
+    /// A terminal runs on a pseudoconsole: its output, its exit code.
+    #[cfg(windows)]
+    #[test]
+    fn a_terminal_runs_on_a_pseudoconsole() {
+        let (r, _) = registry();
+        r.spawn("p", "t", opts(&["cmd.exe", "/c", "echo pty-ok"], Some((24, 80)))).unwrap();
+        let info = wait_exit(&r, "p", "t");
+        assert!(info.pty);
+        assert_eq!(info.exit_code, Some(0));
+        // Reported once its output has ended, not after a wait.
+        assert!(all_output(&r, "p", "t").contains("pty-ok"));
+        assert_eq!(r.pty_size("p", "t"), Some((24, 80)), "an exited terminal keeps its size");
+    }
+
+    /// PowerShell by default; a resize reaches it.
+    #[cfg(windows)]
+    #[test]
+    fn a_terminal_runs_powershell_and_resizes() {
+        let (r, _) = registry();
+        r.spawn("p", "t", opts(&[], Some((24, 80)))).unwrap();
+        r.resize("p", "t", 40, 123);
+        assert_eq!(r.pty_size("p", "t"), Some((40, 123)));
+        r.write("p", "t", b"$Host.UI.RawUI.WindowSize.Width\r").unwrap();
+        eventually("the new width", || all_output(&r, "p", "t").contains("123"));
+        r.forget("p", "t");
+    }
+
+    /// Closing a terminal ends its job.
+    #[cfg(windows)]
+    #[test]
+    fn closing_a_terminal_ends_what_it_started() {
+        let (r, _) = registry();
+        let (path, job) = mark("close");
+        r.spawn(
+            "p",
+            "t",
+            opts(&["sh", "-c", &format!("{job} echo started; wait")], Some((24, 80))),
+        )
+        .unwrap();
+        eventually("it starts", || all_output(&r, "p", "t").contains("started"));
+        r.forget("p", "t");
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!path.exists(), "the background job outlived the terminal");
     }
 }

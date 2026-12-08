@@ -58,7 +58,7 @@ mod windows {
     use std::{
         collections::HashMap,
         ffi::OsStr,
-        os::windows::io::{AsHandle as _, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
         path::{Path, PathBuf},
         sync::{Mutex, OnceLock, PoisonError},
     };
@@ -100,6 +100,9 @@ mod windows {
     struct Tracked {
         process: OwnedHandle,
         job: OwnedHandle,
+        /// A terminal's pseudoconsole, closed once the process is reaped: its
+        /// reader then sees the output end.
+        console: Option<super::super::conpty::Console>,
     }
 
     static TRACKED: Mutex<Option<HashMap<i32, Tracked>>> = Mutex::new(None);
@@ -120,10 +123,16 @@ mod windows {
         if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
     }
 
-    /// Put `child`, created with [`CREATION_FLAGS`], in a job of its own that
-    /// ends with its last handle, then let it run. It's tracked by pid from
-    /// here on, so `kill`, `wait` and `try_wait` reach it.
-    pub fn track(child: &std::process::Child) -> std::io::Result<()> {
+    /// Put `process` (`pid`), created suspended, in a job of its own that
+    /// ends with its last handle, then let it run: its main `thread`, or
+    /// every thread it has. It's tracked by pid from here on, so `kill`,
+    /// `wait` and `try_wait` reach it.
+    pub fn track(
+        process: OwnedHandle,
+        pid: u32,
+        thread: Option<OwnedHandle>,
+        console: Option<super::super::conpty::Console>,
+    ) -> std::io::Result<()> {
         // SAFETY: no attributes and no name; the handle is checked and owned right after.
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if job.is_null() {
@@ -145,18 +154,38 @@ mod windows {
                 size,
             )
         })?;
-        let process = child.as_handle().try_clone_to_owned()?;
         // SAFETY: valid job and process handles.
         check(unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) })?;
         // On failure the job's handle closes here, which ends the process.
-        resume(child.id())?;
-        with_tracked(|t| t.insert(pid_of(child), Tracked { process, job }));
+        match thread {
+            Some(thread) => {
+                // SAFETY: a valid thread handle.
+                let resumed = unsafe { ResumeThread(thread.as_raw_handle()) } != u32::MAX;
+                check(i32::from(resumed))?;
+            }
+            None => resume(pid)?,
+        }
+        #[expect(clippy::cast_possible_wrap, reason = "process ids fit in 31 bits")]
+        with_tracked(|t| t.insert(pid as i32, Tracked { process, job, console }));
         Ok(())
     }
 
-    #[expect(clippy::cast_possible_wrap, reason = "process ids fit in 31 bits")]
-    fn pid_of(child: &std::process::Child) -> i32 {
-        child.id() as i32
+    /// Resize process `pid`'s pseudoconsole, if it has one.
+    pub fn resize_console(pid: i32, rows: u16, cols: u16) {
+        with_tracked(|t| {
+            if let Some(console) = t.get_mut(&pid).and_then(|t| t.console.as_mut()) {
+                console.resize(rows, cols);
+            }
+        });
+    }
+
+    /// Close process `pid`'s pseudoconsole, if it has one: it has exited,
+    /// and nothing else is left to write to it. Its reader then sees the
+    /// output end. Closed outside the table's lock, as it waits for the
+    /// last output to be read.
+    pub fn close_console(pid: i32) {
+        let console = with_tracked(|t| t.get_mut(&pid).and_then(|t| t.console.take()));
+        drop(console);
     }
 
     /// Resume the threads of process `pid`, started suspended: just its main one.
@@ -284,6 +313,14 @@ mod windows {
         std::env::var_os("PATH")
             .and_then(|path| find_on_path(name, &path))
             .unwrap_or_else(|| name.into())
+    }
+
+    /// A terminal's shell: PowerShell 7 (`pwsh`) if it's installed, else
+    /// Windows PowerShell.
+    pub fn default_shell() -> String {
+        std::env::var_os("PATH")
+            .and_then(|path| find_on_path("pwsh", &path))
+            .map_or_else(|| "powershell.exe".into(), |p| p.display().to_string())
     }
 
     /// `name` in one of `path`'s folders, trying each of `PATHEXT`'s

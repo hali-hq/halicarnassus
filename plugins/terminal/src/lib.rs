@@ -1254,7 +1254,7 @@ impl Terminal {
                 .child(if id.is_empty() { "No terminal" } else { "This terminal was closed" })
                 .when(!remote, |d| {
                     d.child(primary_button("New terminal").on_click("new-here"))
-                        .child(text("ctrl-~").text_xs())
+                        .child(text(hal_sdk::util::pretty_keys("ctrl-~")).text_xs())
                 })
                 // Shown on another computer: its New terminal and ctrl-~
                 // would open one here, or nowhere. This asks that computer
@@ -2061,10 +2061,33 @@ fn fresh_boot() -> String {
 
 fn term_title(term: &Term) -> String {
     if let Some(title) = &term.title {
-        return title.clone();
+        return short_title(title);
     }
-    let name = term.cwd.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let name = term.cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("");
     if name.is_empty() { "Terminal".into() } else { name.to_owned() }
+}
+
+/// A title that's a Windows program's path, as a pseudoconsole sets it
+/// first (`Administrator: ` before it when elevated), as the program's
+/// name. Anything else as it is.
+fn short_title(title: &str) -> String {
+    let path = title.strip_prefix("Administrator: ").unwrap_or(title);
+    let b = path.as_bytes();
+    let absolute =
+        b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let stem = file.len().checked_sub(4).and_then(|n| {
+        let (stem, ext) = (file.get(..n)?, file.get(n..)?);
+        ext.eq_ignore_ascii_case(".exe").then_some(stem)
+    });
+    match stem {
+        Some(stem) if absolute => match stem.to_ascii_lowercase().as_str() {
+            "powershell" => "Windows PowerShell".into(),
+            "pwsh" => "PowerShell".into(),
+            _ => stem.to_owned(),
+        },
+        _ => title.to_owned(),
+    }
 }
 
 /// `hint`: shown on another computer, which may open a new terminal of its
@@ -2357,6 +2380,24 @@ mod workspace_tests {
 
     fn term(id: &str, cwd: &str, exited: Option<Option<i32>>) -> Term {
         Term { id: id.into(), title: None, cwd: cwd.into(), exited, created_by: None }
+    }
+
+    #[test]
+    fn titles_name_a_windows_program_and_folders_by_either_slash() {
+        let title = |t: &str| {
+            let mut term = term("t", "", None);
+            term.title = Some(t.into());
+            term_title(&term)
+        };
+        let ps = r"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe";
+        assert_eq!(title(ps), "Windows PowerShell");
+        assert_eq!(title(&format!("Administrator: {ps}")), "Windows PowerShell");
+        assert_eq!(title(r"C:\Program Files\PowerShell\7\pwsh.exe"), "PowerShell");
+        assert_eq!(title("C:/tools/nu.EXE"), "nu");
+        assert_eq!(title("vim notes.exe"), "vim notes.exe", "not a path");
+        assert_eq!(title("~/code"), "~/code");
+        assert_eq!(term_title(&term("t", r"C:\Users\me\code\", None)), "code");
+        assert_eq!(term_title(&term("t", "/Users/me/app/", None)), "app");
     }
 
     fn view_entry(id: u64, slot: &str, reference: &str) -> ViewEntry {

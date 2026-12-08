@@ -12,7 +12,8 @@
 //! terminal keys (enter, escape, arrows, ctrl-…, option-as-meta) to the
 //! focused terminal so app bindings like Esc don't steal them. Of the ⌘
 //! keys it takes the macOS line-editing ones (⌘← ⌘→ ⌘⌫, and ⌘↑ ⌘↓ to
-//! scroll) plus ⌘C and ⌘V; other ⌘ shortcuts (⌘K and friends) and unbound
+//! scroll) plus the clipboard keys (`keys::clipboard`: ⌘C and ⌘V, or
+//! Ctrl+C and Ctrl+V elsewhere); other ⌘ shortcuts (⌘K and friends) and unbound
 //! combinations pass through to the app. Keys the app's own interceptor
 //! took first (`plugins::key_taken`) are left alone. Plain typing arrives
 //! through the input handler, so IME works.
@@ -384,23 +385,29 @@ impl TerminalView {
     /// Handle a keystroke for the focused terminal. Returns whether it was
     /// consumed (otherwise it goes on to key bindings and text input).
     fn keystroke(&mut self, keystroke: &Keystroke, cx: &mut Context<Self>) -> bool {
+        match keys::clipboard(keystroke) {
+            Some(keys::Clip::Paste) => {
+                self.paste(cx);
+                return true;
+            }
+            Some(keys::Clip::Copy { always }) => {
+                match self.state.term.selection_to_string().filter(|s| !s.is_empty()) {
+                    Some(text) => {
+                        crate::dev_terminals::write_clipboard(text, cx);
+                        return true;
+                    }
+                    None if always => return true,
+                    None => {}
+                }
+            }
+            None => {}
+        }
         let m = &keystroke.modifiers;
         if m.platform {
             if m.control || m.alt || m.shift {
                 return false;
             }
             return match keystroke.key.as_str() {
-                "v" => {
-                    self.paste(cx);
-                    true
-                }
-                "c" => match self.state.term.selection_to_string().filter(|s| !s.is_empty()) {
-                    Some(text) => {
-                        crate::dev_terminals::write_clipboard(text, cx);
-                        true
-                    }
-                    None => false,
-                },
                 // The top and bottom of the scrollback.
                 "up" | "down" => {
                     let to = if keystroke.key == "up" { Scroll::Top } else { Scroll::Bottom };

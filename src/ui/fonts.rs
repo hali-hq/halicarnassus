@@ -17,7 +17,8 @@ use gpui::{App, Pixels, SharedString, px};
 
 /// The app's own families, used until a plugin picks others.
 pub const DEFAULT_UI: &str = ".SystemUIFont";
-pub const DEFAULT_MONO: &str = "Menlo";
+/// Menlo on the Mac; elsewhere it isn't installed, so the bundled JetBrains Mono.
+pub const DEFAULT_MONO: &str = if cfg!(target_os = "macos") { "Menlo" } else { "JetBrains Mono" };
 /// The app's own text sizes in px, which `set-text-size` is measured against:
 /// most of the interface's text, and code's (code blocks, file views).
 pub const DEFAULT_TEXT_SIZE: f32 = 13.;
