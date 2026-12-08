@@ -311,11 +311,14 @@ fn exchange(socket: &Path, args: &[String], tool: bool) -> Exchange {
 #[cfg(test)]
 mod tests {
     use super::ask_at;
+    #[cfg(unix)]
+    use std::os::unix::net::{UnixListener, UnixStream};
     use std::{
         io::{BufRead as _, BufReader, Write as _},
-        os::unix::net::{UnixListener, UnixStream},
         path::PathBuf,
     };
+    #[cfg(windows)]
+    use uds_windows::{UnixListener, UnixStream};
 
     /// A socket path of its own for each test.
     fn socket(name: &str) -> PathBuf {

@@ -470,10 +470,12 @@ impl Secrets for Fake {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn key(token: &str) -> Key {
         Key { device_id: "d1".into(), token: Secret::new(token.into()) }
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_file_keeps_keys_for_the_user_alone() {
         let dir = std::env::temp_dir().join(format!("hal-keys-{}", std::process::id()));

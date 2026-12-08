@@ -467,7 +467,7 @@ fn spawn_stderr_reader(stderr: File, tx: UnboundedSender<AgentEvent>, ctl: Arc<R
         .expect("spawn stderr reader");
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod writer_tests {
     use std::{
         fs::File,

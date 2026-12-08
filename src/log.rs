@@ -190,9 +190,9 @@ pub fn logs_dir(home: &Path) -> PathBuf {
 /// in ~/Library/Logs/<app name>, or in the data folder's `logs/` for an
 /// instance with its own (`HAL_DATA_DIR`), so test runs keep to themselves.
 pub fn disk_path() -> PathBuf {
-    let dir = match (std::env::var_os("HAL_DATA_DIR"), std::env::var_os("HOME")) {
+    let dir = match (std::env::var_os("HAL_DATA_DIR"), crate::locations::home()) {
         (Some(data), _) => PathBuf::from(data).join("logs"),
-        (None, Some(home)) => logs_dir(&PathBuf::from(home)),
+        (None, Some(home)) => logs_dir(&home),
         (None, None) => crate::store::data_dir().join("logs"),
     };
     dir.join("app.log")

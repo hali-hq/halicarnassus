@@ -630,6 +630,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn read_and_write_files_leave_symlinks_alone() {
         let dir = std::env::temp_dir().join(format!("hal-upstream-links-{}", std::process::id()));

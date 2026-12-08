@@ -4232,6 +4232,7 @@ mod tests {
         assert_eq!(result.threads.len(), 2, "only the test's two local threads");
     }
 
+    #[cfg(unix)]
     #[test]
     fn plugins_cant_reach_the_secrets() {
         let base = std::env::temp_dir().join(format!("hal-remote-secrets-{}", std::process::id()));

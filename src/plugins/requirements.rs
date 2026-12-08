@@ -7,7 +7,6 @@ use super::{
 use async_io::Timer;
 use gpui::{App, AppContext as _, BorrowAppContext as _};
 use std::{
-    path::Path,
     process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -161,8 +160,14 @@ fn login_required(stderr: &str) -> bool {
         .any(|s| stderr.contains(s))
 }
 
+#[cfg(windows)]
 fn on_path(name: &str, path: &std::ffi::OsStr) -> bool {
-    Path::new(name).file_name().is_some_and(|n| n == name)
+    crate::processes::sys::find_on_path(name, path).is_some()
+}
+
+#[cfg(unix)]
+fn on_path(name: &str, path: &std::ffi::OsStr) -> bool {
+    std::path::Path::new(name).file_name().is_some_and(|n| n == name)
         && std::env::split_paths(path)
             .filter(|p| p.is_absolute())
             .any(|dir| dir.join(name).metadata().is_ok_and(|m| m.is_file() && executable(&m)))
@@ -172,11 +177,6 @@ fn on_path(name: &str, path: &std::ffi::OsStr) -> bool {
 fn executable(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
     meta.permissions().mode() & 0o111 != 0
-}
-
-#[cfg(windows)]
-fn executable(_meta: &std::fs::Metadata) -> bool {
-    true
 }
 
 fn finish(
@@ -289,6 +289,8 @@ mod tests {
         assert!(!login_required("gh: api rate limit exceeded (http 403)"));
     }
 
+    // Windows' lookup is `processes::sys`'s, tested there.
+    #[cfg(unix)]
     #[test]
     fn executable_is_a_command_name_on_path() {
         let path = std::ffi::OsStr::new("/bin");

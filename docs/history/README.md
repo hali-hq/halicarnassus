@@ -3,6 +3,9 @@
 One line per closed day, newest first. Open the day file for detail. How these files are
 kept is described in `AGENTS.md`.
 
+- [2026-12-07](2026-12-07.md): Claude accounts restarted simple (#438) after stages 1b/1c;
+  remote trust after authentication (#473); overlay and annotated scrollbars (#495, #496);
+  agents on remote threads (#330); Windows builds, VM rig, plugin paths (#501, #502, #505).
 - [2026-12-06](2026-12-06.md): Restart curtain removed; projectless chats on Mac and phones;
   remote file paging and find; closing remote terminals; multiple-accounts design, stage 0
   fixes (#439–#445, #454, #455) and stage 1a, the Claude account list (#462).

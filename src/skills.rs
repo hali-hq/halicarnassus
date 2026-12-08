@@ -212,7 +212,7 @@ fn start(cwd: PathBuf, cx: &mut App) {
     if let Some(folder) = resolver.folders.get_mut(&cwd) {
         folder.running = true;
     }
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from);
+    let home = crate::locations::home();
     let builtin = crate::plugins::skill::plugin_dir();
     let task = cx.background_spawn({
         let cwd = cwd.clone();
@@ -790,6 +790,7 @@ mod tests {
         assert_eq!(names(&skills), [("good", "agents", "repo")]);
     }
 
+    #[cfg(unix)]
     #[test]
     fn links_count_once_and_loops_are_safe() {
         use std::os::unix::fs::symlink;
@@ -892,6 +893,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn packages_stay_where_they_were_found() {
         use std::os::unix::fs::symlink;
@@ -1014,6 +1016,7 @@ mod tests {
         assert_eq!(found(&t.0.join("r"), None).len(), MAX_SKILLS.min(MAX_PER_FOLDER));
     }
 
+    #[cfg(unix)]
     #[test]
     fn trust_paths_name_the_checkout() {
         let t = Dir::new();

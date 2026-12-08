@@ -218,7 +218,7 @@ impl Devices {
     }
 
     /// Device `id` as kept before kinds were (its kind unknown).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn forget_kind(&mut self, id: &str) {
         if let Some(device) = self.list.iter_mut().find(|d| d.id == id) {
             device.computer = None;
@@ -498,6 +498,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     #[test]
     fn saves_for_the_user_alone() {
         use std::os::unix::fs::PermissionsExt as _;

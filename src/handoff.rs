@@ -772,7 +772,7 @@ fn order_restored_window(_window: gpui::AnyWindowHandle, restored: RestoredWindo
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WindowAbove {
     /// Another app's normal-layer window sits immediately above ours.
@@ -783,7 +783,7 @@ enum WindowAbove {
 
 /// Classify our Z-order from `CGWindowListCopyWindowInfo` entries
 /// `(window_id, layer, owner_pid)` in front-to-back order.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(test, unix)))]
 fn pick_window_above(entries: &[(u32, i64, i32)], own_pid: i32) -> WindowAbove {
     match entries
         .iter()
@@ -1130,7 +1130,7 @@ fn hand_over_and_exec(
     Err(format!("Couldn't start {}: {err}", exe.display()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::fd::AsRawFd as _;
 

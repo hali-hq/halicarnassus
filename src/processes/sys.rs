@@ -1,8 +1,8 @@
 //! What processes need from the OS: the descriptor types and signal numbers
 //! they're tracked with, signalling and waiting. Unix has them in `std` and
 //! `libc`. On Windows descriptors are handles, numbered the same way so the
-//! code that keeps and hands them over compiles, and signalling and waiting
-//! are stubs: nothing starts a process there yet (#502).
+//! code that keeps and hands them over compiles, and each process started
+//! runs in a Job Object of its own, which a "signal" ends as a whole.
 
 #[cfg(unix)]
 pub use libc::{SIGHUP, SIGINT, SIGKILL, SIGTERM};
@@ -55,7 +55,33 @@ pub fn try_wait(pid: i32) -> Option<bool> {
 
 #[cfg(windows)]
 mod windows {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
+    use std::{
+        collections::HashMap,
+        ffi::OsStr,
+        os::windows::io::{AsHandle as _, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle},
+        path::{Path, PathBuf},
+        sync::{Mutex, OnceLock, PoisonError},
+    };
+
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                Thread32Next,
+            },
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
+                QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+            },
+            Threading::{
+                GetExitCodeProcess, INFINITE, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+                WaitForSingleObject,
+            },
+        },
+    };
 
     pub use std::os::windows::io::OwnedHandle as OwnedFd;
 
@@ -63,16 +89,231 @@ mod windows {
         std::io::Error::new(std::io::ErrorKind::Unsupported, "not supported on Windows yet")
     }
 
-    pub fn kill(_pid: i32, _signal: i32, _group: bool) -> std::io::Result<()> {
-        Err(unsupported())
+    /// The flags a process is created with: suspended until it's in its
+    /// job (see [`track`]), and without a console window of its own.
+    pub const CREATION_FLAGS: u32 = windows_sys::Win32::System::Threading::CREATE_SUSPENDED
+        | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+    /// A process we started: its handle, which keeps its pid from being
+    /// reused, and the job it and everything it starts run in. Closing the
+    /// job (once it's reaped, or when the app dies) ends whatever is left.
+    struct Tracked {
+        process: OwnedHandle,
+        job: OwnedHandle,
     }
 
-    pub fn wait(_pid: i32) -> Option<i32> {
-        None
+    static TRACKED: Mutex<Option<HashMap<i32, Tracked>>> = Mutex::new(None);
+
+    fn with_tracked<R>(f: impl FnOnce(&mut HashMap<i32, Tracked>) -> R) -> R {
+        f(TRACKED.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert_default())
     }
 
-    pub fn try_wait(_pid: i32) -> Option<bool> {
-        None
+    /// A copy of `pid`'s process (or job) handle, to wait on without holding the table.
+    fn handle(pid: i32, job: bool) -> Option<OwnedHandle> {
+        with_tracked(|t| {
+            let tracked = t.get(&pid)?;
+            (if job { &tracked.job } else { &tracked.process }).try_clone().ok()
+        })
+    }
+
+    fn check(ok: windows_sys::core::BOOL) -> std::io::Result<()> {
+        if ok == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+    }
+
+    /// Put `child`, created with [`CREATION_FLAGS`], in a job of its own that
+    /// ends with its last handle, then let it run. It's tracked by pid from
+    /// here on, so `kill`, `wait` and `try_wait` reach it.
+    pub fn track(child: &std::process::Child) -> std::io::Result<()> {
+        // SAFETY: no attributes and no name; the handle is checked and owned right after.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: just created, and ours alone.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        // SAFETY: a plain C struct, valid zeroed.
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        #[expect(clippy::cast_possible_truncation, reason = "a small struct's size")]
+        let size = size_of_val(&limits) as u32;
+        // SAFETY: a valid job handle and a struct of the class and size given.
+        check(unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size,
+            )
+        })?;
+        let process = child.as_handle().try_clone_to_owned()?;
+        // SAFETY: valid job and process handles.
+        check(unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) })?;
+        // On failure the job's handle closes here, which ends the process.
+        resume(child.id())?;
+        with_tracked(|t| t.insert(pid_of(child), Tracked { process, job }));
+        Ok(())
+    }
+
+    #[expect(clippy::cast_possible_wrap, reason = "process ids fit in 31 bits")]
+    fn pid_of(child: &std::process::Child) -> i32 {
+        child.id() as i32
+    }
+
+    /// Resume the threads of process `pid`, started suspended: just its main one.
+    fn resume(pid: u32) -> std::io::Result<()> {
+        // SAFETY: plain call; the handle is checked and owned right after.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: just created, and ours alone.
+        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+        // SAFETY: a plain C struct, valid zeroed; its size is set before use.
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        #[expect(clippy::cast_possible_truncation, reason = "a small struct's size")]
+        {
+            entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        }
+        let mut resumed = false;
+        // SAFETY: a valid snapshot and entry.
+        let mut more = unsafe { Thread32First(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+        while more {
+            if entry.th32OwnerProcessID == pid {
+                // SAFETY: plain call; the handle is checked and owned right after.
+                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                if !thread.is_null() {
+                    // SAFETY: just opened, and ours alone.
+                    let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+                    // SAFETY: a valid thread handle.
+                    resumed |= unsafe { ResumeThread(thread.as_raw_handle()) } != u32::MAX;
+                }
+            }
+            // SAFETY: as above.
+            more = unsafe { Thread32Next(snapshot.as_raw_handle(), &raw mut entry) } != 0;
+        }
+        if resumed { Ok(()) } else { Err(std::io::Error::other("couldn't resume the process")) }
+    }
+
+    /// The exit code of a process its job was terminated with
+    /// (`STATUS_CONTROL_C_EXIT`): as Unix's killed by a signal.
+    pub const KILLED: u32 = 0xC000_013A;
+
+    /// End process `pid` and everything it started (its job) for SIGHUP,
+    /// SIGTERM and SIGKILL. Other signals are only logged: piped programs
+    /// here get no Ctrl+C (turns are interrupted through their provider's
+    /// protocol).
+    pub fn kill(pid: i32, signal: i32, _group: bool) -> std::io::Result<()> {
+        if !matches!(signal, SIGHUP | SIGTERM | SIGKILL) {
+            log!("[processes] signal {signal} for {pid} ignored: Windows has no signals for it");
+            return Ok(());
+        }
+        let job = handle(pid, true).ok_or(std::io::ErrorKind::NotFound)?;
+        // SAFETY: a valid job handle.
+        check(unsafe { TerminateJobObject(job.as_raw_handle(), KILLED) })
+    }
+
+    /// Wait for process `pid` to exit, without forgetting it: its exit code
+    /// (NTSTATUS codes come out negative), `None` if it isn't ours.
+    pub fn wait_exit(pid: i32) -> Option<i32> {
+        let process = handle(pid, false)?;
+        // SAFETY: a valid process handle.
+        if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+            return None;
+        }
+        exit_code(process.as_raw_handle())
+    }
+
+    fn exit_code(process: HANDLE) -> Option<i32> {
+        let mut code = 0u32;
+        // SAFETY: a valid process handle and out-pointer.
+        check(unsafe { GetExitCodeProcess(process, &raw mut code) }).ok()?;
+        #[expect(clippy::cast_possible_wrap, reason = "NTSTATUS codes read as negative")]
+        Some(code as i32)
+    }
+
+    /// Whether `pid`'s job still has processes running: what it started,
+    /// once it exited itself.
+    pub fn job_has_others(pid: i32) -> bool {
+        let Some(job) = handle(pid, true) else { return false };
+        // SAFETY: a plain C struct, valid zeroed.
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        #[expect(clippy::cast_possible_truncation, reason = "a small struct's size")]
+        let size = size_of_val(&info) as u32;
+        // SAFETY: a valid job handle and a struct of the class and size given.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectBasicAccountingInformation,
+                (&raw mut info).cast(),
+                size,
+                std::ptr::null_mut(),
+            )
+        };
+        ok != 0 && info.ActiveProcesses > 0
+    }
+
+    /// Wait for process `pid` to exit and forget it, closing its job (which
+    /// ends whatever it left running): its exit code, `None` if it isn't ours.
+    pub fn wait(pid: i32) -> Option<i32> {
+        let code = wait_exit(pid);
+        with_tracked(|t| t.remove(&pid));
+        code
+    }
+
+    /// Forget process `pid` if it has exited: `Some(true)` if it had,
+    /// `Some(false)` if it's still running, `None` if it isn't ours.
+    pub fn try_wait(pid: i32) -> Option<bool> {
+        let process = handle(pid, false)?;
+        // SAFETY: a valid process handle.
+        if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_TIMEOUT {
+            return Some(false);
+        }
+        with_tracked(|t| t.remove(&pid));
+        Some(true)
+    }
+
+    /// The program `name` names, as Windows runs it: Git for Windows' `sh.exe`
+    /// for `sh`, `/bin/sh` and `/bin/zsh`, a bare name looked up on `PATH`
+    /// with `PATHEXT` (so `codex` finds `codex.cmd`), any other path as it is.
+    pub fn program(name: &str) -> PathBuf {
+        // Found once: every `sh` spawn asks, on the main thread.
+        static GIT_SH: OnceLock<Option<PathBuf>> = OnceLock::new();
+        if matches!(name, "sh" | "/bin/sh" | "/bin/zsh") {
+            return GIT_SH.get_or_init(git_sh).clone().unwrap_or_else(|| name.into());
+        }
+        std::env::var_os("PATH")
+            .and_then(|path| find_on_path(name, &path))
+            .unwrap_or_else(|| name.into())
+    }
+
+    /// `name` in one of `path`'s folders, trying each of `PATHEXT`'s
+    /// extensions after the name as it is. Only bare names are looked up.
+    pub fn find_on_path(name: &str, path: &OsStr) -> Option<PathBuf> {
+        if name.is_empty() || name.contains(['/', '\\', ':']) {
+            return None;
+        }
+        let exts = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
+        let names: Vec<String> = Path::new(name)
+            .extension()
+            .map(|_| name.to_owned())
+            .into_iter()
+            .chain(exts.split(';').filter(|e| !e.is_empty()).map(|ext| format!("{name}{ext}")))
+            .collect();
+        std::env::split_paths(path)
+            .filter(|dir| dir.is_absolute())
+            .flat_map(|dir| names.iter().map(move |n| dir.join(n)))
+            .find(|p| p.is_file())
+    }
+
+    /// Git for Windows' `sh.exe`, found from `git` on `PATH`: it's in
+    /// `<git>\bin`, and `git.exe` in `<git>\cmd` (or `bin`, or `mingw64\bin`).
+    pub fn git_sh() -> Option<PathBuf> {
+        let git = find_on_path("git", &std::env::var_os("PATH")?)?;
+        git.ancestors()
+            .skip(2)
+            .take(2)
+            .map(|root| root.join("bin").join("sh.exe"))
+            .find(|p| p.is_file())
     }
 
     /// A handle's value: Windows keeps them within 32 bits.
@@ -106,5 +347,32 @@ mod windows {
             // SAFETY: the caller's promise, passed on.
             unsafe { T::from_raw_handle(fd as isize as RawHandle) }
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_names_are_found_with_pathext() {
+        let dir = std::env::temp_dir().join(format!("hal-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tool.cmd"), "@echo off\n").unwrap();
+        let path = dir.as_os_str();
+        // PATHEXT's extensions are upper case; the file system doesn't mind.
+        let found = |name| find_on_path(name, path).map(|p| p.display().to_string().to_lowercase());
+        let tool = Some(dir.join("tool.cmd").display().to_string().to_lowercase());
+        assert_eq!(found("tool"), tool);
+        assert_eq!(found("tool.cmd"), tool);
+        assert_eq!(find_on_path("other", path), None);
+        assert_eq!(find_on_path("sub/tool", path), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn sh_is_gits() {
+        let sh = program("sh");
+        assert!(sh.ends_with("bin/sh.exe") && sh.is_file(), "{}", sh.display());
     }
 }

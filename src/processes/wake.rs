@@ -69,29 +69,38 @@ impl Wake {
     }
 }
 
-/// Windows starts no processes yet (#502), so there's never a wake to make.
+/// On Windows a flag and a condition variable: the reader of a piped
+/// process blocks in its read rather than polling beside it, so nothing
+/// polls this. It wakes a paused reader, as on Unix.
 #[cfg(windows)]
-pub struct Wake(std::convert::Infallible);
+#[derive(Default)]
+pub struct Wake {
+    woken: std::sync::Mutex<bool>,
+    cond: std::sync::Condvar,
+}
 
 #[cfg(windows)]
 impl Wake {
     pub fn new() -> std::io::Result<Self> {
-        Err(super::sys::unsupported())
+        Ok(Wake::default())
     }
 
+    /// Nothing to poll (see above).
     pub fn fd(&self) -> super::sys::RawFd {
-        match self.0 {}
+        -1
     }
 
     pub fn wake(&self) {
-        match self.0 {}
+        *super::lock(&self.woken) = true;
+        self.cond.notify_all();
     }
 
     pub fn wait(&self) {
-        match self.0 {}
+        let woken = super::lock(&self.woken);
+        drop(self.cond.wait_while(woken, |woken| !*woken));
     }
 
     pub fn drain(&self) {
-        match self.0 {}
+        *super::lock(&self.woken) = false;
     }
 }

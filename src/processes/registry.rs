@@ -364,7 +364,7 @@ impl Registry {
 
     /// Queue an answer to the program's query on its reply lane, which the
     /// writer drains before user input. False: dropped (closed, or full).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn reply(&self, plugin: &str, id: &str, data: &[u8]) -> bool {
         let Some(proc) = self.get(plugin, id) else { return false };
         reply(&proc.shared, data)
@@ -380,7 +380,7 @@ impl Registry {
 
     /// The PTY's input-relevant modes ([`hal_remote_proto::term::mode`]
     /// bits), as of the last output its core parsed.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn modes(&self, plugin: &str, id: &str) -> Option<u64> {
         Some(self.get(plugin, id)?.shared.term.as_ref()?.modes())
     }
@@ -745,7 +745,7 @@ fn start(
         opts.command.clone()
     };
     let cwd = if opts.cwd.is_empty() {
-        std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
+        crate::locations::home().unwrap_or_else(|| PathBuf::from("/"))
     } else {
         PathBuf::from(&opts.cwd)
     };
@@ -755,7 +755,10 @@ fn start(
 
     // The app's own environment already carries the login shell's PATH (see
     // `inherit_login_shell_path`, run at startup).
+    #[cfg(unix)]
     let mut cmd = Command::new(&command[0]);
+    #[cfg(windows)]
+    let mut cmd = Command::new(sys::program(&command[0]));
     cmd.args(&command[1..]).current_dir(&cwd);
     if opts.pty.is_some() {
         cmd.env("TERM", "xterm-256color").env("COLORTERM", "truecolor");
@@ -874,12 +877,37 @@ fn spawn(
     })
 }
 
+/// On Windows only piped (terminals come with ConPTY): in a job of its own
+/// (see `sys::track`), so stopping it ends everything it started.
 #[cfg(windows)]
 fn spawn(
-    _cmd: Command,
-    _pty: Option<(u16, u16)>,
+    mut cmd: Command,
+    pty: Option<(u16, u16)>,
 ) -> std::io::Result<(std::process::Child, std::fs::File, std::fs::File, Option<OwnedFd>)> {
-    Err(sys::unsupported())
+    use std::{os::windows::process::CommandExt as _, process::Stdio};
+    if pty.is_some() {
+        return Err(sys::unsupported());
+    }
+    // stdout and stderr share one pipe: one stream, in order.
+    let (reader, writer) = std::io::pipe()?;
+    cmd.stdin(Stdio::piped())
+        .stdout(writer.try_clone()?)
+        .stderr(writer)
+        .creation_flags(sys::CREATION_FLAGS);
+    let mut child = cmd.spawn()?;
+    drop(cmd);
+    if let Err(err) = sys::track(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err);
+    }
+    let stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("no stdin"))?;
+    Ok((
+        child,
+        std::fs::File::from(OwnedFd::from(reader)),
+        std::fs::File::from(OwnedFd::from(stdin)),
+        None,
+    ))
 }
 
 /// Take over a process an earlier build of the app handed over.
@@ -1126,7 +1154,6 @@ const GROUP_FAST_FOR: Duration = Duration::from_secs(3);
 
 /// How a child ended, as `wait_exit` saw it.
 #[derive(Debug, PartialEq)]
-#[cfg_attr(windows, expect(dead_code, reason = "nothing is waited for on Windows yet"))]
 enum Ended {
     /// It exited (its code; `None` if killed by a signal) and is a zombie
     /// until reaped, holding its pid.
@@ -1154,9 +1181,14 @@ fn wait_exit(pid: i32) -> Ended {
     }
 }
 
+/// On Windows the process handle we keep holds the pid, as a zombie would.
+/// A process its job was terminated with ([`sys::KILLED`]) has no code, as
+/// one a signal ended.
 #[cfg(windows)]
-fn wait_exit(_pid: i32) -> Ended {
-    Ended::Gone
+fn wait_exit(pid: i32) -> Ended {
+    #[expect(clippy::cast_possible_wrap, reason = "NTSTATUS codes read as negative")]
+    let killed = sys::KILLED as i32;
+    sys::wait_exit(pid).map_or(Ended::Gone, |code| Ended::Zombie((code != killed).then_some(code)))
 }
 
 #[cfg(target_os = "macos")]
@@ -1234,8 +1266,14 @@ fn stat_member(stat: &[u8]) -> Option<(u8, i32)> {
     Some((state, group))
 }
 
+/// On Windows: whether its job has processes left.
+#[cfg(windows)]
+fn group_has_others(pid: i32, _member: &mut Option<i32>) -> bool {
+    sys::job_has_others(pid)
+}
+
 /// Elsewhere a group's members can't be listed: reap right away.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn group_has_others(_pgid: i32, _member: &mut Option<i32>) -> bool {
     false
 }
@@ -1361,13 +1399,15 @@ fn poll_two(
     }
 }
 
+/// On Windows only piped processes run, whose reader has nothing but its
+/// output to wait for: it blocks in the read.
 #[cfg(windows)]
 fn poll_two(
     _fd: RawFd,
     _wake: Option<RawFd>,
     _timeout: Option<Duration>,
 ) -> std::io::Result<(bool, bool)> {
-    Err(sys::unsupported())
+    Ok((true, false))
 }
 
 /// A new PTY pair at the given size. Both ends are close-on-exec, so only
@@ -1460,6 +1500,9 @@ mod tests {
         }
     }
 
+    /// A program that exits at once, everywhere (`true` isn't on Windows' PATH).
+    const TRUE: &[&str] = &["sh", "-c", "true"];
+
     fn all_output(r: &Registry, plugin: &str, id: &str) -> String {
         let chunk = r.read(plugin, id, 0, usize::MAX).unwrap();
         String::from_utf8_lossy(&chunk.data).into_owned()
@@ -1488,6 +1531,7 @@ mod tests {
         assert_eq!(status.end, out.len() as u64);
     }
 
+    #[cfg(unix)]
     /// A process forgotten (a closed terminal tab) or killed with its
     /// plugin takes its writer thread, stdin and output with it: open and
     /// close many, and none is left behind.
@@ -1518,6 +1562,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     /// A restart in place: one registry hands a live process to another (in
     /// the app, the next build after `exec`), which keeps its pid, output and
     /// input.
@@ -1558,6 +1603,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     /// A process that has exited (a terminal tab after `exit`) doesn't hold a
     /// restart up, and what's handed over is still open.
     #[test]
@@ -1601,6 +1647,7 @@ mod tests {
         assert_eq!(h.term, None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_follower_that_came_during_a_pause_gets_a_screen_on_a_quiet_terminal() {
         let (r, _) = registry();
@@ -1615,6 +1662,7 @@ mod tests {
         r.kill("p", "t", Some(libc::SIGKILL));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_terminals_modes_survive_a_handoff_round_trip() {
         use hal_remote_proto::term::mode;
@@ -1667,6 +1715,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn waiting_tells_an_exit_a_signal_and_a_stranger_apart() {
         let wait = |mut command: Command, signal: Option<i32>| {
@@ -1703,6 +1752,7 @@ mod tests {
         assert_eq!(super::stat_member(b"garbage"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn quitting_ends_background_jobs_without_waiting_long() {
         let (r, _) = registry();
@@ -1721,6 +1771,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn forgetting_ends_background_jobs_it_left() {
         let (r, _) = registry();
@@ -1742,7 +1793,7 @@ mod tests {
     #[test]
     fn piped_stdin_round_trip() {
         let (r, _) = registry();
-        r.spawn("p", "cat", opts(&["cat"], None)).unwrap();
+        r.spawn("p", "cat", opts(&["sh", "-c", "cat"], None)).unwrap();
         r.write("p", "cat", b"hello\n").unwrap();
         r.close_stdin("p", "cat");
         let info = wait_exit(&r, "p", "cat");
@@ -1751,6 +1802,7 @@ mod tests {
         assert!(r.write("p", "cat", b"more").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn pty_printf_sets_title_and_sees_a_terminal() {
         let (r, _) = registry();
@@ -1778,6 +1830,7 @@ mod tests {
         assert_eq!(status.title, "my title");
     }
 
+    #[cfg(unix)]
     #[test]
     fn pty_resize_and_input() {
         let (r, _) = registry();
@@ -1791,6 +1844,7 @@ mod tests {
 
     use crate::processes::eventually;
 
+    #[cfg(unix)]
     #[test]
     fn a_device_attributes_query_gets_exactly_one_answer_from_the_core() {
         let (r, _) = registry();
@@ -1804,6 +1858,7 @@ mod tests {
         assert!(out.contains("got:033[?6c rest:[]"), "{out:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_user_lane_of_a_pty_refuses_past_its_bound_and_releases_once_written() {
         let (r, _) = registry();
@@ -1838,6 +1893,7 @@ mod tests {
         r.kill("p", "slow", Some(libc::SIGKILL));
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_pty_publishes_only_while_followed_and_always_the_end_of_a_burst() {
         let (r, _) = registry();
@@ -1878,6 +1934,7 @@ mod tests {
         r.kill("p", "sh", Some(libc::SIGKILL));
     }
 
+    #[cfg(unix)]
     /// A terminal that ended while nobody followed it still has its last
     /// screen for whoever attaches later.
     #[test]
@@ -1894,6 +1951,7 @@ mod tests {
         assert!(sub.latest().is_some());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_claim_resizes_the_pty_before_the_claimers_input() {
         let (r, _) = registry();
@@ -1913,19 +1971,20 @@ mod tests {
     #[test]
     fn ids_are_unique_until_forgotten() {
         let (r, _) = registry();
-        r.spawn("p", "x", opts(&["true"], None)).unwrap();
-        assert!(r.spawn("p", "x", opts(&["true"], None)).is_err());
+        r.spawn("p", "x", opts(TRUE, None)).unwrap();
+        assert!(r.spawn("p", "x", opts(TRUE, None)).is_err());
         // Other plugins have their own ids.
-        r.spawn("q", "x", opts(&["true"], None)).unwrap();
+        r.spawn("q", "x", opts(TRUE, None)).unwrap();
         wait_exit(&r, "p", "x");
-        assert!(r.spawn("p", "x", opts(&["true"], None)).is_err());
+        assert!(r.spawn("p", "x", opts(TRUE, None)).is_err());
         r.forget("p", "x");
         assert!(r.info("p", "x").is_none());
-        r.spawn("p", "x", opts(&["true"], None)).unwrap();
+        r.spawn("p", "x", opts(TRUE, None)).unwrap();
         assert_eq!(r.list("p").len(), 1);
         assert_eq!(r.list("q").len(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn kill_terminates_the_group() {
         let (r, _) = registry();
@@ -1954,8 +2013,8 @@ mod tests {
     #[test]
     fn kill_plugin_drops_its_processes() {
         let (r, _) = registry();
-        r.spawn("p", "a", opts(&["sleep", "100"], None)).unwrap();
-        r.spawn("q", "b", opts(&["sleep", "100"], None)).unwrap();
+        r.spawn("p", "a", opts(&["sh", "-c", "sleep 100"], None)).unwrap();
+        r.spawn("q", "b", opts(&["sh", "-c", "sleep 100"], None)).unwrap();
         r.kill_plugin("p");
         assert!(r.list("p").is_empty());
         assert_eq!(r.list("q").len(), 1);
@@ -1974,6 +2033,7 @@ mod tests {
         assert!(r.list("p").is_empty());
     }
 
+    #[cfg(unix)]
     fn cloexec(fd: RawFd) -> bool {
         // SAFETY: plain fcntl on a descriptor the test owns.
         let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
@@ -1981,6 +2041,7 @@ mod tests {
         flags & libc::FD_CLOEXEC != 0
     }
 
+    #[cfg(unix)]
     #[test]
     fn pausing_again_keeps_readers_parked_and_failed_handoffs_keep_fds_private() {
         let (r, _) = registry();
@@ -2012,5 +2073,45 @@ mod tests {
 
         r.pause_readers(false);
         r.kill_plugin("p");
+    }
+
+    /// Where a test's background job leaves its mark if it outlives what
+    /// should have ended it (a path Git's `sh` takes).
+    #[cfg(windows)]
+    fn mark(name: &str) -> (PathBuf, String) {
+        let path = std::env::temp_dir().join(format!("hal-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let script = format!("(sleep 3; echo alive > '{}') &", path.display()).replace('\\', "/");
+        (path, script)
+    }
+
+    /// A stop ends the job: what the process started goes with it.
+    #[cfg(windows)]
+    #[test]
+    fn stopping_ends_what_it_started() {
+        let (r, _) = registry();
+        let (path, job) = mark("stop");
+        r.spawn("p", "s", opts(&["sh", "-c", &format!("{job} echo started; wait")], None)).unwrap();
+        eventually("it starts", || all_output(&r, "p", "s").contains("started"));
+        r.kill("p", "s", None);
+        assert_eq!(wait_exit(&r, "p", "s").exit_code, None, "killed, so no code");
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!path.exists(), "the background job outlived the stop");
+    }
+
+    /// What an exited process left runs on until it's forgotten.
+    #[cfg(windows)]
+    #[test]
+    fn forgetting_ends_what_an_exited_process_left() {
+        let (r, _) = registry();
+        let (path, job) = mark("forget");
+        r.spawn("p", "s", opts(&["sh", "-c", &format!("{job} echo started")], None)).unwrap();
+        assert_eq!(wait_exit(&r, "p", "s").exit_code, Some(0));
+        let proc = r.get("p", "s").unwrap();
+        assert!(!proc.shared.reaped.load(Ordering::Acquire), "its job is still running");
+        drop(proc);
+        r.forget("p", "s");
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(!path.exists(), "the background job outlived being forgotten");
     }
 }

@@ -364,7 +364,7 @@ fn replace_profile(dir: &Path, token: uuid::Uuid) -> anyhow::Result<std::fs::Fil
     lock
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{fs, os::unix::fs::symlink};

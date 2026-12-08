@@ -417,7 +417,7 @@ fn changed(root: &Path, change: Result<Change, String>, cx: &mut App) {
 /// The home folder and `/` aren't watched: something changes in them all
 /// the time, mostly in what the index can't hold (`~/Library`).
 fn too_broad(path: &Path) -> bool {
-    path.parent().is_none() || std::env::var_os("HOME").is_some_and(|home| path == home)
+    path.parent().is_none() || crate::locations::home().is_some_and(|home| path == home)
 }
 
 /// Drop the file index and watch of `folder` and every folder in it: the

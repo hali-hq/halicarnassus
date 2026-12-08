@@ -68,8 +68,10 @@ use ui::icons::Assets;
 fn inherit_login_shell_path() {
     use std::process::{Command, Stdio};
 
-    if std::env::var_os("TERM").is_some() {
-        return; // Started from a terminal; environment is already right.
+    // From a terminal the environment is already right; Windows apps get
+    // the user's PATH as it is.
+    if cfg!(windows) || std::env::var_os("TERM").is_some() {
+        return;
     }
     // A systemd service may have no SHELL, and a Linux server no zsh.
     let fallback = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" };
@@ -423,8 +425,8 @@ fn install_panic_log() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let backtrace = std::backtrace::Backtrace::force_capture();
-        if let Some(home) = std::env::var_os("HOME") {
-            let dir = log::logs_dir(&PathBuf::from(home));
+        if let Some(home) = locations::home() {
+            let dir = log::logs_dir(&home);
             let _ = std::fs::create_dir_all(&dir);
             if let Ok(mut file) =
                 std::fs::OpenOptions::new().create(true).append(true).open(dir.join("panic.log"))

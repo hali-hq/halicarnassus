@@ -4266,6 +4266,7 @@ mod tests {
         let outer = tmp.join("workspace");
         let inner = outer.join("service");
         let worktree = inner.join(".hal/worktrees/feat-1");
+        #[cfg(unix)]
         let link = tmp.join("service-link");
         std::fs::create_dir_all(&worktree).unwrap();
         #[cfg(unix)]

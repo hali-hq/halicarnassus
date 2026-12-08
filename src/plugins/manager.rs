@@ -3173,6 +3173,7 @@ mod tests {
         assert_eq!(states.take("builtin/files", "hal.files", false).as_deref(), Some("x"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn reads_capabilities_from_a_plugins_source() {
         let source = r#"

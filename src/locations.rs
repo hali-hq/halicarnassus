@@ -51,12 +51,19 @@ fn support_dir() -> PathBuf {
     if cfg!(windows) {
         return std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = home().unwrap_or_default();
     if cfg!(target_os = "macos") {
         home.join("Library/Application Support")
     } else {
         xdg_dir("XDG_DATA_HOME", &home, ".local/share")
     }
+}
+
+/// The user's home folder: `$HOME`, or `%USERPROFILE%` on Windows. `None`
+/// when it isn't set (or is empty).
+pub fn home() -> Option<PathBuf> {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var).filter(|h| !h.is_empty()).map(PathBuf::from)
 }
 
 /// `$<var>` when it's an absolute path (the XDG spec ignores relative ones),

@@ -2047,5 +2047,6 @@ pub(super) fn host_name() -> String {
         .clone()
 }
 
-#[cfg(test)]
+// Serving remote access from Windows isn't supported.
+#[cfg(all(test, unix))]
 mod tests;

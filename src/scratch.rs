@@ -426,6 +426,7 @@ mod tests {
 
     /// What resolving finds: a symlink into the root, a case variant and
     /// a `..` lead where they really go.
+    #[cfg(unix)]
     #[test]
     fn resolving_follows_symlinks_and_case() {
         let dir = ensure(ID).unwrap();
@@ -482,6 +483,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
+    #[cfg(unix)]
     #[test]
     fn never_follows_a_symlink() {
         let root = tmp("symlink");

@@ -936,20 +936,26 @@ mod bonjour {
 /// uses mDNSResponder instead (`bonjour`); this builds there for a test.
 #[cfg(any(target_os = "linux", test))]
 mod mdns {
+    // Advertising is the Linux daemon's, and a Mac test's that browses it;
+    // elsewhere only `host_label` is tested.
+    #[cfg(unix)]
     use mdns_sd::{ServiceDaemon, ServiceInfo};
 
     /// How often (seconds) the daemon looks at the interfaces' addresses,
     /// to announce new ones: its default is 5, which wakes a server that
     /// should be idle. A move to another address is rare on a server, and
     /// the link's address (or Tailscale) still works meanwhile.
+    #[cfg(unix)]
     const ADDRESS_CHECK_SECS: u32 = 60;
 
     /// The service, advertised until dropped.
+    #[cfg(unix)]
     pub struct Advertisement {
         daemon: ServiceDaemon,
         fullname: String,
     }
 
+    #[cfg(unix)]
     impl Advertisement {
         /// Advertise `name` as `regtype` (`_x._tcp`) on `port`, with `txt`
         /// (as [`super::txt_record`] makes it). `notify` is never called:
@@ -986,6 +992,7 @@ mod mdns {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for Advertisement {
         fn drop(&mut self) {
             // Says goodbye on the network, then stops the daemon's thread.
