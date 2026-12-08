@@ -1758,7 +1758,7 @@ impl History {
             .items_center()
             .gap(8.)
             .pl(6.)
-            .pr(10.)
+            .pr(SCROLLBAR_GUTTER)
             .when(selected, |d| d.bg("selection"))
             .when(!selected, |d| d.hover(|s| s.bg("surface-hover")))
             .on_click(action("select", ix))

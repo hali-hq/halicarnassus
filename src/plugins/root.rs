@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     processes::grants::{PendingApprovals, Question},
-    ui::{fonts, motion, spinner, theme},
+    ui::{fonts, motion, scrollbar, spinner, theme},
 };
 
 /// A panel shown over everything (`open-modal`, `open-fullscreen`).
@@ -595,7 +595,7 @@ impl Root {
                     })),
             );
         }
-        div()
+        let rescue = div()
             .id("rescue")
             .size_full()
             .overflow_y_scroll()
@@ -627,8 +627,8 @@ impl Root {
                 div().max_w(px(640.)).p_3().rounded_lg().bg(theme::danger_soft()).text_sm().child(f)
             }))
             .child(native_button("reload-all", "Reload all plugins", manager::reload_all))
-            .child(list)
-            .into_any_element()
+            .child(list);
+        scrollbar::scroll_box(rescue, None, true, false).into_any_element()
     }
 
     /// The bottom-right corner: notifications' toasts (not while a modal
@@ -724,7 +724,7 @@ impl Root {
                                     })),
                             ),
                     )
-                    .child(
+                    .child(scrollbar::scroll_box(
                         div()
                             .id("problem-body")
                             .max_h(px(180.))
@@ -733,7 +733,10 @@ impl Root {
                             .font_family(fonts::mono())
                             .text_color(theme::text_muted())
                             .child(truncate(&err, 4000)),
-                    )
+                        None,
+                        true,
+                        false,
+                    ))
                     .child(native_button("problem-reload", "Reload", move |cx| {
                         manager::reload_entry(&key, origin, cx)
                     })),

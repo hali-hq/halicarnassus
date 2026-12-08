@@ -384,6 +384,12 @@ pub fn text_input(id: impl Into<String>, placeholder: impl Into<String>) -> El {
     }))
 }
 
+/// The right padding a row in a scrolling list or box needs, so what's at
+/// its right end (a time, a shortcut, hover actions) clears the scrollbar
+/// the host draws over that edge while the pointer is on it (13 px), with
+/// room to spare.
+pub const SCROLLBAR_GUTTER: f32 = 16.;
+
 /// A virtualized list. Each key becomes a row rendered by
 /// [`crate::Plugin::render_item`] and cached by key — change a row's key to
 /// re-render it.

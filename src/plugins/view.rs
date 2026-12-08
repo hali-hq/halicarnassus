@@ -34,7 +34,7 @@ use crate::computers::panels;
 use crate::ui::{
     Tooltip, fonts,
     icons::{self, Icon},
-    markdown,
+    markdown, scrollbar,
     selection::{SelCtx, Selection, SelectionState, SharedSelection},
     spinner, text_input, theme,
 };
@@ -1446,15 +1446,20 @@ impl PluginView {
                     None => {}
                 }
                 let list_id = spec.id.clone();
-                el = el.child(
-                    list(
-                        state,
-                        cx.processor(move |this, row: usize, window, cx| {
-                            this.render_row(&list_id, row, window, cx)
-                        }),
-                    )
-                    .size_full(),
-                );
+                let rows = list(
+                    state.clone(),
+                    cx.processor(move |this, row: usize, window, cx| {
+                        this.render_row(&list_id, row, window, cx)
+                    }),
+                )
+                .size_full();
+                // Lists that follow their tail go without: the transcript,
+                // which gets its own (#496), and logs (the plugin manager's).
+                el = if spec.follow_tail {
+                    el.child(rows)
+                } else {
+                    el.child(scrollbar::list(rows, state))
+                };
             }
             t::NodeKind::Slot(spec) => {
                 // `h-auto` on a slot: as tall as what it shows (a panel in a
@@ -1502,18 +1507,25 @@ impl PluginView {
             self.scroller = outer;
         }
         let el = self.drop_highlight(el, node, cx);
+        let has = |f: fn(&t::Style) -> bool| node.style.iter().any(f);
+        let (y, x) = (
+            has(|s| matches!(s, t::Style::ScrollY)),
+            has(|s| matches!(s, t::Style::ScrollX | t::Style::ScrollXOnly)),
+        );
+        let el = if y || x {
+            let handle =
+                node.id.as_ref().and_then(|id| self.scrolls.get(id)).map(|s| s.handle.clone());
+            scrollbar::scroll_box(el, handle, y, x).into_any_element()
+        } else {
+            el.into_any_element()
+        };
         let el =
             match node.id.as_ref().filter(|id| {
                 self.glide_prefixes.iter().any(|prefix| id.starts_with(prefix.as_str()))
             }) {
-                Some(id) => glide::Glide::new(
-                    el.into_any_element(),
-                    id.clone(),
-                    self.glides.clone(),
-                    self.gliding,
-                )
-                .into_any_element(),
-                None => el.into_any_element(),
+                Some(id) => glide::Glide::new(el, id.clone(), self.glides.clone(), self.gliding)
+                    .into_any_element(),
+                None => el,
             };
         // A halo goes around it: note where it's laid out.
         match node.id.as_ref().filter(|id| tree.halo_targets.contains(*id)) {
@@ -2887,9 +2899,14 @@ impl PluginView {
                 .relative()
                 .size_full()
                 .min_h_0()
-                .child(text.absolute().inset_0().track_scroll(&scroll))
+                .child(scrollbar::scroll_box(
+                    text.absolute().inset_0().track_scroll(&scroll),
+                    Some(scroll),
+                    true,
+                    true,
+                ))
                 .into_any_element(),
-            None => text.into_any_element(),
+            None => scrollbar::scroll_box(text, None, true, true).into_any_element(),
         }
     }
 
