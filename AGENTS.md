@@ -49,6 +49,12 @@ piece of guidance they all read. Claude's skills and memory don't reach the othe
   provider-specific renderer for something a shared view already shows. When you add or fix
   provider support, compare it end to end with the Claude path, and look for Claude-only text
   or commands left in shared UI.
+- **Answer the user in ASD-STE100 Simplified Technical English** when you write prose to them:
+  replies, status reports, questions and summaries. Use short sentences (20 words at most for
+  an instruction, 25 for a description), one instruction per sentence, the active voice, the
+  imperative for steps, and the same word for the same thing every time. Code, commands, paths,
+  identifiers, quoted text and links stay as they are. Commit messages, issues and docs keep
+  their own style.
 - **Keep the WIT small and domain-agnostic.** Before adding anything to the WIT
   (`plugins/sdk/wit/halicarnassus.wit`), ask whether it is truly fundamental to Halicarnassus
   or can be a plugin instead. Only host primitives that plugins genuinely cannot build
