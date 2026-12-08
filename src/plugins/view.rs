@@ -4,7 +4,7 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -515,6 +515,9 @@ pub struct PluginView {
     slots: HashMap<String, Vec<Slot>>,
     /// The views of the slots the last frame showed, in document order.
     mounted_slots: Vec<Entity<PluginView>>,
+    /// What the layout kept shown off screen as of the last frame (sorted,
+    /// see `prune_slots`).
+    offscreen_before: Vec<String>,
     /// Fenced blocks drawn by plugins this frame, by a hash of their props:
     /// how many of each, so a block shown twice gets a slot each.
     fences_seen: HashMap<u64, usize>,
@@ -607,10 +610,42 @@ struct RemoteView {
 
 /// A panel a slot mounted. Its view's record says what the slot asked for
 /// (panel, reference, props): a slot asking for something else gets another.
-struct Slot {
-    view: Entity<PluginView>,
-    /// When it was last on screen.
+struct Slot<V = Entity<PluginView>> {
+    view: V,
+    /// When it was last shown: on screen, or kept off screen by the layout.
     seen: Instant,
+}
+
+/// How long a slot's view stays once nothing shows it.
+const KEEP_UNSHOWN: Duration = Duration::from_secs(60);
+
+/// Note which of `slots`' views were shown until `now` (`shown`), and drop
+/// those not shown for [`KEEP_UNSHOWN`]. A slot named `<slot>/<part>` (a
+/// pane's `pane-3/header`) goes with slot `<slot>`: while that one is
+/// shown, so is the part's view shown last.
+fn prune_slots_shown<V>(
+    slots: &mut HashMap<String, Vec<Slot<V>>>,
+    shown: impl Fn(&V) -> bool,
+    now: Instant,
+) {
+    let mut shown_ids: HashSet<String> = HashSet::new();
+    for (id, slots) in slots.iter_mut() {
+        for slot in slots.iter_mut().filter(|slot| shown(&slot.view)) {
+            slot.seen = now;
+            shown_ids.insert(id.clone());
+        }
+    }
+    for (id, slots) in slots.iter_mut() {
+        if id.split_once('/').is_some_and(|(outer, _)| shown_ids.contains(outer))
+            && let Some(last) = slots.iter_mut().max_by_key(|slot| slot.seen)
+        {
+            last.seen = now;
+        }
+    }
+    slots.retain(|_, slots| {
+        slots.retain(|slot| now.duration_since(slot.seen) < KEEP_UNSHOWN);
+        !slots.is_empty()
+    });
 }
 
 /// What a node gets from the nodes around it: the text color (icons don't
@@ -814,6 +849,7 @@ impl PluginView {
             list_generation: 0,
             slots: HashMap::new(),
             mounted_slots: Vec::new(),
+            offscreen_before: Vec::new(),
             fences_seen: HashMap::new(),
             fence_memo: HashMap::new(),
             split_drag: HashMap::new(),
@@ -1128,26 +1164,30 @@ impl PluginView {
         trees
     }
 
-    /// Drop the views of slots that haven't been on screen for a while (a
-    /// pane now shows something else, a panel was closed). Not at once: a
-    /// pane switched away and back keeps its view, scroll position and all.
-    /// Views showing what the layout keeps off screen (`offscreen`, sorted:
-    /// another workspace's panes) stay until they're back.
-    fn prune_slots(&mut self, offscreen: &[String], cx: &App) {
-        const KEEP_UNSHOWN: Duration = Duration::from_secs(60);
-        let now = Instant::now();
-        for slot in self.slots.values_mut().flatten() {
-            if self.mounted_slots.contains(&slot.view) {
-                slot.seen = now;
-            }
+    /// Drop the views of slots that haven't been shown for a while (a pane
+    /// now shows something else, a panel was closed). Not at once: a pane
+    /// switched away and back keeps its view, scroll position and all.
+    /// Views showing what the layout keeps off screen (another workspace's
+    /// panes) stay until they're back.
+    ///
+    /// Run before this frame mounts its slots: what the last frame showed,
+    /// on screen or off, was shown until now (nothing drew in between). The
+    /// off-screen list read now would miss a workspace just switched to:
+    /// it's on screen, but not mounted yet.
+    fn prune_slots(&mut self, cx: &App) {
+        let offscreen = std::mem::take(&mut self.offscreen_before);
+        let mounted = &self.mounted_slots;
+        prune_slots_shown(
+            &mut self.slots,
+            |view| {
+                mounted.contains(view) || offscreen.binary_search(&view.read(cx).reference).is_ok()
+            },
+            Instant::now(),
+        );
+        // Only views with slots (the layout) keep any for off screen.
+        if !self.slots.is_empty() {
+            self.offscreen_before = screen::offscreen(cx);
         }
-        self.slots.retain(|_, slots| {
-            slots.retain(|slot| {
-                now.duration_since(slot.seen) < KEEP_UNSHOWN
-                    || offscreen.binary_search(&slot.view.read(cx).reference).is_ok()
-            });
-            !slots.is_empty()
-        });
     }
 
     /// Panels this view's slots showed in the last frame, in document order.
@@ -3601,9 +3641,7 @@ impl Render for PluginView {
             .iter()
             .find(|(_, s)| s.focus.is_focused(window))
             .map(|(prefix, _)| prefix.clone());
-        // Only views with slots (the layout) keep any for off screen.
-        let offscreen = if self.slots.is_empty() { Vec::new() } else { screen::offscreen(cx) };
-        self.prune_slots(&offscreen, cx);
+        self.prune_slots(cx);
         self.mounted_slots.clear();
         self.fences_seen.clear();
         // Forget the blocks nothing drew since the last render (rows included).
@@ -5657,5 +5695,60 @@ mod tests {
         assert_eq!(changes("a end", "a b c end"), (vec![], Some((1..1, 2))));
         // Nothing changed.
         assert_eq!(changes("a b", "a b"), (vec![], None));
+    }
+
+    /// Slots by id, each with its views' names and when each was shown.
+    fn slots_of(
+        slots: &[(&str, &[(&'static str, Instant)])],
+    ) -> HashMap<String, Vec<Slot<&'static str>>> {
+        (slots.iter())
+            .map(|(id, views)| {
+                let views = views.iter().map(|&(view, seen)| Slot { view, seen }).collect();
+                ((*id).to_owned(), views)
+            })
+            .collect()
+    }
+
+    fn names(slots: &HashMap<String, Vec<Slot<&'static str>>>) -> Vec<&'static str> {
+        let mut names: Vec<_> = slots.values().flatten().map(|slot| slot.view).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// A view shown until now stays however long ago it was last noted
+    /// (a workspace hidden while the window drew nothing); one nothing
+    /// shows goes after [`KEEP_UNSHOWN`], not before.
+    #[test]
+    fn slots_shown_until_now_stay_and_the_others_go_in_time() {
+        let t0 = Instant::now();
+        let later = t0 + KEEP_UNSHOWN + Duration::from_secs(3600);
+        let mut slots =
+            slots_of(&[("pane-1", &[("thread a", t0)]), ("pane-2", &[("thread b", t0)])]);
+        prune_slots_shown(&mut slots, |v| *v == "thread a", later);
+        assert_eq!(names(&slots), ["thread a"], "thread b wasn't shown for an hour");
+
+        let mut slots = slots_of(&[("pane-2", &[("thread b", t0)])]);
+        prune_slots_shown(&mut slots, |_| false, t0 + KEEP_UNSHOWN - Duration::from_secs(1));
+        assert_eq!(names(&slots), ["thread b"], "not gone before its time");
+    }
+
+    /// A pane's header goes with its pane: kept while the pane is (off
+    /// screen too), dropped with it. Only the header shown last stays.
+    #[test]
+    fn a_panes_header_stays_with_its_pane() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(5);
+        let later = t0 + KEEP_UNSHOWN + Duration::from_secs(10);
+        let mut slots = slots_of(&[
+            ("pane-1", &[("thread a", t0)]),
+            ("pane-1/header", &[("header a (old)", t0), ("header a", t1)]),
+            ("pane-2", &[("thread b", t0)]),
+            ("pane-2/header", &[("header b", t1)]),
+        ]);
+        prune_slots_shown(&mut slots, |v| *v == "thread a", later);
+        assert_eq!(names(&slots), ["header a", "thread a"]);
+        // Still there a minute later, as long as its pane is.
+        prune_slots_shown(&mut slots, |v| *v == "thread a", later + KEEP_UNSHOWN * 2);
+        assert_eq!(names(&slots), ["header a", "thread a"]);
     }
 }
