@@ -174,6 +174,11 @@ impl Host for HostState {
             .is_some_and(|t| t.read(cx).finished_unseen())
     }
 
+    fn thread_activity(&mut self, threads: Vec<String>) -> Vec<Option<h::ThreadState>> {
+        self.reads("thread-activity", &[Topic::Threads], Read::EveryThread);
+        super::screen::thread_activity(&threads, self.app())
+    }
+
     fn task_report(&mut self, thread: String, task: String) -> Option<String> {
         self.reads("task-report", &[Topic::Threads], Read::Thread(&thread));
         let cx = self.app();

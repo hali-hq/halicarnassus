@@ -39,7 +39,7 @@ use hal_sdk::{
 
 use crate::{
     TITLEBAR_H,
-    tiling::{GHOST_INPUT, How, Landed, Tiling},
+    tiling::{GHOST_INPUT, How, Landed, Statuses, Tiling},
     title_row_left, title_row_right,
 };
 
@@ -1154,7 +1154,7 @@ impl Workspaces {
     /// The most pressing status among what workspace `ix`'s panes show:
     /// waiting for you, then failed, working, done, subthreads working,
     /// waiting on subagents, background processes.
-    fn badge(&self, ix: usize, catalog: &[CatalogItem]) -> Option<EntryStatus> {
+    fn badge(&self, ix: usize, statuses: &Statuses) -> Option<EntryStatus> {
         let rank = |kind: StatusKind| match kind {
             StatusKind::Attention | StatusKind::Question | StatusKind::Decision => 0,
             StatusKind::Failed => 1,
@@ -1165,12 +1165,8 @@ impl Workspaces {
             StatusKind::Background => 6,
             StatusKind::Info => 7,
         };
-        let refs = self.list[ix].tiling.references();
-        catalog
-            .iter()
-            .filter(|item| refs.contains(&item.entry.reference))
-            .filter_map(|item| item.entry.status.clone())
-            .filter(|s| s.kind != StatusKind::Info)
+        (self.list[ix].tiling.references().iter())
+            .filter_map(|r| statuses.status(r))
             .min_by_key(|s| rank(s.kind))
     }
 
@@ -1180,9 +1176,12 @@ impl Workspaces {
         let catalog = host::catalog();
         let places = Places::read();
         let prefs = host::all_project_settings();
+        let references: Vec<String> =
+            self.list.iter().flat_map(|ws| ws.tiling.references()).collect();
+        let statuses = Statuses::read(&catalog, references.iter().map(String::as_str));
         let mut tabs = div().flex_row().items_center().gap(2.).min_w_0().overflow_hidden();
         for ix in 0..self.list.len() {
-            tabs = tabs.child(self.tab(ix, &catalog, &places, &prefs));
+            tabs = tabs.child(self.tab(ix, &catalog, &statuses, &places, &prefs));
         }
         div()
             .h(TITLEBAR_H)
@@ -1224,6 +1223,7 @@ impl Workspaces {
         &self,
         ix: usize,
         catalog: &[CatalogItem],
+        statuses: &Statuses,
         places: &Places,
         prefs: &[(String, ProjectSettings)],
     ) -> El {
@@ -1240,7 +1240,7 @@ impl Workspaces {
         };
         // What's going on in it, on the active tab too, so a tab doesn't
         // change width as it's picked.
-        let badge = self.badge(ix, catalog);
+        let badge = self.badge(ix, statuses);
         let digit = (ix < WORKSPACE_NUMBERS).then(|| {
             hal_sdk::util::pretty_keys(&format!("cmd-shift-{}", (ix + 1) % WORKSPACE_NUMBERS))
         });
@@ -1638,32 +1638,35 @@ mod tests {
     fn workspace_badge_ranks_working_subthreads_after_done_before_subagents() {
         let mut w = three();
         let tiling = &mut w.list[0].tiling;
-        for (ix, show) in ["thread:a", "thread:b", "thread:c"].into_iter().enumerate() {
+        let remote = "thread:remote:0123456789abcdef:r";
+        for (ix, show) in ["thread:a", "thread:b", "thread:c", remote].into_iter().enumerate() {
             let how = if ix == 0 { How::Replace } else { How::Tab };
             assert!(tiling.put(show, how, None).is_ok());
         }
-        let item = |reference: &str, kind| CatalogItem {
-            plugin: "hal".into(),
-            entry: CatalogEntry {
-                reference: reference.into(),
-                title: reference.into(),
-                icon: None,
-                detail: None,
-                busy: false,
-                status: Some(EntryStatus { kind, label: String::new() }),
-                keywords: Vec::new(),
-                resolves_in_place: false,
-            },
+        // Threads' statuses come from the host's activity, not the catalog.
+        let state = |kind| host::ThreadState {
+            status: Some(EntryStatus { kind, label: String::new() }),
+            running: false,
+            waiting: None,
+            idle_unseen: false,
+            subthreads_working: 0,
+            subthreads_waiting: None,
         };
-        let badge = |catalog: &[CatalogItem]| w.badge(0, catalog).map(|s| s.kind);
-        let mut catalog = vec![
-            item("thread:a", StatusKind::Background),
-            item("thread:b", StatusKind::Waiting),
-            item("thread:c", StatusKind::SubthreadsWorking),
+        let badge = |states: &[(&str, StatusKind)]| {
+            let activity = states.iter().map(|&(id, k)| (id.to_owned(), state(k))).collect();
+            w.badge(0, &Statuses::with(&[], activity)).map(|s| s.kind)
+        };
+        let mut states = [
+            ("a", StatusKind::Background),
+            ("b", StatusKind::Waiting),
+            ("c", StatusKind::SubthreadsWorking),
         ];
-        assert_eq!(badge(&catalog), Some(StatusKind::SubthreadsWorking));
-        catalog[0] = item("thread:a", StatusKind::Done);
-        assert_eq!(badge(&catalog), Some(StatusKind::Done));
+        assert_eq!(badge(&states), Some(StatusKind::SubthreadsWorking));
+        states[0].1 = StatusKind::Done;
+        assert_eq!(badge(&states), Some(StatusKind::Done));
+        // A paired computer's thread counts like this Mac's.
+        let with_remote = [states[0], ("remote:0123456789abcdef:r", StatusKind::Question)];
+        assert_eq!(badge(&with_remote), Some(StatusKind::Question));
     }
 
     #[test]
@@ -2194,7 +2197,7 @@ mod tests {
         }
         let tooltip = |ix: usize| {
             let click = action("ws-go", w.list[ix].id);
-            w.tab(ix, &[], &Places::with(Vec::new()), &[])
+            w.tab(ix, &[], &Statuses::with(&[], Default::default()), &Places::with(Vec::new()), &[])
                 .into_nodes()
                 .into_iter()
                 .find(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == click))
@@ -2211,7 +2214,7 @@ mod tests {
     fn single_workspace_tab_omits_close_button_until_multiple_exist() {
         let has_close = |w: &Workspaces, ix: usize| {
             let close = action("ws-close", w.list[ix].id);
-            w.tab(ix, &[], &Places::with(Vec::new()), &[])
+            w.tab(ix, &[], &Statuses::with(&[], Default::default()), &Places::with(Vec::new()), &[])
                 .into_nodes()
                 .into_iter()
                 .any(|n| n.on.iter().any(|h| h.event == EventKind::Click && h.action == close))

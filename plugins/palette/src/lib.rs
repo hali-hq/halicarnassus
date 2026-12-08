@@ -393,11 +393,11 @@ impl Palette {
                 .filter(|s| device.lists(&s.id))
                 .filter_map(|s| Some((s.id.clone(), host::remote_threads(&s.id)?)))
                 .collect();
-            // What each needing input waits on: the thread's queue says
-            // whether it's a message that may have been delivered.
-            all.extend(remote_thread_entries(&servers, &computers, &shares, |s| {
-                hal_sdk::input_need(&s.id, s.pending_question)
-            }));
+            // What each is doing, as the host works it out for every list.
+            let activity = hal_sdk::thread_activity(
+                shares.iter().flat_map(|(_, s)| s.threads.iter().map(|t| t.summary.id.as_str())),
+            );
+            all.extend(remote_thread_entries(&servers, &computers, &shares, &activity));
             all.extend(remote_project_entries(&servers, &computers, &shares));
         }
         // Everything else a pane can show, on the device chip: as the pane
@@ -1063,7 +1063,7 @@ fn remote_thread_entries(
     servers: &[host::RemoteServer],
     computers: &[host::RemoteComputer],
     shares: &[(String, host::RemoteShare)],
-    need: impl Fn(&ThreadSummary) -> hal_sdk::InputNeed,
+    activity: &std::collections::HashMap<String, host::ThreadState>,
 ) -> Vec<Entry> {
     let mut out = Vec::new();
     let names = hal_sdk::remote::display_names(servers);
@@ -1074,8 +1074,6 @@ fn remote_thread_entries(
             .then(|| hal_sdk::remote::state_label(server, unknown));
         let mut threads: Vec<&host::RemoteThread> = share.threads.iter().collect();
         threads.sort_by_key(|rt| std::cmp::Reverse(rt.summary.updated_at));
-        let rollups =
-            hal_sdk::rollup_subthreads_with(share.threads.iter().map(|rt| &rt.summary), &need);
         for rt in threads {
             let project = share
                 .projects
@@ -1094,16 +1092,8 @@ fn remote_thread_entries(
             let detail = parts.join(" · ");
             let title = rt.summary.title.clone().unwrap_or_else(|| "New thread".into());
             let mut entry = Entry::new(Target::Thread(rt.summary.id.clone()), title, detail, "cpu");
-            entry.look.status = if rt.summary.needs_input {
-                Some(EntryStatus {
-                    label: "Waiting for you".into(),
-                    ..hal_sdk::need_status(need(&rt.summary))
-                })
-            } else if rt.summary.status == ThreadStatus::Running {
-                Some(EntryStatus { kind: StatusKind::Working, label: "Working".into() })
-            } else {
-                rollups.get(&rt.summary.id).and_then(hal_sdk::SubthreadRollup::status)
-            };
+            // None until its computer is fresh (connected, its list sent).
+            entry.look.status = activity.get(&rt.summary.id).and_then(|a| a.status.clone());
             entry.keywords = format!("{name} {project} remote");
             out.push(entry);
         }
@@ -1732,12 +1722,15 @@ mod tests {
         assert_eq!(outside.look.detail, "/other");
     }
 
-    /// What a thread waits on, without asking the host.
-    fn test_need(s: &ThreadSummary) -> hal_sdk::InputNeed {
-        if s.pending_question {
-            hal_sdk::InputNeed::Question
-        } else {
-            hal_sdk::InputNeed::Permission
+    /// What the host says a thread is doing, with `status`.
+    fn state(kind: StatusKind, label: &str) -> host::ThreadState {
+        host::ThreadState {
+            status: Some(EntryStatus { kind, label: label.into() }),
+            running: kind == StatusKind::Working,
+            waiting: None,
+            idle_unseen: false,
+            subthreads_working: 0,
+            subthreads_waiting: None,
         }
     }
 
@@ -1765,63 +1758,6 @@ mod tests {
         // No computer paired: no chips, everything listed as before.
         palette.device = Some(Device::ThisMac);
         assert_eq!(palette.device_now(&[]), Device::All);
-    }
-
-    #[test]
-    fn remote_parents_show_what_their_subthreads_do() {
-        const SRV: &str = "0123456789abcdef";
-        let servers = vec![host::RemoteServer {
-            id: SRV.into(),
-            name: "Linux box".into(),
-            state: host::RemoteServerState::Connected,
-            initials: None,
-            synced: true,
-        }];
-        let thread = |id: &str, parent: Option<&str>, running, needs_input| host::RemoteThread {
-            summary: ThreadSummary {
-                id: format!("remote:{SRV}:{id}"),
-                title: Some(id.into()),
-                cwd: format!("remote:{SRV}:/srv/api"),
-                status: if running { ThreadStatus::Running } else { ThreadStatus::Idle },
-                updated_at: 0,
-                needs_input,
-                pending_question: false,
-                plugin_source: None,
-                parent: parent.map(|p| ThreadParent::Thread(format!("remote:{SRV}:{p}"))),
-                background: false,
-            },
-            server: SRV.into(),
-            project: format!("remote:{SRV}:/srv/api"),
-            path: "/srv/api".into(),
-            branch: None,
-            worktree_status: None,
-            unseen: false,
-        };
-        let share = |threads| host::RemoteShare { synced: true, projects: Vec::new(), threads };
-        let status = |threads| {
-            let shares = vec![(SRV.to_owned(), share(threads))];
-            let entries = remote_thread_entries(&servers, &[], &shares, test_need);
-            (entries.iter())
-                .find(|e| e.look.title == "root")
-                .and_then(|e| e.look.status.clone())
-                .map(|s| (s.kind, s.label))
-        };
-        let working = vec![
-            thread("root", None, false, false),
-            thread("child", Some("root"), false, false),
-            thread("grandchild", Some("child"), true, false),
-        ];
-        assert_eq!(
-            status(working.clone()),
-            Some((StatusKind::SubthreadsWorking, "1 subthread working".into()))
-        );
-        let mut waiting = working;
-        waiting.push(thread("asks", Some("root"), true, true));
-        assert_eq!(
-            status(waiting),
-            Some((StatusKind::Attention, "Subthread waiting for permission".into()))
-        );
-        assert_eq!(status(vec![thread("root", None, false, false)]), None);
     }
 
     #[test]
@@ -1910,7 +1846,13 @@ mod tests {
                 },
             ),
         ];
-        let entries = remote_thread_entries(&servers, &[], &shares, test_need);
+        // The host knows the fresh computer's thread; the offline one's has
+        // no status until it's back.
+        let activity = std::collections::HashMap::from([(
+            "remote:0123456789abcdef:t1".to_owned(),
+            state(StatusKind::Working, "Working"),
+        )]);
+        let entries = remote_thread_entries(&servers, &[], &shares, &activity);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].look.title, "Deploy service");
         assert_eq!(entries[0].look.detail, "Linux box · api");
@@ -1920,7 +1862,7 @@ mod tests {
 
         assert_eq!(entries[1].look.title, "Polish sidebar");
         assert_eq!(entries[1].look.detail, "Office Mac · ui · Offline");
-        assert_eq!(entries[1].look.status.as_ref().map(|s| s.kind), Some(StatusKind::Attention));
+        assert!(entries[1].look.status.is_none());
 
         let unknown_computer = host::RemoteComputer {
             id: "fedcba9876543210".into(),
@@ -1942,7 +1884,7 @@ mod tests {
             &servers,
             std::slice::from_ref(&unknown_computer),
             &shares,
-            test_need,
+            &activity,
         );
         assert_eq!(entries_unknown[1].look.detail, "Office Mac · ui · Not recognised");
 

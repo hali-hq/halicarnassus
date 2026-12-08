@@ -30,6 +30,7 @@
 //! view is drawn again ([`import_focus`]).
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     sync::Mutex,
     time::{Duration, Instant},
@@ -37,13 +38,22 @@ use std::{
 
 use gpui::{App, FocusHandle, Global, SharedString, WeakEntity, Window};
 
+use hal_remote_proto as proto;
+
 use super::{
     registry::{self, PluginRegistry},
     root,
-    runtime::t,
+    runtime::{t, wit::hal::plugin::host as h},
     view::PluginView,
 };
-use crate::app_state;
+use crate::{
+    app_state,
+    computers::{
+        ids,
+        mirror::{Mirror, Server, ServerState},
+        routing,
+    },
+};
 
 /// One mounted view (see `t::ViewEntry`). Made once per view, which hands
 /// it over on every frame it draws: cloning it only counts references.
@@ -807,32 +817,185 @@ fn same_status(a: Option<&t::EntryStatus>, b: Option<&t::EntryStatus>) -> bool {
     }
 }
 
-/// A thread's status in lists: waiting for you beats active work, which beats
-/// a subthread waiting for you, then a finished turn you haven't looked at,
-/// then subthreads at work, then idle background work (subagents, then
-/// shell/monitor processes). `subthreads` is what its live descendants add
-/// (see [`roll_up_subthreads`]), `waiting` its own [`waiting_of`].
-fn thread_status(
-    thread: &crate::thread::Thread,
-    waiting: Waiting,
-    subthreads: Subthreads,
-) -> Option<t::EntryStatus> {
-    status_of(ThreadState {
-        waiting,
-        running: thread.is_running(),
-        unseen: thread.finished_unseen(),
-        subthread_waiting: subthreads.waiting,
-        subthreads_working: subthreads.working,
-        bg_agents: thread.background_agent_count(),
-        bg_commands: thread.background_command_count(),
-    })
+// ---- Every thread's activity: one forest ------------------------------------------------
+
+/// A thread in the [`Forest`]: its id as plugins name it (a paired
+/// computer's qualified), its parent's, and its own [`ThreadState`]. The
+/// subthread fields are filled in by [`roll_up`].
+struct Node<'a> {
+    id: Cow<'a, str>,
+    parent: Option<Cow<'a, str>>,
+    state: ThreadState,
 }
 
+impl<'a> Node<'a> {
+    /// One of this app's threads.
+    fn local(thread: &'a crate::thread::Thread) -> Self {
+        let parent = match &thread.parent {
+            Some(crate::thread::ThreadParent::Thread(p)) => Some(Cow::Borrowed(p.as_str())),
+            _ => None,
+        };
+        let state = ThreadState {
+            waiting: waiting_of(thread),
+            running: thread.is_running(),
+            unseen: thread.finished_unseen(),
+            bg_agents: thread.background_agent_count(),
+            bg_commands: thread.background_command_count(),
+            ..ThreadState::default()
+        };
+        Node { id: Cow::Borrowed(&thread.id), parent, state }
+    }
+
+    /// Server `server`'s thread, from its summary. `ours`: this Mac's
+    /// device id there, so a worker reporting to one of this Mac's threads
+    /// hangs under it.
+    fn remote(server: &str, ours: Option<&str>, s: &'a proto::ThreadSummary) -> Self {
+        let parent = match routing::parent(server, ours, s) {
+            Some(t::ThreadParent::Thread(id)) => Some(Cow::Owned(id)),
+            _ => None,
+        };
+        // As `hal_sdk::input_need` reads it: the summary doesn't say which
+        // prompt waits, so a secret request shows as a permission one.
+        let unconfirmed = s.outbox.iter().any(|o| o.unconfirmed);
+        let waiting = match (s.needs_input, s.pending_question) {
+            (false, _) => Waiting::None,
+            (true, true) => Waiting::Question,
+            (true, false) if unconfirmed => Waiting::Unconfirmed,
+            (true, false) => Waiting::Permission,
+        };
+        let state = ThreadState {
+            waiting,
+            running: s.status == proto::ThreadStatus::Running,
+            // Background threads are never marked unseen here either.
+            unseen: s.unseen && !s.background,
+            bg_agents: s.bg_agents,
+            bg_commands: s.bg_commands,
+            ..ThreadState::default()
+        };
+        Node { id: Cow::Owned(ids::qualify(server, &s.id)), parent, state }
+    }
+}
+
+/// [`remote_nodes_of`] every computer.
+#[cfg(test)]
+fn remote_nodes(mirror: &Mirror) -> impl Iterator<Item = Node<'_>> {
+    remote_nodes_of(mirror, |_| true)
+}
+
+/// The mirrored threads of the paired computers `wanted` keeps, while a
+/// computer's data is fresh: it's connected and sent its list on this
+/// connection. Until then (offline, reconnecting) its threads add nothing,
+/// not even to the threads they report to.
+fn remote_nodes_of(
+    mirror: &Mirror,
+    wanted: impl Fn(&Server) -> bool,
+) -> impl Iterator<Item = Node<'_>> {
+    (mirror.servers().iter())
+        .filter(|server| server.synced && server.info.state == ServerState::Connected)
+        .filter(move |server| wanted(server))
+        .flat_map(|server| {
+            let ours = server.info.device_id.as_deref();
+            (server.threads.values()).map(move |s| Node::remote(&server.info.id, ours, s))
+        })
+}
+
+/// Whether one of `server`'s threads reports to one of this Mac's (a worker
+/// started with `hal thread new --on`): only then can its threads change a
+/// status here.
+fn reports_here(server: &Server) -> bool {
+    let ours = server.info.device_id.as_deref();
+    (server.threads.values())
+        .any(|s| (s.reports_to.as_deref()).is_some_and(|r| routing::our_thread(r, ours).is_some()))
+}
+
+/// Fill in each node's subthread fields (see [`roll_up_subthreads`]).
+fn roll_up(nodes: &mut [Node<'_>]) {
+    let subthreads = {
+        let index: HashMap<&str, usize> =
+            nodes.iter().enumerate().map(|(i, n)| (n.id.as_ref(), i)).collect();
+        let links: Vec<_> = (nodes.iter())
+            .map(|n| {
+                let parent = n.parent.as_deref().and_then(|p| index.get(p).copied());
+                (parent, n.state.waiting, n.state.running)
+            })
+            .collect();
+        roll_up_subthreads(&links)
+    };
+    for (node, up) in nodes.iter_mut().zip(subthreads) {
+        node.state.subthread_waiting = up.waiting;
+        node.state.subthreads_working = up.working;
+    }
+}
+
+/// This app's threads (newest first across projects, each with its
+/// project) and the fresh mirrored ones, rolled up together: the one place
+/// every thread's status comes from.
+struct Forest<'a> {
+    /// This app's threads, in [`Forest::nodes`]' order.
+    local: Vec<(&'a SharedString, &'a crate::thread::Thread)>,
+    /// The local ones first, then the mirrored ones.
+    nodes: Vec<Node<'a>>,
+}
+
+impl<'a> Forest<'a> {
+    /// `all`: every fresh computer's threads, else only those of computers
+    /// with a worker of this Mac's ([`reports_here`]): enough for this
+    /// Mac's threads' statuses (the catalog's), at less cost.
+    fn of(cx: &'a App, all: bool) -> Self {
+        let state = app_state::get(cx).read(cx);
+        let projects = state.groups().map(|p| (&p.name, p.threads.iter().map(|t| t.read(cx))));
+        let local = newest_first(projects, |t| t.updated_at);
+        let mut nodes: Vec<_> = local.iter().map(|(_, t)| Node::local(t)).collect();
+        if let Some(mirror) = crate::computers::mirror(cx) {
+            nodes.extend(remote_nodes_of(mirror, |server| all || reports_here(server)));
+        }
+        roll_up(&mut nodes);
+        Forest { local, nodes }
+    }
+}
+
+/// What `thread-activity` says of a thread in this state.
+fn activity(state: ThreadState) -> h::ThreadState {
+    let wait = |w: Waiting| match w {
+        Waiting::None => None,
+        Waiting::Unconfirmed => Some(h::ThreadWait::Decision),
+        Waiting::Permission => Some(h::ThreadWait::Permission),
+        Waiting::Question => Some(h::ThreadWait::Question),
+    };
+    h::ThreadState {
+        status: status_of(state),
+        running: state.running,
+        waiting: wait(state.waiting),
+        idle_unseen: state.unseen && !state.running && state.waiting == Waiting::None,
+        subthreads_working: state.subthreads_working,
+        subthreads_waiting: wait(state.subthread_waiting),
+    }
+}
+
+/// `thread-activity`: each of `threads` (local or qualified ids), in order.
+pub fn thread_activity(threads: &[String], cx: &App) -> Vec<Option<h::ThreadState>> {
+    if threads.is_empty() {
+        return Vec::new();
+    }
+    // Only a remote thread asked for needs every computer's threads. A
+    // local one's status depends on mirrored threads only through a worker
+    // reporting here, whose computer `reports_here` keeps either way, so
+    // it's the same (and the catalog's) without them.
+    let forest = Forest::of(cx, threads.iter().any(|t| ids::is_remote(t)));
+    let index: HashMap<&str, ThreadState> =
+        forest.nodes.iter().map(|n| (n.id.as_ref(), n.state)).collect();
+    threads.iter().map(|id| index.get(id.as_str()).copied().map(activity)).collect()
+}
+
+/// What `thread` waits on the user for itself.
 fn waiting_of(thread: &crate::thread::Thread) -> Waiting {
     match thread.pending_prompts().next() {
         Some((_, tool)) if tool.name == "AskUserQuestion" => Waiting::Question,
         Some(_) => Waiting::Permission,
         None if thread.has_unconfirmed() => Waiting::Unconfirmed,
+        // A secret request: shown as a permission prompt, as a paired
+        // computer's summary has it.
+        None if thread.secret_requests > 0 => Waiting::Permission,
         None => Waiting::None,
     }
 }
@@ -885,7 +1048,7 @@ enum Waiting {
     Question,
 }
 
-/// What [`thread_status`] goes by.
+/// What [`status_of`] goes by.
 #[derive(Clone, Copy, Default)]
 struct ThreadState {
     waiting: Waiting,
@@ -903,6 +1066,10 @@ struct ThreadState {
     bg_commands: u32,
 }
 
+/// A thread's status in lists: waiting for you beats active work, which beats
+/// a subthread waiting for you, then a finished turn you haven't looked at,
+/// then subthreads at work, then idle background work (subagents, then
+/// shell/monitor processes).
 fn status_of(state: ThreadState) -> Option<t::EntryStatus> {
     let (kind, label) = match state.waiting {
         Waiting::Question => (t::StatusKind::Question, "Waiting for your answer".into()),
@@ -965,30 +1132,16 @@ fn newest_first<P: Copy, T>(
 /// first) and panels, then what loaded plugins published.
 pub fn catalog(cx: &App) -> Vec<t::CatalogItem> {
     let host = |entry| t::CatalogItem { plugin: "hal".into(), entry };
-    let state = app_state::get(cx).read(cx);
-    let projects = state.groups().map(|p| (&p.name, p.threads.iter().map(|t| t.read(cx))));
-    let threads = newest_first(projects, |t| t.updated_at);
-    let index: HashMap<&str, usize> =
-        threads.iter().enumerate().map(|(i, (_, t))| (t.id.as_str(), i)).collect();
-    let links: Vec<_> = (threads.iter())
-        .map(|(_, t)| {
-            let parent = match &t.parent {
-                Some(crate::thread::ThreadParent::Thread(p)) => index.get(p.as_str()).copied(),
-                _ => None,
-            };
-            (parent, waiting_of(t), t.is_running())
-        })
-        .collect();
-    let subthreads = roll_up_subthreads(&links);
-    let mut out: Vec<_> = (threads.into_iter().zip(links).zip(subthreads))
-        .map(|(((project, thread), (_, waiting, _)), subthreads)| {
+    let forest = Forest::of(cx, false);
+    let mut out: Vec<_> = (forest.local.iter().zip(&forest.nodes))
+        .map(|((project, thread), node)| {
             host(t::CatalogEntry {
                 reference: format!("thread:{}", thread.id),
                 title: thread.title.as_ref().map_or_else(|| "New thread".into(), |s| s.to_string()),
                 icon: Some("message".into()),
                 detail: Some(project.to_string()),
                 busy: thread.is_running(),
-                status: thread_status(thread, waiting, subthreads),
+                status: status_of(node.state),
                 keywords: Vec::new(),
                 resolves_in_place: false,
             })
@@ -1313,6 +1466,234 @@ mod tests {
         assert_eq!(out[3], up(Waiting::None, 0));
 
         assert!(roll_up_subthreads(&[]).is_empty());
+    }
+
+    use crate::computers::mirror::{
+        ServerInfo,
+        tests::{A, B, info, project, summary, synced},
+    };
+
+    /// A node with no subthreads yet: `waiting` and `running` its own.
+    fn node(id: &str, parent: Option<&str>, waiting: Waiting, running: bool) -> Node<'static> {
+        Node {
+            id: Cow::Owned(id.to_owned()),
+            parent: parent.map(|p| Cow::Owned(p.to_owned())),
+            state: ThreadState { waiting, running, ..ThreadState::default() },
+        }
+    }
+
+    fn kind(state: ThreadState) -> Option<t::StatusKind> {
+        status_of(state).map(|s| s.kind)
+    }
+
+    #[test]
+    fn one_forest_rolls_up_across_computers() {
+        let remote = |id: &str| ids::qualify(A, id);
+        let (w1, w2, kid, grandkid) = (remote("w1"), remote("w2"), remote("kid"), remote("gk"));
+        let (rp, c1, c2) = (remote("rp"), remote("c1"), remote("c2"));
+        let mut nodes = vec![
+            // This Mac's coordinator, its workers on the paired computer.
+            node("coord", None, Waiting::None, false),
+            node(&w1, Some("coord"), Waiting::None, true),
+            node(&w2, Some("coord"), Waiting::Question, false),
+            // A worker's own subthread there, and its subthread.
+            node(&kid, Some(&w1), Waiting::None, true),
+            node(&grandkid, Some(&kid), Waiting::Permission, false),
+            // A remote parent with remote children only.
+            node(&rp, None, Waiting::None, false),
+            node(&c1, Some(&rp), Waiting::None, true),
+            node(&c2, Some(&rp), Waiting::Unconfirmed, false),
+            // A cycle: neither hangs the walk.
+            node("x", Some("y"), Waiting::None, true),
+            node("y", Some("x"), Waiting::None, false),
+            // A parent the forest doesn't have.
+            node("orphan", Some("gone"), Waiting::None, true),
+        ];
+        roll_up(&mut nodes);
+        let at = |id: &str| nodes.iter().find(|n| n.id == id).unwrap().state;
+        let coord = at("coord");
+        assert_eq!((coord.subthreads_working, coord.subthread_waiting), (2, Waiting::Question));
+        assert_eq!(kind(coord), Some(t::StatusKind::Question));
+        let w1 = at(&w1);
+        assert_eq!((w1.subthreads_working, w1.subthread_waiting), (1, Waiting::Permission));
+        let rp = at(&rp);
+        assert_eq!((rp.subthreads_working, rp.subthread_waiting), (1, Waiting::Unconfirmed));
+        assert_eq!(kind(rp), Some(t::StatusKind::Decision));
+        assert_eq!(at("y").subthreads_working, 1);
+        assert_eq!(at("x").subthreads_working, 0);
+        assert_eq!(at("orphan").subthreads_working, 0);
+        // Only working: subthreads working, and a Done turn beats it while
+        // the count stays for the tab's pair of marks.
+        let mut only_working = vec![
+            node("p", None, Waiting::None, false),
+            node(&remote("w"), Some("p"), Waiting::None, true),
+        ];
+        roll_up(&mut only_working);
+        let mut p = only_working[0].state;
+        assert_eq!(kind(p), Some(t::StatusKind::SubthreadsWorking));
+        p.unseen = true;
+        let shown = activity(p);
+        assert_eq!(shown.status.map(|s| s.kind), Some(t::StatusKind::Done));
+        assert_eq!(shown.subthreads_working, 1);
+        assert!(shown.idle_unseen);
+    }
+
+    #[test]
+    fn a_remote_summary_feeds_the_same_status() {
+        let ours = Some("dev-1");
+        let base = summary("t", "/p");
+        let state = |s: &proto::ThreadSummary| Node::remote(A, ours, s).state;
+        let with = |f: &dyn Fn(&mut proto::ThreadSummary)| {
+            let mut s = base.clone();
+            f(&mut s);
+            state(&s)
+        };
+        // Quiet.
+        let quiet = state(&base);
+        assert_eq!((quiet.waiting, quiet.running, quiet.unseen), (Waiting::None, false, false));
+        assert_eq!(kind(quiet), None);
+        // Waits: a question, a permission (or secret), a message that may
+        // have been delivered.
+        let question = with(&|s| (s.needs_input, s.pending_question) = (true, true));
+        assert_eq!(question.waiting, Waiting::Question);
+        let permission = with(&|s| s.needs_input = true);
+        assert_eq!(kind(permission), Some(t::StatusKind::Attention));
+        let unconfirmed = with(&|s| {
+            s.needs_input = true;
+            s.outbox.push(proto::Outgoing {
+                id: 1,
+                text: "hi".into(),
+                state: proto::OutgoingState::Queued,
+                attachments: 0,
+                sender: None,
+                unconfirmed: true,
+            });
+        });
+        assert_eq!(kind(unconfirmed), Some(t::StatusKind::Decision));
+        // Running, and its own wait beats it.
+        let running = with(&|s| s.status = proto::ThreadStatus::Running);
+        assert_eq!(kind(running), Some(t::StatusKind::Working));
+        let both = with(&|s| (s.status, s.needs_input) = (proto::ThreadStatus::Running, true));
+        assert_eq!(kind(both), Some(t::StatusKind::Attention));
+        // Unseen, but never for a background thread.
+        let unseen = with(&|s| s.unseen = true);
+        assert_eq!(kind(unseen), Some(t::StatusKind::Done));
+        assert!(activity(unseen).idle_unseen);
+        let muted = with(&|s| (s.unseen, s.background) = (true, true));
+        assert_eq!(kind(muted), None);
+        // Unseen under a wait: the wait shows, and it isn't "idle unseen".
+        let waits = with(&|s| (s.unseen, s.needs_input) = (true, true));
+        assert!(!activity(waits).idle_unseen);
+        // Background work.
+        let agents = with(&|s| (s.bg_agents, s.bg_commands) = (1, 2));
+        assert_eq!(kind(agents), Some(t::StatusKind::Waiting));
+        let commands = with(&|s| s.bg_commands = 1);
+        assert_eq!(kind(commands), Some(t::StatusKind::Background));
+
+        // Parents: its own there, qualified; else this Mac's thread it
+        // reports to; another device's reply address hangs nowhere.
+        let parent = |f: &dyn Fn(&mut proto::ThreadSummary)| {
+            let mut s = base.clone();
+            f(&mut s);
+            Node::remote(A, ours, &s).parent.map(Cow::into_owned)
+        };
+        assert_eq!(parent(&|s| s.parent = Some("up".into())), Some(ids::qualify(A, "up")));
+        let reply = format!("{}dev-1:local-id", crate::plugins::cli_thread::REPLY_PREFIX);
+        assert_eq!(parent(&|s| s.reports_to = Some(reply.clone())), Some("local-id".into()));
+        let theirs = format!("{}dev-2:local-id", crate::plugins::cli_thread::REPLY_PREFIX);
+        assert_eq!(parent(&|s| s.reports_to = Some(theirs.clone())), None);
+        assert_eq!(Node::remote(A, ours, &base).id, ids::qualify(A, "t"));
+    }
+
+    #[test]
+    fn a_computer_adds_nothing_until_its_data_is_fresh() {
+        let ids_of = |mirror: &Mirror| -> Vec<String> {
+            let mut ids: Vec<_> = remote_nodes(mirror).map(|n| n.id.into_owned()).collect();
+            ids.sort();
+            ids
+        };
+        let mut running = summary("t1", "/p");
+        running.status = proto::ThreadStatus::Running;
+        let mut mirror = Mirror::default();
+        mirror.set_servers(vec![info(A, ServerState::Connected), info(B, ServerState::Connected)]);
+        // Fresh sync: its threads count.
+        mirror.apply(A, synced(vec![project("/p", &["t1"])], vec![running]));
+        mirror.apply(B, synced(vec![project("/p", &["t2"])], vec![summary("t2", "/p")]));
+        assert_eq!(ids_of(&mirror), [ids::qualify(A, "t1"), ids::qualify(B, "t2")]);
+        // Nothing there reports to this Mac: the catalog leaves them out.
+        assert!(!mirror.servers().iter().any(reports_here));
+        // Disconnect: its last list stays (titles), its statuses don't count.
+        mirror.set_servers(vec![info(A, ServerState::Offline), info(B, ServerState::Connected)]);
+        assert!(mirror.summary(crate::computers::ids::Remote { server: A, id: "t1" }).is_some());
+        assert_eq!(ids_of(&mirror), [ids::qualify(B, "t2")]);
+        // Reconnected, but its list hasn't come on this connection yet.
+        mirror.set_servers(vec![info(A, ServerState::Connected), info(B, ServerState::Connected)]);
+        let connected = hal_remote_client::Changes {
+            connection: Some(hal_remote_client::Connection::Connected {
+                host_name: "h".into(),
+                host_version: "1".into(),
+            }),
+            ..hal_remote_client::Changes::default()
+        };
+        mirror.apply(A, connected);
+        assert_eq!(ids_of(&mirror), [ids::qualify(B, "t2")]);
+        // Its list came: it counts again.
+        mirror.apply(A, synced(vec![project("/p", &["t1"])], Vec::new()));
+        assert_eq!(ids_of(&mirror), [ids::qualify(A, "t1"), ids::qualify(B, "t2")]);
+        // Forgotten: nothing of it is left.
+        mirror.set_servers(vec![info(B, ServerState::Connected)]);
+        assert_eq!(ids_of(&mirror), [ids::qualify(B, "t2")]);
+    }
+
+    #[test]
+    fn a_worker_on_a_stale_computer_adds_nothing_to_its_coordinator_here() {
+        let ours =
+            ServerInfo { device_id: Some("dev-1".into()), ..info(A, ServerState::Connected) };
+        let mut worker = summary("w", "/p");
+        worker.status = proto::ThreadStatus::Running;
+        worker.reports_to =
+            Some(format!("{}dev-1:coord", crate::plugins::cli_thread::REPLY_PREFIX));
+        let mut mirror = Mirror::default();
+        mirror.set_servers(vec![ours]);
+        mirror.apply(A, synced(vec![project("/p", &["w"])], vec![worker]));
+        let coordinator = |mirror: &Mirror| {
+            let mut forest = vec![node("coord", None, Waiting::None, false)];
+            forest.extend(remote_nodes(mirror));
+            roll_up(&mut forest);
+            kind(forest[0].state)
+        };
+        assert_eq!(coordinator(&mirror), Some(t::StatusKind::SubthreadsWorking));
+        // The catalog takes that computer's threads: one reports here.
+        assert!(reports_here(&mirror.servers()[0]));
+        // A new link: until its list comes again, the worker counts for nothing.
+        mirror.relinked(A);
+        assert_eq!(coordinator(&mirror), None);
+    }
+
+    #[test]
+    fn a_coordinator_here_clears_once_its_remote_worker_is_removed() {
+        let ours =
+            ServerInfo { device_id: Some("dev-1".into()), ..info(A, ServerState::Connected) };
+        let mut worker = summary("w", "/p");
+        worker.status = proto::ThreadStatus::Running;
+        worker.reports_to =
+            Some(format!("{}dev-1:coord", crate::plugins::cli_thread::REPLY_PREFIX));
+        let mut mirror = Mirror::default();
+        mirror.set_servers(vec![ours]);
+        mirror.apply(A, synced(vec![project("/p", &["w"])], vec![worker]));
+        let coordinator = |mirror: &Mirror| {
+            let mut forest = vec![node("coord", None, Waiting::None, false)];
+            forest.extend(remote_nodes(mirror));
+            roll_up(&mut forest);
+            kind(forest[0].state)
+        };
+        assert_eq!(coordinator(&mirror), Some(t::StatusKind::SubthreadsWorking));
+        let gone = hal_remote_client::Changes {
+            removed_threads: vec!["w".into()],
+            ..hal_remote_client::Changes::default()
+        };
+        mirror.apply(A, gone);
+        assert_eq!(coordinator(&mirror), None);
     }
 
     #[test]

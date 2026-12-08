@@ -346,8 +346,23 @@ impl Plugin for Sidebar {
             host::extensions(SECTIONS)
         };
         let mut threads = host::threads();
-        // What each thread's live subthreads are doing, over every thread.
-        let rollups = hal_sdk::rollup_subthreads(&threads);
+        // A workspace following a paired computer's project shows only that
+        // project, from that computer's share.
+        let remote_scope = remote::Scope::of(project_scope.as_deref());
+        let servers = if project_scope.is_none() || remote_scope.is_some() {
+            let mut servers = host::remote_servers();
+            servers.retain(|s| remote_scope.is_none_or(|scope| scope.server == s.id));
+            servers
+        } else {
+            Vec::new()
+        };
+        let shares: Vec<Option<host::RemoteShare>> =
+            servers.iter().map(|s| host::remote_threads(&s.id)).collect();
+        // What every thread is doing, here and on the paired computers, in
+        // one read: the host rolls subthreads up across computers.
+        let activity = hal_sdk::thread_activity(threads.iter().map(|t| t.id.as_str()).chain(
+            shares.iter().flatten().flat_map(|s| s.threads.iter().map(|t| t.summary.id.as_str())),
+        ));
         // A section's plugin lists its own threads.
         threads.retain(|t| !owned_by_section(t, &sections));
         let active = host::active_thread();
@@ -524,7 +539,7 @@ impl Plugin for Sidebar {
                         row,
                         pinned: project.pinned().contains(&thread.id),
                         projectless: matches!(project, Group::NoProject(_)),
-                        subthreads: rollups.get(&thread.id).copied().unwrap_or_default(),
+                        activity: activity.get(&thread.id),
                     };
                     if row.subthreads > 0 {
                         thread_folds.push((thread.id.clone(), place.folded()));
@@ -556,28 +571,19 @@ impl Plugin for Sidebar {
         // Nothing appears when no computer is paired (or when narrowed to a
         // single local workspace project).
         let mut remote_needs_settings = Vec::new();
-        // A workspace following a paired computer's project shows only that
-        // project, from that computer's share.
-        let remote_scope = remote::Scope::of(project_scope.as_deref());
-        if project_scope.is_none() || remote_scope.is_some() {
-            let mut servers = host::remote_servers();
-            servers.retain(|s| remote_scope.is_none_or(|scope| scope.server == s.id));
+        {
             if !servers.is_empty() {
                 let computers = host::remote_computers();
                 let mut has_above = group_ix > 0;
                 // Look-alikes told apart by the end of their ids.
                 let names = hal_sdk::remote::display_names(&servers);
-                for (server, name) in servers.iter().zip(&names) {
+                for ((server, name), share) in servers.iter().zip(&names).zip(&shares) {
                     let computer = computers.iter().find(|c| !c.pairing && c.id == server.id);
                     let status = remote::server_status(server, computer);
-                    let share = host::remote_threads(&server.id);
                     let by_id: HashMap<&str, &RemoteThread> = share
                         .as_ref()
                         .map(|s| s.threads.iter().map(|t| (t.summary.id.as_str(), t)).collect())
                         .unwrap_or_default();
-                    let remote_rollups = hal_sdk::rollup_subthreads(
-                        share.iter().flat_map(|s| s.threads.iter().map(|t| &t.summary)),
-                    );
                     let matched_projects: Vec<_> = share
                         .as_ref()
                         .map(|s| {
@@ -735,10 +741,7 @@ impl Plugin for Sidebar {
                                             row,
                                             pinned: pinned_ids.contains(&thread.id),
                                             projectless: false,
-                                            subthreads: remote_rollups
-                                                .get(&thread.id)
-                                                .copied()
-                                                .unwrap_or_default(),
+                                            activity: activity.get(&thread.id),
                                         };
                                         if row.subthreads > 0 {
                                             thread_folds.push((thread.id.clone(), place.folded()));
@@ -2155,14 +2158,11 @@ impl Sidebar {
         let hovered = self.hovered.as_deref() == Some(&thread.id);
         let indent = INDENT * place.row.depth.min(MAX_DEPTH) as f32;
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
-        let running = thread.status == ThreadStatus::Running;
+        let running = place.running();
         // Idle, with work still going in the background (subagents, commands,
         // monitors): shown as quiet orthogonal chips, never hiding turn state.
         let (bg_agents, bg_commands) =
             if running { (0, 0) } else { count_background_tasks(&host::thread_tasks(&thread.id)) };
-        // A turn ended that you haven't looked at yet (even if a background
-        // process is still running).
-        let unseen = !running && !thread.needs_input && host::thread_finished_unseen(&thread.id);
         let renaming = self.renaming.as_ref().is_some_and(|r| r.thread == thread.id);
         // The plugin that started it, if one did: named quietly after the title.
         let started_by = match &thread.parent {
@@ -2345,11 +2345,11 @@ impl Sidebar {
             })
             .child(if renaming {
                 div()
-            } else if thread.needs_input {
-                thread_need_mark(input_need(&thread.id, thread.pending_question))
+            } else if let Some(need) = place.need() {
+                thread_need_mark(need)
             } else if running {
                 thread_working_mark()
-            } else if !hovered && let Some(mark) = idle_mark(unseen, place.subthreads) {
+            } else if !hovered && let Some(mark) = idle_mark(place.unseen(), place.subthreads()) {
                 mark
             } else if hovered {
                 div()
@@ -2417,8 +2417,6 @@ impl Sidebar {
         let thread = &rt.summary;
         let open = shown == Shown::Here;
         let title = thread.title.clone().unwrap_or_else(|| "New thread".into());
-        let running = thread.status == ThreadStatus::Running;
-        let unseen = !running && !thread.needs_input && !thread.background && rt.unseen;
         let indent = INDENT * place.row.depth.min(MAX_DEPTH) as f32;
         let tip = if rt.path.is_empty() {
             format!("On {server_name}")
@@ -2534,11 +2532,11 @@ impl Sidebar {
                         .child(icon("bell-off").size(11.).text_color("text-faint")),
                 )
             })
-            .child(if thread.needs_input {
-                thread_need_mark(input_need(&thread.id, thread.pending_question))
-            } else if running {
+            .child(if let Some(need) = place.need() {
+                thread_need_mark(need)
+            } else if place.running() {
                 thread_working_mark()
-            } else if let Some(mark) = idle_mark(unseen, place.subthreads) {
+            } else if let Some(mark) = idle_mark(place.unseen(), place.subthreads()) {
                 mark
             } else {
                 text(util::short_age(now.saturating_sub(place.row.latest)))
@@ -3102,8 +3100,32 @@ struct Place<'a> {
     /// It's in the "No project" group: it works in a folder the app made
     /// for it, with no git or project of its own to show.
     projectless: bool,
-    /// What its live subthreads (and theirs) are doing.
-    subthreads: SubthreadRollup,
+    /// What it and its live subthreads (and theirs, on any computer) are
+    /// doing, as the host says (`host::thread_activity`): none for a paired
+    /// computer's thread until that computer is fresh.
+    activity: Option<&'a host::ThreadState>,
+}
+
+impl Place<'_> {
+    /// What it waits on the user for itself.
+    fn need(&self) -> Option<InputNeed> {
+        self.activity.and_then(host::ThreadState::need)
+    }
+
+    /// A turn runs.
+    fn running(&self) -> bool {
+        self.activity.is_some_and(|a| a.running)
+    }
+
+    /// It finished a turn the user hasn't seen, and neither runs nor waits.
+    fn unseen(&self) -> bool {
+        self.activity.is_some_and(|a| a.idle_unseen)
+    }
+
+    /// What its live subthreads are doing.
+    fn subthreads(&self) -> SubthreadRollup {
+        self.activity.map(host::ThreadState::rollup).unwrap_or_default()
+    }
 }
 
 impl Place<'_> {

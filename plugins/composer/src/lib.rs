@@ -650,7 +650,7 @@ impl Plugin for Composer {
         self.migrate_started_drafts();
         let thread = view_thread(view);
         let can_send = thread.as_deref().is_some_and(|t| hal_sdk::remote::supports(t, "send"));
-        let info = thread.as_deref().and_then(host::thread);
+        let info = thread.as_deref().and_then(host::thread).map(quiet_if_stale);
         if can_send && let (Some(thread), Some(info)) = (&thread, &info) {
             self.threads.entry(thread.clone()).or_default().reads_items = reads_items(info);
         }
@@ -2718,6 +2718,20 @@ fn readonly_message(is_remote: bool, server_name: Option<&str>) -> String {
             .to_owned(),
         (false, _) => "Read-only — sending messages isn't available for this thread.".to_owned(),
     }
+}
+
+/// `info`, with no turn running or waiting while it's a paired computer's
+/// thread and that computer is offline or hasn't sent its list on this
+/// connection (the host knows no activity for it): its tab shows nothing
+/// live then, so no "Working for Ns" or stop button either.
+fn quiet_if_stale(mut info: ThreadInfo) -> ThreadInfo {
+    if hal_sdk::is_remote(&info.id) && hal_sdk::thread_activity([info.id.as_str()]).is_empty() {
+        info.status = ThreadStatus::Idle;
+        info.needs_input = false;
+        info.pending_question = false;
+        info.turn_elapsed_ms = None;
+    }
+    info
 }
 
 /// Shown in place of the editable composer when `thread-support(thread, "send")`

@@ -13,9 +13,10 @@ pub(super) struct Ctx {
     /// Every thread (`host::threads`), for when each was last active; also
     /// fetched when a picker is drawn.
     pub(super) threads: OnceCell<Vec<ThreadSummary>>,
-    /// What each thread's live subthreads are doing ([`rollup_subthreads`]
-    /// over `threads`), worked out when a tab first needs it.
-    pub(super) subthreads: OnceCell<HashMap<String, SubthreadRollup>>,
+    /// What the threads the panes show are doing, by id
+    /// (`host::thread_activity`, local and remote alike): read once, when
+    /// a status is first drawn.
+    pub(super) activity: OnceCell<HashMap<String, host::ThreadState>>,
     /// The projects (`host::projects`), when a picker asks where "New
     /// thread" goes.
     pub(super) projects: OnceCell<Vec<Project>>,
@@ -91,24 +92,36 @@ impl Ctx {
         self.threads.get_or_init(host::threads)
     }
 
-    /// A tab's mark for `status`, the catalog's for what it shows. A thread
-    /// that finished a turn you haven't seen gets its subthreads' mark
-    /// beside the check: working ones before a `Done` status, the check
-    /// after a waiting subthread's. Returns how many marks it holds.
-    pub(super) fn tab_marks(&self, show: &str, status: &EntryStatus) -> (El, usize) {
-        self.tab_marks_with(show, status, |id| self.idle_unseen(id))
+    /// What thread `id` is doing, if the panes show it (see
+    /// [`Ctx::activity`]).
+    pub(super) fn activity_of(&self, id: &str) -> Option<&host::ThreadState> {
+        self.activity
+            .get_or_init(|| {
+                let ids: std::collections::BTreeSet<&str> = (self.open.iter())
+                    .chain(self.incoming_reference.as_ref())
+                    .filter_map(|show| show.strip_prefix("thread:"))
+                    .collect();
+                thread_activity(ids)
+            })
+            .get(id)
     }
 
-    /// [`Self::tab_marks`], asking `idle_unseen` rather than
-    /// [`Self::idle_unseen`].
-    pub(super) fn tab_marks_with(
-        &self,
-        show: &str,
-        status: &EntryStatus,
-        idle_unseen: impl FnOnce(&str) -> bool,
-    ) -> (El, usize) {
+    /// What `show` is doing, as a tab or a pane's header shows it (see
+    /// [`Statuses::status`]).
+    pub(super) fn status(&self, show: &str) -> Option<EntryStatus> {
+        match show.strip_prefix("thread:") {
+            Some(id) => Statuses::visible(self.activity_of(id).and_then(|a| a.status.clone())),
+            None => Statuses::catalog_status(&self.catalog, show),
+        }
+    }
+
+    /// A tab's mark for `status`, [`Ctx::status`]'s for what it shows. A
+    /// thread that finished a turn you haven't seen gets its subthreads'
+    /// mark beside the check: working ones before a `Done` status, the
+    /// check after a waiting subthread's. Returns how many marks it holds.
+    pub(super) fn tab_marks(&self, show: &str, status: &EntryStatus) -> (El, usize) {
         let mark = div().text_color(status_color(status.kind)).child(status_mark(status));
-        let Some(id) = Ref::parse(show).and_then(|r| r.id_of(Ref::THREAD).map(str::to_owned))
+        let Some(activity) = show.strip_prefix("thread:").and_then(|id| self.activity_of(id))
         else {
             return (mark, 1);
         };
@@ -117,27 +130,13 @@ impl Ctx {
             (both.child(first).child(second), 2)
         };
         match status.kind {
-            StatusKind::Done => {
-                let rollups =
-                    self.subthreads.get_or_init(|| rollup_subthreads(self.threads().iter()));
-                match rollups.get(&id).map(|r| r.working).filter(|&n| n > 0) {
-                    Some(n) => pair(thread_subthreads_working_mark(n), mark),
-                    None => (mark, 1),
-                }
+            StatusKind::Done if activity.subthreads_working > 0 => {
+                let n = activity.subthreads_working as usize;
+                pair(thread_subthreads_working_mark(n), mark)
             }
-            kind if waits(kind) && idle_unseen(&id) => pair(mark, thread_done_mark()),
+            kind if waits(kind) && activity.idle_unseen => pair(mark, thread_done_mark()),
             _ => (mark, 1),
         }
-    }
-
-    /// Thread `id` neither runs nor waits itself, and finished a turn the
-    /// user hasn't seen. Asks the host only for such a local thread.
-    pub(super) fn idle_unseen(&self, id: &str) -> bool {
-        self.threads()
-            .iter()
-            .find(|t| t.id == id)
-            .is_some_and(|t| t.status == ThreadStatus::Idle && !t.needs_input)
-            && host::thread_finished_unseen(id)
     }
 
     pub(super) fn projects(&self) -> &[Project] {
@@ -157,6 +156,51 @@ impl Ctx {
                 })
                 .get(show)
         })
+    }
+}
+
+/// What the references panes show are doing: a thread's from the host's
+/// activity (this Mac's or a paired computer's, `host::thread_activity`),
+/// anything else's from the catalog. Read once for every reference drawn
+/// together.
+pub struct Statuses<'a> {
+    catalog: &'a [CatalogItem],
+    activity: HashMap<String, host::ThreadState>,
+}
+
+impl<'a> Statuses<'a> {
+    /// The statuses of `references` (threads among them), the rest from
+    /// `catalog`.
+    pub fn read<'r>(
+        catalog: &'a [CatalogItem],
+        references: impl IntoIterator<Item = &'r str>,
+    ) -> Self {
+        let ids: std::collections::BTreeSet<&str> =
+            references.into_iter().filter_map(|r| r.strip_prefix("thread:")).collect();
+        Statuses { catalog, activity: thread_activity(ids) }
+    }
+
+    /// [`Statuses::read`] with the threads' activity given.
+    #[cfg(test)]
+    pub fn with(catalog: &'a [CatalogItem], activity: HashMap<String, host::ThreadState>) -> Self {
+        Statuses { catalog, activity }
+    }
+
+    /// What `show` is doing. Never an `Info` dot.
+    pub fn status(&self, show: &str) -> Option<EntryStatus> {
+        match show.strip_prefix("thread:") {
+            Some(id) => Self::visible(self.activity.get(id).and_then(|a| a.status.clone())),
+            None => Self::catalog_status(self.catalog, show),
+        }
+    }
+
+    fn catalog_status(catalog: &[CatalogItem], show: &str) -> Option<EntryStatus> {
+        let item = catalog.iter().find(|i| i.entry.reference == show)?;
+        Self::visible(item.entry.status.clone())
+    }
+
+    fn visible(status: Option<EntryStatus>) -> Option<EntryStatus> {
+        status.filter(|s| s.kind != StatusKind::Info)
     }
 }
 
@@ -206,7 +250,7 @@ fn waits(kind: StatusKind) -> bool {
 
 /// Whether a conversation's pane header says it finished a turn you haven't
 /// seen, given its catalog status `kind`: when that's `Done`, or when a
-/// subthread's wait hides that, if `idle_unseen` (see [`Ctx::idle_unseen`]).
+/// subthread's wait hides that, if `idle_unseen` (`thread-state.idle-unseen`).
 pub(super) fn header_finished(
     kind: Option<StatusKind>,
     idle_unseen: impl FnOnce() -> bool,
@@ -370,7 +414,7 @@ impl Tiling {
             recent: OnceCell::new(),
             active: OnceCell::new(),
             threads: OnceCell::new(),
-            subthreads: OnceCell::new(),
+            activity: OnceCell::new(),
             projects: OnceCell::new(),
             now: OnceCell::new(),
             computers: OnceCell::new(),
@@ -653,12 +697,7 @@ impl Tiling {
             let chip = if one_computer { None } else { cx.computer_mark(show) };
             let min_w = if chip.is_some() { REMOTE_TAB_MIN_W } else { LOCAL_TAB_MIN_W };
             // The shown tab too, so a tab doesn't change width as it's picked.
-            let status = cx
-                .catalog
-                .iter()
-                .find(|i| i.entry.reference == show)
-                .and_then(|i| i.entry.status.clone())
-                .filter(|s| s.kind != StatusKind::Info);
+            let status = cx.status(show);
             let marks = status.as_ref().map(|status| cx.tab_marks(show, status));
             needed_tabs_w += min_w + marks.as_ref().map_or(0., |(_, n)| 16. * *n as f32);
             tabs = tabs.child(
@@ -825,7 +864,7 @@ impl Tiling {
             recent: OnceCell::new(),
             active: OnceCell::new(),
             threads: OnceCell::new(),
-            subthreads: OnceCell::new(),
+            activity: OnceCell::new(),
             projects: OnceCell::new(),
             now: OnceCell::new(),
             computers: OnceCell::new(),
@@ -917,11 +956,8 @@ impl Tiling {
         // A subthread waiting for you takes the catalog's status, but the
         // thread's own finished turn still wants looking at.
         let finished = thread.filter(|t| !t.is_empty()).is_some_and(|t| {
-            let kind = (cx.catalog.iter())
-                .find(|i| i.entry.reference == pane.show)
-                .and_then(|i| i.entry.status.as_ref())
-                .map(|s| s.kind);
-            header_finished(kind, || cx.idle_unseen(t))
+            let kind = cx.status(&pane.show).map(|s| s.kind);
+            header_finished(kind, || cx.activity_of(t).is_some_and(|a| a.idle_unseen))
         });
         let title = match thread {
             // A conversation's header: its title, then the conversation's
@@ -1325,12 +1361,7 @@ impl Tiling {
         .into_iter()
         .enumerate()
         .map(|(row_ix, row)| {
-            let status = cx
-                .catalog
-                .iter()
-                .find(|i| i.entry.reference == row.show)
-                .and_then(|i| i.entry.status.clone())
-                .filter(|s| s.kind != StatusKind::Info);
+            let status = cx.status(&row.show);
             let mut item = ui::menu_item(row.title)
                 .selected(row.ix == current)
                 .highlighted(row_ix == picked)

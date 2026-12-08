@@ -58,12 +58,20 @@ pub fn tell(applied: Applied, cx: &mut App) {
         // and view per thread.
         interests::bump(Change::topics(topics), cx);
     } else {
+        // A worker this Mac's thread started there, or one that went: that
+        // thread's views (its subthreads, its status) may not watch the
+        // worker's id.
+        let gone = (applied.removed.iter())
+            .filter_map(|(id, s)| local_parent_of(ids::remote(id)?.server, s, cx));
+        let started = applied.threads.iter().filter_map(|t| local_parent(t, cx));
+        let mut locals: Vec<String> = started.chain(gone).collect();
+        locals.sort_unstable();
+        locals.dedup();
+        for local in locals {
+            interests::bump(Change { topics, thread: Some(local), ..Change::default() }, cx);
+        }
+        // Removed threads are among them too: what shows one drops its mark.
         for thread in applied.threads {
-            // A worker this Mac's thread started there: that thread's views
-            // (its subthreads) may not watch the worker's id yet.
-            if let Some(local) = local_parent(&thread, cx) {
-                interests::bump(Change::thread(Topic::Threads, local), cx);
-            }
             interests::bump(Change { topics, thread: Some(thread), ..Change::default() }, cx);
         }
     }
@@ -77,9 +85,13 @@ pub fn tell(applied: Applied, cx: &mut App) {
 /// [`parent`]), if it is one.
 fn local_parent(thread: &str, cx: &App) -> Option<String> {
     let remote = ids::remote(thread)?;
-    let mirror = mirror(cx)?;
-    let ours = mirror.server(remote.server)?.info.device_id.as_deref();
-    match parent(remote.server, ours, mirror.summary(remote)?)? {
+    local_parent_of(remote.server, mirror(cx)?.summary(remote)?, cx)
+}
+
+/// [`local_parent`] of server `server`'s thread `s`.
+fn local_parent_of(server: &str, s: &proto::ThreadSummary, cx: &App) -> Option<String> {
+    let ours = mirror(cx)?.server(server)?.info.device_id.as_deref();
+    match parent(server, ours, s)? {
         t::ThreadParent::Thread(id) if !ids::is_remote(&id) => Some(id),
         _ => None,
     }
@@ -359,7 +371,11 @@ pub fn summary(server: &str, ours: Option<&str>, s: &proto::ThreadSummary) -> t:
 /// `server`'s thread's parent here: its own there, qualified, else the
 /// thread of this Mac's it reports to (a worker this Mac's thread started
 /// there with `hal thread new --on`). `ours`: this Mac's device id there.
-fn parent(server: &str, ours: Option<&str>, s: &proto::ThreadSummary) -> Option<t::ThreadParent> {
+pub(crate) fn parent(
+    server: &str,
+    ours: Option<&str>,
+    s: &proto::ThreadSummary,
+) -> Option<t::ThreadParent> {
     if let Some(parent) = &s.parent {
         return Some(t::ThreadParent::Thread(qualify(server, parent)));
     }
@@ -369,7 +385,7 @@ fn parent(server: &str, ours: Option<&str>, s: &proto::ThreadSummary) -> Option<
 
 /// This Mac's thread a reply address (`reply:<device>:<id>`) names, if
 /// `<device>` is this Mac (`ours`, its device id on that server).
-fn our_thread<'a>(address: &'a str, ours: Option<&str>) -> Option<&'a str> {
+pub(crate) fn our_thread<'a>(address: &'a str, ours: Option<&str>) -> Option<&'a str> {
     let (device, id) =
         address.strip_prefix(crate::plugins::cli_thread::REPLY_PREFIX)?.split_once(':')?;
     (ours == Some(device)).then_some(id)

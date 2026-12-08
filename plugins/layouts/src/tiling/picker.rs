@@ -258,6 +258,12 @@ impl Tiling {
         let device = self.device_for(pane, servers);
         let place = self.computer_place();
         let mut note = None;
+        // Every shared thread's status, in one read.
+        let activity = thread_activity(
+            shares
+                .iter()
+                .flat_map(|(_, share)| share.threads.iter().map(|t| t.summary.id.as_str())),
+        );
         let offers = (shares.iter())
             .map(|(server, share)| {
                 let place = devices::place_on(server, place.as_deref());
@@ -267,7 +273,7 @@ impl Tiling {
                 }
                 ComputerOffer {
                     server: server.clone(),
-                    threads: remote_thread_items(share, self.project.as_deref()),
+                    threads: remote_thread_items(share, self.project.as_deref(), &activity),
                     panels,
                     entries: host::computer_entries(&place).unwrap_or_default(),
                 }
@@ -1016,44 +1022,35 @@ pub(super) type RemoteShareOf = (String, RemoteShare);
 /// the host's catalog (this device's threads) doesn't list: those of
 /// `project` (the workspace's, when it's that computer's) first, since the
 /// workspace is about them, then the rest, each most recently updated
-/// first.
-pub(super) fn remote_thread_items(share: &RemoteShare, project: Option<&str>) -> Vec<CatalogItem> {
+/// first. Each one's status is the host's (`activity`, by id): none until
+/// that computer has sent its list on this connection.
+pub(super) fn remote_thread_items(
+    share: &RemoteShare,
+    project: Option<&str>,
+    activity: &HashMap<String, host::ThreadState>,
+) -> Vec<CatalogItem> {
     let mut threads: Vec<&RemoteThread> = share.threads.iter().collect();
     threads.sort_by_key(|t| {
         (Some(t.project.as_str()) != project, std::cmp::Reverse(t.summary.updated_at))
     });
-    let rollups = rollup_subthreads(share.threads.iter().map(|t| &t.summary));
     (threads.into_iter())
         .map(|t| {
             let name = (share.projects.iter())
                 .find(|p| p.id == t.project)
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| hal_sdk::remote::project_name(&t.project).to_owned());
-            remote_thread_item(&t.summary, &name, rollups.get(&t.summary.id))
+            remote_thread_item(&t.summary, &name, activity.get(&t.summary.id))
         })
         .collect()
 }
 
 /// A catalog entry for a paired computer's thread, as the host lists its
-/// own; an idle one shows what its live `subthreads` are doing.
+/// own, with what the host says it's doing (`activity`).
 fn remote_thread_item(
     thread: &ThreadSummary,
     project_name: &str,
-    subthreads: Option<&SubthreadRollup>,
+    activity: Option<&host::ThreadState>,
 ) -> CatalogItem {
-    let running = thread.status == ThreadStatus::Running;
-    let status = if thread.pending_question {
-        Some((StatusKind::Question, "Waiting for your answer"))
-    } else if thread.needs_input {
-        Some((StatusKind::Attention, "Waiting for you"))
-    } else if running {
-        Some((StatusKind::Working, "Working"))
-    } else {
-        None
-    };
-    let status = status
-        .map(|(kind, label)| EntryStatus { kind, label: label.into() })
-        .or_else(|| subthreads.and_then(SubthreadRollup::status));
     CatalogItem {
         plugin: "hal".into(),
         entry: CatalogEntry {
@@ -1061,8 +1058,8 @@ fn remote_thread_item(
             title: thread.title.clone().unwrap_or_else(|| "New thread".into()),
             icon: Some("message".into()),
             detail: Some(project_name.to_owned()),
-            busy: running,
-            status,
+            busy: activity.is_some_and(|a| a.running),
+            status: activity.and_then(|a| a.status.clone()),
             keywords: Vec::new(),
             resolves_in_place: false,
         },

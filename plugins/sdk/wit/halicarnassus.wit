@@ -2475,7 +2475,7 @@ interface host {
         slash-command, permission-mode, plugin-status, plugin-update, plugin-build, plugin-source, source-git, surface-ref, command-ref, command-state,
         settings-section, settings-item, keybinding,
         toolchain-info, spawn-options, process-info, process-read-result, claude-config-info, thread-defaults, project-settings, auto-archive,
-        file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, workspace-context, catalog-entry, catalog-item, backdrop-spec,
+        file-info, file-view-info, file-find-info, folder-entry, reference, placement, view-entry, workspace-context, catalog-entry, catalog-item, entry-status, backdrop-spec,
         input-span, input-chip, message-sender, work-location, worktree-status, mention-source, send-options,
         background-task, extension, extension-ref, axis, drag-state, drag-card, reference-hover,
         notification-spec, notification,
@@ -2505,6 +2505,42 @@ interface host {
     /// or gone to it since. Its next turn clears it too. Show it as done
     /// (`status-kind::done`); `thread-status-changed` says when it changes.
     thread-finished-unseen: func(thread: string) -> bool;
+    /// What threads wait on the user for (`thread-activity`), least pressing first.
+    enum thread-wait {
+        /// A message that may have been delivered: send it again or discard it.
+        decision,
+        /// A tool permission approval (or a secret request on another computer).
+        permission,
+        /// An `AskUserQuestion` card.
+        question,
+    }
+    /// What a thread is doing, as the host works it out for every list and
+    /// tab (`thread-activity`).
+    record thread-state {
+        /// Its status in lists, as `catalog` gives this app's threads theirs.
+        status: option<entry-status>,
+        /// A turn runs.
+        running: bool,
+        /// What it waits on the user for itself.
+        waiting: option<thread-wait>,
+        /// It finished a turn the user hasn't looked at, and neither runs
+        /// nor waits now (never for a background thread).
+        idle-unseen: bool,
+        /// Its live descendants (subthreads, theirs, and so on, on any
+        /// computer) that run a turn.
+        subthreads-working: u32,
+        /// The most pressing wait among them.
+        subthreads-waiting: option<thread-wait>,
+    }
+    /// What each of `threads` (this app's ids or another computer's,
+    /// `remote:<server>:<id>`) is doing, in input order: worked out over
+    /// every thread at once, so a thread here counts its workers on a
+    /// paired computer and the other way round. None for a thread the app
+    /// doesn't know, and for a paired computer's thread until that computer
+    /// has sent its list on the current connection. Ask once per render
+    /// for every thread you draw. Reading it subscribes to every thread
+    /// (`threads`): a thread's status can change with any other's.
+    thread-activity: func(threads: list<string>) -> list<option<thread-state>>;
     /// A subagent task's report, once it handed it back: what a background
     /// agent found (a foreground one's is its tool call's result). The text
     /// is the subagent's own words, not the user's.
@@ -4084,7 +4120,7 @@ interface host {
         /// background tasks and where it works, which thread is active.
         /// Reads: `projects`, `threads`, `active-thread`, `thread`,
         /// `thread-location`, `thread-tasks`, `thread-finished-unseen`,
-        /// `task-report`, `archived-threads`, `thread-provider`,
+        /// `thread-activity`, `task-report`, `archived-threads`, `thread-provider`,
         /// `outgoing-sender`, `outgoing-unconfirmed`. Events: `active-thread-changed`,
         /// `turn-started`, `turn-finished`, `thread-created`,
         /// `thread-deleted`, `thread-input`, `thread-status-changed`.

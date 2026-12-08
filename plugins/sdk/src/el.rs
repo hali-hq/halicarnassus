@@ -681,6 +681,44 @@ impl SubthreadRollup {
     }
 }
 
+impl From<crate::host::ThreadWait> for InputNeed {
+    fn from(wait: crate::host::ThreadWait) -> Self {
+        match wait {
+            crate::host::ThreadWait::Question => InputNeed::Question,
+            crate::host::ThreadWait::Permission => InputNeed::Permission,
+            crate::host::ThreadWait::Decision => InputNeed::Decision,
+        }
+    }
+}
+
+impl crate::host::ThreadState {
+    /// What it waits on the user for itself.
+    pub fn need(&self) -> Option<InputNeed> {
+        self.waiting.map(InputNeed::from)
+    }
+
+    /// What its live subthreads are doing, as [`rollup_subthreads`] gives it.
+    pub fn rollup(&self) -> SubthreadRollup {
+        SubthreadRollup {
+            working: self.subthreads_working as usize,
+            needs_input: self.subthreads_waiting.map(InputNeed::from),
+        }
+    }
+}
+
+/// What each of `ids` is doing (`host::thread-activity`), by id: the ones
+/// the host knows (a paired computer's once it's fresh).
+pub fn thread_activity<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+) -> std::collections::HashMap<String, crate::host::ThreadState> {
+    let ids: Vec<String> = ids.into_iter().map(str::to_owned).collect();
+    if ids.is_empty() {
+        return std::collections::HashMap::new();
+    }
+    let states = crate::host::thread_activity(&ids);
+    ids.into_iter().zip(states).filter_map(|(id, s)| Some((id, s?))).collect()
+}
+
 /// Every thread's [`SubthreadRollup`] by id, for the threads with busy
 /// descendants only. A thread counts toward each of its ancestors (by
 /// `parent` thread) once; a cycle in the links ends the walk. Reads a

@@ -199,7 +199,7 @@ fn titles_never_show_bare_ids() {
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
-        subthreads: OnceCell::new(),
+        activity: OnceCell::from(HashMap::new()),
         projects: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::from(hal_sdk::remote::Computers::default()),
@@ -557,17 +557,36 @@ fn a_computers_chip_lists_its_threads_its_projects_first() {
     };
     let catalog =
         vec![item("thread:local", "Local"), item("thread:remote:0123456789abcdef:old", "Seen")];
-    // An idle parent shows its running subthread.
-    let mut family = share.clone();
-    family.threads[2].summary.parent =
-        Some(ThreadParent::Thread("remote:0123456789abcdef:old".into()));
-    let items = remote_thread_items(&family, Some(APP));
-    let old = items.iter().find(|i| i.entry.reference.ends_with(":old")).unwrap();
+    // Statuses come from the host's activity, by id; a thread it doesn't
+    // know (its computer not fresh) has none and isn't busy.
+    let state = |kind, label: &str, running| host::ThreadState {
+        status: Some(EntryStatus { kind, label: label.into() }),
+        running,
+        waiting: None,
+        idle_unseen: false,
+        subthreads_working: 0,
+        subthreads_waiting: None,
+    };
+    let activity = HashMap::from([
+        (
+            "remote:0123456789abcdef:old".to_owned(),
+            state(StatusKind::SubthreadsWorking, "1 subthread working", false),
+        ),
+        ("remote:0123456789abcdef:new".to_owned(), state(StatusKind::Working, "Working", true)),
+    ]);
+    let theirs = remote_thread_items(&share, Some(APP), &activity);
+    let old = theirs.iter().find(|i| i.entry.reference.ends_with(":old")).unwrap();
     assert_eq!(
         old.entry.status.as_ref().map(|s| (s.kind, s.label.as_str())),
         Some((StatusKind::SubthreadsWorking, "1 subthread working"))
     );
-    let theirs = remote_thread_items(&share, Some(APP));
+    let other = theirs.iter().find(|i| i.entry.reference.ends_with(":other")).unwrap();
+    assert!(other.entry.status.is_none() && !other.entry.busy);
+    // Statuses don't move a thread: the order is the same without them.
+    let order = |items: &[CatalogItem]| -> Vec<String> {
+        items.iter().map(|i| i.entry.reference.clone()).collect()
+    };
+    assert_eq!(order(&theirs), order(&remote_thread_items(&share, Some(APP), &HashMap::new())));
     let offer = |panels| ComputerOffer {
         server: "0123456789abcdef".into(),
         threads: theirs.clone(),

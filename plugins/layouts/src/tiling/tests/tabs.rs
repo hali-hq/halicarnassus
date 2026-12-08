@@ -258,7 +258,7 @@ fn tab_strip_tooltips_show_cmd_digits_up_to_ten() {
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
-        subthreads: OnceCell::new(),
+        activity: OnceCell::from(HashMap::new()),
         projects: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::from(hal_sdk::remote::Computers::default()),
@@ -307,7 +307,7 @@ fn empty_ctx(widths: Vec<(u32, f32)>) -> Ctx {
         recent: OnceCell::new(),
         active: OnceCell::new(),
         threads: OnceCell::new(),
-        subthreads: OnceCell::new(),
+        activity: OnceCell::from(HashMap::new()),
         projects: OnceCell::new(),
         now: OnceCell::new(),
         computers: OnceCell::from(hal_sdk::remote::Computers::default()),
@@ -440,39 +440,49 @@ fn tab_with_ancestor_targets_the_new_tab_for_scrolling() {
     assert_eq!(t.tab_strip_scroll_target(3), Some(("tab-strip-scroll-3".into(), expected)));
 }
 
+/// What the host says thread `id` is doing: `working` live subthreads, and
+/// whether it's idle with a finished turn the user hasn't seen.
+fn activity(id: &str, working: u32, idle_unseen: bool) -> (String, host::ThreadState) {
+    let state = host::ThreadState {
+        status: None,
+        running: false,
+        waiting: None,
+        idle_unseen,
+        subthreads_working: working,
+        subthreads_waiting: None,
+    };
+    (id.to_owned(), state)
+}
+
+fn tips((el, n): (El, usize)) -> (Vec<String>, usize) {
+    let tips: Vec<String> = el.into_nodes().into_iter().filter_map(|n| n.tooltip).collect();
+    (tips, n)
+}
+
+const REMOTE: &str = "remote:0123456789abcdef:t1";
+
 #[test]
 fn a_finished_thread_with_working_subthreads_shows_both_marks_on_its_tab() {
-    let thread = |id: &str, parent: Option<&str>, running| ThreadSummary {
-        id: id.into(),
-        title: None,
-        cwd: "/p".into(),
-        status: if running { ThreadStatus::Running } else { ThreadStatus::Idle },
-        updated_at: 0,
-        needs_input: false,
-        pending_question: false,
-        plugin_source: None,
-        parent: parent.map(|p| ThreadParent::Thread(p.into())),
-        background: false,
-    };
     let status = |kind, label: &str| EntryStatus { kind, label: label.into() };
     let mut cx = empty_ctx(Vec::new());
-    cx.threads = OnceCell::from(vec![
-        thread("p", None, false),
-        thread("c1", Some("p"), true),
-        thread("c2", Some("c1"), true),
-        thread("q", None, false),
-    ]);
-    let tips = |(el, n): (El, usize)| {
-        let tips: Vec<String> = el.into_nodes().into_iter().filter_map(|n| n.tooltip).collect();
-        (tips, n)
-    };
+    cx.activity = OnceCell::from(HashMap::from([
+        activity("p", 2, true),
+        activity("q", 0, true),
+        activity(REMOTE, 1, true),
+    ]));
     let done = status(StatusKind::Done, "Finished");
     assert_eq!(
         tips(cx.tab_marks("thread:p", &done)),
         (vec!["2 subthreads working".to_owned(), "Finished".to_owned()], 2)
     );
-    // No working subthreads, or not finished: the catalog's mark alone.
+    // A paired computer's thread pairs its marks the same way.
+    assert_eq!(
+        tips(cx.tab_marks(&format!("thread:{REMOTE}"), &done)),
+        (vec!["1 subthread working".to_owned(), "Finished".to_owned()], 2)
+    );
+    // No working subthreads, not finished, or unknown: the status's mark alone.
     assert_eq!(tips(cx.tab_marks("thread:q", &done)), (vec!["Finished".to_owned()], 1));
+    assert_eq!(tips(cx.tab_marks("thread:gone", &done)), (vec!["Finished".to_owned()], 1));
     let working = status(StatusKind::SubthreadsWorking, "2 subthreads working");
     assert_eq!(
         tips(cx.tab_marks("thread:p", &working)),
@@ -483,29 +493,31 @@ fn a_finished_thread_with_working_subthreads_shows_both_marks_on_its_tab() {
 
 #[test]
 fn an_unseen_parent_whose_subthread_waits_keeps_its_check_on_tab_and_header() {
-    let tips = |(el, n): (El, usize)| {
-        let tips: Vec<String> = el.into_nodes().into_iter().filter_map(|n| n.tooltip).collect();
-        (tips, n)
-    };
-    let cx = empty_ctx(Vec::new());
+    let mut cx = empty_ctx(Vec::new());
+    cx.activity = OnceCell::from(HashMap::from([
+        activity("p", 0, true),
+        activity("seen", 0, false),
+        activity(REMOTE, 0, true),
+    ]));
     let waiting = EntryStatus {
         kind: StatusKind::Attention,
         label: "Subthread waiting for permission".into(),
     };
-    // Idle and unseen: the subthread's mark, then the check.
-    assert_eq!(
-        tips(cx.tab_marks_with("thread:p", &waiting, |id| id == "p")),
-        (vec!["Subthread waiting for permission".to_owned(), "Finished".to_owned()], 2)
-    );
-    // Seen, or not a thread: the catalog's mark alone.
-    assert_eq!(
-        tips(cx.tab_marks_with("thread:p", &waiting, |_| false)),
-        (vec!["Subthread waiting for permission".to_owned()], 1)
-    );
-    assert_eq!(
-        tips(cx.tab_marks_with("panel:p", &waiting, |_| true)),
-        (vec!["Subthread waiting for permission".to_owned()], 1)
-    );
+    // Idle and unseen, here or on a paired computer: the subthread's mark,
+    // then the check.
+    for show in ["thread:p".to_owned(), format!("thread:{REMOTE}")] {
+        assert_eq!(
+            tips(cx.tab_marks(&show, &waiting)),
+            (vec!["Subthread waiting for permission".to_owned(), "Finished".to_owned()], 2)
+        );
+    }
+    // Seen, unknown, or not a thread: the status's mark alone.
+    for show in ["thread:seen", "thread:gone", "panel:p"] {
+        assert_eq!(
+            tips(cx.tab_marks(show, &waiting)),
+            (vec!["Subthread waiting for permission".to_owned()], 1)
+        );
+    }
 
     // The header's finished highlight: Done, or a wait over an idle unseen turn.
     assert!(header_finished(Some(StatusKind::Done), || unreachable!()));
@@ -516,21 +528,37 @@ fn an_unseen_parent_whose_subthread_waits_keeps_its_check_on_tab_and_header() {
 }
 
 #[test]
-fn a_thread_waiting_itself_never_asks_whether_it_is_unseen() {
+fn a_tab_takes_a_thread_status_from_the_activity_and_the_rest_from_the_catalog() {
+    let item = |reference: &str, kind| CatalogItem {
+        plugin: "hal".into(),
+        entry: CatalogEntry {
+            reference: reference.into(),
+            title: reference.into(),
+            icon: None,
+            detail: None,
+            busy: false,
+            status: Some(EntryStatus { kind, label: String::new() }),
+            keywords: Vec::new(),
+            resolves_in_place: false,
+        },
+    };
+    // The catalog's thread entry is ignored: the activity says it all.
     let mut cx = empty_ctx(Vec::new());
-    cx.threads = OnceCell::from(vec![ThreadSummary {
-        id: "busy".into(),
-        title: None,
-        cwd: "/p".into(),
-        status: ThreadStatus::Running,
-        updated_at: 0,
-        needs_input: true,
-        pending_question: false,
-        plugin_source: None,
-        parent: None,
-        background: false,
-    }]);
-    // The host isn't asked (it would panic here): the thread waits itself.
-    assert!(!cx.idle_unseen("busy"));
-    assert!(!cx.idle_unseen("unknown"));
+    cx.catalog = vec![
+        item("thread:a", StatusKind::Background),
+        item("terminal:1", StatusKind::Failed),
+        item("terminal:2", StatusKind::Info),
+    ];
+    let (id, mut state) = activity(REMOTE, 0, false);
+    state.status = Some(EntryStatus { kind: StatusKind::Working, label: "Working".into() });
+    let (a, mut local) = activity("a", 0, false);
+    local.status = Some(EntryStatus { kind: StatusKind::Done, label: "Finished".into() });
+    cx.activity = OnceCell::from(HashMap::from([(id, state), (a, local)]));
+    let kind = |show: &str| cx.status(show).map(|s| s.kind);
+    assert_eq!(kind(&format!("thread:{REMOTE}")), Some(StatusKind::Working));
+    assert_eq!(kind("thread:a"), Some(StatusKind::Done));
+    assert_eq!(kind("thread:gone"), None);
+    assert_eq!(kind("terminal:1"), Some(StatusKind::Failed));
+    // An info dot never shows on a tab.
+    assert_eq!(kind("terminal:2"), None);
 }

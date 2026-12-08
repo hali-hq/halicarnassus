@@ -66,7 +66,7 @@ pub use self::{
     open::after_replace_in_pane,
     picker::{clear_file_search, is_launcher},
     presets::Preset,
-    render::title_of,
+    render::{Statuses, title_of},
     resize::focus_resize_field,
 };
 

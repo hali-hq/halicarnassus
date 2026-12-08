@@ -3478,7 +3478,12 @@ impl Conversation {
         let mut header_threads = BTreeSet::new();
         header_threads.insert(info.id.clone());
         let title = info.title.clone().unwrap_or_else(|| "New thread".into());
-        let running = info.status == ThreadStatus::Running;
+        // Its turn and its subthreads' as the host has them, for this Mac's
+        // threads and a paired computer's alike, so the header agrees with
+        // its tab: nothing live while that computer is offline or unsynced.
+        let activity = hal_sdk::thread_activity([info.id.as_str()]).remove(&info.id);
+        let need = activity.as_ref().and_then(host::ThreadState::need);
+        let running = activity.as_ref().is_some_and(|a| a.running);
         let session = action("drawer-open", format!("{}|{}", info.id, drawer::session_panel()));
         // The drawer, hanging from the header when the pane is too narrow
         // to dock it.
@@ -3498,7 +3503,7 @@ impl Conversation {
             SUMMARIES_BELOW
         };
         let summaries = width <= 0. || width >= summaries_min;
-        let (bg_agents, bg_commands) = if running || info.needs_input || summaries {
+        let (bg_agents, bg_commands) = if running || need.is_some() || summaries {
             (0, 0)
         } else {
             count_background_tasks(&host::thread_tasks(&info.id))
@@ -3513,9 +3518,10 @@ impl Conversation {
         // An idle thread is marked by what its subthreads do, so the header
         // hears from all of them; a narrow one shows their pill too.
         let narrow = !tiny && !summaries;
-        let idle = !running && !info.needs_input;
+        let idle = !running && need.is_none();
         let (narrow_sub, subthreads_mark) = if narrow || idle {
-            let family = subthreads::State::header_family(&info.id, narrow, idle);
+            let rollup = activity.as_ref().filter(|_| idle).map(host::ThreadState::rollup);
+            let family = subthreads::State::header_family(&info.id, narrow, rollup);
             header_threads.extend(family.ids);
             (family.chip, family.mark)
         } else {
@@ -3541,10 +3547,8 @@ impl Conversation {
                 )
             })
             .when_some(mark.filter(|_| !tiny), El::child)
-            .when(info.needs_input, |d| {
-                d.child(thread_need_mark(input_need(&info.id, info.pending_question)))
-            })
-            .when(running && !info.needs_input, |d| d.child(thread_working_mark()))
+            .when_some(need, |d, need| d.child(thread_need_mark(need)))
+            .when(running && need.is_none(), |d| d.child(thread_working_mark()))
             .when_some(subthreads_mark, El::child)
             .when(info.background, |d| {
                 d.child(

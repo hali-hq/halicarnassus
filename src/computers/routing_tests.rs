@@ -849,3 +849,76 @@ fn a_new_remote_worker_tells_its_local_coordinators_views() {
         assert!(!interests::changed_since("user.other", 0, before, cx));
     });
 }
+
+/// A thread that goes redraws what shows it (a tab, a row, a badge), though
+/// it reports to no thread here: its removal is among the changed threads.
+#[test]
+fn a_removed_remote_thread_tells_its_own_views() {
+    let app = registry::tests::bare_app();
+    app.update(|cx| {
+        let mut mirror = Mirror::default();
+        mirror.set_servers(vec![info(A, ServerState::Connected)]);
+        let running =
+            proto::ThreadSummary { status: proto::ThreadStatus::Running, ..summary("t-9", "/p") };
+        mirror.apply(A, Changes { threads: vec![running], ..Changes::default() });
+        cx.set_global(Remotes { mirror, ..Remotes::default() });
+        let watching = |topic, thread: String| h::Interest {
+            topic,
+            threads: (topic == Topic::Threads).then(|| vec![thread]),
+            channels: None,
+        };
+        let id = qualify(A, "t-9");
+        interests::declare("user.tab", &[watching(Topic::Threads, id.clone())], cx);
+        interests::declare("user.badge", &[watching(Topic::Catalog, id)], cx);
+        interests::declare("user.other", &[watching(Topic::Threads, qualify(A, "t-8"))], cx);
+        let before = interests::epoch(cx);
+        let gone = Changes { removed_threads: vec!["t-9".into()], ..Changes::default() };
+        let applied = cx.global_mut::<Remotes>().mirror.apply(A, gone);
+        assert!(applied.removed.iter().all(|(_, s)| s.reports_to.is_none()));
+        tell(applied, cx);
+        assert!(interests::changed_since("user.tab", 0, before, cx));
+        assert!(interests::changed_since("user.badge", 0, before, cx));
+        assert!(!interests::changed_since("user.other", 0, before, cx));
+    });
+}
+
+/// A worker that goes (removed, archived, its project dropped) redraws its
+/// local coordinator too, though the mirror no longer has its summary: the
+/// coordinator's "subthreads working" mark has to clear.
+#[test]
+fn a_removed_remote_worker_tells_its_local_coordinator() {
+    const OURS: &str = "0123456789abcdef0123456789abcdef";
+    let app = registry::tests::bare_app();
+    app.update(|cx| {
+        let mut mirror = Mirror::default();
+        let ours = ServerInfo { device_id: Some(OURS.into()), ..info(A, ServerState::Connected) };
+        mirror.set_servers(vec![ours]);
+        let worker = proto::ThreadSummary {
+            status: proto::ThreadStatus::Running,
+            reports_to: Some(format!("reply:{OURS}:t-1")),
+            ..summary("w-1", "/p")
+        };
+        mirror.apply(A, Changes { threads: vec![worker], ..Changes::default() });
+        cx.set_global(Remotes { mirror, ..Remotes::default() });
+        // Its status reads the catalog: that topic, for the coordinator.
+        let watching = |thread: &str| h::Interest {
+            topic: Topic::Catalog,
+            threads: Some(vec![thread.into()]),
+            channels: None,
+        };
+        let threads = |thread: &str| h::Interest {
+            topic: Topic::Threads,
+            threads: Some(vec![thread.into()]),
+            channels: None,
+        };
+        interests::declare("user.coordinator", &[threads("t-1"), watching("t-1")], cx);
+        interests::declare("user.other", &[threads("t-2")], cx);
+        let before = interests::epoch(cx);
+        let gone = Changes { removed_threads: vec!["w-1".into()], ..Changes::default() };
+        let applied = cx.global_mut::<Remotes>().mirror.apply(A, gone);
+        assert!(cx.global::<Remotes>().mirror.summary(Remote { server: A, id: "w-1" }).is_none());
+        tell(applied, cx);
+        assert!(interests::changed_since("user.coordinator", 0, before, cx));
+        assert!(!interests::changed_since("user.other", 0, before, cx));
+    });
+}

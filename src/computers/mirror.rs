@@ -82,6 +82,9 @@ pub struct Applied {
     pub threads: Vec<String>,
     /// Threads whose transcripts changed, qualified, with their item count.
     pub items: Vec<(String, u64)>,
+    /// Threads that went, qualified, with their summaries as last heard:
+    /// who they reported to is gone from the mirror with them.
+    pub removed: Vec<(String, proto::ThreadSummary)>,
 }
 
 /// One server's lists.
@@ -474,7 +477,9 @@ impl Mirror {
             server.threads.insert(summary.id.clone(), summary);
         }
         for gone in changes.removed_threads {
-            server.threads.remove(&gone);
+            if let Some(summary) = server.threads.remove(&gone) {
+                applied.removed.push((qualify(server_id, &gone), summary));
+            }
             // The server may say so without a new project list.
             for project in &mut server.projects {
                 project.threads.retain(|t| *t != gone);

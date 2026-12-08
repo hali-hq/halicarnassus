@@ -138,24 +138,11 @@ pub struct ParentInfo {
 pub struct HeaderFamily {
     /// The narrow header's pill.
     pub chip: Option<El>,
-    /// The idle thread's mark for what its subthreads do.
+    /// The idle thread's mark for what its subthreads do (the host's
+    /// rollup, as its tab has it).
     pub mark: Option<El>,
     /// The live family, for the header to subscribe to.
     pub ids: BTreeSet<String>,
-}
-
-/// What `counts`' live subthreads add to an idle thread's status: the most
-/// pressing wait (a question, a permission, then a message that may have
-/// been delivered), and how many work.
-pub fn header_rollup(counts: &Counts) -> SubthreadRollup {
-    let needs_input = (counts.needs_input > 0).then_some(if counts.has_question {
-        InputNeed::Question
-    } else if counts.has_permission {
-        InputNeed::Permission
-    } else {
-        InputNeed::Decision
-    });
-    SubthreadRollup { working: counts.working, needs_input }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -235,8 +222,13 @@ fn display_title(title: Option<&str>) -> String {
 /// `in_family`: whether `s` is in the family the view shows. Only those are
 /// asked what they wait on, a read of their own (the view subscribes to
 /// them, not to every thread).
-fn live_status(s: &ThreadSummary, unseen: bool, in_family: bool) -> Status {
-    if s.needs_input {
+/// `fresh`: its computer is connected and sent its list on this connection
+/// (always, for this Mac's threads); until then a paired computer's thread
+/// shows no live status, as its tab and sidebar row.
+fn live_status(s: &ThreadSummary, unseen: bool, in_family: bool, fresh: bool) -> Status {
+    if !fresh {
+        Status::Idle
+    } else if s.needs_input {
         let need = if in_family {
             input_need(&s.id, s.pending_question)
         } else if s.pending_question {
@@ -505,7 +497,7 @@ fn family_scope_ids(thread_id: &str, family: &Family) -> BTreeSet<String> {
 }
 
 /// `thread_id` and its live descendants: what an idle thread's mark goes by
-/// ([`header_rollup`]), without the parent and siblings
+/// (the host's rollup), without the parent and siblings
 /// [`family_scope_ids`] adds.
 fn descendant_ids(thread_id: &str, family: &Family) -> BTreeSet<String> {
     let live = family.descendants.iter().filter(|e| e.status != Status::Archived);
@@ -526,6 +518,7 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
         let Some(share) = host::remote_threads(server) else {
             return Family::default();
         };
+        let fresh = is_fresh(server, &share);
         let summaries: Vec<ThreadSummary> =
             share.threads.iter().map(|rt| rt.summary.clone()).collect();
         let family = family_ids(&summaries, thread_id);
@@ -540,6 +533,7 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
                     &rt.summary,
                     rt.unseen,
                     family.contains(rt.summary.id.as_str()),
+                    fresh,
                 ),
                 background: rt.summary.background,
                 updated_at: rt.summary.updated_at,
@@ -565,7 +559,7 @@ fn load_family(thread_id: &str, include_archived: bool, need_archived_data: bool
                 id: t.id.clone(),
                 title: display_title(t.title.as_deref()),
                 parent_thread: parent_thread_id(&t.parent),
-                status: live_status(t, unseen, family.contains(t.id.as_str())),
+                status: live_status(t, unseen, family.contains(t.id.as_str()), true),
                 background: t.background,
                 updated_at: t.updated_at,
                 remote_branch: None,
@@ -600,23 +594,35 @@ fn remote_workers(family: &HashSet<&str>) -> Vec<LiveNode> {
     let mut workers = Vec::new();
     for server in host::remote_servers() {
         if let Some(share) = host::remote_threads(&server.id) {
-            workers.extend(workers_on(&server.name, share.threads, family));
+            let fresh = is_fresh(&server.id, &share);
+            workers.extend(workers_on(&server.name, share.threads, family, fresh));
         }
     }
     workers
 }
 
-/// [`remote_workers`] of computer `name`, from its `threads`.
+/// Whether computer `server`'s `share` is fresh: it's connected and sent its
+/// list on this connection (the host's rule for statuses).
+fn is_fresh(server: &str, share: &host::RemoteShare) -> bool {
+    share.synced
+        && host::remote_servers()
+            .iter()
+            .any(|s| s.id == server && s.state == host::RemoteServerState::Connected)
+}
+
+/// [`remote_workers`] of computer `name`, from its `threads`. `fresh`: see
+/// [`is_fresh`].
 fn workers_on<'a>(
     name: &'a str,
     threads: Vec<host::RemoteThread>,
     family: &'a HashSet<&str>,
+    fresh: bool,
 ) -> impl Iterator<Item = LiveNode> + 'a {
     threads.into_iter().filter_map(move |rt| {
         let parent = parent_thread_id(&rt.summary.parent).filter(|p| !hal_sdk::is_remote(p))?;
         let s = &rt.summary;
         Some(LiveNode {
-            status: live_status(s, rt.unseen, family.contains(parent.as_str())),
+            status: live_status(s, rt.unseen, family.contains(parent.as_str()), fresh),
             id: s.id.clone(),
             title: format!("{} on {name}", display_title(s.title.as_deref())),
             parent_thread: Some(parent),
@@ -919,15 +925,19 @@ impl State {
 
     /// What a conversation header shows of its thread's live subthreads.
     /// `narrow`: the pane is too narrow for the drawer's summaries, so a
-    /// compact pill stands in for them. `idle`: the thread neither runs nor
-    /// waits, so its subthreads' activity marks it (see [`header_rollup`]).
-    pub fn header_family(thread_id: &str, narrow: bool, idle: bool) -> HeaderFamily {
+    /// compact pill stands in for them. `rollup`: what the host says its
+    /// subthreads do, while the thread neither runs nor waits (its mark).
+    pub fn header_family(
+        thread_id: &str,
+        narrow: bool,
+        rollup: Option<SubthreadRollup>,
+    ) -> HeaderFamily {
         let family = load_family(thread_id, false, false);
         let chip = (narrow && family.counts.live > 0).then(|| {
             let open = action("drawer-summary", format!("{thread_id}|hal.conversation/{SECTION}"));
             summary_pill_el(&family).cursor_pointer().on_click(open)
         });
-        let mark = idle.then(|| header_rollup(&family.counts).mark()).flatten();
+        let mark = rollup.and_then(|r| r.mark());
         // The pill counts the whole family; the mark only what's below.
         let ids = if narrow {
             family_scope_ids(thread_id, &family)
@@ -1634,10 +1644,7 @@ mod tests {
             live("other", None, Status::Working, 100),
         ];
         let family = build_family("root", &lives, &[], false);
-        assert_eq!(
-            header_rollup(&family.counts),
-            SubthreadRollup { working: 1, needs_input: None }
-        );
+        assert_eq!((family.counts.working, family.counts.needs_input), (1, 0));
         // The header hears from the grandchild, not from unrelated threads.
         let ids = family_scope_ids("root", &family);
         assert_eq!(ids.iter().map(String::as_str).collect::<Vec<_>>(), ["deep", "mid", "root"]);
@@ -1648,15 +1655,6 @@ mod tests {
         let ids = descendant_ids("mid", &mid);
         assert_eq!(ids.iter().map(String::as_str).collect::<Vec<_>>(), ["deep", "mid"]);
         assert!(family_scope_ids("mid", &mid).contains("root"));
-
-        let mut counts = family.counts;
-        counts.needs_input = 1;
-        assert_eq!(header_rollup(&counts).needs_input, Some(InputNeed::Decision));
-        counts.has_permission = true;
-        assert_eq!(header_rollup(&counts).needs_input, Some(InputNeed::Permission));
-        counts.has_question = true;
-        assert_eq!(header_rollup(&counts).needs_input, Some(InputNeed::Question));
-        assert_eq!(header_rollup(&Counts::default()), SubthreadRollup::default());
     }
 
     #[test]
@@ -1681,13 +1679,42 @@ mod tests {
         ];
         let family = HashSet::new();
         let mut lives = vec![live("root", None, Status::Idle, 100)];
-        lives.extend(workers_on("Ada's Mac Studio", threads, &family));
+        lives.extend(workers_on("Ada's Mac Studio", threads.clone(), &family, true));
         let family = build_family("root", &lives, &[], false);
         assert_eq!(family.counts.live, 1, "only the one this Mac's thread started");
         assert_eq!(family.counts.working, 1);
+        // Its computer offline or not synced yet: listed, but not working.
+        let mut stale = vec![live("root", None, Status::Idle, 100)];
+        stale.extend(workers_on("Ada's Mac Studio", threads, &HashSet::new(), false));
+        let stale = build_family("root", &stale, &[], false);
+        assert_eq!((stale.counts.live, stale.counts.working), (1, 0));
+        assert_eq!(stale.descendants[0].status, Status::Idle);
         let worker = &family.descendants[0];
         assert_eq!(worker.id, format!("{SERVER}:w-1"));
         assert_eq!(worker.title, "Thread remote:0123456789abcdef:w-1 on Ada's Mac Studio");
+    }
+
+    #[test]
+    fn a_stale_computers_thread_shows_no_live_status() {
+        let busy = |f: &dyn Fn(&mut ThreadSummary)| {
+            let mut s = summary("remote:0123456789abcdef:t", None);
+            f(&mut s);
+            s
+        };
+        let running = busy(&|s| s.status = ThreadStatus::Running);
+        let asks = busy(&|s| (s.needs_input, s.pending_question) = (true, true));
+        let idle = busy(&|_| {});
+        // Fresh: as its computer says (`in_family` false: no host read).
+        assert_eq!(live_status(&running, false, false, true), Status::Working);
+        assert_eq!(
+            live_status(&asks, false, false, true),
+            Status::NeedsInput { need: InputNeed::Question }
+        );
+        assert_eq!(live_status(&idle, true, false, true), Status::UnseenDone);
+        // Stale: no working, waiting or unseen mark.
+        for (s, unseen) in [(&running, false), (&asks, false), (&idle, true)] {
+            assert_eq!(live_status(s, unseen, false, false), Status::Idle);
+        }
     }
 
     #[test]
