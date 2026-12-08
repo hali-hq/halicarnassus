@@ -168,7 +168,7 @@ pub fn stop_all(grace: Duration) {
     // the system would have to give it to a new process within that moment
     // for a signal to go astray (the same window `ChildHandle::kill` has).
     for entry in &entries {
-        signal(entry, libc::SIGTERM);
+        signal(entry, crate::processes::sys::SIGTERM);
     }
     // Each session's reader thread reaps its process and unlists it.
     wait_while(grace, || live().iter().any(listed));
@@ -177,19 +177,13 @@ pub fn stop_all(grace: Duration) {
     let live = live();
     for entry in live.iter().filter(|e| listed(e)) {
         log!("[sessions] process {} didn't stop in time; killing it", entry.pid);
-        signal(entry, libc::SIGKILL);
+        signal(entry, crate::processes::sys::SIGKILL);
     }
 }
 
 /// Signal a listed process, or its whole group if it leads one.
 fn signal(entry: &Entry, signal: i32) {
-    if entry.group {
-        // SAFETY: plain syscall, no memory involved.
-        unsafe { libc::killpg(entry.pid, signal) };
-    } else {
-        // SAFETY: plain syscall, no memory involved.
-        unsafe { libc::kill(entry.pid, signal) };
-    }
+    let _ = crate::processes::sys::kill(entry.pid, signal, entry.group);
 }
 
 /// End the sessions a previous run of the app left running (it crashed or was
@@ -204,13 +198,13 @@ pub fn stop_leftovers() {
     // that its app is gone (launchd adopted it), just before signalling.
     for entry in &leftovers {
         log!("[sessions] ending process {} left running by an earlier launch", entry.pid);
-        signal(entry, libc::SIGTERM);
+        signal(entry, crate::processes::sys::SIGTERM);
     }
     // Not our children, so there's no waiting on them: watch for them to go.
     wait_while(LEFTOVER_GRACE, || leftovers.iter().any(|e| running(&e)));
     for entry in leftovers.iter().filter(running) {
         log!("[sessions] process {} ignored SIGTERM; killing it", entry.pid);
-        signal(entry, libc::SIGKILL);
+        signal(entry, crate::processes::sys::SIGKILL);
     }
     // Give launchd a moment to reap them, so the list below drops them.
     wait_while(Duration::from_millis(500), || leftovers.iter().any(|e| running(&e)));

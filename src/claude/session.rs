@@ -17,7 +17,6 @@
 use std::{
     fs::File,
     io::{BufRead, BufReader, Read as _, Write},
-    os::fd::{AsRawFd as _, FromRawFd as _, RawFd},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -31,7 +30,10 @@ use serde_json::{Value, json};
 
 use super::protocol;
 use crate::agent::{AgentCommand, AgentEvent, PermissionRequest};
-use crate::processes::{readable, set_cloexec};
+use crate::processes::{
+    readable, set_cloexec,
+    sys::{self, AsRawFd as _, FromRawFd as _, RawFd},
+};
 
 /// Request-id prefix of context-usage requests (to recognize their errors).
 pub const CONTEXT_USAGE_REQUEST: &str = "get_context_usage";
@@ -59,27 +61,16 @@ struct ChildHandle {
 impl ChildHandle {
     /// Block until the process exits; its exit code (`None` if killed by a signal).
     fn wait(&self) -> Option<i32> {
-        let mut status = 0;
-        loop {
-            // SAFETY: plain syscall; `status` is a valid out-pointer.
-            let rc = unsafe { libc::waitpid(self.pid, &mut status, 0) };
-            if rc == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {
-                continue;
-            }
-            self.reaped.store(true, Ordering::Release);
-            crate::live::unregister(self.pid);
-            if rc == -1 {
-                return None;
-            }
-            return libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status));
-        }
+        let code = sys::wait(self.pid);
+        self.reaped.store(true, Ordering::Release);
+        crate::live::unregister(self.pid);
+        code
     }
 
     fn kill(&self) {
         if !self.reaped.load(Ordering::Acquire) {
-            // SAFETY: plain syscall; the pid is ours and not yet reaped.
-            unsafe { libc::kill(self.pid, libc::SIGKILL) };
+            // The pid is ours and not yet reaped.
+            let _ = sys::kill(self.pid, sys::SIGKILL, false);
         }
     }
 }

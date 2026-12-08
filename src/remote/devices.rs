@@ -299,17 +299,18 @@ fn load(path: &Path) -> Devices {
 /// Write `json` to `path` through a temporary file of its own (made new,
 /// readable by the user alone from the start), then rename it over.
 pub(super) fn save(path: &Path, json: &str) -> std::io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt as _;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
     super::server::ensure_private_dir(dir).map_err(std::io::Error::other)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
-    let written = std::fs::OpenOptions::new()
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options
         .write(true)
         .create_new(true)
-        .mode(0o600)
         .open(&tmp)
         .and_then(|mut file| {
             file.write_all(json.as_bytes())?;

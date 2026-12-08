@@ -123,19 +123,13 @@ impl AppIcon {
 
 pub use crate::settings::AppIcon;
 
-/// Current local `(hour, minute, second)` via `localtime_r`.
+/// Current local `(hour, minute, second)`.
 fn local_hms() -> (u32, u32, u32) {
-    let secs = crate::store::now_unix() as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: `localtime_r` only reads `secs` and writes into `tm`, both valid
-    // for the duration of the call.
-    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-        return (12, 0, 0);
-    }
+    let Some(t) = crate::log::local_time(crate::store::now_unix()) else { return (12, 0, 0) };
     (
-        u32::try_from(tm.tm_hour).unwrap_or(12).min(23),
-        u32::try_from(tm.tm_min).unwrap_or(0).min(59),
-        u32::try_from(tm.tm_sec).unwrap_or(0).min(59),
+        u32::try_from(t.hour).unwrap_or(12).min(23),
+        u32::try_from(t.minute).unwrap_or(0).min(59),
+        u32::try_from(t.second).unwrap_or(0).min(59),
     )
 }
 

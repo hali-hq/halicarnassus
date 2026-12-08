@@ -3077,15 +3077,7 @@ fn plugin_usage(host: &HostState) -> Vec<t::PluginUsage> {
 }
 
 fn local_utc_offset() -> i32 {
-    let now = crate::store::now_unix() as libc::time_t;
-    // SAFETY: `localtime_r` only writes into the `tm` we pass it.
-    unsafe {
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut tm).is_null() {
-            return 0;
-        }
-        tm.tm_gmtoff as i32
-    }
+    crate::log::local_time(crate::store::now_unix()).map_or(0, |t| t.utc_offset)
 }
 
 fn convert_item(kind: &ItemKind, cwd: &Path) -> t::Item {

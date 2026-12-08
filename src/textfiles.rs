@@ -35,7 +35,6 @@ use std::{
     collections::HashMap,
     fs::File,
     io,
-    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -44,6 +43,11 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+#[cfg(windows)]
+use std::os::windows::fs::FileExt as _;
 
 use futures::channel::oneshot;
 use gpui::App;
@@ -594,7 +598,13 @@ impl TextFile {
         let Ok(open) = self.handle().metadata() else { return Change::Same };
         let Ok(now) = std::fs::metadata(&self.path) else { return Change::Same };
         let size = self.size();
-        if (now.dev(), now.ino()) != (open.dev(), open.ino()) || open.len() < size {
+        #[cfg(unix)]
+        let swapped = (now.dev(), now.ino()) != (open.dev(), open.ino());
+        // TODO: Windows can give a replaced file the creation time of the one it
+        // replaced (file tunneling): compare file ids once they're stable in std.
+        #[cfg(windows)]
+        let swapped = now.created().ok() != open.created().ok();
+        if swapped || open.len() < size {
             Change::Replaced
         } else if open.len() > size {
             Change::Grew(open.len())
@@ -868,7 +878,11 @@ fn newlines(bytes: &[u8]) -> u64 {
 fn read_full(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
-        match file.read_at(&mut buf[filled..], offset + filled as u64) {
+        #[cfg(unix)]
+        let read = file.read_at(&mut buf[filled..], offset + filled as u64);
+        #[cfg(windows)]
+        let read = file.seek_read(&mut buf[filled..], offset + filled as u64);
+        match read {
             Ok(0) => break,
             Ok(n) => filled += n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}

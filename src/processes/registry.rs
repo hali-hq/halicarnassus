@@ -5,12 +5,8 @@
 use std::{
     collections::HashMap,
     io::Read as _,
-    os::{
-        fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
-        unix::process::CommandExt as _,
-    },
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -24,6 +20,7 @@ use super::{
     ring::{Ring, TitleScanner},
     size::{Pref, Side},
     stdin::{Stdin, USER_LANE},
+    sys::{self, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd},
     term_core::{Size, TermCore},
     term_link::{ClipboardWrite, ReaderTerm, Subscription, TermShared, Waker},
     wake::Wake,
@@ -51,7 +48,7 @@ const TIOCSCTTY: libc::c_ulong = 0x2000_7461;
 const TIOCSWINSZ: libc::c_ulong = 0x8008_7467;
 #[cfg(target_os = "macos")]
 const TIOCGWINSZ: libc::c_ulong = 0x4008_7468;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 use libc::{TIOCGWINSZ, TIOCSCTTY, TIOCSWINSZ};
 
 pub struct Registry {
@@ -478,11 +475,7 @@ impl Registry {
     /// The PTY's size as last set (rows, cols), if it's on a PTY.
     pub fn pty_size(&self, plugin: &str, id: &str) -> Option<(u16, u16)> {
         let proc = self.get(plugin, id)?;
-        let master = proc.master.as_ref()?;
-        let mut size = winsize(0, 0);
-        // SAFETY: TIOCGWINSZ writes a winsize into a valid pointer.
-        let rc = unsafe { libc::ioctl(master.as_raw_fd(), TIOCGWINSZ as _, &mut size) };
-        (rc == 0 && size.ws_row > 0 && size.ws_col > 0).then_some((size.ws_row, size.ws_col))
+        winsize_of(proc.master.as_ref()?.as_raw_fd())
     }
 
     /// A plugin's own resize (`process-resize`). A terminal's size is its
@@ -516,7 +509,7 @@ impl Registry {
     pub fn forget(&self, plugin: &str, id: &str) {
         let proc = self.procs.lock().unwrap().remove(&(plugin.to_owned(), id.to_owned()));
         if let Some(proc) = proc {
-            proc.signal(libc::SIGKILL);
+            proc.signal(sys::SIGKILL);
         }
     }
 
@@ -544,7 +537,7 @@ impl Registry {
             std::thread::sleep(Duration::from_millis(10));
         }
         for proc in &procs {
-            proc.signal(libc::SIGKILL);
+            proc.signal(sys::SIGKILL);
         }
     }
 
@@ -688,24 +681,25 @@ impl Proc {
         if reaped.is_some() {
             return;
         }
+        #[cfg(unix)]
         if let Some(master) = &self.master {
-            // SAFETY: plain syscalls on a descriptor we own.
+            // SAFETY: plain syscall on a descriptor we own.
             let fg = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
             if fg > 0 && fg != self.pid {
-                unsafe { libc::killpg(fg, signal) };
+                let _ = sys::kill(fg, signal, true);
             }
         }
-        unsafe { libc::killpg(self.pid, signal) };
-        if matches!(signal, libc::SIGHUP | libc::SIGINT | libc::SIGTERM | libc::SIGKILL) {
+        let _ = sys::kill(self.pid, signal, true);
+        if matches!(signal, sys::SIGHUP | sys::SIGINT | sys::SIGTERM | sys::SIGKILL) {
             self.shared.signalled.store(true, Ordering::Release);
         }
     }
 
     fn signal_terminate(&self) {
         if self.master.is_some() {
-            self.signal(libc::SIGHUP);
+            self.signal(sys::SIGHUP);
         }
-        self.signal(libc::SIGTERM);
+        self.signal(sys::SIGTERM);
     }
 
     /// SIGTERM now, SIGKILL if it's still around after the grace period.
@@ -723,7 +717,7 @@ impl Proc {
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            proc.signal(libc::SIGKILL);
+            proc.signal(sys::SIGKILL);
         });
     }
 }
@@ -802,56 +796,7 @@ fn start(
         notify,
     });
 
-    let (child, output, input, master): (
-        std::process::Child,
-        std::fs::File,
-        std::fs::File,
-        Option<OwnedFd>,
-    ) = match opts.pty {
-        Some((rows, cols)) => {
-            let (master, slave) = open_pty(rows, cols).map_err(describe)?;
-            cmd.stdin(Stdio::from(slave.try_clone().map_err(describe)?))
-                .stdout(Stdio::from(slave.try_clone().map_err(describe)?))
-                .stderr(Stdio::from(slave));
-            // SAFETY: only async-signal-safe calls between fork and exec.
-            unsafe {
-                cmd.pre_exec(|| {
-                    // A session of its own, with the PTY (now stdin) as
-                    // its controlling terminal; its pgid is its pid.
-                    if libc::setsid() == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    if libc::ioctl(0, TIOCSCTTY as _, 0) == -1 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            let child = cmd.spawn().map_err(describe)?;
-            // Drop our copies of the slave so reads see EOF at the end.
-            drop(cmd);
-            let reader = std::fs::File::from(master.try_clone().map_err(describe)?);
-            let writer = std::fs::File::from(master.try_clone().map_err(describe)?);
-            (child, reader, writer, Some(master))
-        }
-        None => {
-            // stdout and stderr share one pipe: one stream, in order.
-            let (reader, writer) = std::io::pipe().map_err(describe)?;
-            cmd.stdin(Stdio::piped())
-                .stdout(writer.try_clone().map_err(describe)?)
-                .stderr(writer)
-                .process_group(0);
-            let mut child = cmd.spawn().map_err(describe)?;
-            drop(cmd);
-            let stdin = child.stdin.take().ok_or_else(|| "no stdin".to_owned())?;
-            (
-                child,
-                std::fs::File::from(OwnedFd::from(reader)),
-                std::fs::File::from(OwnedFd::from(stdin)),
-                None,
-            )
-        }
-    };
+    let (child, output, input, master) = spawn(cmd, opts.pty).map_err(describe)?;
     let pid = child.id() as i32;
     // Tracked by pid from here on (so a later build can take it over).
     drop(child);
@@ -875,6 +820,66 @@ fn start(
         core,
     )
     .map_err(describe)
+}
+
+/// Start `cmd`, on a new PTY of `pty`'s size or with piped stdio (stdout and
+/// stderr on one pipe): the child, its output and input, and the PTY's master.
+#[cfg(unix)]
+fn spawn(
+    mut cmd: Command,
+    pty: Option<(u16, u16)>,
+) -> std::io::Result<(std::process::Child, std::fs::File, std::fs::File, Option<OwnedFd>)> {
+    use std::{os::unix::process::CommandExt as _, process::Stdio};
+    Ok(match pty {
+        Some((rows, cols)) => {
+            let (master, slave) = open_pty(rows, cols)?;
+            cmd.stdin(Stdio::from(slave.try_clone()?))
+                .stdout(Stdio::from(slave.try_clone()?))
+                .stderr(Stdio::from(slave));
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    // A session of its own, with the PTY (now stdin) as
+                    // its controlling terminal; its pgid is its pid.
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::ioctl(0, TIOCSCTTY as _, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = cmd.spawn()?;
+            // Drop our copies of the slave so reads see EOF at the end.
+            drop(cmd);
+            let reader = std::fs::File::from(master.try_clone()?);
+            let writer = std::fs::File::from(master.try_clone()?);
+            (child, reader, writer, Some(master))
+        }
+        None => {
+            // stdout and stderr share one pipe: one stream, in order.
+            let (reader, writer) = std::io::pipe()?;
+            cmd.stdin(Stdio::piped()).stdout(writer.try_clone()?).stderr(writer).process_group(0);
+            let mut child = cmd.spawn()?;
+            drop(cmd);
+            let stdin = child.stdin.take().ok_or_else(|| std::io::Error::other("no stdin"))?;
+            (
+                child,
+                std::fs::File::from(OwnedFd::from(reader)),
+                std::fs::File::from(OwnedFd::from(stdin)),
+                None,
+            )
+        }
+    })
+}
+
+#[cfg(windows)]
+fn spawn(
+    _cmd: Command,
+    _pty: Option<(u16, u16)>,
+) -> std::io::Result<(std::process::Child, std::fs::File, std::fs::File, Option<OwnedFd>)> {
+    Err(sys::unsupported())
 }
 
 /// Take over a process an earlier build of the app handed over.
@@ -1121,6 +1126,7 @@ const GROUP_FAST_FOR: Duration = Duration::from_secs(3);
 
 /// How a child ended, as `wait_exit` saw it.
 #[derive(Debug, PartialEq)]
+#[cfg_attr(windows, expect(dead_code, reason = "nothing is waited for on Windows yet"))]
 enum Ended {
     /// It exited (its code; `None` if killed by a signal) and is a zombie
     /// until reaped, holding its pid.
@@ -1130,6 +1136,7 @@ enum Ended {
 }
 
 /// Wait for a child by pid to exit, without reaping it.
+#[cfg(unix)]
 fn wait_exit(pid: i32) -> Ended {
     let Ok(id) = libc::id_t::try_from(pid) else { return Ended::Gone };
     loop {
@@ -1147,12 +1154,17 @@ fn wait_exit(pid: i32) -> Ended {
     }
 }
 
+#[cfg(windows)]
+fn wait_exit(_pid: i32) -> Ended {
+    Ended::Gone
+}
+
 #[cfg(target_os = "macos")]
 fn exit_status(info: &libc::siginfo_t) -> i32 {
     info.si_status
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn exit_status(info: &libc::siginfo_t) -> i32 {
     // SAFETY: `waitid` filled it in for a child's exit (`CLD_EXITED`).
     unsafe { info.si_status() }
@@ -1160,11 +1172,7 @@ fn exit_status(info: &libc::siginfo_t) -> i32 {
 
 /// Reap a child that has exited (see `wait_exit`).
 fn reap(pid: i32) {
-    let mut status = 0;
-    // SAFETY: plain syscall; `status` is a valid out-pointer.
-    while unsafe { libc::waitpid(pid, &mut status, 0) } == -1
-        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-    {}
+    sys::wait(pid);
 }
 
 /// Whether process group `pgid` has members other than its leader (pid
@@ -1333,6 +1341,7 @@ fn read_output(
 /// Waits up to `timeout` (`None`: for as long as it takes) for `fd`
 /// (output) or `wake` to be readable. Returns which are (EOF and errors
 /// count as readable).
+#[cfg(unix)]
 fn poll_two(
     fd: RawFd,
     wake: Option<RawFd>,
@@ -1352,8 +1361,18 @@ fn poll_two(
     }
 }
 
+#[cfg(windows)]
+fn poll_two(
+    _fd: RawFd,
+    _wake: Option<RawFd>,
+    _timeout: Option<Duration>,
+) -> std::io::Result<(bool, bool)> {
+    Err(sys::unsupported())
+}
+
 /// A new PTY pair at the given size. Both ends are close-on-exec, so only
 /// the child's stdio (dup'ed) holds the slave.
+#[cfg(unix)]
 fn open_pty(rows: u16, cols: u16) -> std::io::Result<(OwnedFd, OwnedFd)> {
     let (mut master, mut slave): (libc::c_int, libc::c_int) = (-1, -1);
     let mut size = winsize(rows, cols);
@@ -1377,11 +1396,13 @@ fn open_pty(rows: u16, cols: u16) -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok((master, slave))
 }
 
+#[cfg(unix)]
 fn winsize(rows: u16, cols: u16) -> libc::winsize {
     libc::winsize { ws_row: rows.max(1), ws_col: cols.max(1), ws_xpixel: 0, ws_ypixel: 0 }
 }
 
 /// A PTY's size (rows, cols), if it has one.
+#[cfg(unix)]
 fn winsize_of(fd: libc::c_int) -> Option<(u16, u16)> {
     let mut size = winsize(0, 0);
     // SAFETY: TIOCGWINSZ writes a winsize into a valid pointer.
@@ -1389,11 +1410,20 @@ fn winsize_of(fd: libc::c_int) -> Option<(u16, u16)> {
     (rc == 0 && size.ws_row > 0 && size.ws_col > 0).then_some((size.ws_row, size.ws_col))
 }
 
+#[cfg(unix)]
 fn set_winsize(fd: libc::c_int, rows: u16, cols: u16) {
     let size = winsize(rows, cols);
     // SAFETY: TIOCSWINSZ reads a winsize; the kernel signals SIGWINCH.
     unsafe { libc::ioctl(fd, TIOCSWINSZ as _, &size) };
 }
+
+#[cfg(windows)]
+fn winsize_of(_fd: RawFd) -> Option<(u16, u16)> {
+    None
+}
+
+#[cfg(windows)]
+fn set_winsize(_fd: RawFd, _rows: u16, _cols: u16) {}
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,6 @@
+# Windows builds link the C runtime statically: Windows LTSC (and machines
+# without the Visual C++ redistributable) have no vcruntime140.dll, and the
+# app then fails to start (0xC0000135). A RUSTFLAGS variable replaces this,
+# so scripts/check-windows.sh and windows.yml pass it too.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

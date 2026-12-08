@@ -18,7 +18,6 @@ use std::{
     collections::{HashMap, VecDeque},
     fs::File,
     io::Write as _,
-    os::unix::fs::OpenOptionsExt as _,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
 };
@@ -336,7 +335,10 @@ impl Disk {
                 // Only the user can read it: it holds whatever plugins print.
                 let file = std::fs::create_dir_all(path.parent().unwrap_or(path))
                     .and_then(|()| {
-                        std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(path)
+                        let mut options = std::fs::OpenOptions::new();
+                        #[cfg(unix)]
+                        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                        options.create(true).append(true).open(path)
                     })
                     .map_err(|err| format!("couldn't open {}: {err}", path.display()))?;
                 self.written = file.metadata().map_or(0, |m| m.len());
@@ -413,21 +415,62 @@ pub fn hh_mm(at_ms: u64) -> String {
 /// `at_ms` in local time: "17:03:01.123", or with the date first
 /// ("2026-11-23 17:03:01.123").
 pub fn clock(at_ms: u64, date: bool) -> String {
-    let secs = libc::time_t::try_from(at_ms / 1000).unwrap_or_default();
+    let Some(t) = local_time(at_ms / 1000) else { return at_ms.to_string() };
+    let time = format!("{:02}:{:02}:{:02}.{:03}", t.hour, t.minute, t.second, at_ms % 1000);
+    if date { format!("{}-{:02}-{:02} {time}", t.year, t.month, t.day) } else { time }
+}
+
+/// A moment in local time.
+pub struct LocalTime {
+    pub year: i32,
+    /// 1 to 12.
+    pub month: i32,
+    pub day: i32,
+    pub hour: i32,
+    pub minute: i32,
+    pub second: i32,
+    /// Seconds east of UTC.
+    pub utc_offset: i32,
+}
+
+/// `secs` (since the epoch) in local time.
+#[cfg(unix)]
+pub fn local_time(secs: u64) -> Option<LocalTime> {
+    let secs = libc::time_t::try_from(secs).ok()?;
     // SAFETY: `tm` is a plain C struct of integers and a pointer, for which
     // all zeroes is a valid value.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: `localtime_r` only reads `secs` and writes into `tm`, both
     // live locals.
     if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
-        return at_ms.to_string();
+        return None;
     }
-    let time = format!("{:02}:{:02}:{:02}.{:03}", tm.tm_hour, tm.tm_min, tm.tm_sec, at_ms % 1000);
-    if date {
-        format!("{}-{:02}-{:02} {time}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
-    } else {
-        time
-    }
+    Some(LocalTime {
+        year: tm.tm_year + 1900,
+        month: tm.tm_mon + 1,
+        day: tm.tm_mday,
+        hour: tm.tm_hour,
+        minute: tm.tm_min,
+        second: tm.tm_sec,
+        utc_offset: i32::try_from(tm.tm_gmtoff).ok()?,
+    })
+}
+
+/// `secs` (since the epoch) in local time.
+#[cfg(windows)]
+pub fn local_time(secs: u64) -> Option<LocalTime> {
+    use chrono::{Datelike as _, Offset as _, TimeZone as _, Timelike as _};
+    let t = chrono::Local.timestamp_opt(i64::try_from(secs).ok()?, 0).single()?;
+    let int = |n: u32| i32::try_from(n).unwrap_or_default();
+    Some(LocalTime {
+        year: t.year(),
+        month: int(t.month()),
+        day: int(t.day()),
+        hour: int(t.hour()),
+        minute: int(t.minute()),
+        second: int(t.second()),
+        utc_offset: t.offset().fix().local_minus_utc(),
+    })
 }
 
 #[cfg(test)]

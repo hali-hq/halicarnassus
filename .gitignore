@@ -10,3 +10,5 @@ __pycache__/
 # Libraries: the host and mobile/core lockfiles cover them.
 /crates/remote-proto/Cargo.lock
 /crates/remote-client/Cargo.lock
+# Packages (scripts/package-*.sh).
+/build

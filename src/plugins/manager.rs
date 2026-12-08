@@ -376,8 +376,11 @@ fn relink(link: &Path, target: &Path) -> Result<(), String> {
         return Ok(());
     }
     let _ = std::fs::remove_file(link);
-    std::os::unix::fs::symlink(target, link)
-        .map_err(|err| format!("Couldn't link {}: {err}", link.display()))
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(target, link);
+    linked.map_err(|err| format!("Couldn't link {}: {err}", link.display()))
 }
 
 /// Projects the user has trusted to load plugins, and those that have

@@ -49,7 +49,14 @@ pub fn choose(addrs: &[(String, IpAddr)]) -> Option<IpAddr> {
         .map(|(_, ip)| *ip)
 }
 
+/// Windows serves no remote access yet (#502): no interfaces to offer.
+#[cfg(windows)]
+fn interfaces() -> Vec<(String, IpAddr)> {
+    Vec::new()
+}
+
 /// The up, non-loopback interfaces' addresses (`getifaddrs`).
+#[cfg(unix)]
 fn interfaces() -> Vec<(String, IpAddr)> {
     let mut out = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();

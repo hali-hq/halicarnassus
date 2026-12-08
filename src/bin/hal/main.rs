@@ -16,18 +16,24 @@ mod locations;
 mod mcp;
 mod remote_pair;
 mod send_message_hook;
+#[cfg(unix)]
 #[path = "../../skill_front.rs"]
 mod skill_front;
+#[cfg(unix)]
 #[path = "../../skill_stage.rs"]
 mod skill_stage;
 
 use std::{
     io::{BufRead as _, BufReader, Write as _},
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::ExitCode,
     time::{Duration, Instant},
 };
+
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+#[cfg(windows)]
+use uds_windows::UnixStream;
 
 /// How long to keep trying to reach the app again after it went away
 /// mid-wait: a restart in place takes a few seconds, a slow one longer.
@@ -52,7 +58,14 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         // Run by providers' plugins, in this process: no app involved.
+        #[cfg(unix)]
         ["skills", "stage", ..] => return skill_stage::run(&args[2..]),
+        // No `done` line: the provider stages nothing.
+        #[cfg(windows)]
+        ["skills", "stage", ..] => {
+            eprintln!("Staging skills isn't supported on Windows yet.");
+            return ExitCode::from(2);
+        }
         _ => {}
     }
     if is_follow_log(&args) {

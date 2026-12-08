@@ -26,11 +26,17 @@
 //! write that makes no progress for [`WRITE_TIMEOUT`] ends the connection,
 //! its reader's wait included.
 
+#[cfg(windows)]
+use std::os::windows::io::AsRawSocket as Pollable;
+#[cfg(unix)]
+use std::os::{
+    fd::AsRawFd as Pollable,
+    unix::net::{UnixListener, UnixStream},
+};
 use std::{
     collections::VecDeque,
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock,
@@ -391,6 +397,9 @@ impl Server {
         shared: Arc<Shared>,
         tx: UnboundedSender<Inbound>,
     ) -> Result<Server, String> {
+        if cfg!(windows) {
+            return Err("Serving remote access isn't supported on Windows yet.".into());
+        }
         let mut socket = None;
         let via = if matches!(listen, Listen::Lan(_)) { Via::Lan } else { Via::Tailnet };
         let recheck = recheck.filter(|_| via == Via::Tailnet);
@@ -461,7 +470,13 @@ impl Server {
     }
 }
 
+#[cfg(windows)]
+fn inode(_path: &std::path::Path) -> Option<(u64, u64)> {
+    None
+}
+
 /// A file's (device, inode), to tell it from another made at the same path.
+#[cfg(unix)]
 fn inode(path: &std::path::Path) -> Option<(u64, u64)> {
     use std::os::unix::fs::MetadataExt as _;
     std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
@@ -477,8 +492,14 @@ fn spawn(
         .map_err(|err| format!("Couldn't start a thread: {err}"))
 }
 
+#[cfg(windows)]
+pub(super) fn ensure_private_dir(dir: &std::path::Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|err| format!("Couldn't make {}: {err}", dir.display()))
+}
+
 /// Make `dir` (and its parents) if need be, and check it's a real folder
 /// of this user's that only they can enter, closing it up if others could.
+#[cfg(unix)]
 pub(super) fn ensure_private_dir(dir: &std::path::Path) -> Result<(), String> {
     use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
     let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
@@ -496,10 +517,17 @@ pub(super) fn ensure_private_dir(dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Never reached: [`Server::start`] refuses on Windows.
+#[cfg(windows)]
+fn bind_unix(_path: &std::path::Path) -> Result<TcpListener, String> {
+    Err("Serving remote access isn't supported on Windows yet.".into())
+}
+
 /// Bind the socket at `path`, in a folder only this user can enter (made
 /// so, or checked to be), so no one else can reach it or swap it, even for
 /// the moment between binding and setting its mode. Replaces a socket a
 /// previous run left behind.
+#[cfg(unix)]
 fn bind_unix(path: &std::path::Path) -> Result<UnixListener, String> {
     use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
     let dir = path.parent().ok_or("The socket needs a folder.")?;
@@ -520,7 +548,7 @@ fn bind_unix(path: &std::path::Path) -> Result<UnixListener, String> {
 }
 
 /// A listener the accept loop can wait on.
-trait Listener: std::os::fd::AsRawFd {
+trait Listener: Pollable {
     type Stream: Socket;
     fn accept_one(&self) -> io::Result<Self::Stream>;
     fn set_nonblocking(&self) -> io::Result<()>;
@@ -540,6 +568,7 @@ impl Listener for TcpListener {
     }
 }
 
+#[cfg(unix)]
 impl Listener for UnixListener {
     type Stream = UnixStream;
     fn accept_one(&self) -> io::Result<UnixStream> {
@@ -552,8 +581,14 @@ impl Listener for UnixListener {
     }
 }
 
+#[cfg(windows)]
+fn wait_for(_listener: &impl Listener, _wake: &std::io::PipeReader) -> bool {
+    false
+}
+
 /// Whether the listener has a connection (`true`) or the wake pipe closed
 /// (`false`): waits, without a timeout, on both.
+#[cfg(unix)]
 fn wait_for(listener: &impl Listener, wake: &std::io::PipeReader) -> bool {
     use std::os::fd::AsRawFd as _;
     loop {
@@ -712,6 +747,7 @@ impl Socket for TcpStream {
     }
 }
 
+#[cfg(unix)]
 impl Socket for UnixStream {
     fn peer_ip(&self) -> Option<std::net::IpAddr> {
         None

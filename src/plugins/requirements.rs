@@ -7,7 +7,6 @@ use super::{
 use async_io::Timer;
 use gpui::{App, AppContext as _, BorrowAppContext as _};
 use std::{
-    os::unix::fs::PermissionsExt,
     path::Path,
     process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
@@ -164,11 +163,20 @@ fn login_required(stderr: &str) -> bool {
 
 fn on_path(name: &str, path: &std::ffi::OsStr) -> bool {
     Path::new(name).file_name().is_some_and(|n| n == name)
-        && std::env::split_paths(path).filter(|p| p.is_absolute()).any(|dir| {
-            dir.join(name)
-                .metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        && std::env::split_paths(path)
+            .filter(|p| p.is_absolute())
+            .any(|dir| dir.join(name).metadata().is_ok_and(|m| m.is_file() && executable(&m)))
+}
+
+#[cfg(unix)]
+fn executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(windows)]
+fn executable(_meta: &std::fs::Metadata) -> bool {
+    true
 }
 
 fn finish(

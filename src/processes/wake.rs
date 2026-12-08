@@ -6,9 +6,11 @@
 //! pause — writes a byte here. The reader polls this beside the output and
 //! empties it when it wakes.
 
+#[cfg(unix)]
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 
 /// A process's wake pipe, shared by its reader and its terminal.
+#[cfg(unix)]
 pub struct Wake {
     /// Written to, from any thread.
     write: OwnedFd,
@@ -16,6 +18,7 @@ pub struct Wake {
     read: OwnedFd,
 }
 
+#[cfg(unix)]
 impl Wake {
     pub fn new() -> std::io::Result<Self> {
         let mut fds = [0 as libc::c_int; 2];
@@ -63,5 +66,32 @@ impl Wake {
         // SAFETY: reads into a valid buffer from a non-blocking descriptor.
         while unsafe { libc::read(self.read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {
         }
+    }
+}
+
+/// Windows starts no processes yet (#502), so there's never a wake to make.
+#[cfg(windows)]
+pub struct Wake(std::convert::Infallible);
+
+#[cfg(windows)]
+impl Wake {
+    pub fn new() -> std::io::Result<Self> {
+        Err(super::sys::unsupported())
+    }
+
+    pub fn fd(&self) -> super::sys::RawFd {
+        match self.0 {}
+    }
+
+    pub fn wake(&self) {
+        match self.0 {}
+    }
+
+    pub fn wait(&self) {
+        match self.0 {}
+    }
+
+    pub fn drain(&self) {
+        match self.0 {}
     }
 }

@@ -987,8 +987,12 @@ fn roll_back(mut ledger: Ledger, pending: Pending) -> Result<(), String> {
     ledger.skip = Some(pending.to.clone());
     ledger.rolled_back = Some(pending);
     ledger.write()?;
-    use std::os::unix::process::CommandExt as _;
-    let err = Command::new(app.join(exe)).args(std::env::args_os().skip(1)).exec();
+    #[cfg(unix)]
+    let err = std::os::unix::process::CommandExt::exec(
+        Command::new(app.join(exe)).args(std::env::args_os().skip(1)),
+    );
+    #[cfg(windows)]
+    let err = crate::processes::sys::unsupported();
     Err(format!("couldn't run {}: {err}", app.display()))
 }
 

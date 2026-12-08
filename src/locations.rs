@@ -3,7 +3,8 @@
 //! stay free of dependencies.
 //!
 //! Each copy has its own data folder: `~/Library/Application Support/<APP_NAME>`
-//! on macOS, `$XDG_DATA_HOME/<APP_NAME>` (`~/.local/share/<APP_NAME>`) elsewhere.
+//! on macOS, `%LOCALAPPDATA%\<APP_NAME>` on Windows, `$XDG_DATA_HOME/<APP_NAME>`
+//! (`~/.local/share/<APP_NAME>`) elsewhere.
 //! It can use the other copy's instead (Halicarnassium a release's, or the
 //! reverse), to carry on its threads: a small file beside the folders says
 //! so (`data_choice_path`), written by Settings → About. Two copies never
@@ -46,6 +47,9 @@ impl DataChoice {
 fn support_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("HAL_SUPPORT_DIR") {
         return PathBuf::from(dir);
+    }
+    if cfg!(windows) {
+        return std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
     }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     if cfg!(target_os = "macos") {
@@ -97,7 +101,7 @@ pub fn data_dir() -> PathBuf {
 
 /// The app's socket for a data dir: `hal.sock` inside it, unless that path is
 /// too long for a Unix socket (about 104 bytes on macOS); then a name in /tmp
-/// derived from the data dir.
+/// (Windows: the temp folder) derived from the data dir.
 pub fn socket_path(data_dir: &Path) -> PathBuf {
     let preferred = data_dir.join("hal.sock");
     if preferred.as_os_str().len() <= 100 {
@@ -109,5 +113,6 @@ pub fn socket_path(data_dir: &Path) -> PathBuf {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    PathBuf::from(format!("/tmp/halicarnassus-{hash:016x}.sock"))
+    let tmp = if cfg!(windows) { std::env::temp_dir() } else { PathBuf::from("/tmp") };
+    tmp.join(format!("halicarnassus-{hash:016x}.sock"))
 }

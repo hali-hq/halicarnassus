@@ -100,6 +100,14 @@ getrandom = "0.3"
 [target.'cfg(target_os = "linux")'.dependencies]
 mdns-sd = { version = "0.22", default-features = false }
 
+# The `hal` socket (`src/plugins/cli.rs`): AF_UNIX, which Windows 10 has
+# but `std` doesn't expose there.
+[target.'cfg(windows)'.dependencies]
+uds_windows = "1"
+# Local time (`log::local_time`), which `libc` has no `localtime_r` for there;
+# already in the tree through GPUI.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
 [dev-dependencies]
 # A test advertises with it on the Mac and browses with Bonjour.
 mdns-sd = { version = "0.22", default-features = false }

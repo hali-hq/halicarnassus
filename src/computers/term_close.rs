@@ -45,7 +45,16 @@ pub const GIVE_UP: Duration = Duration::from_secs(10 * 60);
 pub struct Time(Duration);
 
 impl Time {
+    /// Now, counting sleep: Windows' `Instant` does.
+    #[cfg(windows)]
+    pub fn now() -> Time {
+        static START: std::sync::LazyLock<std::time::Instant> =
+            std::sync::LazyLock::new(std::time::Instant::now);
+        Time(START.elapsed())
+    }
+
     /// Now, counting sleep.
+    #[cfg(unix)]
     pub fn now() -> Time {
         #[cfg(target_os = "macos")]
         const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;

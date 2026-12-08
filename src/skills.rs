@@ -586,9 +586,10 @@ fn read_small(file: &Path) -> std::io::Result<String> {
 /// Up to `max` bytes of `file`, if it's a regular file: opened without
 /// waiting (a FIFO or device would block the walk) and checked once open.
 fn read_regular(file: &Path, max: u64) -> std::io::Result<String> {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let opened =
-        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(file)?;
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let opened = options.read(true).open(file)?;
     if !opened.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }

@@ -1062,8 +1062,8 @@ impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::screen::begin_frame(window, cx);
         // A translucent `app-bg` (see-through themes) reveals the native wallpaper layer
-        // beneath GPUI on macOS.
-        let see_through = theme::app_bg().a < 0.999;
+        // beneath GPUI on macOS. Windows has no such layer: it would show the desktop.
+        let see_through = !cfg!(windows) && theme::app_bg().a < 0.999;
         #[cfg(target_os = "macos")]
         let blur = if see_through { crate::ui::backdrop::blur() } else { 0. };
         #[cfg(not(target_os = "macos"))]

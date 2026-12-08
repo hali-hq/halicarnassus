@@ -29,10 +29,6 @@ use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
     convert::Infallible,
-    os::{
-        fd::{FromRawFd as _, OwnedFd, RawFd},
-        unix::process::CommandExt as _,
-    },
     path::PathBuf,
     rc::Rc,
     sync::{
@@ -45,7 +41,14 @@ use std::{
 use gpui::{App, Bounds, DisplayId, WindowBounds, point, px, size};
 use serde::{Deserialize, Serialize};
 
-use crate::{app_state, plugins, processes, thread::ThreadHandoff};
+use crate::{
+    app_state, plugins,
+    processes::{
+        self,
+        sys::{self, OwnedFd, RawFd},
+    },
+    thread::ThreadHandoff,
+};
 
 /// Names the handoff file for the new build.
 const ENV: &str = "HAL_HANDOFF";
@@ -140,6 +143,7 @@ pub struct Handoff {
 /// still spawned `hal-curtain`: closing `fd` lets it exit, and we reap `pid`
 /// in the background so it doesn't linger as a zombie.
 #[derive(Clone, Copy, Debug, Deserialize)]
+#[cfg_attr(windows, expect(dead_code, reason = "no curtain was ever handed over on Windows"))]
 struct LegacyCurtain {
     pid: i32,
     fd: RawFd,
@@ -152,7 +156,12 @@ struct AdoptedLegacyCurtain {
 
 static LEGACY_CURTAIN: Mutex<Option<AdoptedLegacyCurtain>> = Mutex::new(None);
 
+#[cfg(windows)]
+fn adopt_legacy_curtain(_curtain: Option<LegacyCurtain>) {}
+
+#[cfg(unix)]
 fn adopt_legacy_curtain(curtain: Option<LegacyCurtain>) {
+    use std::os::fd::FromRawFd as _;
     let Some(curtain) = curtain else {
         return;
     };
@@ -182,13 +191,8 @@ pub fn dismiss_legacy_curtain() {
         let pid = curtain.pid;
         if let Err(err) =
             std::thread::Builder::new().name("legacy-curtain-wait".into()).spawn(move || {
-                let mut status = 0;
-                // SAFETY: plain syscall; `status` is a valid out-pointer and `pid`
-                // is our child from before the `exec`.
-                while unsafe { libc::waitpid(pid, &mut status, 0) } == -1
-                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-                {
-                }
+                // Our child from before the `exec`.
+                sys::wait(pid);
             })
         {
             log!("[handoff] couldn't wait for legacy curtain: {err}");
@@ -385,14 +389,8 @@ struct Ending {
 impl Ending {
     /// Send `signal` to it (its group if it leads one). Only while it hasn't
     /// been reaped, so the pid is still its.
-    fn signal(self, signal: libc::c_int) {
-        if self.group {
-            // SAFETY: plain syscall; the group is our unreaped child's.
-            unsafe { libc::killpg(self.pid, signal) };
-        } else {
-            // SAFETY: plain syscall; the pid is our unreaped child's.
-            unsafe { libc::kill(self.pid, signal) };
-        }
+    fn signal(self, signal: i32) {
+        let _ = sys::kill(self.pid, signal, self.group);
     }
 }
 
@@ -404,10 +402,13 @@ fn terminate(pid: i32) -> Option<Ending> {
     if pid <= 1 || try_reap(pid) != Some(false) {
         return None;
     }
+    #[cfg(unix)]
     // SAFETY: plain syscall, no pointers.
     let group = unsafe { libc::getpgid(pid) } == pid;
+    #[cfg(windows)]
+    let group = false;
     let ending = Ending { pid, group };
-    ending.signal(libc::SIGTERM);
+    ending.signal(sys::SIGTERM);
     Some(ending)
 }
 
@@ -415,16 +416,11 @@ fn terminate(pid: i32) -> Option<Ending> {
 /// (it's reaped now), `Some(false)` if it's a child of ours still running,
 /// `None` if it isn't a child of ours (any more).
 fn try_reap(pid: i32) -> Option<bool> {
-    let mut status = 0;
-    // SAFETY: plain syscall; `status` is a valid out-pointer.
-    match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
-        0 => Some(false),
-        -1 => None,
-        _ => {
-            crate::live::unregister(pid);
-            Some(true)
-        }
+    let reaped = sys::try_wait(pid);
+    if reaped == Some(true) {
+        crate::live::unregister(pid);
     }
+    reaped
 }
 
 /// Wait for `ending`, children we asked to end, off the main thread, so they
@@ -446,15 +442,10 @@ fn reap_in_background(ending: Vec<Ending>) {
         }
         for e in &left {
             log!("[handoff] process {} didn't end; killing it", e.pid);
-            e.signal(libc::SIGKILL);
+            e.signal(sys::SIGKILL);
         }
         for Ending { pid, .. } in left {
-            let mut status = 0;
-            // SAFETY: plain syscall; `status` is a valid out-pointer.
-            while unsafe { libc::waitpid(pid, &mut status, 0) } == -1
-                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {
-            }
+            sys::wait(pid);
             crate::live::unregister(pid);
         }
     };
@@ -964,6 +955,9 @@ fn restart_inner(
     reply_flushed: Option<futures::channel::oneshot::Receiver<()>>,
     cx: &mut App,
 ) -> Result<(), String> {
+    if cfg!(windows) {
+        return Err("Restarting in place isn't supported on Windows yet.".into());
+    }
     let exe = launched_from()?;
     if !exe.is_file() {
         return Err(format!("There's no binary at {} (is a build still running?).", exe.display()));
@@ -1126,7 +1120,10 @@ fn hand_over_and_exec(
     for hook in ONE_SHOT_HOOKS {
         command.env_remove(hook);
     }
-    let err = command.exec();
+    #[cfg(unix)]
+    let err = std::os::unix::process::CommandExt::exec(&mut command);
+    #[cfg(windows)]
+    let err = sys::unsupported();
 
     // Still here: the exec failed. `inheritable` takes the descriptors back.
     let _ = std::fs::remove_dir_all(&dir);

@@ -4,6 +4,10 @@
 //! persistence) and a few UI primitives. Everything in the window — layouts,
 //! sidebar, conversation, composer — is a WebAssembly plugin (see `plugins`).
 
+// No console window behind the app on Windows (debug builds keep one for
+// their output); its log is in `hal log`.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 #[macro_use]
 mod log;
 mod agent;
@@ -182,6 +186,7 @@ fn main() {
             handoff::dismiss_legacy_curtain();
             handoff::mark("plugins started");
             log!("[app] headless: no window; reach it with `hal` and remote clients");
+            #[cfg(unix)]
             quit_on_signals(cx);
             dev::install(None, false, cx);
             pricing::start(cx);
@@ -285,6 +290,7 @@ pub(crate) fn headless() -> bool {
 /// ⌘Q does, so what's saved on the way out is (threads, plugin state,
 /// paired devices: `on_app_quit`). A second one while quitting stops it at
 /// once. With a window, macOS's own quitting covers this.
+#[cfg(unix)]
 fn quit_on_signals(cx: &mut App) {
     use futures::StreamExt as _;
     use signal_hook::consts::{SIGINT, SIGTERM};

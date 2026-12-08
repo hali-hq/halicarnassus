@@ -9,10 +9,10 @@
 //! socket has it. A switch to a folder in use is refused, and so is a launch
 //! (`refuse_if_data_folder_in_use` in `main.rs`).
 
+#[cfg(unix)]
+use std::os::unix::{fs::MetadataExt as _, net::UnixStream, process::CommandExt as _};
 use std::{
-    os::unix::{fs::MetadataExt as _, process::CommandExt as _},
     path::Path,
-    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -21,9 +21,12 @@ use gpui::App;
 
 use crate::locations::{self, DataChoice, OTHER_APP_NAME};
 
+#[cfg(windows)]
+use uds_windows::UnixStream;
+
 /// Whether a running app answers on `data_dir`'s socket: it has that folder.
 pub fn in_use(data_dir: &Path) -> bool {
-    std::os::unix::net::UnixStream::connect(locations::socket_path(data_dir)).is_ok()
+    UnixStream::connect(locations::socket_path(data_dir)).is_ok()
 }
 
 /// Which folder this copy uses: none while `HAL_DATA_DIR` sets it (a test
@@ -92,7 +95,14 @@ pub fn relaunch(cx: &mut App) {
     }
 }
 
+#[cfg(windows)]
+fn spawn_relaunch(_args: &[&str]) -> std::io::Result<()> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "not supported on Windows yet"))
+}
+
+#[cfg(unix)]
 fn spawn_relaunch(args: &[&str]) -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
     let app = crate::instance::app_path();
     let pid = std::process::id().to_string();
     let open = if app.extension().is_some_and(|e| e == "app") {
@@ -203,8 +213,33 @@ fn managed_profile(dir: &Path) -> bool {
     dir == DataChoice::Own.folder() || dir == DataChoice::Other.folder()
 }
 
+#[cfg(unix)]
 fn profile_id(meta: &std::fs::Metadata) -> String {
     format!("{}:{}", meta.dev(), meta.ino())
+}
+
+#[cfg(windows)]
+fn profile_id(meta: &std::fs::Metadata) -> String {
+    use std::os::windows::fs::MetadataExt as _;
+    meta.creation_time().to_string()
+}
+
+/// What's locked for the folder on Windows, which can't lock a folder.
+const PROFILE_LOCK: &str = "profile.lock";
+
+/// What's locked for the folder: the folder itself, or on Windows a file in
+/// it ([`PROFILE_LOCK`]).
+fn open_lock(dir: &Path) -> std::io::Result<std::fs::File> {
+    if cfg!(windows) {
+        // Writable: Windows locks only what's open for reading or writing.
+        std::fs::File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(PROFILE_LOCK))
+    } else {
+        std::fs::File::open(dir)
+    }
 }
 
 /// `path`'s metadata, through symlinks, saying which path failed.
@@ -236,8 +271,7 @@ fn lock_profile_with_retry(dir: &Path, retry_timeout: Duration) -> anyhow::Resul
     let mut attempts: u32 = 0;
     let file = loop {
         attempts += 1;
-        let file =
-            std::fs::File::open(dir).with_context(|| format!("Opening {}", dir.display()))?;
+        let file = open_lock(dir).with_context(|| format!("Opening {}", dir.display()))?;
         match file.try_lock() {
             Ok(()) => break file,
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -259,17 +293,25 @@ fn lock_profile_with_retry(dir: &Path, retry_timeout: Duration) -> anyhow::Resul
             started.elapsed().as_millis()
         );
     }
-    let opened = file.metadata().with_context(|| format!("Reading {}", dir.display()))?;
     let current = metadata(dir)?;
-    anyhow::ensure!(
-        (current.dev(), current.ino()) == (opened.dev(), opened.ino()),
-        "Another launch replaced the data folder."
-    );
+    #[cfg(unix)]
+    {
+        let opened = file.metadata().with_context(|| format!("Reading {}", dir.display()))?;
+        anyhow::ensure!(
+            (current.dev(), current.ino()) == (opened.dev(), opened.ino()),
+            "Another launch replaced the data folder."
+        );
+    }
+    // Empty but for the lock (Windows makes it before this).
     if !managed_profile(dir)
-        && dir.read_dir().with_context(|| format!("Reading {}", dir.display()))?.next().is_none()
+        && dir
+            .read_dir()
+            .with_context(|| format!("Reading {}", dir.display()))?
+            .flatten()
+            .all(|entry| entry.file_name() == PROFILE_LOCK)
     {
         let marker = dir.join(DEDICATED);
-        std::fs::write(&marker, profile_id(&opened))
+        std::fs::write(&marker, profile_id(&current))
             .with_context(|| format!("Writing {}", marker.display()))?;
     }
     Ok(file)

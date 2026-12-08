@@ -26,13 +26,13 @@ mod registry;
 pub(crate) mod ring;
 pub mod size;
 pub mod stdin;
+pub mod sys;
 pub mod term_core;
 pub mod term_link;
 mod wake;
 
 use std::{
     collections::{HashMap, HashSet},
-    os::fd::RawFd,
     rc::Rc,
     sync::{Mutex, OnceLock},
     time::Duration,
@@ -43,6 +43,7 @@ use gpui::{App, Global};
 
 pub use grants::{CAPABILITY, grant, is_allowed, request_approval};
 pub use registry::{Key, ProcHandoff, Registry};
+use sys::RawFd;
 
 use crate::plugins::{
     interests::{self, Change},
@@ -66,6 +67,7 @@ pub fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
 }
 
 /// Set or clear close-on-exec on a descriptor.
+#[cfg(unix)]
 pub fn set_cloexec(fd: RawFd, on: bool) {
     // SAFETY: F_GETFD takes only the descriptor and command.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
@@ -76,7 +78,12 @@ pub fn set_cloexec(fd: RawFd, on: bool) {
     }
 }
 
+/// Windows starts no processes (#502): nothing is handed over.
+#[cfg(windows)]
+pub fn set_cloexec(_fd: RawFd, _on: bool) {}
+
 /// Whether `fd` has something to read (or hit EOF/error) within `timeout_ms`.
+#[cfg(unix)]
 pub fn readable(fd: RawFd, timeout_ms: i32) -> std::io::Result<bool> {
     let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     // SAFETY: one valid pollfd.
@@ -85,6 +92,11 @@ pub fn readable(fd: RawFd, timeout_ms: i32) -> std::io::Result<bool> {
         0 => Ok(false),
         _ => Ok(true),
     }
+}
+
+#[cfg(windows)]
+pub fn readable(_fd: RawFd, _timeout_ms: i32) -> std::io::Result<bool> {
+    Err(sys::unsupported())
 }
 
 /// The app's registry. Its notifier forwards to the pump [`init`] starts.
@@ -368,7 +380,7 @@ pub fn end(host: &mut HostState, pid: u32, force: bool) -> Result<(), String> {
     if !crate::usage::is_descendant(pid) {
         return Err(format!("Process {pid} isn't one of the app's."));
     }
-    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+    let signal = if force { sys::SIGKILL } else { sys::SIGTERM };
     if let Some(owned) =
         global().list_all().into_iter().find(|p| u32::try_from(p.pid).ok() == Some(pid))
     {
@@ -376,14 +388,11 @@ pub fn end(host: &mut HostState, pid: u32, force: bool) -> Result<(), String> {
         return Ok(());
     }
     let pid = i32::try_from(pid).map_err(|err| format!("No process {pid}: {err}"))?;
-    // SAFETY: plain syscall. The pid was one of the app's descendants a moment
-    // ago; it could only belong to someone else if the process exited, was
-    // reaped and its pid was reused in between, which the kernel makes
-    // unlikely by handing out pids in turn.
-    if unsafe { libc::kill(pid, signal) } != 0 {
-        return Err(format!("Couldn't end process {pid}: {}", std::io::Error::last_os_error()));
-    }
-    Ok(())
+    // The pid was one of the app's descendants a moment ago; it could only
+    // belong to someone else if the process exited, was reaped and its pid
+    // was reused in between, which the kernel makes unlikely by handing out
+    // pids in turn.
+    sys::kill(pid, signal, false).map_err(|err| format!("Couldn't end process {pid}: {err}"))
 }
 
 /// The (plugin, process id) of every running process plugins started, by pid.
