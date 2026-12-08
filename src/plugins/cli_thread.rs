@@ -96,10 +96,11 @@ pub const HELP: &str = "\
   other words starting with `--` are refused as unknown options. `--help` (or `-h`) shows a
   subcommand's usage.
   A paired computer's threads: give one's `remote:<computer>:<id>`, or `--on <computer>` (its
-  name or id, as `hal computers` lists them) for `list` and `new`; the command runs there and
-  prints its ids as `remote:` ones. `new` there needs `--cwd <absolute folder there>` (`hal
-  project --on <computer>` lists its projects) and, without --model, takes that computer's
-  default (`hal models --on <computer>`). A worker started there reports back to this thread.";
+  id or a unique prefix of 4+ characters, as `hal computers` lists them; never its name) for
+  `list` and `new`; the command runs there and prints its ids as `remote:` ones. `new` there
+  needs `--cwd <absolute folder there>` (`hal project --on <computer>` lists its projects)
+  and, without --model, takes that computer's default (`hal models --on <computer>`). A
+  worker started there reports back to this thread.";
 
 /// A `hal thread` subcommand by its full name: aliases (`ls`, `rm`, `mv`)
 /// spelled out. Permission rules match on these (`hal_rules::canonical`), so

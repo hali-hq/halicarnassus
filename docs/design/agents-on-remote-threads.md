@@ -135,6 +135,13 @@ The server also accepts, besides `thread`:
 Without `--model`, a remote worker gets the other computer's default for new threads, not the
 coordinator's model (which that computer may not have).
 
+## `--on` takes ids only (with the user, 2026-12-07)
+
+- `--on <computer>` takes a paired computer's 16-hex id or a unique prefix of 4+ characters
+  (as thread ids do), never its name, so nothing an agent saves breaks on a rename. Too short,
+  ambiguous or unknown prefixes are refused, pointing to `hal computers` for the ids.
+  `remote:<server>:<id>` qualified ids stay full.
+
 ## Size
 
 About 500–800 lines: the request and event in `crates/remote-proto` (with fixtures), the

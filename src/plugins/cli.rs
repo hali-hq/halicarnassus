@@ -273,8 +273,8 @@ hal: drive the running Halicarnassus app.
   hal models [--on <computer>]      the models `hal thread new --model` takes, by provider
                                     (`<provider>:<model>`), with each one's effort levels and the
                                     default marked; providers that are off or logged out say so.
-                                    --on: a paired computer's (its name or id, as `hal
-                                    computers` lists them), with its Claude accounts
+                                    --on: a paired computer's (its id or a 4+ character
+                                    prefix, as `hal computers` lists them), with its Claude accounts
   hal quota [--json] [--cached]     how much of each provider's allowance is left, per account:
                                     each window's share used and left and when it resets, and
                                     whether the account can take requests now (cooling down,
@@ -289,7 +289,8 @@ hal: drive the running Halicarnassus app.
   hal computers                     computers this one is a client of (Settings → Remote):
                                     their state and how many projects and threads they share
   hal project [--on <computer>]     the projects: name, folder and how many threads (--on: a
-                                    paired computer's, for `hal thread new --cwd` there)
+                                    paired computer's, by its id or a 4+ character prefix as `hal
+                                    computers` lists them, for `hal thread new --cwd` there)
   hal project add <folder>          open a folder as a project, so clients can start threads in it
   hal project remove <folder|name>  close a project, archiving its threads
   hal call <plugin> <method> [args…]  run a plugin's own command (e.g. `hal call github-pr help`)

@@ -18,7 +18,7 @@ use crate::thread::{Sender, Thread};
 /// A command for another computer, as [`plan`] read it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
-    /// `--on`'s computer (its name or id), if given.
+    /// `--on`'s computer (its id or an id prefix), if given.
     on: Option<String>,
     /// The computer the `remote:` ids name, if any do.
     server: Option<String>,
@@ -82,7 +82,9 @@ pub fn plan(args: &[String]) -> Result<Option<Plan>, String> {
                 break;
             }
             "--on" => {
-                let on = it.next().ok_or("`--on` needs a computer: its name or id.")?;
+                let on = it
+                    .next()
+                    .ok_or("`--on` needs a computer's id (`hal computers` lists them).")?;
                 plan.on = Some(on.clone());
             }
             option if command == "thread" && VALUE_OPTIONS.contains(&option) => {
@@ -131,19 +133,37 @@ pub fn plan(args: &[String]) -> Result<Option<Plan>, String> {
     Ok(Some(plan))
 }
 
-/// Which paired computer `on` names: its id, or its name (any case).
+/// Which paired computer `on` names: its id, or a unique prefix of it of
+/// 4 or more characters. Never its name, so saved commands outlive a rename.
 fn find_server(on: &str, cx: &App) -> Result<(String, String), String> {
     let mirror = super::mirror(cx).ok_or("No computers are paired.")?;
+    let ids: Vec<&str> = mirror.servers().iter().map(|s| s.info.id.as_str()).collect();
+    let id = match_server(on, &ids)?;
+    let name = super::actions::server_name(&id, cx);
+    Ok((id, name))
+}
+
+/// The one of `ids` that `on` is, or begins.
+fn match_server(on: &str, ids: &[&str]) -> Result<String, String> {
     let on = on.trim();
-    let found: Vec<_> = mirror
-        .servers()
-        .iter()
-        .filter(|s| s.info.id == on || s.info.name.trim().eq_ignore_ascii_case(on))
-        .collect();
+    if let Some(id) = ids.iter().find(|id| **id == on) {
+        return Ok((*id).to_owned());
+    }
+    if on.len() < 4 {
+        return Err(format!(
+            "“{on}” is too short: give a computer's id, or 4 or more of its first characters \
+             (`hal computers` lists them)."
+        ));
+    }
+    let found: Vec<_> = ids.iter().filter(|id| id.starts_with(on)).collect();
     match found.as_slice() {
-        [one] => Ok((one.info.id.clone(), one.info.name.clone())),
-        [] => Err(format!("No paired computer “{on}”. `hal computers` lists them.")),
-        _ => Err(format!("Several computers are called “{on}”: give its id (`hal computers`).")),
+        [one] => Ok((**one).to_owned()),
+        [] => {
+            Err(format!("No paired computer's id starts with “{on}”: `hal computers` lists them."))
+        }
+        _ => Err(format!(
+            "Several paired computers' ids start with “{on}”: give more of it (`hal computers`)."
+        )),
     }
 }
 
@@ -335,6 +355,20 @@ mod tests {
 
     fn planned(s: &str) -> Plan {
         plan(&args(s)).unwrap().unwrap()
+    }
+
+    #[test]
+    fn on_takes_an_id_or_a_unique_prefix_never_a_name() {
+        let ids = [SERVER, "0123ffffffffffff", "fedcba9876543210"];
+        assert_eq!(match_server(SERVER, &ids).unwrap(), SERVER);
+        assert_eq!(match_server("fedc", &ids).unwrap(), "fedcba9876543210");
+        assert_eq!(match_server("01234", &ids).unwrap(), SERVER);
+        let err = match_server("0123", &ids).unwrap_err();
+        assert!(err.contains("Several") && err.contains("hal computers"), "{err}");
+        let err = match_server("fed", &ids).unwrap_err();
+        assert!(err.contains("too short") && err.contains("hal computers"), "{err}");
+        let err = match_server("Ada's MacBook Pro", &ids).unwrap_err();
+        assert!(err.contains("No paired computer") && err.contains("hal computers"), "{err}");
     }
 
     #[test]
