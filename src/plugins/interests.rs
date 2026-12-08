@@ -410,9 +410,15 @@ pub fn declare_view(plugin: &str, view: u64, interests: &[Interest], cx: &mut Ap
     let views = cx.default_global::<Views>();
     if !views.declare(plugin, view, Declared::new(interests), epoch) {
         static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-        let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !said.iter().any(|p| p == plugin) {
-            said.push(plugin.to_owned());
+        let first = {
+            let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let first = !said.iter().any(|p| p == plugin);
+            if first {
+                said.push(plugin.to_owned());
+            }
+            first
+        };
+        if first {
             plugin_log!(
                 plugin,
                 "[interests] {plugin} declared for view {view}, which isn't one of its own"

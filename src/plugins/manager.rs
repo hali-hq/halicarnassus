@@ -272,13 +272,19 @@ fn find_plugins(projects: &[PathBuf]) -> Vec<Found> {
             if entries.iter().any(|(k, ..)| *k == crate_name) {
                 // Discovery runs every tick: say it once.
                 static SAID: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
-                let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if !said.contains(&dir) {
+                let first = {
+                    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let first = !said.contains(&dir);
+                    if first {
+                        said.push(dir.clone());
+                    }
+                    first
+                };
+                if first {
                     log!(
                         "[plugins] skipping {}: another plugin's crate is named {crate_name}; rename this one",
                         dir.display()
                     );
-                    said.push(dir);
                 }
                 continue;
             }

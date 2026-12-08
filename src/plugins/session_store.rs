@@ -34,7 +34,8 @@ pub fn get(plugin: &str, key: &str) -> Option<String> {
 /// Set (`Some`) or delete (`None`) a key. A write that would take the plugin
 /// over [`MAX_BYTES_PER_PLUGIN`] is rejected (logged) and the old value kept.
 pub fn set(plugin: &str, key: String, value: Option<String>) {
-    if let Err(err) = store().set(plugin, key, value) {
+    let result = store().set(plugin, key, value);
+    if let Err(err) = result {
         plugin_log!(plugin, "[plugin {plugin}] state-set rejected: {err}");
     }
 }

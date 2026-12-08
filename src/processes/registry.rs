@@ -626,7 +626,7 @@ impl Registry {
 
     /// Take over processes an earlier build handed over.
     pub fn adopt(&self, handed: Vec<ProcHandoff>) {
-        let mut procs = self.procs.lock().unwrap();
+        // Ring files are read, and processes poked, with the registry unlocked.
         for h in handed {
             let serial = h.serial;
             self.serial.fetch_max(serial + 1, Ordering::Relaxed);
@@ -635,8 +635,9 @@ impl Registry {
             let key: Key = (h.plugin.clone(), h.id.clone());
             match adopt_one(key.clone(), h, data, &self.palette(), self.notify.clone()) {
                 Ok(proc) => {
+                    let proc = Arc::new(proc);
+                    super::lock(&self.procs).insert(key, proc.clone());
                     proc.shared.poke();
-                    procs.insert(key, Arc::new(proc));
                 }
                 Err(err) => log!("[processes] couldn't take over {}/{}: {err}", key.0, key.1),
             }

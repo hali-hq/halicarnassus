@@ -1250,7 +1250,12 @@ fn cursor_of(host: &HostState, handle: u32, file: &TextFile) -> Option<u64> {
 }
 
 pub fn close(host: &mut HostState, handle: u32) {
-    if let Some(file) = registry().files.lock().unwrap().remove(&(host.plugin_id.clone(), handle)) {
+    let file = registry()
+        .files
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(host.plugin_id.clone(), handle));
+    if let Some(file) = file {
         file.cancel();
     }
 }
