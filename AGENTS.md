@@ -113,6 +113,24 @@ how it's reached (click, keys), what it replaces and what it leaves alone. Use
 A wrong guess costs a build, a merge and a revert. A question costs one turn. Skip this only
 when there's one obvious reading.
 
+**Settle the product before the technology.** For a new feature, ask about the product
+first, not the implementation:
+
+- who uses it, and in which situation;
+- the steps from start to finish;
+- what they see and do on each screen and device;
+- what happens the next time (reusing, changing or removing what they made);
+- what it must not do;
+- what "done" looks like.
+
+Then describe the main scenario back to the user in their own words, and have them confirm
+it. Only then ask about storage, protocols or security trade-offs, or offer a design
+challenge. Don't fill gaps in the scenario yourself: a step you assumed and built into the
+design is a wrong guess too. **Why:** on 2026-12-07 a secrets feature went to design review
+built around a phone → Mac → server relay the user never asked for. The user pairs the phone
+directly with the server. Every question asked had been technical: storage, leak guards,
+scope.
+
 Asking is for features, not for everything:
 
 - **Bug fixes cover the siblings.** If the same bug is in similar components (every dropdown,
