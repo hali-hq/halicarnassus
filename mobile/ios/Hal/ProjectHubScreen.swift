@@ -254,7 +254,7 @@ private struct ThreadsTab: View {
     @ViewBuilder private var liveRows: some View {
         let threads = machine.threads
         let all = threadRows(project, threads)
-        let activeCount = all.count { isActiveThread($0.thread) }
+        let activeCount = all.count(where: isActiveRow)
         let sort = tabPrefs.sort
         let rows = hubThreadRows(
             project, threads, query: query, sort: sort, activeOnly: activeOnly && activeCount > 0,
@@ -399,9 +399,10 @@ private struct HubThreadRow: View {
     var body: some View {
         let thread = row.thread
         let hasBg = hasBackgroundWork(thread)
-        let hasStatus = isActiveThread(thread)
+        let subthreads = row.subthreadsRollup
+        let hasStatus = isActiveRow(row)
         let hasMeta =
-            thread.needsInput || thread.running
+            thread.needsInput || thread.running || subthreads.hasActivity
             || !(thread.branch?.isEmpty ?? true) || !(thread.modelName?.isEmpty ?? true)
         let hasBottom = draft != nil || hasMeta || hasBg || hasStatus || row.subthreads > 0
         Button(action: onOpen) {
@@ -425,7 +426,7 @@ private struct HubThreadRow: View {
                 }
                 if let draft {
                     if hasMeta {
-                        ThreadMeta(thread: thread)
+                        ThreadMeta(thread: thread, subthreads: subthreads)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     HStack(alignment: .bottom, spacing: 8) {
@@ -435,19 +436,29 @@ private struct HubThreadRow: View {
                         if row.subthreads > 0 {
                             SubthreadFoldPill(row: row).hidden().accessibilityHidden(true)
                         }
-                        if hasStatus { ThreadStatusIcon(thread: thread).frame(minHeight: row.subthreads > 0 ? 28 : 0) }
+                        if hasStatus {
+                            ThreadStatusIcon(thread: thread, subthreads: subthreads)
+                                .frame(minHeight: row.subthreads > 0 ? 28 : 0)
+                        }
                     }
                 } else if hasBottom {
                     HStack(alignment: .bottom, spacing: 8) {
                         Group {
-                            if hasMeta { ThreadMeta(thread: thread) } else { Color.clear.frame(height: 0) }
+                            if hasMeta {
+                                ThreadMeta(thread: thread, subthreads: subthreads)
+                            } else {
+                                Color.clear.frame(height: 0)
+                            }
                         }
                         .frame(maxWidth: .infinity, minHeight: row.subthreads > 0 ? 28 : 0, alignment: .leading)
                         if hasBg { BackgroundStatusChips(thread: thread).frame(minHeight: row.subthreads > 0 ? 28 : 0) }
                         if row.subthreads > 0 {
                             SubthreadFoldPill(row: row).hidden().accessibilityHidden(true)
                         }
-                        if hasStatus { ThreadStatusIcon(thread: thread).frame(minHeight: row.subthreads > 0 ? 28 : 0) }
+                        if hasStatus {
+                            ThreadStatusIcon(thread: thread, subthreads: subthreads)
+                                .frame(minHeight: row.subthreads > 0 ? 28 : 0)
+                        }
                     }
                 }
             }
@@ -465,7 +476,7 @@ private struct HubThreadRow: View {
                 HStack(alignment: .center, spacing: 8) {
                     SubthreadFoldButton(row: row, action: onToggleFold)
                     if hasStatus {
-                        ThreadStatusIcon(thread: thread)
+                        ThreadStatusIcon(thread: thread, subthreads: subthreads)
                             .frame(minHeight: 28)
                             .hidden()
                             .allowsHitTesting(false)
@@ -523,13 +534,16 @@ private struct SubthreadFoldPill: View {
         HStack(spacing: 2) {
             Image(systemName: row.isFolded ? "chevron.right" : "chevron.down")
                 .font(.caption.weight(.semibold))
-            if row.isFolded { Text("\(row.hidden)").font(.caption) }
+            if row.isFolded { Text("\(row.hidden)").font(.caption).lineLimit(1) }
         }
         .foregroundStyle(HalColors.textMuted)
         .padding(.horizontal, 8)
+        .padding(.vertical, 2)
         .frame(minWidth: 34, minHeight: 28)
         .background(HalColors.surfaceRaised, in: Capsule())
         .overlay(Capsule().strokeBorder(HalColors.border))
+        // Never squeezed by the status marks beside it.
+        .fixedSize()
     }
 }
 
@@ -555,12 +569,22 @@ private struct SubthreadFoldButton: View {
 /// A thread's state pill, branch and model, when it has any.
 private struct ThreadMeta: View {
     let thread: ThreadInfo
+    var subthreads: SubthreadRollup = .none
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         let status: (String, Color)? =
-            thread.needsInput
-            ? (Strings.hubWaiting, HalColors.warning) : thread.running ? (Strings.hubRunning, HalColors.info) : nil
+            if thread.needsInput {
+                (Strings.hubWaiting, HalColors.warning)
+            } else if thread.running {
+                (Strings.hubRunning, HalColors.info)
+            } else if subthreads.needsInput > 0 {
+                (Strings.hubSubthreadWaiting, HalColors.warning)
+            } else if subthreads.working > 0 {
+                (Strings.subthreadsWorking(subthreads.working), HalColors.info)
+            } else {
+                nil
+            }
         let branch = thread.branch.flatMap { $0.isEmpty ? nil : $0 }
         let model = thread.modelName.flatMap { $0.isEmpty ? nil : $0 }
         // At accessibility sizes, the status over the branch and model rather

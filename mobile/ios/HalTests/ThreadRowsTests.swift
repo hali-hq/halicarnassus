@@ -4,13 +4,13 @@ import XCTest
 
 func makeThread(
     _ id: String, _ title: String?, _ updatedAt: Int64, project: String = "/p", cwd: String? = nil,
-    parent: String? = nil, running: Bool = false, needsInput: Bool = false, unseen: Bool = false,
-    branch: String? = nil, modelName: String? = nil, bgAgents: Int32 = 0, bgCommands: Int32 = 0,
+    parent: String? = nil, running: Bool = false, needsInput: Bool = false, pendingQuestion: Bool = false,
+    unseen: Bool = false, branch: String? = nil, modelName: String? = nil, bgAgents: Int32 = 0, bgCommands: Int32 = 0,
     provider: String? = nil, started: Bool = false
 ) -> ThreadInfo {
     ThreadInfo(
         id: id, title: title, project: project, cwd: cwd ?? project, branch: branch, running: running,
-        needsInput: needsInput, pendingQuestion: false, bgAgents: bgAgents, bgCommands: bgCommands,
+        needsInput: needsInput, pendingQuestion: pendingQuestion, bgAgents: bgAgents, bgCommands: bgCommands,
         unseen: unseen, background: false, updatedAt: updatedAt, parent: parent, model: nil, modelId: nil,
         modelName: modelName, effort: nil, effortLevels: [], provider: provider, started: started, mode: nil, context: nil, outbox: [])
 }
@@ -244,5 +244,125 @@ final class ThreadRowsTests: XCTestCase {
         XCTAssertEqual(projectInitials("…"), "?")
         XCTAssertTrue((0..<7).contains(projectSeriesIndex("halicarnassus")))
         XCTAssertEqual(projectSeriesIndex("halicarnassus"), projectSeriesIndex("halicarnassus"))
+    }
+}
+
+/// What each thread's live subthreads are doing, as the desktop's sidebar rolls them up.
+final class SubthreadRollupTests: XCTestCase {
+    func testDirectChildrenCountTowardTheirParent() {
+        let all = byId([
+            makeThread("p", "Parent", 10),
+            makeThread("c1", "One", 20, parent: "p", running: true),
+            makeThread("c2", "Two", 30, parent: "p", running: true),
+            makeThread("c3", "Idle", 40, parent: "p"),
+        ])
+        XCTAssertEqual(subthreadRollup(for: "p", in: all), SubthreadRollup(working: 2))
+        XCTAssertEqual(subthreadRollup(for: "c1", in: all), .none)
+    }
+
+    func testGrandchildrenRollUpToEveryAncestor() {
+        let all = byId([
+            makeThread("g", "Grandparent", 10),
+            makeThread("p", "Parent", 20, parent: "g"),
+            makeThread("c", "Child", 30, parent: "p", running: true),
+            makeThread("w", "Waiting", 40, parent: "p", needsInput: true),
+        ])
+        let rollups = subthreadRollups(all)
+        let expected = SubthreadRollup(working: 1, needsInput: 1, pendingQuestion: false)
+        XCTAssertEqual(rollups["p"], expected)
+        XCTAssertEqual(rollups["g"], expected)
+        XCTAssertNil(rollups["c"])
+    }
+
+    func testAParentLoopEndsAndCountsEachThreadOnce() {
+        let all = byId([
+            makeThread("a", "A", 10, parent: "b", running: true),
+            makeThread("b", "B", 20, parent: "a"),
+            makeThread("s", "Self", 30, parent: "s", running: true),
+        ])
+        let rollups = subthreadRollups(all)
+        XCTAssertEqual(rollups["b"], SubthreadRollup(working: 1))
+        // A thread is never its own subthread, even through the loop.
+        XCTAssertNil(rollups["a"])
+        XCTAssertNil(rollups["s"])
+    }
+
+    func testAQuestionWinsOverAPermissionPrompt() {
+        let all = byId([
+            makeThread("p", "Parent", 10),
+            makeThread("x", "Permission", 20, parent: "p", needsInput: true),
+            makeThread("y", "Question", 30, parent: "p", needsInput: true, pendingQuestion: true),
+        ])
+        XCTAssertEqual(subthreadRollup(for: "p", in: all), SubthreadRollup(needsInput: 2, pendingQuestion: true))
+        let permissionOnly = all.filter { $0.key != "y" }
+        XCTAssertEqual(subthreadRollup(for: "p", in: permissionOnly), SubthreadRollup(needsInput: 1))
+    }
+
+    func testIdleOrMissingSubthreadsRollUpToNothing() {
+        let all = byId([
+            makeThread("p", "Parent", 10),
+            makeThread("c", "Idle", 20, parent: "p", unseen: true),
+            makeThread("o", "Orphan", 30, parent: "gone", running: true),
+        ])
+        XCTAssertEqual(subthreadRollup(for: "p", in: all), .none)
+        XCTAssertFalse(SubthreadRollup.none.hasActivity)
+        // A parent that isn't known still gets the count, harmlessly.
+        XCTAssertEqual(subthreadRollup(for: "gone", in: all), SubthreadRollup(working: 1))
+    }
+
+    private let all = byId([
+        makeThread("p", "Parent", 50),
+        makeThread("c", "Child", 40, parent: "p", running: true),
+        makeThread("q", "Quiet", 30),
+    ])
+    private let project = makeProject("/p", "p", "q")
+
+    private func rollups(_ rows: [ThreadRow]) -> [String: SubthreadRollup] {
+        Dictionary(uniqueKeysWithValues: rows.map { ($0.thread.id, $0.subthreadsRollup) })
+    }
+
+    func testRowsCarryTheRollupFoldedOrFlat() {
+        let working = SubthreadRollup(working: 1)
+        for expanded in [Set<String>(), ["p"]] {
+            let tree = hubThreadRows(project, all, query: "", sort: .recent, activeOnly: false, expanded: expanded)
+            XCTAssertEqual(rollups(tree)["p"], working)
+            XCTAssertEqual(rollups(tree)["q"], SubthreadRollup.none)
+        }
+        for sort in ThreadSort.allCases {
+            let flat = hubThreadRows(project, all, query: "", sort: sort, activeOnly: false)
+            XCTAssertEqual(rollups(flat)["p"], working, "\(sort)")
+        }
+        let searched = hubThreadRows(project, all, query: "parent", sort: .recent, activeOnly: false)
+        XCTAssertEqual(searched.map(\.thread.id), ["p"])
+        XCTAssertEqual(searched.first?.subthreadsRollup, working)
+    }
+
+    func testSortsPutAThreadsOwnStateBeforeItsSubthreads() {
+        let all = byId([
+            makeThread("idle", "Idle", 90),
+            makeThread("own-wait", "Own wait", 10, needsInput: true),
+            makeThread("own-run", "Own run", 20, running: true),
+            makeThread("sub-wait", "Sub wait", 30),
+            makeThread("sub-run", "Sub run", 40),
+            makeThread("w", "Waiting child", 50, parent: "sub-wait", needsInput: true),
+            makeThread("r", "Running child", 60, parent: "sub-run", running: true),
+        ])
+        let project = makeProject("/p", "idle", "own-wait", "own-run", "sub-wait", "sub-run")
+        func order(_ sort: ThreadSort) -> [String] {
+            hubThreadRows(project, all, query: "", sort: sort, activeOnly: true).map(\.thread.id)
+        }
+        XCTAssertEqual(order(.needsInput), ["w", "own-wait", "sub-wait", "r", "sub-run", "own-run"])
+        XCTAssertEqual(order(.runningFirst), ["r", "own-run", "w", "own-wait", "sub-run", "sub-wait"])
+    }
+
+    func testActiveOnlyKeepsAnIdleParentWithBusySubthreads() {
+        for sort in ThreadSort.allCases {
+            let active = hubThreadRows(project, all, query: "", sort: sort, activeOnly: true)
+            XCTAssertEqual(Set(active.map(\.thread.id)), ["p", "c"], "\(sort)")
+        }
+        var quiet = all
+        quiet["c"] = makeThread("c", "Child", 40, parent: "p")
+        let none = hubThreadRows(project, quiet, query: "", sort: .recent, activeOnly: true)
+        XCTAssertEqual(none.map(\.thread.id), [])
     }
 }

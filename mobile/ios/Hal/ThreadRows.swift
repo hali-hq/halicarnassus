@@ -13,9 +13,53 @@ struct ThreadRow: Equatable {
     var depth: Int
     var subthreads = 0
     var hidden = 0
+    /// What its live subthreads (and theirs) are doing.
+    var subthreadsRollup = SubthreadRollup.none
 
     /// Some of its subthreads are folded away.
     var isFolded: Bool { hidden > 0 }
+}
+
+/// What a thread's live descendants (subthreads, theirs, and so on) are
+/// doing, as the desktop's sidebar rolls them up.
+struct SubthreadRollup: Equatable {
+    /// How many run a turn.
+    var working = 0
+    /// How many wait on the user.
+    var needsInput = 0
+    /// One of the waiting ones asks a question (else they wait for permission).
+    var pendingQuestion = false
+
+    static let none = SubthreadRollup()
+
+    var hasActivity: Bool { working > 0 || needsInput > 0 }
+}
+
+/// Every thread's `SubthreadRollup` by id, for threads with busy descendants
+/// only. A busy thread counts once toward each of its ancestors (by
+/// `parent`); a cycle in the links ends the walk.
+func subthreadRollups(_ all: [String: ThreadInfo]) -> [String: SubthreadRollup] {
+    var out: [String: SubthreadRollup] = [:]
+    for thread in all.values where thread.running || thread.needsInput {
+        var seen: Set<String> = [thread.id]
+        var next = thread.parent
+        while let up = next, seen.insert(up).inserted {
+            var acc = out[up, default: .none]
+            if thread.running { acc.working += 1 }
+            if thread.needsInput {
+                acc.needsInput += 1
+                acc.pendingQuestion = acc.pendingQuestion || thread.pendingQuestion
+            }
+            out[up] = acc
+            next = all[up]?.parent
+        }
+    }
+    return out
+}
+
+/// `threadId`'s `SubthreadRollup` among `all`.
+func subthreadRollup(for threadId: String, in all: [String: ThreadInfo]) -> SubthreadRollup {
+    subthreadRollups(all)[threadId] ?? .none
 }
 
 /// `project`'s threads, by the latest activity in each one's subtree, each
@@ -49,11 +93,12 @@ func threadRows(_ project: ProjectInfo, _ all: [String: ThreadInfo]) -> [ThreadR
             return i != j ? i < j : a.id < b.id
         }
     }
+    let rollups = subthreadRollups(all)
     var rows: [ThreadRow] = []
     var seen = Set<String>()
     func add(_ thread: ThreadInfo, _ depth: Int) {
         guard seen.insert(thread.id).inserted else { return }
-        rows.append(ThreadRow(thread: thread, depth: depth))
+        rows.append(ThreadRow(thread: thread, depth: depth, subthreadsRollup: rollups[thread.id] ?? .none))
         for child in byActivity(children[thread.id] ?? []) { add(child, depth + 1) }
     }
     let ids = Set(listed.map(\.id))
@@ -68,6 +113,11 @@ func threadRows(_ project: ProjectInfo, _ all: [String: ThreadInfo]) -> [ThreadR
 /// A thread worth a look: waiting on the user, running, or with news they haven't seen.
 func isActiveThread(_ thread: ThreadInfo) -> Bool {
     thread.needsInput || thread.running || thread.unseen
+}
+
+/// `isActiveThread`, or idle with subthreads working or waiting.
+func isActiveRow(_ row: ThreadRow) -> Bool {
+    isActiveThread(row.thread) || row.subthreadsRollup.hasActivity
 }
 
 /// An idle thread with background subagents or shell commands still running.
@@ -172,30 +222,45 @@ func hubThreadRows(
     if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !activeOnly && sort == .recent {
         return foldThreadRows(tree, expanded: expanded) { $0.needsInput || $0.running }
     }
-    let flat = tree.map(\.thread).filter { threadMatches($0, query) && (!activeOnly || isActiveThread($0)) }
-    func recent(_ a: ThreadInfo, _ b: ThreadInfo) -> Bool { a.updatedAt > b.updatedAt }
-    let sorted: [ThreadInfo] =
+    let flat = tree.filter { threadMatches($0.thread, query) && (!activeOnly || isActiveRow($0)) }
+    func recent(_ a: ThreadRow, _ b: ThreadRow) -> Bool { a.thread.updatedAt > b.thread.updatedAt }
+    let sorted: [ThreadRow] =
         switch sort {
         case .recent: flat.stableSorted(by: recent)
+        // A thread's own wait or turn first, then one of its subthreads'.
         case .needsInput:
-            flat.stableSorted { a, b in a.needsInput != b.needsInput ? a.needsInput : recent(a, b) }
+            flat.stableSorted { a, b in
+                firstTrue([
+                    (a.thread.needsInput, b.thread.needsInput),
+                    (a.subthreadsRollup.needsInput > 0, b.subthreadsRollup.needsInput > 0),
+                ]) ?? recent(a, b)
+            }
         case .runningFirst:
             flat.stableSorted { a, b in
-                if a.running != b.running { return a.running }
-                if a.needsInput != b.needsInput { return a.needsInput }
-                return recent(a, b)
+                firstTrue([
+                    (a.thread.running, b.thread.running),
+                    (a.thread.needsInput, b.thread.needsInput),
+                    (a.subthreadsRollup.working > 0, b.subthreadsRollup.working > 0),
+                    (a.subthreadsRollup.needsInput > 0, b.subthreadsRollup.needsInput > 0),
+                ]) ?? recent(a, b)
             }
         case .name:
             flat.stableSorted { a, b in
                 // Not by locale: as Kotlin's CASE_INSENSITIVE_ORDER.
-                switch (a.title ?? "").compare(b.title ?? "", options: [.caseInsensitive, .literal]) {
+                switch (a.thread.title ?? "").compare(b.thread.title ?? "", options: [.caseInsensitive, .literal]) {
                 case .orderedAscending: true
                 case .orderedDescending: false
                 case .orderedSame: recent(a, b)
                 }
             }
         }
-    return sorted.map { ThreadRow(thread: $0, depth: 0) }
+    return sorted.map { ThreadRow(thread: $0.thread, depth: 0, subthreadsRollup: $0.subthreadsRollup) }
+}
+
+/// Whether `a` goes first at the first key where the two differ, a true
+/// before a false; nil when every key ties.
+private func firstTrue(_ keys: [(Bool, Bool)]) -> Bool? {
+    keys.first { $0.0 != $0.1 }?.0
 }
 
 /// The threads waiting on the user across `projects`, newest first, each with its project.

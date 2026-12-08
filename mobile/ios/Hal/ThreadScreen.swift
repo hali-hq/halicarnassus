@@ -847,12 +847,43 @@ private struct TitleView: View {
                     Text("·").font(.caption2).foregroundStyle(HalColors.textFaint)
                         .accessibilityHidden(true)
                 }
-                Text(running ? Strings.threadRunning : Strings.threadIdle)
+                state(thread, running: running)
                     .font(.caption2.weight(.medium))
-                    .foregroundStyle(running ? HalColors.accent : HalColors.textFaint)
-                    .layoutPriority(1)
                     .accessibilityIdentifier("thread.state")
             }
+        }
+    }
+}
+
+extension TitleView {
+    /// Working or idle, or, when idle, what its subthreads are doing.
+    @ViewBuilder fileprivate func state(_ thread: ThreadInfo?, running: Bool) -> some View {
+        let subthreads =
+            running || thread?.needsInput == true
+            ? SubthreadRollup.none : subthreadRollup(for: threadId, in: machine.threads)
+        // The longer subthread texts share the width with the branch, each
+        // truncating; the short `Idle` and `Working` keep theirs.
+        if subthreads.needsInput > 0 {
+            HStack(spacing: 4) {
+                Image(systemName: subthreads.pendingQuestion ? "questionmark.circle" : "checkmark.shield")
+                    .font(.system(size: 11))
+                    .accessibilityHidden(true)
+                Text(Strings.hubSubthreadWaiting).lineLimit(1).truncationMode(.tail)
+            }
+            .foregroundStyle(HalColors.warning)
+            .accessibilityElement(children: .combine)
+        } else if subthreads.working > 0 {
+            HStack(spacing: 4) {
+                NestedRing(color: HalColors.info, size: 11).accessibilityHidden(true)
+                Text(Strings.subthreadsWorking(subthreads.working)).lineLimit(1).truncationMode(.tail)
+            }
+            .foregroundStyle(HalColors.info)
+            .accessibilityElement(children: .combine)
+        } else {
+            Text(running ? Strings.threadRunning : Strings.threadIdle)
+                .foregroundStyle(running ? HalColors.accent : HalColors.textFaint)
+                .lineLimit(1)
+                .layoutPriority(1)
         }
     }
 }

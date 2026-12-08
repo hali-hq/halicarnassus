@@ -90,6 +90,9 @@ enum Strings {
     static let waitingAnswer = String(localized: "Waiting for your answer")
     static let working = String(localized: "Working")
     static let unseen = String(localized: "Finished")
+    static let subthreadWaitingPermission = String(localized: "Subthread waiting for permission")
+    static let subthreadWaitingAnswer = String(localized: "Subthread waiting for your answer")
+    static let hubSubthreadWaiting = String(localized: "Subthread waiting")
     static let ageNow = String(localized: "now")
     static let back = String(localized: "Back")
 
@@ -119,6 +122,9 @@ enum Strings {
         count == 1
             ? String(localized: "Expand 1 hidden subthread")
             : String(localized: "Expand \(count) hidden subthreads")
+    }
+    static func subthreadsWorking(_ count: Int) -> String {
+        count == 1 ? String(localized: "1 subthread working") : String(localized: "\(count) subthreads working")
     }
     static func switchMac(_ name: String) -> String { String(localized: "\(name). Switch computer") }
     static func macNeedsInput(_ name: String) -> String { String(localized: "\(name) has threads waiting for you") }

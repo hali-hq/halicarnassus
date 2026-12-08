@@ -331,12 +331,33 @@ struct DottedCircle: View {
     }
 }
 
+/// The mark for an idle thread whose subthreads are working, as the
+/// desktop's `circle-dashed-dot`: `DottedCircle`'s ring, faded, around a
+/// solid dot. Static, so it costs nothing while it shows.
+struct NestedRing: View {
+    let color: Color
+    let size: CGFloat
+
+    var body: some View {
+        // The desktop's dot: r = 3.3 inside the ring's r = 9.
+        let stroke = max(size * 0.14, 1.3)
+        let dot = (size - stroke) * 3.3 / 9
+        ZStack {
+            DottedCircle(color: color.opacity(0.52), size: size)
+            Circle().fill(color).frame(width: dot, height: dot)
+        }
+        .frame(width: size, height: size)
+    }
+}
+
 /// A thread's turn state at a glance, as the desktop's sidebar: amber
 /// question or shield waiting on the user, a dotted circle while working, a
-/// green check when it finished unseen.
+/// green check when it finished unseen. An idle thread also shows its
+/// subthreads' state: amber when one waits, a nested ring while some work.
 struct ThreadStatusIcon: View {
     let thread: ThreadInfo
     var size: CGFloat = 16
+    var subthreads: SubthreadRollup = .none
 
     var body: some View {
         let icon = size <= 16 ? 14.0 : 16.0
@@ -350,14 +371,37 @@ struct ThreadStatusIcon: View {
                 DottedCircle(color: HalColors.info, size: icon)
                     .accessibilityElement()
                     .accessibilityLabel(Strings.working)
+            } else if subthreads.hasActivity {
+                HStack(spacing: 4) {
+                    subthreadMark(icon)
+                    if thread.unseen { unseenMark(icon) }
+                }
             } else if thread.unseen {
-                Image(systemName: "checkmark.circle")
-                    .font(.system(size: icon))
-                    .foregroundStyle(HalColors.success)
-                    .accessibilityLabel(Strings.unseen)
+                unseenMark(icon)
             }
         }
-        .frame(width: size, height: size)
+        .frame(minWidth: size, minHeight: size)
+        .fixedSize()
+    }
+
+    @ViewBuilder private func subthreadMark(_ icon: CGFloat) -> some View {
+        if subthreads.needsInput > 0 {
+            Image(systemName: subthreads.pendingQuestion ? "questionmark.circle" : "checkmark.shield")
+                .font(.system(size: icon))
+                .foregroundStyle(HalColors.warning)
+                .accessibilityLabel(
+                    subthreads.pendingQuestion ? Strings.subthreadWaitingAnswer : Strings.subthreadWaitingPermission)
+        } else {
+            // The row's "N subthreads working" pill says it already.
+            NestedRing(color: HalColors.info, size: icon).accessibilityHidden(true)
+        }
+    }
+
+    private func unseenMark(_ icon: CGFloat) -> some View {
+        Image(systemName: "checkmark.circle")
+            .font(.system(size: icon))
+            .foregroundStyle(HalColors.success)
+            .accessibilityLabel(Strings.unseen)
     }
 }
 
