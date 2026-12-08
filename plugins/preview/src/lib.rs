@@ -571,7 +571,8 @@ impl Preview {
             None => (name, place),
         };
         let room = hal_sdk::util::window_controls_room();
-        let centred = room.0 > 0.;
+        // Centred on the Mac, full screen too.
+        let centred = hal_sdk::util::on_mac();
         div()
             .flex_none()
             .flex_row()

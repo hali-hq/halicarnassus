@@ -3,7 +3,10 @@
 //! the window is never blank, whatever state the plugins are in. Also the
 //! capability approval card (see src/processes/grants.rs).
 
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Context, Entity, FontWeight,
@@ -211,6 +214,9 @@ pub struct Root {
     /// A check for what changed is waiting for the next frame (see
     /// [`Root::epoch_moved`]).
     check_pending: bool,
+    /// Draws once more a second after the window's size changed in full
+    /// screen (see [`FULLSCREEN`]).
+    settle: Option<gpui::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -293,7 +299,19 @@ impl Root {
             glass: (false, 0.),
             drawn_key: None,
             check_pending: false,
+            settle: None,
             _subscriptions: vec![
+                // Leaving full screen, AppKit still says full screen while the
+                // window shrinks, and nothing draws once it's done: look again
+                // then, so plugins hear it. Nothing out of full screen.
+                cx.observe_window_bounds(window, |this, _, cx| {
+                    if fullscreen() {
+                        this.settle = Some(cx.spawn(async |root, cx| {
+                            cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                            root.update(cx, |_, cx| cx.notify()).ok();
+                        }));
+                    }
+                }),
                 cx.observe_global_in::<RenderEpoch>(window, Self::epoch_moved),
                 cx.observe_global::<Modal>(|_, cx| cx.notify()),
                 cx.observe_global::<super::config::UiConfig>(|_, cx| cx.notify()),
@@ -1084,6 +1102,13 @@ impl Render for Root {
             crate::ui::backdrop::set_wallpaper(window, see_through.then_some(blur));
             self.glass = (see_through, blur);
         }
+        // The system hides the window's controls in full screen, and plugins
+        // leave no room for them then (`window-fullscreen`). A views change
+        // says so: a new event would break plugins built before it.
+        let fullscreen = window.is_fullscreen();
+        if FULLSCREEN.swap(fullscreen, Ordering::Relaxed) != fullscreen {
+            cx.defer(|cx| registry::broadcast(t::HostEvent::ViewsChanged, cx));
+        }
         self.return_keyboard(window, cx);
         self.keep_keyboard(window, cx);
         hint::check(window, cx);
@@ -1201,8 +1226,18 @@ impl Render for Root {
                 )
                 .priority(5)
             }))
-            .children(window_controls(window))
+            .children(window_controls(window, fullscreen))
     }
+}
+
+/// Whether the window was in full screen when the root last drew: what
+/// `window-fullscreen` answers. The root draws whenever the window's size
+/// changes, entering or leaving full screen included. One for the app: it
+/// assumes the app's one window.
+static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn fullscreen() -> bool {
+    FULLSCREEN.load(Ordering::Relaxed)
 }
 
 /// Makes `el` move the window when dragged, and maximise it (or whatever the
@@ -1228,11 +1263,12 @@ pub(super) fn window_drag<E: InteractiveElement>(el: E) -> E {
 /// the window, in Windows' style: off the Mac the app draws them, since it
 /// owns the title bar. Above modals, as the system's would be, so a window
 /// can always be closed.
-fn window_controls(window: &Window) -> Option<AnyElement> {
+fn window_controls(window: &Window, fullscreen: bool) -> Option<AnyElement> {
     use crate::ui::icons::{WINDOW_CLOSE, WINDOW_MAXIMIZE, WINDOW_MINIMIZE, WINDOW_RESTORE};
     use gpui::WindowControlArea as Area;
 
-    if cfg!(target_os = "macos") {
+    // In full screen there are none, as the system's own would be hidden.
+    if cfg!(target_os = "macos") || fullscreen {
         return None;
     }
     let maximized = window.is_maximized();

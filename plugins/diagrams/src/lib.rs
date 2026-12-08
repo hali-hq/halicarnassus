@@ -256,6 +256,13 @@ impl Diagrams {
     }
 
     fn render_expanded(&mut self, view: &ViewInfo) -> El {
+        // Its title row leaves room for the window's controls, but none in
+        // full screen, which comes as a `views` change. Only this view:
+        // the blocks in messages don't care.
+        interests::subscribe_view(
+            view.id,
+            &[Interest::all(Topic::Keybindings), Interest::all(Topic::Views)],
+        );
         self.sync_keys();
         if self.focused != Some(view.id) {
             self.focused = Some(view.id);

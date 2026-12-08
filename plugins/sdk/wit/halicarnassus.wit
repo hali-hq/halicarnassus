@@ -3544,6 +3544,10 @@ interface host {
     /// The operating system the app runs on: "macos", "windows" or "linux".
     /// Key hints follow it (`cmd` is ⌘ on the Mac and Ctrl elsewhere).
     host-os: func() -> string;
+    /// Whether the window is in full screen, where the system hides its
+    /// controls (the Mac's traffic lights) and the app its own buttons.
+    /// Entering or leaving it sends `views-changed`.
+    window-fullscreen: func() -> bool;
     /// Part of a file: up to `max-bytes` (at most 16 MB) from byte `offset`
     /// (needs "read-files"). Fewer at the end of the file; none past it.
     read-file-range: func(path: string, offset: u64, max-bytes: u32) -> result<list<u8>, string>;
@@ -4089,7 +4093,8 @@ interface host {
         thread-items,
         /// What's on screen and where the focus is. Reads: `views`,
         /// `focused-view`, `offscreen`, `current-workspace`,
-        /// `current-drag`, `hovered-reference`. Events: `views-changed`,
+        /// `current-drag`, `hovered-reference`, `window-fullscreen`. Events:
+        /// `views-changed` (full screen entered or left too),
         /// `focus-changed`.
         views,
         /// Reads: `catalog`, `recent`. Event: `catalog-changed`. The

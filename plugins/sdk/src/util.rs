@@ -50,15 +50,33 @@ fn file_manager_on(os: &str) -> &'static str {
     }
 }
 
+/// Whether the window is in full screen (`host::window_fullscreen`), where
+/// it has no controls to leave room for. Natively (plugins' unit tests) it
+/// isn't. Views that read it should take an interest in `Topic::Views`: the
+/// host sends `HostEvent::ViewsChanged` when it changes.
+pub fn fullscreen() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::host::window_fullscreen()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    false
+}
+
 /// Room for the window's own controls in a row along its top, (left,
 /// right) px: the traffic lights' on the Mac; elsewhere the app's three
 /// 46 px buttons at the right, and a strip beside them to drag the window by.
+/// None in full screen.
 pub fn window_controls_room() -> (f32, f32) {
-    window_controls_room_on(on_mac())
+    window_controls_room_on(on_mac(), fullscreen())
 }
 
-fn window_controls_room_on(mac: bool) -> (f32, f32) {
-    if mac { (88., 0.) } else { (0., 3. * 46. + 48.) }
+fn window_controls_room_on(mac: bool, fullscreen: bool) -> (f32, f32) {
+    match (fullscreen, mac) {
+        (true, _) => (0., 0.),
+        (false, true) => (88., 0.),
+        (false, false) => (0., 3. * 46. + 48.),
+    }
 }
 
 /// Keys as this computer shows them: "cmd-shift-f" → "⌘⇧F" on the Mac and
@@ -523,8 +541,11 @@ mod tests {
         assert_eq!(file_manager_on("windows"), "Explorer");
         assert_eq!(file_manager_on("linux"), "the file manager");
         // Traffic lights at the left on the Mac; buttons and a drag strip at the right elsewhere.
-        assert_eq!(window_controls_room_on(true), (88., 0.));
-        assert_eq!(window_controls_room_on(false), (0., 186.));
+        assert_eq!(window_controls_room_on(true, false), (88., 0.));
+        assert_eq!(window_controls_room_on(false, false), (0., 186.));
+        // In full screen the system hides them, and the app its own.
+        assert_eq!(window_controls_room_on(true, true), (0., 0.));
+        assert_eq!(window_controls_room_on(false, true), (0., 0.));
     }
 
     #[test]

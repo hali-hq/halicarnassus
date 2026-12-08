@@ -571,6 +571,11 @@ impl Host for HostState {
         super::keys::HOST_OS.to_owned()
     }
 
+    fn window_fullscreen(&mut self) -> bool {
+        self.reads("window-fullscreen", &[Topic::Views], Read::List);
+        super::root::fullscreen()
+    }
+
     fn cli_version(&mut self) -> Option<String> {
         self.reads("cli-version", &[Topic::Models], Read::List);
         let cx = self.app();
