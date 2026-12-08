@@ -291,11 +291,12 @@ fn a_failed_store_leaves_the_request_open() {
         value: Some(proto::SecretValue(SENTINEL.into())),
     };
     let err = setup.phone(request.clone()).unwrap_err();
-    assert_eq!(err, "The secrets file is damaged.");
+    assert!(err.starts_with("The secrets file is damaged at line 1"), "{err}");
+    assert!(!err.contains(SENTINEL), "the value never shows");
     // A Mac answering it (`computers::actions::answer_secret`) shows the
     // client's error for that refusal: the same text.
-    let refused = hal_remote_client::Error::Host { reason: err };
-    assert_eq!(refused.to_string(), "The secrets file is damaged.");
+    let refused = hal_remote_client::Error::Host { reason: err.clone() };
+    assert_eq!(refused.to_string(), err);
     assert_eq!(setup.summary().secret_requests.len(), 1);
     assert!(setup.summary().needs_input, "still open, still waiting");
     std::fs::remove_file(setup.dir.join("secrets.json")).unwrap();

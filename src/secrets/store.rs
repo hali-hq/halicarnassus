@@ -60,17 +60,26 @@ impl File {
 
     fn read(&self) -> Result<Scopes, SecretError> {
         match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| SecretError::Failed("The secrets file is damaged.".into())),
+            // Only the position: serde's own text quotes values, and those
+            // are secrets.
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
+                SecretError::Failed(format!(
+                    "The secrets file is damaged at line {}, column {}.",
+                    err.line(),
+                    err.column()
+                ))
+            }),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Scopes::new()),
-            Err(_) => Err(SecretError::Failed("Couldn't read the secrets file.".into())),
+            Err(err) => Err(SecretError::Failed(format!("Couldn't read the secrets file: {err}"))),
         }
     }
 
     fn write(&self, scopes: &Scopes) -> Result<(), SecretError> {
-        let failed = || SecretError::Failed("Couldn't save the secrets file.".into());
-        let json = serde_json::to_string(scopes).map_err(|_| failed())?;
-        crate::remote::save_private(&self.path, json.as_bytes()).map_err(|_| failed())
+        let failed = |err: &dyn std::fmt::Display| {
+            SecretError::Failed(format!("Couldn't save the secrets file: {err}"))
+        };
+        let json = serde_json::to_string(scopes).map_err(|err| failed(&err))?;
+        crate::remote::save_private(&self.path, json.as_bytes()).map_err(|err| failed(&err))
     }
 }
 
@@ -307,7 +316,20 @@ mod tests {
         assert!(store.add("/a", "TOKEN", "three").unwrap());
         // A damaged file is an error, not "none", and isn't overwritten.
         std::fs::write(dir.join("secrets.json"), "{").unwrap();
-        assert!(store.get("/a", "TOKEN").is_err());
+        let Err(SecretError::Failed(why)) = store.get("/a", "TOKEN") else {
+            panic!("not an error")
+        };
+        assert!(why.contains("damaged") && why.contains("line 1"), "says where: {why}");
+        // A value of the wrong shape is never quoted back.
+        for (text, value) in
+            [(r#"{"/a":"hunter2-sentinel"}"#, "hunter2"), (r#"{"/a":{"PIN":7341}}"#, "7341")]
+        {
+            std::fs::write(dir.join("secrets.json"), text).unwrap();
+            let Err(SecretError::Failed(why)) = store.get("/a", "PIN") else {
+                panic!("not an error")
+            };
+            assert!(why.contains("damaged") && !why.contains(value), "{why}");
+        }
         assert!(store.add("/a", "X", "y").is_err());
         assert!(store.names("/a").is_err());
         let _ = std::fs::remove_dir_all(&dir);

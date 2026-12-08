@@ -371,8 +371,10 @@ fn link_project_sdk_for_editors(root: &Path) {
     }
     let ignore = dir.join(".gitignore");
     if !ignore.exists() {
-        let _ =
-            std::fs::write(&ignore, "# Made by Halicarnassus: a link to its plugin SDK.\n/sdk\n");
+        let text = "# Made by Halicarnassus: a link to its plugin SDK.\n/sdk\n";
+        if let Err(err) = std::fs::write(&ignore, text) {
+            log!("[plugins] couldn't write {}: {err}", ignore.display());
+        }
     }
 }
 

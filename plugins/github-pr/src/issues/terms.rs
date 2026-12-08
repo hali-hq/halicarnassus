@@ -19,10 +19,10 @@ impl Terms {
     /// Read the list from what `read` gave for its path. `Err` says why the
     /// write is refused, without naming a term.
     pub(crate) fn from_read(path: &str, read: Result<Vec<u8>, String>) -> Result<Terms, String> {
-        let bytes = read.map_err(|_| {
+        let bytes = read.map_err(|err| {
             format!(
-                "Refused: the private-terms list ({path}) is missing or can't be read, so the \
-                 write can't be checked. Nothing was sent."
+                "Refused: the private-terms list ({path}) is missing or can't be read ({err}), so \
+                 the write can't be checked. Nothing was sent."
             )
         })?;
         let text = String::from_utf8(bytes).map_err(|_| {
@@ -77,6 +77,7 @@ mod tests {
     fn missing_unreadable_and_empty_lists_refuse() {
         let missing = Terms::from_read(PATH, Err("No such file".into())).unwrap_err();
         assert!(missing.contains("missing") && missing.contains("Nothing was sent"));
+        assert!(missing.contains("No such file"), "the read error is kept: {missing}");
         let binary = Terms::from_read(PATH, Ok(vec![0xff, 0xfe, 0x00])).unwrap_err();
         assert!(binary.contains("UTF-8"));
         for empty in ["", "\n\n", "  \n\r\n\t\n"] {

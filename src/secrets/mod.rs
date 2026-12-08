@@ -189,8 +189,9 @@ pub async fn get(
 }
 
 /// The user answered request `id` on `thread`: store `value` (none:
-/// declined), then tell the thread without the value. Errors are fixed text;
-/// on one the request stays open.
+/// declined), then tell the thread without the value. Errors are fixed text,
+/// plus a position or an `io::Error`, never a value; on one the request stays
+/// open.
 pub async fn answer(
     thread: &str,
     id: &str,
@@ -220,7 +221,8 @@ pub async fn answer(
             })
             .await;
         // Stored meanwhile (another thread of the project asked too): it's
-        // there for the agent all the same. The stores' errors are fixed text.
+        // there for the agent all the same. The stores' errors are fixed text,
+        // plus a position or an `io::Error`, never a value.
         if let Err(err) = stored {
             cx.update(|cx| {
                 if let Some(r) = secrets(cx).requests.iter_mut().find(|r| r.id == request.id) {

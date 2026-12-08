@@ -153,7 +153,7 @@ pub(crate) fn write_target(cwd: &str, read: Read<'_>) -> Result<(Checkout, Repo)
     })?;
     let config = read(&format!("{}/config", checkout.common))
         .map(|b| parse_config(&String::from_utf8_lossy(&b)))
-        .map_err(|_| format!("Can't read {}/config.", checkout.common))?;
+        .map_err(|err| format!("Can't read {}/config: {err}", checkout.common))?;
     let Some(configured) = config.issues_repo.as_deref().filter(|r| !r.is_empty()) else {
         return Err(format!(
             "Issue writes are off for {}: no repository is configured for them. The user \
