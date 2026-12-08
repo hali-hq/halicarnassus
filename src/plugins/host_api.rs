@@ -554,6 +554,10 @@ impl Host for HostState {
         std::env::var_os(var).map(PathBuf::from).unwrap_or_default().plugin_path()
     }
 
+    fn host_os(&mut self) -> String {
+        super::keys::HOST_OS.to_owned()
+    }
+
     fn cli_version(&mut self) -> Option<String> {
         self.reads("cli-version", &[Topic::Models], Read::List);
         let cx = self.app();

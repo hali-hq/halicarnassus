@@ -102,11 +102,12 @@ impl Pending {
 
 /// The host functions a worker may call: none of them reads app state.
 /// Defined for workers in [`define_allowed`]; every other import traps.
-const ALLOWED: [&str; 11] = [
+const ALLOWED: [&str; 12] = [
     "log",
     "now",
     "utc-offset",
     "home-dir",
+    "host-os",
     "worker-emit",
     "read-file",
     "read-file-range",
@@ -484,6 +485,9 @@ fn define_allowed(functions: &mut LinkerInstance<'_, HostState>, name: &str) -> 
         }
         "home-dir" => {
             functions.func_wrap(name, |mut cx: Cx<'_>, (): ()| Ok((cx.data_mut().home_dir(),)))?;
+        }
+        "host-os" => {
+            functions.func_wrap(name, |mut cx: Cx<'_>, (): ()| Ok((cx.data_mut().host_os(),)))?;
         }
         "worker-emit" => functions.func_wrap(name, |mut cx: Cx<'_>, (message,): (String,)| {
             emit(cx.data_mut(), message);

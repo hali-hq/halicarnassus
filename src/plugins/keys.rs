@@ -9,7 +9,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{App, Global, Keystroke};
+use gpui::{App, Global, KeyBinding, Keystroke, Modifiers};
 
 use super::{config::UiConfig, registry::PluginRegistry, runtime::t};
 
@@ -21,7 +21,8 @@ pub const HOST_KEYS: [(&str, &str, &str); 7] = [
     ("hal/hide", concat!("Hide ", env!("HAL_APP_NAME")), "cmd-h"),
     ("hal/hide-others", "Hide other apps", "cmd-alt-h"),
     ("hal/minimize", "Minimize the window", "cmd-m"),
-    ("hal/fullscreen", "Enter or leave full screen", "ctrl-cmd-f"),
+    // F11 off the Mac, where Ctrl is `cmd` and ctrl-cmd-f would be Find.
+    ("hal/fullscreen", "Enter or leave full screen", if MAC { "ctrl-cmd-f" } else { "f11" }),
 ];
 
 /// A capture with no keystroke for this long has been forgotten (say its
@@ -62,6 +63,154 @@ pub fn normalize(keys: &str) -> Option<String> {
         })
         .collect();
     strokes.filter(|s| !s.is_empty()).map(|s| s.join(" "))
+}
+
+/// The operating system the app runs on, as plugins hear it (`host-os`).
+pub const HOST_OS: &str = if cfg!(target_os = "macos") {
+    "macos"
+} else if cfg!(windows) {
+    "windows"
+} else {
+    "linux"
+};
+
+/// Keys are written for the Mac everywhere ("cmd-k"): `cmd` is the
+/// platform's main modifier, Command on the Mac and Ctrl elsewhere. Off the
+/// Mac, Ctrl and `cmd` are one key, written `cmd`.
+pub(crate) const MAC: bool = cfg!(target_os = "macos");
+
+/// Written keys as this OS's GPUI binds them ("cmd-k" → "ctrl-k" off the
+/// Mac). Strokes that don't parse stay as written.
+pub fn to_os(keys: &str) -> String {
+    os_keys(keys, MAC)
+}
+
+fn os_keys(keys: &str, mac: bool) -> String {
+    if mac {
+        return keys.to_owned();
+    }
+    convert(keys, |m| {
+        if m.platform {
+            m.platform = false;
+            m.control = true;
+        }
+    })
+}
+
+/// A key binding for keys as written.
+pub fn binding<A: gpui::Action>(keys: &str, action: A, context: Option<&str>) -> KeyBinding {
+    KeyBinding::new(super::registry::intern(&to_os(keys)), action, context)
+}
+
+/// A keystroke from GPUI as written ("cmd-k" for Ctrl+K off the Mac).
+pub fn written(keystroke: &Keystroke) -> String {
+    Keystroke { modifiers: as_written(keystroke.modifiers), ..keystroke.clone() }
+        .unparse(gpui::OperatingSystem::Mac)
+}
+
+/// Modifiers as written: off the Mac, Ctrl is `cmd`.
+pub fn as_written(m: Modifiers) -> Modifiers {
+    written_modifiers(m, MAC)
+}
+
+fn written_modifiers(mut m: Modifiers, mac: bool) -> Modifiers {
+    if !mac && m.control {
+        m.control = false;
+        m.platform = true;
+    }
+    m
+}
+
+/// Whether `cmd` (Command on the Mac, Ctrl elsewhere) is held.
+pub fn secondary(m: Modifiers) -> bool {
+    if MAC { m.platform } else { m.control }
+}
+
+/// `m` with `cmd` (Command on the Mac, Ctrl elsewhere) held too.
+pub fn with_secondary(mut m: Modifiers) -> Modifiers {
+    if MAC {
+        m.platform = true;
+    } else {
+        m.control = true;
+    }
+    m
+}
+
+/// Whether `pressed` (a keystroke [`written`]) is `keys`, as a plugin wrote
+/// them: off the Mac, its "ctrl-n" is the "cmd-n" pressed too.
+pub fn same(keys: &str, pressed: &str) -> bool {
+    same_on(keys, pressed, MAC)
+}
+
+fn same_on(keys: &str, pressed: &str, mac: bool) -> bool {
+    keys == pressed
+        || (!mac
+            && keys.contains("ctrl")
+            && convert(keys, |m| *m = written_modifiers(*m, false)) == pressed)
+}
+
+/// Keys for people: "⌘⇧K" on the Mac, "Ctrl+Shift+K" elsewhere; a chord's
+/// strokes are separated by spaces. Plugins have the SDK's `pretty_keys`.
+pub fn display(keys: &str) -> String {
+    display_on(keys, MAC)
+}
+
+fn display_on(keys: &str, mac: bool) -> String {
+    let stroke = |stroke: &str| {
+        let Ok(k) = Keystroke::parse_with_os(stroke, gpui::OperatingSystem::Mac) else {
+            return stroke.to_owned();
+        };
+        let m = written_modifiers(k.modifiers, mac);
+        // Named as the SDK's `pretty_keys` names them.
+        let key: String = match (k.key.as_str(), mac) {
+            ("escape", _) => "Esc".into(),
+            ("enter", true) => "↩".into(),
+            ("backspace", true) => "⌫".into(),
+            ("delete", true) => "⌦".into(),
+            ("tab", true) => "⇥".into(),
+            ("delete", false) => "Del".into(),
+            ("pageup", false) => "PgUp".into(),
+            ("pagedown", false) => "PgDn".into(),
+            ("up", _) => "↑".into(),
+            ("down", _) => "↓".into(),
+            ("left", _) => "←".into(),
+            ("right", _) => "→".into(),
+            (other, _) => {
+                let mut chars = other.chars();
+                chars.next().into_iter().flat_map(char::to_uppercase).chain(chars).collect()
+            }
+        };
+        if mac {
+            [(m.function, "fn "), (m.control, "⌃"), (m.alt, "⌥"), (m.shift, "⇧"), (m.platform, "⌘")]
+                .into_iter()
+                .filter_map(|(on, glyph)| on.then_some(glyph))
+                .collect::<String>()
+                + &key
+        } else {
+            // Off the Mac, `cmd` is Ctrl.
+            [(m.control || m.platform, "Ctrl"), (m.alt, "Alt"), (m.shift, "Shift")]
+                .into_iter()
+                .filter_map(|(on, word)| on.then_some(word))
+                .chain([key.as_str()])
+                .collect::<Vec<_>>()
+                .join("+")
+        }
+    };
+    keys.split_whitespace().map(stroke).collect::<Vec<_>>().join(" ")
+}
+
+/// Each stroke of `keys` with `f` applied to its modifiers.
+fn convert(keys: &str, f: impl Fn(&mut Modifiers)) -> String {
+    keys.split_whitespace()
+        .map(|stroke| match Keystroke::parse_with_os(stroke, gpui::OperatingSystem::Mac) {
+            Ok(mut k) => {
+                f(&mut k.modifiers);
+                k.unparse(gpui::OperatingSystem::Mac)
+            }
+            Err(_) => stroke.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The shifted form GPUI emits when Shift is held with a non-letter key
@@ -294,7 +443,36 @@ pub fn captured(keys: &str, cx: &mut App) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize, shifted_chord};
+    use super::{display_on, normalize, os_keys, same_on, shifted_chord};
+
+    #[test]
+    fn cmd_is_ctrl_off_the_mac() {
+        assert_eq!(os_keys("cmd-shift-p", true), "cmd-shift-p");
+        assert_eq!(os_keys("cmd-shift-p", false), "ctrl-shift-p");
+        assert_eq!(os_keys("cmd-k cmd-s", false), "ctrl-k ctrl-s");
+        assert_eq!(os_keys("ctrl-cmd-f", false), "ctrl-f");
+        assert_eq!(os_keys("cmd--", false), "ctrl--");
+        assert_eq!(os_keys("alt-up", false), "alt-up");
+        // A plugin's "ctrl-n" is the "cmd-n" pressed off the Mac.
+        assert!(same_on("ctrl-n", "cmd-n", false));
+        assert!(!same_on("ctrl-n", "cmd-n", true));
+        assert!(same_on("cmd-enter", "cmd-enter", true));
+    }
+
+    #[test]
+    fn displays_keys_for_the_mac_and_the_pc() {
+        assert_eq!(display_on("cmd-q", true), "⌘Q");
+        assert_eq!(display_on("cmd-shift-q", true), "⇧⌘Q");
+        assert_eq!(display_on("ctrl-alt-cmd-q", true), "⌃⌥⌘Q");
+        assert_eq!(display_on("cmd--", true), "⌘-");
+        assert_eq!(display_on("cmd-k q", true), "⌘K Q");
+        assert_eq!(display_on("cmd-q", false), "Ctrl+Q");
+        assert_eq!(display_on("cmd-shift-q", false), "Ctrl+Shift+Q");
+        assert_eq!(display_on("cmd-k q", false), "Ctrl+K Q");
+        assert_eq!(display_on("cmd-enter", true), "⌘↩");
+        assert_eq!(display_on("cmd-enter", false), "Ctrl+Enter");
+        assert_eq!(display_on("pageup", false), "PgUp");
+    }
 
     #[test]
     fn normalizes_keys_and_chords() {

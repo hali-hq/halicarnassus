@@ -563,7 +563,10 @@ impl Tiling {
             };
             let title = name.map_or_else(|| shown.clone(), str::to_owned);
             let tooltip = if ix < TAB_NUMBERS {
-                format!("{base_tooltip}  ⌘{}", (ix + 1) % TAB_NUMBERS)
+                format!(
+                    "{base_tooltip}  {}",
+                    hal_sdk::util::pretty_keys(&format!("cmd-{}", (ix + 1) % TAB_NUMBERS))
+                )
             } else {
                 base_tooltip
             };
@@ -671,7 +674,7 @@ impl Tiling {
                     .justify_center()
                     .text_color("text-faint")
                     .hover(|s| s.bg("surface-hover").text_color("text"))
-                    .tooltip("New tab  ⌘T")
+                    .tooltip(format!("New tab  {}", hal_sdk::util::pretty_keys("cmd-t")))
                     .on_click(action("tab-new", id))
                     .child(icon("plus").size(12.)),
             )
@@ -693,7 +696,10 @@ impl Tiling {
                                     d.text_color("text-faint")
                                         .hover(|s| s.bg("surface-hover").text_color("text"))
                                 })
-                                .tooltip("All tabs  ⌥⌘T")
+                                .tooltip(format!(
+                                    "All tabs  {}",
+                                    hal_sdk::util::pretty_keys("cmd-alt-t")
+                                ))
                                 .on_click(action("tab-list", id))
                                 .child(icon("chevron-down").size(12.)),
                         )
@@ -711,7 +717,10 @@ impl Tiling {
                             icon_button("maximize")
                                 .bg("surface-hover")
                                 .text_color("text")
-                                .tooltip("Exit focus mode (⇧⌘F)")
+                                .tooltip(format!(
+                                    "Exit focus mode ({})",
+                                    hal_sdk::util::pretty_keys("cmd-shift-f")
+                                ))
                                 .on_click("tile-exit-focus-mode"),
                         )
                         .when(self.confirm_close == Some(id), |d| {
@@ -1052,19 +1061,25 @@ impl Tiling {
                 d.child(
                     icon_button("columns")
                         .flex_none()
-                        .tooltip("Split right (⌘D)")
+                        .tooltip(format!("Split right ({})", hal_sdk::util::pretty_keys("cmd-d")))
                         .on_click(action("tile-split-right", id)),
                 )
                 .child(
                     icon_button("rows")
                         .flex_none()
-                        .tooltip("Split down (⇧⌘D)")
+                        .tooltip(format!(
+                            "Split down ({})",
+                            hal_sdk::util::pretty_keys("cmd-shift-d")
+                        ))
                         .on_click(action("tile-split-down", id)),
                 )
                 .child(
                     icon_button("maximize")
                         .flex_none()
-                        .tooltip("Focus mode (⇧⌘F)")
+                        .tooltip(format!(
+                            "Focus mode ({})",
+                            hal_sdk::util::pretty_keys("cmd-shift-f")
+                        ))
                         .on_click(action("tile-focus-mode", id)),
                 )
             })
@@ -1075,7 +1090,10 @@ impl Tiling {
                         .flex_none()
                         .child(
                             icon_button("x")
-                                .tooltip("Close pane (⌘W)")
+                                .tooltip(format!(
+                                    "Close pane ({})",
+                                    hal_sdk::util::pretty_keys("cmd-w")
+                                ))
                                 .on_click(action("tile-close", id)),
                         )
                         .when(self.confirm_close == Some(id), |d| {
@@ -1113,8 +1131,12 @@ impl Tiling {
                     .gap(6.)
                     .child(ghost_button("Cancel").on_click("tile-close-cancel"))
                     .child(
-                        primary_button(if tab { "Close tab  ⌘W" } else { "Close pane  ⌘W" })
-                            .on_click(action("tile-close", id)),
+                        primary_button(format!(
+                            "Close {}  {}",
+                            if tab { "tab" } else { "pane" },
+                            hal_sdk::util::pretty_keys("cmd-w")
+                        ))
+                        .on_click(action("tile-close", id)),
                     ),
             )
     }
@@ -1247,7 +1269,10 @@ impl Tiling {
                 item = item.detail(detail);
             }
             if row.ix < TAB_NUMBERS {
-                item = item.hint(format!("⌘{}", (row.ix + 1) % TAB_NUMBERS));
+                item = item.hint(hal_sdk::util::pretty_keys(&format!(
+                    "cmd-{}",
+                    (row.ix + 1) % TAB_NUMBERS
+                )));
             }
             item
         })
@@ -1393,7 +1418,10 @@ pub(super) fn confirm_text(reference: &str, title: &str, tab: bool) -> String {
         _ => format!("“{title}” is still running."),
     };
     let closing = if tab { "the tab" } else { "the pane" };
-    format!("{what} Closing {closing} doesn't stop it, and ⌘K opens it again.")
+    format!(
+        "{what} Closing {closing} doesn't stop it, and {} opens it again.",
+        hal_sdk::util::pretty_keys("cmd-k")
+    )
 }
 
 /// The tab a thread dragged over a strip or header would become: outlined

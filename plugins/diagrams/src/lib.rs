@@ -373,7 +373,7 @@ impl Diagrams {
             })
             .child(hint(
                 format!("{} {}", key("diagram-zoom-in"), key("diagram-zoom-out")),
-                "zoom (or pinch, ⌘-scroll)",
+                &format!("zoom (or pinch, {})", hal_sdk::util::with_modifiers("cmd", "scroll")),
             ))
             .child(hint(key("diagram-fit"), "fit (or double-click)"))
             .child(hint(

@@ -87,6 +87,12 @@ persist!(Layouts { ws, open_thread_placement });
 /// How long the last-pane notice stays, as long as ⌘Q's.
 const NOTICE_MS: u32 = 1500;
 const NOTICE_TIMER: &str = "last-pane-notice:";
+/// The modifier that numbers panes while held, and focuses one with a digit:
+/// ⌃ on the Mac, Alt elsewhere (where Ctrl is `cmd`, the tabs').
+fn pane_numbers_modifier() -> &'static str {
+    if hal_sdk::util::mac_keys() { "ctrl" } else { "alt" }
+}
+
 /// What `host::watch_modifiers` tells us with.
 const MODIFIERS_TIMER: &str = "modifiers";
 /// How long ⌃ is held before the panes show their numbers: long enough
@@ -759,6 +765,8 @@ impl<'a> OpenAt<'a> {
 
 impl Plugin for Layouts {
     fn manifest(&self) -> Manifest {
+        // Off the Mac, `cmd` is Ctrl: keys that would collide move.
+        let mac = hal_sdk::util::mac_keys();
         let manifest = manifest(ID, "Layouts")
             .description("The tiling layout: panes split any way you like")
             .layout("tiling", "Tiling", "Panes split any way you like; drag to move and resize")
@@ -803,25 +811,29 @@ impl Plugin for Layouts {
             .command(
                 "boundary-left",
                 "Pane: Resize from its left edge (then arrows move it)",
-                Some("cmd-ctrl-left"),
+                mac.then_some("cmd-ctrl-left"),
             )
             .command(
                 "boundary-right",
                 "Pane: Resize from its right edge (then arrows move it)",
-                Some("cmd-ctrl-right"),
+                mac.then_some("cmd-ctrl-right"),
             )
             .command(
                 "boundary-up",
                 "Pane: Resize from its top edge (then arrows move it)",
-                Some("cmd-ctrl-up"),
+                mac.then_some("cmd-ctrl-up"),
             )
             .command(
                 "boundary-down",
                 "Pane: Resize from its bottom edge (then arrows move it)",
-                Some("cmd-ctrl-down"),
+                mac.then_some("cmd-ctrl-down"),
             )
             .command("reset-tiling", "Layout: Reset panes", None)
-            .command("equalize", "Layout: Equalize pane sizes", Some("cmd-ctrl-="))
+            .command(
+                "equalize",
+                "Layout: Equalize pane sizes",
+                Some(if mac { "cmd-ctrl-=" } else { "cmd-alt-=" }),
+            )
             .command("flip-split", "Pane: Flip split (side by side ↔ stacked)", None)
             .command("new-workspace", "Workspace: New", Some("cmd-shift-t"))
             .command("close-workspace", "Workspace: Close", Some("cmd-shift-w"))
@@ -851,13 +863,14 @@ impl Plugin for Layouts {
                 Some(&format!("cmd-shift-{key}")),
             )
         });
-        // ⌃1…⌃9, then ⌃0 for the tenth: panes row by row, left to right.
+        // ⌃1…⌃9, then ⌃0 for the tenth: panes row by row, left to right
+        // (Alt off the Mac, where Ctrl is `cmd`, the tabs').
         let manifest = (1..=tiling::PANE_NUMBERS).fold(manifest, |m, n| {
             let key = n % tiling::PANE_NUMBERS;
             m.command(
                 &format!("focus-pane-{n}"),
                 &format!("Pane: Focus pane {n}"),
-                Some(&format!("ctrl-{key}")),
+                Some(&format!("{}-{key}", pane_numbers_modifier())),
             )
         });
         let manifest = tiling::Preset::ALL.iter().fold(manifest, |m, (_, name, title)| {
@@ -1338,7 +1351,7 @@ impl Layouts {
                 return;
             }
             UiEvent::Timer(token) if token == MODIFIERS_TIMER => {
-                self.numbered = host::held_modifiers() == ["ctrl"];
+                self.numbered = host::held_modifiers() == [pane_numbers_modifier()];
                 return;
             }
             // Draw again; that sets the next tick if a picker is still up.

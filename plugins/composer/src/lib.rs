@@ -2451,11 +2451,13 @@ impl Composer {
         });
         let send = (!running || has_content).then(|| {
             let tip = if draft_starting {
-                Some("Waiting for the first message to start this thread")
+                Some("Waiting for the first message to start this thread".to_owned())
             } else if running {
-                Some(
-                    "Send now: the agent reads it at its next step (⏎). ⌘⏎ queues it for after this turn.",
-                )
+                Some(format!(
+                    "Send now: the agent reads it at its next step ({}). {} queues it for after this turn.",
+                    hal_sdk::util::mac_or("⏎", "enter"),
+                    hal_sdk::util::mac_or("⌘⏎", "cmd-enter"),
+                ))
             } else {
                 None
             };
@@ -2680,7 +2682,8 @@ impl Composer {
             .flex_row()
             .flex_wrap()
             .justify_center()
-            .gap(6.)
+            // Words ("Shift+Tab mode") need more room between them than glyphs.
+            .gap(if util::mac_keys() { 6. } else { 12. })
             .text_xs()
             .text_color("text-faint")
             .children(hints.into_iter().map(|h| div().flex_none().child(h)))

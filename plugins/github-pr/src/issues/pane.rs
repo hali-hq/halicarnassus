@@ -133,8 +133,11 @@ impl Prs {
         let hints = if ui.open.is_some() {
             "Esc back  ·  o GitHub  ·  r refresh".to_owned()
         } else {
-            "↑↓ j k move  ·  ↩ open  ·  ⇥ or 1 2 3 Open, Ready, Closed  ·  o GitHub  ·  r refresh"
-                .to_owned()
+            format!(
+                "↑↓ j k move  ·  {} open  ·  {} or 1 2 3 Open, Ready, Closed  ·  o GitHub  ·  r refresh",
+                hal_sdk::util::pretty_keys("enter"),
+                hal_sdk::util::pretty_keys("tab")
+            )
         };
         view::draw(&view::Model {
             view: view.id,

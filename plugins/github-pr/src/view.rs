@@ -499,10 +499,15 @@ fn review_card(pane_key: &str, st: &PrState, ui: &PrUi) -> El {
         st.mutating.as_ref().is_some_and(|m| matches!(m.kind, MutationKind::Review(_)));
     let busy = st.mutating.is_some();
     let placeholder = match ui.review_kind {
-        ReviewKind::Approve => "Optional review comment… (⌘↩ to submit, ⇧↩ newline)",
-        ReviewKind::RequestChanges => "Explain the changes requested… (⌘↩ to submit, ⇧↩ newline)",
-        ReviewKind::Comment => "Write a review comment… (⌘↩ to submit, ⇧↩ newline)",
+        ReviewKind::Approve => "Optional review comment…",
+        ReviewKind::RequestChanges => "Explain the changes requested…",
+        ReviewKind::Comment => "Write a review comment…",
     };
+    let placeholder = format!(
+        "{placeholder} ({} to submit, {} newline)",
+        hal_sdk::util::pretty_keys("cmd-enter"),
+        hal_sdk::util::pretty_keys("shift-enter"),
+    );
     let submit_color = match ui.review_kind {
         ReviewKind::Approve => "success",
         ReviewKind::RequestChanges => "danger",
@@ -549,7 +554,14 @@ fn review_card(pane_key: &str, st: &PrState, ui: &PrUi) -> El {
                 .flex_row()
                 .items_center()
                 .gap(8.)
-                .child(text("⌘↩ submit  ·  Esc cancel").text_xs().text_color("text-faint"))
+                .child(
+                    text(format!(
+                        "{} submit  ·  Esc cancel",
+                        hal_sdk::util::pretty_keys("cmd-enter")
+                    ))
+                    .text_xs()
+                    .text_color("text-faint"),
+                )
                 .child(div().flex_1())
                 .child(
                     div()
@@ -1080,7 +1092,11 @@ fn timeline(pane_key: &str, key: &Key, pr: &Pr, st: &PrState, ui: &PrUi) -> El {
                 .child(
                     text_input(
                         comment_input_id(pane_key),
-                        "Write a comment… (↩ to post, ⇧↩ newline)",
+                        format!(
+                            "Write a comment… ({} to post, {} newline)",
+                            hal_sdk::util::pretty_keys("enter"),
+                            hal_sdk::util::pretty_keys("shift-enter")
+                        ),
                     )
                     .max_lines(6)
                     .intercept(&["cmd-enter", "ctrl-enter", "escape"]),
@@ -1747,10 +1763,7 @@ fn hints(pr: &Pr, tab: Tab, ctx: &PrContext<'_>) -> El {
 
 fn key_label(key: &str) -> String {
     match key {
-        "enter" => "↩".into(),
-        "tab" => "⇥".into(),
-        "backspace" => "⌫".into(),
-        "shift-c" => "⇧C".into(),
+        "enter" | "tab" | "backspace" | "shift-c" => hal_sdk::util::pretty_keys(key),
         other => other.to_owned(),
     }
 }

@@ -992,7 +992,7 @@ pub(crate) struct Place<'a> {
 
 fn key_label(keys: &[(&'static str, Vec<String>)], name: &str) -> String {
     match keys_of(keys, name).first().map(String::as_str) {
-        Some("tab") => "⇥".to_owned(),
+        Some("tab") => hal_sdk::util::pretty_keys("tab"),
         Some(k) => k.to_owned(),
         None => String::new(),
     }
@@ -1206,9 +1206,10 @@ pub(crate) fn draw(
     let tabs = draw_tabs(ask.tab);
     let body = draw_body(pane_key, ask, list, place, keys);
     let hints = format!(
-        "↑↓ {} {}  ·  ↩ open  ·  {} thread  ·  {} search  ·  {} or {} {} {} tabs  ·  {} repository  ·  {} GitHub  ·  {} refresh{}",
+        "↑↓ {} {}  ·  {} open  ·  {} thread  ·  {} search  ·  {} or {} {} {} tabs  ·  {} repository  ·  {} GitHub  ·  {} refresh{}",
         key("next-file"),
         key("prev-file"),
+        hal_sdk::util::pretty_keys("enter"),
         key("review-thread"),
         key("other"),
         key("next-tab"),
@@ -1287,11 +1288,14 @@ fn picker(scope: Option<&str>, scopes: &[String], pending: bool) -> El {
             option(repo, format!("scope-set:{repo}"), !pending && scope == Some(repo.as_str()))
         }))
         .child(
-            text("Or type owner/repo in the box and press ↩.")
-                .text_xs()
-                .text_color("text-faint")
-                .px(8.)
-                .py(4.),
+            text(format!(
+                "Or type owner/repo in the box and press {}.",
+                hal_sdk::util::pretty_keys("enter")
+            ))
+            .text_xs()
+            .text_color("text-faint")
+            .px(8.)
+            .py(4.),
         )
 }
 

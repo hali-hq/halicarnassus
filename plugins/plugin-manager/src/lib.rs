@@ -608,7 +608,7 @@ impl Manager {
             .child(div().flex_col().gap(6.).children(layouts))
             .child(settings_heading("Panels", hl == Some("panels")))
             .child(
-                text("Any plugin's panel can go in a pane. You can also pick one from a pane's menu or ⌘K.")
+                text(format!("Any plugin's panel can go in a pane. You can also pick one from a pane's menu or {}.", hal_sdk::util::pretty_keys("cmd-k")))
                     .text_xs()
                     .text_color("text-muted"),
             )

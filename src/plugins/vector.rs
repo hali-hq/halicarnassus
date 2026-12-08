@@ -574,7 +574,7 @@ fn listen(
             let Some((_, fitted)) = painted.placed.get() else { return };
             let delta = pt_of(e.delta.pixel_delta(px(16.)));
             let now = painted.view.get();
-            let next = if e.modifiers.platform {
+            let next = if super::keys::secondary(e.modifiers) {
                 // ⌘-scroll zooms: away from you, in.
                 now.zoom_at((delta.1 / 200.).exp(), pt_of(e.position), fitted.origin)
             } else {

@@ -1261,9 +1261,12 @@ impl Terminal {
                 // to open its own launcher, which asks its user first.
                 .when(hint, |d| {
                     d.child(primary_button("Open a new terminal").on_click(NEW_ON_COMPUTER)).child(
-                        text("Or open one from the pane picker or ⌘K.")
-                            .text_xs()
-                            .text_color("text-faint"),
+                        text(format!(
+                            "Or open one from the pane picker or {}.",
+                            hal_sdk::util::pretty_keys("cmd-k")
+                        ))
+                        .text_xs()
+                        .text_color("text-faint"),
                     )
                 }),
         };

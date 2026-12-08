@@ -12,7 +12,9 @@ use gpui::{
 };
 
 use super::{
-    hint, manager,
+    hint,
+    keys::MAC,
+    manager,
     notifications::Notifications,
     quit,
     registry::{self, PluginRegistry, RenderEpoch},
@@ -973,8 +975,8 @@ fn truncate(s: &str, max: usize) -> String {
 /// The approval card's keys, as (keystroke, how its button shows it). Fixed
 /// rather than rebindable: the card is the app's own and sits over
 /// everything, so nothing else can be waiting for these keys while it's up.
-const ALLOW_KEY: (&str, &str) = ("cmd-enter", "⌘⏎");
-const DENY_KEY: (&str, &str) = ("cmd-backspace", "⌘⌫");
+const ALLOW_KEY: (&str, &str) = ("cmd-enter", if MAC { "⌘⏎" } else { "Ctrl+Enter" });
+const DENY_KEY: (&str, &str) = ("cmd-backspace", if MAC { "⌘⌫" } else { "Ctrl+Backspace" });
 
 /// A key pressed while an approval card is up: ⌘⏎ answers Allow and ⌘⌫
 /// Don't Allow, before any binding or input sees the key. Returns whether it

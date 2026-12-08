@@ -65,6 +65,7 @@ actions!(
 const CONTEXT: &str = "TextInput";
 
 pub fn bind_keys(cx: &mut App) {
+    use crate::plugins::keys::binding;
     let c = Some(CONTEXT);
     cx.bind_keys([
         KeyBinding::new("enter", Submit, c),
@@ -73,7 +74,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("backspace", Backspace, c),
         KeyBinding::new("shift-backspace", Backspace, c),
         KeyBinding::new("alt-backspace", DeleteWordLeft, c),
-        KeyBinding::new("cmd-backspace", DeleteToLineStart, c),
         KeyBinding::new("delete", Delete, c),
         KeyBinding::new("left", Left, c),
         KeyBinding::new("right", Right, c),
@@ -87,24 +87,43 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-right", WordRight, c),
         KeyBinding::new("alt-shift-left", SelectWordLeft, c),
         KeyBinding::new("alt-shift-right", SelectWordRight, c),
-        KeyBinding::new("cmd-left", Home, c),
-        KeyBinding::new("cmd-right", End, c),
         KeyBinding::new("home", Home, c),
         KeyBinding::new("end", End, c),
-        KeyBinding::new("cmd-shift-left", SelectHome, c),
-        KeyBinding::new("cmd-shift-right", SelectEnd, c),
-        KeyBinding::new("cmd-up", DocStart, c),
-        KeyBinding::new("cmd-down", DocEnd, c),
-        KeyBinding::new("cmd-a", SelectAll, c),
-        KeyBinding::new("cmd-v", Paste, c),
-        KeyBinding::new("cmd-c", Copy, c),
-        KeyBinding::new("cmd-x", Cut, c),
-        KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, c),
+        binding("cmd-a", SelectAll, c),
+        binding("cmd-v", Paste, c),
+        binding("cmd-c", Copy, c),
+        binding("cmd-x", Cut, c),
         // A field with nothing to undo or redo passes these on (to the
         // layout's undo of closed panes): see `TextInput::undo`.
-        KeyBinding::new("cmd-z", Undo, c),
-        KeyBinding::new("cmd-shift-z", Redo, c),
+        binding("cmd-z", Undo, c),
+        binding("cmd-shift-z", Redo, c),
     ]);
+    if crate::plugins::keys::MAC {
+        cx.bind_keys([
+            KeyBinding::new("cmd-backspace", DeleteToLineStart, c),
+            KeyBinding::new("cmd-left", Home, c),
+            KeyBinding::new("cmd-right", End, c),
+            KeyBinding::new("cmd-shift-left", SelectHome, c),
+            KeyBinding::new("cmd-shift-right", SelectEnd, c),
+            KeyBinding::new("cmd-up", DocStart, c),
+            KeyBinding::new("cmd-down", DocEnd, c),
+            KeyBinding::new("ctrl-cmd-space", ShowCharacterPalette, c),
+        ]);
+    } else {
+        // Windows and Linux: Ctrl moves by word, Home and End by line.
+        cx.bind_keys([
+            KeyBinding::new("ctrl-backspace", DeleteWordLeft, c),
+            KeyBinding::new("ctrl-left", WordLeft, c),
+            KeyBinding::new("ctrl-right", WordRight, c),
+            KeyBinding::new("ctrl-shift-left", SelectWordLeft, c),
+            KeyBinding::new("ctrl-shift-right", SelectWordRight, c),
+            KeyBinding::new("shift-home", SelectHome, c),
+            KeyBinding::new("shift-end", SelectEnd, c),
+            KeyBinding::new("ctrl-home", DocStart, c),
+            KeyBinding::new("ctrl-end", DocEnd, c),
+            KeyBinding::new("ctrl-y", Redo, c),
+        ]);
+    }
 }
 
 pub enum TextInputEvent {
@@ -518,11 +537,16 @@ impl TextInput {
     /// bindings: a plain key-down listener would be too late for e.g. enter.)
     pub fn intercept_key(&mut self, key: &str, cx: &mut Context<Self>) -> bool {
         // Mid-composition (an IME), keys like Enter belong to the IME.
-        if self.marked_range.is_none() && self.intercept.iter().any(|k| k == key) {
-            cx.emit(TextInputEvent::Key(key.to_owned()));
-            true
-        } else {
-            false
+        if self.marked_range.is_some() {
+            return false;
+        }
+        // The owner hears the key as it wrote it ("ctrl-n" off the Mac).
+        match self.intercept.iter().find(|k| crate::plugins::keys::same(k, key)) {
+            Some(k) => {
+                cx.emit(TextInputEvent::Key(k.clone()));
+                true
+            }
+            None => false,
         }
     }
 

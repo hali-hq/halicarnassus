@@ -477,8 +477,8 @@ fn key_label(key: &str) -> String {
     match key {
         "down" => "↓".into(),
         "up" => "↑".into(),
-        "enter" => "↩".into(),
-        "escape" => "esc".into(),
+        "enter" => hal_sdk::util::pretty_keys("enter"),
+        "escape" => hal_sdk::util::mac_or("esc", "escape"),
         other => util::pretty_keys(other),
     }
 }

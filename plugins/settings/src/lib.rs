@@ -153,7 +153,7 @@ impl Plugin for Settings {
                 "Project default provider, model and effort",
                 "project default provider model effort reasoning claude codex antigravity local",
             )
-            .settings("keybindings", "Keybindings", "command")
+            .settings("keybindings", "Keybindings", hal_sdk::util::command_icon())
             .setting("shortcuts", "Keyboard shortcuts", "keys hotkeys keybindings bind chord")
             .command("open", "Settings…", Some("cmd-,"))
             .key(NEXT_TAB, "Settings: Next tab in a group", &["ctrl-tab"])

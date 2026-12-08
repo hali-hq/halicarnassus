@@ -124,13 +124,13 @@ pub struct RunPluginCommand {
 pub fn bind_base_keys(cx: &mut App) {
     text_input::bind_keys(cx);
     // Copies the selection of whichever plugin view has focus.
-    cx.bind_keys([KeyBinding::new("cmd-c", text_input::Copy, Some("PluginView"))]);
+    cx.bind_keys([keys::binding("cmd-c", text_input::Copy, Some("PluginView"))]);
     // The app's own keys, as the user bound them (Settings → Keybindings).
     let config = cx.try_global::<config::UiConfig>().cloned().unwrap_or_default();
     let mut bindings = Vec::new();
     for (id, _, default) in keys::HOST_KEYS {
         for k in keys::effective(id, &[default.to_owned()], &config) {
-            let k = registry::intern(&k);
+            let k = registry::intern(&keys::to_os(&k));
             if k.split_whitespace().any(|s| gpui::Keystroke::parse(s).is_err()) {
                 continue;
             }
@@ -198,7 +198,7 @@ pub fn init(cx: &mut App) {
     // Inputs can claim keys (enter/up/down while a popup is open) before
     // key bindings see them.
     cx.intercept_keystrokes(|event, window, cx| {
-        let keys = event.keystroke.unparse(gpui::OperatingSystem::Mac);
+        let keys = keys::written(&event.keystroke);
         // A key ends a modifier hint; the key itself goes on as usual.
         hint::interrupted(event.keystroke.modifiers, cx);
         screen::note_user_input(Some(&event.keystroke), cx);

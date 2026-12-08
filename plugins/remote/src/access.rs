@@ -644,8 +644,10 @@ fn render_device_row(device: &RemoteDevice, computer: bool, picked: bool, now: u
     } else {
         "text-faint"
     };
-    let forget =
-        ghost_button("Forget").flex_none().tooltip("⌫").on_click(action("revoke", &device.id));
+    let forget = ghost_button("Forget")
+        .flex_none()
+        .tooltip(hal_sdk::util::pretty_keys("backspace"))
+        .on_click(action("revoke", &device.id));
     div()
         .id(device_row_id(&device.id))
         .flex_row()

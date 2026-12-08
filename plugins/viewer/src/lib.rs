@@ -982,7 +982,7 @@ fn header(
                     .rounded(4.)
                     .when(wrap, |d| d.bg("accent-soft").text_color("accent"))
                     .hover(|s| s.bg("surface-hover").text_color("text"))
-                    .tooltip("Soft wrap (⌥Z)")
+                    .tooltip(format!("Soft wrap ({})", hal_sdk::util::pretty_keys("alt-z")))
                     .on_click(format!("toggle-wrap:{view}"))
                     .child("Wrap"),
             )
@@ -1115,7 +1115,10 @@ fn find_bar(view: u64, key: &str, found: Option<&FileFindInfo>, case_sensitive: 
         .child(
             icon_button("arrow-up")
                 .size(20.)
-                .tooltip("Previous match (⇧Enter)")
+                .tooltip(format!(
+                    "Previous match ({})",
+                    hal_sdk::util::mac_or("⇧Enter", "shift-enter")
+                ))
                 .on_click(format!("find-previous:{view}")),
         )
         .child(

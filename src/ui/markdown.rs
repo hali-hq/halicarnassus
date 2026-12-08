@@ -973,7 +973,7 @@ fn follow_link_from(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let plain = !(window.modifiers().platform || window.modifiers().alt);
+    let plain = !(crate::plugins::keys::secondary(window.modifiers()) || window.modifiers().alt);
     if remote && !remote_link_opens(url) {
         // A file or app link in another computer's thread names something
         // there: never this computer's file or thread of the same name.

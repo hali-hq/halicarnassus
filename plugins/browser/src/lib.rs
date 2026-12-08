@@ -1439,10 +1439,19 @@ impl Browser {
             .child(div().h(6.))
             .child(ui::section_heading_highlighted("Open links in", hl == Some("links")))
             .child(
-                text(
-                    "Where a web link you click in a conversation opens. ⌘- or ⌥-click opens it \
-                     in the other one.",
-                )
+                text(format!(
+                    "Where a web link you click in a conversation opens. {} opens it in the \
+                     other one.",
+                    if hal_sdk::util::mac_keys() {
+                        "⌘- or ⌥-click".to_owned()
+                    } else {
+                        format!(
+                            "{} or {}",
+                            hal_sdk::util::with_modifiers("cmd", "click"),
+                            hal_sdk::util::with_modifiers("alt", "click")
+                        )
+                    }
+                ))
                 .text_xs()
                 .text_color("text-muted"),
             )
@@ -1823,7 +1832,10 @@ fn autocomplete_dropdown(
         .border_color("border-strong")
         .shadow()
         .text_sm()
-        .child(ui::menu_heading_with_hint("History", "↑↓ select  ·  ⏎ open"))
+        .child(ui::menu_heading_with_hint(
+            "History",
+            format!("↑↓ select  ·  {} open", hal_sdk::util::mac_or("⏎", "enter")),
+        ))
         .children(rows)
 }
 
@@ -2070,7 +2082,9 @@ fn dialog_bar(view: u64, key: &str, dialog: &WebviewDialogInfo) -> El {
     }
     let prompt = dialog.kind == "prompt";
     let alert = dialog.kind == "alert";
-    let keys = if alert { "⏎ OK" } else { "⏎ OK  ·  esc Cancel" };
+    let enter = hal_sdk::util::mac_or("⏎", "enter");
+    let esc = hal_sdk::util::mac_or("esc", "escape");
+    let keys = if alert { format!("{enter} OK") } else { format!("{enter} OK  ·  {esc} Cancel") };
     div()
         .flex_none()
         .flex_col()
@@ -2144,13 +2158,11 @@ fn question_bar(view: u64, dialog: &WebviewDialogInfo) -> El {
                     )
                 }),
         )
-        .child(
-            div()
-                .flex_none()
-                .text_xs()
-                .text_color("text-faint")
-                .child(text("⏎ Allow  ·  esc Don't Allow")),
-        )
+        .child(div().flex_none().text_xs().text_color("text-faint").child(text(format!(
+            "{} Allow  ·  {} Don't Allow",
+            hal_sdk::util::mac_or("⏎", "enter"),
+            hal_sdk::util::mac_or("esc", "escape")
+        ))))
         .child(ghost_button("Don't Allow").on_click(format!("dialog-cancel:{view}")))
         .child(primary_button("Allow").on_click(format!("dialog-ok:{view}")))
 }

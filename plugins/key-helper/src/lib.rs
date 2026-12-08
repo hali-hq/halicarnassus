@@ -74,11 +74,12 @@ impl KeyHelper {
             .gap(10.)
             .child(settings_heading("Shortcuts while holding modifiers", hl == Some("enabled")))
             .child(
-                text(
-                    "Hold ⌘, ⌥, ⌃ or ⇧ (or a few of them) for half a second and a card at the bottom of \
+                text(format!(
+                    "Hold {} (or a few of them) for half a second and a card at the bottom of \
                      the window lists the shortcuts they start. Press one and it runs as usual; let go \
                      and the card goes away.",
-                )
+                    if hal_sdk::util::mac_keys() { "⌘, ⌥, ⌃ or ⇧" } else { "Ctrl, Alt or Shift" }
+                ))
                 .text_xs()
                 .text_color("text-muted"),
             )
@@ -133,12 +134,13 @@ impl KeyHelper {
                     .child(text("Shortcuts you can press now").text_xs().text_color("text-faint"))
                     .when(total > MAX_ENTRIES, |d| {
                         d.child(
-                            div()
-                                .flex_1()
-                                .text_right()
-                                .text_xs()
-                                .text_color("text-faint")
-                                .child(format!("{} more in ⌘K", total - MAX_ENTRIES)),
+                            div().flex_1().text_right().text_xs().text_color("text-faint").child(
+                                format!(
+                                    "{} more in {}",
+                                    total - MAX_ENTRIES,
+                                    hal_sdk::util::pretty_keys("cmd-k")
+                                ),
+                            ),
                         )
                     }),
             )
@@ -158,7 +160,16 @@ fn cell(entry: Entry, columns: f32) -> El {
         .px(6.)
         .py(4.)
         .tooltip(&entry.owner)
-        .child(div().flex_none().w(34.).flex_row().justify_end().child(keycap(key, false)))
+        .child(
+            // Off the Mac keys are words ("Backspace"), wider than glyphs.
+            div()
+                .flex_none()
+                .when(hal_sdk::util::mac_keys(), |d| d.w(34.))
+                .when(!hal_sdk::util::mac_keys(), |d| d.min_w(72.))
+                .flex_row()
+                .justify_end()
+                .child(keycap(key, false)),
+        )
         .child(div().flex_1().min_w(0.).truncate().text_sm().text_color("text").child(entry.title))
 }
 
@@ -323,7 +334,7 @@ impl Plugin for KeyHelper {
         manifest(ID, "Shortcut helper")
             .description("Hold modifier keys to see the shortcuts they start")
             .panel(CARD, "Shortcut helper")
-            .settings("settings", "Shortcut helper", "command")
+            .settings("settings", "Shortcut helper", hal_sdk::util::command_icon())
             .setting(
                 "enabled",
                 "Show shortcuts while holding modifiers",

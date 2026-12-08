@@ -1204,7 +1204,10 @@ impl Workspaces {
                     .justify_center()
                     .text_color("text-faint")
                     .hover(|s| s.bg("surface-hover").text_color("text"))
-                    .tooltip("New workspace  ⌘⇧T")
+                    .tooltip(format!(
+                        "New workspace  {}",
+                        hal_sdk::util::mac_or("⌘⇧T", "cmd-shift-t")
+                    ))
                     .on_click("ws-new")
                     // A pane dropped here moves to a new workspace.
                     .drop_target("ws-new-drop")
@@ -1235,7 +1238,9 @@ impl Workspaces {
         // What's going on in it, on the active tab too, so a tab doesn't
         // change width as it's picked.
         let badge = self.badge(ix, catalog);
-        let digit = (ix < WORKSPACE_NUMBERS).then(|| format!("⇧⌘{}", (ix + 1) % WORKSPACE_NUMBERS));
+        let digit = (ix < WORKSPACE_NUMBERS).then(|| {
+            hal_sdk::util::pretty_keys(&format!("cmd-shift-{}", (ix + 1) % WORKSPACE_NUMBERS))
+        });
         div()
             .relative()
             .flex_row()

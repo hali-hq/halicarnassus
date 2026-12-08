@@ -1053,7 +1053,7 @@ mod tests {
             arrow_down: "↓".into(),
             arrow_up: "↑".into(),
             refresh: "r".into(),
-            refresh_all: "⇧R".into(),
+            refresh_all: hal_sdk::util::pretty_keys("shift-r"),
             reset: "x".into(),
             cooldown: "c".into(),
             check_again: "a".into(),

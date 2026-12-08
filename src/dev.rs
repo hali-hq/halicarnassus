@@ -451,8 +451,9 @@ pub fn parse_keys(spec: &str) -> Vec<gpui::Keystroke> {
     while let Some(c) = chars.next() {
         if c == '{' {
             let name: String = chars.by_ref().take_while(|&c| c != '}').collect();
-            let name: &'static str = name.leak(); // dev-only; parse wants 'static
-            let parsed = gpui::Keystroke::parse(name).map_err(|e| e.to_string());
+            let os_name = crate::plugins::keys::to_os(&name);
+            let parsed = gpui::Keystroke::parse_with_os(&os_name, gpui::OperatingSystem::Mac)
+                .map_err(|e| e.to_string());
             match parsed {
                 Ok(k) => out.push(k),
                 Err(err) => log!("[dev] HAL_KEYS: bad keystroke {{{name}}}: {err}"),

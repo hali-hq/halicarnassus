@@ -463,7 +463,7 @@ impl Tiling {
         let hints: &[(&str, &str)] = match (&resize.selected, upright.is_some()) {
             (Selected::Junction(_), _) => &[
                 ("← ↑ → ↓", "move"),
-                ("⇧", "further"),
+                (hal_sdk::util::pretty_modifier("shift"), "further"),
                 ("Tab", "next"),
                 ("Enter", "done"),
                 ("Esc", "undo"),
@@ -471,7 +471,7 @@ impl Tiling {
             (_, true) => &[
                 ("← →", "move"),
                 ("↑ ↓", "to a corner"),
-                ("⇧", "further"),
+                (hal_sdk::util::pretty_modifier("shift"), "further"),
                 ("Tab", "next"),
                 ("Enter", "done"),
                 ("Esc", "undo"),
@@ -479,7 +479,7 @@ impl Tiling {
             (_, false) => &[
                 ("↑ ↓", "move"),
                 ("← →", "to a corner"),
-                ("⇧", "further"),
+                (hal_sdk::util::pretty_modifier("shift"), "further"),
                 ("Tab", "next"),
                 ("Enter", "done"),
                 ("Esc", "undo"),

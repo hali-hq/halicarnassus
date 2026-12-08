@@ -212,6 +212,7 @@ struct Rename {
 
 impl Plugin for Sidebar {
     fn manifest(&self) -> Manifest {
+        let mac = hal_sdk::util::mac_keys();
         let built = manifest("hal.sidebar", "Sidebar")
             .description("Projects and their threads")
             .panel("threads", "Threads")
@@ -230,11 +231,16 @@ impl Plugin for Sidebar {
             )
             .command("open-folder", "Open folder…", Some("cmd-o"))
             .command("archived", "Archived threads", None)
-            .command("thread-up", "Thread: Pin, or move up among the pinned", Some("ctrl-alt-up"))
+            .command(
+                "thread-up",
+                "Thread: Pin, or move up among the pinned",
+                // Off the Mac, Ctrl-Alt-arrows (`cmd-alt`) focus panes.
+                Some(if mac { "ctrl-alt-up" } else { "alt-shift-up" }),
+            )
             .command(
                 "thread-down",
                 "Thread: Move down among the pinned, or unpin",
-                Some("ctrl-alt-down"),
+                Some(if mac { "ctrl-alt-down" } else { "alt-shift-down" }),
             )
             .command("project-up", "Project: Move up in the list", Some("ctrl-alt-shift-up"))
             .command("project-down", "Project: Move down in the list", Some("ctrl-alt-shift-down"))
@@ -2228,9 +2234,10 @@ impl Sidebar {
                                 .rounded_full()
                                 .border_1()
                                 .border_color("text-faint")
-                                .tooltip(
-                                    "Open in another tab or workspace (⌥-click opens it here)",
-                                ),
+                                .tooltip(format!(
+                                    "Open in another tab or workspace ({} opens it here)",
+                                    hal_sdk::util::with_modifiers("alt", "click")
+                                )),
                         ),
                 )
             })
@@ -2441,7 +2448,10 @@ impl Sidebar {
                             .rounded_full()
                             .border_1()
                             .border_color("text-faint")
-                            .tooltip("Open in another tab or workspace (⌥-click opens it here)"),
+                            .tooltip(format!(
+                                "Open in another tab or workspace ({} opens it here)",
+                                hal_sdk::util::with_modifiers("alt", "click")
+                            )),
                     ),
                 )
             })
@@ -3115,14 +3125,26 @@ fn row_menu(thread: &ThreadSummary, place: Place) -> El {
     ui::menu_frame(OverlayAnchor::BelowLeft, "close-menu")
         .id(format!("thread-menu-{id}"))
         .mt(2.)
-        .w(220.)
+        .w(crate::menu_width())
         .child(item("Open", "", action("select", id)))
         // Shown in a tab that isn't on screen: a click goes there, this opens it here.
         .when(host::offscreen().contains(&Ref::thread(id).as_string()), |d| {
-            d.child(item("Open here", "⌥-click", action("open-here", id)))
+            d.child(item(
+                "Open here",
+                &hal_sdk::util::with_modifiers("alt", "click"),
+                action("open-here", id),
+            ))
         })
-        .child(item("Open in a new pane", "⌘-click", action("open-choosing", id)))
-        .child(item("Open in a new tab", "⌘⇧-click", action("open-in-tab", id)))
+        .child(item(
+            "Open in a new pane",
+            &hal_sdk::util::with_modifiers("cmd", "click"),
+            action("open-choosing", id),
+        ))
+        .child(item(
+            "Open in a new tab",
+            &hal_sdk::util::with_modifiers("cmd-shift", "click"),
+            action("open-in-tab", id),
+        ))
         .child(ui::menu_separator())
         .when(thread.title.is_some(), |d| d.child(item("Rename", "", action("rename", id))))
         .when(thread.title.is_some(), |d| d.child(item("Fork", "", action("fork", id))))
@@ -3582,7 +3604,7 @@ fn new_buttons(scope: El) -> El {
                 .border_color("border")
                 .text_color("text-muted")
                 .hover(|s| s.bg("surface-hover").text_color("text"))
-                .tooltip("Open folder (⌘O)")
+                .tooltip(format!("Open folder ({})", hal_sdk::util::pretty_keys("cmd-o")))
                 .on_click("open-folder")
                 .child(icon("folder-open").size(14.)),
         )
@@ -3639,7 +3661,11 @@ fn header_bar(line: f32, filtering: bool, placeholder: String, scope: El) -> El 
         .gap(4.)
         .child(field)
         .child(button("plus", "New thread", "sidebar-new-thread"))
-        .child(button("folder-open", "Open project (⌘O)", "open-folder"))
+        .child(button(
+            "folder-open",
+            &format!("Open project ({})", hal_sdk::util::pretty_keys("cmd-o")),
+            "open-folder",
+        ))
 }
 
 /// The header's search field and buttons are this tall. The layout's
@@ -3659,6 +3685,12 @@ fn footer_button(icon_name: &str, label: &str, act: &str) -> El {
 }
 
 export_plugin!(Sidebar);
+
+/// The width of a thread's menu: wider off the Mac, where its click hints
+/// are words ("Ctrl+Shift+click").
+pub(crate) fn menu_width() -> f32 {
+    if hal_sdk::util::mac_keys() { 220. } else { 256. }
+}
 
 #[cfg(test)]
 mod tests {

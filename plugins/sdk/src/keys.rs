@@ -61,9 +61,9 @@ pub fn format_hint_key(key: &str) -> String {
         "down" => "↓".into(),
         "left" => "←".into(),
         "right" => "→".into(),
-        "enter" => "↩".into(),
-        "pageup" => "⇞".into(),
-        "pagedown" => "⇟".into(),
+        "enter" if util::mac_keys() => "↩".into(),
+        "pageup" if util::mac_keys() => "⇞".into(),
+        "pagedown" if util::mac_keys() => "⇟".into(),
         other if other.chars().count() == 1 => other.to_owned(),
         other => util::pretty_keys(other),
     }

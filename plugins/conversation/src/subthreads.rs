@@ -814,7 +814,11 @@ impl State {
         let tip = if parent.archived {
             format!("Parent (archived): {}\nClick to restore & open", parent.title)
         } else {
-            format!("Go to parent: {}\nClick to open · ⌘-click to split", parent.title)
+            format!(
+                "Go to parent: {}\nClick to open · {} to split",
+                parent.title,
+                hal_sdk::util::with_modifiers("cmd", "click")
+            )
         };
         let click = if parent.archived {
             action("sub-unarchive", &parent.id)
@@ -1176,9 +1180,15 @@ fn render_parent_banner(parent: &ParentInfo) -> El {
         .cursor_pointer()
         .hover(|h| h.border_color("border-strong"))
         .tooltip(if parent.archived {
-            "Parent thread is archived (click to restore & open · ⌘-click to split)"
+            format!(
+                "Parent thread is archived (click to restore & open · {} to split)",
+                hal_sdk::util::with_modifiers("cmd", "click")
+            )
         } else {
-            "Click to open · ⌘-click to split beside"
+            format!(
+                "Click to open · {} to split beside",
+                hal_sdk::util::with_modifiers("cmd", "click")
+            )
         })
         .on_click(click)
         .on_cmd_click(cmd_click)
@@ -1342,9 +1352,15 @@ fn render_entry_card(
             d.cursor_pointer()
                 .hover(|h| h.bg("surface-hover"))
                 .tooltip(if archived {
-                    "Click to restore & open · ⌘-click to restore beside"
+                    format!(
+                        "Click to restore & open · {} to restore beside",
+                        hal_sdk::util::with_modifiers("cmd", "click")
+                    )
                 } else {
-                    "Click to focus or open · ⌘-click to split beside"
+                    format!(
+                        "Click to focus or open · {} to split beside",
+                        hal_sdk::util::with_modifiers("cmd", "click")
+                    )
                 })
                 .on_click(click)
                 .on_cmd_click(cmd_click)
@@ -1481,7 +1497,10 @@ fn render_entry_meta(
                         btns.child(
                             icon_button("columns")
                                 .size(20.)
-                                .tooltip("Open beside (b / ⌘-click)")
+                                .tooltip(format!(
+                                    "Open beside (b / {})",
+                                    hal_sdk::util::with_modifiers("cmd", "click")
+                                ))
                                 .on_click(action("sub-beside", &entry.id)),
                         )
                     }),

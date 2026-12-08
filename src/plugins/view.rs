@@ -446,6 +446,7 @@ pub struct ClickModifiers(pub Vec<String>);
 impl Global for ClickModifiers {}
 
 fn modifier_names(m: gpui::Modifiers) -> Vec<String> {
+    let m = super::keys::as_written(m);
     [(m.platform, "cmd"), (m.alt, "alt"), (m.control, "ctrl"), (m.shift, "shift")]
         .into_iter()
         .filter(|(held, _)| *held)
@@ -1704,7 +1705,7 @@ impl PluginView {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                             let h = match with_cmd {
-                                Some(cmd) if event.modifiers().platform => cmd,
+                                Some(cmd) if super::keys::secondary(event.modifiers()) => cmd,
                                 _ => h,
                             };
                             this.fire_click(at.action(h).to_owned(), event, cx)
@@ -1715,7 +1716,7 @@ impl PluginView {
                     let at = at();
                     el.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).on_click(
                         cx.listener(move |this, event: &ClickEvent, _, cx| {
-                            if event.modifiers().platform {
+                            if super::keys::secondary(event.modifiers()) {
                                 this.fire_click(at.action(h).to_owned(), event, cx)
                             }
                         }),
@@ -3510,7 +3511,7 @@ impl PluginView {
             return;
         }
         let keystroke = &event.keystroke;
-        if self.scroll_by_key(&keystroke.unparse(gpui::OperatingSystem::Mac)) {
+        if self.scroll_by_key(&super::keys::written(keystroke)) {
             cx.stop_propagation();
             cx.notify();
             return;

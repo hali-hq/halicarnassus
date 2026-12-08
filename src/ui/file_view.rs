@@ -359,7 +359,9 @@ fn sweep(cx: &mut App) {
 /// What `keystroke` does in `plugin`'s file views.
 fn verb_for(plugin: &str, keystroke: &str, cx: &App) -> Option<Verb> {
     match cx.try_global::<Store>().and_then(|s| s.keys.get(plugin)) {
-        Some(keys) => keys.iter().find(|(k, _)| k == keystroke).map(|(_, v)| *v),
+        Some(keys) => {
+            keys.iter().find(|(k, _)| crate::plugins::keys::same(k, keystroke)).map(|(_, v)| *v)
+        }
         None => DEFAULT_KEYS.iter().find(|(k, _)| *k == keystroke).map(|(_, v)| *v),
     }
 }
@@ -727,7 +729,7 @@ impl FileView {
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let pressed = event.keystroke.unparse(gpui::OperatingSystem::Mac);
+        let pressed = crate::plugins::keys::written(&event.keystroke);
         let Some(verb) = verb_for(&self.plugin, &pressed, cx) else { return };
         if self.apply(verb, cx) {
             cx.stop_propagation();

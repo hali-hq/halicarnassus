@@ -540,7 +540,7 @@ pub fn modifiers(spec: &str, cx: &mut App) -> Result<String, String> {
             "ctrl" | "control" => modifiers.control = true,
             "alt" | "option" => modifiers.alt = true,
             "shift" => modifiers.shift = true,
-            "cmd" | "command" | "platform" => modifiers.platform = true,
+            "cmd" | "command" | "platform" => modifiers = super::keys::with_secondary(modifiers),
             "fn" | "function" => modifiers.function = true,
             other => {
                 return Err(format!("`{other}` isn't a modifier (ctrl, alt, shift, cmd, fn)."));
@@ -602,15 +602,14 @@ pub fn mouse(
     cx: &mut App,
 ) -> Result<String, String> {
     use gpui::{
-        Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point,
-        px,
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, point, px,
     };
     no_approval_waiting(cx)?;
     let window = any_window(cx).ok_or("There's no window to send it to.")?;
     let position = point(px(x), px(y));
     // What `hal modifiers` holds comes along, as with a real mouse.
     let held = window.update(cx, |_, window, _| window.modifiers()).unwrap_or_default();
-    let modifiers = Modifiers { platform: cmd || held.platform, ..held };
+    let modifiers = if cmd { super::keys::with_secondary(held) } else { held };
     let event = match kind {
         "down" => PlatformInput::MouseDown(MouseDownEvent {
             button,

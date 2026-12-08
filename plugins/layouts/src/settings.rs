@@ -51,11 +51,14 @@ impl OpenThreadPlacement {
         }
     }
 
-    fn behavior(self) -> &'static str {
+    fn behavior(self) -> String {
         match self {
-            Self::NewPane => "open beside the active pane",
-            Self::NewTab => "open in a new tab in the active pane",
-            Self::Replace => "replace the active pane (⌘[ goes back)",
+            Self::NewPane => "open beside the active pane".into(),
+            Self::NewTab => "open in a new tab in the active pane".into(),
+            Self::Replace => format!(
+                "replace the active pane ({} goes back)",
+                hal_sdk::util::pretty_keys("cmd-[")
+            ),
         }
     }
 }
@@ -97,10 +100,11 @@ pub(super) fn render(selected: OpenThreadPlacement, open: bool, highlighted: boo
         .child(field)
         .child(
             text(format!(
-                "Unshown threads from notifications, ⌘K, or links {}. This also applies when \
+                "Unshown threads from notifications, {}, or links {}. This also applies when \
                  jumping to a project’s workspace. Child threads open as tabs in their parent’s \
                  pane if it’s open. In the current workspace, the sidebar replaces the active \
                  pane for unshown threads without an open ancestor.",
+                hal_sdk::util::pretty_keys("cmd-k"),
                 selected.behavior()
             ))
             .text_xs()

@@ -3469,8 +3469,8 @@ interface host {
     // likes; each answer reaches you as a `worker-message` host event.
     //
     // A worker can't see the app. It may call only `log`, `now`,
-    // `utc-offset`, `home-dir`, `worker-emit`, and, with the capabilities
-    // your plugin has when it posts, `read-file`, `read-file-range`,
+    // `utc-offset`, `home-dir`, `host-os`, `worker-emit`, and, with the
+    // capabilities your plugin has when it posts, `read-file`, `read-file-range`,
     // `read-folder` ("read-files"), `process`, `process-read` ("process").
     // Anything else stops it with a `worker-error`. It can't ask the user for
     // a capability: ask from your plugin (try the call there) first.
@@ -3541,6 +3541,9 @@ interface host {
     /// The user's home folder (absolute), where other apps keep their data.
     /// Paths the host shows people (`claude-config`) start `~/` for it.
     home-dir: func() -> string;
+    /// The operating system the app runs on: "macos", "windows" or "linux".
+    /// Key hints follow it (`cmd` is ⌘ on the Mac and Ctrl elsewhere).
+    host-os: func() -> string;
     /// Part of a file: up to `max-bytes` (at most 16 MB) from byte `offset`
     /// (needs "read-files"). Fewer at the end of the file; none past it.
     read-file-range: func(path: string, offset: u64, max-bytes: u32) -> result<list<u8>, string>;

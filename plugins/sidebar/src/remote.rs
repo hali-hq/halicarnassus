@@ -235,11 +235,25 @@ pub(crate) fn row_menu(
     ui::menu_frame(OverlayAnchor::BelowLeft, "close-menu")
         .id(format!("thread-menu-{id}"))
         .mt(2.)
-        .w(220.)
+        .w(crate::menu_width())
         .child(item("Open", "", action("select", id)))
-        .when(offscreen, |d| d.child(item("Open here", "⌥-click", action("open-here", id))))
-        .child(item("Open in a new pane", "⌘-click", action("open-choosing", id)))
-        .child(item("Open in a new tab", "⌘⇧-click", action("open-in-tab", id)))
+        .when(offscreen, |d| {
+            d.child(item(
+                "Open here",
+                &hal_sdk::util::with_modifiers("alt", "click"),
+                action("open-here", id),
+            ))
+        })
+        .child(item(
+            "Open in a new pane",
+            &hal_sdk::util::with_modifiers("cmd", "click"),
+            action("open-choosing", id),
+        ))
+        .child(item(
+            "Open in a new tab",
+            &hal_sdk::util::with_modifiers("cmd-shift", "click"),
+            action("open-in-tab", id),
+        ))
         .when(has_extra, |d| d.child(ui::menu_separator()))
         .when(caps.fork && has_title, |d| d.child(item("Fork", "", action("fork", id))))
         .when(subthreads > 0, |d| {
@@ -304,17 +318,25 @@ pub(crate) fn panel_menu(reference: &str, offscreen: bool) -> El {
     ui::menu_frame(OverlayAnchor::BelowLeft, "close-remote-panel-menu")
         .id(format!("remote-panel-menu-{reference}"))
         .mt(2.)
-        .w(220.)
+        .w(crate::menu_width())
         .child(item("Open", "", action("open-remote-panel", reference)))
         .when(offscreen, |d| {
-            d.child(item("Open here", "⌥-click", action("open-remote-panel-here", reference)))
+            d.child(item(
+                "Open here",
+                &hal_sdk::util::with_modifiers("alt", "click"),
+                action("open-remote-panel-here", reference),
+            ))
         })
         .child(item(
             "Open in a new pane",
-            "⌘-click",
+            &hal_sdk::util::with_modifiers("cmd", "click"),
             action("open-remote-panel-choosing", reference),
         ))
-        .child(item("Open in a new tab", "⌘⇧-click", action("open-remote-panel-in-tab", reference)))
+        .child(item(
+            "Open in a new tab",
+            &hal_sdk::util::with_modifiers("cmd-shift", "click"),
+            action("open-remote-panel-in-tab", reference),
+        ))
 }
 
 /// A paired computer's app-wide panel row: matches thread rows' look, with
@@ -358,16 +380,14 @@ pub(crate) fn panel_row(
             )
         })
         .when(shown_elsewhere, |d| {
-            d.child(
-                div().absolute().left(14.).top(0.).bottom(0.).flex_row().items_center().child(
-                    div()
-                        .size(7.)
-                        .rounded_full()
-                        .border_1()
-                        .border_color("text-faint")
-                        .tooltip("Open in another tab or workspace (⌥-click opens it here)"),
+            d.child(div().absolute().left(14.).top(0.).bottom(0.).flex_row().items_center().child(
+                div().size(7.).rounded_full().border_1().border_color("text-faint").tooltip(
+                    format!(
+                        "Open in another tab or workspace ({} opens it here)",
+                        hal_sdk::util::with_modifiers("alt", "click")
+                    ),
                 ),
-            )
+            ))
         })
         .hover(|s| s.bg("surface-hover").text_color("text"))
         .when(cursor, |d| d.bg("selection").text_color("text"))

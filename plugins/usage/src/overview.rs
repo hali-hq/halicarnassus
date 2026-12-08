@@ -227,6 +227,7 @@ impl UsagePlugin {
             }
         };
 
+        let enter = hal_sdk::util::pretty_keys("enter");
         div()
             .size_full()
             .flex_col()
@@ -244,7 +245,7 @@ impl UsagePlugin {
                 [
                     ("1–4", "range"),
                     ("j/k", "threads"),
-                    ("↩", "timeline"),
+                    (enter.as_str(), "timeline"),
                     ("g", "conversation"),
                     (labels.units.as_str(), "$/tokens"),
                     (labels.menu.as_str(), "threads"),

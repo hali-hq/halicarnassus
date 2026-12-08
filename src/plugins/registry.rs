@@ -9,7 +9,7 @@ use std::{
 
 use super::paths::PluginPath as _;
 use super::runtime::wit::hal::plugin::host::Topic;
-use gpui::{App, BorrowAppContext as _, ClipboardItem, Global, KeyBinding, Keystroke};
+use gpui::{App, BorrowAppContext as _, ClipboardItem, Global, Keystroke};
 
 use super::{
     RunPluginCommand, build_info,
@@ -2482,16 +2482,18 @@ pub fn intercept_view_key(key: &str, window: &gpui::Window, cx: &mut App) -> boo
     if crate::computers::ids::is_remote(&plugin) {
         return crate::computers::panels::intercept_key(&plugin, key, cx);
     }
-    let wants = cx
+    // The plugin hears the key as it wrote it ("ctrl-n" off the Mac).
+    let Some(key) = cx
         .global::<PluginRegistry>()
         .entries
         .iter()
-        .any(|e| e.id() == Some(plugin.as_str()) && e.view_keys.iter().any(|k| k == key));
-    if !wants {
+        .find(|e| e.id() == Some(plugin.as_str()))
+        .and_then(|e| e.view_keys.iter().find(|k| super::keys::same(k, key)).cloned())
+    else {
         return false;
-    }
+    };
     let state = t::InputState { id: String::new(), text: String::new(), cursor: 0 };
-    let event = t::UiEvent::InputKey((state, key.to_owned()));
+    let event = t::UiEvent::InputKey((state, key));
     // Not from inside the keystroke: the plugin's effects may need the window.
     cx.defer(move |cx| dispatch(&plugin, Some(&info), event, cx));
     true
@@ -2549,7 +2551,7 @@ pub fn rebind_keys(cx: &mut App) {
             };
             if keys.split_whitespace().all(|k| Keystroke::parse(k).is_ok()) {
                 explicit.insert((context, keys));
-                bindings.push(KeyBinding::new(
+                bindings.push(super::keys::binding(
                     keys,
                     RunPluginCommand { id: binding.id.clone() },
                     Some(context),
@@ -2568,7 +2570,7 @@ pub fn rebind_keys(cx: &mut App) {
         if !explicit.contains(&(context, shifted))
             && shifted.split_whitespace().all(|k| Keystroke::parse(k).is_ok())
         {
-            bindings.push(KeyBinding::new(shifted, RunPluginCommand { id }, Some(context)));
+            bindings.push(super::keys::binding(shifted, RunPluginCommand { id }, Some(context)));
         }
     }
     cx.bind_keys(bindings);

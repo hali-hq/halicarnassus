@@ -840,10 +840,11 @@ fn remote_message(detail: &str) -> El {
 fn empty_workspace_message() -> El {
     message(
         "No thread to show the history of.",
-        Some(
+        Some(&format!(
             "Git history shows the repository of the thread this workspace shows, or of its project: \
-             open a thread here or tag the workspace with a project, then open it again (⌥⌘G).",
-        ),
+             open a thread here or tag the workspace with a project, then open it again ({}).",
+            hal_sdk::util::pretty_keys("cmd-alt-g")
+        )),
     )
 }
 

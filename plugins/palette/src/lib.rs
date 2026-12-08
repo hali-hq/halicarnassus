@@ -738,9 +738,10 @@ const NO_PROJECT: &str = "No project";
 impl Plugin for Palette {
     fn manifest(&self) -> Manifest {
         let manifest = manifest("hal.palette", "Command palette")
-            .description(
-                "⌘K: run any plugin's commands, jump to threads, open files, switch layouts",
-            )
+            .description(&format!(
+                "{}: run any plugin's commands, jump to threads, open files, switch layouts",
+                hal_sdk::util::pretty_keys("cmd-k")
+            ))
             .window("palette", "Command palette", WindowSize::Compact)
             .command("open", "Command palette", Some("cmd-k"))
             .command("open-file", "Open file…", None)
@@ -964,8 +965,12 @@ fn command_entries() -> Vec<Entry> {
             all.push(entry);
             continue;
         }
-        let mut entry =
-            Entry::new(Target::Command(command.id), command.title, command.plugin_name, "command");
+        let mut entry = Entry::new(
+            Target::Command(command.id),
+            command.title,
+            command.plugin_name,
+            hal_sdk::util::command_icon(),
+        );
         entry.look.keys = command.keys;
         entry.look.on = command.on == Some(true);
         entry.keywords = command.keywords.join(" ");
@@ -1417,7 +1422,13 @@ fn row(ix: usize, entry: Look, selected: bool, opens: bool, computers: Option<&C
             )
         })
         .when(selected && opens, |d| {
-            d.child(div().flex_none().text_xs().text_color("text-faint").child("⌘↵ choose pane"))
+            d.child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color("text-faint")
+                    .child(format!("{} choose pane", hal_sdk::util::mac_or("⌘↵", "cmd-enter"))),
+            )
         })
         .when_some(entry.keys, |d, keys| {
             d.child(

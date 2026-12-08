@@ -335,6 +335,7 @@ fn props(held: Modifiers) -> String {
 /// The modifiers in `held`, of "ctrl", "alt", "shift", "cmd" and "fn", in
 /// that order.
 fn names(held: Modifiers) -> Vec<&'static str> {
+    let held = super::keys::as_written(held);
     [
         (held.control, "ctrl"),
         (held.alt, "alt"),

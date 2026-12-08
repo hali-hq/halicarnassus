@@ -1455,10 +1455,21 @@ answers about the user's threads.{earlier}",
                     .text_color("text-faint")
                     .hover(|s| s.text_color("text-muted"))
                     .on_click("open")
-                    .tooltip("Ask the mini-agent (⌘⇧K)")
+                    .tooltip(format!(
+                        "Ask the mini-agent ({})",
+                        hal_sdk::util::mac_or("⌘⇧K", "cmd-shift-k")
+                    ))
                     .child(icon("sparkle").size(13.))
                     .child(div().flex_1().min_w_0().truncate().child("Mini-agent"))
-                    .child(icon_button("plus").size(18.).tooltip("Ask (⌘⇧K)").on_click("open")),
+                    .child(
+                        icon_button("plus")
+                            .size(18.)
+                            .tooltip(format!(
+                                "Ask ({})",
+                                hal_sdk::util::mac_or("⌘⇧K", "cmd-shift-k")
+                            ))
+                            .on_click("open"),
+                    ),
             )
             .children(rows)
             .when(more, |d| {
@@ -1721,11 +1732,13 @@ fn render_settings(highlighted: Option<&str>) -> El {
         .p(20.)
         .flex_col()
         .gap(10.)
-        .child(div().text_sm().text_color("text-muted").child(
-            "The mini-agent (⌘⇧K) answers quick questions about Hal and its threads, \
+        .child(div().text_sm().text_color("text-muted").child(format!(
+            "The mini-agent ({}) answers quick questions about Hal and its threads, \
                  and asks before it acts. Thread titles use this model when it can provide a title. \
-                 ⌥M in its window picks another model for the next question only.",
-        ))
+                 {} in its window picks another model for the next question only.",
+            hal_sdk::util::mac_or("⌘⇧K", "cmd-shift-k"),
+            hal_sdk::util::pretty_keys("alt-m"),
+        )))
         .when(saved.is_some(), |d| d.child(div().text_xs().text_color("text-faint").child(
             "A model that needs a completed turn can title only its own provider’s threads. New worktrees use the opening words in that case.",
         )))

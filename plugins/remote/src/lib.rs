@@ -385,11 +385,12 @@ impl Plugin for Remote {
             .child(divider())
             .child(part3)
             .child(
-                text(
+                text(format!(
                     "Keys: Space on/off · L local network · T retry Tailscale · P pair a device · \
                      C copy link · Y/D allow/deny · A add a computer · M/N confirm digits · ↑ ↓ \
-                     pick · E rename · R retry · G pair again · ⌫ forget · Esc cancel",
-                )
+                     pick · E rename · R retry · G pair again · {} forget · Esc cancel",
+                    hal_sdk::util::pretty_keys("backspace")
+                ))
                 .text_xs()
                 .text_color("text-faint"),
             )

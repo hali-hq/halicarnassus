@@ -55,45 +55,6 @@ pub fn notice(cx: &App) -> Option<String> {
         keys::HOST_KEYS.iter().find(|(id, ..)| *id == "hal/quit").map(|(_, _, k)| (*k).to_owned());
     let key = keys::effective("hal/quit", default.as_slice(), &config)
         .first()
-        .map_or_else(|| "the quit key".to_owned(), |k| symbols(k));
+        .map_or_else(|| "the quit key".to_owned(), |k| keys::display(k));
     Some(format!("Press {key} again to quit"))
-}
-
-/// "cmd-shift-q" → "⇧⌘Q", the way macOS menus write shortcuts. Chords keep
-/// their spaces.
-fn symbols(keys: &str) -> String {
-    let stroke = |s: &str| {
-        let mut parts: Vec<&str> = s.split('-').collect();
-        // "cmd--" is cmd and the minus key.
-        let key = if s.ends_with("--") {
-            parts.truncate(parts.len().saturating_sub(2));
-            "-".to_owned()
-        } else {
-            parts.pop().unwrap_or_default().to_uppercase()
-        };
-        let mut out = String::new();
-        for (name, symbol) in
-            [("ctrl", "⌃"), ("alt", "⌥"), ("shift", "⇧"), ("cmd", "⌘"), ("fn", "fn ")]
-        {
-            if parts.contains(&name) {
-                out.push_str(symbol);
-            }
-        }
-        out + &key
-    };
-    keys.split_whitespace().map(stroke).collect::<Vec<_>>().join(" ")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::symbols;
-
-    #[test]
-    fn writes_shortcuts_as_symbols() {
-        assert_eq!(symbols("cmd-q"), "⌘Q");
-        assert_eq!(symbols("cmd-shift-q"), "⇧⌘Q");
-        assert_eq!(symbols("ctrl-alt-cmd-q"), "⌃⌥⌘Q");
-        assert_eq!(symbols("cmd--"), "⌘-");
-        assert_eq!(symbols("cmd-k q"), "⌘K Q");
-    }
 }

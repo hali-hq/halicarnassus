@@ -601,7 +601,11 @@ impl Computers {
                 d.child(button("Retry").on_click(action("c-retry", &computer.id)).tooltip("R"))
             })
             .child(button("Rename").on_click(action("c-rename", &computer.id)).tooltip("E"))
-            .child(ghost_button("Forget").on_click(action("c-forget", &computer.id)).tooltip("⌫"))
+            .child(
+                ghost_button("Forget")
+                    .on_click(action("c-forget", &computer.id))
+                    .tooltip(hal_sdk::util::pretty_keys("backspace")),
+            )
     }
 
     pub(crate) fn handle_action(&mut self, action_str: &str, view_id: Option<u64>) {

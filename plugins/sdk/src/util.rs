@@ -12,31 +12,46 @@ pub fn restore<T: Persist>(previous: Option<String>) -> Option<T> {
     T::from_json(&Value::parse(&previous?)?)
 }
 
-/// Keys as macOS shows them: "cmd-shift-f" → "⌘⇧F", a chord "cmd-k cmd-s"
-/// → "⌘K ⌘S".
+/// Whether keys are shown the Mac's way ("⌘⇧F") rather than the PC's
+/// ("Ctrl+Shift+F"): whether the app runs on macOS (`host::host_os`).
+pub fn mac_keys() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        static MAC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *MAC.get_or_init(|| crate::host::host_os() == "macos")
+    }
+    // Natively (plugins' unit tests) there's no host: the Mac.
+    #[cfg(not(target_arch = "wasm32"))]
+    true
+}
+
+/// Keys as this computer shows them: "cmd-shift-f" → "⌘⇧F" on the Mac and
+/// "Ctrl+Shift+F" elsewhere, a chord "cmd-k cmd-s" → "⌘K ⌘S".
 pub fn pretty_keys(keys: &str) -> String {
+    pretty_keys_for(keys, mac_keys())
+}
+
+/// [`pretty_keys`], the Mac's way (`mac`) or the PC's.
+fn pretty_keys_for(keys: &str, mac: bool) -> String {
     keys.split_whitespace()
         .map(|stroke| {
             // "cmd--" is cmd and the minus key.
             let (mods, key) = match stroke.strip_suffix("--") {
                 Some(mods) => (mods, "-"),
+                // The minus key alone.
+                None if stroke == "-" => ("", "-"),
                 None => stroke.rsplit_once('-').unwrap_or(("", stroke)),
             };
-            // In the order macOS shows them: ⌃⌥⇧⌘.
             let mods: Vec<&str> = mods.split('-').filter(|m| !m.is_empty()).collect();
-            let mut out: String =
-                [("fn", "fn "), ("ctrl", "⌃"), ("alt", "⌥"), ("shift", "⇧"), ("cmd", "⌘")]
-                    .iter()
-                    .filter(|(name, _)| mods.contains(name))
-                    .map(|(_, symbol)| *symbol)
-                    .collect();
-            out.push_str(&match key {
+            let key = match key {
                 "escape" => "Esc".to_owned(),
-                "enter" => "↩".to_owned(),
-                "backspace" => "⌫".to_owned(),
-                "delete" => "⌦".to_owned(),
-                "tab" => "⇥".to_owned(),
-                "space" => "Space".to_owned(),
+                "enter" if mac => "↩".to_owned(),
+                "backspace" if mac => "⌫".to_owned(),
+                "delete" if mac => "⌦".to_owned(),
+                "tab" if mac => "⇥".to_owned(),
+                "delete" => "Del".to_owned(),
+                "pageup" if !mac => "PgUp".to_owned(),
+                "pagedown" if !mac => "PgDn".to_owned(),
                 "up" => "↑".to_owned(),
                 "down" => "↓".to_owned(),
                 "left" => "←".to_owned(),
@@ -46,11 +61,72 @@ pub fn pretty_keys(keys: &str) -> String {
                     let mut c = other.chars();
                     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
                 }
-            });
-            out
+            };
+            if mac {
+                // In the order macOS shows them: ⌃⌥⇧⌘.
+                [("fn", "fn "), ("ctrl", "⌃"), ("alt", "⌥"), ("shift", "⇧"), ("cmd", "⌘")]
+                    .iter()
+                    .filter(|(name, _)| mods.contains(name))
+                    .map(|(_, symbol)| *symbol)
+                    .collect::<String>()
+                    + &key
+            } else {
+                // Off the Mac, `cmd` is Ctrl.
+                let ctrl = mods.contains(&"ctrl") || mods.contains(&"cmd");
+                [(ctrl, "Ctrl"), (mods.contains(&"alt"), "Alt"), (mods.contains(&"shift"), "Shift")]
+                    .iter()
+                    .filter(|(on, _)| *on)
+                    .map(|(_, word)| *word)
+                    // A modifier-only stroke ("cmd-") is just its modifiers.
+                    .chain(Some(key.as_str()).filter(|k| !k.is_empty()))
+                    .collect::<Vec<_>>()
+                    .join("+")
+            }
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// The icon for commands and shortcuts: `command` (⌘) on the Mac, where
+/// it's the key; a neutral `slash` elsewhere.
+pub fn command_icon() -> &'static str {
+    if mac_keys() { "command" } else { "slash" }
+}
+
+/// A modifier as this computer shows it alone: "⌘" or "Ctrl" for "cmd",
+/// "⌥" or "Alt", "⇧" or "Shift", "⌃" or "Ctrl".
+pub fn pretty_modifier(name: &str) -> &'static str {
+    let mac = mac_keys();
+    match name {
+        "cmd" | "ctrl" if !mac => "Ctrl",
+        "cmd" => "⌘",
+        "ctrl" => "⌃",
+        "alt" if mac => "⌥",
+        "alt" => "Alt",
+        "shift" if mac => "⇧",
+        "shift" => "Shift",
+        _ => "",
+    }
+}
+
+/// A modified click or scroll as this computer shows it: ("cmd-shift",
+/// "click") → "⌘⇧-click" on the Mac (in the order given), "Ctrl+Shift+click"
+/// elsewhere.
+pub fn with_modifiers(mods: &str, what: &str) -> String {
+    let names = mods.split('-').map(pretty_modifier);
+    if mac_keys() {
+        names.collect::<String>() + "-" + what
+    } else {
+        let mut out: String = names.flat_map(|m| [m, "+"]).collect();
+        out.push_str(what);
+        out
+    }
+}
+
+/// `mac` on the Mac, else `keys` as [`pretty_keys`] writes them: for hints
+/// the Mac writes its own way ("⌘⏎" where `pretty_keys` writes "⌘↩").
+pub fn mac_or(mac: &str, keys: &str) -> String {
+    if mac_keys() { mac.to_owned() } else { pretty_keys(keys) }
 }
 
 /// "3s", "4m", "2h", "5d" — for sidebars.
@@ -404,6 +480,28 @@ pub fn file_url(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pretty_keys_for_the_mac_and_the_pc() {
+        assert_eq!(pretty_keys_for("cmd-shift-p", true), "⇧⌘P");
+        assert_eq!(pretty_keys_for("cmd-shift-p", false), "Ctrl+Shift+P");
+        assert_eq!(pretty_keys_for("ctrl-alt-up", true), "⌃⌥↑");
+        assert_eq!(pretty_keys_for("ctrl-alt-up", false), "Ctrl+Alt+↑");
+        assert_eq!(pretty_keys_for("ctrl-cmd-f", false), "Ctrl+F");
+        assert_eq!(pretty_keys_for("cmd-enter", true), "⌘↩");
+        assert_eq!(pretty_keys_for("cmd-enter", false), "Ctrl+Enter");
+        assert_eq!(pretty_keys_for("cmd--", false), "Ctrl+-");
+        assert_eq!(pretty_keys_for("cmd-k cmd-s", true), "⌘K ⌘S");
+        assert_eq!(pretty_keys_for("cmd-k cmd-s", false), "Ctrl+K Ctrl+S");
+        assert_eq!(pretty_keys_for("escape", false), "Esc");
+        assert_eq!(pretty_keys_for("tab", false), "Tab");
+        assert_eq!(pretty_keys_for("cmd-", false), "Ctrl");
+        assert_eq!(pretty_keys_for("cmd-shift-", false), "Ctrl+Shift");
+        assert_eq!(pretty_keys_for("cmd-", true), "⌘");
+        assert_eq!(pretty_keys_for("pageup", false), "PgUp");
+        assert_eq!(pretty_keys_for("-", true), "-");
+        assert_eq!(pretty_keys_for("-", false), "-");
+    }
 
     #[test]
     fn file_urls_escape_what_a_path_can_hold() {
