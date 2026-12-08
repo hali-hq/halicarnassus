@@ -8,7 +8,7 @@
 [workspace]
 resolver = "3"
 exclude = ["sdk/gen"]
-members = ["sdk", "claude", "codex", "antigravity", "layouts", "sidebar", "conversation", "composer", "palette", "plugin-manager", "terminal", "files", "viewer", "themes", "settings", "key-helper", "idle-compact", "background", "browser", "task-manager", "changes", "agents", "notifications", "import", "preview", "git-history", "about", "menu-bar", "mini-agent", "local", "usage", "diagrams", "onboarding", "github-pr", "schedules", "remote", "cliproxyapi"]
+members = ["sdk", "claude", "codex", "antigravity", "layouts", "sidebar", "conversation", "composer", "palette", "plugin-manager", "terminal", "files", "viewer", "themes", "settings", "key-helper", "idle-compact", "background", "browser", "task-manager", "changes", "agents", "notifications", "import", "preview", "git-history", "about", "menu-bar", "mini-agent", "local", "usage", "diagrams", "onboarding", "github-pr", "schedules", "remote", "cliproxyapi", "secrets"]
 
 [workspace.lints.clippy]
 # Clippy lints on top of its defaults, for every `cargo clippy` and editor (the rust-lint

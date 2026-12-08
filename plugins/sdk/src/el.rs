@@ -20,7 +20,7 @@
 //! details (a panel with lines of text), circle, circle-dashed, circle-half,
 //! circle-check, circle-x (statuses), maximize, image, bell, bell-off,
 //! external-link (a box with an arrow out: open in the browser), monitor (a
-//! screen: this device, `remote::this_device_mark`). `glow` is a
+//! screen: this device, `remote::this_device_mark`), key (a stored secret). `glow` is a
 //! soft round light that fades out to its edge, for behind things: tint it
 //! with `text_color` (e.g. `faded("accent", 0.3)`). And `halicarnassus`, the
 //! app icon, drawn in its own colors (`text_color` doesn't tint it).

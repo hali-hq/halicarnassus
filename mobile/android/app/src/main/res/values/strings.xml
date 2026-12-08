@@ -218,7 +218,7 @@
     <string name="thread_cant_open">Couldn\'t open this thread</string>
     <string name="thread_empty">No messages yet</string>
     <string name="thread_working">Working…</string>
-    <string name="secret_requested_title">Secret requested: %1$s</string>
+    <string name="secret_requested_label">Secret requested</string>
     <string name="secret_paste_hint">Paste the secret</string>
     <string name="secret_decline">Decline</string>
     <string name="secret_submit">Submit</string>

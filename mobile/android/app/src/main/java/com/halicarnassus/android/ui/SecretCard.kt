@@ -6,6 +6,9 @@ import android.view.Gravity
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.border
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
@@ -22,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -39,10 +43,13 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.halicarnassus.android.R
@@ -105,14 +112,31 @@ fun SecretCard(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Outlined.Shield, null, Modifier.padding(top = 2.dp).size(16.dp), tint = colors.accent)
-                Text(
-                    stringResource(R.string.secret_requested_title, request.name),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = colors.text,
-                    modifier = Modifier.weight(1f),
-                )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.Top) {
+                Box(
+                    Modifier
+                        .size(26.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(colors.accent.copy(alpha = 0.14f))
+                        .border(1.dp, colors.accent.copy(alpha = 0.25f), RoundedCornerShape(6.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Outlined.Shield, null, Modifier.size(14.dp), tint = colors.accent)
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        stringResource(R.string.secret_requested_label),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.accent,
+                    )
+                    Text(
+                        request.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.text,
+                    )
+                }
             }
             Text(request.why, style = MaterialTheme.typography.bodySmall, color = colors.textMuted)
             Column(Modifier.bringIntoViewRequester(inSight), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -120,6 +144,8 @@ fun SecretCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 48.dp)
+                    .clip(HalTheme.shapes.control)
+                    .background(colors.appBg)
                     .border(1.dp, if (focused) colors.accent.copy(alpha = 0.6f) else colors.border, HalTheme.shapes.control),
                 factory = { context ->
                     EditText(context).apply {
@@ -150,14 +176,19 @@ fun SecretCard(
                 },
                 onRelease = { it.text.clear() },
             )
-            error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = colors.danger) }
+            error?.let {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Outlined.ErrorOutline, null, Modifier.size(14.dp), tint = colors.danger)
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = colors.danger)
+                }
+            }
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 TextButton(onClick = { answer(false) }, enabled = !busy, shape = HalTheme.shapes.control) {
-                    Text(stringResource(R.string.secret_decline), color = colors.textMuted)
+                    Text(stringResource(R.string.secret_decline), color = if (busy) colors.textFaint else colors.textMuted)
                 }
                 Button(
                     onClick = { answer(true) },

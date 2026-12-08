@@ -247,7 +247,7 @@ impl RemoteView {
 }
 
 /// Once, with the remote module.
-pub(super) fn init(cx: &mut App) {
+pub(crate) fn init(cx: &mut App) {
     let epoch = cx.observe_global::<RenderEpoch>(|cx| {
         if cx.try_global::<RemoteViews>().is_some_and(|v| !v.views.is_empty()) {
             cx.global_mut::<Remote>().dirty.views = true;

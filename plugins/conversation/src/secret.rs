@@ -39,6 +39,30 @@ pub fn cards(thread: &str, width: f32) -> Option<El> {
 }
 
 fn card_for(id: &str, name: &str, why: &str) -> El {
+    let tile = div()
+        .flex_none()
+        .size(28.)
+        .rounded(7.)
+        .bg(faded("accent", 0.14))
+        .border_1()
+        .border_color(faded("accent", 0.25))
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .child(icon("shield").size(14.).text_color("accent"));
+    let chip = div()
+        .min_w_0()
+        .px(6.)
+        .py(1.)
+        .rounded(4.)
+        .bg("surface-raised")
+        .border_1()
+        .border_color(faded("accent", 0.25))
+        .mono()
+        .text_xs()
+        .medium()
+        .text_color("text")
+        .child(name.to_owned());
     div()
         .w_full()
         .max_w(crate::COMPOSER_MAX_W)
@@ -50,25 +74,29 @@ fn card_for(id: &str, name: &str, why: &str) -> El {
         .border_1()
         .border_color(faded("accent", 0.4))
         .bg("accent-soft")
-        .child(icon("shield").size(14.).mt(2.).flex_none().text_color("accent"))
+        .child(tile)
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex_col()
-                .gap(2.)
+                .gap(4.)
                 .child(
                     div()
-                        .text_sm()
-                        .medium()
-                        .text_color("text")
-                        .child(format!("Secret requested: {name}")),
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(8.)
+                        .child(text("Secret requested").text_xs().medium().text_color("accent"))
+                        .child(chip),
                 )
-                .child(div().text_xs().text_color("text-muted").child(why.to_owned())),
+                .child(div().text_sm().text_color("text-muted").child(why.to_owned())),
         )
         .child(
-            primary_button("Answer…")
+            primary_button("Enter…")
                 .flex_none()
+                .px(12.)
+                .py(5.)
                 .cursor_pointer()
                 .on_click(format!("secret-open:{id}")),
         )

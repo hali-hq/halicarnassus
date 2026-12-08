@@ -264,6 +264,12 @@ extension Machine {
         try await client.answerQuestion(thread: thread, item: item, answers: answers)
     }
 
+    /// The value goes only in this request; nil declines.
+    func answerSecret(thread: String, id: String, value: String?) async throws {
+        try live()
+        try await client.answerSecret(thread: thread, id: id, value: value)
+    }
+
     func image(_ ref: String) async throws -> ImageData {
         try live()
         return try await client.image(image: ref)

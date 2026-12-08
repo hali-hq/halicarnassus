@@ -220,9 +220,32 @@ fn a_phone_answers_and_the_value_goes_only_to_the_store() {
             .map(|v| v.value)
     }));
     seen.extend(crate::log::lines(None, 0, usize::MAX).into_iter().map(|l| l.text));
+    seen.extend(setup.app.update(|cx| {
+        crate::plugins::channels::published(crate::secrets::NAMES_CHANNEL, None, cx)
+            .into_iter()
+            .map(|v| v.value)
+    }));
     for text in seen {
         assert!(!text.contains("s3ntinel"), "the value leaked: {text}");
     }
+
+    // Storing it listed its name for the Secrets panel. Deleting it there:
+    // the agent's `get` says it's missing, and asking works again.
+    let names = |setup: &Setup| {
+        setup.app.update(|cx| {
+            crate::plugins::channels::published(crate::secrets::NAMES_CHANNEL, None, cx)
+                .into_iter()
+                .find(|v| v.key.is_empty())
+                .map(|v| {
+                    serde_json::from_str::<serde_json::Value>(&v.value).unwrap()["names"].clone()
+                })
+        })
+    };
+    assert_eq!(names(&setup), Some(serde_json::json!(["API_TOKEN"])));
+    setup.run(async |cx| crate::secrets::delete(String::new(), "API_TOKEN".into(), cx).await);
+    assert_eq!(names(&setup), Some(serde_json::json!([])));
+    assert!(setup.get("API_TOKEN").unwrap_err().starts_with("No secret API_TOKEN"));
+    assert!(setup.ask("API_TOKEN", false).unwrap().starts_with("pending"));
 }
 
 #[test]
@@ -333,4 +356,56 @@ fn archiving_a_thread_drops_its_requests() {
 #[test]
 fn deleting_a_thread_drops_its_requests() {
     put_away(false);
+}
+
+/// A paired computer's Mac shows this computer's Secrets panel (a desktop
+/// view mounted over the link). Its Delete reaches this computer's store,
+/// and the names it shows are published again.
+#[test]
+fn a_paired_computers_view_deletes_here() {
+    use crate::plugins::registry::{MountContext, PhoneOrigin, RemoteOrigin};
+    let setup = Setup::new("mounted");
+    setup.vault.add("/a", "TOKEN", SENTINEL).unwrap();
+    setup.vault.add("/a", "OTHER", "x").unwrap();
+    setup.run(async |cx| crate::secrets::list("/a".into(), None, cx).await);
+    let published = |setup: &Setup| {
+        setup.app.update(|cx| {
+            crate::plugins::channels::published(crate::secrets::NAMES_CHANNEL, None, cx)
+                .into_iter()
+                .find(|v| v.key == "/a")
+                .map(|v| serde_json::from_str::<serde_json::Value>(&v.value).unwrap())
+                .unwrap()
+        })
+    };
+    let before = published(&setup);
+    setup.app.update(|cx| {
+        cx.set_global(crate::plugins::config::UiConfig::default());
+        cx.set_global(crate::plugins::registry::PluginRegistry::default());
+        super::views::init(cx);
+        super::views::test_mount(NEW, 5, true, cx);
+    });
+    let origin = RemoteOrigin {
+        origin: PhoneOrigin { conn: NEW, view: 5 },
+        mount: Some(MountContext {
+            view_id: 1005,
+            project: Some("/a".into()),
+            thread: None,
+            focused: true,
+            keybindings: Arc::default(),
+        }),
+    };
+    let delete = crate::plugins::runtime::Effect::CallPlugin(
+        crate::secrets::HOST_TARGET.into(),
+        "secrets-delete".into(),
+        vec!["/a".into(), "TOKEN".into()],
+    );
+    setup.app.update(|cx| {
+        crate::plugins::registry::test_remote_effects("hal.secrets", origin, vec![delete], cx);
+    });
+    setup.run(async |_| {});
+    assert_eq!(setup.vault.get("/a", "TOKEN").unwrap(), None);
+    assert_eq!(setup.vault.get("/a", "OTHER").unwrap().as_deref(), Some("x"));
+    let after = published(&setup);
+    assert_eq!(after["names"], serde_json::json!(["OTHER"]));
+    assert_ne!(before["revision"], after["revision"], "published again");
 }

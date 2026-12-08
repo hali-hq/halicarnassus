@@ -23,6 +23,8 @@ pub trait Vault: Send + Sync {
     fn add(&self, scope: &str, name: &str, value: &str) -> Result<bool, SecretError>;
     /// Delete it; fine if there's none.
     fn delete(&self, scope: &str, name: &str) -> Result<(), SecretError>;
+    /// The names kept in `scope`, sorted. Never reads a value.
+    fn names(&self, scope: &str) -> Result<Vec<String>, SecretError>;
 }
 
 /// The store this app uses: the Keychain on the Mac (unless
@@ -101,6 +103,11 @@ impl Vault for File {
         }
         self.write(&scopes)
     }
+
+    fn names(&self, scope: &str) -> Result<Vec<String>, SecretError> {
+        let _held = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(self.read()?.get(scope).map(|names| names.keys().cloned().collect()).unwrap_or_default())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -111,12 +118,14 @@ mod keychain {
     //! profiles or projects share one), account the secret's name, data the
     //! value.
 
-    use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFRetained, CFString, CFType};
+    use objc2_core_foundation::{
+        CFArray, CFBoolean, CFData, CFDictionary, CFRetained, CFString, CFType,
+    };
     use objc2_security::{
         SecItemAdd, SecItemCopyMatching, SecItemDelete, errSecAuthFailed, errSecDuplicateItem,
         errSecInteractionNotAllowed, errSecItemNotFound, errSecSuccess, errSecUserCanceled,
         kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword, kSecMatchLimit,
-        kSecMatchLimitOne, kSecReturnData, kSecValueData,
+        kSecMatchLimitAll, kSecMatchLimitOne, kSecReturnAttributes, kSecReturnData, kSecValueData,
     };
 
     use super::{SecretError, Vault};
@@ -127,23 +136,27 @@ mod keychain {
     }
 
     impl Keychain {
-        /// The query that finds `name` in `scope`, plus `extra`.
+        /// The query that finds `name` in `scope` (every name, with none),
+        /// plus `extra`.
         fn query(
             &self,
             scope: &str,
-            name: &str,
+            name: Option<&str>,
             extra: &[(&CFString, &CFType)],
         ) -> CFRetained<CFDictionary<CFString, CFType>> {
             let key = serde_json::to_string(&[&self.profile, scope]).unwrap_or_default();
             let service = CFString::from_str(&format!("Halicarnassus secret {key}"));
-            let account = CFString::from_str(name);
+            let account = name.map(CFString::from_str);
             // SAFETY: extern statics from the Security framework, initialised
             // before any code runs.
             let (class, generic, service_key, account_key) =
                 unsafe { (kSecClass, kSecClassGenericPassword, kSecAttrService, kSecAttrAccount) };
-            let mut keys: Vec<&CFString> = vec![class, service_key, account_key];
-            let mut values: Vec<&CFType> =
-                vec![generic.as_ref(), service.as_ref(), account.as_ref()];
+            let mut keys: Vec<&CFString> = vec![class, service_key];
+            let mut values: Vec<&CFType> = vec![generic.as_ref(), service.as_ref()];
+            if let Some(account) = &account {
+                keys.push(account_key);
+                values.push(account.as_ref());
+            }
             for (key, value) in extra {
                 keys.push(key);
                 values.push(value);
@@ -172,8 +185,11 @@ mod keychain {
             let (limit, one, return_data) =
                 unsafe { (kSecMatchLimit, kSecMatchLimitOne, kSecReturnData) };
             let yes = CFBoolean::new(true);
-            let query =
-                self.query(scope, name, &[(limit, one.as_ref()), (return_data, yes.as_ref())]);
+            let query = self.query(
+                scope,
+                Some(name),
+                &[(limit, one.as_ref()), (return_data, yes.as_ref())],
+            );
             let mut result: *const CFType = std::ptr::null();
             // SAFETY: a valid query dictionary; `result` is a valid out
             // pointer, set to a +1 reference (released below) on success.
@@ -195,7 +211,7 @@ mod keychain {
             let data = CFData::from_bytes(value.as_bytes());
             // SAFETY: an extern static from the Security framework.
             let value_key = unsafe { kSecValueData };
-            let add = self.query(scope, name, &[(value_key, data.as_ref())]);
+            let add = self.query(scope, Some(name), &[(value_key, data.as_ref())]);
             // SAFETY: a valid attributes dictionary; no result asked for.
             let code = unsafe { SecItemAdd(add.as_opaque(), std::ptr::null_mut()) };
             if code == errSecDuplicateItem {
@@ -205,13 +221,55 @@ mod keychain {
         }
 
         fn delete(&self, scope: &str, name: &str) -> Result<(), SecretError> {
-            let query = self.query(scope, name, &[]);
+            let query = self.query(scope, Some(name), &[]);
             // SAFETY: a valid query dictionary.
             let code = unsafe { SecItemDelete(query.as_opaque()) };
             if code == errSecItemNotFound {
                 return Ok(());
             }
             status(code, "delete from")
+        }
+
+        fn names(&self, scope: &str) -> Result<Vec<String>, SecretError> {
+            // The items' attributes only: reading them never asks for the
+            // values (nor for the user's permission).
+            // SAFETY: extern statics from the Security framework.
+            let (limit, all, attributes, account_key) = unsafe {
+                (kSecMatchLimit, kSecMatchLimitAll, kSecReturnAttributes, kSecAttrAccount)
+            };
+            let yes = CFBoolean::new(true);
+            let query =
+                self.query(scope, None, &[(limit, all.as_ref()), (attributes, yes.as_ref())]);
+            let mut result: *const CFType = std::ptr::null();
+            // SAFETY: a valid query dictionary; `result` is a valid out
+            // pointer, set to a +1 reference (released below) on success.
+            let code = unsafe { SecItemCopyMatching(query.as_opaque(), &raw mut result) };
+            if code == errSecItemNotFound {
+                return Ok(Vec::new());
+            }
+            status(code, "read from")?;
+            let Some(result) = std::ptr::NonNull::new(result.cast_mut()) else {
+                return Ok(Vec::new());
+            };
+            // SAFETY: a non-null object `SecItemCopyMatching` returned, owned
+            // by us (the "Copy" rule): released when this drops.
+            let result: CFRetained<CFType> = unsafe { CFRetained::from_raw(result) };
+            let list = result.downcast::<CFArray>().map_err(|_| {
+                SecretError::Failed("The Keychain's list of secrets is damaged.".into())
+            })?;
+            // SAFETY: with `kSecReturnAttributes` and `kSecMatchLimitAll`,
+            // the Security framework returns an array of attribute
+            // dictionaries keyed by `CFString`s.
+            let list: CFRetained<CFArray<CFDictionary<CFString, CFType>>> =
+                unsafe { CFRetained::cast_unchecked(list) };
+            let mut names: Vec<String> = (&*list)
+                .into_iter()
+                .filter_map(|item| {
+                    Some(item.get(account_key)?.downcast::<CFString>().ok()?.to_string())
+                })
+                .collect();
+            names.sort();
+            Ok(names)
         }
     }
 }
@@ -237,14 +295,21 @@ mod tests {
             let mode = std::fs::metadata(dir.join("secrets.json")).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        assert!(store.add("/a", "A_KEY", "x").unwrap());
+        assert!(store.add("/b", "OTHER", "y").unwrap());
+        assert_eq!(store.names("/a").unwrap(), ["A_KEY", "TOKEN"], "sorted, this project's only");
+        assert!(store.names("/c").unwrap().is_empty());
+        store.delete("/a", "A_KEY").unwrap();
         store.delete("/a", "TOKEN").unwrap();
         store.delete("/a", "TOKEN").unwrap();
+        assert!(store.names("/a").unwrap().is_empty());
         assert_eq!(store.get("/a", "TOKEN").unwrap(), None);
         assert!(store.add("/a", "TOKEN", "three").unwrap());
         // A damaged file is an error, not "none", and isn't overwritten.
         std::fs::write(dir.join("secrets.json"), "{").unwrap();
         assert!(store.get("/a", "TOKEN").is_err());
         assert!(store.add("/a", "X", "y").is_err());
+        assert!(store.names("/a").is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

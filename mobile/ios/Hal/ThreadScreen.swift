@@ -271,6 +271,17 @@ final class ThreadModel: TranscriptSource {
         call { [self] in try await machine.answerQuestion(thread: thread, item: item, answers: answers) }
     }
 
+    /// Answer secret request `id` (nil: decline); gives the error, if any.
+    func answerSecret(id: String, value: String?) async -> String? {
+        do {
+            try await machine.answerSecret(thread: thread, id: id, value: value)
+            return nil
+        } catch {
+            failures += 1
+            return clientMessage(error)
+        }
+    }
+
     /// Why the Mac refused a folder-gone notice's choice, by notice.
     private(set) var folderErrors: [Int64: String] = [:]
 
@@ -404,6 +415,8 @@ private struct ThreadContent: View {
     @State private var picked: [PhotosPickerItem] = []
     @State private var picking = false
     @State private var archiveRequest: ArchiveRequest?
+    /// The transcript's height, for the secret cards' share of it.
+    @State private var paneHeight: CGFloat = 600
     /// The conversation's plugin panels, from the navigation (stage 4).
     @Environment(\.panelsToggle) private var panels
 
@@ -418,6 +431,7 @@ private struct ThreadContent: View {
                     .safeAreaInset(edge: .bottom, spacing: 0) {
                         VStack(spacing: 8) {
                             if let toast = model.toast { ToastView(toast: toast) { model.toast = nil } }
+                            SecretCards(model: model, height: paneHeight)
                             Composer(model: model, onAttach: { picking = true })
                         }
                         .padding(.top, 8)
@@ -438,6 +452,9 @@ private struct ThreadContent: View {
                             .allowsHitTesting(false)
                         }
                     }
+                    // Measured outside the inset the cards are in, so their
+                    // own height doesn't feed back into it.
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { paneHeight = $0 }
             }
             .background(HalCanvas())
             .navigationBarTitleDisplayMode(.inline)
@@ -873,6 +890,37 @@ struct ToastView: View {
                 try? await Task.sleep(for: .seconds(4))
                 if !Task.isCancelled { onGone() }
             }
+    }
+}
+
+/// The secrets the thread's agent asked for, above the composer; many or
+/// long ones scroll. `height`: the transcript's, which the keyboard
+/// shrinks: the cards take at most a part of it, so they never reach the
+/// navigation bar.
+private struct SecretCards: View {
+    let model: ThreadModel
+    let height: CGFloat
+
+    var body: some View {
+        let requests = model.machine.threads[model.thread]?.secretRequests ?? []
+        if !requests.isEmpty {
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(requests, id: \.id) { request in
+                        SecretCard(request: request) { value in
+                            await model.answerSecret(id: request.id, value: value)
+                        }
+                    }
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            // Room for the navigation bar, the composer and a little of the
+            // transcript: the whole card at rest, and a scrolling part of it
+            // with the keyboard up.
+            .frame(maxHeight: min(400, max(132, height - 260)))
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 14)
+        }
     }
 }
 

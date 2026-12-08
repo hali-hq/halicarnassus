@@ -11,6 +11,8 @@
 //! The value never goes into a log, a message, plugin state or an error.
 
 pub mod editor;
+#[cfg(test)]
+mod panel_tests;
 pub mod store;
 
 use std::{path::Path, sync::Arc};
@@ -22,6 +24,16 @@ use crate::{app_state, thread};
 /// Where the desktop's conversation plugin reads the open requests: one value
 /// per request, keyed by its id: `{"thread", "name", "why"}`.
 pub const CHANNEL: &str = "hal.secrets/v1";
+
+/// Where the Secrets panel reads a project's names: one value per scope
+/// (keyed by it, `""` with no project), `{"names": [..], "error": "..",
+/// "revision": n}`.
+/// Never a value.
+pub const NAMES_CHANNEL: &str = "hal.secrets.names/v1";
+
+/// Who the Secrets panel calls (`call-plugin`): the host, which keeps the
+/// store. Methods: `secrets-list <scope>` and `secrets-delete <scope> <name>`.
+pub const HOST_TARGET: &str = "hal.host";
 
 /// One request waiting on the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,10 +230,70 @@ pub async fn answer(
             return Err(err.to_string());
         }
         cx.update(|cx| settle(&request, "provided", cx));
+        list(request.scope.clone(), None, cx).await;
     } else {
         cx.update(|cx| settle(&request, "declined", cx));
     }
     Ok(())
+}
+
+/// The Secrets panel called the host ([`HOST_TARGET`]): list a scope's
+/// names, or delete one, then publish its names on [`NAMES_CHANNEL`].
+pub fn called(method: &str, args: &[String], cx: &mut App) {
+    match (method, args) {
+        ("secrets-list", [scope]) => {
+            let scope = scope.clone();
+            cx.spawn(async move |cx| list(scope, None, cx).await).detach();
+        }
+        ("secrets-delete", [scope, name]) => {
+            let (scope, name) = (scope.clone(), name.clone());
+            cx.spawn(async move |cx| delete(scope, name, cx).await).detach();
+        }
+        _ => log!("[secrets] unknown call {method} with {} arguments", args.len()),
+    }
+}
+
+/// Delete `name` from `scope` and publish what's left; a failure is said
+/// there (the name stays). A name that's gone already isn't an error.
+pub async fn delete(scope: String, name: String, cx: &mut AsyncApp) {
+    let vault = cx.update(|cx| secrets(cx).vault.clone());
+    let deleted = {
+        let (scope, name) = (scope.clone(), name.clone());
+        cx.background_spawn(async move { vault.delete(&scope, &name) }).await
+    };
+    let error = deleted.err().map(|err| format!("Couldn't delete {name}: {err}"));
+    list(scope, error, cx).await;
+}
+
+/// Publish `scope`'s names on [`NAMES_CHANNEL`], with `error` (what just
+/// failed). If they can't be read, the names shown before stay.
+pub async fn list(scope: String, error: Option<String>, cx: &mut AsyncApp) {
+    let vault = cx.update(|cx| secrets(cx).vault.clone());
+    let listed = {
+        let scope = scope.clone();
+        cx.background_spawn(async move { vault.names(&scope) }).await
+    };
+    cx.update(|cx| {
+        let (names, error): (Vec<String>, _) = match listed {
+            Ok(names) => (names, error),
+            Err(err) => {
+                let shown = crate::plugins::channels::published(NAMES_CHANNEL, None, cx)
+                    .into_iter()
+                    .find(|v| v.plugin == "hal.host" && v.key == scope)
+                    .and_then(|v| serde_json::from_str::<serde_json::Value>(&v.value).ok())
+                    .and_then(|v| serde_json::from_value(v["names"].clone()).ok())
+                    .unwrap_or_default();
+                (shown, Some(error.unwrap_or_else(|| format!("Couldn't read the secrets: {err}"))))
+            }
+        };
+        // A new revision each time, so the same answer twice (the same
+        // failure again) is news to the panel waiting on it.
+        static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let revision = REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let value =
+            serde_json::json!({ "names": names, "error": error, "revision": revision }).to_string();
+        crate::plugins::channels::host_publish(NAMES_CHANNEL, &scope, &value, cx);
+    });
 }
 
 /// Show `thread` as waiting on the user while it has open requests (as for

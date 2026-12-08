@@ -145,7 +145,8 @@ final class Machine: Identifiable {
             let anyHost = false
         #endif
         client = HalClient(
-            platform: platform, deviceName: deviceName, notificationsOnly: false, anyHost: anyHost)
+            platform: platform, deviceName: deviceName, notificationsOnly: false, anyHost: anyHost,
+            secretRequests: true)
         transport = SocketTransport(client: client)
         plugins = PluginStore(client: client, instanceId: instanceId)
         // Conflated: a wake while a take is under way makes one more take.

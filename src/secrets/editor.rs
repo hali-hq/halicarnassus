@@ -8,9 +8,12 @@
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, FontWeight, Global,
     IntoElement, KeyDownEvent, ParentElement as _, Render, Styled as _, Window, div, prelude::*,
+    px,
 };
 
 use crate::ui::{
+    fonts,
+    icons::Icon,
     text_input::{TextInput, TextInputEvent},
     theme,
 };
@@ -172,7 +175,6 @@ impl Render for Editor {
             self.focused = true;
             window.focus(&self.input.focus_handle(cx), cx);
         }
-        let name = &self.request.name;
         let busy = self.busy;
         let button = |id: &'static str| {
             div()
@@ -186,32 +188,74 @@ impl Render for Editor {
                 .when(busy, |d| d.opacity(0.5))
         };
         let focused = self.input.focus_handle(cx).is_focused(window);
-        div()
-            .id("secret-card")
-            .track_focus(&self.focus)
-            .w_full()
-            .min_h_0()
-            .p_5()
-            .rounded_xl()
-            .bg(theme::surface_raised())
-            .border_1()
-            .border_color(theme::border_strong())
-            .shadow_lg()
+        let header = div()
+            .flex_none()
+            .px_5()
+            .pt_5()
+            .pb_3()
+            .flex()
+            .items_start()
+            .gap_3()
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(32.))
+                    .rounded_lg()
+                    .bg(theme::accent_soft())
+                    .border_1()
+                    .border_color(theme::accent().opacity(0.25))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::Shield.svg().size(px(16.)).text_color(theme::accent())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::accent())
+                            .child("Secret requested"),
+                    )
+                    .child(
+                        div()
+                            .font_family(fonts::mono())
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(self.request.name.clone()),
+                    ),
+            );
+        let error = self.error.clone().map(|e| {
+            div()
+                .flex_none()
+                .flex()
+                .items_start()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(theme::danger_soft())
+                .border_1()
+                .border_color(theme::danger().opacity(0.35))
+                .child(Icon::Alert.svg().size(px(14.)).mt(px(1.)).text_color(theme::danger()))
+                .child(div().text_xs().text_color(theme::danger()).child(e))
+        });
+        let place =
+            if self.request.server.is_some() { "the computer running it" } else { "this computer" };
+        let body = div()
+            .px_5()
+            .pb_4()
             .flex()
             .flex_col()
             .gap_3()
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    cx.defer(close);
-                }
-            }))
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("Secret requested: {name}")),
-            )
+            .min_h_0()
             .child(
                 div()
                     .id("secret-why")
@@ -225,46 +269,62 @@ impl Render for Editor {
             .child(
                 div()
                     .flex_none()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme::surface())
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(theme::app_bg())
                     .border_1()
-                    .border_color(if focused { theme::accent() } else { theme::border() })
+                    .border_color(if focused { theme::accent() } else { theme::border_strong() })
                     .child(self.input.clone()),
             )
-            .children(
-                self.error.clone().map(|e| div().text_sm().text_color(theme::danger()).child(e)),
+            .children(error)
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_start()
+                    .gap(px(6.))
+                    .text_xs()
+                    .text_color(theme::text_faint())
+                    .child(
+                        Icon::Info.svg().size(px(12.)).mt(px(2.)).text_color(theme::text_faint()),
+                    )
+                    .child(div().flex_1().min_w_0().child(format!(
+                        "Kept for this project on {place}. Agents read it in their shell; it \
+                         never enters the conversation."
+                    ))),
+            );
+        let footer = div()
+            .flex_none()
+            .px_5()
+            .py_3()
+            .border_t_1()
+            .border_color(theme::border())
+            .bg(theme::surface())
+            .rounded_b(px(14.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                button("secret-decline")
+                    .text_color(theme::text_muted())
+                    .hover(|s| s.bg(theme::danger_soft()).text_color(theme::danger()))
+                    .child("Decline")
+                    .on_click(cx.listener(|editor, _, _, cx| editor.answer(false, cx))),
             )
-            .child(div().flex_none().text_xs().text_color(theme::text_faint()).child(format!(
-                "Kept for this project on {}. The agent reads it in its shell; it doesn't go \
-                 into the conversation.",
-                if self.request.server.is_some() {
-                    "the computer running it"
-                } else {
-                    "this computer"
-                }
-            )))
             .child(
                 div()
                     .flex()
-                    .justify_end()
+                    .items_center()
                     .gap_2()
                     .child(
                         button("secret-cancel")
-                            .text_color(theme::text_muted())
+                            .bg(theme::surface_raised())
+                            .border_1()
+                            .border_color(theme::border_strong())
                             .hover(|s| s.bg(theme::surface_hover()))
                             .child("Cancel")
                             .on_click(|_, _, cx| cx.defer(close)),
-                    )
-                    .child(
-                        button("secret-decline")
-                            .border_1()
-                            .border_color(theme::border_strong())
-                            .bg(theme::surface_raised())
-                            .hover(|s| s.bg(theme::surface_hover()))
-                            .child("Decline")
-                            .on_click(cx.listener(|editor, _, _, cx| editor.answer(false, cx))),
                     )
                     .child(
                         button("secret-submit")
@@ -274,7 +334,29 @@ impl Render for Editor {
                             .child("Submit")
                             .on_click(cx.listener(|editor, _, _, cx| editor.answer(true, cx))),
                     ),
-            )
+            );
+        div()
+            .id("secret-card")
+            .track_focus(&self.focus)
+            .w_full()
+            .min_h_0()
+            .rounded(px(14.))
+            .bg(theme::surface_raised())
+            .border_1()
+            .border_color(theme::border_strong())
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.defer(close);
+                }
+            }))
+            .child(header)
+            .child(body)
+            .child(footer)
     }
 }
 

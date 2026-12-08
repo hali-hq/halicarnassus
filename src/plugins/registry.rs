@@ -2270,6 +2270,13 @@ fn defer_effects(plugin_id: &str, effects: Vec<Effect>, cx: &mut App) {
     });
 }
 
+/// For tests elsewhere: `plugin`'s `effects` from remote view `origin`
+/// (a paired computer's mounted view, say), applied as the app applies them.
+#[cfg(test)]
+pub fn test_remote_effects(plugin: &str, origin: RemoteOrigin, effects: Vec<Effect>, cx: &mut App) {
+    as_remote(Some(origin), || defer_effects(plugin, effects, cx));
+}
+
 /// Who a request from `plugin` aimed at `target` (a command of its, a
 /// call to it) is carried out for ([`super::drive::for_plugin`]): `plugin`,
 /// unless it's one of the app's own acting for the user, or aims at itself
@@ -3469,6 +3476,10 @@ fn apply_effects_for(plugin_id: &str, effects: Vec<Effect>, thread: Option<&str>
                 let (target, _) = split_qualified(&id).unwrap_or(("", ""));
                 let principal = principal(plugin_id, target, cx);
                 super::drive::as_plugin(principal, || run_command(&id, cx));
+            }
+            // The Secrets panel, asking the host that keeps the store.
+            Effect::CallPlugin(target, method, args) if target == crate::secrets::HOST_TARGET => {
+                crate::secrets::called(&method, &args, cx);
             }
             Effect::CallPlugin(target, method, args) => {
                 let resolved = resolve_id(&target, cx).unwrap_or_else(|_| target.clone());
