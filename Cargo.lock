@@ -3946,6 +3946,7 @@ dependencies = [
  "ignore",
  "image",
  "libc",
+ "log",
  "mach2 0.7.0",
  "mdns-sd",
  "memchr",

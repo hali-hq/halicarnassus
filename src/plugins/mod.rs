@@ -173,9 +173,10 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &QuitNow, cx| cx.quit());
     cx.on_action(|_: &ReloadPlugins, cx| manager::reload_all(cx));
     cx.on_action(|_: &RestartInPlace, cx| {
-        // Quitting ends turns and terminals there: it asks first.
+        // Quitting ends turns and terminals there: it asks first, in the
+        // window, so not while a key is still being dispatched in it.
         #[cfg(windows)]
-        crate::relaunch::confirm_and_restart(cx);
+        cx.defer(crate::relaunch::confirm_and_restart);
         #[cfg(not(windows))]
         if let Err(err) = crate::handoff::restart(cx) {
             log!("[handoff] {err}");

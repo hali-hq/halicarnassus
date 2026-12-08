@@ -255,10 +255,10 @@ fn init(cx: &mut App) {
         else {
             return;
         };
-        if crate::plugins::key_taken(cx) {
+        let keystroke = event.keystroke.clone();
+        if crate::plugins::key_taken(cx) || crate::plugins::keys::passes_terminal(&keystroke, cx) {
             return;
         }
-        let keystroke = event.keystroke.clone();
         if view.update(cx, |view, cx| view.keystroke(&keystroke, cx)) {
             cx.stop_propagation();
         }

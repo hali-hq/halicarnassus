@@ -32,6 +32,9 @@ base64 = "0.23"
 dunce = "1"
 # Only with `hot-reload`, so GPUI's "hot reload applied/failed" logs are visible.
 env_logger = { version = "0.11", optional = true }
+# GPUI reports some failures only through `log` (a dialog that didn't open):
+# `log::forward_gpui` puts its warnings and errors in the app log.
+log = "0.4"
 # Only with `hot-reload`: listen to the dx devserver for build status (same
 # versions GPUI uses, so nothing extra is compiled).
 async-tungstenite = { version = "0.33", optional = true }

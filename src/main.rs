@@ -176,6 +176,7 @@ fn main() {
 
     handoff::mark("main");
     let headless = headless();
+    log::forward_gpui();
     let app = if headless { gpui_platform::headless() } else { gpui_platform::application() };
     app.with_assets(Assets).run(move |cx: &mut App| {
         handoff::mark("app running");
@@ -406,11 +407,28 @@ fn show_alert(title: &str, text: &str) {
     alert.runModal();
 }
 
+/// A Windows message box in front, without an owner window (there may be
+/// none yet). Headless, there's nobody to read it: nothing.
 #[cfg(windows)]
 fn show_alert(title: &str, text: &str) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK};
-    // Headless, it returns at once.
-    relaunch::message_box(title, text, MB_OK | MB_ICONERROR);
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW,
+    };
+    if headless() {
+        return;
+    }
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (title, text) = (wide(title), wide(text));
+    // SAFETY: both strings are NUL-terminated and outlive the call; a null
+    // owner is allowed.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND,
+        );
+    }
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]

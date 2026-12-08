@@ -266,6 +266,19 @@ fn shifted_non_letter(key: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether `keystroke` is the app's Restart or Reload key, which a focused
+/// terminal leaves to the app (off the Mac it takes every other Ctrl and
+/// Ctrl+Alt key, as Windows Terminal does). It matches one keystroke: a
+/// chord bound to either never passes.
+pub fn passes_terminal(keystroke: &Keystroke, cx: &App) -> bool {
+    let Some(config) = cx.try_global::<UiConfig>() else { return false };
+    let pressed = written(keystroke);
+    HOST_KEYS
+        .iter()
+        .filter(|(id, ..)| matches!(*id, "hal/restart" | "hal/reload-plugins"))
+        .any(|(id, _, default)| effective(id, &[(*default).to_owned()], config).contains(&pressed))
+}
+
 /// What `id` is bound to: the user's choice, else `defaults`.
 pub fn effective(id: &str, defaults: &[String], config: &UiConfig) -> Vec<String> {
     match config.keybindings.get(id) {

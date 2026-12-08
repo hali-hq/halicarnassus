@@ -18,11 +18,7 @@ use std::{
 };
 
 use futures::channel::oneshot;
-use gpui::App;
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IDCANCEL, IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OK, MB_OKCANCEL, MB_SETFOREGROUND,
-    MB_TOPMOST, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MessageBoxW,
-};
+use gpui::{App, PromptButton};
 
 use crate::{app_state, processes};
 
@@ -112,7 +108,7 @@ pub fn restart(force: bool, cx: &mut App) -> Result<(), String> {
             Some(err) => {
                 RESTARTING.store(false, Ordering::Release);
                 log!("[restart] {err} Not quitting.");
-                tell(&format!("{err} This app keeps running."));
+                tell(&format!("{err} This app keeps running."), cx);
             }
         });
     })
@@ -126,7 +122,7 @@ pub fn confirm_and_restart(cx: &mut App) {
     if busy.is_empty() {
         if let Err(err) = restart(false, cx) {
             log!("[restart] {err}");
-            tell(&err);
+            tell(&err, cx);
         }
         return;
     }
@@ -136,15 +132,21 @@ pub fn confirm_and_restart(cx: &mut App) {
          from their transcripts. Restart now?",
         bullets(&busy)
     );
-    let answer = ask("Restart the app?", &message, MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2);
+    // Cancel first, so it's the default.
+    let buttons = [PromptButton::cancel("Cancel"), PromptButton::new("Restart")];
+    const RESTART: usize = 1;
+    let Some(answer) = ask(gpui::PromptLevel::Warning, "Restart the app?", &message, &buttons, cx)
+    else {
+        return;
+    };
     cx.spawn(async move |cx| {
-        if answer.await != Ok(IDOK) {
+        if answer.await != Ok(RESTART) {
             return;
         }
         cx.update(|cx| {
             if let Err(err) = restart(true, cx) {
                 log!("[restart] {err}");
-                tell(&err);
+                tell(&err, cx);
             }
         });
     })
@@ -152,45 +154,29 @@ pub fn confirm_and_restart(cx: &mut App) {
 }
 
 /// Say why a restart didn't happen, in a dialog.
-fn tell(text: &str) {
-    drop(ask("Couldn't restart", text, MB_OK | MB_ICONWARNING));
+fn tell(text: &str, cx: &mut App) {
+    drop(ask(gpui::PromptLevel::Warning, "Couldn't restart", text, &[PromptButton::ok("OK")], cx));
 }
 
-/// A message box on a thread of its own, answering with the button pressed.
-/// Not GPUI's `prompt`: its task dialog needs a manifest the app doesn't have
-/// yet, and shows nothing without it. Not on the main thread: its modal loop
-/// would re-enter GPUI.
-fn ask(title: &str, text: &str, style: MESSAGEBOX_STYLE) -> oneshot::Receiver<MESSAGEBOX_RESULT> {
-    let (tx, rx) = oneshot::channel();
-    let (title, text) = (title.to_owned(), text.to_owned());
-    let spawned = std::thread::Builder::new().name("restart-dialog".into()).spawn(move || {
-        // Nobody waits on a `tell`: its receiver is gone, which is fine.
-        let _ = tx.send(message_box(&title, &text, style));
-    });
-    if let Err(err) = spawned {
-        log!("[restart] couldn't show a dialog: {err}");
-    }
-    rx
-}
-
-/// A Windows message box in front, without an owner window; returns the
-/// button pressed. Headless, there's nobody to press one: Cancel, at once.
-pub fn message_box(title: &str, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+/// Ask in the app's window; the answer is the index of the button pressed.
+/// Headless, or with no window, there's nobody to ask: `None`.
+fn ask(
+    level: gpui::PromptLevel,
+    title: &str,
+    text: &str,
+    buttons: &[PromptButton],
+    cx: &mut App,
+) -> Option<oneshot::Receiver<usize>> {
     if crate::headless() {
-        return IDCANCEL;
+        return None;
     }
-    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (title, text) = (wide(title), wide(text));
-    // SAFETY: both strings are NUL-terminated and outlive the call; a null
-    // owner is allowed.
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            title.as_ptr(),
-            style | MB_TOPMOST | MB_SETFOREGROUND,
-        )
+    let window = cx.windows().into_iter().next()?;
+    let answer =
+        window.update(cx, |_, window, cx| window.prompt(level, title, Some(text), buttons, cx));
+    if let Err(err) = &answer {
+        log!("[restart] couldn't ask: {err}");
     }
+    answer.ok()
 }
 
 /// Start `exe` with what this run was started with that a fresh start keeps

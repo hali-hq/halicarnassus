@@ -24,6 +24,35 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+/// Put GPUI's warnings and errors (from the `log` crate, `gpui*` targets
+/// only) in the app log: some failures, like a dialog that couldn't open, are
+/// only reported there.
+/// Not with `hot-reload`, whose `env_logger` takes the `log` crate instead.
+pub fn forward_gpui() {
+    #[cfg(not(feature = "hot-reload"))]
+    if ::log::set_logger(&ForwardGpui).is_ok() {
+        ::log::set_max_level(::log::LevelFilter::Warn);
+    }
+}
+
+#[cfg(not(feature = "hot-reload"))]
+struct ForwardGpui;
+
+#[cfg(not(feature = "hot-reload"))]
+impl ::log::Log for ForwardGpui {
+    fn enabled(&self, metadata: &::log::Metadata) -> bool {
+        metadata.level() <= ::log::Level::Warn && metadata.target().starts_with("gpui")
+    }
+
+    fn log(&self, record: &::log::Record) {
+        if self.enabled(record.metadata()) {
+            host(None, format!("[{}] {}: {}", record.target(), record.level(), record.args()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 /// How many of the host's lines the app log keeps.
 const APP_LINES: usize = 2000;
 /// How many lines each plugin's log keeps.

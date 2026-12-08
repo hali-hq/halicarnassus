@@ -117,8 +117,8 @@ fn init(cx: &mut App) {
         let Some(view) = focused(window, cx) else { return };
         let keystroke = event.keystroke.clone();
         // The app took it (⌘⌫ answering an approval card, Esc closing a
-        // popup): it isn't the terminal's too.
-        if crate::plugins::key_taken(cx) {
+        // popup), or it's the app's Restart or Reload key: not the terminal's.
+        if crate::plugins::key_taken(cx) || crate::plugins::keys::passes_terminal(&keystroke, cx) {
             return;
         }
         if view.update(cx, |view, cx| view.keystroke(&keystroke, cx)) {
